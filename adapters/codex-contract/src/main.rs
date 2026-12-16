@@ -21,7 +21,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use daimon_adapter_kit::{Backend, End, Journal, Kit, Native, OpenReq, Proc, SteerAnswer};
 use daimon_core::contract::{Capabilities, ControllerOp, GoalView, InterruptSupport, NativeGoal};
@@ -31,6 +31,10 @@ use daimon_core::model::Spend;
 use serde_json::{Value, json};
 
 const START: Duration = Duration::from_secs(30);
+/// How long a thread held by another Codex process is waited for.
+const WRITER_WAIT: Duration = Duration::from_secs(10);
+/// Codex's refusal to resume a thread another process holds.
+const ACTIVE_WRITER: &str = "already has an active writer";
 
 #[derive(Default)]
 struct Codex {
@@ -50,6 +54,8 @@ struct Codex {
     /// The request id of that `turn/start`.
     start_id: String,
     after_turn: bool,
+    /// Codex reported the thread idle since its last turn started.
+    resting: bool,
     idle: u64,
     mirrored: Option<String>,
     user_items: Option<u64>,
@@ -187,6 +193,31 @@ impl Codex {
         self.goal_inflight = sent.is_ok();
     }
 
+    /// The thread is at rest after our turn: the point where Codex's runner
+    /// would continue; the core decides instead. Codex reports the idle status
+    /// and the turn's end in either order (0.177 and later: idle first).
+    fn at_rest(&mut self, out: &mut Vec<Native>) {
+        if self.resting && std::mem::take(&mut self.after_turn) {
+            self.idle += 1;
+            out.push(Native::StopHook(format!("idle-{}", self.idle)));
+        }
+    }
+
+    /// Resumes the thread. The app-server of a worker that died holds it until
+    /// it has exited (0.177.4: two seconds with an MCP server): that refusal
+    /// is waited out, so it does not fence the session.
+    fn resume_when_free(&mut self, kit: &mut Kit, req: &OpenReq, cwd: &str) -> Result<(), Value> {
+        let end = Instant::now() + WRITER_WAIT;
+        loop {
+            match self.resume(kit, req, cwd, START) {
+                Err(e) if e.to_string().contains(ACTIVE_WRITER) && Instant::now() < end => {
+                    std::thread::sleep(Duration::from_millis(200));
+                }
+                r => return r,
+            }
+        }
+    }
+
     fn proc(&mut self) -> Result<&mut Proc, String> {
         self.proc
             .as_mut()
@@ -287,7 +318,7 @@ impl Backend for Codex {
         });
         if let Some(thread) = &req.native {
             self.thread.clone_from(thread);
-            self.resume(kit, req, &req.workspace, START)
+            self.resume_when_free(kit, req, &req.workspace)
                 .map_err(|e| format!("thread/resume: {e}"))?;
             // Unknown (not zero) when the thread cannot be read now.
             self.user_items = self.user_messages(kit).map(|m| m.len() as u64);
@@ -449,6 +480,8 @@ impl Backend for Codex {
         let p = &v["params"];
         match method {
             "turn/started" => {
+                self.resting = false;
+                self.after_turn = false;
                 let t = p["turn"]["id"].as_str().unwrap_or_default().to_string();
                 if self.starting || self.turn.as_deref() == Some(t.as_str()) {
                     self.starting = false;
@@ -469,12 +502,9 @@ impl Backend for Codex {
                     });
                 }
             }
-            "thread/status/changed" if p["status"]["type"] == "idle" && self.after_turn => {
-                // The thread is at rest after our turn: the point where Codex's
-                // runner would continue; the core decides instead.
-                self.after_turn = false;
-                self.idle += 1;
-                out.push(Native::StopHook(format!("idle-{}", self.idle)));
+            "thread/status/changed" => {
+                self.resting = p["status"]["type"] == "idle";
+                self.at_rest(&mut out);
             }
             "thread/goal/updated" => {
                 let g = &p["goal"];
@@ -567,6 +597,7 @@ impl Backend for Codex {
                     });
                 }
                 out.push(Native::Ended(end));
+                self.at_rest(&mut out);
             }
             _ => {}
         }
@@ -641,9 +672,8 @@ impl Backend for Codex {
     }
 
     fn client_gone(&mut self, _kit: &mut Kit) -> bool {
-        if let Some(p) = self.proc.as_mut() {
-            p.close_input();
-        }
+        // Codex interrupts the running turn when its input closes: the input
+        // stays open, and `shutdown` closes it once the turn or the grace ends.
         true
     }
 

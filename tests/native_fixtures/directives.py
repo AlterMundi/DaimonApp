@@ -84,7 +84,8 @@ class Mcp:
     """An MCP client of the controller helper the adapter configured. Every
     launch strips the environment, as a harness may (F16)."""
 
-    def __init__(self, command, args):
+    def __init__(self, command, args, refuses=None):
+        self.refuses = refuses
         self.proc = subprocess.Popen([command, *args], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                      stderr=subprocess.DEVNULL, env={}, text=True)
         self.n = 0
@@ -104,6 +105,11 @@ class Mcp:
                 return msg.get('result')
 
     def tool(self, name, arguments):
+        if self.refuses:
+            listed = {t['name']: t for t in (self.call('tools/list', {}) or {}).get('tools', [])}
+            refusal = self.refuses(listed.get(name, {}))
+            if refusal:
+                return False, refusal
         r = self.call('tools/call', {'name': name, 'arguments': arguments}) or {}
         text = ''.join(c.get('text', '') for c in r.get('content', []))
         return (not r.get('isError'), text)
@@ -116,16 +122,17 @@ class Mcp:
             self.proc.kill()
 
 
-def controller(mcp_spec, d, prompt):
+def controller(mcp_spec, d, prompt, refuses=None):
     """The model's controller calls a directive asks for; returns what the
-    answer says about them."""
+    answer says about them. `refuses(tool)` is the harness's own refusal of a
+    listed tool, if any."""
     if not mcp_spec:
         return None, None
     consulted = hook = None
     need = d.get('consult') or d.get('arbiter') or d.get('goal') or d.get('goal_clear') or d.get('env_probe')
     if not need:
         return None, None
-    m = Mcp(*mcp_spec)
+    m = Mcp(*mcp_spec, refuses)
     try:
         target = d.get('consult') or d.get('arbiter')
         if target:

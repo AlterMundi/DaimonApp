@@ -3,7 +3,12 @@ the conformance suite. It implements the v2 methods the adapter uses:
 initialize, thread/start, thread/resume, thread/read, turn/start, turn/steer
 and turn/interrupt, with turn/started, item/completed, agentMessage deltas,
 error and turn/completed notifications. Threads persist in the state
-directory. No model and no network."""
+directory. No model and no network.
+
+As Codex 0.177.4 and 0.178.0 do (#1633): the idle status comes before
+turn/completed (hook_delay and steer_order give the other order), closing the
+input interrupts the running turn without a terminal event, and a tool that
+would need an approval is refused under `never`."""
 import json
 import os
 import pathlib
@@ -26,6 +31,8 @@ class AppServer:
         self.late = None
         self.thread = None
         self.mcp = None
+        self.ask = False
+        self.idle_late = False
         self.cwd = os.getcwd()
 
         def reader():
@@ -81,8 +88,21 @@ class AppServer:
         spec = servers.get('daimon')
         if spec:
             self.mcp = (spec['command'], spec.get('args', []))
+        # Full access runs every tool; any other sandbox asks, and `never` refuses.
+        self.ask = params.get('approvalPolicy') == 'never' and params.get('sandbox') != 'danger-full-access'
         if params.get('cwd'):
             self.cwd = params['cwd']
+
+    def refuses(self, tool):
+        a = tool.get('annotations') or {}
+        free = a.get('readOnlyHint') or (a.get('destructiveHint') is False and a.get('openWorldHint') is False)
+        return 'MCP tool call requires approval, but approval policy is never' if self.ask and not free else None
+
+    def interrupted(self, turn):
+        """The input closed under a running turn: stored, never reported."""
+        turn['status'] = 'interrupted'
+        self.save()
+        sys.exit(0)
 
     # ---- the session --------------------------------------------------
     def run(self):
@@ -113,6 +133,12 @@ class AppServer:
                     continue
                 if cwd.endswith('#fail'):
                     self.fail(msg, 'cannot resume in that directory')
+                    continue
+                held = self.state / 'writer-held'  # a test fault: refusals left
+                left = int(held.read_text()) if held.exists() else 0
+                if left:
+                    held.write_text(str(left - 1))
+                    self.fail(msg, f"thread {p['threadId']} already has an active writer")
                     continue
                 t = self.load(p['threadId'])
                 if not t:
@@ -200,6 +226,8 @@ class AppServer:
         if error:
             turn['error'] = error
         self.save()
+        if not self.idle_late:
+            self.note('thread/status/changed', {'status': {'type': 'idle'}})
         self.note('turn/completed', {'turn': {'id': turn['id'], 'status': status, 'items': [], 'error': error}})
 
     def scripted(self, turn, steps, steers, answer):
@@ -233,6 +261,8 @@ class AppServer:
         d = parse(text)
         earlier = len(self.native.record['history'])
         self.native.received('submit', text)
+        self.idle_late = bool(d.get('hook_delay') or d.get('steer_order'))
+        self.note('thread/status/changed', {'status': {'type': 'active', 'activeFlags': []}})
         self.note('turn/started', {'turn': {'id': tid, 'status': 'inProgress', 'items': []}})
         if late:
             self.ok(late[0], {'turn': {'id': late[1], 'status': 'inProgress', 'items': []}})
@@ -247,15 +277,17 @@ class AppServer:
             self.note('item/agentMessage/delta', {'turnId': tid, 'itemId': 'x', 'delta': 'Draft of an answer whose outcome will be lost'})
             while True:
                 if self.get(0.5) == 'EOF':
-                    sys.exit(0)
+                    self.interrupted(turn)
         if d.get('quota_after_work') and self.native.once('quota_after_work', text):
             self.item(turn, {'type': 'commandExecution', 'id': str(uuid.uuid4()), 'command': 'true', 'status': 'completed'})
             err = {'message': 'usage limit', 'codexErrorInfo': 'usageLimitExceeded'}
             self.note('error', {'turnId': tid, 'error': err, 'willRetry': False})
             return self.finish(turn, 'failed', err)
-        consulted, hook = controller(self.mcp, d, text)
+        consulted, hook = controller(self.mcp, d, text, self.refuses)
         steered, scripted = [], []
+        # A held turn ends by itself only where the case restarts the worker.
         hold = bool(d.get('hold'))
+        ends = time.monotonic() + 2 if d.get('steer_silent') or d.get('steer_drop') else float('inf')
         # The runner's own turn lasts long enough for a client's interrupt to
         # land on a loaded machine; one never interrupted still completes.
         delay = float(d.get('slow') or (2000 if automatic else 40)) / 1000.0
@@ -263,14 +295,12 @@ class AppServer:
         soak_mark(self.state, d, 'first_text')
         if not d.get('reply_empty'):
             self.note('item/agentMessage/delta', {'turnId': tid, 'itemId': 'draft', 'delta': working(d)})
-        final = False
-        while hold or time.monotonic() - start < delay:
+        while (hold and time.monotonic() < ends) or time.monotonic() - start < delay:
             msg = self.get(0.02)
             if msg is None:
                 continue
             if msg == 'EOF':
-                final = True
-                break
+                self.interrupted(turn)
             m = msg.get('method')
             p = msg.get('params') or {}
             if self.goal_control(msg):
@@ -318,13 +348,11 @@ class AppServer:
                 self.item(turn, {'type': 'commandExecution', 'id': str(uuid.uuid4()), 'command': 'true', 'status': 'completed'})
             cont = f'Continuing goal: {objective}' if self.thread.get('repeat') else f'Continuing goal: {objective} (step {n})'
             if self.thread.get('finish_after') and n >= self.thread['finish_after']:
-                controller(self.mcp, {'goal_clear': True}, text)
+                controller(self.mcp, {'goal_clear': True}, text, self.refuses)
         for part in compose(text, d, consulted, steered, hook, earlier, cont, self.native.record['history']):
             self.note('item/agentMessage/delta', {'turnId': tid, 'itemId': 'm', 'delta': part})
             self.item(turn, {'type': 'agentMessage', 'id': str(uuid.uuid4()), 'text': part, 'phase': 'final_answer'})
         self.finish(turn, 'completed')
-        if final:
-            sys.exit(0)
         if d.get('native_goal_active') and self.thread.get('goal'):
             # The model resumes its own goal behind the client's back.
             self.thread['goal']['status'] = 'active'
@@ -343,7 +371,7 @@ class AppServer:
                     sys.exit(0)
                 if msg is not None and not self.goal_control(msg):
                     self.deferred.append(msg)
-        self.note('thread/status/changed', {'status': {'type': 'idle'}})
+            self.note('thread/status/changed', {'status': {'type': 'idle'}})
         # Requests that arrived with the turn's end (the client pausing the
         # goal) are seen before the runner decides.
         # (With native_goal_active the runner races the client: it starts at once.)

@@ -35,7 +35,14 @@ cannot act out.
    mirrored into the thread's native goal held `paused`, so Codex's own
    goal runner never starts a turn; the thread going idle after a turn is
    the point where the adapter asks the core, and a granted continuation is
-   started with `turn/start`. A native turn nobody started is interrupted
+   started with `turn/start`. Codex 0.177.4 and 0.178.0 report that idle
+   status before the turn's own end; the adapter asks once, after the end,
+   whichever comes first. They interrupt a running turn when their input
+   closes, so a worker whose core left keeps it open for the closing grace;
+   a turn longer than that grace is interrupted and stays for the human to
+   resolve. They refuse an MCP tool that would need an approval under
+   `never`, so the controller tools carry annotations saying they touch only
+   the core's own records (#1633). A native turn nobody started is interrupted
    at once and the goal paused again; the model completing or replacing its
    goal natively becomes the session's controller call.
 3. **Claude, one adapter, two modes.** `sdk` drives Claude Code over

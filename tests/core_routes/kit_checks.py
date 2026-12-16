@@ -25,6 +25,8 @@ K7  Codex accepts a steer after it reported the turn's end: that end is the
     turn's outcome, once, whatever the order of the answers and of the idle
     status, and the goal is asked about after it.
 K8  Codex's answer to an earlier turn/start, late, does not touch the next turn.
+K15 A thread still held by the app-server of a worker that died is waited for
+    (Codex: "already has an active writer"); any other refusal fails the open.
 
 usage: kit_checks.py TARGET_DIR
 """
@@ -415,6 +417,24 @@ def k8():
     codex_turns(body)
 
 
+def k15():
+    def body(w, state, ws, native):
+        for r in turn('t1', 'One'):
+            w.send(r)
+        assert w.wait('outcome', 10), 'no outcome'
+        w.close()
+        held = pathlib.Path(state) / 'writer-held'
+        held.write_text('3')
+        again = Worker('codex', str(state), 'codex')
+        try:
+            again.send(open_req(str(ws), native))
+            got = again.wait('opened', 10)
+            assert got and held.read_text() == '0', f'{got}, {held.read_text()} refusals left'
+        finally:
+            again.close()
+    codex_turns(body)
+
+
 def main():
     failed = []
     for name, fn in [('K1 a second worker waits for the owner before taking its hooks', k1),
@@ -426,7 +446,8 @@ def main():
                      ('K6 one of two identical corrections reached Codex: only that one is credited', k6),
                      ('K6 after a restart one native entry does not confirm the prompt and its twin', k6_restart),
                      ('K7 a steer accepted after the native end keeps the one outcome', k7),
-                     ('K8 a late answer to an earlier start leaves the next turn alone', k8)]:
+                     ('K8 a late answer to an earlier start leaves the next turn alone', k8),
+                     ('K15 a thread its last app-server still holds is waited for', k15)]:
         try:
             fn()
             print('PASS', name, flush=True)
