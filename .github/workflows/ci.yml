@@ -262,7 +262,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
       - name: Qualify foreground harness worker contracts
         run: |
-          node --test adapters/acp/*.test.mjs adapters/claude/*.test.mjs adapters/muse/*.test.mjs
+          node --test adapters/acp/*.test.mjs adapters/claude/*.test.mjs adapters/claude-contract/*.test.mjs adapters/muse/*.test.mjs
           python3 -B adapters/antigravity/provider_gate_test.py
           python3 -B adapters/claude/code-mode-worker-test.py
           python3 -B scripts/harness_identity_appendix.py static
@@ -928,6 +928,16 @@ jobs:
         run: command -v tmux || (sudo apt-get update && sudo apt-get install -y tmux)
       - name: Conformance suite on every production adapter route (A.4, R4, M3 gate)
         run: python3 -B tests/core_routes/conformance.py target/debug --jobs 1 --json conformance-routes.json
+      - name: Claude's stream-JSON profiles, Stop, evidence, turn ends, permissions and process ownership (#1674)
+        run: python3 -B tests/core_routes/claude_checks.py target/debug
+      - name: The same, the conformance suite and the bridge tests on the pinned official Agent SDK (no model, the Claude fixture)
+        run: |
+          npm ci --prefix tests/native_fixtures/agent-sdk --ignore-scripts --omit=optional --omit=peer --no-audit --no-fund
+          export CLAUDE_AGENT_SDK_MODULE="$PWD/tests/native_fixtures/agent-sdk/node_modules/@anthropic-ai/claude-agent-sdk/sdk.mjs"
+          node --test adapters/claude-contract/*.test.mjs
+          python3 -B tests/core_routes/claude_checks.py target/debug claude-agent-sdk
+          python3 -B tests/core_routes/conformance.py target/debug claude-agent-sdk
+          python3 -B tests/core_routes/journeys.py target/debug claude-agent-sdk codex
       - name: M3 journeys, J4 Claude and Codex both ways, J8-J15 per route (M3 gate)
         run: python3 -B tests/core_routes/journeys.py target/debug
       - name: The same M3 journeys with the engine flag set to the new engine on every entry point (M4 gate; J6, J8-J15 per route, console writer evidence)

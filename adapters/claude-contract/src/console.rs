@@ -283,7 +283,7 @@ impl Console {
             .native
             .clone()
             .or_else(|| req.fresh.clone())
-            .unwrap_or_else(crate::new_session_id);
+            .unwrap_or_else(crate::new_id);
         self.tmux = kit.args.option("tmux").unwrap_or("tmux").into();
         self.socket = bridge::socket_path(&kit.args.state_dir, &format!("tmux:{native}"));
         let hook = |event: &str| {
