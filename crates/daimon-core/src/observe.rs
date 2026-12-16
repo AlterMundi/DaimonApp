@@ -9,8 +9,8 @@ use serde::Serialize;
 use crate::engine::Core;
 use crate::ids::{ConversationId, OriginalId, SessionId, TurnId};
 use crate::model::{
-    Attempt, Author, Consultation, Delivery, DeliveryKind, Goal, Hold, InputKind, Obligation,
-    Phase, Receipts, SessionState, Surface, TurnKind, TurnResult, TurnState,
+    Attempt, Author, Consultation, Delivery, DeliveryKind, Goal, Hold, InputKind, LoopPause,
+    Obligation, Phase, Receipts, SessionState, Surface, TurnKind, TurnResult, TurnState,
 };
 
 /// Everything observable about the core's state.
@@ -62,6 +62,9 @@ pub struct ConversationView {
     pub identity: Option<String>,
     /// Another writer may have written between turns.
     pub external_writes: bool,
+    /// Paused by the loop brake, with its reason, until a human message or
+    /// a new external result (#1636).
+    pub loop_paused: Option<LoopPause>,
 }
 
 /// One original.
@@ -232,6 +235,7 @@ impl Core {
                     native_session: session.and_then(|s| s.native_session.clone()),
                     identity: session.and_then(|s| s.identity.clone()),
                     external_writes: session.is_some_and(|s| s.external_writes),
+                    loop_paused: c.automatic.paused.clone(),
                 }
             })
             .collect();

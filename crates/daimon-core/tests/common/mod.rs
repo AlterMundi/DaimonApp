@@ -343,6 +343,7 @@ impl Sim {
             AdapterEvent::Outcome {
                 turn: turn.clone(),
                 result,
+                ran_tool: None,
             },
         );
     }

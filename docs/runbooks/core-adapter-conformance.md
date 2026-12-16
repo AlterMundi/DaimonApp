@@ -43,6 +43,7 @@ declares them; the others are reported as skipped:
 | `controller_outside_turn` | `controller_tools` | F6; arbiter scope |
 | `stale_capability_after_select_harness` | `controller_tools` | A.3 Controller |
 | `goal_continues_while_progressing` | native goal | M3-1: distinct answers continue (5 continuations); only the session's explicit decision completes the goal |
+| `goal_first_empty_continuation_is_not_a_repetition` | native goal | #1636: a first continuation that says nothing repeats no answer; the second one brakes |
 | `goal_brakes_on_repetition_and_stays_open` | native goal | M3-1: two equal continuation answers brake the revision; the goal stays active with the brake and its reason recorded |
 | `hold_suppresses_continuation` | native goal | A.3 Hold |
 | `stale_or_paused_goal_never_continues` | native goal | B4 |

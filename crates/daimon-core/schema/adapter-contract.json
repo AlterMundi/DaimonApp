@@ -242,6 +242,13 @@
               "const": "outcome",
               "type": "string"
             },
+            "ran_tool": {
+              "description": "Whether a tool ran in the turn, when the adapter can tell (1.4,\n#1636). Absent means unknown, never \"no\".",
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
             "result": {
               "$ref": "#/$defs/TurnResult",
               "description": "Result."
@@ -730,7 +737,7 @@
         },
         {
           "const": "braked",
-          "description": "The adapter's brake stopped this revision (1.2).",
+          "description": "The loop brake, the adapter's or the core's, paused the conversation\nuntil a human message or a new external result (1.2, #1636).",
           "type": "string"
         }
       ]
@@ -844,7 +851,7 @@
       "oneOf": [
         {
           "const": "stale_capability",
-          "description": "The capability belongs to an older session revision.",
+          "description": "The capability belongs to an older session revision, or the call\nnames a turn of the session that already ended.",
           "type": "string"
         },
         {
@@ -870,6 +877,11 @@
         {
           "const": "chain_revoked",
           "description": "The turn delivers a chain's result whose human authority ended: the\nhuman stopped the conversation after the chain began, or the goal\nthat authorized it was withdrawn or changed (#1634).",
+          "type": "string"
+        },
+        {
+          "const": "paused",
+          "description": "The human stopped the conversation, the loop brake paused it, or its\ngoal is paused: a human message or decision comes first (1.4, #1636).",
           "type": "string"
         }
       ]

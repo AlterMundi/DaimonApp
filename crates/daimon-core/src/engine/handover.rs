@@ -27,7 +27,8 @@ use crate::error::CoreError;
 use crate::events::EventKind;
 use crate::ids::{ConsultationId, ConversationId, HoldId, OriginalId, Timestamp};
 use crate::model::{
-    Author, Consultation, ConsultationState, DeliveryState, Hold, HoldScope, Phase, SessionState,
+    Author, Consultation, ConsultationState, Delivery, DeliveryState, Hold, HoldScope, Phase,
+    SessionState,
 };
 
 use super::Core;
@@ -360,13 +361,11 @@ impl Core {
             .values()
             .any(|o| &o.conversation == conversation && matches!(o.phase, Phase::Submitting));
         let delivering = self.state.deliveries.values().any(|d| {
-            d.destination.conversation == conversation.0
-                || self
-                    .state
-                    .originals
-                    .get(d.covers.first().unwrap_or(&OriginalId::new("")))
-                    .is_some_and(|o| &o.conversation == conversation)
-        } && matches!(d.state, DeliveryState::Pending | DeliveryState::Sending { .. }));
+            matches!(
+                d.state,
+                DeliveryState::Pending | DeliveryState::Sending { .. }
+            ) && self.delivers_for(d, conversation)
+        });
         let worker = self
             .state
             .conversations
@@ -478,6 +477,24 @@ impl Core {
         })
     }
 
+    /// Whether a delivery belongs to the conversation: rest waits for it and
+    /// the export takes it. A notice, or a continuation's answer, covers no
+    /// original.
+    fn delivers_for(&self, d: &Delivery, conversation: &ConversationId) -> bool {
+        d.conversation.as_ref() == Some(conversation)
+            || d.destination.conversation == conversation.0
+            || d.turn
+                .as_ref()
+                .and_then(|t| self.state.turns.get(t))
+                .is_some_and(|t| &t.conversation == conversation)
+            || d.covers.iter().any(|o| {
+                self.state
+                    .originals
+                    .get(o)
+                    .is_some_and(|o| &o.conversation == conversation)
+            })
+    }
+
     fn conversation_docs(
         &self,
         conversation: &ConversationId,
@@ -519,14 +536,12 @@ impl Core {
         {
             put("turn", &t.id.0, serde_json::to_value(t)?);
         }
-        for d in self.state.deliveries.values().filter(|d| {
-            d.covers.iter().any(|o| {
-                self.state
-                    .originals
-                    .get(o)
-                    .is_some_and(|o| &o.conversation == conversation)
-            }) || d.destination.conversation == conversation.0
-        }) {
+        for d in self
+            .state
+            .deliveries
+            .values()
+            .filter(|d| self.delivers_for(d, conversation))
+        {
             put("delivery", &d.id.0, serde_json::to_value(d)?);
         }
         for c in self

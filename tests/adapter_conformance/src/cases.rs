@@ -143,6 +143,16 @@ pub fn all_cases() -> Vec<Case> {
             run: goal_brakes,
         },
         Case {
+            name: "goal_first_empty_continuation_is_not_a_repetition",
+            needs: native_goal,
+            run: goal_empty,
+        },
+        Case {
+            name: "goal_pauses_when_idle_not_while_it_works",
+            needs: native_goal,
+            run: goal_idle,
+        },
+        Case {
             name: "hold_suppresses_continuation",
             needs: native_goal,
             run: hold_suppresses_continuation,
@@ -848,8 +858,42 @@ fn goal_continues(a: &AdapterSpec, p: &str, c: &Capabilities) -> Outcome {
     Ok(())
 }
 
+/// The adapter says whether a tool ran (#1636): a goal whose continuations
+/// run one goes on, even with the same answer each time, and one whose
+/// continuations only talk is paused after five.
+fn goal_idle(a: &AdapterSpec, p: &str, c: &Capabilities) -> Outcome {
+    let mut x = ctx(a, p, c)?;
+    x.say(
+        "c1",
+        "Start a goal [fixture:goal=Watch the build,repeat_continuations,tool_steps,finish_after=8]",
+    )?;
+    x.wait("working goal completed", Duration::from_secs(20), |o| {
+        o.goals.iter().any(|g| g.status == GoalStatus::Complete)
+    })?;
+    let o = x.obs();
+    let n = continuation_turns(&o, "c1");
+    ensure!(n >= 8, "{n} continuations: work was braked");
+    ensure!(
+        o.conversations.iter().all(|v| v.loop_paused.is_none()),
+        "a working goal was paused"
+    );
+
+    let mut x = ctx(a, p, c)?;
+    x.say("c1", "Start a goal [fixture:goal=Think about it]")?;
+    x.wait("idle goal paused", Duration::from_secs(20), |o| {
+        o.conversations.iter().any(|v| v.loop_paused.is_some())
+    })?;
+    let n = continuation_turns(&x.obs(), "c1");
+    ensure!(
+        n == 5,
+        "{n} idle continuations before the pause (expected 5)"
+    );
+    Ok(())
+}
+
 /// The same answer twice without progress: the adapter's brake stops asking
-/// for this revision and says why; the goal stays as it was, not complete.
+/// for this revision and says why; the goal stays as it was, not complete,
+/// and goes on after a human message.
 fn goal_brakes(a: &AdapterSpec, p: &str, c: &Capabilities) -> Outcome {
     let mut x = ctx(a, p, c)?;
     let id = x.say(
@@ -886,6 +930,45 @@ fn goal_brakes(a: &AdapterSpec, p: &str, c: &Capabilities) -> Outcome {
     ensure!(
         continuation_turns(&o, "c1") == n,
         "continued after the brake"
+    );
+    ensure!(
+        o.conversations.iter().any(|v| v.loop_paused.is_some()),
+        "the pause is not recorded on the conversation"
+    );
+    // A human message lifts the pause (#1636): the goal goes on by itself.
+    x.say("c1", "Go on")?;
+    x.wait("goal continues", Duration::from_secs(10), |o| {
+        continuation_turns(o, "c1") > n
+    })?;
+    Ok(())
+}
+
+/// A first continuation that says nothing repeats no answer: the brake on
+/// repetition needs the second one (#1636).
+fn goal_empty(a: &AdapterSpec, p: &str, c: &Capabilities) -> Outcome {
+    let mut x = ctx(a, p, c)?;
+    let id = x.say("c1", "Hello")?;
+    x.wait_outcome(&id, "settled")?;
+    x.core()
+        .set_goal(
+            Timestamp::now(),
+            &ConversationId::new("c1"),
+            "Say nothing [fixture:reply_empty]".into(),
+            Author::Human {
+                id: HumanId::new(HUMAN),
+            },
+        )
+        .map_err(|e| e.to_string())?;
+    x.apply();
+    let id = x.say("c1", "Go on")?;
+    x.wait_outcome(&id, "settled")?;
+    x.wait("brake recorded", Duration::from_secs(10), |o| {
+        o.goals.iter().any(|g| g.braked.is_some())
+    })?;
+    let n = continuation_turns(&x.obs(), "c1");
+    ensure!(
+        n == 2,
+        "{n} continuations before the brake (expected two empty answers)"
     );
     Ok(())
 }

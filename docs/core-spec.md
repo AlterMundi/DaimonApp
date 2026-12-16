@@ -261,7 +261,7 @@ supersede the first reading below. In summary:
 | G27 Integrator stream | **rebuild** as a consumer of the core event outbox; drop the table |
 | G28 Team board | **drop** |
 | G29 Merge | **drop** |
-| G30 Repetition guard in Gateway | **drop** from Gateway; the brake stays in the adapter |
+| G30 Repetition guard in Gateway | **drop** from Gateway; repetition is braked in the adapter, the bound on automatic turns in the core (A.3, #1636) |
 | G31 Failure supervision (failure storms, circuits, silence) | **rebuild** as an alert producer module fed by Result events |
 | G32 Artifacts and publications | **keep** as a module; audience becomes a per-audience projection |
 | G33 Instance lease (one writer per store) | **rebuild** as one writer per native session plus Hold |
@@ -670,8 +670,41 @@ schedules work for it. **Before every native continuation** the adapter asks
 the core, and continues only if the goal revision is the current one, no
 pause is set and no human original is pending; a pending human original goes
 first. A human pause is durable: it survives restart and the expiry of any
-operational lease. The brake on repetition or spend without progress stays
-in the adapter, which sees those facts.
+operational lease. *Loop brake* (#1636): no conversation runs on by itself
+without end, whatever its harness. The core counts, per conversation, the
+turns nobody outside asked for since the last outside input: goal
+continuations, and rounds of consultations opened by a continuation or by the
+turn that answers a return (the only loop of a harness without a native
+goal). Progress is judged by work: the adapter says with each `outcome`
+whether a tool ran (`ran_tool`, optional; absent is unknown, never "no").
+`idle_limit` (5) continuations in a row that ran no tool pause the
+conversation, and one that ran a tool ends the streak. The rest are backstops:
+`human_goal_limit` (500) continuations of a goal a human set, who leaves it
+working on purpose, and `automatic_limit` (50) continuations of goals the
+session set itself, or rounds of consultations. At any of them the
+conversation pauses: the reason is stored on it (`automatic.paused`) and on its active goal
+(`braked`), and told once at its home; continuations are refused `braked`, a
+return waits in the queue (served or steered only once the pause is lifted),
+the goal keeps its status and nothing is dropped. With no human message yet
+there is no home: the notice is kept and told at the first one. A
+human message, a human's decision on the goal or a module's event starts the
+count again and lifts the pause; a consultation's return does so for
+continuations unless it repeats the previous return, and never for the rounds.
+A round is charged to the turn that runs, once, whatever turn the call names;
+a consultation opened while none runs is a round of its own, refused
+`paused` once a bound is spent. The outcome of a continuation that began
+before the count started again (a correction reached it) is not counted. A
+session neither replaces nor clears a paused goal (`paused`): the human
+resumes it first. In a stopped or stopping conversation it neither consults
+nor changes the goal at all (`paused`). The limits of the turn that runs (an
+arbiter's) hold for every call of its session; its authority only for a call
+that names it, and one that names an ended turn is refused
+`stale_capability`. Time is not counted, so a wait that runs no turn is never
+cut. A turn that waits inside is another matter: its deadline
+(`turn_deadline_ms`, 10 minutes) is independent of the brake, so a long wait
+ends its turn and is woken by an event. The adapter,
+which sees the answers, may brake earlier on repetition with no tool run
+(`continuation_braked`): it is the same pause, lifted the same way.
 *Hold*: a renewable lease on one session or conversation with owner, reason
 and orphan recovery; it never retires standing records. *Controller*: a
 per-session capability valid outside turns, refused after the session's

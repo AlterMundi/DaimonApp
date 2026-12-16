@@ -370,6 +370,8 @@ pub fn old_to_core(m1: &Value, target: &Target) -> Result<ConversationBundle, Br
             revision: 1,
             stop: None,
             reachable: Vec::new(),
+            automatic: daimon_core::model::Automatic::default(),
+            untold_pause: None,
             arbiter: false,
         },
     )?;
@@ -1443,6 +1445,7 @@ fn carry_more(
                 u32::try_from(part.get("part").and_then(Value::as_i64).unwrap_or(0)).unwrap_or(0);
             let d = Delivery {
                 id: DeliveryId::new(format!("d-pub{pid}-{n}")),
+                conversation: None,
                 turn: None,
                 covers: covers(p.get("local_turn")),
                 destination: ReturnAddress {
@@ -1491,6 +1494,7 @@ fn carry_more(
             let state = if message.is_some() { "sent" } else { phase };
             let x = Delivery {
                 id: DeliveryId::new(format!("d-int-{did}-{n}")),
+                conversation: None,
                 turn: None,
                 covers: Vec::new(),
                 destination: ReturnAddress {

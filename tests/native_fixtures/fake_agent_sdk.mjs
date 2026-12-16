@@ -5,7 +5,8 @@
 // every other message. It follows what the real SDK (0.3.332) does where
 // the bridge depends on it:
 //
-// - arguments are `--key=value`;
+// - arguments are `--key=value`, and the appended system prompt goes with
+//   initialize instead;
 // - the executable starts through `spawnClaudeCodeProcess`, when given;
 // - with hooks, the executable's input stays open after the prompt stream
 //   ended, until the running turn gave its result;
@@ -27,7 +28,6 @@ function cliArgs(o) {
   if (o.model) a.push(`--model=${o.model}`);
   if (o.effort) a.push(`--effort=${o.effort}`);
   if (o.canUseTool) a.push('--permission-prompt-tool=stdio');
-  if (o.systemPrompt?.append) a.push(`--append-system-prompt=${o.systemPrompt.append}`);
   if (o.mcpServers) a.push(`--mcp-config=${JSON.stringify({ mcpServers: o.mcpServers })}`);
   if (o.strictMcpConfig) a.push('--strict-mcp-config');
   if (o.permissionMode) a.push(`--permission-mode=${o.permissionMode}`);
@@ -58,7 +58,8 @@ export function query({ prompt, options }) {
     waiting.set(id, { resolve, reject });
     send({ type: 'control_request', request_id: id, request });
   });
-  const init = control({ subtype: 'initialize', hooks: registered });
+  const init = control({ subtype: 'initialize', hooks: registered,
+    ...(options.systemPrompt?.append ? { appendSystemPrompt: options.systemPrompt.append } : {}) });
   let failure = null;
   init.catch((e) => { failure = e; });
 
