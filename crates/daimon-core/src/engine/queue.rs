@@ -303,6 +303,8 @@ impl Core {
             .filter(|t| recovering.contains(&t.id) && t.interrupt_requested.is_some())
             .map(|t| t.id.clone())
             .collect();
+        // One that cannot be read now is tried again for the first file.
+        let _ = self.hold_workspace(&conv.workspace, true);
         self.send(
             &session.id,
             Request::Open {
@@ -312,7 +314,10 @@ impl Core {
                 identity: format!("{}@{}", conv.embodiment.being, conv.embodiment.embodiment),
                 native_session: session.native_session.clone(),
                 seed: session.seed.clone(),
-                config: Box::new(self.config.adapter.clone()),
+                config: Box::new(crate::contract::AdapterConfig {
+                    outputs: self.outputs(&session.id),
+                    ..self.config.adapter.clone()
+                }),
                 recovering,
             },
         );
@@ -476,6 +481,7 @@ impl Core {
             progress: Vec::new(),
             consultations: Vec::new(),
             stopped_early: None,
+            refused: Vec::new(),
         });
         self.emit(EventKind::TurnStarted {
             turn: turn_id.clone(),
@@ -650,6 +656,7 @@ impl Core {
             parts: 1,
             kind: DeliveryKind::Notice,
             text,
+            file: None,
             state: if internal {
                 DeliveryState::Published {
                     message: None,

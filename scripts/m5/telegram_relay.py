@@ -5,7 +5,7 @@ The test entry (the new core's host) speaks plain HTTP only. This relay listens
 on loopback, adds the bot token read from a file (it never appears in a
 command line or in the core's configuration) and forwards only the writes the
 entry makes (messages and drafts, never reactions), only to the one test
-conversation:
+conversation. A file goes as multipart/form-data, with the same filter:
 
   telegram_relay.py --token-file FILE --listen 127.0.0.1:PORT --chat CHAT --thread THREAD
 
@@ -13,6 +13,8 @@ The entry's Bot API base is then http://127.0.0.1:PORT/bot (no token).
 getUpdates is refused: the old engine's TeleDaimon stays the only poller.
 """
 import argparse
+import email
+import email.policy
 import json
 import sys
 import time
@@ -23,6 +25,28 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 # No reactions (M5 review r1): a reaction carries no topic, so the per-topic
 # filter below could not keep it inside the test topic.
 ALLOWED = {'sendMessage', 'sendMessageDraft'}
+# The methods that upload a file, and the field that carries it.
+UPLOADS = {'sendPhoto': 'photo', 'sendDocument': 'document'}
+# The largest file a bot may send (50 MB), with its form around it.
+MAX_BODY = 51_000_000
+
+
+def form(content_type, body):
+    """The fields of an upload: texts, and (file name, size) for a file.
+    Raises ValueError when it is not a form that names each field once."""
+    head = f'Content-Type: {content_type}\r\n\r\n'.encode('latin-1')
+    message = email.message_from_bytes(head + body, policy=email.policy.HTTP)
+    if not message.is_multipart():
+        raise ValueError('not a form')
+    fields = {}
+    for part in message.iter_parts():
+        name = part.get_param('name', header='content-disposition')
+        if not name or name in fields:
+            raise ValueError('a field without a name, or twice')
+        data = part.get_payload(decode=True)
+        file_name = part.get_filename()
+        fields[name] = data.decode() if file_name is None else (file_name, len(data))
+    return fields
 
 
 def main():
@@ -32,6 +56,7 @@ def main():
     p.add_argument('--chat', type=int, required=True)
     p.add_argument('--thread', type=int, required=True)
     p.add_argument('--log', default=None)
+    p.add_argument('--api', default='https://api.telegram.org', help='another Bot API (tests)')
     a = p.parse_args()
     token = open(a.token_file).read().strip()
     host, port = a.listen.rsplit(':', 1)
@@ -60,21 +85,35 @@ def main():
 
         def do_POST(self):
             method = self.path.rsplit('/', 1)[-1]
-            body = self.rfile.read(int(self.headers.get('Content-Length') or 0))
+            length = int(self.headers.get('Content-Length') or 0)
+            if length > MAX_BODY:
+                note({'refused': method, 'reason': 'too large'})
+                self.close_connection = True
+                return self.reply(413, {'ok': False, 'description': 'relay: too large'})
+            body = self.rfile.read(length)
+            content_type, field = 'application/json', UPLOADS.get(method)
             try:
-                payload = json.loads(body or b'{}')
-            except ValueError:
-                return self.reply(400, {'ok': False, 'description': 'relay: bad json'})
-            if method not in ALLOWED or not self.path.startswith('/bot/'):
+                if field:
+                    content_type = self.headers.get('Content-Type') or ''
+                    payload = form(content_type, body)
+                    for name in ('chat_id', 'message_thread_id'):
+                        payload[name] = int(payload.get(name, ''))
+                    if not isinstance(payload.get(field), tuple):
+                        raise ValueError('no file')
+                else:
+                    payload = json.loads(body or b'{}')
+            except (TypeError, ValueError):
+                return self.reply(400, {'ok': False, 'description': 'relay: bad request'})
+            if method not in ALLOWED | set(UPLOADS) or not self.path.startswith('/bot/'):
                 note({'refused': method})
                 return self.reply(403, {'ok': False, 'description': f'relay: {method} not allowed'})
             if payload.get('chat_id') != a.chat or payload.get('message_thread_id') != a.thread:
                 note({'refused': method, 'reason': 'not the test conversation'})
                 return self.reply(403, {'ok': False, 'description': 'relay: not the test conversation'})
-            req = urllib.request.Request(f'https://api.telegram.org/bot{token}/{method}', data=body,
-                                         headers={'Content-Type': 'application/json'}, method='POST')
+            req = urllib.request.Request(f'{a.api}/bot{token}/{method}', data=body,
+                                         headers={'Content-Type': content_type}, method='POST')
             try:
-                with urllib.request.urlopen(req, timeout=20) as r:
+                with urllib.request.urlopen(req, timeout=120 if field else 20) as r:
                     code, out = r.status, r.read()
             except urllib.error.HTTPError as e:
                 code, out = e.code, e.read()

@@ -451,7 +451,7 @@ fn late_text_of_a_goal_continuation_goes_where_it_answers() {
         if answer {
             s.complete(&sid, &turn, "left it running");
         } else {
-            s.outcome(&sid, &turn, TurnResult::Completed { parts: Vec::new() });
+            s.outcome(&sid, &turn, TurnResult::completed(Vec::new()));
         }
         if moved {
             s.say_as(

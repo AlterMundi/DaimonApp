@@ -1,5 +1,5 @@
 //! A minimal HTTP/1.1 client and server over `std::net` (one request per
-//! connection, JSON bodies): the loopback Bot API relay and the status port.
+//! connection): the loopback Bot API relay and the status port.
 //! The same code as the test entry's; the two binaries share no library.
 
 use std::io::{BufRead, BufReader, Read, Write};
@@ -28,12 +28,8 @@ fn split_url(url: &str) -> Option<(String, String)> {
     Some((host.to_string(), format!("/{path}")))
 }
 
-/// POSTs a JSON body.
-pub fn post(url: &str, body: &str, timeout: Duration) -> Sent {
-    request("POST", url, body, timeout)
-}
-
-fn request(method: &str, url: &str, body: &str, timeout: Duration) -> Sent {
+/// POSTs a body of this content type.
+pub fn post(url: &str, content_type: &str, body: &[u8], timeout: Duration) -> Sent {
     let Some((host, path)) = split_url(url) else {
         return Sent::Refused;
     };
@@ -46,12 +42,12 @@ fn request(method: &str, url: &str, body: &str, timeout: Duration) -> Sent {
     let _ = stream.set_read_timeout(Some(timeout));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
     let head = format!(
-        "{method} {path} HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "POST {path} HTTP/1.1\r\nHost: {host}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
     );
     if stream
         .write_all(head.as_bytes())
-        .and_then(|()| stream.write_all(body.as_bytes()))
+        .and_then(|()| stream.write_all(body))
         .is_err()
     {
         return Sent::Unacknowledged;

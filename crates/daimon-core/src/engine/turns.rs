@@ -15,7 +15,7 @@ use crate::model::{
     AttemptState, AttemptVia, Audience, Author, ConsultationState, Delivery, DeliveryKind,
     DeliveryState, EarlyStop, Evidence, EvidenceKind, FenceReason, InputKind, InterruptCause,
     InterruptReason, ObligationState, Original, Phase, Receipts, RefusalReason, ResultPart,
-    ReturnAddress, SessionState, Spend, Surface, Turn, TurnResult, TurnState,
+    ReturnAddress, SessionState, Spend, Surface, Turn, TurnFile, TurnResult, TurnState,
 };
 
 /// What a return appends to the consulted answer: the human's corrections
@@ -403,8 +403,7 @@ impl Core {
         }
         let late = !turn.is_live() || turn.state == TurnState::Recovering;
         match (a.state, ack) {
-            (AttemptState::Incorporated | AttemptState::NotSent, _)
-            | (AttemptState::Unknown, SteerAck::Declined) => return,
+            (AttemptState::Incorporated | AttemptState::NotSent, _) => return,
             (_, SteerAck::Incorporated) => {
                 a.state = AttemptState::Incorporated;
                 a.evidence.push(Evidence {
@@ -427,9 +426,12 @@ impl Core {
         let via = a.via;
         let state = a.state;
         let oid = a.original.clone();
+        let current = self.current(&a);
         self.put_attempt(a);
-        if !turn.is_live()
-            && !self.has_open(&turn.id)
+        if !current {
+            return;
+        }
+        if self.open_attempts(sid).is_empty()
             && let Some(link) = self.links.get_mut(sid)
         {
             link.steers_due = None;
@@ -438,9 +440,7 @@ impl Core {
             return;
         };
         if state == AttemptState::NotSent {
-            if o.phase == Phase::Submitting {
-                self.force_phase(&oid, Phase::Queued);
-            }
+            self.force_phase(&oid, Phase::Queued);
             return;
         }
         // Incorporated.
@@ -460,10 +460,8 @@ impl Core {
         // Late: the turn already ended (or is being recovered).
         if let TurnState::Finished { result, .. } = &turn.state {
             match result {
-                TurnResult::Completed { parts } => {
-                    let parts = parts.clone();
-                    self.force_phase(&oid, Phase::Accepted);
-                    self.answer_late(&turn.id, &oid, &parts);
+                TurnResult::Completed { parts, files } => {
+                    self.answer_late(&turn.id, &oid, parts, files);
                 }
                 TurnResult::Interrupted { .. } if asked_to_stop(&turn) => {
                     self.force_phase(&oid, Phase::Interrupted);
@@ -545,6 +543,9 @@ impl Core {
         ) {
             turn.stopped_early.clone_from(&past_deadline);
         }
+        if let TurnResult::Completed { files, .. } = &result {
+            turn.refused = self.take_files(&turn, files);
+        }
         turn.state = TurnState::Finished {
             result,
             at: self.now,
@@ -606,9 +607,8 @@ impl Core {
             self.put_attempt(a);
         }
         match result {
-            TurnResult::Completed { parts } => {
-                let parts = parts.clone();
-                self.answer(&turn, &parts);
+            TurnResult::Completed { parts, files } => {
+                self.answer(&turn, parts, files);
             }
             TurnResult::RefusedBeforeWork { reason, reset } => {
                 // Taken by the harness, whatever the refusal says.
@@ -753,7 +753,7 @@ impl Core {
         }
     }
 
-    fn release_obligation(&mut self, oid: &OriginalId) {
+    pub(crate) fn release_obligation(&mut self, oid: &OriginalId) {
         if let Ok(mut o) = self.original(oid) {
             if let Some(ob) = o.obligation.as_mut() {
                 if ob.state == ObligationState::Open {
@@ -881,7 +881,7 @@ impl Core {
     /// Addresses a completed result from the originals it covers (F14):
     /// each covered original's answer goes to its own surface, each audience
     /// sees only its part, a consultation request returns to its owner.
-    fn answer(&mut self, turn: &Turn, parts: &[ResultPart]) {
+    fn answer(&mut self, turn: &Turn, parts: &[ResultPart], files: &[TurnFile]) {
         let returns_covered: Vec<ConsultationId> = turn
             .originals
             .iter()
@@ -905,7 +905,8 @@ impl Core {
                     .get(cid)
                     .is_some_and(|c| &c.request == oid);
                 if request {
-                    self.consultation_return(cid, parts, turn.stopped_early.clone());
+                    let parts = self.naming_files(turn, parts, files);
+                    self.consultation_return(cid, &parts, turn.stopped_early.clone());
                     self.answered(oid, &turn.id);
                     continue;
                 }
@@ -923,9 +924,10 @@ impl Core {
                         if !returns_covered.contains(consultation)
                 )
             });
-            if !awaiting && !parts.iter().any(|p| authorized(p, &o.audience)) {
+            if !awaiting && !self.has_for(turn, parts, files, &o) {
                 // Nothing in this result may be shown to this original's
                 // audience: its obligation stays open and visible.
+                self.deliver_files(turn, files, &[], &o.return_address, &o.audience);
                 self.unanswered(&o, &turn.id);
                 if target != *oid {
                     if let Ok(h) = self.original(&target) {
@@ -992,16 +994,23 @@ impl Core {
                 .get(&(surface, conversation.clone(), audience.clone(), progress))
                 .cloned()
                 .flatten();
-            let visible: Vec<&ResultPart> =
-                parts.iter().filter(|p| authorized(p, &audience)).collect();
-            self.deliver_parts(
+            let named = (surface == Surface::Internal && !files.is_empty())
+                .then(|| self.naming_files(turn, parts, files));
+            let visible: Vec<&ResultPart> = named
+                .as_deref()
+                .unwrap_or(parts)
+                .iter()
+                .filter(|p| authorized(p, &audience))
+                .collect();
+            let to = ReturnAddress {
+                surface,
+                conversation: conversation.clone(),
+                message,
+            };
+            let published = self.deliver_parts(
                 Some(&turn.id),
                 &covers,
-                &ReturnAddress {
-                    surface,
-                    conversation: conversation.clone(),
-                    message,
-                },
+                &to,
                 &audience,
                 if progress {
                     DeliveryKind::Progress
@@ -1010,7 +1019,14 @@ impl Core {
                 },
                 &visible,
             );
+            // A file sent with an interim text answers nothing yet.
+            let covers = if progress { &[] } else { &covers[..] };
+            self.deliver_files(turn, files, covers, &to, &audience);
+            for oid in covers.iter().filter(|_| published) {
+                self.publication_receipt(oid);
+            }
         }
+        self.tell_unaddressed(turn, files);
     }
 
     /// The deliveries of one answer to one destination: its visible parts in
@@ -1020,7 +1036,9 @@ impl Core {
     /// with the result, before anything is posted: each part gets its own
     /// receipt, and the originals they cover are settled only once every
     /// part is published (`publication_receipt`). A part delivered while the
-    /// turn ran takes its place in the answer and is not sent again (#1687).
+    /// turn ran takes its place in the answer and is not sent again (#1687);
+    /// true when one did: the whole answer may be published already, which the
+    /// caller settles when every delivery of it exists.
     pub(crate) fn deliver_parts(
         &mut self,
         turn: Option<&TurnId>,
@@ -1029,7 +1047,7 @@ impl Core {
         audience: &Audience,
         kind: DeliveryKind,
         parts: &[&ResultPart],
-    ) {
+    ) -> bool {
         let mut said = turn.map_or_else(Vec::new, |t| self.said(t, destination, audience));
         let pieces: Vec<(String, Option<Delivery>)> = parts
             .iter()
@@ -1069,12 +1087,6 @@ impl Core {
                 }
             }
         }
-        if taken {
-            // Every part may have been published before the turn ended.
-            for oid in covers {
-                self.publication_receipt(oid);
-            }
-        }
         // The harness's status follows the authored parts as a notice of its
         // own, so no reader of the answer takes it for the worker's text.
         let stopped = turn.and_then(|t| self.state.turns.get(t)?.stopped_early.clone());
@@ -1091,6 +1103,7 @@ impl Core {
                 stopped.notice(true),
             );
         }
+        taken
     }
 
     /// Keeps the harness's early stop with the live turn it was reported
@@ -1107,11 +1120,21 @@ impl Core {
     /// A steer whose acknowledgement arrived after its turn completed: it is
     /// answered by that turn's result, on its own surface, without a second
     /// message where the turn already answered that destination.
-    fn answer_late(&mut self, turn: &TurnId, oid: &OriginalId, parts: &[ResultPart]) {
+    fn answer_late(
+        &mut self,
+        turn: &TurnId,
+        oid: &OriginalId,
+        parts: &[ResultPart],
+        files: &[TurnFile],
+    ) {
         let Ok(o) = self.original(oid) else { return };
+        let Some(whole) = self.state.turns.get(turn).cloned() else {
+            return;
+        };
         // The same audience decision as a normal finish: with no part
         // authorized for this original, its obligation stays open.
-        if !parts.iter().any(|p| authorized(p, &o.audience)) {
+        if !self.has_for(&whole, parts, files, &o) {
+            self.deliver_files(&whole, files, &[], &o.return_address, &o.audience);
             self.unanswered(&o, turn);
             return;
         }
@@ -1122,7 +1145,7 @@ impl Core {
             .values()
             .filter(|d| {
                 d.turn.as_ref() == Some(turn)
-                    && d.kind == DeliveryKind::Answer
+                    && matches!(d.kind, DeliveryKind::Answer | DeliveryKind::File)
                     && d.late.is_none()
                     && d.destination.surface == o.return_address.surface
                     && d.destination.conversation == o.return_address.conversation
@@ -1135,7 +1158,7 @@ impl Core {
                 .iter()
                 .filter(|p| authorized(p, &o.audience))
                 .collect();
-            self.deliver_parts(
+            let published = self.deliver_parts(
                 Some(turn),
                 std::slice::from_ref(oid),
                 &o.return_address,
@@ -1143,6 +1166,12 @@ impl Core {
                 DeliveryKind::Answer,
                 &visible,
             );
+            let covers = std::slice::from_ref(oid);
+            let (to, audience) = (&o.return_address, &o.audience);
+            self.deliver_files(&whole, files, covers, to, audience);
+            if published {
+                self.publication_receipt(oid);
+            }
         } else {
             for mut d in existing {
                 d.covers.push(oid.clone());
@@ -1195,6 +1224,7 @@ impl Core {
             parts,
             kind,
             text,
+            file: None,
             state: if internal {
                 DeliveryState::Published {
                     message: None,
@@ -1296,7 +1326,14 @@ impl Core {
                 .filter(|t| t.wrote_nothing())
                 .and_then(|t| Some(t.stopped_early.as_ref()?.notice(false)))
                 .map_or_else(
-                    || "No part of the answer is authorized for you, so this".to_string(),
+                    || {
+                        let why = if self.had_files_for(turn, &o.audience) {
+                            "There is no answer for you but files that could not be sent, so this"
+                        } else {
+                            "No part of the answer is authorized for you, so this"
+                        };
+                        why.to_string()
+                    },
                     |notice| format!("{notice} This"),
                 );
             self.notice(
@@ -1397,7 +1434,8 @@ impl Core {
             .state
             .deliveries
             .values()
-            .filter(|d| d.kind == DeliveryKind::Answer && d.covers.contains(oid))
+            .filter(|d| matches!(d.kind, DeliveryKind::Answer | DeliveryKind::File))
+            .filter(|d| d.covers.contains(oid))
             .all(|d| matches!(d.state, DeliveryState::Published { .. }));
         if all_published {
             if let Ok(mut o) = self.original(oid) {
@@ -1637,11 +1675,12 @@ impl Core {
         for mut d in sending {
             d.state = DeliveryState::Uncertain { since: self.now };
             let id = d.id.clone();
-            self.put_delivery(d);
+            self.put_delivery(d.clone());
             self.emit(EventKind::Delivery {
                 delivery: id,
                 state: "uncertain".into(),
             });
+            self.file_unconfirmed(&d);
         }
         let live: Vec<Turn> = self
             .state

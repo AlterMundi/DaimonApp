@@ -16,7 +16,7 @@ fn recovered_evidence_keeps_the_early_stop() {
         given: true,
         turn: TurnId::new("t1"),
         attempts: Vec::new(),
-        outcome: Some(TurnResult::Completed { parts: Vec::new() }),
+        outcome: Some(TurnResult::completed(Vec::new())),
         unreported: true,
         stopped_early: Some(stop.clone()),
     };

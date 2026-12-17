@@ -514,6 +514,7 @@ impl Core {
                     progress: Vec::new(),
                     consultations: Vec::new(),
                     stopped_early: None,
+                    refused: Vec::new(),
                 });
                 self.count_continuation(&session.conversation, &turn);
                 self.emit(EventKind::TurnStarted {
@@ -1018,6 +1019,7 @@ impl Core {
         self.put_session(s);
         if let Some(mut c) = self.state.conversations.get(&conversation).cloned() {
             c.workspace.clone_from(&workspace);
+            let _ = self.hold_workspace(&workspace, true);
             self.put_conversation(c);
         }
         self.emit(EventKind::Relocated {
@@ -1191,12 +1193,16 @@ impl Core {
             if !matches!(d.state, DeliveryState::Uncertain { .. }) {
                 return Err(CoreError::NotUncertain(id.0.clone()));
             }
-            d.state = if action == ResolveAction::SendAgain {
+            let again = action == ResolveAction::SendAgain;
+            if again && !core.sendable(&d) {
+                return Err(CoreError::Rejected(format!("{id}: its file is not here")));
+            }
+            d.state = if again {
                 DeliveryState::Pending
             } else {
                 DeliveryState::Resolved { action }
             };
-            core.put_delivery(d);
+            core.put_delivery(d.clone());
             Ok(())
         })
     }
@@ -1299,7 +1305,7 @@ impl Core {
                 _ => None,
             })?;
             let d = delivery(core, id)?;
-            if d.kind == DeliveryKind::Answer {
+            if matches!(d.kind, DeliveryKind::Answer | DeliveryKind::File) {
                 for oid in &d.covers {
                     core.publication_receipt(oid);
                 }
@@ -1324,9 +1330,14 @@ impl Core {
         now: Timestamp,
         id: &DeliveryId,
     ) -> Result<(), CoreError> {
-        self.delivery_transition(now, id, |d, now| match d.state {
-            DeliveryState::Sending { .. } => Some(DeliveryState::Uncertain { since: now }),
-            _ => None,
+        self.run(now, |core| {
+            core.delivery_transition(now, id, |d, now| match d.state {
+                DeliveryState::Sending { .. } => Some(DeliveryState::Uncertain { since: now }),
+                _ => None,
+            })?;
+            let d = delivery(core, id)?;
+            core.file_unconfirmed(&d);
+            Ok(())
         })
     }
 

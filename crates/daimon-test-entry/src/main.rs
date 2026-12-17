@@ -880,6 +880,7 @@ fn kind_name(d: &Delivery) -> &'static str {
         daimon_core::model::DeliveryKind::Answer => "answer",
         daimon_core::model::DeliveryKind::Progress => "progress",
         daimon_core::model::DeliveryKind::Notice => "notice",
+        daimon_core::model::DeliveryKind::File => "file",
     }
 }
 

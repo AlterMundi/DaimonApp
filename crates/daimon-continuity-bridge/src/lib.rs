@@ -1484,6 +1484,7 @@ fn carry_more(
                 parts: total,
                 kind: DeliveryKind::Answer,
                 text: text(part.get("body")),
+                file: None,
                 state: delivery_state(
                     part.get("phase")
                         .and_then(Value::as_str)
@@ -1535,6 +1536,7 @@ fn carry_more(
                 parts: total,
                 kind: DeliveryKind::Answer,
                 text: text(part.get("text")),
+                file: None,
                 state: delivery_state(state, message),
                 created_at: Timestamp(0),
                 late: None,

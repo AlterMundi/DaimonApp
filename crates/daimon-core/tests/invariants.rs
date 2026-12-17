@@ -47,7 +47,9 @@ fn outcome_written_once() {
     s.complete(&sid, &turn, "second");
     assert_eq!(s.original(&id).answers, 1);
     let t = s.obs().turns.into_iter().find(|t| t.id == turn).unwrap();
-    assert!(matches!(t.result, Some(TurnResult::Completed { parts }) if parts[0].text == "first"));
+    assert!(
+        matches!(t.result, Some(TurnResult::Completed { parts, .. }) if parts[0].text == "first")
+    );
 }
 
 /// At most one turn per session; human originals go ahead of module work.
@@ -141,6 +143,7 @@ fn steer_attempt_states_and_late_ack() {
                         text: "both".into(),
                         audience: None,
                     }],
+                    files: Vec::new(),
                 }),
                 stopped_early: None,
                 given: None,
@@ -321,6 +324,7 @@ fn delivery_is_separate_from_result() {
                     audience: None,
                 },
             ],
+            files: Vec::new(),
         },
     );
     let ds = s
@@ -812,6 +816,7 @@ fn no_authorized_part_keeps_the_obligation_open() {
                     id: daimon_core::ids::HumanId::new("7"),
                 }),
             }],
+            files: Vec::new(),
         },
     );
     let o = s.original(&id);
@@ -896,6 +901,7 @@ fn consultation_return_keeps_part_audiences() {
                         }),
                     },
                 ],
+                files: Vec::new(),
             },
         );
         let (_, inputs) = s.take_prepare(&owner).unwrap();
@@ -1192,6 +1198,7 @@ fn late_steer_ack_without_an_authorized_part_stays_open() {
                     id: daimon_core::ids::HumanId::new("7"),
                 }),
             }],
+            files: Vec::new(),
         },
     );
     s.event(

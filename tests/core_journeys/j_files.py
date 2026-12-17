@@ -1,0 +1,222 @@
+#!/usr/bin/env python3
+"""Files a turn made reach the person (#1555, #1631), through the production
+entry and its Telegram relay, with the reference adapter and a fake Bot API.
+
+F1. a file arrives as a document after the answer and a picture as a photo,
+    each once, in the topic, replying to the message; the workspace's copy is
+    changed before it is sent and what arrives is what the turn made.
+F2. a picture that Telegram refuses as a photo goes as a document.
+F3. the answer to an upload is lost after Telegram took it, and the entry
+    restarts: one document at the receiver, one notice, never sent again.
+F4. a rate limit holds a file: it is sent once the limit lifts.
+F5. a file over the limit is not sent; the person is told.
+F6. the relay lets an upload only into its topic, and only as a whole form.
+
+usage: j_files.py <daimon-test-entry> <daimon-reference-adapter>
+(daimon-entry and daimon-engine-flag are taken from beside them)
+"""
+import json
+import pathlib
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.request
+
+from harness import WAIT_SCALE, FakeBot, binaries, run
+
+TEST_ENTRY, ADAPTER = binaries()
+BIN = pathlib.Path(TEST_ENTRY).resolve().parent
+RELAY = pathlib.Path(__file__).resolve().parents[2] / 'scripts' / 'm5' / 'telegram_relay.py'
+CHAT, THREAD = -1001, 8
+KEY = f'{CHAT}:{THREAD}'
+
+
+def wait(what, pred, timeout=20):
+    end = time.time() + timeout * WAIT_SCALE
+    while time.time() < end:
+        got = pred()
+        if got:
+            return got
+        time.sleep(0.05)
+    raise AssertionError(f'timed out waiting for {what}')
+
+
+class Rig:
+    """The production entry behind the relay, with the flag store as its
+    ingress (the old engine's part is played by `say`)."""
+
+    def __enter__(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix='core-files-')
+        self.root = pathlib.Path(self.tmp.name)
+        self.bot, self.n, self.procs = FakeBot(), 0, []
+        (self.root / 'token').write_text('TEST')
+        self.relay_log = self.root / 'relay.log'
+        self.procs.append(subprocess.Popen(
+            [sys.executable, '-B', str(RELAY), '--token-file', str(self.root / 'token'), '--chat', str(CHAT),
+             '--thread', str(THREAD), '--log', str(self.relay_log), '--api', self.bot.api.rsplit('/bot', 1)[0]]))
+        wait('the relay', lambda: self.relay_log.exists() and 'listen' in self.relay_log.read_text())
+        self.relay = 'http://' + json.loads(self.relay_log.read_text().splitlines()[0])['listen'] + '/bot'
+        self.flag('assign', KEY, 'new')
+        (self.root / 'entry.json').write_text(json.dumps({
+            'dir': str(self.root / 'entry'),
+            'adapter': {'program': str(pathlib.Path(ADAPTER).resolve()), 'profile': 'journey', 'args': []},
+            'conversation': {'id': KEY, 'name': 'Files', 'harness': 'reference'},
+            'flag_store': str(self.root / 'flag.sqlite'), 'telegram': self.relay, 'telegram_pacing_ms': 0,
+            'status': '127.0.0.1:0', 'ready_file': str(self.root / 'ready.json'),
+            'human': '100', 'being': 'test-being', 'embodiment': 'test-body'}))
+        self.start()
+        return self
+
+    def __exit__(self, *_):
+        for p in self.procs:
+            p.kill()
+            p.wait(10)
+        self.bot.close()
+        self.tmp.cleanup()
+
+    def flag(self, *args):
+        p = subprocess.run([str(BIN / 'daimon-engine-flag'), str(self.root / 'flag.sqlite'), *args],
+                           capture_output=True, text=True, timeout=20)
+        assert p.returncode == 0, p.stdout + p.stderr
+        return json.loads(p.stdout)
+
+    def start(self):
+        ready = self.root / 'ready.json'
+        ready.unlink(missing_ok=True)
+        with open(self.root / 'entry.log', 'ab') as log:
+            self.entry = subprocess.Popen([str(BIN / 'daimon-entry'), str(self.root / 'entry.json')], stdout=log, stderr=log)
+        self.procs.append(self.entry)
+        wait('the entry', lambda: ready.exists() and ready.read_text().strip())
+        self.status = 'http://' + json.loads(ready.read_text())['status']
+
+    def restart(self):
+        self.entry.kill()
+        self.entry.wait(10)
+        self.start()
+
+    def say(self, text):
+        self.n += 1
+        update = {'update_id': self.n, 'message': {
+            'message_id': self.n, 'chat': {'id': CHAT}, 'message_thread_id': THREAD, 'from': {'id': 100}, 'text': text}}
+        self.flag('admit', KEY, 'old', 'telegram', 'human', f'tg:{self.n}', json.dumps(update))
+        return self.n
+
+    def files(self, name):
+        with self.bot.lock:
+            return [m for m in self.bot.sent if m.get('file', ('',))[0] == name]
+
+    def texts(self, needle):
+        with self.bot.lock:
+            return [m['text'] for m in self.bot.sent if needle in m.get('text', '')]
+
+    def writes(self, name):
+        with self.bot.lock:
+            return [w for w in self.bot.writes if w.get('file', ('',))[0] == name]
+
+    def delivery(self, name):
+        with urllib.request.urlopen(self.status + '/v1/observe', timeout=10) as r:
+            found = [d for d in json.loads(r.read())['deliveries'] if (d.get('file') or {}).get('name') == name]
+        assert len(found) == 1, found
+        return found[0]['state']['state']
+
+
+def arrive():
+    with Rig() as x:
+        # The answer is held at the Bot API until the workspace has changed.
+        x.bot.limit_when = lambda method, body: method == 'sendMessage'
+        x.bot.retry_after = 1
+        asked = x.say('Make it [fixture:file=modelo ñ.glb]')
+        made = x.root / 'entry' / 'workspace' / 'modelo ñ.glb'
+        wait('the turn made it and its answer was held', lambda: made.exists() and x.bot.writes)
+        made.write_text('something else')
+        [got] = wait('the document', lambda: x.files('modelo ñ.glb'))
+        assert got['x_method'] == 'sendDocument', got
+        assert got['file'] == ('modelo ñ.glb', 'application/octet-stream', 'modelo ñ.glb'.encode()), got
+        assert (got['chat_id'], got['message_thread_id'], got['reply_parameters']['message_id']) == (CHAT, THREAD, asked)
+        order = [m['x_method'] for m in x.bot.sent]
+        assert order == ['sendMessage', 'sendDocument'], order
+        x.say('Draw it [fixture:file=a.png]')
+        [got] = wait('the photo', lambda: x.files('a.png'))
+        assert (got['x_method'], got['file'][1]) == ('sendPhoto', 'image/png'), got
+        wait('its receipt', lambda: x.delivery('a.png') == 'published')
+        x.restart()
+        x.say('Anything else?')
+        wait('the next answer', lambda: x.texts('Anything else?'))
+        assert len(x.files('modelo ñ.glb')) == len(x.files('a.png')) == 1
+
+
+def refused_photo():
+    with Rig() as x:
+        x.bot.refuse_when = lambda method, body: 400 if method == 'sendPhoto' else None
+        x.say('Draw it [fixture:file=long.png]')
+        [got] = wait('the document', lambda: x.files('long.png'))
+        assert got['x_method'] == 'sendDocument', got
+        # A refused document is never sent again, and is told.
+        x.bot.refuse_when = lambda method, body: 400 if method == 'sendDocument' else None
+        x.say('Make it [fixture:file=bad.glb]')
+        wait('the notice', lambda: x.texts('cannot confirm that bad.glb arrived'))
+        time.sleep(1)
+        assert len(x.writes('bad.glb')) == 1 and x.delivery('bad.glb') == 'uncertain'
+
+
+def lost_answer():
+    with Rig() as x:
+        x.bot.drop_when = lambda body: 'file' in body
+        x.say('Make it [fixture:file=lost.glb]')
+        wait('the notice', lambda: x.texts('cannot confirm that lost.glb arrived'))
+        x.restart()
+        x.say('And now?')
+        wait('the next answer', lambda: x.texts('And now?'))
+        counts = len(x.writes('lost.glb')), x.delivery('lost.glb'), len(x.texts('cannot confirm'))
+        assert counts == (1, 'uncertain', 1), counts
+
+
+def rate_limited():
+    with Rig() as x:
+        x.bot.limit_when = lambda method, body: method == 'sendDocument'
+        x.bot.retry_after = 1
+        x.say('Make it [fixture:file=late.glb]')
+        wait('the document', lambda: x.files('late.glb'))
+        wait('its receipt', lambda: x.delivery('late.glb') == 'published')
+        assert (len(x.files('late.glb')), len(x.writes('late.glb')), x.texts('late.glb arrived')) == (1, 2, [])
+
+
+def too_large():
+    with Rig() as x:
+        x.say('Make it [fixture:file=big.glb]')
+        [told] = wait('the notice', lambda: x.texts('Not sent. big.glb'))
+        assert 'over the limit of 50.0 MB' in told and told.rstrip('.]').endswith('/entry/workspace/big.glb'), told
+        assert not x.writes('big.glb')
+
+
+def relay_filter():
+    with Rig() as x:
+        def post(method, fields, kind='multipart/form-data; boundary=b'):
+            body = ''.join(f'--b\r\nContent-Disposition: form-data; name="{n}"\r\n\r\n{v}\r\n' for n, v in fields) + '--b--\r\n'
+            req = urllib.request.Request(f'{x.relay}/{method}', body.encode(), {'Content-Type': kind})
+            try:
+                with urllib.request.urlopen(req, timeout=10) as r:
+                    return r.status
+            except urllib.error.HTTPError as e:
+                return e.code
+        here = [('chat_id', CHAT), ('message_thread_id', THREAD)]
+        there = [('chat_id', CHAT), ('message_thread_id', THREAD + 1)]
+        file = [('document"; filename="a.glb', 'a')]
+        got = {'here': post('sendDocument', here + file), 'another topic': post('sendDocument', there + file),
+               'no topic': post('sendDocument', here[:1] + file), 'twice': post('sendDocument', here + there + file),
+               'no file': post('sendDocument', here), 'a link for a file': post('sendDocument', here + [('document', 'http://x')]),
+               'not a form': post('sendDocument', here + file, 'application/json'), 'another method': post('sendVideo', here + file)}
+        assert got == {'here': 200, 'another topic': 403, 'no topic': 400, 'twice': 400, 'no file': 400,
+                       'a link for a file': 400, 'not a form': 400, 'another method': 400}, got
+        assert len(x.bot.sent) == 1, x.bot.sent
+
+
+if __name__ == '__main__':
+    run([('F1 a file and a picture arrive once, as the turn made them', arrive),
+         ('F2 a picture refused as a photo goes as a document', refused_photo),
+         ('F3 an upload whose answer is lost is told and never sent again', lost_answer),
+         ('F4 a rate limit holds a file', rate_limited),
+         ('F5 a file over the limit is told, not sent', too_large),
+         ('F6 the relay lets an upload only into its topic', relay_filter)])

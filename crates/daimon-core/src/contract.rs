@@ -117,6 +117,11 @@ pub struct AdapterConfig {
     /// Placeholders the adapter's helper processes need (for example a seat
     /// proxy placeholder).
     pub placeholders: Vec<(String, String)>,
+    /// A directory of this session alone where the adapter keeps a copy of the
+    /// files its turns made until the core has them (1.9, #1555). Absent: it
+    /// names them where they are, in the workspace.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outputs: Option<String>,
     /// The owner's standing identity (1.9, #1605), for the harness at the
     /// highest rank it has. The adapter attests the name in `open`, never
     /// this text. Absent: the name is all there is.

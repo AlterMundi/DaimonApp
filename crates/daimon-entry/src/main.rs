@@ -40,6 +40,7 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::sync::{Arc, Mutex};
 
+use daimon_core::contract::AdapterConfig;
 use daimon_core::engine::NewConversation;
 use daimon_core::host::{Host, HostHandle, Launcher};
 use daimon_core::ids::{ConversationId, HarnessName, HumanId, SessionId, SystemClock, Timestamp};
@@ -290,6 +291,10 @@ fn core_config(config: &Config) -> CoreConfig {
         consultation_deadline_ms: t
             .consultation_deadline_ms
             .unwrap_or(d.consultation_deadline_ms),
+        adapter: AdapterConfig {
+            outputs: Some(config.dir.join("outputs").display().to_string()),
+            ..AdapterConfig::default()
+        },
         // Ids never collide with the old engine's or a test entry's.
         id_space: "e".into(),
         ..d
