@@ -314,8 +314,8 @@ start only the listed servers refuses to start with one, even an empty one:
   its MCP configuration is built from `Kit::mcp_servers`, reported with
   `Kit::mcp_applied`.
 - `qwen` and `minimax`, which the rewrite does not keep.
-- `goose` was not available to test; it needs the same proof with its real
-  program.
+- `goose`, which is pending for the next stage (#1632, do not start before
+  Nicolás launches it); it needs the same proof with its real program.
 
 ## The Claude account pool (#1628)
 
