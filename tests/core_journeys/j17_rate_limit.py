@@ -5,7 +5,7 @@ retry_after while final replies are pending in two chats: nothing is
 written to any chat until it lifts, then a final reply goes first, and the
 refused reaction is not lost (it is written once the limit lifts). A draft
 refused for good (400) is retired: tried once, and the reply is not held
-behind retries of it."""
+behind retries of it. A private chat gets no draft at all (#1601)."""
 from harness import Entry, binaries, run
 
 ENTRY, ADAPTER = binaries()
@@ -75,5 +75,30 @@ def a_refused_draft_is_retired():
         e.close()
 
 
+def a_private_chat_gets_no_draft():
+    """The same turn in a group and in a private chat: the group's draft is
+    written, none is tried in the private chat, and each gets its answer once."""
+    private = (100, 7)
+    convs = [{'id': 'topic', 'harness': 'reference', 'telegram': list(A)},
+             {'id': 'private', 'harness': 'reference', 'telegram': list(private)}]
+    e = Entry(ENTRY, ADAPTER, profile='one-audience', conversations=convs, pacing_ms=1000)
+    try:
+        e.wait('sessions open', lambda o: all(c['native_session'] for c in o['conversations']))
+        asked = [e.bot.send(*at, 'a question [fixture:draft=Working on it,slow=1500]')[0] for at in (A, private)]
+        e.wait('both answered', lambda o: all((e.telegram_original(o, u) or {}).get('outcome') == 'settled' for u in asked),
+               timeout=20)
+
+        def written(method, kind=None):
+            with e.bot.lock:
+                return sorted(int(w['chat_id']) for w in e.bot.writes
+                              if w['x_method'] == method and kind in (None, w.get('x_kind')))
+        e.wait('both replies visible', lambda o: len(written('sendMessage', 'answer')) >= 2)
+        assert written('sendMessage', 'answer') == [A[0], private[0]], written('sendMessage', 'answer')
+        assert written('sendMessageDraft') == [A[0]], written('sendMessageDraft')
+    finally:
+        e.close()
+
+
 run([('J17 a 429 stops every writer; the final reply goes first when it lifts', rate_limit_stops_every_writer),
-     ('J17 a draft refused for good is tried once; the reply takes the next free write', a_refused_draft_is_retired)])
+     ('J17 a draft refused for good is tried once; the reply takes the next free write', a_refused_draft_is_retired),
+     ('J17 a private chat gets no draft, and its answer once', a_private_chat_gets_no_draft)])

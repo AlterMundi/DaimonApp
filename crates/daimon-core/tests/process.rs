@@ -17,8 +17,10 @@ fn a_tree_ends_whole_and_only_the_exact_process_is_touched() {
     BufReader::new(child.stdout.take().unwrap())
         .read_line(&mut line)
         .unwrap();
-    let shell = ProcessId::of(child.id()).unwrap();
-    let sleep = ProcessId::of(line.trim().parse().unwrap()).unwrap();
+    let shell = ProcessId::of(child.id()).unwrap().unwrap();
+    let sleep = ProcessId::of(line.trim().parse().unwrap())
+        .unwrap()
+        .unwrap();
     // The same number started at another time, or in another boot, is
     // someone else: that one already ended, and this one is left alone.
     let second = Duration::from_secs(1);

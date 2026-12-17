@@ -193,7 +193,9 @@ PASTED_LABEL = "[Pasted text"
 # emptied before a new paste: pasting after it either submitted the stale draft
 # with the new input or never confirmed the paste, and every retry failed the
 # same way (Eko topic 68627, 2026-12-10: console_draft_unconfirmed x3).
-CLEAR_DRAFT_TIMEOUT = 3
+CLEAR_DRAFT_TIMEOUT = 12
+CLEAR_DRAFT_CANCEL_DELAY = 1.5
+CLEAR_DRAFT_CANCEL_INTERVAL = 5
 CLEARED_DRAFTS = "cleared-drafts.jsonl"
 NATIVE_ACCEPTANCE_TIMEOUT = 20
 
@@ -585,21 +587,46 @@ class Console:
         console's private state. False when the draft is still there."""
         screen = self.screen()
         stale = composer_draft(screen)
-        if not stale or live_working(screen) or blocking_dialog(screen):
+        if not stale:
             return True
+
+        def unsafe(panel):
+            return live_working(panel) or blocking_dialog(panel) or self.attached_clients() != 0
+
+        def still_same(panel):
+            sections = re.split(r"(?m)^─{16,}\s*$", panel)
+            return (len(sections) >= 3 and sections[-2].lstrip().startswith("❯")
+                    and composer_draft(panel) == stale)
+
+        if unsafe(screen) or not still_same(screen):
+            return False
         self.key("Escape")
         time.sleep(.3)
-        self.key("Escape")
+        screen = self.screen()
+        if unsafe(screen):
+            return False
+        if still_same(screen):
+            self.key("Escape")
         deadline = time.monotonic() + timeout
+        fallback_at = time.monotonic() + CLEAR_DRAFT_CANCEL_DELAY
+        cancels = 0
         while time.monotonic() < deadline:
             time.sleep(.1)
             screen = self.screen()
-            if "❯" in screen and not composer_draft(screen):
+            if unsafe(screen):
+                return False
+            if empty_composer(screen):
                 fd = os.open(self.state / CLEARED_DRAFTS,
                              os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600)
                 with os.fdopen(fd, "a") as out:
                     out.write(json.dumps({"at": int(time.time()), "draft": stale[:2000]}) + "\n")
                 return True
+            if composer_draft(screen) and not still_same(screen):
+                return False
+            if cancels < 2 and time.monotonic() >= fallback_at and still_same(screen):
+                self.key("C-c")
+                cancels += 1
+                fallback_at = time.monotonic() + CLEAR_DRAFT_CANCEL_INTERVAL
         return False
 
     def paste(self, text):

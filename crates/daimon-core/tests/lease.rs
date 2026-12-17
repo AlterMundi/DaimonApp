@@ -37,7 +37,7 @@ impl Drop for Dir {
 fn started() -> (Child, Lease) {
     let child = Command::new("sleep").arg("60").spawn().unwrap();
     let lease = Lease {
-        natives: ProcessId::of(child.id()).into_iter().collect(),
+        natives: ProcessId::of(child.id()).unwrap().into_iter().collect(),
         session: Some(SessionId("gone".into())),
         ..Lease::default()
     };

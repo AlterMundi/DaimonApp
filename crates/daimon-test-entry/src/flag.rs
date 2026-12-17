@@ -492,7 +492,7 @@ fn apply(handle: &HostHandle, config: &Config, e: &JournalEntry, originals_only:
                     core.inject_commit_failures(1);
                 }
                 core.apply_once(now, &key, |core, now| {
-                    crate::control_core(core, now, &id, &op, arg, seed)
+                    crate::unanswered_control(core, now, &id, &op, arg, seed)
                 })
             });
             settled(

@@ -77,8 +77,8 @@ impl<B: Backend> Driver<B> {
         let mut kept = VecDeque::new();
         let taken = loop {
             match file.try_lock() {
-                // The owner is gone; a harness it left running, or a console,
-                // is not a writer anyone can follow.
+                // The owner is gone; a harness it left running is not a
+                // writer anyone can follow.
                 Ok(()) => {
                     let left = Lease::read(&path)?.unwrap_or_default();
                     if left.natives.iter().all(|p| p.terminate(END)) {
@@ -88,7 +88,8 @@ impl<B: Backend> Driver<B> {
                 Err(TryLockError::WouldBlock) => {
                     // One that cannot be asked is waited for.
                     let owner = Lease::read(&path).ok().flatten().unwrap_or_default();
-                    let left = Journal::load(&Journal::path(&state, native)).and_then(|j| j.busy);
+                    let left = Journal::load(&Journal::path(&state, native)).ok().flatten();
+                    let left = left.and_then(|j| j.busy);
                     if awaited.is_none() && (left.is_some() || unsaved) {
                         // Nobody waits for the turn it runs, or ran.
                         stop.get_or_insert_with(Instant::now);
@@ -140,7 +141,7 @@ impl<B: Backend> Driver<B> {
                 _file: file,
                 path,
                 record: Lease {
-                    worker: ProcessId::of(std::process::id()),
+                    worker: ProcessId::of(std::process::id())?,
                     session: Some(req.session.clone()),
                     conversation: Some(req.conversation.clone()),
                     ..Lease::default()
@@ -169,9 +170,11 @@ impl<B: Backend> Driver<B> {
         let Some(lock) = self.lock.as_mut().filter(|l| new || l.stale) else {
             return Ok(());
         };
-        let started = self.kit.started.drain(..).filter_map(ProcessId::of);
+        let started = self.kit.started.iter().map(|pid| ProcessId::of(*pid));
+        let started = started.collect::<std::io::Result<Vec<_>>>()?;
+        self.kit.started.clear();
         lock.record.natives.retain(ProcessId::runs);
-        lock.record.natives.extend(started);
+        lock.record.natives.extend(started.into_iter().flatten());
         lock.write()
     }
 
@@ -241,7 +244,10 @@ impl<B: Backend> Driver<B> {
         eprintln!("the turn did not stop in time, or could not be written: ending the harness");
         if let Some(lock) = &self.lock {
             for p in &lock.record.natives {
-                let _ = p.terminate(END);
+                // Without its root nobody would find the rest of a harness.
+                while !p.terminate(END) {
+                    eprintln!("the harness does not end");
+                }
             }
         }
         self.b.kill(&mut self.kit);
@@ -252,10 +258,10 @@ impl<B: Backend> Driver<B> {
         5
     }
 
-    /// A stop for a turn of a session that did not open: the lock is held,
-    /// so no writer is left, and nothing else will report that turn.
+    /// A stop for a turn of a session that did not open: no writer is left,
+    /// and nothing else will report that turn.
     pub(super) fn settle_unopened(&mut self, turn: TurnId) {
-        if self.lock.is_none() || !self.unsettled.contains(&turn) {
+        if !self.alone || !self.unsettled.contains(&turn) {
             return;
         }
         self.unsettled.retain(|t| t != &turn);

@@ -3,7 +3,7 @@
 the production adapters driven directly over the contract:
 
 K1  A second worker opening a native session that a live worker owns waits
-    for it before it takes the bridge socket: the console's hooks keep
+    for it before it takes the bridge socket: the harness's hooks keep
     reaching the owner, and the second worker opens once the owner leaves.
 K2  A journal that cannot be written before the prompt is sent leaves zero
     exposures: the turn is refused before work and the harness never saw it.
@@ -33,7 +33,7 @@ K9  One owner's list of MCP servers (#1630) reaches Codex: a listed server is
     A server gets none of the harness's environment, one that repeats its secret
     in its errors and diagnostics does not expose it, and a reference to a pipe
     nobody writes to holds no turn. Every profile but Codex's, Antigravity's
-    (K31), Muse's (K41) and Claude's without a console (K72) refuses to start with a list, even an empty one, the entry's check
+    (K31), Muse's (K41) and Claude's (K72) refuses to start with a list, even an empty one, the entry's check
     included.
 K10 A malformed list, or one that takes the controller's name, refuses the
     start of the adapter and of the production entry, with the reason and
@@ -56,8 +56,6 @@ K17 A person's message has no words and the agent can only be steered: the
     after the wait, once; for a module's message neither happens (#1687).
 K18 A Codex that runs no hook of ours is steered instead: it speaks, works
     on, and nothing is refused (#1687).
-K19 The console's stop hook runs before its transcript holds the last message
-    of a turn that had already spoken: the outcome carries both, once (#1687).
 K20 A thread still held by the app-server of a worker that died is waited for
     (Codex: "already has an active writer"); any other refusal fails the open.
 K21 The worker whose core died keeps its turn. A frozen one is ended, with its
@@ -129,25 +127,9 @@ K51 While another asker has work in the background of Muse, or after a schedule
     (#1631).
 K52 Without the subscription account no Muse session opens, starts or moves:
     what is left in one can run before any prompt (#1631).
-K53 A new worker never takes over the console of the last one: it ends it, with
-    every process of it, and starts another on the same native session before it
-    accepts anything (#1667). The turn of ours it had is uncertain, also where
-    it ended while nobody listened.
 K54 The owner's standing identity reaches the harness whole, and the adapter
     attests the name. A revision that is not valid fences no session: the last
     valid one is served, with one notice, and one when it is valid (#1605).
-K55 A tool's hook ends the console's turn (a loop guard): no Stop hook and no
-    answer follow. Once the calls beside it are over the turn is reported as
-    stopped early, and the same session goes on (#1665).
-K57 What a person typed in a console while no worker lived, or before the core
-    was told, is told by its name in the record, the same each time, and whether
-    the restart cut it, also words that Claude Code writes itself and more than
-    the journal keeps once told, or when nobody read what it wrote. A new console has its owner's identity as it is
-    now.
-K58 No request gets the answer of another turn, whatever dies when and whoever
-    types what: after a prompt that never reached the console, a person's text
-    that quotes it or differs in a blank, a turn of a person cut twice. A request beside a person's
-    own turn is refused as busy.
 K59 What the core sent to a worker that died before it read it never reached the
     harness: the next worker says which attempts may have, so the core serves the
     others instead of telling them as cut.
@@ -168,7 +150,7 @@ K64 Claude gets where a voice message, a longer one and a song are, beside the
     turn before work (#1538, #1554).
 K65 Claude is shown the pictures of a message, also of one steered into a turn:
     as image blocks in both stream profiles, up to 4 MiB; a larger one, one of
-    another type, and every one in a console by its path (#1554).
+    another type by its path (#1554).
 K72 The owner's list reaches Claude, through the Agent SDK or not, as it reaches
     Codex (K9), and the servers of its user and its project never start: at
     start, workspace change and resume, also with an empty list. Each start
@@ -191,26 +173,34 @@ K67 A package goes to the turn whose tool gave its job, and to no other, whateve
 K69 A model family is the model of the registry at each start of a turn, also in
     a session that is open; one that the registry does not have is refused, and
     nothing is submitted (#1613).
+K70 If the power goes once the harness has a prompt or a steer, the journal that
+    the disk still has says that it may have been given.
+K77 A worker dies after its journal says that the prompt may have been given,
+    before it gives it or right after, in a new session and in a used one, on
+    every route: the turn is told once as open, is never given again, and later
+    ones are served. The seed, and the standing identity where a prompt brings
+    it, are in each prompt until the harness took one, and in none after that.
+    Claude resumes a session it has a record of, and one whose record was lost
+    is refused, not replaced.
+K78 What a dead worker's harness left running, 18 side by side or 12 deep, has
+    ended before the next worker opens, which itself may open few files.
+K79 A damaged journal is no new one: the session does not open, and says why, and
+    the file is not touched. Whole again, the session goes on.
 K76 The owner's list is read again at each native start: a server or a tool
     taken back is gone, and without a list that can be read nothing of it is
     given. A server too long for a command line is left out, the rest start.
-K77 Claude has none of the tools that publish on claude.ai (#1616).
-K68 A console goes on when its worker leaves, and the next worker ends it, also
-    without its socket. An owner whose record cannot be read is not taken for
-    nobody: the session does not open and the record stays, until a boot has
-    ended what it named. A harness that cannot be written down gets no work
-    (#1635).
+K68 An owner whose record cannot be read is not taken for nobody: the session
+    does not open and the record stays, until a boot has ended what it named. A
+    harness that cannot be written down gets no work (#1635).
+K80 Claude has none of the tools that publish on claude.ai (#1616).
 
 usage: kit_checks.py TARGET_DIR
 """
-import concurrent.futures
-import functools
 import hashlib
 import json
 import os
 import pathlib
 import queue
-import random
 import re
 import resource
 import shutil
@@ -229,10 +219,10 @@ TARGET = sys.argv[1]
 
 
 class Worker:
-    def __init__(self, route, state, harness, extra=(), stderr=subprocess.DEVNULL, before=None):
+    def __init__(self, route, state, harness, extra=(), stderr=subprocess.DEVNULL, before=None, env=None):
         self.p = subprocess.Popen([program(TARGET, route), '--harness', harness, '--profile', ROUTES[route][1],
                                    '--state-dir', state, *adapter_args(route), *extra],
-                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stderr, text=True, env={},
+                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stderr, text=True, env=env or {},
                                   preexec_fn=before)
         self.q = queue.Queue()
         threading.Thread(target=self.read, daemon=True).start()
@@ -284,14 +274,14 @@ def k1():
     root = pathlib.Path(tempfile.mkdtemp(prefix='kit-k1-'))
     state, ws = str(root / 'state'), root / 'ws'
     ws.mkdir()
-    a = Worker('claude-console', state, 'claude-console')
+    a = Worker('codex', state, 'codex')
     b = None
     try:
         a.send(open_req(str(ws)))
         opened = a.wait('opened', 30)
         assert opened, 'the first worker did not open'
         native = opened['native_session']
-        b = Worker('claude-console', state, 'claude-console')
+        b = Worker('codex', state, 'codex')
         b.send(open_req(str(ws), native))
         assert b.wait('opened', 2) is None, 'a second worker opened a session another worker owns'
         prepare, commit = turn('t1', 'Hello while a second worker waits')
@@ -894,8 +884,7 @@ def k74():
                 used('second seat')
             finally:
                 p.done()
-    for route, directory, reason in (('claude-console', '/tmp', 'takes no plugins'), ('codex', '/tmp', 'takes no plugins'),
-                                     ('claude-sdk', 'relative', 'absolute path')):
+    for route, directory, reason in (('codex', '/tmp', 'takes no plugins'), ('claude-sdk', 'relative', 'absolute path')):
         r = subprocess.run([program(TARGET, route), '--profile', ROUTES[route][1], '--state-dir', '/nonexistent', *adapter_args(route),
                             '--plugin-dir', directory, '--check-config'], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20)
         assert r.returncode == 2 and reason in r.stderr, f'{route}: {r}'
@@ -938,15 +927,14 @@ def k10():
         shutil.rmtree(root, ignore_errors=True)
 
 
-def entry_health(root, cmd, field, until=lambda: True):
-    """The health of an entry once its adapter reported `field`, and `until`
-    holds."""
+def entry_health(root, cmd, field):
+    """The health of an entry once its adapter reported `field`."""
     subprocess.run([str(pathlib.Path(TARGET) / 'daimon-engine-flag'), str(root / 'flag.sqlite'), 'assign', '100:8', 'new'],
                    check=True, stdout=subprocess.DEVNULL)
     p = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
         end, health = time.time() + 30, {}
-        while not (isinstance(health.get(field), dict) and until()) and time.time() < end:
+        while not isinstance(health.get(field), dict) and time.time() < end:
             time.sleep(0.1)
             if (root / 'ready.json').exists() and (root / 'ready.json').read_text().endswith('\n'):
                 url = 'http://' + json.loads((root / 'ready.json').read_text())['status'] + '/v1/health'
@@ -1064,7 +1052,7 @@ def submit(w, tid, text):
 
 
 def k14():
-    for route in ('claude-sdk', 'claude-console', 'codex', 'acp-antigravity'):
+    for route in ('claude-sdk', 'codex', 'acp-antigravity'):
         root = pathlib.Path(tempfile.mkdtemp(prefix='kit-k14-'))
         state, ws = str(root / 'state'), root / 'ws'
         ws.mkdir()
@@ -1188,26 +1176,6 @@ def k18():
         shutil.rmtree(root, ignore_errors=True)
 
 
-def k19():
-    root = pathlib.Path(tempfile.mkdtemp(prefix='kit-k19-'))
-    state, ws = str(root / 'state'), root / 'ws'
-    ws.mkdir()
-    w = Worker('claude-console', state, 'claude')
-    try:
-        w.send(open_req(str(ws)))
-        assert w.wait('opened', 30), 'did not open'
-        submit(w, 't1', 'Build [fixture:work_first=speak,stop_first,reply=Built]')
-        seen = []
-        w.wait('never', 5, seen)
-        out = [[p['text'] for p in e['result']['parts']] for e in seen if e['event'] == 'outcome']
-        assert out == [['Understood: Build', 'Built']], seen
-        assert not [e for e in seen if e['event'] == 'late_text'], seen
-    finally:
-        w.close()
-        subprocess.run(['pkill', '-f', state], check=False)
-        shutil.rmtree(root, ignore_errors=True)
-
-
 def k20():
     def body(w, state, ws, native):
         for r in turn('t1', 'One'):
@@ -1288,7 +1256,7 @@ def left_turn(route, text, body):
 
 
 def k21():
-    for route in ('codex', 'claude-sdk', 'claude-agent-sdk', 'claude-console', 'acp-qwen'):
+    for route in ('codex', 'claude-sdk', 'claude-agent-sdk', 'acp-qwen'):
         def frozen(a, following, state, route=route):
             tree = below(a.p.pid)
             a.p.send_signal(signal.SIGSTOP)
@@ -1348,7 +1316,7 @@ def k23():
 
 
 def k24():
-    for route in ('codex', 'claude-sdk', 'claude-agent-sdk', 'claude-console', 'acp-minimax'):
+    for route in ('codex', 'claude-sdk', 'claude-agent-sdk', 'acp-minimax'):
         root = pathlib.Path(tempfile.mkdtemp(prefix='kit-k24-'))
         state, ws = str(root / 'state'), root / 'ws'
         ws.mkdir()
@@ -1394,7 +1362,7 @@ def k25():
         return tmp
 
     text = 'Work [fixture:slow=1600,soak=journal,reply=The kept answer]'
-    for route in ('codex', 'claude-sdk', 'claude-agent-sdk', 'claude-console', 'acp-qwen'):
+    for route in ('codex', 'claude-sdk', 'claude-agent-sdk', 'acp-qwen'):
         def restored(a, following, state, route=route):
             tmp = broken(a, state)
             assert a.p.poll() is None, f'{route}: left with the answer unwritten: {a.p.poll()}'
@@ -2268,484 +2236,10 @@ def k52():
         assert a.record()['opened'] == opened, 'opened in another workspace'
 
 
-def type_in(state, text):
-    """A person types this in the console of this state directory."""
-    [server] = {s for s in re.findall(r'-S (\S+)', subprocess.run(['pgrep', '-af', f'tmux.*{state}'], capture_output=True,
-                                                                   text=True).stdout)}
-    for args in (['set-buffer', '-b', 'person', text], ['paste-buffer', '-p', '-d', '-b', 'person', '-t', 'main'],
-                 ['send-keys', '-t', 'main', 'Enter']):
-        subprocess.run(['tmux', '-S', server, *args], check=True)
-        time.sleep(0.3)
-
-
-class Desk:
-    """A console, the workers that come and go over it, and a person at it."""
-
-    def __init__(self, *options):
-        self.root = pathlib.Path(tempfile.mkdtemp(prefix='kit-k58-'))
-        self.state, self.ws = self.root / 'state', self.root / 'ws'
-        self.ws.mkdir()
-        self.options, self.workers, self.seen, self.native = options, [], [], None
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *_):
-        for w in self.workers:
-            if w.p.poll() is None:
-                w.close()
-        subprocess.run(['pkill', '-f', str(self.root)], check=False)
-        shutil.rmtree(self.root, ignore_errors=True)
-
-    def consoles(self):
-        """Every process of a console here: its tmux server and all below it."""
-        found = subprocess.run(['pgrep', '-f', f'tmux.*{self.state}'], capture_output=True, text=True).stdout.split()
-        return [x for p in found for x in [(p, started_at(p)), *below(p)]]
-
-    def worker(self, *options, recovering=(), identity=None):
-        """The next worker, once it is open: the turns it recovered. Nothing
-        is left then of the console of the one before."""
-        if not self.native:  # nobody heard of the session of one that died before it opened
-            subprocess.run(['pkill', '-f', f'tmux.*{self.state}'], check=False)
-            time.sleep(0.2)
-        before = self.consoles()
-        given = [x for o in (*self.options, *options) for x in ('--option', o)]
-        self.w = Worker('claude-console', str(self.state), 'h', given)
-        self.workers.append(self.w)
-        config = {'routes': [], 'placeholders': [], 'standing_identity': identity}
-        self.w.send({**open_req(str(self.ws), self.native), 'recovering': list(recovering), 'config': config})
-        got = self.opened()
-        assert got is None or not left(before), f'a console was taken over: {left(before)}'
-        return got
-
-    def opened(self):
-        got = self.wait('opened', 40)
-        if got:
-            self.native, self.recovered = got['native_session'], got['recovered']
-            return {t['turn']: t['outcome'] for t in got['recovered']}
-        return None
-
-    def wait(self, event, timeout):
-        """The next event of this kind, or None: at once if the worker dies."""
-        end = time.time() + timeout
-        while time.time() < end:
-            got = self.w.wait(event, 0.3, self.seen)
-            if got or (self.w.p.poll() is not None and self.w.q.empty()):
-                return got
-        return None
-
-    def kill(self):
-        self.w.p.kill()
-        self.w.p.wait()
-
-    def answer(self, tid, timeout=20):
-        got = self.wait('outcome', timeout)
-        assert got and got['turn'] == tid and got['result']['result'] == 'completed', f'{tid}: {got}'
-        return [p['text'] for p in got['result']['parts']]
-
-    def send(self, tid, text):
-        for request in turn(tid, text):
-            self.w.send(request)
-
-    def ask(self, tid, text):
-        self.send(tid, text)
-        return self.answer(tid)
-
-    def type(self, text, ends=False):
-        """A person types this in the console, and waits for its answer."""
-        done = self.record().count('"end_turn"')
-        type_in(str(self.state), text)
-        self.until(lambda: text in self.prompts().values())
-        if ends:
-            self.until(lambda: self.record().count('"end_turn"') > done)
-
-    def note(self, *texts):
-        """Typed and answered with no worker there: written to the record, for
-        a console waits 20 s for its worker at each."""
-        with next(self.state.glob('projects/*/*.jsonl')).open('a') as f:
-            for text in texts:
-                for kind, said in (('user', text), ('assistant', [{'type': 'text', 'text': 'Noted'}])):
-                    f.write(json.dumps({'type': kind, 'uuid': f'{kind}-{text}', 'message': {
-                        'role': kind, 'content': said, 'stop_reason': 'end_turn' if kind == 'assistant' else None}}) + '\n')
-
-    def journal(self):
-        return json.loads(next(self.state.glob('adapter-*.json')).read_text())
-
-    def until(self, what):
-        end = time.time() + 40  # a hook of a console with no worker gives up after 20 s
-        while not what():
-            assert time.time() < end, 'it did not come to that'
-            time.sleep(0.02)
-
-    def record(self):
-        return ''.join(p.read_text() for p in self.state.glob('projects/*/*.jsonl'))
-
-    def prompts(self):
-        """What the console's record shows as submitted, by its own name."""
-        rows = [json.loads(line) for line in self.record().splitlines() if line.endswith('}')]
-        return {e['uuid']: e['message']['content'] for e in rows
-                if e['type'] == 'user' and isinstance(e['message']['content'], str) and not e.get('isMeta')}
-
-    def typed(self):
-        """What the core was told that people typed: it keeps each id once."""
-        return {e['id']: e for e in self.seen if e.get('event') == 'external_original'}
-
-    def told(self):
-        return [e['text'] for e in self.typed().values()]
-
-
-def k53():
-    with Desk() as d:
-        d.worker()
-        d.ask('t1', 'First')
-        d.send('t2', 'Second [fixture:soak=k53,slow=3000,reply=SECOND]')
-        d.until(lambda: 'Second' in d.record())
-        d.kill()
-        assert d.worker(recovering=['t2']) == {'t2': None}, 'its end is not known'
-        said = d.ask('t3', 'Third')
-        assert 'I remember 2' in said[0] and 'reply=SECOND' in d.record() and 'SECOND"' not in d.record() and not ends(d.state), said
-        assert not d.told() and not d.wait('outcome', 1), d.seen
-
-    # How it ended while nobody listened is not read from the record.
-    for given, end in (('slow=1500,reply=SECOND', 'SECOND"'), ('hook_stop', 'hook_stopped_continuation')):
-        with Desk() as d:
-            d.worker()
-            d.ask('t1', 'First')
-            d.send('t2', f'Second [fixture:{given}]')
-            d.until(lambda: 'Second' in d.record())
-            d.kill()
-            d.until(lambda: end in d.record())
-            assert d.worker(recovering=['t2']) == {'t2': None}, 'it is not known how it ended'
-            assert d.ask('t3', 'Third [fixture:reply=THIRD]') == ['THIRD'] and not d.told(), d.seen
-
-    with Desk() as d:
-        d.worker()
-        d.send('t1', 'First [fixture:slow=2500]')
-        d.until(lambda: 'First' in d.record())
-        d.w.send(steer('t1', 'a-t2', 'My correction'))
-        assert d.wait('steered', 10)
-        d.kill()
-        time.sleep(3)
-        assert d.worker(recovering=['t1']) == {'t1': None}, 'two prompts: whose answer is it?'
-        d.ask('t3', 'Third')
-        assert not d.told(), d.told()
-
-
-def k57():
-    with Desk() as d:
-        d.worker(identity='alpha')
-        d.ask('t1', 'First')
-        d.kill()
-        d.type('Typed with nobody there', ends=True)
-        d.type('This session is being continued from a previous conversation [fixture:slow=3000,reply=PRIVATE_A]')
-        d.worker(identity='beta')
-        assert d.ask('t2', 'For beta [fixture:reply=PUBLIC_B]') == ['PUBLIC_B']
-        told = [(e['text'][:23], e['label']) for e in d.typed().values()]
-        assert told == [('Typed with nobody there', 'console'), ('This session is being c', 'console, cut by a restart')], told
-        assert json.loads(next(d.state.glob('native-*.json')).read_text())['identity'] == 'beta'
-        d.kill()
-        before = set(d.typed())
-        d.worker()
-        d.ask('t3', 'Third')
-        assert set(d.typed()) == before, 'another name for the same'
-
-
-def k57_reaped():
-    """The entry comes back and ends the console before the next worker opens:
-    what was typed there is told all the same."""
-    with Desk() as d:
-        d.worker()
-        d.ask('t1', 'First')
-        d.w.close()
-        d.type('Typed with nobody there', ends=True)
-        d.type('And this is cut [fixture:slow=20000]')
-        console = d.consoles()
-        # An entry over the same state, whose own conversation is another.
-        (d.root / 'entry').mkdir()
-        (d.root / 'entry' / 'adapter').symlink_to(d.state)
-        entry_health(d.root, entry_config(d.root, []), 'mcp_servers', lambda: not left(console))
-        assert console and not left(console), 'the entry left it'
-        d.worker()
-        assert d.ask('t2', 'Second [fixture:reply=SECOND]') == ['SECOND']
-        told = [(e['text'][:15], e['label']) for e in d.typed().values()]
-        assert told == [('Typed with nobo', 'console'), ('And this is cut', 'console, cut by a restart')], told
-
-
-def k57_words():
-    """Words that Claude Code writes itself are a person's when typed."""
-    words = ['[Request interrupted by user]', '[Request interrupted by user for tool use]']
-    with Desk() as d:
-        d.worker()
-        # A request is known by its bytes, whatever blanks it has.
-        d.ask('t1', 'First:\n\tif a  ==  b: \n\n  go ')
-        assert not d.told(), d.told()
-        d.kill()
-        for text in words:
-            d.type(text, ends=True)
-        d.worker()
-        d.ask('t2', 'Second')
-        assert d.told() == words, d.told()
-
-
-def k57_many():
-    """More than the journal keeps of what is told, and none of it is told yet."""
-    with Desk() as d:
-        d.worker()
-        d.ask('t1', 'First')
-        d.kill()
-        notes = [f'Note {i}' for i in range(65)]
-        d.note(*notes)
-        assert d.worker('die-at-save=1') is None and not d.told(), d.seen
-        for tid in ('t2', 't3'):
-            d.worker()
-            d.ask(tid, 'Go on')
-            assert d.told() == notes, set(notes) - set(d.told())
-            d.kill()
-        d.note('One more')
-        d.worker()
-        d.ask('t4', 'Go on')
-        assert d.told() == [*notes, 'One more'] and len(d.journal()['typed']) == 64
-
-
-def k57_unheard():
-    """The core is gone when the worker writes what was typed: it is told to
-    the next one, and is no acknowledged history before that."""
-    def deaf(d, heard):
-        """A worker whose output nobody reads after the event `heard`."""
-        p = subprocess.Popen([program(TARGET, 'claude-console'), '--harness', 'h', '--profile', ROUTES['claude-console'][1],
-                              '--state-dir', str(d.state), *adapter_args('claude-console')],
-                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, env={})
-        assert json.loads(p.stdout.readline())['event'] == 'descriptor'
-        p.stdin.write(json.dumps(open_req(str(d.ws), d.native)) + '\n')
-        p.stdin.flush()
-        while heard == 'opened' and json.loads(p.stdout.readline())['event'] != heard:
-            pass
-        p.stdout.close()
-        return p
-
-    with Desk() as d:
-        d.worker()
-        d.ask('t1', 'First')
-        d.kill()
-        notes = [f'Note {i}' for i in range(65)]
-        d.note(*notes)
-        p = deaf(d, 'descriptor')
-        p.stdin.close()
-        p.wait(40)
-        assert [t['told'] for t in d.journal()['typed']] == [False] * 65
-        d.note('One more')
-        d.worker()
-        d.ask('t2', 'Go on')
-        assert d.told() == [*notes, 'One more'], {*notes, 'One more'} - set(d.told())
-
-    with Desk() as d:
-        d.worker()
-        d.ask('t1', 'First')
-        d.kill()
-        p = deaf(d, 'opened')
-        d.type('Live')
-        d.until(lambda: d.journal()['typed'])
-        time.sleep(0.5)
-        p.kill()
-        p.wait()
-        assert [(t['text'], t['told']) for t in d.journal()['typed']] == [('Live', False)]
-
-
-def k57_gap():
-    """The worker dies when what was typed is in its journal and not told."""
-    with Desk() as d:
-        d.worker()
-        d.ask('t1', 'First')
-        d.kill()
-        d.type('Private note', ends=True)
-        assert d.worker('die-at-save=1') is None and not d.told(), d.seen
-        d.worker()
-        d.ask('t2', 'Second')
-        assert d.told() == ['Private note'], d.told()
-
-
-def k58_lost():
-    with Desk() as d:
-        tmux = d.root / 'tmux'
-        tmux.write_text(f'#!/bin/sh\nfor a; do :; done\n[ "$a" = Enter ] && [ -e {d.root}/away ] && exec sleep 600\n'
-                        f'exec {shutil.which("tmux")} "$@"\n')
-        tmux.chmod(0o700)
-        d.options = (f'tmux={tmux}',)
-        assert d.worker() == {}
-        d.ask('t1', 'First')
-        (d.root / 'away').touch()
-        d.send('t2', 'Second [fixture:reply=SECOND]')
-        d.until(lambda: d.journal()['busy'] == 't2')
-        d.kill()
-        (d.root / 'away').unlink()
-        assert d.worker(recovering=['t2']) == {'t2': None}, 'it is not known how it ended'
-        assert d.ask('t3', 'Third [fixture:reply=THIRD]') == ['THIRD']
-        assert not d.wait('outcome', 1) and 'SECOND' not in d.record(), 'sent again'
-
-
-def k58_quoted():
-    """The prompt never reached the console; a person quotes it there, or types
-    the same with one blank less."""
-    for asked, quote in (('Yes', 'Please explain this transcript: {} [fixture:slow=1500,reply=PRIVATE_A]'),
-                         ('Explain "a  b" [fixture:reply=PRIVATE_A]', '{}')):
-        with Desk() as d:
-            d.worker()
-            d.ask('t1', 'First')
-            d.kill()
-            d.worker('die-at-save=3')
-            d.send('t2', asked)
-            assert not d.wait('outcome', 5) and d.journal()['busy'] == 't2' and asked not in d.record()
-            note = quote.format(d.journal()['given'][-1]).replace('  ', ' ')
-            d.type(note, ends=True)
-            got = d.worker(recovering=['t2'])
-            assert got == {'t2': None} and not d.recovered[0]['attempts'], d.recovered
-            assert d.ask('t3', 'Question B [fixture:reply=PUBLIC_B]') == ['PUBLIC_B'] and d.told() == [note], d.told()
-
-
-def k58_twice():
-    """Two workers die over a turn of ours and then over a person's."""
-    for mine in ('Second [fixture:slow=6500,reply=PRIVATE_B]', 'Second [fixture:slow=500,reply=PRIVATE_B]'):
-        with Desk() as d:
-            d.worker()
-            d.ask('t1', 'First')
-            d.send('t2', mine)
-            d.until(lambda: 'Second' in d.record())
-            d.kill()
-            time.sleep(1)
-            note = 'Private note [fixture:slow=4500,reply=PRIVATE_A]'
-            d.type(note)
-            d.worker(recovering=['t2'])
-            d.type('A correction [fixture:slow=4500,reply=PRIVATE_A]')
-            assert d.wait('external_original', 5)
-            d.kill()
-            assert d.worker(recovering=['t2']) == {'t2': None}
-            assert d.ask('t3', 'Third [fixture:reply=PUBLIC_B]') == ['PUBLIC_B']
-            assert note in d.told() and len(d.told()) == 2, d.told()
-
-
-def k58_away():
-    typed = 'Private note [fixture:slow=4000,reply=PRIVATE_A]'
-    for prepared in (False, True):
-        with Desk() as d:
-            d.worker()
-            d.ask('t1', 'First')
-            if prepared:
-                d.w.send(turn('t2', 'Never sent')[0])
-                assert d.wait('prepared', 10)
-            d.kill()
-            d.type(typed)
-            assert d.worker(recovering=['t2'] if prepared else []) == ({'t2': None} if prepared else {})
-            assert d.ask('t3', 'Question B [fixture:reply=PUBLIC_B]') == ['PUBLIC_B']
-            assert 'PRIVATE_A"' not in d.record().replace(typed, ''), 'the turn of the person went on beside'
-            assert d.told() == [typed] and 'Never sent' not in d.record(), d.told()
-
-
-def k58_beside():
-    typed = 'Private note [fixture:slow=2000,reply=PRIVATE_A]'
-    with Desk() as d:
-        d.worker()
-        d.ask('t1', 'First')
-        d.type(typed)
-        assert d.wait('external_original', 5)
-        d.send('t2', 'Question B')
-        got = d.wait('outcome', 2)
-        assert got and got['result'] == {'result': 'refused_before_work', 'reason': 'busy', 'reset': None}, got
-        d.until(lambda: d.record().count('PRIVATE_A') == 2)
-        time.sleep(0.5)
-        assert d.ask('t3', 'Question B [fixture:reply=PUBLIC_B]') == ['PUBLIC_B']
-        assert d.told() == [typed] and d.typed().keys() < d.prompts().keys(), d.typed()
-
-
-def k58_anywhere():
-    """The worker dies at each write of its journal in turn, and once more at
-    some write of the next, over questions and a person's turns in any order."""
-    def given(tid, outcome):
-        if outcome and outcome['result'] == 'completed':
-            said = re.findall(r'ANSWER_\w+', json.dumps(outcome['parts']))
-            assert said == [f'ANSWER_{tid}'], f'{tid} got {said}'
-            return True
-        return False
-
-    def typed(d, text):
-        try:
-            type_in(str(d.state), text)
-        except (ValueError, subprocess.CalledProcessError):
-            pass  # its console is being started again, or never had a session
-
-    def run(at):
-        rng = random.Random(at)
-        steps = ['ask', 'asked and typed', 'asked and typed', 'typed', 'typed']
-        rng.shuffle(steps)
-        with Desk() as d:
-            again, died = rng.randint(1, 5), False
-
-            def back(tid=None):
-                nonlocal again
-                while True:
-                    options, again = [f'die-at-save={again}'] if again else [], 0
-                    beside = threading.Timer(0.7, typed, (d, 'One more thing'))
-                    if tid and rng.random() < 0.7:
-                        beside.start()
-                    got = d.worker(*options, recovering=[tid] if tid else [])
-                    if beside.ident:
-                        beside.join()
-                    if got is not None:
-                        return given(tid, got.get(tid)) if tid else None
-                    assert d.w.p.poll() == 9 and options, f'did not open: {d.seen[-3:]}'
-            d.worker(f'die-at-save={at}')
-            for i, step in enumerate([*steps, 'ask', 'last']):
-                if d.w.p.poll() is not None:
-                    died = True
-                    back()
-                tid = f'{i}'
-                text = f'Step {tid} [fixture:slow={rng.choice([100, 1500])},reply=ANSWER_{tid}]'
-                if step == 'typed':
-                    typed(d, text.replace('ANSWER_', 'ANSWER_person'))
-                    continue
-                if step == 'asked and typed':
-                    text = re.sub(r'slow=\d+', 'slow=2500', text)
-                try:
-                    d.send(tid, text)
-                except OSError:
-                    pass
-                if step == 'asked and typed':
-                    end = time.time() + 8
-                    while text not in d.record() and d.w.p.poll() is None and time.time() < end:
-                        time.sleep(0.05)
-                    if text in d.record():
-                        typed(d, 'One more thing')
-                got = d.wait('outcome', 25)
-                while got and got['result'].get('reason') == 'busy':  # a person was first
-                    time.sleep(0.3)
-                    try:
-                        d.send(tid, text)
-                    except OSError:
-                        pass  # it died meanwhile: there is no outcome
-                    got = d.wait('outcome', 25)
-                if got:
-                    assert got['turn'] == tid, got
-                    answered = given(tid, got['result'])
-                else:
-                    assert d.w.p.poll() == 9, f'{tid}: no outcome ({steps}): {d.seen[-5:]}'
-                    died, answered = True, back(tid)
-                assert answered or step != 'last' or got is None, f'the last one was not answered: {got}'
-            d.kill()
-            d.worker()
-            d.wait('nothing more', 1)
-            by_people = {i for i, text in d.prompts().items() if text == 'One more thing' or 'ANSWER_person' in text}
-            assert by_people == set(d.typed()), f'typed and not told: {by_people - set(d.typed())}, told {d.typed()}'
-            return died
-    with concurrent.futures.ThreadPoolExecutor(6) as pool:
-        runs = {at: pool.submit(run, at) for at in range(1, 31)}
-        wrong = [f'death at write {at}: {r.exception()!r}' for at, r in runs.items() if r.exception()]
-        assert not wrong, '; '.join(wrong)
-        assert sum(r.result() for r in runs.values()) >= 20, 'it hardly died'
-
-
 def k59():
     """A worker dies with the core's requests unread: the next one says that
     they never reached the harness."""
-    for route in ('claude-sdk', 'claude-agent-sdk', 'claude-console', 'codex'):
+    for route in ('claude-sdk', 'claude-agent-sdk', 'codex'):
         for unread in ('steer', 'commit'):
             root = pathlib.Path(tempfile.mkdtemp(prefix='kit-k59-'))
             state, ws, workers = str(root / 'state'), root / 'ws', []
@@ -2779,9 +2273,256 @@ def k59():
                 shutil.rmtree(root, ignore_errors=True)
 
 
+def k70():
+    """The power goes once a prompt or a steer is with the harness: what is
+    left on the disk says that it may have been given."""
+    for route in ('claude-agent-sdk', 'codex'):
+        for last in ('commit', 'steer'):
+            root = pathlib.Path(tempfile.mkdtemp(prefix='kit-k70-'))
+            state, ws, workers = root / 'state', root / 'ws', []
+            ws.mkdir()
+            try:
+                shim = root / 'power_loss.so'
+                subprocess.run(['cc', '-shared', '-fPIC', '-o', shim, pathlib.Path(__file__).with_name('power_loss.c'),
+                                '-ldl'], check=True)
+                w = Worker(route, str(state), 'h', env={'LD_PRELOAD': str(shim)})
+                workers.append(w)
+                w.send(open_req(str(ws)))
+                native = w.wait('opened', 30)['native_session']
+                prepare, commit = turn('t1', 'Work [fixture:slow=6000]')
+
+                def written():
+                    """The kernel wrote all of it by itself meanwhile."""
+                    for p in state.glob('*.lost'):
+                        p.unlink()
+                w.send(prepare)
+                assert w.wait('prepared', 10)
+                if last == 'commit':
+                    written()
+                w.send(commit)
+                assert w.wait('accepted', 20), f'{route}: not started'
+                want = ['a-t1']
+                journal = next(state.glob('adapter-*.json'))
+                if last == 'steer':
+                    written()
+                    w.send(steer('t1', 'a-t2', 'And this'))
+                    want.append('a-t2')
+                    end = time.time() + 10
+                    while 'a-t2' not in journal.read_text():
+                        assert time.time() < end, f'{route}: not steered'
+                        time.sleep(0.01)
+                    time.sleep(0.3)
+                w.p.send_signal(signal.SIGSTOP)
+                w.p.kill()
+                w.p.wait()
+                subprocess.run(['pkill', '-KILL', '-f', str(state)], check=False)
+                for p in state.glob('*.lost'):
+                    p.rename(p.with_suffix(''))
+                w = Worker(route, str(state), 'h')
+                workers.append(w)
+                w.send({**open_req(str(ws), native), 'recovering': ['t1']})
+                got = w.wait('opened', 40)
+                given = [r['given'] for r in got['recovered']]
+                assert given == [want], f'{route}, {last}: {given}'
+            finally:
+                for w in workers:
+                    w.close()
+                subprocess.run(['pkill', '-f', str(root)], check=False)
+                shutil.rmtree(root, ignore_errors=True)
+
+
+SEED, WHO = 'Before this we split the work in two.', 'I am Kay, who keeps the garden.'
+
+
+def context_req(ws, native):
+    """An open request of a session that has something to be told first."""
+    config = {'routes': [], 'placeholders': [], 'standing_identity': WHO}
+    return {**open_req(ws, native), 'seed': SEED, 'config': config}
+
+
+def gap(route, state, ws, native, tid, text, dies='die-at-save=3'):
+    """A worker that dies once its journal says that it may have given the
+    prompt: before it gives it, or (`die-before-save=4`) once it gave it and
+    before the journal has the harness's answer."""
+    w = Worker(route, str(state), 'h', ['--option', dies])
+    w.send(context_req(str(ws), native))
+    native = w.wait('opened', 30)['native_session']
+    for request in turn(tid, text):
+        w.send(request)
+    assert w.p.wait(30) == 9, f'{route}: {w.p.returncode}'
+    subprocess.run(['pkill', '-f', str(state)], check=False)
+    kept = [t for p in state.glob('adapter-*.json') for t in json.loads(p.read_text())['turns'] if t['turn'] == tid]
+    assert [t['given'] for t in kept] == [True], f'{route}: {kept}'
+    return native
+
+
+def k77():
+    """What may have been given says nothing of the native session: the turn is
+    told once and never given again, and later ones are served. A session that
+    had turns and lost them is not replaced. What a new session is told first
+    is in each prompt until the harness took one, and in none after that."""
+    for route in ROUTES:
+        claude = route.startswith('claude')
+        for case in ('fresh', 'given', 'used', *(('recorded', 'lost') if claude else ())):
+            root = pathlib.Path(tempfile.mkdtemp(prefix='kit-k77-'))
+            state, ws, workers, native = root / 'state', root / 'ws', [], None
+            ws.mkdir()
+
+            def worker(recovering=()):
+                w = Worker(route, str(state), 'h', ['--option', 'start-timeout-ms=8000'])
+                workers.append(w)
+                w.send({**context_req(str(ws), native), 'recovering': list(recovering)})
+                seen = []
+                got = w.wait('opened', 20, seen)
+                return w, got, seen
+
+            def seen(words='In the gap'):
+                """What the harness keeps that has these words."""
+                return [(p.name, line) for p in sorted(state.rglob('*'))
+                        if p.is_file() and not p.name.startswith('adapter-')
+                        for line in p.read_text(errors='replace').splitlines() if words in line]
+
+            def told_first(text):
+                """The prompt with this text says what was before it, and who
+                the harness is where nothing else does."""
+                lines = [line for _, line in seen(text)]
+                assert lines, f'{route}, {case}: {text} is nowhere'
+                in_prompt = route in ('acp-qwen', 'acp-goose', 'acp-minimax')
+                return (any(SEED in line for line in lines), any(WHO in line for line in lines) or not in_prompt)
+            try:
+                if case in ('used', 'lost'):
+                    w, got, _ = worker()
+                    native = got['native_session']
+                    runs(w, 't0')
+                    w.close()
+                dies = 'die-before-save=4' if case == 'given' else 'die-at-save=3'
+                native = gap(route, state, ws, native, 't1', 'In the gap', dies)
+                once = seen()
+                assert bool(once) == (case == 'given'), f'{route}, {case}: {once}'
+                records = list(state.glob(f'projects/*/{native}.jsonl'))
+                if case == 'recorded':  # it was given, and nothing came back of it
+                    entry = {'type': 'user', 'uuid': 'u1', 'message': {'role': 'user', 'content': 'Got it'}}
+                    place = state / 'projects' / re.sub(r'[^A-Za-z0-9]', '-', str(ws))
+                    place.mkdir(parents=True, exist_ok=True)
+                    (place / f'{native}.jsonl').write_text(json.dumps(entry) + '\n')
+                for p in records if case == 'lost' else ():
+                    p.unlink()
+                w, got, told = worker(['t1'])
+                if case == 'lost':
+                    assert records and not got and told[-1]['event'] == 'open_failed', f'{route}: replaced: {told}'
+                    continue
+                assert got and got['native_session'] == native, f'{route}, {case}: {told}'
+                assert [(r['given'], r['outcome']) for r in got['recovered']] == [(['a-t1'], None)], f'{route}, {case}: {got}'
+                taken = case == 'used' or case == 'given' and dict(got['recovered'][0]['attempts']).get('a-t1') == 'incorporated'
+                runs(w, 't2', 'Second')
+                first = told_first('In the gap' if taken and case == 'given' else 'Hello' if case == 'used' else 'Second')
+                assert first == (True, True), f'{route}, {case}: not told what was before: {first}'
+                w.close()
+                w, got, told = worker()
+                assert got and not got['recovered'], f'{route}, {case}: told again: {told}'
+                before = len(seen(SEED))
+                runs(w, 't3', 'Third')
+                assert len(seen(SEED)) == before, f'{route}, {case}: still told what was before'
+                assert len(seen()) == len(once), f'{route}, {case}: given again: {seen()}'
+            finally:
+                for w in workers:
+                    w.close()
+                subprocess.run(['pkill', '-f', str(root)], check=False)
+                shutil.rmtree(root, ignore_errors=True)
+
+
+def k79():
+    """A journal that is damaged is not a new one: the session is refused, with
+    the reason, and the file stays as it is."""
+    for route in ('claude-sdk', 'codex', 'acp-qwen', 'acp-muse'):
+        root = pathlib.Path(tempfile.mkdtemp(prefix='kit-k79-'))
+        state, ws, workers = root / 'state', root / 'ws', []
+        ws.mkdir()
+
+        def opens(native=None):
+            w = Worker(route, str(state), 'h')
+            workers.append(w)
+            w.send(open_req(str(ws), native))
+            seen = []
+            return w, w.wait('opened', 20 if native is None else 5, seen), seen
+        try:
+            w, got, _ = opens()
+            native = got['native_session']
+            runs(w, 't1')
+            w.close()
+            journal = next(state.glob('adapter-*.json'))
+            whole = journal.read_bytes()
+            for damaged in (whole[:len(whole) // 2], b''):
+                journal.write_bytes(damaged)
+                w, got, told = opens(native)
+                assert not got and told[-1]['event'] == 'open_failed' and told[-1]['reason'].startswith('journal: '), f'{route}: {told}'
+                w.close()
+                assert journal.read_bytes() == damaged, f'{route}: the evidence was replaced'
+            journal.write_bytes(whole)
+            w, got, told = opens(native)
+            assert got and got['native_session'] == native, f'{route}: {told}'
+            runs(w, 't2')
+        finally:
+            for w in workers:
+                w.close()
+            subprocess.run(['pkill', '-f', str(root)], check=False)
+            shutil.rmtree(root, ignore_errors=True)
+
+
+def k78():
+    """What a dead worker's harness left, wide and deep, has all ended before
+    the next one opens, also one that can hardly open a file."""
+    for route, wide, deep in [(r, *tree) for r in ('codex', 'claude-sdk') for tree in ((18, 1), (1, 12))]:
+        root = pathlib.Path(tempfile.mkdtemp(prefix='kit-k78-'))
+        state, ws, workers = root / 'state', root / 'ws', []
+        ws.mkdir()
+        sleeper, native = root / 'sleeper', root / 'native'
+        os.mkfifo(root / 'never')  # a shell that waits is one process everywhere; `sleep` may not run by another name
+        sleeper.write_text(f'read never < {root}/never\n')
+        native.write_text(f"""#!/bin/sh
+if [ "$1" = level ]; then
+  for i in $(seq {wide}); do sh {sleeper} & done
+  [ "$2" -gt 1 ] && "$0" level $(($2 - 1)) &
+  exec sh {sleeper}
+fi
+[ "$1" = {route} ] && "$0" level {deep} </dev/null >/dev/null 2>&1 &
+{FIXTURE} "$@"
+[ "$1" = {route} ] && wait
+""")
+        native.chmod(0o755)
+
+        def sleepers():
+            lines = [p.read_bytes() for p in pathlib.Path('/proc').glob('[0-9]*/cmdline') if p.parent.exists()]
+            return sum(line == f'sh\0{sleeper}\0'.encode() for line in lines)
+        try:
+            a = Worker(route, str(state), 'h', ['--native', str(native)])
+            workers.append(a)
+            a.send(open_req(str(ws)))
+            session = a.wait('opened', 30)['native_session']
+            runs(a, 't1')
+            end = time.time() + 60
+            while (there := sleepers()) < (wide + 1) * deep:
+                assert time.time() < end, f'{route}, {wide} wide, {deep} deep: only {there} processes of the tree started'
+                time.sleep(0.05)
+            a.p.kill()
+            a.p.wait()
+            b = Worker(route, str(state), 'h', before=lambda: resource.setrlimit(resource.RLIMIT_NOFILE, (16, 4096)))
+            workers.append(b)
+            b.send(open_req(str(ws), session))
+            seen = []
+            got = b.wait('opened', 30, seen)
+            assert got and not sleepers(), f'{route}, {wide} wide, {deep} deep: {sleepers()} left, {seen}'
+            runs(b, 't2')
+        finally:
+            for w in workers:
+                w.close()
+            subprocess.run(['pkill', '-f', str(root)], check=False)
+            shutil.rmtree(root, ignore_errors=True)
+
+
 def k54():
     words = 'I am Kit.\nI keep "quotes" and $(signs) as they are.'
-    for route in ('codex', 'claude-sdk', 'claude-console', 'acp-qwen'):
+    for route in ('codex', 'claude-sdk', 'acp-qwen'):
         root = pathlib.Path(tempfile.mkdtemp(prefix='kit-k54-'))
         state, ws = str(root / 'state'), root / 'ws'
         ws.mkdir()
@@ -2848,30 +2589,6 @@ def k54_entry():
                and given() == 'I am Kit again.')
     finally:
         subprocess.run(['pkill', '-f', str(root)], check=False)
-        shutil.rmtree(root, ignore_errors=True)
-
-
-def k55():
-    root = pathlib.Path(tempfile.mkdtemp(prefix='kit-k55-'))
-    state, ws = root / 'state', root / 'ws'
-    ws.mkdir()
-    w = Worker('claude-console', str(state), 'h')
-    try:
-        w.send(open_req(str(ws)))
-        assert w.wait('opened', 30)
-        submit(w, 't1', 'Try it [fixture:hook_stop]')
-        out = w.wait('outcome', 15)
-        assert out, 'the turn never ends'
-        assert (state / 'hook-stopped').exists(), 'it ended while a tool ran'
-        assert [p['text'] for p in out['result']['parts']] == ['I try once more'], out
-        assert out.get('stopped_early') == {'reason': 'hook_stopped', 'can_continue': True}, out
-        submit(w, 't2', 'Go on')
-        out = w.wait('outcome', 15)
-        assert out and out['turn'] == 't2' and 'remember 1 earlier' in out['result']['parts'][0]['text'], out
-        assert not out.get('stopped_early'), out
-    finally:
-        w.close()
-        subprocess.run(['pkill', '-f', str(state)], check=False)
         shutil.rmtree(root, ignore_errors=True)
 
 
@@ -2988,24 +2705,23 @@ def k64():
     sys.path.append(str(pathlib.Path(__file__).resolve().parents[1] / 'core_journeys'))
     sys.argv[1:] = [f'{TARGET}/daimon-test-entry', f'{TARGET}/daimon-reference-adapter']
     from j_files_in import In, wait
-    for route in ('claude-sdk', 'claude-console'):
-        with In(adapter={'program': program(TARGET, route), 'profile': ROUTES[route][1], 'args': adapter_args(route)}) as x:
-            def named(body):
-                path = x.root / 'entry' / 'attachments' / hashlib.sha256(body).hexdigest()
-                return x.texts(str(path)) if path.exists() and path.read_bytes() == body else []
+    with In(adapter={'program': program(TARGET, 'claude-sdk'), 'profile': 'sdk', 'args': adapter_args('claude-sdk')}) as x:
+        def named(body):
+            path = x.root / 'entry' / 'attachments' / hashlib.sha256(body).hexdigest()
+            return x.texts(str(path)) if path.exists() and path.read_bytes() == body else []
 
-            x.send('v1', b'good morning')
-            wait('the words and the clip', lambda: [t for t in named(b'good morning') if 'good morning' in t])
-            x.send('v2', b'a long story', file={'duration': 200})
-            wait('the long clip', lambda: named(b'a long story'))
-            x.send('a1', b'a song', 'audio')
-            wait('the song', lambda: named(b'a song'))
-            x.say('Work [fixture:slow=4000]')
-            wait('the turn', lambda: any(t['state'] == 'running' for t in x.observe()['turns']))
-            x.send('v3', b'and this')
-            [answer] = wait('the steered clip', lambda: named(b'and this'))
-            assert 'Reply: ' in answer and 'Work' in answer, answer
-            assert x.asked() == ['good morning', 'and this'], x.asked()
+        x.send('v1', b'good morning')
+        wait('the words and the clip', lambda: [t for t in named(b'good morning') if 'good morning' in t])
+        x.send('v2', b'a long story', file={'duration': 200})
+        wait('the long clip', lambda: named(b'a long story'))
+        x.send('a1', b'a song', 'audio')
+        wait('the song', lambda: named(b'a song'))
+        x.say('Work [fixture:slow=4000]')
+        wait('the turn', lambda: any(t['state'] == 'running' for t in x.observe()['turns']))
+        x.send('v3', b'and this')
+        [answer] = wait('the steered clip', lambda: named(b'and this'))
+        assert 'Reply: ' in answer and 'Work' in answer, answer
+        assert x.asked() == ['good morning', 'and this'], x.asked()
 
     with Agy(route='claude-sdk') as a:
         a.extra = ['--option', f'attachments={a.root}']
@@ -3060,7 +2776,6 @@ def k65():
 
     shown('claude-sdk', blocks)
     shown('claude-agent-sdk', blocks)
-    shown('claude-console', lambda record, sent: None)
 
 
 def k66():
@@ -3235,21 +2950,6 @@ def k67():
         assert told(a) == ['chair'] * 4, a.late()
 
 
-def k68():
-    """A worker that leaves in order leaves its console to the person at it; the
-    next one finds it by the record, also without its socket."""
-    with Desk() as d:
-        d.worker()
-        d.ask('t1', 'First')
-        console = d.consoles()
-        d.w.close()
-        assert left(console) == [pid for pid, _ in console], 'it ended with its worker'
-        [socket] = {s for pid, _ in console for s in re.findall(r'-S (\S+)', pathlib.Path(f'/proc/{pid}/cmdline').read_text().replace('\0', ' '))}
-        os.unlink(socket)
-        d.worker()
-        assert d.ask('t2', 'Second [fixture:reply=SECOND]') == ['SECOND']
-
-
 def k69():
     def registry(path, **families):
         text = 'schema = "daimon.model-registry/v1"\n'
@@ -3258,7 +2958,7 @@ def k69():
         path.write_text(text)
 
     for route, family, models in (('claude-sdk', 'openai_kit', ('one', 'two')),
-                                  ('claude-console', 'openai_kit', ('one', 'two')), ('codex', 'openai_kit', ('one', 'two')),
+                                  ('codex', 'openai_kit', ('one', 'two')),
                                   ('acp-antigravity', 'google_kit', ('gemini-4-neon', 'gemini-4-carbon'))):
         root = pathlib.Path(tempfile.mkdtemp(prefix='kit-k69-'))
         state, ws, host = root / 'state', root / 'ws', root / 'registry.toml'
@@ -3284,9 +2984,6 @@ def k69():
             runs(w, 't1')
             assert used() == models[0], f'{route}: {used()}'
             registry(host, **{family: models[1]})
-            if route == 'claude-console':  # it takes it when it starts again
-                subprocess.run(['pkill', '-KILL', '-f', f'native_fixture.py claude-console {state}'], check=True)
-                time.sleep(1)
             runs(w, 't2')
             assert used() == models[1], f'{route}: {used()}'
             host.unlink()
@@ -3306,9 +3003,9 @@ def k69():
             shutil.rmtree(root, ignore_errors=True)
 
 
-def k77():
+def k80():
     for route in ('claude-sdk', 'claude-agent-sdk'):
-        root = pathlib.Path(tempfile.mkdtemp(prefix='kit-k77-'))
+        root = pathlib.Path(tempfile.mkdtemp(prefix='kit-k80-'))
         state, ws = root / 'state', root / 'ws'
         ws.mkdir()
         w = Worker(route, str(state), route)
@@ -3326,6 +3023,10 @@ def k77():
 
 def k68_unknown():
     """A record that cannot be read does not say that nobody is there."""
+    def as_is(record):  # without the time of reading
+        s = record.stat()
+        return s.st_ino, s.st_mode, s.st_size, s.st_mtime_ns
+
     for damage in (lambda r: r.write_bytes(r.read_bytes()[:40]), lambda r: r.chmod(0)):
         def body(a, following, state, damage=damage):
             tree = below(a.p.pid)
@@ -3333,13 +3034,13 @@ def k68_unknown():
             a.p.wait()
             [record] = pathlib.Path(state).glob('adapter-*.owner')
             damage(record)
-            as_it_was = record.stat()
+            as_it_was = as_is(record)
             for recovering in (['t1'], []):
                 b = following(recovering)
                 seen = []
                 got = b.wait('open_failed', 5, seen)
                 assert got and record.name in got['reason'], f'opened beside an owner nobody knows: {seen}'
-                assert record.stat() == as_it_was and left(tree), 'it was not left as it is'
+                assert as_is(record) == as_it_was and left(tree), 'it was not left as it is'
             for pid in left(tree):
                 os.kill(int(pid), signal.SIGKILL)
             os.utime(record, (1, 1))  # before this boot: nothing it named is alive
@@ -3393,7 +3094,6 @@ def main():
                      ('K16 a message whose end is streamed before it is published once', k16),
                      ('K17 an agent that can only be steered is asked for words once, then the core is told', k17),
                      ('K18 a Codex without our hook is steered for its words', k18),
-                     ('K19 the last message of a console that stops before writing it is kept', k19),
                      ('K20 a thread its last app-server still holds is waited for', k20),
                      ('K21 a frozen owner is ended before its session opens again, a live one never', k21),
                      ('K22 nothing a dead worker or core left works beside the next worker', k22),
@@ -3429,22 +3129,8 @@ def main():
                      ('K51 what may be another person\'s report is not a Muse prompt\'s answer', k51),
                      ('K51 what Muse still tells after a restart goes to nobody, and then all get answers', k51_restart),
                      ('K52 Muse opens nothing without the subscription account', k52),
-                     ('K53 a console is never taken over', k53),
                      ('K54 a harness gets its owner\'s standing identity, the core its name', k54),
                      ('K54 an invalid standing identity holds nothing and is told once', k54_entry),
-                     ('K55 a console turn that a tool hook ends stopped early', k55),
-                     ('K57 what a person typed with no worker there is told, and what the restart cut', k57),
-                     ('K57 what a person typed is told also when the worker dies before it tells', k57_gap),
-                     ('K57 what was typed is told though the entry ended the console', k57_reaped),
-                     ('K57 words of Claude Code that a person typed are told, and no request of ours is', k57_words),
-                     ('K57 nothing typed is dropped before it is told', k57_many),
-                     ('K57 what was written to nobody is not told', k57_unheard),
-                     ('K58 a prompt lost with its worker keeps no later answer back', k58_lost),
-                     ('K58 a prompt that a person quotes is not answered by that', k58_quoted),
-                     ('K58 two workers die over turns of ours and of a person', k58_twice),
-                     ('K58 what a person typed while no worker lived answers no request', k58_away),
-                     ('K58 a request beside the turn of a person is refused as busy', k58_beside),
-                     ('K58 no answer is another turn\'s wherever the worker dies', k58_anywhere),
                      ('K59 what a dying worker never read is known as never given', k59),
                      ('K60 the 3D package of a Muse turn goes out with its outcome', k60),
                      ('K61 a Muse package no outcome can carry is told', k61),
@@ -3454,16 +3140,19 @@ def main():
                      ('K65 Claude is shown the pictures of a message', k65),
                      ('K66 Codex is shown the pictures of a message', k66),
                      ('K67 a Muse package goes to the turn whose tool gave it', k67),
-                     ('K68 a console goes on until the next worker', k68),
                      ('K68 a record that cannot be read gives no session away', k68_unknown),
                      ('K68 a harness that cannot be written down gets no work', k68_unwritten),
                      ("K69 a model family is the registry's model at each turn", k69),
+                     ('K70 what may have been given is on the disk before it is given', k70),
+                     ('K77 what may have been given is no proof of a native session', k77),
+                     ('K78 nothing a dead worker left runs when the next one opens', k78),
+                     ('K79 a damaged journal is kept and refused', k79),
                      ("K72 Claude runs the owner's MCP servers and no other", k72),
                      ("K73 the owner's MCP servers go with Claude to another seat", k73),
                      ("K74 Claude loads the owner's plugins and not the seat's", k74),
                      ("K75 the entry reports the owner's plugins", k75),
                      ("K76 the owner's list is the one of now at each native start", k76),
-                     ('K77 Claude cannot publish on claude.ai', k77)]:
+                     ('K80 Claude cannot publish on claude.ai', k80)]:
         if not name.startswith(only):
             continue
         try:

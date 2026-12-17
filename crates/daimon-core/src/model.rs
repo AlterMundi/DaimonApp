@@ -386,7 +386,9 @@ pub struct Original {
     pub phase: Phase,
     /// Every attempt made to hand it to the harness.
     pub attempts: Vec<AttemptId>,
-    /// Turns that declined a steer of it (it is not offered to them again).
+    /// Not used any more (its attempts say it); written empty, because an
+    /// earlier version reads no original without it.
+    #[serde(default)]
     pub declined_by: Vec<TurnId>,
     /// Surface-side deduplication key.
     pub dedup: Option<String>,

@@ -795,6 +795,22 @@ fn web_incoming(id: &str, body: &Value) -> Incoming {
     }
 }
 
+/// A control whose sender gets no answer (Telegram, the journal): a resume that
+/// is refused is told in the conversation.
+pub(crate) fn unanswered_control(
+    core: &mut Core,
+    now: Timestamp,
+    id: &ConversationId,
+    op: &str,
+    arg: String,
+    seed: Option<String>,
+) -> Result<(), CoreError> {
+    if op == "resume" {
+        return crate::flag::stop_settling(id).and_then(|()| core.resume_or_tell(now, id));
+    }
+    control_core(core, now, id, op, arg, seed)
+}
+
 /// One implementation of a conversation control, for a request accepted
 /// directly and for one taken from the ingress journal.
 pub(crate) fn control_core(
@@ -1070,7 +1086,7 @@ pub(crate) fn telegram_command_core(
                 core.resolve(now, &OriginalId::new(target), action)
             }
         }
-        other => control_core(core, now, id, other, arg, None),
+        other => unanswered_control(core, now, id, other, arg, None),
     }
 }
 

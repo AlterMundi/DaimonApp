@@ -471,6 +471,34 @@ mod tests {
         }
     }
 
+    /// The journal has no answer to give: a resume that comes before what was
+    /// stopped has ended is told in the conversation, and the stop stays.
+    #[test]
+    fn an_early_resume_is_told_to_the_human() {
+        let mut s = sim::Sim::new();
+        let sid = s.conversation("100:8", "h");
+        s.say("100:8", "work");
+        let (turn, _) = s.start(&sid);
+        let home = sim::c("100:8");
+        let asks = |s: &mut sim::Sim, op: &str| {
+            let (t, home) = (s.t(), home.clone());
+            let done = crate::ingress::control(&mut s.core, t, &home, op, &sim::human());
+            done.unwrap_or_else(|e| panic!("{op}: {e}"));
+            s.drain();
+            let view = s.obs();
+            let told = view.deliveries.iter();
+            let told = told.filter(|d| d.text.starts_with("Not resumed: the current turn"));
+            (told.count(), view.conversations[0].stop_state.clone())
+        };
+        assert_eq!(asks(&mut s, "stop"), (0, Some("stopping".into())));
+        assert_eq!(asks(&mut s, "resume"), (1, Some("stopping".into())));
+        let ended = daimon_core::model::TurnResult::interrupted(
+            daimon_core::model::InterruptCause::Requested,
+        );
+        s.outcome(&sid, &turn, ended);
+        assert_eq!(asks(&mut s, "resume"), (1, None));
+    }
+
     /// #1694: requests of two conversations that waited together get a turn
     /// each, also across a restart between them: a plain answer, with no
     /// declaration, reaches only the one it is for.

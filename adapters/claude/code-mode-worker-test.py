@@ -280,7 +280,9 @@ class Worker(unittest.TestCase):
                          {"resultId": final, "inputTokens": 2, "outputTokens": 5,
                           "cacheReadInputTokens": 7, "cacheCreationInputTokens": 0})
 
-    def composer_fixture(self, module, console, draft, *, working=False, clears=True):
+    def composer_fixture(self, module, console, draft, *, working=False, clears=True,
+                         cancel_clears=False, cancel_clears_on_second=False, attached=False, attaches_after_escape=False,
+                         repaint_after_escape=False):
         """A console whose composer holds DRAFT. Escape twice empties it when
         CLEARS (Claude Code's clear), Escape while working would interrupt;
         tmux pastes append a label and Enter submits the whole composer.
@@ -290,6 +292,8 @@ class Worker(unittest.TestCase):
         sep = "─" * 40
 
         def screen():
+            if repaint_after_escape and state["escapes"]:
+                return "history\n❯ "
             spinner = "✻ Thinking…\n" if working else ""
             return f"header\n{spinner}{sep}\n❯ {state['composer']}\n{sep}\n  ⏵⏵ bypass permissions on"
 
@@ -305,6 +309,13 @@ class Worker(unittest.TestCase):
                 state["escapes"] += 1
                 if state["escapes"] == 2 and clears:
                     state["composer"] = ""
+            elif name == "C-c":
+                self.assertFalse(working or attached)
+                state.setdefault("cancel_times", []).append(clock[0])
+                if len(state["cancel_times"]) == 2:
+                    self.assertGreaterEqual(state["cancel_times"][1] - state["cancel_times"][0], 5)
+                if cancel_clears or (cancel_clears_on_second and len(state["cancel_times"]) == 2):
+                    state["composer"] = ""
             elif name == "Enter":
                 if state["composer"]:
                     state["submitted"].append(state["composer"])
@@ -317,6 +328,8 @@ class Worker(unittest.TestCase):
             patch.object(console, "screen", side_effect=screen),
             patch.object(console, "tmux", side_effect=tmux),
             patch.object(console, "key", side_effect=key),
+            patch.object(console, "attached_clients", side_effect=lambda: int(
+                attached or attaches_after_escape and bool(state["escapes"]))),
             patch.object(module.time, "sleep", side_effect=sleep),
             patch.object(module.time, "monotonic", side_effect=lambda: clock[0]),
         ):
@@ -351,11 +364,31 @@ class Worker(unittest.TestCase):
             # A draft that does not clear refuses the paste: nothing is pasted
             # over it and nothing is submitted.
             result, keys, submitted = self.composer_fixture(module, console, "old", clears=False)
-            self.assertEqual((result, keys, submitted), (False, ["Escape", "Escape"], []))
+            self.assertEqual((result, keys, submitted), (False, ["Escape", "Escape", "C-c", "C-c"], []))
+            self.assertEqual(
+                self.composer_fixture(module, console, "old", clears=False, cancel_clears=True),
+                (True, ["Escape", "Escape", "C-c", "Enter"], ["[Pasted text #2 +2 lines]"]),
+            )
+            self.assertEqual(
+                self.composer_fixture(module, console, "old", clears=False, cancel_clears_on_second=True),
+                (True, ["Escape", "Escape", "C-c", "C-c", "Enter"], ["[Pasted text #2 +2 lines]"]),
+            )
+            self.assertEqual(
+                self.composer_fixture(module, console, "human draft", attached=True),
+                (False, [], []),
+            )
+            self.assertEqual(
+                self.composer_fixture(module, console, "old", attaches_after_escape=True),
+                (False, ["Escape"], []),
+            )
+            self.assertEqual(
+                self.composer_fixture(module, console, "old", repaint_after_escape=True),
+                (False, ["Escape"], []),
+            )
             # A working console keeps its composer: no Escape, which would
-            # interrupt it; the paste goes ahead as before.
-            result, keys, _ = self.composer_fixture(module, console, "queued", working=True)
-            self.assertNotIn("Escape", keys)
+            # interrupt it; neither the old draft nor a new paste is sent.
+            self.assertEqual(self.composer_fixture(module, console, "queued", working=True),
+                             (False, [], []))
 
     def paste_fixture(self, module, console, draft_before, after_paste, enters_dropped, *, repaint=None):
         """A composer that shows the paste once tmux pasted it and drops the

@@ -171,3 +171,40 @@ fn failed_commit_after_the_observed_end_retries_only_the_notification() {
     x.idle(400).expect("idle");
     assert_eq!(stopped_notices(&mut x), 1);
 }
+
+/// The worker is told to end and does not: nobody is told that it stopped, the
+/// person is told that it has not, once, and that it stopped when it has.
+#[test]
+fn a_worker_that_does_not_end_is_told_before_it_is_said_to_be_stopped() {
+    let program = sibling_executable("daimon-reference-adapter")
+        .expect("build daimon-adapter-reference before this test");
+    let spec = AdapterSpec {
+        program,
+        args: Vec::new(),
+    };
+    let caps = descriptor(&spec, "minimal")
+        .expect("descriptor")
+        .capabilities;
+    let mut x = Ctx::new(&spec, "minimal", caps, |_| {}).expect("context");
+    let sid = pending_stop(&mut x);
+    let unended = |o: &daimon_core::observe::Observation| {
+        let told = o.deliveries.iter();
+        told.filter(|d| d.text.starts_with("Not stopped yet"))
+            .count()
+    };
+    x.host().inject_wait_failures(u32::MAX);
+    x.wait("told", Duration::from_secs(30), |o| unended(o) == 1)
+        .expect("told that it does not end");
+    x.idle(500).expect("idle");
+    assert_eq!(unended(&x.obs()), 1);
+    assert_eq!(stop_state(&mut x).as_deref(), Some("stopping"));
+    assert_eq!(stopped_notices(&mut x), 0);
+    x.host().inject_wait_failures(0);
+    x.wait("stopped", Duration::from_secs(10), |o| {
+        o.conversations
+            .iter()
+            .any(|c| c.session.as_ref() == Some(&sid) && c.stop_state.as_deref() == Some("stopped"))
+    })
+    .expect("stopped once the end is observed");
+    assert_eq!(stopped_notices(&mut x), 1);
+}

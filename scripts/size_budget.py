@@ -9,6 +9,7 @@ usage: scripts/size_budget.py [--json] [--strict]
 """
 import json
 import pathlib
+import re
 import sys
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -34,7 +35,7 @@ PARTS = [
     # copied into each (§7.2); its budget was raised in M3 (docs/core-m3-gate.md,
     # "Sizes"), and the four parts together stay under three adapters' budgets.
     ('adapter kit (shared by the production adapters)', ['adapters/kit/src'], 2_000, 'adapter'),
-    ('adapter: claude (sdk and console modes)', ['adapters/claude-contract/src'], 1_500, 'adapter'),
+    ('adapter: claude', ['adapters/claude-contract/src'], 1_500, 'adapter'),
     ('adapter: codex', ['adapters/codex-contract/src'], 1_500, 'adapter'),
     ('adapter: acp family (qwen, goose, antigravity, muse, minimax)', ['adapters/acp-contract/src'], 1_500, 'adapter'),
     ('production adapters together (kit, claude, codex, acp)',
@@ -64,19 +65,53 @@ TODAY = [
 EXT = {'.rs': '//', '.py': '#', '.mjs': '//', '.js': '//', '.sh': '#'}
 
 
+MODULE = re.compile(r'\s*(?:pub(?:\([^)]*\))? )?mod (\w+)\s*([;{])')
+
+
+def product(path):
+    """The lines of a Rust file without its `#[cfg(test)]` modules, and the
+    files of those that have their own. (rustfmt puts the end of a module at
+    the indent of its start.)"""
+    lines, out, files, i = path.read_text(errors='replace').splitlines(), [], set(), 0
+    while i < len(lines):
+        at = i
+        if lines[i].strip() == '#[cfg(test)]':
+            while at < len(lines) and lines[at].strip().startswith('#['):
+                at += 1
+            found = MODULE.match(lines[at]) if at < len(lines) else None
+            if found and found[2] == ';':
+                named = re.search(r'#\[path = "(.*)"\]', '\n'.join(lines[i:at]))
+                own = path.parent if path.name in ('lib.rs', 'main.rs', 'mod.rs') else path.parent / path.stem
+                files |= {(path.parent / named[1]).resolve()} if named else {
+                    (own / f'{found[1]}.rs').resolve(), (own / found[1] / 'mod.rs').resolve()}
+                i = at + 1
+                continue
+            if found:
+                end = lines[i][:len(lines[i]) - len(lines[i].lstrip())] + '}'
+                while at + 1 < len(lines) and lines[at] != end:
+                    at += 1
+                i = at + 1
+                continue
+        out.append(lines[i])
+        i += 1
+    return out, files
+
+
 def count(paths):
     total = 0
     for p in paths:
         base = ROOT / p
         files = [base] if base.is_file() else sorted(base.rglob('*')) if base.exists() else []
+        rust = {f: product(f) for f in files if f.is_file() and f.suffix == '.rs'}
+        tests = set().union(*(own for _, own in rust.values()))
         for f in files:
-            if not f.is_file() or f.suffix not in EXT or '__pycache__' in f.parts:
+            if f.resolve() in tests or not f.is_file() or f.suffix not in EXT or '__pycache__' in f.parts:
                 continue
             if f.name.endswith(('-test.py', '_test.py', '.test.mjs')) or f.name.startswith('test_'):
                 continue
             marker = EXT[f.suffix]
             in_block = False
-            for line in f.read_text(errors='replace').splitlines():
+            for line in rust[f][0] if f in rust else f.read_text(errors='replace').splitlines():
                 s = line.strip()
                 if not s:
                     continue

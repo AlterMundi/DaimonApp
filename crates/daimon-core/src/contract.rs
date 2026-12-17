@@ -458,6 +458,10 @@ pub enum AdapterEvent {
     OpenFailed {
         /// Why.
         reason: String,
+        /// All that an earlier worker of the session ran has ended (1.10): the
+        /// session is this one's, though it cannot open. Absent: not known.
+        #[serde(default)]
+        ended: bool,
     },
     /// The turn is prepared; nothing has reached the model.
     Prepared {

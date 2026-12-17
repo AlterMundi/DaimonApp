@@ -48,6 +48,15 @@ impl Core {
         })
     }
 
+    /// The host tried to end a session's worker, and did not see that this
+    /// process and all it started have ended. [`Core::on_adapter_exit`] says
+    /// when it did.
+    pub fn on_adapter_unended(&mut self, now: Timestamp, session: &SessionId, process: u32) {
+        if let Some(link) = self.links.get_mut(session) {
+            link.unended = Some((process, now));
+        }
+    }
+
     #[allow(clippy::too_many_lines)]
     fn adapter_event(&mut self, sid: &SessionId, event: AdapterEvent) {
         let Some(session) = self.state.sessions.get(sid).cloned() else {
@@ -98,6 +107,7 @@ impl Core {
                 // ran in an earlier one, and ends nothing here.
                 self.apply_recovered(sid, recovered);
                 self.close_attempts(sid);
+                self.left.remove(sid);
                 if let Some(link) = self.links.get_mut(sid) {
                     link.opened = true;
                 }
@@ -106,7 +116,11 @@ impl Core {
                 }
                 self.sync_goal(sid);
             }
-            AdapterEvent::OpenFailed { reason } => {
+            AdapterEvent::OpenFailed { reason, ended } => {
+                if ended {
+                    self.left.remove(sid);
+                    self.links.entry(sid.clone()).or_default().alone = true;
+                }
                 self.did_not_open(sid, &reason);
                 self.fence(sid, FenceReason::OpenFailed { reason });
             }
@@ -439,8 +453,6 @@ impl Core {
             return;
         };
         if state == AttemptState::NotSent {
-            o.declined_by.push(turn.id.clone());
-            self.put_original(o);
             self.force_phase(&oid, Phase::Queued);
             return;
         }
@@ -555,6 +567,9 @@ impl Core {
         let TurnState::Finished { result, .. } = &turn.state else {
             return;
         };
+        if *result == TurnResult::Uncertain {
+            self.left.insert(turn.session.clone());
+        }
         self.emit(EventKind::TurnFinished {
             turn: tid.clone(),
             result: result_name(result).into(),
@@ -695,7 +710,7 @@ impl Core {
             }
         }
         let link = self.link(&turn.session);
-        if !link.opened || link.ending {
+        if !link.opened || link.leaving().is_some() {
             return;
         }
         if *result == TurnResult::Uncertain {
@@ -1175,6 +1190,8 @@ impl Core {
                 d.covers.push(oid.clone());
                 self.put_delivery(d);
             }
+            // Every part may have been published before.
+            self.publication_receipt(oid);
         }
     }
 
@@ -1588,7 +1605,7 @@ impl Core {
                 (TurnState::Recovering, _) => {}
                 // This worker ended by itself: what it ran may not have. The
                 // next one sees to that before it opens.
-                (TurnState::Running, Some(_)) if resumable && !link.ending => {
+                (TurnState::Running, Some(_)) if resumable && link.ending.is_none() => {
                     self.recovering(t);
                 }
                 (_, Some((_, InterruptReason::Human))) => {
@@ -1605,7 +1622,7 @@ impl Core {
             return;
         }
         let waits = |core: &Self| core.failures.get(sid).is_some_and(|f| f.retry_at.is_some());
-        if !link.opened && !link.ending && !waits(self) {
+        if !link.opened && link.ending.is_none() && !waits(self) {
             self.did_not_open(sid, "its worker ended before it opened");
             // Once may be chance: another starts at once.
             if let Some(f) = self.failures.get_mut(sid).filter(|f| f.count == 1) {
@@ -1650,6 +1667,17 @@ impl Core {
 
     /// Recovery at open (see [`Core::open`]).
     pub(crate) fn recover(&mut self) {
+        let mut newest: BTreeMap<SessionId, &Turn> = BTreeMap::new();
+        for t in self.state.turns.values() {
+            let known = newest.entry(t.session.clone()).or_insert(t);
+            if known.started_at <= t.started_at {
+                *known = t;
+            }
+        }
+        newest.retain(|_, t| {
+            matches!(&t.state, TurnState::Finished { result, .. } if *result == TurnResult::Uncertain)
+        });
+        self.left = newest.into_keys().collect();
         let sending: Vec<Delivery> = self
             .state
             .deliveries
@@ -1742,6 +1770,7 @@ impl Core {
         for sid in unanswered {
             self.end_worker(&sid);
         }
+        self.tell_unended();
         let live: Vec<Turn> = self.live_turns().cloned().collect();
         for t in live {
             match t.interrupt_requested {
@@ -1760,6 +1789,32 @@ impl Core {
                     self.end_worker(&t.session);
                 }
                 _ => {}
+            }
+        }
+    }
+
+    /// A stop waits for the end of a worker that does not end: its human is
+    /// told that, once.
+    fn tell_unended(&mut self) {
+        let (now, grace) = (self.now, self.config.interrupt_grace_ms);
+        let stopping: Vec<_> = self
+            .state
+            .conversations
+            .values()
+            .filter(|c| c.stop.as_ref().is_some_and(|s| s.confirmed_at.is_none()))
+            .filter_map(|c| Some((c.id.clone(), c.session.clone()?)))
+            .collect();
+        for (id, sid) in stopping {
+            let late = |l: &super::Link| {
+                !l.end_told && l.leaving().is_some_and(|at| at.plus(grace) <= now)
+            };
+            if self.links.get(&sid).is_some_and(late) {
+                let why = self.waits_for(&id);
+                let text = format!(
+                    "Not stopped yet: {why}, so something may still run here. I tell you when it has ended; until then it cannot be resumed."
+                );
+                let told = self.notice_home(&id, Vec::new(), text);
+                self.links.entry(sid).or_default().end_told = told;
             }
         }
     }
@@ -1796,11 +1851,12 @@ impl Core {
     /// here: the turn stays live until the host reports the observed end
     /// of that worker (`on_adapter_exit`).
     pub(crate) fn end_worker(&mut self, sid: &SessionId) {
+        let now = self.now;
         let link = self.links.entry(sid.clone()).or_default();
-        if link.ending {
+        if link.ending.is_some() {
             return;
         }
-        link.ending = true;
+        link.ending = Some(now);
         self.effect(Effect::End {
             session: sid.clone(),
             restart: true,

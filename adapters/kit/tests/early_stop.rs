@@ -15,7 +15,6 @@ fn recovered_evidence_keeps_the_early_stop() {
     let turn = JTurn {
         given: true,
         turn: TurnId::new("t1"),
-        native: None,
         attempts: Vec::new(),
         outcome: Some(TurnResult::completed(Vec::new())),
         unreported: true,

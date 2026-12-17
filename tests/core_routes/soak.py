@@ -40,7 +40,7 @@ FAULTS = {
     'acp_reconnect': ('acp-qwen', 'acp', 'real: the ACP agent process is killed mid-turn (the connection drops) and '
                       'the adapter reconnects a new one to the same session'),
     'quota_refusal': ('claude-sdk', 'any', 'simulated: the harness refuses the prompt for quota before any work'),
-    'expired_permits': ('claude-console', 'any', 'simulated: the identity host refuses the binding for a window, then renews'),
+    'expired_permits': ('codex', 'any', 'simulated: the identity host refuses the binding for a window, then renews'),
     'deploy_rollback': ('claude-sdk', 'any', 'real: SIGTERM with an active turn, a copy of the binary from another path, then back'),
     'lost_outcome': ('claude-sdk', 'any', 'simulated: the harness accepts, drafts, and never sends an outcome'),
 }

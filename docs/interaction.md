@@ -1359,6 +1359,11 @@ the session before sending input. If the selected session cannot be resumed, the
 original stays saved. An explicit `/new` rotates the topic generation and lets
 the next original establish a fresh native session. Gateway keeps the history it already retained for the
 topic. Send a short handoff to give the fresh session the context it needs.
+For Claude, a rejected root with no native input receipt, no correction and an
+earlier completed turn in the same scope can preserve that session for the next
+original. This does not retry the rejected root, clear a hold, or make an
+uncertain outcome safe to replay.
+
 The original with the resume failure is never sent to the replacement
 automatically. The Gateway logs the failed continuation reason and local turn.
 Codex also supports an

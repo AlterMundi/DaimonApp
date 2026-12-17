@@ -1,8 +1,9 @@
 //! The Claude Code transcript (one JSON entry per line): a native history
-//! the adapter follows in console mode and reads for late evidence.
+//! the adapter reads for late evidence.
 
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{ErrorKind, Read, Seek, SeekFrom};
 use std::os::unix::fs::{FileExt as _, MetadataExt as _};
+use std::path::{Path, PathBuf};
 
 use daimon_adapter_kit::{End, Journal};
 use daimon_core::model::EarlyStop;
@@ -32,42 +33,6 @@ pub fn text(content: &Value) -> String {
     }
 }
 
-/// Whether this content is what Claude writes where a turn was interrupted: a
-/// list of one text block. The same words typed by a person are a plain string.
-pub fn interrupted(content: &Value) -> bool {
-    let Some([block]) = content.as_array().map(Vec::as_slice) else {
-        return false;
-    };
-    matches!(
-        block["text"].as_str(),
-        Some("[Request interrupted by user]" | "[Request interrupted by user for tool use]")
-    )
-}
-
-/// The prompt of an entry that someone submitted, by the entry's own marks and
-/// never by its words: what the console wrote for itself (the summary of a
-/// compaction, a hook's reason) is marked so, and a prompt that joined a
-/// running turn is an attachment.
-pub fn typed(e: &Value) -> Option<String> {
-    let attached = &e["attachment"];
-    let (marks, content) = match e["type"].as_str()? {
-        "user" => (e, &e["message"]["content"]),
-        "attachment"
-            if attached["type"] == "queued_command"
-                && attached["commandMode"] != "task-notification" =>
-        {
-            (attached, &attached["prompt"])
-        }
-        _ => return None,
-    };
-    let its_own = ["isMeta", "isCompactSummary", "isSidechain"]
-        .iter()
-        .any(|mark| marks[*mark] == true);
-    let text = text(content);
-    let its_own = its_own || content[0]["type"] == "tool_result" || interrupted(content);
-    (!its_own && !text.trim().is_empty()).then_some(text)
-}
-
 /// The ids of a message's tool calls (`tool_use`, `id`) or of the calls its
 /// results answer (`tool_result`, `tool_use_id`).
 pub fn tools(content: &Value, kind: &str, id: &str) -> Vec<String> {
@@ -76,28 +41,6 @@ pub fn tools(content: &Value, kind: &str, id: &str) -> Vec<String> {
         .iter()
         .filter(|b| b["type"] == kind)
         .filter_map(|b| b[id].as_str().map(str::to_string))
-        .collect()
-}
-
-/// New complete entries of a transcript since `offset` (updated).
-pub fn read_new(path: &str, offset: &mut u64) -> Vec<Value> {
-    let Ok(mut f) = std::fs::File::open(path) else {
-        return Vec::new();
-    };
-    if f.seek(SeekFrom::Start(*offset)).is_err() {
-        return Vec::new();
-    }
-    let mut buf = String::new();
-    if f.read_to_string(&mut buf).is_err() {
-        return Vec::new();
-    }
-    let Some(end) = buf.rfind('\n') else {
-        return Vec::new();
-    };
-    *offset += end as u64 + 1;
-    buf[..end]
-        .lines()
-        .filter_map(|l| serde_json::from_str(l).ok())
         .collect()
 }
 
@@ -178,11 +121,6 @@ impl Cursor {
             return None;
         }
         Some(format!("v3:{}:{:016x}", self.offset, self.prefix))
-    }
-
-    /// The end of the last complete line counted, in bytes.
-    pub fn offset(&self) -> u64 {
-        self.offset
     }
 
     /// The same count as [`lines`] (a last line without its newline
@@ -324,10 +262,36 @@ fn prefix<'a>(body: &'a [u8], reference: &str) -> Option<&'a [u8]> {
     (whole_lines && fnv_more(FNV_BASIS, prefix) == hash).then_some(prefix)
 }
 
-/// Where in this transcript an anchor reference stands, in bytes.
-pub fn offset(path: &str, reference: &str) -> Option<u64> {
-    let body = std::fs::read(path).ok()?;
-    prefix(&body, reference).map(|p| p.len() as u64)
+/// The transcript Claude Code keeps of a session, in its configuration
+/// directory: it resumes no session without one, and begins none that has one.
+/// Where that directory is not known, Claude Code itself refuses to begin one
+/// that has one.
+pub fn find(env: &[(String, String)], native: &str) -> Result<Option<String>, String> {
+    let of = |name: &str| env.iter().find(|(k, _)| k == name).map(|(_, v)| v);
+    let home = of("CLAUDE_CONFIG_DIR").map(PathBuf::from);
+    let home = home.or_else(|| Some(Path::new(of("HOME")?).join(".claude")));
+    let look = |projects: &Path| {
+        for project in projects.read_dir()? {
+            let project = project?.path();
+            let path = project.join(format!("{native}.jsonl"));
+            if project.is_dir() && path.try_exists()? {
+                return Ok(Some(path.display().to_string()));
+            }
+        }
+        Ok(None)
+    };
+    home.map_or(Ok(None), |h| look(&h.join("projects")))
+        .or_else(|e: std::io::Error| match e.kind() {
+            ErrorKind::NotFound => Ok(None),
+            _ => Err(format!("the record of the session: {e}")),
+        })
+}
+
+/// Makes the arguments for a new session those that resume it.
+pub fn resume(args: &mut [String]) {
+    if let Some(a) = args.iter_mut().find(|a| *a == "--session-id") {
+        *a = "--resume".into();
+    }
 }
 
 /// Moves a transcript into the project directory of another workspace
@@ -357,6 +321,29 @@ mod tests {
             .create(true)
             .open(path);
         assert!(f.and_then(|mut f| f.write_all(s.as_bytes())).is_ok());
+    }
+
+    #[test]
+    fn the_record_of_a_session_is_found_wherever_it_worked() {
+        let dir = std::env::temp_dir().join(format!("transcript-find-{}", std::process::id()));
+        let env = [("CLAUDE_CONFIG_DIR".into(), dir.display().to_string())];
+        assert_eq!(super::find(&env, "n1"), Ok(None));
+        let projects = dir.join("projects");
+        assert!(std::fs::create_dir_all(projects.join("-w")).is_ok());
+        assert!(std::fs::write(projects.join("a-file"), "").is_ok());
+        assert_eq!(super::find(&env, "n1"), Ok(None));
+        let path = projects.join("-w/n1.jsonl");
+        assert!(std::fs::write(&path, "").is_ok());
+        assert_eq!(
+            super::find(&env, "n1"),
+            Ok(Some(path.display().to_string()))
+        );
+        // What cannot be looked at is not missing.
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(std::fs::create_dir_all(&dir).is_ok());
+        assert!(std::os::unix::fs::symlink("projects", projects).is_ok());
+        assert!(super::find(&env, "n1").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The incremental count is always the whole-file count, and a
@@ -406,41 +393,6 @@ mod tests {
         assert!(std::fs::remove_dir(&path).is_ok());
         assert_eq!(c.lines(p), Some(0));
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// What somebody submitted is told by the marks of its entry, not by its
-    /// words (review of #1710, r3).
-    #[test]
-    fn what_the_console_wrote_for_itself_is_known_by_its_marks() {
-        use serde_json::json;
-        let words = "This session is being continued from a previous conversation";
-        let user = |marks: serde_json::Value| {
-            let mut e = json!({ "type": "user", "message": { "content": words } });
-            if let (Some(e), Some(marks)) = (e.as_object_mut(), marks.as_object()) {
-                e.extend(marks.clone());
-            }
-            super::typed(&e)
-        };
-        assert_eq!(user(json!({})).as_deref(), Some(words));
-        for mark in ["isMeta", "isCompactSummary", "isSidechain"] {
-            assert_eq!(user(json!({ mark: true })), None);
-        }
-        let joined = |mode: &str| {
-            super::typed(&json!({ "type": "attachment", "attachment":
-                { "type": "queued_command", "commandMode": mode, "prompt": words } }))
-        };
-        assert_eq!(joined("prompt").as_deref(), Some(words));
-        assert_eq!(joined("task-notification"), None);
-        for words in [
-            "[Request interrupted by user]",
-            "[Request interrupted by user for tool use]",
-        ] {
-            let typed = |content: serde_json::Value| {
-                super::typed(&json!({ "type": "user", "message": { "content": content } }))
-            };
-            assert_eq!(typed(json!(words)).as_deref(), Some(words));
-            assert_eq!(typed(json!([{ "type": "text", "text": words }])), None);
-        }
     }
 
     fn entry(kind: &str, uuid: &str, text: &str) -> String {
