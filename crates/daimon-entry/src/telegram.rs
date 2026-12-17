@@ -26,33 +26,6 @@ const FILE_WAIT: Duration = Duration::from_secs(150);
 /// The largest picture Telegram takes as a photo; a larger one is a document.
 const MAX_PHOTO: u64 = 10_000_000;
 
-/// What one write tells about itself.
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) enum Outcome {
-    /// Telegram took it (its message id, when given).
-    Published(Option<String>),
-    /// Known not written: nothing was sent (no connection) or Telegram
-    /// refused it for its rate limit. Owed again.
-    NotSent,
-    /// Anything else: the write may have reached Telegram (a relay 502 after
-    /// Telegram accepted, a lost answer, a refusal the relay may have
-    /// produced after sending). Uncertain: never sent again by itself; the
-    /// human resolves it.
-    Uncertain,
-}
-
-/// The outcome of one write, from what came back.
-pub(crate) fn outcome(sent: Sent) -> Outcome {
-    match sent {
-        Sent::Answered { status: 200, body } => {
-            let v: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
-            Outcome::Published(v["result"]["message_id"].as_i64().map(|m| m.to_string()))
-        }
-        Sent::Answered { status: 429, .. } | Sent::Refused => Outcome::NotSent,
-        Sent::Answered { .. } | Sent::Unacknowledged => Outcome::Uncertain,
-    }
-}
-
 /// The send loop: woken by every core change.
 pub(crate) fn run(handle: &HostHandle, config: &Config) {
     let Some(wake) = call(handle, |core, _| core.wake()) else {
@@ -106,12 +79,19 @@ pub(crate) fn run(handle: &HostHandle, config: &Config) {
                 blocked_until = Some(Instant::now() + Duration::from_secs(secs));
             }
             let id = d.id.clone();
-            let result = outcome(sent);
-            let unsent = result == Outcome::NotSent;
-            let _ = call(handle, move |core, now| match result {
-                Outcome::Published(message) => core.delivery_published(now, &id, message),
-                Outcome::NotSent => core.delivery_unsent(now, &id),
-                Outcome::Uncertain => core.delivery_unacknowledged(now, &id),
+            // Known not written: no connection, or a refusal for the rate limit.
+            let unsent = matches!(sent, Sent::Refused | Sent::Answered { status: 429, .. });
+            let _ = call(handle, move |core, now| match sent {
+                Sent::Answered { status: 200, body } => {
+                    let v: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                    let message = v["result"]["message_id"].as_i64().map(|m| m.to_string());
+                    core.delivery_published(now, &id, message)
+                }
+                _ if unsent => core.delivery_unsent(now, &id),
+                // It may have reached Telegram (a relay 502 after Telegram
+                // took it, a lost answer, another refusal): never sent again
+                // by itself; the human resolves it.
+                _ => core.delivery_unacknowledged(now, &id),
             });
             if unsent {
                 // Owed again, first: no later part goes out before it.
@@ -187,27 +167,4 @@ fn form(address: &Value, field: &str, file: &TurnFile, bytes: &[u8]) -> (String,
     body.extend_from_slice(bytes);
     let _ = write!(body, "\r\n--{boundary}--\r\n");
     (format!("multipart/form-data; boundary={boundary}"), body)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn only_a_known_unsent_write_is_owed_again() {
-        let answered = |status: u16, body: &str| Sent::Answered {
-            status,
-            body: body.into(),
-        };
-        assert_eq!(
-            outcome(answered(200, r#"{"ok":true,"result":{"message_id":5}}"#)),
-            Outcome::Published(Some("5".into()))
-        );
-        assert_eq!(outcome(answered(429, "{}")), Outcome::NotSent);
-        assert_eq!(outcome(Sent::Refused), Outcome::NotSent);
-        // A relay 502 after Telegram accepted, a lost answer: never re-posted.
-        assert_eq!(outcome(answered(502, "{}")), Outcome::Uncertain);
-        assert_eq!(outcome(answered(400, "{}")), Outcome::Uncertain);
-        assert_eq!(outcome(Sent::Unacknowledged), Outcome::Uncertain);
-    }
 }

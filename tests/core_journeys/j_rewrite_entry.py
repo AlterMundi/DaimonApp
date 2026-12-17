@@ -24,7 +24,8 @@ I3. #Rewrite's consultation of the Integradora is refused before it opens
    receiver, the delivery uncertain, never re-posted.
 5. a long answer (a 4,096-character message echoed back) reaches Telegram
    as ordered parts within its limit; a Bot API that refuses longer texts
-   (400) never sees one; every part published once, none uncertain.
+   (400) never sees one; its first write is held by the rate limit (429) and
+   goes out again; every part published once, none uncertain.
 6. a failed recovery read never lets a later message overtake a Stop: with
    the entry down, a message, a bare /stop and a later message are
    journaled; the first two are reserved and the first is made unreadable.
@@ -562,6 +563,7 @@ def long_answer(x):
     marker = f'long-{time.time_ns()}'
     body = (marker + ' ' + 'palabra ñandú 🐆 café, ' * 400)[:4096]
     x.bot.refuse_when = lambda method, b: 400 if method == 'sendMessage' and units(b.get('text', '')) > 4096 else None
+    x.bot.limit_when = lambda method, b: method == 'sendMessage' and marker in b.get('text', '')   # the first try: 429
     try:
         x.say(body)
         original = wait('the long message is an original', lambda: x.originals(lambda o: marker in o['text']), 30)[0]
@@ -575,15 +577,16 @@ def long_answer(x):
         texts = [d['text'] for d in ds]
         with x.bot.lock:
             refused = [w for w in x.bot.writes if w.get('x_refused') and marker in w.get('text', '')]
+            limited = [w for w in x.bot.writes if w.get('x_limited') and marker in w.get('text', '')]
             delivered = [m['text'] for m in x.bot.sent if m.get('message_thread_id') == 8 and m['text'] in texts]
         counts = {'parts': len(ds), 'within_limit': all(units(t) <= 4096 for t in texts),
                   'numbered': [d['part'] for d in ds] == list(range(len(ds))) and all(d['parts'] == len(ds) for d in ds),
-                  'whole': body in ''.join(texts), 'refused_writes': len(refused),
+                  'whole': body in ''.join(texts), 'refused_writes': len(refused), 'limited_writes': len(limited),
                   'posted_in_order': delivered == texts, 'uncertain': sum('uncertain' in json.dumps(d['state']) for d in ds),
                   'settled': original['id'] in [o['id'] for o in x.originals(lambda o: o['outcome'] == 'settled')]}
         assert counts['parts'] >= 2, counts
         assert {k: v for k, v in counts.items() if k != 'parts'} == {
-            'within_limit': True, 'numbered': True, 'whole': True, 'refused_writes': 0, 'posted_in_order': True,
+            'within_limit': True, 'numbered': True, 'whole': True, 'refused_writes': 0, 'limited_writes': 1, 'posted_in_order': True,
             'uncertain': 0, 'settled': True}, counts
         report('5 a long answer in parts within the limit', counts)
     finally:
