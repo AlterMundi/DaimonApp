@@ -24,6 +24,7 @@ pub mod files;
 pub mod journal;
 pub mod launch;
 pub mod mcp;
+pub mod plugins;
 pub mod render;
 pub mod servers;
 mod words;
