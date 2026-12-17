@@ -130,6 +130,8 @@ K52 Without the subscription account no Muse session opens, starts or moves:
 K54 The owner's standing identity reaches the harness whole, and the adapter
     attests the name. A revision that is not valid fences no session: the last
     valid one is served, with one notice, and one when it is valid (#1605).
+    A resumed Codex thread is told the new text once; Codex itself goes on with
+    the instructions the thread began with.
 K59 What the core sent to a worker that died before it read it never reached the
     harness: the next worker says which attempts may have, so the core serves the
     others instead of telling them as cut.
@@ -2559,6 +2561,28 @@ def k54():
             shutil.rmtree(root, ignore_errors=True)
 
 
+def k54_resumed():
+    root = pathlib.Path(tempfile.mkdtemp(prefix='kit-k54-'))
+    state, native = str(root / 'state'), None
+    (root / 'ws').mkdir()
+    try:
+        for n, words in enumerate(('One', 'Two', 'Two', 'Three')):
+            w = Worker('codex', state, 'h')
+            try:
+                w.send({**open_req(str(root / 'ws'), native),
+                        'config': {'routes': [], 'placeholders': [], 'standing_identity': words}})
+                native = w.wait('opened', 30)['native_session']
+                runs(w, f't{n}a')
+                runs(w, f't{n}b')
+            finally:
+                w.close()
+        told = json.loads(next(pathlib.Path(state).glob('native-*.json')).read_text())['told']
+        assert [own(t).split('\n\n')[-1] for t in told] == ['One', 'Two', 'Three'], told
+    finally:
+        subprocess.run(['pkill', '-f', state], check=False)
+        shutil.rmtree(root, ignore_errors=True)
+
+
 def k54_entry():
     root = pathlib.Path(tempfile.mkdtemp(prefix='kit-k54-'))
     cmd, file = entry_config(root, []), root / 'identity.md'
@@ -3300,6 +3324,7 @@ def main():
                      ('K51 what Muse still tells after a restart goes to nobody, and then all get answers', k51_restart),
                      ('K52 Muse opens nothing without the subscription account', k52),
                      ('K54 a harness gets its owner\'s standing identity, the core its name', k54),
+                     ('K54 a resumed Codex thread is told its new standing identity once', k54_resumed),
                      ('K54 an invalid standing identity holds nothing and is told once', k54_entry),
                      ('K59 what a dying worker never read is known as never given', k59),
                      ('K60 the 3D package of a Muse turn goes out with its outcome', k60),

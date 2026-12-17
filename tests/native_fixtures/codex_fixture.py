@@ -191,6 +191,7 @@ class AppServer:
                 continue
             p = msg.get('params') or {}
             if method == 'initialize':
+                self.experimental = (p.get('capabilities') or {}).get('experimentalApi') is True
                 self.ok(msg, {'userAgent': 'codex-fixture'})
             elif method == 'hooks/list':
                 hooks = [{'key': HOOK_KEY, 'eventName': 'preToolUse', 'command': self.hook, 'source': 'sessionFlags',
@@ -211,6 +212,7 @@ class AppServer:
                                'turns': []}
                 self.native = Native(self.state, self.thread['id'], self.cwd)
                 self.native.record['identity'] = p.get('developerInstructions')
+                self.native.record['told'] = [p.get('developerInstructions')]
                 self.native.save()
                 self.save()
                 self.ok(msg, {'thread': {'id': self.thread['id']}, 'cwd': self.cwd, 'model': 'fixture'})
@@ -243,6 +245,17 @@ class AppServer:
                 self.save()
                 self.ok(msg, {'thread': {'id': t['id']}, 'cwd': self.cwd, 'model': 'fixture'})
             elif method == 'turn/start':
+                # What the model is told (`told`): the first instructions stay
+                # on a resume, and a context is added when it changed.
+                if p.get('additionalContext') is not None:
+                    if not self.experimental:
+                        self.fail(msg, 'turn/start.additionalContext requires experimentalApi capability')
+                        continue
+                    for key, entry in p['additionalContext'].items():
+                        known = self.native.record.setdefault('context', {})
+                        if known.get(key) != entry:
+                            known[key] = entry
+                            self.native.record['told'].append(entry['value'])
                 self.images(p)
                 self.native.record.setdefault('models', []).append(p.get('model'))
                 text = ''.join(i.get('text', '') for i in p.get('input', []))
