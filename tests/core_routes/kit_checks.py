@@ -1006,7 +1006,9 @@ def k21():
             b = following(['t1'], stop=True)
             assert b.wait('opened', 1.5) is None, f'{route}: opened beside its owner'
             got = b.wait('opened', 15)
-            assert got and got['recovered'][0]['outcome'] is None, f'{route}: {got}'
+            # The console outlives its owner, and its record shows the Stop.
+            stopped = got and got['recovered'][0]['outcome']
+            assert got and (stopped or {}).get('result') == ('interrupted' if route == 'claude-console' else None), f'{route}: {got}'
             assert a.p.poll() == -signal.SIGKILL, f'{route}: the owner was left: {a.p.poll()}'
             assert not left(tree), f'{route}: opened beside {left(tree)}'
             time.sleep(7)
@@ -2010,7 +2012,7 @@ def followed(text, body, wait=2000, meanwhile=lambda worker, state: None):
         shutil.rmtree(root, ignore_errors=True)
 
 
-def answer(got, state):
+def followed_answer(got, state):
     outcome = got and got['recovered'][0]['outcome']
     assert outcome and outcome['result'] == 'completed', f'cut: {got}'
     assert len(ends(state)) == 1, f'run twice: {ends(state)}'
@@ -2021,7 +2023,7 @@ def k53():
     def works(following, state):
         b, seen = following(), []
         got = b.wait('opened', 30, seen)
-        said = answer(got, state)
+        said = followed_answer(got, state)
         assert said[-1] == 'The second answer' and 'The first answer' not in said, said
         assert [e for e in seen if e.get('event') == 'work' and e['turn'] == 't2'], 'its work was not told'
         assert not [e for e in seen if e.get('event') == 'external_original'], seen
@@ -2038,13 +2040,13 @@ def k53():
         b = following()
         time.sleep(1)
         b.p.stdin.close()
-        assert answer(following().wait('opened', 30), state) == ['The second answer']
+        assert followed_answer(following().wait('opened', 30), state) == ['The second answer']
     followed('Second [fixture:soak=k53,slow=5000,reply=The second answer]', core_again, wait=15000)
 
 
 def k53_tool():
     def silent_tool(following, state):
-        said = answer(following().wait('opened', 30), state)
+        said = followed_answer(following().wait('opened', 30), state)
         assert said[-1] == 'The second answer', said
     followed('Second [fixture:soak=k53,work_first=speak,tool_ms=4500,reply=The second answer]', silent_tool, wait=1800,
              meanwhile=lambda *_: time.sleep(0.85))
@@ -2070,7 +2072,7 @@ def k53_asks():
         call = b.wait('controller_call', 10)
         assert call and call['turn'] == 't2' and call['op']['op'] == 'goal_get', call
         b.send({'op': 'controller', 'call': call['call'], 'reply': {'reply': 'ok', 'goal': None, 'consultation': None}})
-        assert answer(b.wait('opened', 10), state) == ['The second answer']
+        assert followed_answer(b.wait('opened', 10), state) == ['The second answer']
     followed('Second [fixture:soak=k53,ask_late=2500,reply=The second answer]', asks, wait=15000)
 
 
@@ -2088,7 +2090,7 @@ def k53_steered():
             attempts = json.loads(journal.read_text())['turns'][-1]['attempts']
             type_in(state, next(a['text'] for a in attempts if a['attempt'] == 'a-t3'))
         got = b.wait('opened', 30, seen)
-        assert 'The second answer' in answer(got, state)[0], got
+        assert 'The second answer' in followed_answer(got, state)[0], got
         assert ['a-t3', 'incorporated'] in got['recovered'][0]['attempts'], got
         b.wait('external_original', 2, seen)
         others = [e['text'] for e in seen if e.get('event') == 'external_original']
@@ -2098,7 +2100,7 @@ def k53_steered():
                  wait=15000, meanwhile=corrected)
 
     def same_words(following, state):
-        said = answer(following().wait('opened', 30), state)
+        said = followed_answer(following().wait('opened', 30), state)
         assert said[:2] == ['Understood: Again'] * 2 and said[2].startswith('The second answer'), said
     again = 'Again [fixture:soak=k53,work_first=speak,slow=6000,reply=The second answer]'
     followed(again, same_words, wait=15000, meanwhile=functools.partial(corrected, text=again))
