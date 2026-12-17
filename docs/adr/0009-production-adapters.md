@@ -22,9 +22,11 @@ cannot act out.
    the controller tools as an MCP helper, and the stop hook. Each adapter is a
    `Backend` that translates its native protocol into normalized events.
    Only an answer that names the attempt proves that a steer was received, never
-   an equal text in an echo or in the harness's history (#1721). Between the
-   write and that answer, the end of the worker leaves it uncertain: told once,
-   never sent again. For Claude (2.1.346) that can be most of a turn: it
+   an equal text in an echo or in the harness's history (#1721). From the
+   durable record of the send until that answer, the end of the worker leaves it
+   uncertain: told once, never sent again. The record comes before the native
+   write, so a steer that never went out can be told as uncertain too; that is
+   kept on purpose, as the other order could send one twice. For Claude (2.1.346) that can be most of a turn: it
    takes a steer in, and replays it, with the next tool result or once the turn
    is over. Codex and Muse answer the request itself. A steer that comes before
    the harness took the prompt waits in the kit, which the journal does not
