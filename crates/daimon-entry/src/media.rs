@@ -6,14 +6,18 @@
 //! down by the command the old engine uses (`[voice]` of its configuration), after
 //! the same checks; what it wrote is shown to the person. This happens beside
 //! the ingress loop: the conversation's later messages wait for it and a Stop
-//! does not. What cannot be read is told, never dropped.
+//! does not: it ends the commands at work, and none starts before Resume. The
+//! command may be paid by use, so in doubt it is not asked. What cannot be read
+//! is told, never dropped.
 
 use std::collections::BTreeMap;
-use std::io::{Read as _, Write as _};
+use std::io::{ErrorKind, Read as _, Write as _};
 use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::mpsc::RecvTimeoutError;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -22,6 +26,7 @@ use daimon_core::files::digest;
 use daimon_core::host::HostHandle;
 use daimon_core::ids::ConversationId;
 use daimon_core::model::{Attachment, InputKind};
+use daimon_engine_flag::JournalEntry;
 use rustix::process::{Pid, Signal, kill_process_group};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -40,8 +45,11 @@ const PNG: &str = "image/png";
 const JPEG: &str = "image/jpeg";
 const GIF: &str = "image/gif";
 const WEBP: &str = "image/webp";
-/// How long a file stays once no waiting message carries it.
-const KEPT: Duration = Duration::from_secs(24 * 3600);
+/// How often the files nobody needs are looked for.
+const SWEEP: Duration = Duration::from_secs(3600);
+/// How long after the last look that found it needed a file goes: at least a
+/// day after the last waiting message that carried it.
+const KEPT: Duration = Duration::from_secs(25 * 3600);
 /// How much of a transcript the person is shown.
 const SHOWN: usize = 1_800;
 
@@ -191,46 +199,130 @@ pub(crate) fn finish(
     }
 }
 
+/// Set when the person stops: from then on the job of a file starts no command
+/// and writes nothing.
+#[derive(Clone, Default)]
+struct Stopped(Arc<Mutex<bool>>);
+
+impl Stopped {
+    fn set(&self) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = true;
+    }
+
+    fn is(&self) -> bool {
+        self.unless(|| ()).is_none()
+    }
+
+    /// Does this unless the person stopped; a Stop meanwhile waits for its end.
+    fn unless<R>(&self, f: impl FnOnce() -> R) -> Option<R> {
+        let stopped = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        (!*stopped).then(f)
+    }
+}
+
 /// The files being read, by journal item.
 pub(crate) struct Media {
-    reader: Reader,
-    jobs: BTreeMap<u64, JoinHandle<Got>>,
+    handle: HostHandle,
+    config: Config,
+    jobs: BTreeMap<u64, (JoinHandle<Got>, Stopped)>,
+    swept: Option<Instant>,
 }
 
 impl Media {
     pub fn new(handle: &HostHandle, config: &Config) -> Self {
         Self {
-            reader: Reader {
-                handle: handle.clone(),
-                config: config.clone(),
-            },
+            handle: handle.clone(),
+            config: config.clone(),
             jobs: BTreeMap::new(),
+            swept: None,
         }
+    }
+
+    fn receipts(&self) -> PathBuf {
+        self.config.dir.join("media")
+    }
+
+    fn receipt(&self, seq: u64) -> PathBuf {
+        self.receipts().join(format!("{seq}.json"))
+    }
+
+    /// Whether the file of an item is being read.
+    pub fn reads(&self, seq: u64) -> bool {
+        self.jobs.contains_key(&seq)
     }
 
     /// What became of the file of an item; `None` while it is being read.
     pub fn take(&mut self, seq: u64, brought: &Brought) -> Option<Got> {
-        let job = self.jobs.entry(seq).or_insert_with(|| {
-            let (reader, brought) = (self.reader.clone(), brought.clone());
-            std::thread::spawn(move || reader.read(seq, &brought))
-        });
-        if !job.is_finished() {
+        if !self.reads(seq) {
+            let reader = Reader {
+                handle: self.handle.clone(),
+                config: self.config.clone(),
+                receipt: self.receipt(seq),
+                stopped: Stopped::default(),
+            };
+            let (stopped, brought) = (reader.stopped.clone(), brought.clone());
+            let job = std::thread::spawn(move || reader.read(&brought));
+            self.jobs.insert(seq, (job, stopped));
+        }
+        if !self.jobs.get(&seq)?.0.is_finished() {
             return None;
         }
         let failed = |_| Got::Nothing("this entry failed while it read it".into());
-        let job = self.jobs.remove(&seq)?;
+        let (job, _) = self.jobs.remove(&seq)?;
         Some(job.join().unwrap_or_else(failed))
     }
 
     /// A Stop came after it: nobody waits for it any more.
     pub fn stopped(&mut self, seq: u64) -> Got {
-        self.jobs.remove(&seq);
+        if let Some((_, stopped)) = self.jobs.remove(&seq) {
+            stopped.set();
+        }
         Got::Nothing("you stopped the conversation before it was".into())
     }
 
-    /// The item is settled: its receipt is not needed.
+    /// The item is settled in the journal too: its receipt is not needed.
     pub fn settled(&self, seq: u64) {
-        let _ = std::fs::remove_file(self.reader.receipt(seq));
+        let _ = std::fs::remove_file(self.receipt(seq));
+    }
+
+    /// Removes, now and then, what nobody needs any more. `items` are all that
+    /// are not settled.
+    pub fn sweep(&mut self, items: &[JournalEntry]) {
+        if self.swept.is_some_and(|at| at.elapsed() < SWEEP) {
+            return;
+        }
+        let Some(mut needed) = call(&self.handle, |core, _| core.attached()) else {
+            return;
+        };
+        self.swept = Some(Instant::now());
+        let waits = |name: &str| items.iter().any(|e| e.seq.to_string() == name);
+        for e in items {
+            if let Ok(Some(Step::Kept(f) | Step::Done(Got::File(f)))) = step(&self.receipt(e.seq)) {
+                needed.insert(f.digest);
+            }
+        }
+        sweep(&self.receipts(), waits);
+        sweep(&self.config.attachments(), |name| {
+            needed.contains(&format!("sha256:{name}"))
+        });
+    }
+}
+
+/// Removes the files of a directory that were not needed for long. The time of
+/// one that is needed, by its name without ending, is the time of this look.
+fn sweep(dir: &Path, needed: impl Fn(&str) -> bool) {
+    let now = SystemTime::now();
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        // Adapters give a picture a second name there, with its ending.
+        let path = entry.path();
+        if needed(&path.file_stem().unwrap_or_default().to_string_lossy()) {
+            let _ = std::fs::File::open(&path).and_then(|f| f.set_modified(now));
+            continue;
+        }
+        let last = entry.metadata().and_then(|m| m.modified());
+        if last.is_ok_and(|t| now.duration_since(t).is_ok_and(|age| age > KEPT)) {
+            let _ = std::fs::remove_file(path);
+        }
     }
 }
 
@@ -238,71 +330,68 @@ impl Media {
 /// nor has speech written down a second time.
 #[derive(Serialize, Deserialize)]
 enum Step {
+    /// The voice message is here.
+    Kept(Attachment),
     /// The command was started.
     Asked,
     Done(Got),
 }
 
-#[derive(Clone)]
+/// The step an item reached; an error when there is one that cannot be read.
+fn step(receipt: &Path) -> std::io::Result<Option<Step>> {
+    match std::fs::read(receipt) {
+        Ok(body) => Ok(Some(serde_json::from_slice(&body)?)),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// The job of one file.
 struct Reader {
     handle: HostHandle,
     config: Config,
+    receipt: PathBuf,
+    stopped: Stopped,
 }
 
 impl Reader {
-    fn receipt(&self, seq: u64) -> PathBuf {
-        self.config.dir.join("media").join(format!("{seq}.json"))
-    }
-
-    fn read(&self, seq: u64, brought: &Brought) -> Got {
-        let receipt = self.receipt(seq);
-        let known = std::fs::read(&receipt).ok();
-        match known.and_then(|b| serde_json::from_slice(&b).ok()) {
-            Some(Step::Done(got)) => return got,
-            Some(Step::Asked) => {
+    fn read(&self, brought: &Brought) -> Got {
+        let kept = match step(&self.receipt) {
+            Ok(None) => None,
+            Ok(Some(Step::Kept(file))) => Some(file),
+            Ok(Some(Step::Done(got))) => return got,
+            Ok(Some(Step::Asked)) => {
                 return Got::Nothing(
                     "this entry stopped while it was written down, which is not asked twice".into(),
                 );
             }
-            None => self.sweep(),
-        }
+            Err(e) => {
+                eprintln!("daimon-entry: {}: {e}", self.receipt.display());
+                return Got::Nothing(
+                    "this entry does not know how far it came with it; send it again".into(),
+                );
+            }
+        };
         let got = match brought.kind {
             Kind::Picture => self.picture(brought),
-            Kind::Voice => self.voice(brought, &receipt),
+            Kind::Voice => self.voice(brought, kept),
             Kind::Audio => self.audio(brought),
             Kind::Other => Err("only pictures and sound are".into()),
         };
         let got = got.unwrap_or_else(Got::Nothing);
-        if let Err(e) = write(
-            &receipt,
-            &json!(Step::Done(got.clone())).to_string().into_bytes(),
-        ) {
-            eprintln!("daimon-entry: {}: {e}", receipt.display());
+        if let Err(e) = self.reached(&Step::Done(got.clone())) {
+            eprintln!("daimon-entry: {}: {e}", self.receipt.display());
         }
         got
     }
 
-    /// Removes what nobody needs any more.
-    fn sweep(&self) {
-        let Some(needed) = call(&self.handle, |core, _| core.attached()) else {
-            return;
-        };
-        let now = SystemTime::now();
-        for dir in [self.config.attachments(), self.config.dir.join("media")] {
-            for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
-                // Adapters give a picture a second name there, with its ending.
-                let name = PathBuf::from(entry.file_name());
-                let name = name.file_stem().unwrap_or_default().to_string_lossy();
-                let name = format!("sha256:{name}");
-                let old = entry
-                    .metadata()
-                    .and_then(|m| m.modified())
-                    .is_ok_and(|t| now.duration_since(t).is_ok_and(|age| age > KEPT));
-                if old && !needed.contains(&name) {
-                    let _ = std::fs::remove_file(entry.path());
-                }
-            }
-        }
+    /// Writes down how far it came, unless the person stopped.
+    fn reached(&self, step: &Step) -> Result<(), String> {
+        let body = json!(step).to_string();
+        self.stopped
+            .unless(|| write(&self.receipt, body.as_bytes()))
+            .ok_or("the person stopped")?
+            .map_err(|e| format!("this entry cannot write ({e})"))
     }
 
     fn picture(&self, b: &Brought) -> Result<Got, String> {
@@ -332,7 +421,7 @@ impl Reader {
         Ok(Got::File(file))
     }
 
-    fn voice(&self, b: &Brought, receipt: &Path) -> Result<Got, String> {
+    fn voice(&self, b: &Brought, kept: Option<Attachment>) -> Result<Got, String> {
         let taken = self.taken(&b.media_type)?;
         if b.seconds > MAX_SECONDS {
             return if taken {
@@ -341,8 +430,20 @@ impl Reader {
                 Err("it is longer than two minutes".into())
             };
         }
-        let (file, path) = self.keep(b, &b.media_type, &self.download(b, MAX_FILE)?)?;
-        let said = self.transcribe(&path, receipt);
+        let here = |f: &Attachment| {
+            let path = self.path(&f.digest);
+            let body = std::fs::read(&path).ok()?;
+            (digest(&body) == f.digest).then_some(path)
+        };
+        let before = kept.and_then(|f| here(&f).map(|path| (f, path)));
+        let (file, path) = if let Some(before) = before {
+            before
+        } else {
+            let new = self.keep(b, &b.media_type, &self.download(b, MAX_FILE)?)?;
+            self.reached(&Step::Kept(new.0.clone()))?;
+            new
+        };
+        let said = self.transcribe(&path);
         if !taken {
             let _ = std::fs::remove_file(&path);
         }
@@ -352,6 +453,9 @@ impl Reader {
     /// Whether the harness takes files of this type, once it has said so.
     fn taken(&self, media_type: &str) -> Result<bool, String> {
         for _ in 0..240 {
+            if self.stopped.is() {
+                break;
+            }
             let conversation = ConversationId::new(&self.config.conversation.id);
             let media_type = media_type.to_string();
             let taken = call(&self.handle, move |core, _| {
@@ -375,6 +479,9 @@ impl Reader {
         let url = format!("{}/downloadFile", self.config.telegram);
         let ask = json!({ "file_id": b.file_id }).to_string();
         for wait in [1, 4, 0] {
+            if self.stopped.is() {
+                break;
+            }
             let wait_for = Duration::from_secs(60);
             match http::post(&url, "application/json", ask.as_bytes(), wait_for) {
                 Sent::Answered { status: 200, body } if body.len() as u64 > most => {
@@ -390,6 +497,11 @@ impl Reader {
         Err("it could not be downloaded; send it again".into())
     }
 
+    fn path(&self, digest: &str) -> PathBuf {
+        let hex = digest.trim_start_matches("sha256:");
+        self.config.attachments().join(hex)
+    }
+
     /// Keeps a file under its own digest, for this user only.
     fn keep(
         &self,
@@ -398,8 +510,7 @@ impl Reader {
         body: &[u8],
     ) -> Result<(Attachment, PathBuf), String> {
         let digest = digest(body);
-        let hex = digest.trim_start_matches("sha256:");
-        let path = self.config.attachments().join(hex);
+        let path = self.path(&digest);
         write(&path, body).map_err(|e| format!("it could not be kept ({e})"))?;
         let file = Attachment {
             name: b.name.clone(),
@@ -413,7 +524,7 @@ impl Reader {
     /// Speech as text, as the old engine takes it: the whole clip is decoded
     /// first and silence is not sent; the command runs once, and what it did
     /// not finish is not asked again.
-    fn transcribe(&self, path: &Path, receipt: &Path) -> Result<String, String> {
+    fn transcribe(&self, path: &Path) -> Result<String, String> {
         let voice = self.config.voice.as_ref();
         let voice = voice.ok_or("this entry has nobody to write it down")?;
         let (program, args) = voice
@@ -423,7 +534,8 @@ impl Reader {
         let mut decode = Command::new("ffmpeg");
         decode.args(["-v", "error", "-nostdin", "-i"]).arg(path);
         decode.args(["-vn", "-ac", "1", "-ar", "16000", "-f", "f32le", "pipe:1"]);
-        let sound = run(decode, MAX_SECONDS * RATE * 4, Duration::from_secs(15))
+        let wait = Duration::from_secs(15);
+        let sound = run(decode, MAX_SECONDS * RATE * 4, wait, &self.stopped)
             .ok_or("it cannot be decoded, or is longer than two minutes")?;
         let loud = |v: &[u8]| {
             let v = <[u8; 4]>::try_from(v).map_or(0.0, f32::from_le_bytes);
@@ -432,12 +544,11 @@ impl Reader {
         if !sound.chunks_exact(4).any(loud) {
             return Err("nothing is heard in it".into());
         }
-        write(receipt, json!(Step::Asked).to_string().as_bytes())
-            .map_err(|e| format!("this entry cannot write ({e})"))?;
+        self.reached(&Step::Asked)?;
         let mut command = Command::new(program);
         command.args(args).arg(path);
         let wait = Duration::from_secs(voice.timeout_seconds);
-        run(command, 64 * 1024, wait)
+        run(command, 64 * 1024, wait, &self.stopped)
             .and_then(|out| said(&out))
             .ok_or_else(|| "it could not be written down; send it again or write it".into())
     }
@@ -475,16 +586,20 @@ fn write(path: &Path, body: &[u8]) -> std::io::Result<()> {
     let mut file = options.open(&part)?;
     file.write_all(body)?;
     file.sync_all()?;
-    std::fs::rename(part, path)
+    std::fs::rename(part, path)?;
+    // So that the name outlives a power cut too.
+    path.parent()
+        .map_or(Ok(()), |dir| std::fs::File::open(dir)?.sync_all())
 }
 
 /// What a command writes, when it ends well in time with no more than `most`
-/// bytes. Nothing it started outlives it.
-fn run(mut command: Command, most: u64, wait: Duration) -> Option<Vec<u8>> {
+/// bytes, and the person does not stop. Nothing it started outlives it.
+fn run(mut command: Command, most: u64, wait: Duration, stopped: &Stopped) -> Option<Vec<u8>> {
     let end = Instant::now() + wait;
     command.process_group(0);
     command.stdin(Stdio::null()).stderr(Stdio::null());
-    let mut child = command.stdout(Stdio::piped()).spawn().ok()?;
+    command.stdout(Stdio::piped());
+    let mut child = stopped.unless(|| command.spawn())?.ok()?;
     let mut stdout = child.stdout.take()?.take(most + 1);
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
@@ -492,15 +607,22 @@ fn run(mut command: Command, most: u64, wait: Duration) -> Option<Vec<u8>> {
         let read = stdout.read_to_end(&mut out);
         let _ = tx.send(read.ok().map(|_| out));
     });
-    let out = rx.recv_timeout(wait).ok().flatten();
+    let tick = Duration::from_millis(10);
+    let goes_on = || Instant::now() < end && !stopped.is();
+    let out = loop {
+        match rx.recv_timeout(tick) {
+            Err(RecvTimeoutError::Timeout) if goes_on() => {}
+            read => break read.ok().flatten(),
+        }
+    };
     let out = out.filter(|o| o.len() as u64 <= most);
     let mut well = false;
-    while out.is_some() && Instant::now() < end {
+    while out.is_some() && goes_on() {
         if let Ok(Some(status)) = child.try_wait() {
             well = status.success();
             break;
         }
-        std::thread::sleep(Duration::from_millis(10));
+        std::thread::sleep(tick);
     }
     let _ = kill_process_group(Pid::from_child(&child), Signal::KILL);
     let _ = child.wait();
@@ -577,7 +699,7 @@ mod tests {
         let sh = |script: &str, most: u64| {
             let mut c = Command::new("sh");
             c.args(["-c", script]);
-            run(c, most, Duration::from_millis(500))
+            run(c, most, Duration::from_millis(500), &Stopped::default())
         };
         assert_eq!(sh("printf abc", 3).as_deref(), Some(&b"abc"[..]));
         assert_eq!(sh("printf abcd", 3), None);
@@ -586,5 +708,45 @@ mod tests {
         assert_eq!(sh("printf abc; sleep 20 & sleep 20", 3), None);
         assert_eq!(sh("exec >&-; sleep 20", 3), None);
         assert!(start.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn a_stop_ends_a_command_and_lets_none_start() {
+        let stopped = Stopped::default();
+        let long = || {
+            let mut c = Command::new("sh");
+            c.args(["-c", "sleep 20 & sleep 20"]);
+            run(c, 3, Duration::from_secs(20), &stopped)
+        };
+        let start = Instant::now();
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                std::thread::sleep(Duration::from_millis(100));
+                stopped.set();
+            });
+            assert_eq!(long(), None);
+        });
+        assert_eq!(long(), None);
+        assert!(start.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn a_file_goes_a_day_after_it_was_last_needed() {
+        let dir = std::env::temp_dir().join(format!("daimon-sweep-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap_or_else(|e| panic!("{e}"));
+        let long_ago = SystemTime::now() - 3 * KEPT;
+        let names = ["needed", "needed.jpg", "old", "old.jpg"];
+        for name in names {
+            let made = std::fs::File::create(dir.join(name));
+            let made = made.and_then(|f| f.set_modified(long_ago));
+            made.unwrap_or_else(|e| panic!("{e}"));
+        }
+        let left = || names.map(|n| dir.join(n).exists());
+        sweep(&dir, |name| name == "needed");
+        assert_eq!(left(), [true, true, false, false]);
+        // Nobody needs it now: its day begins at the last look that did.
+        sweep(&dir, |_| false);
+        assert_eq!(left(), [true, true, false, false]);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

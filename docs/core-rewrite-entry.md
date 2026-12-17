@@ -34,13 +34,17 @@ are neither a picture nor sound.
 
 Telegram's photos, picture documents, voice and audio are read before their
 message is received; the conversation's later messages wait, in order, and a Stop
-does not (the file is then told as not read). The relay's `downloadFile` takes a
-file id and gives the bytes back, so neither the token nor Telegram's path leaves
-it. It cannot tell which chat a file id comes from; the entry asks only for
-those of its own updates. A file is kept once in `DIR/attachments` (0700, files
+does not: it ends the download and the commands at work (the file is then told
+as not read), and what is sent before Resume is read after it. Only what the
+paired human sends is fetched; from anybody else the caption arrives. The members
+of an album arrive as one message each, with its picture and caption (the old
+engine journals them as controls). The relay's `downloadFile` takes a file id
+and gives the bytes back, so neither the token nor Telegram's path leaves it, and
+only for the file of a message that waits in this conversation's journal
+(`--journal`, the flag store; without it, none). A file is kept once in `DIR/attachments` (0700, files
 0600, named by SHA-256) and goes with its message as an attachment **when the
-harness declares its type**; a day after no waiting message carries it, it is
-removed. A file is at most 20 MiB (Telegram's limit for bots); a turn takes at
+harness declares its type**; a day after the last waiting message that carried it,
+it is removed (looked at every hour). A file is at most 20 MiB (Telegram's limit for bots); a turn takes at
 most 8 files and 4 MiB together, or one larger file. What a harness gets:
 
 | Harness | Declares | A picture | Any other declared file |
@@ -51,7 +55,8 @@ most 8 files and 4 MiB together, or one larger file. What a harness gets:
 | Antigravity, Muse | PNG, JPEG | In the prompt, up to 4 MiB | None is declared |
 
 The path is in `DIR/attachments`, in the text of the message, as in the old engine;
-there a picture has a second name with its ending, by which Claude's tools know it.
+there a picture has a copy with its ending, by which Claude's tools know it, made
+anew from the checked file for each message.
 With Claude and Codex such a message is also steered into a running turn, with
 its picture. With the others it waits for the next turn.
 
@@ -67,8 +72,8 @@ the profile it selects there by default):
 
 `ffmpeg` decodes the clip first (found in the entry's `PATH`); silence and clips
 over two minutes are not sent. The command gets the file's path last and answers
-`{"text": ...}`. It runs once: a failure, or an entry that stopped meanwhile, is
-told and not asked again. The person sees "Automatic voice transcript", the
+`{"text": ...}`. It runs once: a failure, an entry that stopped meanwhile, or a
+receipt (`DIR/media`) that cannot be read, is told and not asked again. The person sees "Automatic voice transcript", the
 conversation gets the words (`voice_transcript`), and the sound itself too only
 where the harness declares it, which is Claude. A clip over two minutes goes to
 Claude as a file (#1538); elsewhere it is told as not read. Without `voice` every

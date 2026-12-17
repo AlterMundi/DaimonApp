@@ -2302,6 +2302,10 @@ def shown(route, pictures):
         x.send('p1', JPEG, 'photo', caption='What is this?')
         [answer] = wait('the answer', lambda: named(JPEG, '.jpg'))
         assert 'What is this?' in answer, answer
+        # A tool changed it in place; the same picture is sent again.
+        kept(JPEG, '.jpg').write_bytes(JPEG[::-1])
+        x.send('p1', JPEG, 'photo', caption='Once more')
+        wait('the picture as it was sent', lambda: [t for t in named(JPEG, '.jpg') if 'Once more' in t])
         for n, (body, kind, end) in enumerate(((gif, 'image/gif', '.gif'), (webp, 'image/webp', '.webp'), (large, 'image/png', '.png'),
                                                 (b'another', 'image/heic', ''), (b'not one', 'image/png', ''))):
             x.send(f'd{n}', body, 'document', file={'mime_type': kind})
@@ -2313,7 +2317,7 @@ def shown(route, pictures):
         assert 'Reply: ' in answer and 'Work' in answer, answer
         [record] = (x.root / 'entry' / 'adapter').glob('native-*.json')
         record = json.loads(record.read_text())
-        pictures(record, [(JPEG, 'image/jpeg', kept(JPEG, '.jpg')), (gif, 'image/gif', kept(gif, '.gif')),
+        pictures(record, [(JPEG, 'image/jpeg', kept(JPEG, '.jpg'))] * 2 + [(gif, 'image/gif', kept(gif, '.gif')),
                           (webp, 'image/webp', kept(webp, '.webp')), (large, 'image/png', kept(large, '.png')),
                           (PNG, 'image/png', kept(PNG, '.png'))])
 
@@ -2321,7 +2325,7 @@ def shown(route, pictures):
 def k65():
     def blocks(record, sent):
         want = [[[kind, hashlib.sha256(body).hexdigest()]] for body, kind, _ in sent if len(body) <= 4 << 20]
-        assert len(want) == 4 and list(record['images'].values()) == want, record['images']
+        assert len(want) == 5 and list(record['images'].values()) == want, record['images']
 
     shown('claude-sdk', blocks)
     shown('claude-agent-sdk', blocks)

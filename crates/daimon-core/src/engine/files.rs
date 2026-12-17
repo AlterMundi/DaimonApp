@@ -46,6 +46,13 @@ impl Core {
         }))
     }
 
+    /// Whether the human stopped this conversation and did not resume it.
+    #[must_use]
+    pub fn stopped(&self, conversation: &ConversationId) -> bool {
+        let found = self.state.conversations.get(conversation);
+        found.is_some_and(|c| c.stop.is_some())
+    }
+
     /// The digests of the files that originals not settled yet still carry.
     #[must_use]
     pub fn attached(&self) -> BTreeSet<String> {

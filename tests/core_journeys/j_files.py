@@ -59,7 +59,7 @@ class Rig:
         self.relay_log = self.root / 'relay.log'
         self.procs.append(subprocess.Popen(
             [sys.executable, '-B', str(RELAY), '--token-file', str(self.root / 'token'), '--chat', str(CHAT),
-             '--thread', str(THREAD), '--log', str(self.relay_log), '--api', self.bot.api.rsplit('/bot', 1)[0]]))
+             '--thread', str(THREAD), '--journal', str(self.root / 'flag.sqlite'), '--log', str(self.relay_log), '--api', self.bot.api.rsplit('/bot', 1)[0]]))
         wait('the relay', lambda: self.relay_log.exists() and 'listen' in self.relay_log.read_text())
         self.relay = 'http://' + json.loads(self.relay_log.read_text().splitlines()[0])['listen'] + '/bot'
         self.flag('assign', KEY, 'new')
@@ -102,7 +102,7 @@ class Rig:
         self.entry.wait(10)
         self.start()
 
-    def say(self, text=None, control=None, **extra):
+    def say(self, text=None, control=None, kind='human', **extra):
         self.n += 1
         update = {'update_id': self.n, 'message': {
             'message_id': self.n, 'chat': {'id': CHAT}, 'message_thread_id': THREAD, 'from': {'id': 100}, **extra}}
@@ -110,7 +110,7 @@ class Rig:
             update['message']['text'] = text
         if control:
             update['x_control'] = control
-        self.flag('admit', KEY, 'old', 'telegram', 'human', f'tg:{self.n}', json.dumps(update))
+        self.flag('admit', KEY, 'old', 'telegram', kind, f'tg:{self.n}', json.dumps(update))
         return self.n
 
     def files(self, name):
