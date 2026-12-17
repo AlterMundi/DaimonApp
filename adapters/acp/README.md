@@ -1,5 +1,8 @@
 # Goose ACP foreground turn
 
+> Goose on the new core is pending for the next stage (#1632). Nobody starts it
+> before Nicolás launches that stage (2026-12-17). What follows is the old engine's.
+
 The [Gateway harness capability inventory](gateway-coverage.md) tracks the
 shared workflows, native features and qualification evidence across harnesses.
 
