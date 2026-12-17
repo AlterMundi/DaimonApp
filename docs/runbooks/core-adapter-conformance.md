@@ -98,7 +98,7 @@ Each production adapter runs the suite with its native fixture harness
 |---|---|---|---|
 | `claude-sdk` | `daimon-claude-adapter` | `sdk` | `claude-sdk` |
 | `codex` | `daimon-codex-adapter` | `app-server` | `codex` |
-| `acp-qwen`, `acp-goose`, `acp-antigravity`, `acp-muse`, `acp-minimax` | `daimon-acp-adapter` | the agent's name | `acp`; `agy` for Antigravity, `muse` for Muse (`muse serve`) |
+| `acp-goose`, `acp-antigravity`, `acp-muse` | `daimon-acp-adapter` | the agent's name | `acp`; `agy` for Antigravity, `muse` for Muse (`muse serve`) |
 
 The profile `console` (Claude Code in tmux) was removed: the Agent SDK is the one way for
 Claude (#1628) and no conversation of the new core used it. It

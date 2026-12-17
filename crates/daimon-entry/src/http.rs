@@ -1,6 +1,6 @@
 //! A minimal HTTP/1.1 client and server over `std::net` (one request per
 //! connection): the loopback Bot API relay and the status port.
-//! The same code as the test entry's; the two binaries share no library.
+//! Taken from the test entry's; the two binaries share no library.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream, ToSocketAddrs};
@@ -28,14 +28,8 @@ fn split_url(url: &str) -> Option<(String, String)> {
     Some((host.to_string(), format!("/{path}")))
 }
 
-/// POSTs a body of this content type.
-pub fn post(url: &str, content_type: &str, body: &[u8], timeout: Duration) -> Sent {
-    let headers = [("Content-Type", content_type)];
-    post_with(url, &headers, body, timeout)
-}
-
 /// POSTs a body with these headers.
-pub fn post_with(url: &str, headers: &[(&str, &str)], body: &[u8], timeout: Duration) -> Sent {
+pub fn post(url: &str, headers: &[(&str, &str)], body: &[u8], timeout: Duration) -> Sent {
     let Some((host, path)) = split_url(url) else {
         return Sent::Refused;
     };
@@ -133,24 +127,11 @@ fn handle(stream: TcpStream, handler: &dyn Fn(&Request) -> (u16, String)) -> std
     let mut parts = line.split_whitespace();
     let method = parts.next().unwrap_or("").to_string();
     let path = parts.next().unwrap_or("/").to_string();
-    let mut length = 0usize;
-    loop {
-        let mut h = String::new();
-        if reader.read_line(&mut h)? == 0 {
-            break;
-        }
-        let h = h.trim_end();
-        if h.is_empty() {
-            break;
-        }
-        if let Some((k, v)) = h.split_once(':')
-            && k.eq_ignore_ascii_case("content-length")
-        {
-            length = v.trim().parse().unwrap_or(0);
-        }
+    // Only reads are served: the headers say nothing this needs.
+    let mut header = String::new();
+    while reader.read_line(&mut header)? > 0 && !header.trim_end().is_empty() {
+        header.clear();
     }
-    let mut body = vec![0; length];
-    reader.read_exact(&mut body)?;
     let (status, out) = handler(&Request { method, path });
     let mut stream = stream;
     write!(

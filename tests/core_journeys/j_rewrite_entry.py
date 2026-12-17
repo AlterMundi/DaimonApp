@@ -15,7 +15,9 @@ Rows with cross-engine coordination off (the isolated start):
 I1-I2. the Integradora's session request to #Rewrite is refused by the old
    engine before admission (the refusal is the tool's answer); a human route
    into #Rewrite from another surface is cancelled before it is journaled.
-I3. #Rewrite's consultation of the Integradora is refused before it opens.
+I3. #Rewrite's consultation of the Integradora is refused before it opens
+   (the entry asks no other conversation yet), with coordination off and on,
+   in a new store and in one an earlier entry let ask.
 2. /status is answered as unavailable and never stops #Rewrite.
 3. a second entry for the same key refuses to start; another topic owned by
    the new engine keeps its items untaken.
@@ -23,7 +25,8 @@ I3. #Rewrite's consultation of the Integradora is refused before it opens.
    receiver, the delivery uncertain, never re-posted.
 5. a long answer (a 4,096-character message echoed back) reaches Telegram
    as ordered parts within its limit; a Bot API that refuses longer texts
-   (400) never sees one; every part published once, none uncertain.
+   (400) never sees one; its first write is held by the rate limit (429) and
+   goes out again; every part published once, none uncertain.
 6. a failed recovery read never lets a later message overtake a Stop: with
    the entry down, a message, a bare /stop and a later message are
    journaled; the first two are reserved and the first is made unreadable.
@@ -33,23 +36,22 @@ I3. #Rewrite's consultation of the Integradora is refused before it opens.
 
 Rows with coordination on:
 1. exchange: the Integradora asks #Rewrite (a session request of the old
-   engine) and gets one reply; then #Rewrite consults the Integradora
-   (a consultation of the new core) and gets one reply. Counted: what each
-   harness received and what reached each promised destination.
-2. lost receipt: the entry applies a consultation's answer and loses the
-   ledger receipt; the redelivery finds the same return (one return, read
-   once).
+   engine) and gets one reply. Counted: what each harness received and what
+   reached each promised destination.
+2. lost receipt: the entry applies the answer to a request #Rewrite made
+   through the old engine before it moved, and ends before the ledger has its
+   receipt; the redelivery finds the same return (one return, read once).
 3. lost journal ack: a human message the entry applied is marked unapplied
    (the ack was lost) and the entry restarts: one original, answered once.
    The restart resumes the same native session; the seed was given once.
-2b. a later turn quotes the consultation (SabioAstra's #1582 review, item
-   5): the Integradora's turn for a consultation ends while its retained
+2b. a later turn quotes such a request (SabioAstra's #1582 review, item
+   5): the Integradora's turn for it ends while its retained
    row is held (a phase no selector reads); a human message to the
    Integradora quoting `[obligation <id>]` runs and ends; once the row is
    back, the answer #Rewrite reads is the
-   consultation's own turn (the one linked to it when it was recorded),
+   request's own turn (the one linked to it when it was recorded),
    never the quoting turn's, and the ledger has one event for it.
-4. stop and resume with a return pending: #Rewrite consults the Integradora,
+4. stop and resume with a return pending: #Rewrite asked the Integradora,
    the human stops #Rewrite, the Integradora answers: the return is
    suppressed (the ledger keeps it as evidence), never read, also after
    /resume; #Rewrite serves the next message.
@@ -75,7 +77,6 @@ D6. a Stop that waits in the journal goes before a request that comes while
 usage: j_rewrite_entry.py <daimon-entry> <daimon-reference-adapter> <telecodex> <daimon-engine-flag>
 """
 import json
-import os
 import pathlib
 import sqlite3
 import subprocess
@@ -144,7 +145,6 @@ class Rig:
         self.tmp = tempfile.TemporaryDirectory(prefix='core-rewrite-entry-')
         self.root = pathlib.Path(self.tmp.name)
         self.store = self.root / 'flag.sqlite'
-        self.receipt_fails = self.root / 'receipt-fails'
         self.j = old_fixture()
         with open(self.j.config, 'a') as fh:
             fh.write(f'\n[engine_flag]\nstore = "{self.store}"\ncross_engine = {str(cross_engine).lower()}\n')
@@ -168,7 +168,6 @@ class Rig:
             'adapter': {'program': ADAPTER, 'profile': 'journey', 'args': []},
             'conversation': {'id': self.rewrite, 'name': 'Rewrite', 'harness': 'reference',
                              'seed_file': str(self.root / 'seed.md')},
-            'remote': [{'id': self.alpha}],
             'flag_store': str(self.store),
             'telegram': self.bot.api,
             'telegram_pacing_ms': 0,
@@ -185,8 +184,7 @@ class Rig:
         self.start()
 
     def spawn(self, config_path):
-        env = dict(os.environ, DAIMON_TEST_RECEIPT_FAILS=str(self.receipt_fails))
-        return subprocess.Popen([ENTRY, str(config_path)], stdout=self.log, stderr=self.log, env=env)
+        return subprocess.Popen([ENTRY, str(config_path)], stdout=self.log, stderr=self.log)
 
     def start(self):
         ready = pathlib.Path(self.config['ready_file'])
@@ -244,6 +242,19 @@ class Rig:
         journals it for the new core)."""
         self.j.admit(text, topic=8)
 
+    def asked_before(self, text):
+        """A request #Rewrite made to the Integradora through the old engine
+        before it moved: its obligation, and the item the old engine answers."""
+        request = f'before-{time.time_ns()}'
+        with sqlite3.connect(self.store) as db:
+            db.execute('INSERT INTO obligations(id, requester, executor, instruction, author, state, created_at)'
+                       " VALUES(?, ?, ?, ?, ?, 'open', ?)",
+                       (request, self.rewrite, self.alpha, f'i-{request}',
+                        json.dumps({'kind': 'session_request', 'from': self.rewrite}), time.time_ns() // 1_000_000))
+        cli(self.store, 'admit', self.alpha, 'new', 'session_request', 'return', f'obligation:{request}',
+            json.dumps({'text': text, 'obligation': request, 'from': self.rewrite, 'from_name': 'Rewrite'}))
+        return request
+
     def consulted_turn(self, n):
         return wait(f'the Integradora took consultation {n}', lambda: len(self.j.consulted) >= n and self.j.consulted[n - 1])
 
@@ -260,7 +271,6 @@ def report(name, counts):
 
 def exchange(x):
     j = x.j
-    # 1a. The Integradora asks #Rewrite (old engine -> new core).
     m1 = f'rewrite-answer-{time.time_ns()}'
     parent = j.instructions(7)[0][0]
     ok, result = j.tool(7, 'session_request', {'parent_instruction': parent, 'request_id': f'r{time.time_ns()}',
@@ -286,29 +296,7 @@ def exchange(x):
     assert counts_a['integradora_harness_read_reply'] == 1, counts_a
     assert counts_a['rewrite_telegram_posts_of_reply'] == 0, counts_a   # internal: never on a human surface
     j.answer(7, 'Integradora read the reply.')
-    report('1a Integradora asks #Rewrite', counts_a)
-
-    # 1b. #Rewrite consults the Integradora (new core -> old engine).
-    q = f'question-{time.time_ns()}'
-    m2 = f'integradora-answer-{time.time_ns()}'
-    x.say(f'Ask the Integradora {q}. [fixture:consult={x.alpha}]')
-    thread, turn, prompt = x.consulted_turn(1)
-    assert q in prompt and thread == 'native-topic-7', prompt
-    j.reply(thread, turn, f'The Integradora answers {m2}')
-    wait('#Rewrite read the return', lambda: x.harness_read(m2) >= 1, 60)
-    wait('#Rewrite published its answer', lambda: x.posts(m2), 30)
-    time.sleep(2)
-    consult = [e for e in x.events(x.rewrite) if e['obligation']['author'].get('kind') == 'consultation']
-    counts_b = {'integradora_harness_read_question': x.old_read(q),
-                'events': len(consult), 'receipts': [bool(e['receipt']) for e in consult],
-                'rewrite_harness_read_return': x.harness_read(m2),
-                'rewrite_telegram_posts_with_return': len(x.posts(m2)),
-                'telegram_posts_in_rewrite': len(x.posts(''))}
-    assert counts_b['integradora_harness_read_question'] == 1, counts_b
-    assert counts_b['events'] == 1 and counts_b['receipts'] == [True], counts_b
-    assert counts_b['rewrite_harness_read_return'] == 1, counts_b
-    assert counts_b['rewrite_telegram_posts_with_return'] == 1, counts_b
-    report('1b #Rewrite consults the Integradora', counts_b)
+    report('1 Integradora asks #Rewrite', counts_a)
 
 
 def lost_receipt(x):
@@ -316,21 +304,27 @@ def lost_receipt(x):
     q = f'question-{time.time_ns()}'
     m = f'integradora-late-{time.time_ns()}'
     before = len(j.consulted)
-    x.say(f'Ask the Integradora {q}. [fixture:consult={x.alpha}]')
+    x.asked_before(f'What do you know of {q}?')
     thread, turn, _ = x.consulted_turn(before + 1)
-    x.receipt_fails.touch()
     j.reply(thread, turn, f'The Integradora answers {m}')
-    wait('the return was applied with its receipt lost', lambda: x.harness_read(m) >= 1, 60)
-    pending = [e for e in x.events(x.rewrite) if m in json.dumps(e['body'])]
-    assert len(pending) == 1 and pending[0]['receipt'] is None, pending
-    x.receipt_fails.unlink()
+    wait('the return was applied', lambda: x.harness_read(m), 60)
+    wait('its receipt', lambda: all(e['receipt'] for e in x.events(x.rewrite) if m in json.dumps(e['body'])))
+    applied = [e for e in x.events(x.rewrite) if m in json.dumps(e['body'])]
+    assert len(applied) == 1, applied
+    x.kill()
+    with sqlite3.connect(x.store) as db:   # it ended before the receipt was written
+        event = (applied[0]['event_id'],)
+        db.execute('UPDATE obligation_events SET receipt=NULL, delivered_by=NULL, delivered_at=NULL WHERE event_id=?', event)
+        db.execute('DELETE FROM obligation_log WHERE event_id=?', event)
+        db.execute("UPDATE obligations SET state='open' WHERE id=?", (applied[0]['obligation']['id'],))
+    x.start()
     wait('the redelivery recorded the receipt', lambda: all(e['receipt'] for e in x.events(x.rewrite) if m in json.dumps(e['body'])))
     time.sleep(2)
     event = [e for e in x.events(x.rewrite) if m in json.dumps(e['body'])][0]
     returns = x.originals(lambda o: m in o['text'])
     counts = {'returns': len(returns), 'receipt_is_the_return': event['receipt'] == returns[0]['id'],
-              'rewrite_harness_read_return': x.harness_read(m), 'telegram_posts': len(x.posts(m))}
-    assert counts == {'returns': 1, 'receipt_is_the_return': True, 'rewrite_harness_read_return': 1, 'telegram_posts': 1}, counts
+              'rewrite_harness_read_return': x.harness_read(m)}
+    assert counts == {'returns': 1, 'receipt_is_the_return': True, 'rewrite_harness_read_return': 1}, counts
     report('2 lost ledger receipt, redelivered', counts)
 
 
@@ -345,9 +339,9 @@ def quoted_obligation(x):
     own = f'integradora-own-{time.time_ns()}'
     quoted = f'integradora-quoted-{time.time_ns()}'
     before = len(j.consulted)
-    x.say(f'Ask the Integradora {q}. [fixture:consult={x.alpha}]')
+    obligation = x.asked_before(f'What do you know of {q}?')
     thread, turn, prompt = x.consulted_turn(before + 1)
-    obligation = prompt.split('[obligation ', 1)[1].split(']', 1)[0]
+    assert f'[obligation {obligation}]' in prompt, prompt
     dedup = f'obligation:{obligation}'
     # The answer is not taken while the retained row is held (a phase no
     # selector reads, and the worker's outcome does not move): the
@@ -419,14 +413,13 @@ def stop_with_return_pending(x):
     q = f'question-{time.time_ns()}'
     m = f'integradora-after-stop-{time.time_ns()}'
     before = len(j.consulted)
-    x.say(f'Ask the Integradora {q}. [fixture:consult={x.alpha}]')
+    request = x.asked_before(f'What do you know of {q}?')
     thread, turn, _ = x.consulted_turn(before + 1)
     obligation = [e for e in cli(x.store, 'obligations', x.rewrite)]  # events so far
     x.say('/stop')
     wait('#Rewrite stopped', lambda: any(c['stopped'] for c in x.observe()['conversations'] if c['id'] == x.rewrite))
     with sqlite3.connect(x.store) as db:
-        states = db.execute("SELECT state FROM obligations WHERE requester=? AND author LIKE '%consultation%'"
-                            " ORDER BY created_at DESC LIMIT 1", (x.rewrite,)).fetchall()
+        states = db.execute('SELECT state FROM obligations WHERE id=?', (request,)).fetchall()
     assert states == [('withdrawn',)], states
     j.reply(thread, turn, f'The Integradora answers {m}')
     wait('the answer is in the ledger and receipted as suppressed', lambda: [
@@ -444,6 +437,38 @@ def stop_with_return_pending(x):
     assert counts['events'] == 1 and counts['rewrite_harness_read_return'] == 0, counts
     assert counts['telegram_posts_with_return'] == 0 and counts['served_after_resume'] == 1, counts
     report('4 stop and resume with a return pending', counts)
+
+
+def consult_refused(x):
+    """I3. #Rewrite's consultation of the Integradora is refused by the core
+    before it opens, its answer says so and nothing is asked: in a new store,
+    and in one where an earlier entry saved that it could ask."""
+    def attempt():
+        def told():
+            return sum('refused' in m['text'].lower() for m in x.posts(''))
+        before = told()
+        x.say(f'consult attempt {time.time_ns()} [fixture:consult={x.alpha}]')
+        wait('#Rewrite answered the consultation attempt', lambda: told() > before, 30)
+        time.sleep(1)
+        with sqlite3.connect(x.store) as db:
+            asked = db.execute('SELECT count(*) FROM obligations WHERE requester=?', (x.rewrite,)).fetchone()[0]
+        return {'consultations': len(x.observe()['consultations']), 'obligations': asked,
+                'journal_items_for_integradora': len(cli(x.store, 'journal', x.alpha))}
+    counts = {'new_store': attempt()}
+    x.kill()
+    with sqlite3.connect(x.root / 'entry' / 'core.sqlite') as db:
+        [(kind, body)] = [(k, json.loads(b)) for k, b in db.execute('SELECT kind, body FROM docs WHERE id=?', (x.rewrite,))
+                          if 'reachable' in json.loads(b)]
+        assert body['reachable'] == [], body
+        db.execute('UPDATE docs SET body=? WHERE kind=? AND id=?', (json.dumps(dict(body, reachable=[x.alpha])), kind, x.rewrite))
+        copy = dict(body, id=x.alpha, owner='old-engine', harness=None, session=None, revision=0)
+        db.execute('INSERT INTO docs(kind, id, body) VALUES(?, ?, ?)', (kind, x.alpha, json.dumps(copy)))
+    x.start()
+    assert any(c['id'] == x.alpha for c in x.observe()['conversations']), 'no copy of the Integradora'
+    counts['upgraded_store'] = attempt()
+    nothing = {'consultations': 0, 'obligations': 0, 'journal_items_for_integradora': 0}
+    assert counts == {'new_store': nothing, 'upgraded_store': nothing}, counts
+    report('I3 #Rewrite consultation of the old side refused before it opens', dict(counts, cross_engine=x.config['cross_engine']))
 
 
 def isolated_start(x):
@@ -474,18 +499,6 @@ def isolated_start(x):
                         'rewrite_originals_from_routes': 0, 'routed_instruction_phase': 'cancelled',
                         'telegram_posts_of_routed': 0}, counts_i
     report('I1-I2 requests and routes into #Rewrite refused before admission', counts_i)
-    # I3. #Rewrite's consultation of the Integradora is refused by the core
-    # before it opens (no reachable copy): its answer says so; nothing is
-    # journaled for the Integradora.
-    q = f'consult attempt {time.time_ns()}'
-    x.say(f'{q} [fixture:consult={x.alpha}]')
-    post = wait('#Rewrite answered the consultation attempt', lambda: x.posts(q) or x.posts('refused'), 30)
-    time.sleep(1)
-    counts_c = {'journal_items_for_integradora': len(cli(x.store, 'journal', x.alpha)),
-                'consultations_open': sum(c['state'] == 'open' for c in x.observe()['consultations']),
-                'answer_says_refused': any('refused' in m['text'].lower() for m in x.posts(''))}
-    assert counts_c == {'journal_items_for_integradora': 0, 'consultations_open': 0, 'answer_says_refused': True}, (counts_c, post)
-    report('I3 #Rewrite consultation of the old side refused before it opens', counts_c)
 
     # 2. /status and other commands, including /stop with a subcommand and a
     # leading space, are answered as unavailable; never a stop. /STOP stops.
@@ -571,6 +584,7 @@ def long_answer(x):
     marker = f'long-{time.time_ns()}'
     body = (marker + ' ' + 'palabra ñandú 🐆 café, ' * 400)[:4096]
     x.bot.refuse_when = lambda method, b: 400 if method == 'sendMessage' and units(b.get('text', '')) > 4096 else None
+    x.bot.limit_when = lambda method, b: method == 'sendMessage' and marker in b.get('text', '')   # the first try: 429
     try:
         x.say(body)
         original = wait('the long message is an original', lambda: x.originals(lambda o: marker in o['text']), 30)[0]
@@ -584,15 +598,16 @@ def long_answer(x):
         texts = [d['text'] for d in ds]
         with x.bot.lock:
             refused = [w for w in x.bot.writes if w.get('x_refused') and marker in w.get('text', '')]
+            limited = [w for w in x.bot.writes if w.get('x_limited') and marker in w.get('text', '')]
             delivered = [m['text'] for m in x.bot.sent if m.get('message_thread_id') == 8 and m['text'] in texts]
         counts = {'parts': len(ds), 'within_limit': all(units(t) <= 4096 for t in texts),
                   'numbered': [d['part'] for d in ds] == list(range(len(ds))) and all(d['parts'] == len(ds) for d in ds),
-                  'whole': body in ''.join(texts), 'refused_writes': len(refused),
+                  'whole': body in ''.join(texts), 'refused_writes': len(refused), 'limited_writes': len(limited),
                   'posted_in_order': delivered == texts, 'uncertain': sum('uncertain' in json.dumps(d['state']) for d in ds),
                   'settled': original['id'] in [o['id'] for o in x.originals(lambda o: o['outcome'] == 'settled')]}
         assert counts['parts'] >= 2, counts
         assert {k: v for k, v in counts.items() if k != 'parts'} == {
-            'within_limit': True, 'numbered': True, 'whole': True, 'refused_writes': 0, 'posted_in_order': True,
+            'within_limit': True, 'numbered': True, 'whole': True, 'refused_writes': 0, 'limited_writes': 1, 'posted_in_order': True,
             'uncertain': 0, 'settled': True}, counts
         report('5 a long answer in parts within the limit', counts)
     finally:
@@ -845,15 +860,17 @@ def main():
         x.close()
     x = Rig(cross_engine=False)
     try:
+        consult_refused(x)
         isolated_start(x)
     except BaseException:
         print(x.tail())
         raise
     finally:
         x.close()
-    # Coordination on: the exchange both ways (requirement 3).
+    # Coordination on (requirement 3).
     x = Rig(cross_engine=True)
     try:
+        consult_refused(x)
         exchange(x)
         lost_receipt(x)
         quoted_obligation(x)

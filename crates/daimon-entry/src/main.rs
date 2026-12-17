@@ -13,9 +13,7 @@
 //!   relay that holds the token;
 //! - takes session requests from old-engine conversations at a local door
 //!   (or, with `cross_engine`, from the journal), executes them and returns
-//!   their results as ledger events, and sends its own consultations of
-//!   old-engine conversations as ledger obligations (the old engine answers
-//!   them as events);
+//!   their results as ledger events; it asks no other conversation yet;
 //! - refuses to start unless the flag names it the owner: one writer.
 //!
 //! There is no handover, no way back and no direct ingress: moving a
@@ -54,9 +52,6 @@ use serde_json::json;
 
 /// The owner name of the conversation this entry serves.
 pub(crate) const LOCAL: &str = "daimon-entry";
-/// The owner name of the copies of old-engine conversations it may consult:
-/// retired here at once, never served.
-pub(crate) const REMOTE: &str = "old-engine";
 
 /// The entry's configuration.
 #[derive(Debug, Clone, Deserialize)]
@@ -68,9 +63,6 @@ pub(crate) struct Config {
     pub adapter: AdapterFile,
     /// The conversation this entry serves.
     pub conversation: Home,
-    /// Old-engine conversations it may consult (`CHAT:THREAD` and a name).
-    #[serde(default)]
-    pub remote: Vec<Remote>,
     /// The engine flag store shared with the old engine.
     pub flag_store: PathBuf,
     /// The loopback Bot API relay base (`http://127.0.0.1:PORT/bot`).
@@ -106,10 +98,8 @@ pub(crate) struct Config {
     /// answered with that.
     #[serde(default)]
     pub voice: Option<media::Voice>,
-    /// Requests across engines (the obligation ledger both ways). Off (the
-    /// default, the isolated start): consultations of old-engine
-    /// conversations are refused before they open and session requests from
-    /// them are refused with a visible answer; `remote` is ignored.
+    /// Whether a session request that an old-engine conversation left in the
+    /// journal runs here. Off (the default): it is refused.
     #[serde(default)]
     pub cross_engine: bool,
     /// The local door (#1694): the owner-only socket where the old engine
@@ -170,8 +160,9 @@ pub(crate) struct AdapterFile {
 pub(crate) struct Home {
     /// `CHAT:THREAD`, the key the flag and the old engine use.
     pub id: String,
-    /// Its title, given to the conversations it asks.
-    pub name: String,
+    /// Its title, for the conversations it will ask (#1728). Not read yet.
+    #[expect(dead_code)]
+    name: String,
     /// The harness name the adapter serves.
     pub harness: String,
     /// The continuity seed of its first native session (read once, when the
@@ -186,14 +177,6 @@ impl Home {
         let (c, t) = self.id.split_once(':')?;
         Some((c.parse().ok()?, t.parse().ok()?))
     }
-}
-
-/// An old-engine conversation this one may consult.
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct Remote {
-    /// `CHAT:THREAD`.
-    pub id: String,
 }
 
 /// Core tunables (milliseconds).
@@ -354,64 +337,26 @@ fn core_config(config: &Config) -> CoreConfig {
     }
 }
 
-/// Creates the served conversation (seeded, once) and the retired copies of
-/// the old-engine conversations it may consult.
+/// The served conversation, created once with its seed.
 fn prepare(core: &mut Core, config: &Config, seed: Option<String>) -> Result<(), CoreError> {
-    let now = Timestamp::now();
-    let embodiment = Embodiment {
-        being: config.being.clone(),
-        embodiment: config.embodiment.clone(),
-    };
-    let home = ConversationId::new(&config.conversation.id);
     let workspace = config.dir.join("workspace");
     let _ = std::fs::create_dir_all(&workspace);
     bind_home(
         core,
         config,
         seed,
-        now,
+        Timestamp::now(),
         NewConversation {
-            id: home.clone(),
+            id: ConversationId::new(&config.conversation.id),
             owner: LOCAL.into(),
             participants: vec![HumanId::new(&config.human)],
             workspace: workspace.display().to_string(),
-            embodiment: embodiment.clone(),
+            embodiment: Embodiment {
+                being: config.being.clone(),
+                embodiment: config.embodiment.clone(),
+            },
             arbiter: false,
         },
-    )?;
-    let remote: &[Remote] = if config.cross_engine {
-        &config.remote
-    } else {
-        &[]
-    };
-    for r in remote {
-        let id = ConversationId::new(&r.id);
-        match core.create_conversation(
-            now,
-            NewConversation {
-                id: id.clone(),
-                owner: REMOTE.into(),
-                participants: vec![HumanId::new(&config.human)],
-                workspace: workspace.display().to_string(),
-                embodiment: embodiment.clone(),
-                arbiter: false,
-            },
-        ) {
-            Ok(()) | Err(CoreError::ConversationExists(_)) => {}
-            Err(e) => return Err(e),
-        }
-        let dormant = core
-            .holds_of(&id)
-            .iter()
-            .any(|h| h.owner == daimon_core::engine::DORMANT_HOLD);
-        if !dormant {
-            core.retire_conversation(now, &id, REMOTE)?;
-        }
-    }
-    core.set_reachable(
-        now,
-        &home,
-        remote.iter().map(|r| ConversationId::new(&r.id)).collect(),
     )
 }
 
@@ -433,6 +378,9 @@ fn bind_home(
         Ok(()) | Err(CoreError::ConversationExists(_)) => {}
         Err(e) => return Err(e),
     }
+    // It asks no other conversation until #1728 gives a route: an earlier
+    // entry may have saved some it could, and nobody would take the question.
+    core.set_reachable(now, &home, Vec::new())?;
     let unbound = core
         .observe()
         .conversations
@@ -459,24 +407,6 @@ fn seed_text(config: &Config) -> Result<Option<String>, String> {
         .transpose()
 }
 
-/// The canonical path of the flag store (its directory's, when the file does
-/// not exist yet).
-fn canonical(path: &std::path::Path) -> Result<std::path::PathBuf, String> {
-    if let Ok(p) = std::fs::canonicalize(path) {
-        return Ok(p);
-    }
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(std::path::Path::new("."));
-    let name = path
-        .file_name()
-        .ok_or_else(|| format!("flag store {} has no file name", path.display()))?;
-    std::fs::canonicalize(parent)
-        .map(|p| p.join(name))
-        .map_err(|e| format!("flag store {}: {e}", path.display()))
-}
-
 /// The exclusive lock of one conversation key's writer.
 fn writer_lock(
     flag_store: &std::path::Path,
@@ -484,7 +414,8 @@ fn writer_lock(
 ) -> Result<std::fs::File, String> {
     // The store's one name: two configured paths to the same file (a
     // symlink, a relative path) take the same lock.
-    let flag_store = canonical(flag_store)?;
+    let flag_store = std::fs::canonicalize(flag_store)
+        .map_err(|e| format!("flag store {}: {e}", flag_store.display()))?;
     let name = format!(
         "{}.writer-{}.lock",
         flag_store.display(),
@@ -522,12 +453,13 @@ fn run(config: Config) -> Result<(), String> {
         .map(|file| Arc::new(identity::Identity::new(file, &config.dir)));
     let text = standing.as_ref().map(|i| i.read()).transpose()?;
     let key = ConversationKey::new(&config.conversation.id);
-    // One writer per conversation key, before anything else: a second entry
-    // for the same key (whatever its directory) refuses to start. The lock
-    // lives beside the flag store both engines share and is held for the
-    // life of this process (released by the kernel when it ends).
-    let _writer = writer_lock(&config.flag_store, &key)?;
+    // Opening makes the store when there is none, so it has a path to lock.
     let mut store = FlagStore::open(&config.flag_store).map_err(|e| e.to_string())?;
+    // One writer per conversation key, before anything is read or written
+    // there: a second entry for the same key (whatever its directory) refuses
+    // to start. The lock lives beside the flag store both engines share and is
+    // held for the life of this process (released by the kernel when it ends).
+    let _writer = writer_lock(&config.flag_store, &key)?;
     // One writer: the flag must name this core the owner before it serves.
     let owner = store.owner(&key).map_err(|e| e.to_string())?;
     if owner.engine != Engine::New {
@@ -551,13 +483,6 @@ fn run(config: Config) -> Result<(), String> {
     let core_store = Store::open(&config.dir.join("core.sqlite")).map_err(|e| e.to_string())?;
     let mut core = Core::open(core_store, core_config(&config), Timestamp::now())
         .map_err(|e| e.to_string())?;
-    let left = ledger::undrained(&core.observe(), &flag)?;
-    if !left.is_empty() {
-        return Err(format!(
-            "session requests taken by an entry from before #1694 have not returned their answers: {}; let that entry finish them, or withdraw them, first (runbook 4b)",
-            left.join(", ")
-        ));
-    }
     if let Some(text) = text {
         core.set_standing_identity(text);
     }

@@ -26,11 +26,9 @@ ROUTES = {
     # stand-in runs the same fixture face as the Claude executable.
     'claude-agent-sdk': ('daimon-claude-adapter', 'agent-sdk', 'claude-sdk'),
     'codex': ('daimon-codex-adapter', 'app-server', 'codex'),
-    'acp-qwen': ('daimon-acp-adapter', 'qwen', 'acp'),
     'acp-goose': ('daimon-acp-adapter', 'goose', 'acp'),
     'acp-antigravity': ('daimon-acp-adapter', 'antigravity', 'agy'),
     'acp-muse': ('daimon-acp-adapter', 'muse', 'muse'),
-    'acp-minimax': ('daimon-acp-adapter', 'minimax', 'acp'),
 }
 
 def adapter_args(route, test_faults=True):

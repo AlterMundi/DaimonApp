@@ -8,15 +8,16 @@
 //! a transient failure the conversation's later items wait: two human
 //! decisions are never inverted by a retry.
 
-use std::collections::BTreeSet;
 use std::time::Duration;
 
 use daimon_core::CoreError;
 use daimon_core::engine::Incoming;
 use daimon_core::host::HostHandle;
-use daimon_core::ids::{ConsultationId, ConversationId, HumanId};
+use daimon_core::ids::{ConversationId, HumanId};
 use daimon_core::model::{Audience, Author, InputKind, ReturnAddress, Surface};
-use daimon_engine_flag::{ConversationKey, Engine, EntryPoint, IngressKind, JournalEntry};
+use daimon_engine_flag::{
+    ConversationKey, Engine, EntryPoint, FlagError, FlagStore, IngressKind, JournalEntry,
+};
 use serde_json::Value;
 
 use crate::door::SessionRequest;
@@ -39,17 +40,6 @@ pub(crate) enum Item {
     /// An operation this entry does not offer: answered with this notice at
     /// the conversation's home, once; nothing else changes (never a stop).
     Unavailable(String),
-    /// A session request of an old-engine conversation while cross-engine
-    /// coordination is off: refused with a visible answer to the requester
-    /// (one ledger event), never run here.
-    RefusedRequest {
-        /// The obligation.
-        obligation: String,
-    },
-    /// A consultation's return carried from the old engine: its id, the
-    /// return text and the consulted side's answer as authored, when the
-    /// old engine supplied it.
-    ConsultationReturn(String, String, Option<String>),
     /// Nothing to do (logged with its reason).
     Refused(String),
 }
@@ -65,28 +55,26 @@ fn unavailable(command: &str) -> Item {
 /// new ones; the ledger's work after each pass.
 pub(crate) fn run(handle: &HostHandle, config: &Config, flag: &Flag) {
     let mut media = Media::new(handle, config);
+    let mut read = None;
     loop {
         // Only this conversation's items: another conversation owned by the
         // new engine belongs to its own entry.
         let key = ConversationKey::new(&config.conversation.id);
-        let Some(items) = gather(
-            || flag.with(|s| s.unapplied_conversation(Engine::New, &key)),
-            || flag.with(|s| s.claim_conversation(Engine::New, &key, now(), 50)),
-        ) else {
-            // The reserved items could not be read: nothing is claimed or
-            // applied (and no ledger work runs) until they can, so a Stop
-            // among them is never overtaken by a later item (review r4).
-            std::thread::sleep(Duration::from_millis(500));
-            continue;
-        };
-        media.sweep(&items);
-        let mut waiting: BTreeSet<String> = BTreeSet::new();
-        let mut asked: Vec<Item> = items.iter().map(|e| item(config, e)).collect();
-        for (n, e) in items.iter().enumerate() {
-            if waiting.contains(e.conversation.as_str()) {
+        let items = match flag.with(|s| gather(s, &key)) {
+            Some(Ok(items)) => items,
+            failed => {
+                // The reserved items could not be read: nothing is claimed or
+                // applied (and no ledger work runs) until they can, so a Stop
+                // among them is never overtaken by a later item (review r4).
+                eprintln!("daimon-entry: reserved items not readable, pass aborted: {failed:?}");
+                std::thread::sleep(Duration::from_millis(500));
                 continue;
             }
-            let mut what = std::mem::replace(&mut asked[n], Item::Refused(String::new()));
+        };
+        media.sweep(&items);
+        let asked: Vec<_> = items.iter().map(|e| (e, item(config, e))).collect();
+        let mut asked = asked.into_iter();
+        while let Some((e, mut what)) = asked.next() {
             if let Item::Media(message, brought) = what {
                 let conv = ConversationId::new(&config.conversation.id);
                 let key = item_key(e);
@@ -95,40 +83,41 @@ pub(crate) fn run(handle: &HostHandle, config: &Config, flag: &Flag) {
                 });
                 // A Stop never waits for the file of an earlier message, and
                 // nothing is read while the conversation is stopped.
-                let stop = asked[n..].contains(&Item::Control("stop".into()));
+                let later = |op: &str| {
+                    let op = Item::Control(op.into());
+                    asked.as_slice().iter().find(|(_, i)| *i == op)
+                };
                 let got = match now {
                     Some(Ok((true, _))) => {
                         settle(flag, &media, e.seq);
                         continue;
                     }
-                    Some(Ok((_, stopped))) if stop || (stopped && media.reads(e.seq)) => {
+                    Some(Ok((_, stopped)))
+                        if later("stop").is_some() || (stopped && media.reads(e.seq)) =>
+                    {
                         Some(media.stopped(e.seq))
                     }
                     Some(Ok((_, true))) => {
                         // A Resume after it does not wait for it either.
-                        let resume = Item::Control("resume".into());
-                        if let Some(i) = asked.iter().skip(n).position(|i| *i == resume) {
-                            apply(handle, config, flag, &items[n + i], resume);
+                        if let Some((e, resume)) = later("resume") {
+                            apply(handle, config, e, resume.clone());
                         }
                         None
                     }
                     Some(Ok((_, false))) => media.take(e.seq, &brought),
                     _ => None,
                 };
-                let Some(got) = got else {
-                    waiting.insert(e.conversation.as_str().to_string());
-                    continue;
-                };
+                let Some(got) = got else { break };
                 let (message, told) = media::finish(*message, &brought, got);
                 what = Item::Read(Box::new(message), told);
             }
-            if apply(handle, config, flag, e, what) {
-                settle(flag, &media, e.seq);
-            } else {
-                waiting.insert(e.conversation.as_str().to_string());
+            // The items after one that waits do too.
+            if !apply(handle, config, e, what) {
+                break;
             }
+            settle(flag, &media, e.seq);
         }
-        ledger::pass(handle, config, flag);
+        ledger::pass(handle, config, flag, &mut read);
         std::thread::sleep(Duration::from_millis(100));
     }
 }
@@ -147,38 +136,18 @@ fn item_key(e: &JournalEntry) -> String {
 }
 
 /// One pass's items in journal order: those reserved by an earlier pass and
-/// not confirmed (a crash after the reservation), then fresh claims. `None`
-/// when the reserved items cannot be read: the pass is aborted before any
-/// fresh claim, because an unreadable reserved item may be a Stop that a
-/// later item must not overtake (review r4, item 1). A failed fresh claim
-/// reserves nothing (one transaction): the reserved items go on alone.
-pub(crate) fn gather<E: std::fmt::Display>(
-    recover: impl FnOnce() -> Option<Result<Vec<JournalEntry>, E>>,
-    claim: impl FnOnce() -> Option<Result<Vec<JournalEntry>, E>>,
-) -> Option<Vec<JournalEntry>> {
-    let mut items = match recover() {
-        Some(Ok(items)) => items,
-        Some(Err(e)) => {
-            eprintln!("daimon-entry: reserved items not readable, pass aborted: {e}");
-            return None;
-        }
-        None => {
-            eprintln!("daimon-entry: engine flag store unavailable, pass aborted");
-            return None;
-        }
-    };
-    let fresh = match claim() {
-        Some(Ok(fresh)) => fresh,
-        Some(Err(e)) => {
-            eprintln!("daimon-entry: no fresh claim this pass: {e}");
-            Vec::new()
-        }
-        None => Vec::new(),
-    };
-    let known: BTreeSet<u64> = items.iter().map(|u| u.seq).collect();
-    items.extend(fresh.into_iter().filter(|f| !known.contains(&f.seq)));
-    items.sort_by_key(|e| e.seq);
-    Some(items)
+/// not confirmed (a crash after the reservation), then fresh claims. When the
+/// reserved items cannot be read nothing fresh is claimed, because one of them
+/// may be a Stop that a later item must not overtake (review r4, item 1). A
+/// failed fresh claim reserves nothing (one transaction): the reserved items
+/// go on alone.
+fn gather(s: &mut FlagStore, key: &ConversationKey) -> Result<Vec<JournalEntry>, FlagError> {
+    let mut items = s.unapplied_conversation(Engine::New, key)?;
+    match s.claim_conversation(Engine::New, key, now(), 50) {
+        Ok(fresh) => items.extend(fresh),
+        Err(e) => eprintln!("daimon-entry: no fresh claim this pass: {e}"),
+    }
+    Ok(items)
 }
 
 /// Whether a core call's outcome settles its item: applied, or refused for
@@ -204,19 +173,19 @@ pub(crate) fn settled(seq: u64, result: Option<Result<(), CoreError>>) -> bool {
 }
 
 /// Applies one item; true when it is settled (done, or refused for good).
-fn apply(handle: &HostHandle, config: &Config, flag: &Flag, e: &JournalEntry, what: Item) -> bool {
+fn apply(handle: &HostHandle, config: &Config, e: &JournalEntry, what: Item) -> bool {
     let key = item_key(e);
     let conv = ConversationId::new(&config.conversation.id);
     let result = match what {
         Item::Unavailable(text) => {
-            let address = home(config, e);
+            let address = home(config, message_of(&e.payload)["message_id"].as_i64());
             call(handle, move |core, now| {
                 core.apply_once(now, &key, |core, now| core.notify(now, address, text))
                     .map(|_| ())
             })
         }
         Item::Read(message, told) => {
-            let address = home(config, e);
+            let address = home(config, message_of(&e.payload)["message_id"].as_i64());
             call(handle, move |core, now| {
                 core.apply_once(now, &key, |core, now| {
                     if let Some(told) = told {
@@ -228,9 +197,6 @@ fn apply(handle: &HostHandle, config: &Config, flag: &Flag, e: &JournalEntry, wh
             })
         }
         Item::Media(..) => return false,
-        Item::RefusedRequest { obligation } => {
-            return ledger::refuse_request(flag, &obligation, &e.payload);
-        }
         Item::Request(request) => receive_request(handle, config, &request).map(|r| r.map(|_| ())),
         Item::Original(incoming) => call(handle, move |core, now| {
             core.receive(now, *incoming).map(|_| ())
@@ -244,10 +210,6 @@ fn apply(handle: &HostHandle, config: &Config, flag: &Flag, e: &JournalEntry, wh
                 .map(|_| ())
             })
         }
-        Item::ConsultationReturn(cid, text, answer) => call(handle, move |core, now| {
-            core.receive_consultation_return(now, &ConsultationId::new(cid), text, answer)
-                .map(|_| ())
-        }),
         Item::Refused(why) => {
             eprintln!("daimon-entry: journal item {} refused: {why}", e.seq);
             return true;
@@ -274,11 +236,7 @@ pub(crate) fn receive_request(
         None,
         format!("instruction:{}", request.instruction),
     );
-    let home = ReturnAddress {
-        surface: Surface::Telegram,
-        conversation: config.conversation.id.clone(),
-        message: None,
-    };
+    let home = home(config, None);
     let post = request.visible.then(|| visible(request));
     let key = format!("request:{}", request.instruction);
     call(handle, move |core, now| {
@@ -318,18 +276,22 @@ fn visible(request: &SessionRequest) -> String {
     format!("← Request from #{from}\n\n{text}")
 }
 
-/// The conversation's Telegram home, replying to the item's message when it
-/// is a Telegram update.
-fn home(config: &Config, e: &JournalEntry) -> ReturnAddress {
-    let m = if e.payload["message"].is_object() {
-        &e.payload["message"]
-    } else {
-        &e.payload["edited_message"]
-    };
+/// The conversation's Telegram home, replying to this message.
+pub(crate) fn home(config: &Config, message: Option<i64>) -> ReturnAddress {
     ReturnAddress {
         surface: Surface::Telegram,
         conversation: config.conversation.id.clone(),
-        message: m["message_id"].as_i64().map(|m| m.to_string()),
+        message: message.map(|m| m.to_string()),
+    }
+}
+
+/// The message of a Telegram update, new or edited.
+fn message_of(update: &Value) -> &Value {
+    let m = &update["message"];
+    if m.is_object() {
+        m
+    } else {
+        &update["edited_message"]
     }
 }
 
@@ -354,9 +316,6 @@ pub(crate) fn control(
 
 /// What a journal item asks, read from its entry point, kind and payload.
 pub(crate) fn item(config: &Config, e: &JournalEntry) -> Item {
-    if e.conversation.as_str() != config.conversation.id {
-        return Item::Refused(format!("not this entry's conversation: {}", e.conversation));
-    }
     let p = &e.payload;
     match (e.entry, e.kind) {
         (EntryPoint::Telegram, kind) => telegram(config, p, kind == IngressKind::Control),
@@ -377,20 +336,12 @@ pub(crate) fn item(config: &Config, e: &JournalEntry) -> Item {
 /// A return or routed instruction for the conversation.
 fn returned(config: &Config, p: &Value) -> Item {
     let text = p["text"].as_str().unwrap_or_default();
-    if let Some(cid) = p["consultation"].as_str() {
-        if !config.cross_engine {
-            return Item::Refused("a consultation return while coordination is off".into());
-        }
-        return Item::ConsultationReturn(cid.into(), text.into(), authored(p));
-    }
     if text.trim().is_empty() {
         return Item::Refused("a return with no text".into());
     }
     let Some(instruction) = p["instruction"].as_str() else {
         // An attention return (alert, inbox, mailbox) or another module's.
-        let dedup = p["dedup"]
-            .as_str()
-            .map_or_else(|| "return".to_string(), str::to_string);
+        let dedup = p["dedup"].as_str().unwrap_or("return").into();
         let author = Author::Module {
             name: "return".into(),
         };
@@ -405,9 +356,10 @@ fn returned(config: &Config, p: &Value) -> Item {
     };
     let dedup = format!("instruction:{instruction}");
     match (p["obligation"].as_str(), p["from"].as_str()) {
-        (Some(obligation), Some(_)) if !config.cross_engine => Item::RefusedRequest {
-            obligation: obligation.into(),
-        },
+        // The old engine refuses it first, with the reason.
+        (Some(_), Some(_)) if !config.cross_engine => {
+            Item::Refused("a session request while coordination is off".into())
+        }
         // A session request of another conversation: attributed to it, never
         // to the human; its answer returns as a ledger event (ledger.rs).
         (Some(_), Some(_)) => match serde_json::from_value(p.clone()) {
@@ -425,39 +377,6 @@ fn returned(config: &Config, p: &Value) -> Item {
     }
 }
 
-/// The consulted side's answer as authored (#1575), when the payload carries
-/// one; `None` otherwise (never derived from the return text).
-pub(crate) fn authored(p: &Value) -> Option<String> {
-    p["answer"].as_str().map(str::to_string)
-}
-
-/// What the old engine recognized in a Telegram update.
-#[derive(Debug, PartialEq, Eq)]
-enum Recognized {
-    /// A command for this bot: its lowercased name (`/stop`) and arguments.
-    Command(String, String),
-    /// A stop order typed inside a message.
-    StopPhrase,
-    /// Neither.
-    Nothing,
-}
-
-/// The operation in `x_control`, the old engine's own recognition of a
-/// command or a typed stop. State changes only on it: an update without it is
-/// an ordinary message, whatever its text or caption says (switch-on requires
-/// a Gateway that records it; review r3).
-fn recognized(u: &Value) -> Recognized {
-    let c = &u["x_control"];
-    if let Some(name) = c["command"].as_str() {
-        let args = c["args"].as_str().unwrap_or_default().trim().to_string();
-        return Recognized::Command(name.to_lowercase(), args);
-    }
-    if c["stop_phrase"].as_bool() == Some(true) {
-        return Recognized::StopPhrase;
-    }
-    Recognized::Nothing
-}
-
 /// Whether an update is a person's picture or sound of an album.
 fn album(u: &Value) -> bool {
     let m = &u["message"];
@@ -466,11 +385,7 @@ fn album(u: &Value) -> bool {
 
 /// A Telegram update journaled by the old engine for this conversation.
 fn telegram(config: &Config, u: &Value, control: bool) -> Item {
-    let m = if u["message"].is_object() {
-        &u["message"]
-    } else {
-        &u["edited_message"]
-    };
+    let m = message_of(u);
     let home = config.conversation.telegram();
     let at = (m["chat"]["id"].as_i64(), m["message_thread_id"].as_i64());
     if home.is_none_or(|(c, t)| at != (Some(c), Some(t))) {
@@ -483,22 +398,28 @@ fn telegram(config: &Config, u: &Value, control: bool) -> Item {
         .as_str()
         .or_else(|| m["caption"].as_str())
         .unwrap_or_default();
-    // The operation the old engine recognized travels with the update
-    // (`x_control`): applied as it is, never re-parsed into another one.
-    match recognized(u) {
-        Recognized::Command(name, args) => {
-            return match (name.as_str(), args.is_empty()) {
-                ("/stop" | "/interrupt", true) => Item::Control("stop".into()),
-                ("/resume", true) => Item::Control("resume".into()),
-                _ if args.is_empty() => unavailable(&format!("The command {name}")),
-                _ => unavailable(&format!("The command {name} {args}")),
-            };
-        }
-        Recognized::StopPhrase => return Item::Control("stop".into()),
-        // A control the old engine did not name: no state change. It journals
-        // the members of an album as controls too (#1554).
-        Recognized::Nothing if control && !album(u) => return unavailable("This control"),
-        Recognized::Nothing => {}
+    // The operation in `x_control` is the old engine's own recognition of a
+    // command or a typed stop. State changes only on it, applied as it is: an
+    // update without it is an ordinary message, whatever its text or caption
+    // says (switch-on requires a Gateway that records it; review r3).
+    let c = &u["x_control"];
+    if let Some(name) = c["command"].as_str() {
+        let name = name.to_lowercase();
+        let args = c["args"].as_str().unwrap_or_default().trim();
+        return match (name.as_str(), args) {
+            ("/stop" | "/interrupt", "") => Item::Control("stop".into()),
+            ("/resume", "") => Item::Control("resume".into()),
+            (name, "") => unavailable(&format!("The command {name}")),
+            (name, args) => unavailable(&format!("The command {name} {args}")),
+        };
+    }
+    if c["stop_phrase"] == true {
+        return Item::Control("stop".into());
+    }
+    // A control the old engine did not name: no state change. It journals the
+    // members of an album as controls too (#1554).
+    if control && !album(u) {
+        return unavailable("This control");
     }
     let author = m["from"]["id"].as_i64().map_or_else(
         || human(config),
@@ -693,15 +614,8 @@ mod tests {
     #[test]
     fn a_session_request_is_refused_while_coordination_is_off() {
         let p = json!({"instruction": "i1", "dedup": "instruction:i1", "text": "q", "from": "100:7", "obligation": "r1"});
-        assert_eq!(
-            item(
-                &config(),
-                &entry(EntryPoint::SessionRequest, IngressKind::Return, p)
-            ),
-            Item::RefusedRequest {
-                obligation: "r1".into()
-            }
-        );
+        let asked = entry(EntryPoint::SessionRequest, IngressKind::Return, p);
+        assert!(matches!(item(&config(), &asked), Item::Refused(_)));
     }
 
     fn recognized_update(text: &str, control: Value) -> Value {
@@ -910,15 +824,11 @@ mod tests {
         assert!(told.is_some_and(|t| t.contains("Only its caption")));
     }
 
-    /// Review r4, item 1: a message, a bare /stop and a later message are
-    /// journaled; the first two are reserved (cursor 2) and reading the
-    /// reserved set fails once (an unreadable payload). The pass is aborted
-    /// before any fresh claim: the later message is neither claimed nor
-    /// applied, so no native work runs before the Stop. The next pass takes
-    /// all three in journal order, the Stop before the later message.
+    /// A message and a bare /stop that an earlier pass reserved come before
+    /// the message after them. (That one is not claimed while the others
+    /// cannot be read: row 6 of `j_rewrite_entry.py`.)
     #[test]
-    fn a_failed_recovery_read_aborts_the_pass_before_any_fresh_claim() {
-        use daimon_engine_flag::{FlagError, FlagStore};
+    fn reserved_items_come_before_fresh_ones() {
         let mut s = FlagStore::memory().unwrap_or_else(|e| panic!("store: {e}"));
         let key = ConversationKey::new("100:8");
         s.assign(&key, Engine::New, 1)
@@ -928,66 +838,18 @@ mod tests {
             ("/stop", IngressKind::Control),
             ("later", IngressKind::Human),
         ];
-        for (i, (text, kind)) in journal.into_iter().enumerate() {
+        for (n, (text, kind)) in (1..).zip(journal) {
             let mut u = update(text);
-            u["update_id"] = json!(i + 1);
-            s.admit(
-                &key,
-                Engine::Old,
-                EntryPoint::Telegram,
-                kind,
-                &format!("tg:{}", i + 1),
-                &u,
-                2,
-            )
-            .unwrap_or_else(|e| panic!("journaled: {e}"));
+            u["update_id"] = json!(n);
+            let dedup = format!("tg:{n}");
+            s.admit(&key, Engine::Old, EntryPoint::Telegram, kind, &dedup, &u, 2)
+                .unwrap_or_else(|e| panic!("journaled: {e}"));
         }
-        let reserved = s
-            .claim_conversation(Engine::New, &key, 3, 2)
-            .unwrap_or_else(|e| panic!("reserve two: {e}"));
-        assert_eq!(reserved.len(), 2);
-        let flag = Flag(std::sync::Mutex::new(s));
-
-        let mut claimed = false;
-        let pass = gather(
-            || {
-                Some(Err::<Vec<JournalEntry>, _>(FlagError::Corrupt(
-                    "unreadable payload".into(),
-                )))
-            },
-            || {
-                claimed = true;
-                flag.with(|s| s.claim_conversation(Engine::New, &key, 4, 50))
-            },
-        );
-        assert!(
-            pass.is_none(),
-            "the pass went on after a failed recovery read"
-        );
-        assert!(!claimed, "a fresh claim after a failed recovery read");
-        let unapplied = flag
-            .with(|s| s.unapplied_conversation(Engine::New, &key))
-            .unwrap_or_else(|| panic!("lock"))
-            .unwrap_or_else(|e| panic!("read: {e}"));
-        assert_eq!(
-            unapplied.iter().map(|e| e.seq).collect::<Vec<_>>(),
-            [1, 2],
-            "the later message was claimed"
-        );
-        // The store unavailable altogether: the same.
-        assert!(gather::<FlagError>(|| None, || panic!("claimed")).is_none());
-
-        let items = gather(
-            || flag.with(|s| s.unapplied_conversation(Engine::New, &key)),
-            || flag.with(|s| s.claim_conversation(Engine::New, &key, 5, 50)),
-        )
-        .unwrap_or_else(|| panic!("the next pass"));
+        let reserved = s.claim_conversation(Engine::New, &key, 3, 2);
+        assert_eq!(reserved.map(|r| r.len()).ok(), Some(2));
+        let items = gather(&mut s, &key).unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(items.iter().map(|e| e.seq).collect::<Vec<_>>(), [1, 2, 3]);
-        let c = config();
-        let ops: Vec<Item> = items.iter().map(|e| item(&c, e)).collect();
-        assert!(matches!(ops[0], Item::Original(_)));
-        assert_eq!(ops[1], Item::Control("stop".into()));
-        assert!(matches!(ops[2], Item::Original(_)));
+        assert_eq!(item(&config(), &items[1]), Item::Control("stop".into()));
     }
 
     /// Review r4, item 1: no answer from the host leaves the item pending
@@ -998,26 +860,5 @@ mod tests {
         assert!(!settled(1, None));
         assert!(settled(1, Some(Ok(()))));
         assert!(settled(1, Some(Err(CoreError::Rejected("no".into())))));
-    }
-
-    /// #1575: the consulted side's answer as authored travels when the old
-    /// engine supplies it, and is never derived from the return text.
-    #[test]
-    fn the_authored_answer_is_carried_only_when_supplied() {
-        assert_eq!(
-            authored(&json!({"text": "rendered", "answer": "as written"})).as_deref(),
-            Some("as written")
-        );
-        assert_eq!(authored(&json!({"text": "rendered"})), None);
-        let mut c = config();
-        c.cross_engine = true;
-        let p = json!({"consultation": "k1", "text": "rendered", "answer": "as written"});
-        assert_eq!(
-            item(
-                &c,
-                &entry(EntryPoint::SessionRequest, IngressKind::Return, p)
-            ),
-            Item::ConsultationReturn("k1".into(), "rendered".into(), Some("as written".into()))
-        );
     }
 }

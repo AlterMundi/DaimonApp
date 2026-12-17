@@ -1,8 +1,7 @@
 """Fake ACP v1 agent (JSON-RPC lines on standard input and output) for the
 conformance suite: initialize, session/new, session/load (with its history
-replay), session/prompt with session/update notifications, session/cancel
-and the MiniMax Code steer extension (mcode/session/steer). Sessions
-persist in the state directory. No model and no network."""
+replay), session/prompt with session/update notifications and
+session/cancel. Sessions persist in the state directory. No model and no network."""
 import json
 import os
 import pathlib
@@ -110,8 +109,6 @@ class Agent:
                 text = ''.join(b.get('text', '') for b in p.get('prompt', []))
                 self.prompt(msg, text)
                 self.prompted(p, parse(text))
-            elif m == 'mcode/session/steer':
-                self.fail(msg, 'Invalid params: Steering requires an admitted, active ACP prompt Turn for this Session.', -32602)
             else:
                 self.other(msg, m, p)
 
@@ -133,28 +130,14 @@ class Agent:
         """In a turn, before its wait."""
 
     def first_work(self, d, text):
-        """ACP refuses nothing with a reason: the tool runs, and an agent
-        that steers may be asked for its words meanwhile."""
+        """ACP refuses nothing with a reason: the tool runs."""
         def start(tools, step):
             for t in tools:
                 self.update(sessionUpdate='tool_call', toolCallId=t, title='run', status='in_progress')
             return tools
-
-        def asked():
-            end = time.monotonic() + 0.3
-            while time.monotonic() < end:
-                ev = self.get(0.02)
-                if isinstance(ev, dict) and ev.get('method') == 'mcode/session/steer':
-                    self.native.received('steer', ev['params']['text'])
-                    self.ok(ev, {'accepted': True})
-                    return True
-                if ev is not None:
-                    self.deferred.append(ev)
-                    time.sleep(0.02)
-            return False
         first_work(self.native, d, text,
                    lambda t: self.update(sessionUpdate='agent_message_chunk', content={'type': 'text', 'text': t}), start,
-                   lambda t: self.update(sessionUpdate='tool_call_update', toolCallId=t, status='completed'), asked)
+                   lambda t: self.update(sessionUpdate='tool_call_update', toolCallId=t, status='completed'))
 
     def prompt(self, msg, text):
         d = parse(text)
@@ -181,10 +164,7 @@ class Agent:
                 self.update(sessionUpdate='tool_call', toolCallId='t1', title='run', status='completed')
             return self.fail(msg, self.QUOTA)
         consulted, hook = controller(self.mcp, d, text)
-        steered = []
-        # A held turn ends by itself only where the case restarts the worker.
         hold = bool(d.get('hold'))
-        ends = time.monotonic() + 2 if d.get('steer_silent') or d.get('steer_drop') else float('inf')
         delay = float(d.get('slow') or 40) / 1000.0
         start = time.monotonic()
         self.update(sessionUpdate='agent_thought_chunk', content={'type': 'text', 'text': 'Working'})
@@ -193,7 +173,7 @@ class Agent:
         if d.get('long_tool'):
             self.update(sessionUpdate='tool_call', toolCallId='long', title='sleep', status='in_progress')
         final = gone = False
-        while (hold and time.monotonic() < ends) or time.monotonic() - start < delay:
+        while hold or time.monotonic() - start < delay:
             ev = self.get(0.02)
             if ev is None:
                 continue
@@ -207,24 +187,12 @@ class Agent:
                 continue
             if ev.get('method') == 'session/cancel':
                 return self.ok(msg, {'stopReason': 'cancelled'})
-            if ev.get('method') == 'mcode/session/steer' and d.get('steer_drop'):
-                continue  # lost: no record, no answer
-            if ev.get('method') == 'mcode/session/steer':
-                s = ev['params']['text']
-                steered.append(s)
-                self.native.received('steer', s)
-                self.session['history'].append(['user', s])
-                self.save()
-                if not d.get('steer_silent'):
-                    self.ok(ev, {'accepted': True})
-                self.first_work(parse(s), s)
-                continue
             self.deferred.append(ev)
         if d.get('long_tool'):
             self.update(sessionUpdate='tool_call_update', toolCallId='long', status='completed')
         soak_mark(self.state, d, 'first_text')
         soak_mark(self.state, d, 'terminal')
-        for i, part in enumerate(compose(text, d, consulted, steered, hook, earlier, memory=self.native.record['history'])):
+        for i, part in enumerate(compose(text, d, consulted, [], hook, earlier, memory=self.native.record['history'])):
             self.update(sessionUpdate='agent_message_chunk', messageId=f'm{i}', content={'type': 'text', 'text': part})
             self.session['history'].append(['agent', part])
         self.save()

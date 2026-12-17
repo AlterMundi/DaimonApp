@@ -1137,7 +1137,7 @@ def k17():
     root = pathlib.Path(tempfile.mkdtemp(prefix='kit-k17-'))
     state, ws = str(root / 'state'), root / 'ws'
     ws.mkdir()
-    w = Worker('acp-minimax', state, 'minimax', ['--option', 'words-wait-ms=500'])
+    w = Worker('acp-muse', state, 'muse', ['--option', 'words-wait-ms=500'])
     try:
         w.send(open_req(str(ws)))
         assert w.wait('opened', 30), 'did not open'
@@ -1256,7 +1256,7 @@ def left_turn(route, text, body):
 
 
 def k21():
-    for route in ('codex', 'claude-sdk', 'claude-agent-sdk', 'acp-qwen'):
+    for route in ('codex', 'claude-sdk', 'claude-agent-sdk', 'acp-antigravity'):
         def frozen(a, following, state, route=route):
             tree = below(a.p.pid)
             a.p.send_signal(signal.SIGSTOP)
@@ -1294,7 +1294,7 @@ def k22():
         time.sleep(5)
         assert not ends(state), 'the turn of a dead worker went on'
     # Under the supervisor the whole tree is the harness, as without it.
-    for route in ('acp-qwen', 'claude-agent-sdk'):
+    for route in ('acp-antigravity', 'claude-agent-sdk'):
         left_turn(route, 'Work [fixture:slow=5000,soak=killed,deaf]', killed)
 
     def unknown(a, following, state):
@@ -1302,7 +1302,7 @@ def k22():
         b = following([])
         assert b.wait('opened', 5), 'waited for a turn nobody asks for'
         assert not ends(state)
-    for route in ('acp-qwen', 'claude-agent-sdk'):
+    for route in ('acp-antigravity', 'claude-agent-sdk'):
         left_turn(route, 'Work [fixture:slow=8000,soak=unknown]', unknown)
 
 
@@ -1316,7 +1316,7 @@ def k23():
 
 
 def k24():
-    for route in ('codex', 'claude-sdk', 'claude-agent-sdk', 'acp-minimax'):
+    for route in ('codex', 'claude-sdk', 'claude-agent-sdk', 'acp-muse'):
         root = pathlib.Path(tempfile.mkdtemp(prefix='kit-k24-'))
         state, ws = str(root / 'state'), root / 'ws'
         ws.mkdir()
@@ -1362,7 +1362,7 @@ def k25():
         return tmp
 
     text = 'Work [fixture:slow=1600,soak=journal,reply=The kept answer]'
-    for route in ('codex', 'claude-sdk', 'claude-agent-sdk', 'acp-qwen'):
+    for route in ('codex', 'claude-sdk', 'claude-agent-sdk', 'acp-antigravity'):
         def restored(a, following, state, route=route):
             tmp = broken(a, state)
             assert a.p.poll() is None, f'{route}: left with the answer unwritten: {a.p.poll()}'
@@ -2387,7 +2387,7 @@ def k77():
                 the harness is where nothing else does."""
                 lines = [line for _, line in seen(text)]
                 assert lines, f'{route}, {case}: {text} is nowhere'
-                in_prompt = route in ('acp-qwen', 'acp-goose', 'acp-minimax')
+                in_prompt = route == 'acp-goose'
                 return (any(SEED in line for line in lines), any(WHO in line for line in lines) or not in_prompt)
             try:
                 if case in ('used', 'lost'):
@@ -2434,7 +2434,7 @@ def k77():
 def k79():
     """A journal that is damaged is not a new one: the session is refused, with
     the reason, and the file stays as it is."""
-    for route in ('claude-sdk', 'codex', 'acp-qwen', 'acp-muse'):
+    for route in ('claude-sdk', 'codex', 'acp-antigravity', 'acp-muse'):
         root = pathlib.Path(tempfile.mkdtemp(prefix='kit-k79-'))
         state, ws, workers = root / 'state', root / 'ws', []
         ws.mkdir()
@@ -2522,7 +2522,7 @@ fi
 
 def k54():
     words = 'I am Kit.\nI keep "quotes" and $(signs) as they are.'
-    for route in ('codex', 'claude-sdk', 'acp-qwen'):
+    for route in ('codex', 'claude-sdk', 'acp-goose'):
         root = pathlib.Path(tempfile.mkdtemp(prefix='kit-k54-'))
         state, ws = str(root / 'state'), root / 'ws'
         ws.mkdir()
@@ -2533,7 +2533,7 @@ def k54():
             assert got and got['identity']['identity'] == 'k@body', f'{route}: {got}'
             runs(w, 't1')
             record = json.loads(next(pathlib.Path(state).glob('native-*.json')).read_text())
-            given = record['history'][0]['text'] if route == 'acp-qwen' else record['identity']
+            given = record['history'][0]['text'] if route == 'acp-goose' else record['identity']
             assert words in given, f'{route}: {given}'
         finally:
             w.close()
