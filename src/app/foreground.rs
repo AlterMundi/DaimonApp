@@ -1915,7 +1915,7 @@ impl<'a> WorkerSteering<'a> {
             active: super::ActiveTurnSteerHandle {
                 harness: Harness::Claude,
                 turn_id: local,
-                execution: execution.of_turn(local),
+                execution: execution.clone(),
                 attributed_root: false,
                 claude_goal_clear: Default::default(),
                 physical_turn: Default::default(),
@@ -3708,7 +3708,7 @@ pub(super) async fn recover_resident_turn(
                 active: super::ActiveTurnSteerHandle {
                     harness: engine.harness(),
                     turn_id: local,
-                    execution: execution.of_turn(local),
+                    execution: execution.clone(),
                     attributed_root,
                     claude_goal_clear: Default::default(),
                     physical_turn: Default::default(),
@@ -4420,7 +4420,7 @@ pub(super) async fn run_routed_portable(
             active: super::ActiveTurnSteerHandle {
                 harness: engine.harness(),
                 turn_id: local,
-                execution: execution.of_turn(local),
+                execution: execution.clone(),
                 attributed_root: attributed_steer_root,
                 claude_goal_clear: Default::default(),
                 physical_turn: Default::default(),

@@ -12,6 +12,21 @@ pub(super) struct Run {
     native_turn: Option<String>,
 }
 
+impl Run {
+    /// The turn at work that takes what is written to it now.
+    fn steering(&self) -> Option<&ActiveTurnSteerHandle> {
+        steering(self.active.as_ref())
+    }
+
+    /// What waits for the turn at work; after a Stop it waits for the next one.
+    fn take_pending(&mut self) -> Vec<String> {
+        if self.steering().is_none() {
+            return vec![];
+        }
+        std::mem::take(&mut self.pending)
+    }
+}
+
 /// Steering order inside one running turn. A session-authored input is
 /// submitted only when no earlier steer of the same turn still awaits its
 /// native outcome. The paired human's inputs are never held, so a human input
@@ -79,8 +94,7 @@ pub(super) fn steers_settled(
         let held = std::mem::take(&mut gate.held);
         // After the turn ends, its owner dispatches the retained queue.
         let Some(run) = runs.get_mut(&target).filter(|run| {
-            run.active
-                .as_ref()
+            run.steering()
                 .is_some_and(|owner| owner.turn_id == active.turn_id)
         }) else {
             return;
@@ -1392,7 +1406,15 @@ async fn session_card(
     card
 }
 
-pub(super) async fn handle(app: &App, message: &Message, human: i64, text: &str) -> Result<bool> {
+/// `copied`: the text was forwarded or came through a bot, so a stop in it is
+/// not a control.
+pub(super) async fn handle(
+    app: &App,
+    message: &Message,
+    human: i64,
+    text: &str,
+    copied: bool,
+) -> Result<bool> {
     let Some(base) = app.shared.config.interaction.as_ref() else {
         return Ok(false);
     };
@@ -1727,7 +1749,8 @@ pub(super) async fn handle(app: &App, message: &Message, human: i64, text: &str)
         );
         return Ok(true);
     }
-    if body == "/interrupt" || crate::stop_phrase::is_stop_order(body) {
+    let stop = body == "/interrupt" || crate::stop_phrase::is_stop_order(body);
+    if stop && !copied {
         app.shared
             .store
             .voice_validate(Some(update), cfg.entry(), human)?;
@@ -1755,7 +1778,7 @@ pub(super) async fn handle(app: &App, message: &Message, human: i64, text: &str)
         );
         return Ok(true);
     }
-    if body.starts_with('/') {
+    if body.starts_with('/') && !stop {
         if selected.is_some() {
             notice(app.shared.clone(), origin, "Only /interrupt is supported after a topic selector. Other controls belong in the selected conversation.".into());
             return Ok(true);
@@ -2175,7 +2198,7 @@ pub(super) fn active_turn(shared: &AppShared, key: SessionKey) -> Option<i64> {
 /// joins an existing turn; anything else starts or waits for a new turn.
 fn steer_target<'a>(run: Option<&'a Run>, i: &Instruction) -> Option<&'a ActiveTurnSteerHandle> {
     let selected = i.target_execution.as_ref().map(|binding| binding.harness);
-    run.and_then(|run| run.active.as_ref())
+    run.and_then(Run::steering)
         .filter(|active| steers_into(Some(active.harness), selected))
 }
 
@@ -3244,8 +3267,11 @@ fn steer(app: App, i: Instruction, active: ActiveTurnSteerHandle) -> Result<()> 
                                     .as_ref()
                                     .is_some_and(|a| a.turn_id == active.turn_id)
                             }) {
-                                if run.native_turn != expected_native && run.native_turn.is_some() {
-                                    (false, run.active.clone())
+                                if run.native_turn != expected_native
+                                    && run.native_turn.is_some()
+                                    && let Some(newer) = run.steering()
+                                {
+                                    (false, Some(newer.clone()))
                                 } else {
                                     if !run.pending.contains(&i.id) {
                                         run.pending.push(i.id.clone());
@@ -3314,7 +3340,7 @@ pub(super) fn started(
             .expect("routing mutex poisoned");
         if let Some(run) = runs.get_mut(&key).filter(|run| run.root == root) {
             run.active = Some(active.clone());
-            std::mem::take(&mut run.pending)
+            run.take_pending()
         } else {
             vec![]
         }
@@ -3353,10 +3379,7 @@ pub(super) fn native_started(app: &App, key: SessionKey, local: i64, native: &st
             return Ok(());
         }
         run.native_turn = Some(native.to_owned());
-        (
-            std::mem::take(&mut run.pending),
-            run.active.clone().unwrap(),
-        )
+        (run.take_pending(), run.active.clone().unwrap())
     };
     let human = app.shared.config.interaction.as_ref().unwrap().human_id;
     for id in app
@@ -4243,10 +4266,10 @@ mod heartbeat_routing_tests {
 }
 
 #[cfg(test)]
-mod steer_gate_tests {
+pub(super) mod steer_gate_tests {
     use super::*;
 
-    fn handle(turn_id: i64) -> ActiveTurnSteerHandle {
+    pub(in crate::app) fn handle(turn_id: i64) -> ActiveTurnSteerHandle {
         ActiveTurnSteerHandle {
             harness: crate::execution::Harness::Claude,
             turn_id,

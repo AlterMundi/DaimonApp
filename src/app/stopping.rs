@@ -229,10 +229,6 @@ pub(super) async fn command(
             {
                 execution.stop()
             } else {
-                // It has ended; steers written to it may still be open.
-                if let Some(ended) = worker.executions.turn(local_turn) {
-                    ended.stop();
-                }
                 false
             }
         } else {

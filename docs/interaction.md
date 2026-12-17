@@ -1469,7 +1469,10 @@ audit receipt keeps the turn, the writer release, the native confirmation and
 the elapsed time. A topic without a
 running turn receives the text as an ordinary message. In Conversation,
 `#Topic pará` is that topic's scoped `/interrupt`. A stop order never reaches
-another topic and never starts a global Stop.
+another topic and never starts a global Stop. From the Stop on, the stopped turn
+takes no new input: what the human writes next waits for the next turn, also
+while the stopped one has not ended. A stop in a message that was forwarded or
+sent through a bot, as a phrase or as `/stop` or `/interrupt`, is ordinary text.
 
 Aggressive steering lets such a paired original reach the running turn sooner
 in the resident Claude console. The owner console profile selects a mode per

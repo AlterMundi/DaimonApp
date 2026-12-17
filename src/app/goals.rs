@@ -563,7 +563,7 @@ async fn activate(
         .lock()
         .await
         .get(&session.key)
-        .and_then(|w| w.steer.lock().expect("steer mutex poisoned").clone());
+        .and_then(SessionWorkerHandle::steering);
     if let Some(attached) = attached {
         let activation = GoalActivation {
             intent: Uuid::now_v7().to_string(),
@@ -835,7 +835,7 @@ pub(super) async fn control_live(
         .lock()
         .await
         .get(&session.key)
-        .and_then(|w| w.steer.lock().expect("steer mutex poisoned").clone());
+        .and_then(SessionWorkerHandle::steering);
     let Some(attached) = attached else {
         return Ok(false);
     };
@@ -1064,7 +1064,7 @@ pub(super) async fn session_control(
                 .lock()
                 .await
                 .get(&key)
-                .and_then(|w| w.steer.lock().expect("steer mutex poisoned").clone());
+                .and_then(SessionWorkerHandle::steering);
             let activation = GoalActivation {
                 intent: Uuid::now_v7().to_string(),
                 native_thread: session.codex_thread_id.clone(),

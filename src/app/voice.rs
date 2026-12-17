@@ -2,27 +2,23 @@
 use super::*;
 
 tokio::task_local! {
-    // The exact executions of each session when the original entered. Never look
+    // The exact execution of each session when the original entered. Never look
     // up a newer one when a delayed transcript finally identifies its destination.
-    pub(super) static INTERRUPT_TARGETS: HashMap<SessionKey, Vec<Execution>>;
+    pub(super) static INTERRUPT_TARGETS: HashMap<SessionKey, Execution>;
 }
 
 pub(super) fn interrupt_snapshot(target: SessionKey) -> Option<bool> {
     INTERRUPT_TARGETS
-        .try_with(|targets| {
-            targets
-                .get(&target)
-                .is_some_and(|selected| executions::stop(selected))
-        })
+        .try_with(|targets| targets.get(&target).is_some_and(Execution::stop))
         .ok()
 }
 
-pub(super) async fn snapshot(app: &App) -> HashMap<SessionKey, Vec<Execution>> {
+pub(super) async fn snapshot(app: &App) -> HashMap<SessionKey, Execution> {
     app.workers
         .lock()
         .await
         .iter()
-        .map(|(key, worker)| (*key, worker.executions.now()))
+        .filter_map(|(key, worker)| Some((*key, worker.executions.running()?)))
         .collect()
 }
 
@@ -128,7 +124,7 @@ pub(super) async fn handle(
                 };
                 return super::conversation_inputs::submit_general_telegram_original(&app, human, update, &text, original, Some(voice)).await.map(|_| ());
             }
-            if routing::handle(&app,&message,human,&text).await? {return Ok(());}
+            if routing::handle(&app,&message,human,&text,false).await? {return Ok(());}
             // Voice bypasses the general slash-command dispatcher. Routing/status
             // and scoped controls above retain their existing trusted path; other
             // content reaches the dialogue with explicit machine provenance.

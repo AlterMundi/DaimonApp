@@ -309,7 +309,7 @@ async fn restore_collector(
         .lock()
         .await
         .get(&target)
-        .and_then(|w| w.steer.lock().expect("steer mutex poisoned").clone());
+        .and_then(SessionWorkerHandle::steering);
     let activation = |control| crate::codex::GoalActivation {
         intent: id.into(),
         native_thread: Some(native.clone()),

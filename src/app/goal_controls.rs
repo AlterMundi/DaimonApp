@@ -382,7 +382,7 @@ pub(super) async fn activate_control(
         .lock()
         .await
         .get(&target.key)
-        .and_then(|w| w.steer.lock().expect("steer mutex poisoned").clone());
+        .and_then(SessionWorkerHandle::steering);
     let activation = |control: crate::codex::GoalMetadataControl| crate::codex::GoalActivation {
         intent: id.to_owned(),
         native_thread: Some(native.clone()),

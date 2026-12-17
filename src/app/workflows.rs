@@ -544,7 +544,7 @@ pub(super) async fn deliver(app: &App, selected: crate::store::ReturnDispatch) -
         return super::general::deliver_claude(app, selected).await;
     }
     let worker = app.worker_for(selected.entry).await?;
-    let active = worker.steer.lock().expect("steer mutex poisoned").clone();
+    let active = worker.steering();
     let output = crate::codex::NativeToolOutput {
         name: selected.name.into(),
         namespace: None,

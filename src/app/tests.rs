@@ -2017,11 +2017,11 @@ async fn fresh_financial_execution_request_uses_ordinary_human_fallback() {
     check_rejected_steering(CodexSteerError::FreshExecutionRequired).await;
 }
 
-/// Every way a human stops a session, before and after its turn was cleaned
-/// up. A steer still open then is not sent again; one written to a later
-/// execution is, also when the Stop was given before that one and comes late.
+/// Every way a human stops a session closes its turn to what comes after and
+/// settles what it took before. A later execution is not touched, also when the
+/// Stop was given before that one and comes late.
 #[tokio::test]
-async fn every_stop_settles_the_open_steers_of_what_it_stopped() {
+async fn every_stop_closes_the_turn_it_stops_and_no_other() {
     let key = SessionKey::new(100, Some(2));
     for stop in [
         "/stop",
@@ -2030,64 +2030,62 @@ async fn every_stop_settles_the_open_steers_of_what_it_stopped() {
         "#Alpha stop",
         "topics interrupt-turn",
     ] {
-        for ended in [false, true] {
-            let (mut app, _db) = sample_app();
-            Arc::get_mut(&mut app.shared).unwrap().config.interaction = Some(
-                serde_json::from_value(serde_json::json!({
-                    "human_id":100,"chat_id":100,"topic_id":1
-                }))
-                .unwrap(),
-            );
-            app.ensure_session(key, 100).unwrap();
-            let session = app.shared.store.get_session(key).unwrap().unwrap();
-            let turn = app
-                .shared
-                .store
-                .record_turn_started(session.id, &sample_turn_request(key))
-                .unwrap();
-            let executions = Executions::default();
-            app.workers.lock().await.insert(
-                key,
-                SessionWorkerHandle {
-                    sender: mpsc::unbounded_channel().0,
-                    executions: executions.clone(),
-                    steer: Default::default(),
-                },
-            );
-            // As the handle that an open steer holds until its outcome.
-            let open = executions.begin(CancellationToken::new()).of_turn(turn);
-            if ended {
-                executions.end();
+        let (mut app, _db) = sample_app();
+        Arc::get_mut(&mut app.shared).unwrap().config.interaction = Some(
+            serde_json::from_value(serde_json::json!({
+                "human_id":100,"chat_id":100,"topic_id":1
+            }))
+            .unwrap(),
+        );
+        app.ensure_session(key, 100).unwrap();
+        let session = app.shared.store.get_session(key).unwrap().unwrap();
+        let turn = app
+            .shared
+            .store
+            .record_turn_started(session.id, &sample_turn_request(key))
+            .unwrap();
+        let executions = Executions::default();
+        app.workers.lock().await.insert(
+            key,
+            SessionWorkerHandle {
+                sender: mpsc::unbounded_channel().0,
+                executions: executions.clone(),
+                steer: Default::default(),
+            },
+        );
+        let open = executions.begin(CancellationToken::new());
+        let mut handle = routing::steer_gate_tests::handle(turn);
+        handle.execution = open.clone();
+        assert!(steering(Some(&handle)).is_some(), "{stop}");
+        let captured = voice::snapshot(&app).await;
+        match stop {
+            "/stop" => assert!(app.stop_session(key).await),
+            "/interrupt" => assert!(app.interrupt_session(key).await),
+            "stop" => assert!(app.stop_order_interrupt(key, None).await),
+            "#Alpha stop" => {
+                let requested = voice::INTERRUPT_TARGETS
+                    .scope(captured.clone(), async { voice::interrupt_snapshot(key) })
+                    .await;
+                assert_eq!(requested, Some(true));
             }
-            let captured = voice::snapshot(&app).await;
-            match stop {
-                "/stop" => assert_eq!(app.stop_session(key).await, !ended),
-                "/interrupt" => assert_eq!(app.interrupt_session(key).await, !ended),
-                "stop" => assert_eq!(app.stop_order_interrupt(key, None).await, !ended),
-                "#Alpha stop" => {
-                    let requested = voice::INTERRUPT_TARGETS
-                        .scope(captured.clone(), async { voice::interrupt_snapshot(key) })
-                        .await;
-                    assert_eq!(requested, Some(!ended));
-                }
-                _ => {
-                    let command = format!("{stop} 2 {turn}");
-                    let reply = stopping::command(&app, 100, &command, None).await.unwrap();
-                    assert_eq!(reply["interruption_requested"], !ended);
-                }
+            _ => {
+                let command = format!("{stop} 2 {turn}");
+                let reply = stopping::command(&app, 100, &command, None).await.unwrap();
+                assert_eq!(reply["interruption_requested"], true);
             }
-            assert!(open.stopped() && open.is_cancelled(), "{stop} {ended}");
-
-            let later = executions.begin(CancellationToken::new()).of_turn(turn + 1);
-            let requested = voice::INTERRUPT_TARGETS
-                .scope(captured, async { voice::interrupt_snapshot(key) })
-                .await;
-            assert_eq!(requested, Some(false), "{stop} {ended}");
-            assert!(!later.stopped() && !later.is_cancelled(), "{stop} {ended}");
-            // The end of a turn is nobody's Stop.
-            executions.end();
-            assert!(!later.stopped() && later.is_cancelled(), "{stop} {ended}");
         }
+        assert!(open.stopped() && open.is_cancelled(), "{stop}");
+        assert!(steering(Some(&handle)).is_none(), "{stop}");
+
+        let later = executions.begin(CancellationToken::new());
+        let requested = voice::INTERRUPT_TARGETS
+            .scope(captured, async { voice::interrupt_snapshot(key) })
+            .await;
+        assert_eq!(requested, Some(false), "{stop}");
+        assert!(!later.stopped() && !later.is_cancelled(), "{stop}");
+        // The end of a turn is nobody's Stop.
+        executions.end();
+        assert!(!later.stopped() && later.is_cancelled(), "{stop}");
     }
 }
 

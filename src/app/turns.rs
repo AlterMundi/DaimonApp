@@ -601,7 +601,7 @@ pub(super) async fn process_turn(
         let active = ActiveTurnSteerHandle {
             harness: crate::execution::Harness::Codex,
             turn_id,
-            execution: execution.of_turn(turn_id),
+            execution: execution.clone(),
             attributed_root,
             claude_goal_clear: Default::default(),
             physical_turn: physical_turn.clone(),

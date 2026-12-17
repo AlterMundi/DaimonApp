@@ -1360,13 +1360,7 @@ fn steer_general(app: &App, input: &ConversationInput) -> Result<bool> {
         }
         format!("{}{references}", input.portable_prompt())
     };
-    let Some(active) = app
-        .shared
-        .general_steer
-        .lock()
-        .expect("general steer mutex poisoned")
-        .clone()
-    else {
+    let Some(active) = app.shared.general_steering() else {
         return Ok(false);
     };
     let local = active.turn_id;
@@ -1778,7 +1772,7 @@ const STEER_BATCH: usize = 8;
 async fn submit(app: App, input: ConversationInput) -> Result<()> {
     let worker = app.worker_for(input.entry).await?;
     let slot = worker.steer.lock().expect("steer mutex poisoned");
-    let Some(active) = slot.as_ref() else {
+    let Some(active) = steering(slot.as_ref()) else {
         return defer_and_enqueue(&app, &input, &worker, None, "steer_unavailable");
     };
     if !active.human_steer_allowed(&app.shared.store, input.entry, input.human)? {
@@ -1808,7 +1802,7 @@ pub(super) async fn reconsider_at_native_start(
     let worker = app.workers.lock().await.get(&entry).cloned();
     if let Some(worker) = worker {
         let slot = worker.steer.lock().expect("steer mutex poisoned");
-        if let Some(active) = slot.as_ref().filter(|v| v.turn_id == turn)
+        if let Some(active) = steering(slot.as_ref()).filter(|v| v.turn_id == turn)
             && let Err(error) = offer_older_inputs(app, &worker, active, entry, human)
         {
             tracing::warn!(%error, "Could not reconsider queued Conversation inputs");
@@ -1969,7 +1963,7 @@ fn steer(
                         E::Accepted { local_turn: turn },
                     )?;
                     let slot = worker.steer.lock().expect("steer mutex poisoned");
-                    if let Some(active) = slot.as_ref().filter(|v| v.turn_id == turn) {
+                    if let Some(active) = steering(slot.as_ref()).filter(|v| v.turn_id == turn) {
                         offer_older_inputs(&app, &worker, active, entry, human)?;
                     }
                 }

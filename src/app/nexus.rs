@@ -978,7 +978,7 @@ async fn poll(app: &App) -> Result<()> {
             let workers = app.workers.lock().await;
             workers
                 .get(&t.key())
-                .and_then(|w| w.steer.lock().expect("steer mutex poisoned").clone())
+                .and_then(SessionWorkerHandle::steering)
         };
         // Lock acquisition yielded after validation. Refuse before journaling
         // or scheduling another writer if maintenance acquired the hold.

@@ -433,13 +433,7 @@ fn steer_delivery(
     record: &crate::store::GeneralDeliveryRecord,
 ) -> Result<bool> {
     let store = &app.shared.store;
-    let Some(active) = app
-        .shared
-        .general_steer
-        .lock()
-        .expect("general steer mutex poisoned")
-        .clone()
-    else {
+    let Some(active) = app.shared.general_steering() else {
         return Ok(false);
     };
     let local = active.turn_id;

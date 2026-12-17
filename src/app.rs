@@ -152,7 +152,7 @@ use crate::{
 
 use self::{
     auth::*,
-    executions::{Execution, Executions},
+    executions::{Execution, Executions, steering},
     presentation::*,
     support::*,
     turns::*,
@@ -273,6 +273,13 @@ struct ActiveTurnSteerHandle {
     steer_gate: Arc<StdMutex<routing::SteerGate>>,
     /// Aggressive steering modes the worker negotiated for this turn.
     steer_modes: Arc<StdMutex<Option<steer_modes::SteerModes>>>,
+}
+
+impl SessionWorkerHandle {
+    /// The turn at work that takes what is written to it now.
+    fn steering(&self) -> Option<ActiveTurnSteerHandle> {
+        steering(self.steer.lock().expect("steer mutex poisoned").as_ref()).cloned()
+    }
 }
 
 impl ActiveTurnSteerHandle {
@@ -509,6 +516,15 @@ struct TurnWorkspace {
 }
 
 impl AppShared {
+    /// The general's turn at work that takes what is written to it now.
+    fn general_steering(&self) -> Option<ActiveTurnSteerHandle> {
+        let turn = self
+            .general_steer
+            .lock()
+            .expect("general steer mutex poisoned");
+        steering(turn.as_ref()).cloned()
+    }
+
     fn bot_username(&self) -> Option<String> {
         self.bot_metadata
             .lock()
@@ -986,6 +1002,8 @@ impl App {
         let direct_human_text = update.direct_human_text;
         let direct_human_attachment = update.direct_human_attachment;
         let forwarded = update.forwarded_origin.is_some();
+        let copied = update.copied;
+        let copied_stop = copied && update.names_stop(self.shared.bot_username().as_deref());
         let Some(message) = update.message else {
             return Ok(());
         };
@@ -1119,7 +1137,7 @@ impl App {
                     .is_some_and(|cfg| cfg.human_id == from.id)
             {
                 if text.starts_with("/interaction") {
-                    routing::handle(self, &message, from.id, text).await?;
+                    routing::handle(self, &message, from.id, text, copied).await?;
                     return Ok(());
                 }
                 if let Some((command, args)) =
@@ -1282,20 +1300,21 @@ impl App {
         {
             return Ok(());
         }
-        if tribu::handle_topic_control(self, &message, from.id, text).await? {
+        if tribu::handle_topic_control(self, &message, from.id, text, copied_stop).await? {
             return Ok(());
         }
         if is_foreign_bot_command(text, self.shared.bot_username().as_deref()) {
             return Ok(());
         }
-        if routing::explicit(text) && routing::handle(self, &message, from.id, text).await? {
+        if routing::explicit(text) && routing::handle(self, &message, from.id, text, copied).await?
+        {
             return Ok(());
         }
         if goals::handle_edit_reply(self, &message, from.id, text).await? {
             return Ok(());
         }
         let task_feedback =
-            interactions::handle_text(&self.shared, &message, from.id, text).await?;
+            interactions::handle_text(&self.shared, &message, from.id, text, copied).await?;
         if matches!(task_feedback, interactions::TextAnswer::Handled) {
             return Ok(());
         }
@@ -1309,17 +1328,19 @@ impl App {
             _ => None,
         };
         let text = feedback.as_deref().unwrap_or(text);
-        if routing::handle(self, &message, from.id, text).await? {
+        if routing::handle(self, &message, from.id, text, copied).await? {
             return Ok(());
         }
-        if self
-            .dispatch_command_text(
-                &user,
-                &message,
-                text,
-                direct_human_text.then_some(update.update_id),
-            )
-            .await?
+        // A stop inside copied content is text like the rest of it.
+        if !copied_stop
+            && self
+                .dispatch_command_text(
+                    &user,
+                    &message,
+                    text,
+                    direct_human_text.then_some(update.update_id),
+                )
+                .await?
         {
             return Ok(());
         }
@@ -3731,7 +3752,7 @@ impl App {
             let Some(worker) = workers.get(&session_key) else {
                 return Ok(false);
             };
-            worker.steer.lock().expect("steer mutex poisoned").clone()
+            worker.steering()
         };
         let Some(active) = active else {
             return Ok(false);
@@ -4192,14 +4213,12 @@ impl App {
     }
 
     async fn interrupt_session(&self, key: SessionKey) -> bool {
-        let handle = self.workers.lock().await.get(&key).cloned();
-        let Some(handle) = handle else {
-            return false;
-        };
-        let running = handle.executions.busy();
-        // Also when the turn has just ended and steers of it are still open.
-        executions::stop(&handle.executions.now());
-        running
+        let workers = self.workers.lock().await;
+        let running = workers.get(&key).and_then(|w| w.executions.running());
+        running.is_some_and(|execution| {
+            execution.stop();
+            true
+        })
     }
 
     async fn render_history_page(

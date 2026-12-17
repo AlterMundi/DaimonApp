@@ -969,7 +969,7 @@ impl Store {
                 // a redelivered update. The original retained proof is immutable.
                 let mut previous: serde_json::Value = serde_json::from_str(&existing)?;
                 let mut incoming: serde_json::Value = serde_json::from_str(&payload)?;
-                for field in ["direct_human_text", "direct_human_attachment"] {
+                for field in ["direct_human_text", "direct_human_attachment", "copied"] {
                     previous
                         .as_object_mut()
                         .context("Invalid retained Telegram update")?
