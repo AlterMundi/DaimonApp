@@ -651,7 +651,8 @@ the human, never sent again by itself; it holds the session only while the
 worker that ran it lives, see below). Every attempt to
 hand an original to the harness, by `submit` or by `steer`, has a stable
 attempt id and ends in one of: *not sent* (proven), *incorporated*
-(acknowledged), or *exposed, unconfirmed*; a late acknowledgement adds
+(acknowledged), or *unknown* (it may have run and nobody can say); until then
+it is *exposed, unconfirmed*. A late acknowledgement adds
 evidence to the same attempt and never opens a new one. *Turn*: one adapter
 execution; at most one per session. A human original that arrives while a turn
 runs is offered through `steer` when declared, whatever its kind (text,
@@ -745,12 +746,20 @@ counts. *What is left `uncertain` holds nobody*: its native turn may still run i
 the worker that lost it, so the core ends that worker and its processes, and
 nothing is served until a new one opened. That open is the end of the hold, for
 every author and for a goal continuation, also where a stop at the deadline was
-never confirmed, because an adapter opens only after it ended, or followed to its
-end, what an earlier worker left (a console that outlives its worker included).
+never confirmed, because an adapter opens only after it ended, or waited for the
+end of, what an earlier worker left (a console that outlives its worker is ended).
 The original stays recorded as `uncertain`; its notice, told once, says that the
 work was cut, that nothing is repeated and that the conversation goes on. The
 next turn's input carries one line that says so to the model, which then checks
-before it repeats an effect. An entry may let a human settle it or send it again
+before it repeats an effect. *An attempt, prompt or steer, that no worker answered
+stays open when its turn ends, whatever the result* and whatever was told about
+its original before. The worker gets `interrupt_grace_ms` to answer (none after an
+`uncertain` result) and serves nothing meanwhile; then the next one is asked for
+that turn in `open` (`recovering`). Declined, or not among the attempts that may
+have reached the harness (`given`, 1.9), it is proven unsent and waits again;
+incorporated, it shares its turn's result; only if neither worker can say is it
+uncertain, and told. `tests/interleavings.rs` checks every order of these events
+up to a depth. An entry may let a human settle it or send it again
 (the test entry's `/resolve`); nothing waits for that, nor for an original in
 `reconciliation` or `unanswered`, nor for an uncertain delivery. An original
 that no human wrote (a request, a question, a module's) is told at the
@@ -814,8 +823,8 @@ first consumer.
 version; capabilities: `resume`, `steer`, `interrupt`, `external_writer`
 (another writer can type into the native session, as a human in the Claude
 console's terminal; the adapter reports such input as an attributed original
-after the fact, and the core treats the session as possibly written between
-turns),
+after the fact, kept once per id (1.9), and the core treats the session as
+possibly written between turns),
 `native_goal: {set, clear, pause?}`,
 `attachments` (kinds), `acceptance_receipt`, `work_receipt`,
 `identity_readback`, `quota_probe`, `controller_tools`. Gateway routes on

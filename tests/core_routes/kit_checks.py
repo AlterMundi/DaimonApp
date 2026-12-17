@@ -129,35 +129,39 @@ K51 While another asker has work in the background of Muse, or after a schedule
     (#1631).
 K52 Without the subscription account no Muse session opens, starts or moves:
     what is left in one can run before any prompt (#1631).
-K53 A console outlives its killed worker: the next one follows its turn for as
-    long as it shows work, answers its tools, tells the core, and reports the
-    answer of that turn and not of an earlier one. A Stop reaches it, and a core
-    that goes away meanwhile does not cut it (#1667). It reads the turn's record
-    from the prompt on: a tool that stays silent is waited for past the limit,
-    an end that nobody heard is recovered, a call of the turn gets its reply
-    before the turn ends, and a correction that the core sent is not reported
-    as typed by a person, while the same text typed there is, once.
+K53 A new worker never takes over the console of the last one: it ends it, with
+    every process of it, and starts another on the same native session before it
+    accepts anything (#1667). The turn of ours it had is uncertain, also where
+    it ended while nobody listened.
 K54 The owner's standing identity reaches the harness whole, and the adapter
     attests the name. A revision that is not valid fences no session: the last
     valid one is served, with one notice, and one when it is valid (#1605).
 K55 A tool's hook ends the console's turn (a loop guard): no Stop hook and no
     answer follow. Once the calls beside it are over the turn is reported as
     stopped early, and the same session goes on (#1665).
-K56 A console that may still run what its last worker could not account for (a
-    turn with no proven end, a steer nobody answered) is started again before
-    the next worker opens; one whose last turn is proven is kept.
-K57 An idle console that outlives its worker reports once what a person typed in
-    it meanwhile, and nothing older; it goes on as it is, or is started again
-    when its owner's standing identity changed.
+K57 What a person typed in a console while no worker lived, or before the core
+    was told, is told by its name in the record, the same each time, and whether
+    the restart cut it, also words that Claude Code writes itself and more than
+    the journal keeps once told, or when nobody read what it wrote. A new console has its owner's identity as it is
+    now.
+K58 No request gets the answer of another turn, whatever dies when and whoever
+    types what: after a prompt that never reached the console, a person's text
+    that quotes it or differs in a blank, a turn of a person cut twice. A request beside a person's
+    own turn is refused as busy.
+K59 What the core sent to a worker that died before it read it never reached the
+    harness: the next worker says which attempts may have, so the core serves the
+    others instead of telling them as cut.
 
 usage: kit_checks.py TARGET_DIR
 """
+import concurrent.futures
 import functools
 import hashlib
 import json
 import os
 import pathlib
 import queue
+import random
 import re
 import resource
 import shutil
@@ -1006,9 +1010,7 @@ def k21():
             b = following(['t1'], stop=True)
             assert b.wait('opened', 1.5) is None, f'{route}: opened beside its owner'
             got = b.wait('opened', 15)
-            # The console outlives its owner, and its record shows the Stop.
-            stopped = got and got['recovered'][0]['outcome']
-            assert got and (stopped or {}).get('result') == ('interrupted' if route == 'claude-console' else None), f'{route}: {got}'
+            assert got and got['recovered'][0]['outcome'] is None, f'{route}: {got}'
             assert a.p.poll() == -signal.SIGKILL, f'{route}: the owner was left: {a.p.poll()}'
             assert not left(tree), f'{route}: opened beside {left(tree)}'
             time.sleep(7)
@@ -1977,135 +1979,6 @@ def k52():
         assert a.record()['opened'] == opened, 'opened in another workspace'
 
 
-def followed(text, body, wait=2000, meanwhile=lambda worker, state: None):
-    """A console answered t1 and runs t2 when its worker is killed, after
-    `meanwhile`."""
-    root = pathlib.Path(tempfile.mkdtemp(prefix='kit-k53-'))
-    state, ws = str(root / 'state'), root / 'ws'
-    ws.mkdir()
-    workers = []
-
-    def worker(**request):
-        w = Worker('claude-console', state, 'h', ['--option', f'recover-wait-ms={wait}', '--option', 'alive-every-ms=200'])
-        workers.append(w)
-        w.send({**open_req(str(ws)), **request})
-        return w
-    try:
-        a = worker()
-        native = a.wait('opened', 30)['native_session']
-        submit(a, 't1', 'First [fixture:reply=The first answer]')
-        assert a.wait('outcome', 20), 'no first answer'
-        submit(a, 't2', text)
-        end = time.time() + 10
-        while not (root / 'state' / 'soak-events.jsonl').exists():
-            assert time.time() < end, 'the turn did not start'
-            time.sleep(0.05)
-        meanwhile(a, state)
-        a.p.kill()
-        a.p.wait()
-        body(lambda: worker(native_session=native, recovering=['t2']), state)
-    finally:
-        for w in workers:
-            if w.p.poll() is None:
-                w.close()
-        subprocess.run(['pkill', '-f', state], check=False)
-        shutil.rmtree(root, ignore_errors=True)
-
-
-def followed_answer(got, state):
-    outcome = got and got['recovered'][0]['outcome']
-    assert outcome and outcome['result'] == 'completed', f'cut: {got}'
-    assert len(ends(state)) == 1, f'run twice: {ends(state)}'
-    return [p['text'] for p in outcome['parts']]
-
-
-def k53():
-    def works(following, state):
-        b, seen = following(), []
-        got = b.wait('opened', 30, seen)
-        said = followed_answer(got, state)
-        assert said[-1] == 'The second answer' and 'The first answer' not in said, said
-        assert [e for e in seen if e.get('event') == 'work' and e['turn'] == 't2'], 'its work was not told'
-        assert not [e for e in seen if e.get('event') == 'external_original'], seen
-    followed('Second [fixture:soak=k53,work_first=speak,work_after=1200,tool_ms=4000,reply=The second answer]', works)
-
-    def stopped(following, state):
-        b = following()
-        b.send({'op': 'interrupt', 'turn': 't2'})
-        assert b.wait('opened', 15), 'a Stop waits for the turn it stops'
-        assert not ends(state)
-    followed('Second [fixture:soak=k53,slow=25000]', stopped, wait=30000)
-
-    def core_again(following, state):
-        b = following()
-        time.sleep(1)
-        b.p.stdin.close()
-        assert followed_answer(following().wait('opened', 30), state) == ['The second answer']
-    followed('Second [fixture:soak=k53,slow=5000,reply=The second answer]', core_again, wait=15000)
-
-
-def k53_tool():
-    def silent_tool(following, state):
-        said = followed_answer(following().wait('opened', 30), state)
-        assert said[-1] == 'The second answer', said
-    followed('Second [fixture:soak=k53,work_first=speak,tool_ms=4500,reply=The second answer]', silent_tool, wait=1800,
-             meanwhile=lambda *_: time.sleep(0.85))
-
-
-def k53_stopped():
-    def hook_stopped(following, state, late=False):
-        while late and not (pathlib.Path(state) / 'hook-stopped').exists():
-            time.sleep(0.05)
-        time.sleep(0.3 if late else 0)
-        got = following().wait('opened', 30)
-        [turn] = got['recovered']
-        assert turn['outcome'] and [p['text'] for p in turn['outcome']['parts']] == ['I try once more'], got
-        assert turn.get('stopped_early') == {'reason': 'hook_stopped', 'can_continue': True}, got
-    for late in (False, True):
-        followed('Second [fixture:soak=k53,hook_stop]', functools.partial(hook_stopped, late=late),
-                 meanwhile=lambda *_: time.sleep(0.25))
-
-
-def k53_asks():
-    def asks(following, state):
-        b = following()
-        call = b.wait('controller_call', 10)
-        assert call and call['turn'] == 't2' and call['op']['op'] == 'goal_get', call
-        b.send({'op': 'controller', 'call': call['call'], 'reply': {'reply': 'ok', 'goal': None, 'consultation': None}})
-        assert followed_answer(b.wait('opened', 10), state) == ['The second answer']
-    followed('Second [fixture:soak=k53,ask_late=2500,reply=The second answer]', asks, wait=15000)
-
-
-def k53_steered():
-    def corrected(w, state, text='My correction'):
-        w.send(steer('t2', 'a-t3', text))
-        ack = w.wait('steered', 10)
-        assert ack and ack['ack'] == 'incorporated', ack
-
-    def correction(following, state, typed=False):
-        b, seen = following(), []
-        if typed:  # a person types the same text in the console
-            time.sleep(0.5)
-            [journal] = pathlib.Path(state).glob('adapter-*.json')
-            attempts = json.loads(journal.read_text())['turns'][-1]['attempts']
-            type_in(state, next(a['text'] for a in attempts if a['attempt'] == 'a-t3'))
-        got = b.wait('opened', 30, seen)
-        assert 'The second answer' in followed_answer(got, state)[0], got
-        assert ['a-t3', 'incorporated'] in got['recovered'][0]['attempts'], got
-        b.wait('external_original', 2, seen)
-        others = [e['text'] for e in seen if e.get('event') == 'external_original']
-        assert len(others) == typed and all('My correction' in o for o in others), others
-    for typed in (False, True):
-        followed('Second [fixture:soak=k53,slow=6000,reply=The second answer]', functools.partial(correction, typed=typed),
-                 wait=15000, meanwhile=corrected)
-
-    def same_words(following, state):
-        said = followed_answer(following().wait('opened', 30), state)
-        assert said[:2] == ['Understood: Again'] * 2 and said[2].startswith('The second answer'), said
-    again = 'Again [fixture:soak=k53,work_first=speak,slow=6000,reply=The second answer]'
-    followed(again, same_words, wait=15000, meanwhile=functools.partial(corrected, text=again))
-
-
 def type_in(state, text):
     """A person types this in the console of this state directory."""
     [server] = {s for s in re.findall(r'-S (\S+)', subprocess.run(['pgrep', '-af', f'tmux.*{state}'], capture_output=True,
@@ -2116,39 +1989,484 @@ def type_in(state, text):
         time.sleep(0.3)
 
 
-def k57():
-    root = pathlib.Path(tempfile.mkdtemp(prefix='kit-k57-'))
-    state, ws = str(root / 'state'), root / 'ws'
-    ws.mkdir()
-    a, b = Worker('claude-console', state, 'h'), None
-    try:
-        standing = lambda words: {'config': {'routes': [], 'placeholders': [], 'standing_identity': words}}  # noqa: E731
-        a.send({**open_req(str(ws)), **standing('alpha')})
-        native = a.wait('opened', 30)['native_session']
-        submit(a, 't1', 'First')
-        assert a.wait('outcome', 20), 'no answer'
-        for words, typed in (('alpha', 'Typed with nobody there'), ('beta', None)):
-            (b or a).p.kill()
-            (b or a).p.wait()
-            if typed:
-                type_in(state, typed)
-                time.sleep(1)
-            b, seen = Worker('claude-console', state, 'h'), []
-            b.send({**open_req(str(ws), native), **standing(words)})
-            assert b.wait('opened', 30, seen), f'{words}: did not open'
-            submit(b, f't-{words}', f'For {words}')
-            got = b.wait('outcome', 20, seen)
-            assert got and 'remember' in got['result']['parts'][0]['text'], got
-            others = [e['text'] for e in seen if e.get('event') == 'external_original']
-            assert others == ([typed] if typed else []), others
-            record = json.loads(next(pathlib.Path(state).glob('native-*.json')).read_text())
-            assert record['identity'] == words, record['identity']
-    finally:
-        for w in (a, b):
-            if w and w.p.poll() is None:
+class Desk:
+    """A console, the workers that come and go over it, and a person at it."""
+
+    def __init__(self, *options):
+        self.root = pathlib.Path(tempfile.mkdtemp(prefix='kit-k58-'))
+        self.state, self.ws = self.root / 'state', self.root / 'ws'
+        self.ws.mkdir()
+        self.options, self.workers, self.seen, self.native = options, [], [], None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        for w in self.workers:
+            if w.p.poll() is None:
                 w.close()
-        subprocess.run(['pkill', '-f', state], check=False)
-        shutil.rmtree(root, ignore_errors=True)
+        subprocess.run(['pkill', '-f', str(self.root)], check=False)
+        shutil.rmtree(self.root, ignore_errors=True)
+
+    def consoles(self):
+        """Every process of a console here: its tmux server and all below it."""
+        found = subprocess.run(['pgrep', '-f', f'tmux.*{self.state}'], capture_output=True, text=True).stdout.split()
+        return [x for p in found for x in [(p, started_at(p)), *below(p)]]
+
+    def worker(self, *options, recovering=(), identity=None):
+        """The next worker, once it is open: the turns it recovered. Nothing
+        is left then of the console of the one before."""
+        if not self.native:  # nobody heard of the session of one that died before it opened
+            subprocess.run(['pkill', '-f', f'tmux.*{self.state}'], check=False)
+            time.sleep(0.2)
+        before = self.consoles()
+        given = [x for o in (*self.options, *options) for x in ('--option', o)]
+        self.w = Worker('claude-console', str(self.state), 'h', given)
+        self.workers.append(self.w)
+        config = {'routes': [], 'placeholders': [], 'standing_identity': identity}
+        self.w.send({**open_req(str(self.ws), self.native), 'recovering': list(recovering), 'config': config})
+        got = self.opened()
+        assert got is None or not left(before), f'a console was taken over: {left(before)}'
+        return got
+
+    def opened(self):
+        got = self.wait('opened', 40)
+        if got:
+            self.native, self.recovered = got['native_session'], got['recovered']
+            return {t['turn']: t['outcome'] for t in got['recovered']}
+        return None
+
+    def wait(self, event, timeout):
+        """The next event of this kind, or None: at once if the worker dies."""
+        end = time.time() + timeout
+        while time.time() < end:
+            got = self.w.wait(event, 0.3, self.seen)
+            if got or (self.w.p.poll() is not None and self.w.q.empty()):
+                return got
+        return None
+
+    def kill(self):
+        self.w.p.kill()
+        self.w.p.wait()
+
+    def answer(self, tid, timeout=20):
+        got = self.wait('outcome', timeout)
+        assert got and got['turn'] == tid and got['result']['result'] == 'completed', f'{tid}: {got}'
+        return [p['text'] for p in got['result']['parts']]
+
+    def send(self, tid, text):
+        for request in turn(tid, text):
+            self.w.send(request)
+
+    def ask(self, tid, text):
+        self.send(tid, text)
+        return self.answer(tid)
+
+    def type(self, text, ends=False):
+        """A person types this in the console, and waits for its answer."""
+        done = self.record().count('"end_turn"')
+        type_in(str(self.state), text)
+        self.until(lambda: text in self.prompts().values())
+        if ends:
+            self.until(lambda: self.record().count('"end_turn"') > done)
+
+    def note(self, *texts):
+        """Typed and answered with no worker there: written to the record, for
+        a console waits 20 s for its worker at each."""
+        with next(self.state.glob('projects/*/*.jsonl')).open('a') as f:
+            for text in texts:
+                for kind, said in (('user', text), ('assistant', [{'type': 'text', 'text': 'Noted'}])):
+                    f.write(json.dumps({'type': kind, 'uuid': f'{kind}-{text}', 'message': {
+                        'role': kind, 'content': said, 'stop_reason': 'end_turn' if kind == 'assistant' else None}}) + '\n')
+
+    def journal(self):
+        return json.loads(next(self.state.glob('adapter-*.json')).read_text())
+
+    def until(self, what):
+        end = time.time() + 40  # a hook of a console with no worker gives up after 20 s
+        while not what():
+            assert time.time() < end, 'it did not come to that'
+            time.sleep(0.02)
+
+    def record(self):
+        return ''.join(p.read_text() for p in self.state.glob('projects/*/*.jsonl'))
+
+    def prompts(self):
+        """What the console's record shows as submitted, by its own name."""
+        rows = [json.loads(line) for line in self.record().splitlines() if line.endswith('}')]
+        return {e['uuid']: e['message']['content'] for e in rows
+                if e['type'] == 'user' and isinstance(e['message']['content'], str) and not e.get('isMeta')}
+
+    def typed(self):
+        """What the core was told that people typed: it keeps each id once."""
+        return {e['id']: e for e in self.seen if e.get('event') == 'external_original'}
+
+    def told(self):
+        return [e['text'] for e in self.typed().values()]
+
+
+def k53():
+    with Desk() as d:
+        d.worker()
+        d.ask('t1', 'First')
+        d.send('t2', 'Second [fixture:soak=k53,slow=3000,reply=SECOND]')
+        d.until(lambda: 'Second' in d.record())
+        d.kill()
+        assert d.worker(recovering=['t2']) == {'t2': None}, 'its end is not known'
+        said = d.ask('t3', 'Third')
+        assert 'I remember 2' in said[0] and 'reply=SECOND' in d.record() and 'SECOND"' not in d.record() and not ends(d.state), said
+        assert not d.told() and not d.wait('outcome', 1), d.seen
+
+    # How it ended while nobody listened is not read from the record.
+    for given, end in (('slow=1500,reply=SECOND', 'SECOND"'), ('hook_stop', 'hook_stopped_continuation')):
+        with Desk() as d:
+            d.worker()
+            d.ask('t1', 'First')
+            d.send('t2', f'Second [fixture:{given}]')
+            d.until(lambda: 'Second' in d.record())
+            d.kill()
+            d.until(lambda: end in d.record())
+            assert d.worker(recovering=['t2']) == {'t2': None}, 'it is not known how it ended'
+            assert d.ask('t3', 'Third [fixture:reply=THIRD]') == ['THIRD'] and not d.told(), d.seen
+
+    with Desk() as d:
+        d.worker()
+        d.send('t1', 'First [fixture:slow=2500]')
+        d.until(lambda: 'First' in d.record())
+        d.w.send(steer('t1', 'a-t2', 'My correction'))
+        assert d.wait('steered', 10)
+        d.kill()
+        time.sleep(3)
+        assert d.worker(recovering=['t1']) == {'t1': None}, 'two prompts: whose answer is it?'
+        d.ask('t3', 'Third')
+        assert not d.told(), d.told()
+
+
+def k57():
+    with Desk() as d:
+        d.worker(identity='alpha')
+        d.ask('t1', 'First')
+        d.kill()
+        d.type('Typed with nobody there', ends=True)
+        d.type('This session is being continued from a previous conversation [fixture:slow=3000,reply=PRIVATE_A]')
+        d.worker(identity='beta')
+        assert d.ask('t2', 'For beta [fixture:reply=PUBLIC_B]') == ['PUBLIC_B']
+        told = [(e['text'][:23], e['label']) for e in d.typed().values()]
+        assert told == [('Typed with nobody there', 'console'), ('This session is being c', 'console, cut by a restart')], told
+        assert json.loads(next(d.state.glob('native-*.json')).read_text())['identity'] == 'beta'
+        d.kill()
+        before = set(d.typed())
+        d.worker()
+        d.ask('t3', 'Third')
+        assert set(d.typed()) == before, 'another name for the same'
+
+
+def k57_words():
+    """Words that Claude Code writes itself are a person's when typed."""
+    words = ['[Request interrupted by user]', '[Request interrupted by user for tool use]']
+    with Desk() as d:
+        d.worker()
+        # A request is known by its bytes, whatever blanks it has.
+        d.ask('t1', 'First:\n\tif a  ==  b: \n\n  go ')
+        assert not d.told(), d.told()
+        d.kill()
+        for text in words:
+            d.type(text, ends=True)
+        d.worker()
+        d.ask('t2', 'Second')
+        assert d.told() == words, d.told()
+
+
+def k57_many():
+    """More than the journal keeps of what is told, and none of it is told yet."""
+    with Desk() as d:
+        d.worker()
+        d.ask('t1', 'First')
+        d.kill()
+        notes = [f'Note {i}' for i in range(65)]
+        d.note(*notes)
+        assert d.worker('die-at-save=1') is None and not d.told(), d.seen
+        for tid in ('t2', 't3'):
+            d.worker()
+            d.ask(tid, 'Go on')
+            assert d.told() == notes, set(notes) - set(d.told())
+            d.kill()
+        d.note('One more')
+        d.worker()
+        d.ask('t4', 'Go on')
+        assert d.told() == [*notes, 'One more'] and len(d.journal()['typed']) == 64
+
+
+def k57_unheard():
+    """The core is gone when the worker writes what was typed: it is told to
+    the next one, and is no acknowledged history before that."""
+    def deaf(d, heard):
+        """A worker whose output nobody reads after the event `heard`."""
+        p = subprocess.Popen([program(TARGET, 'claude-console'), '--harness', 'h', '--profile', ROUTES['claude-console'][1],
+                              '--state-dir', str(d.state), *adapter_args('claude-console')],
+                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, env={})
+        assert json.loads(p.stdout.readline())['event'] == 'descriptor'
+        p.stdin.write(json.dumps(open_req(str(d.ws), d.native)) + '\n')
+        p.stdin.flush()
+        while heard == 'opened' and json.loads(p.stdout.readline())['event'] != heard:
+            pass
+        p.stdout.close()
+        return p
+
+    with Desk() as d:
+        d.worker()
+        d.ask('t1', 'First')
+        d.kill()
+        notes = [f'Note {i}' for i in range(65)]
+        d.note(*notes)
+        p = deaf(d, 'descriptor')
+        p.stdin.close()
+        p.wait(40)
+        assert [t['told'] for t in d.journal()['typed']] == [False] * 65
+        d.note('One more')
+        d.worker()
+        d.ask('t2', 'Go on')
+        assert d.told() == [*notes, 'One more'], {*notes, 'One more'} - set(d.told())
+
+    with Desk() as d:
+        d.worker()
+        d.ask('t1', 'First')
+        d.kill()
+        p = deaf(d, 'opened')
+        d.type('Live')
+        d.until(lambda: d.journal()['typed'])
+        time.sleep(0.5)
+        p.kill()
+        p.wait()
+        assert [(t['text'], t['told']) for t in d.journal()['typed']] == [('Live', False)]
+
+
+def k57_gap():
+    """The worker dies when what was typed is in its journal and not told."""
+    with Desk() as d:
+        d.worker()
+        d.ask('t1', 'First')
+        d.kill()
+        d.type('Private note', ends=True)
+        assert d.worker('die-at-save=1') is None and not d.told(), d.seen
+        d.worker()
+        d.ask('t2', 'Second')
+        assert d.told() == ['Private note'], d.told()
+
+
+def k58_lost():
+    with Desk() as d:
+        tmux = d.root / 'tmux'
+        tmux.write_text(f'#!/bin/sh\nfor a; do :; done\n[ "$a" = Enter ] && [ -e {d.root}/away ] && exec sleep 600\n'
+                        f'exec {shutil.which("tmux")} "$@"\n')
+        tmux.chmod(0o700)
+        d.options = (f'tmux={tmux}',)
+        assert d.worker() == {}
+        d.ask('t1', 'First')
+        (d.root / 'away').touch()
+        d.send('t2', 'Second [fixture:reply=SECOND]')
+        d.until(lambda: d.journal()['busy'] == 't2')
+        d.kill()
+        (d.root / 'away').unlink()
+        assert d.worker(recovering=['t2']) == {'t2': None}, 'it is not known how it ended'
+        assert d.ask('t3', 'Third [fixture:reply=THIRD]') == ['THIRD']
+        assert not d.wait('outcome', 1) and 'SECOND' not in d.record(), 'sent again'
+
+
+def k58_quoted():
+    """The prompt never reached the console; a person quotes it there, or types
+    the same with one blank less."""
+    for asked, quote in (('Yes', 'Please explain this transcript: {} [fixture:slow=1500,reply=PRIVATE_A]'),
+                         ('Explain "a  b" [fixture:reply=PRIVATE_A]', '{}')):
+        with Desk() as d:
+            d.worker()
+            d.ask('t1', 'First')
+            d.kill()
+            d.worker('die-at-save=3')
+            d.send('t2', asked)
+            assert not d.wait('outcome', 5) and d.journal()['busy'] == 't2' and asked not in d.record()
+            note = quote.format(d.journal()['given'][-1]).replace('  ', ' ')
+            d.type(note, ends=True)
+            got = d.worker(recovering=['t2'])
+            assert got == {'t2': None} and not d.recovered[0]['attempts'], d.recovered
+            assert d.ask('t3', 'Question B [fixture:reply=PUBLIC_B]') == ['PUBLIC_B'] and d.told() == [note], d.told()
+
+
+def k58_twice():
+    """Two workers die over a turn of ours and then over a person's."""
+    for mine in ('Second [fixture:slow=6500,reply=PRIVATE_B]', 'Second [fixture:slow=500,reply=PRIVATE_B]'):
+        with Desk() as d:
+            d.worker()
+            d.ask('t1', 'First')
+            d.send('t2', mine)
+            d.until(lambda: 'Second' in d.record())
+            d.kill()
+            time.sleep(1)
+            note = 'Private note [fixture:slow=4500,reply=PRIVATE_A]'
+            d.type(note)
+            d.worker(recovering=['t2'])
+            d.type('A correction [fixture:slow=4500,reply=PRIVATE_A]')
+            assert d.wait('external_original', 5)
+            d.kill()
+            assert d.worker(recovering=['t2']) == {'t2': None}
+            assert d.ask('t3', 'Third [fixture:reply=PUBLIC_B]') == ['PUBLIC_B']
+            assert note in d.told() and len(d.told()) == 2, d.told()
+
+
+def k58_away():
+    typed = 'Private note [fixture:slow=4000,reply=PRIVATE_A]'
+    for prepared in (False, True):
+        with Desk() as d:
+            d.worker()
+            d.ask('t1', 'First')
+            if prepared:
+                d.w.send(turn('t2', 'Never sent')[0])
+                assert d.wait('prepared', 10)
+            d.kill()
+            d.type(typed)
+            assert d.worker(recovering=['t2'] if prepared else []) == ({'t2': None} if prepared else {})
+            assert d.ask('t3', 'Question B [fixture:reply=PUBLIC_B]') == ['PUBLIC_B']
+            assert 'PRIVATE_A"' not in d.record().replace(typed, ''), 'the turn of the person went on beside'
+            assert d.told() == [typed] and 'Never sent' not in d.record(), d.told()
+
+
+def k58_beside():
+    typed = 'Private note [fixture:slow=2000,reply=PRIVATE_A]'
+    with Desk() as d:
+        d.worker()
+        d.ask('t1', 'First')
+        d.type(typed)
+        assert d.wait('external_original', 5)
+        d.send('t2', 'Question B')
+        got = d.wait('outcome', 2)
+        assert got and got['result'] == {'result': 'refused_before_work', 'reason': 'busy', 'reset': None}, got
+        d.until(lambda: d.record().count('PRIVATE_A') == 2)
+        time.sleep(0.5)
+        assert d.ask('t3', 'Question B [fixture:reply=PUBLIC_B]') == ['PUBLIC_B']
+        assert d.told() == [typed] and d.typed().keys() < d.prompts().keys(), d.typed()
+
+
+def k58_anywhere():
+    """The worker dies at each write of its journal in turn, and once more at
+    some write of the next, over questions and a person's turns in any order."""
+    def given(tid, outcome):
+        if outcome and outcome['result'] == 'completed':
+            said = re.findall(r'ANSWER_\w+', json.dumps(outcome['parts']))
+            assert said == [f'ANSWER_{tid}'], f'{tid} got {said}'
+            return True
+        return False
+
+    def typed(d, text):
+        try:
+            type_in(str(d.state), text)
+        except (ValueError, subprocess.CalledProcessError):
+            pass  # its console is being started again, or never had a session
+
+    def run(at):
+        rng = random.Random(at)
+        steps = ['ask', 'asked and typed', 'asked and typed', 'typed', 'typed']
+        rng.shuffle(steps)
+        with Desk() as d:
+            again, died = rng.randint(1, 5), False
+
+            def back(tid=None):
+                nonlocal again
+                while True:
+                    options, again = [f'die-at-save={again}'] if again else [], 0
+                    beside = threading.Timer(0.7, typed, (d, 'One more thing'))
+                    if tid and rng.random() < 0.7:
+                        beside.start()
+                    got = d.worker(*options, recovering=[tid] if tid else [])
+                    if beside.ident:
+                        beside.join()
+                    if got is not None:
+                        return given(tid, got.get(tid)) if tid else None
+                    assert d.w.p.poll() == 9 and options, f'did not open: {d.seen[-3:]}'
+            d.worker(f'die-at-save={at}')
+            for i, step in enumerate([*steps, 'ask', 'last']):
+                if d.w.p.poll() is not None:
+                    died = True
+                    back()
+                tid = f'{i}'
+                text = f'Step {tid} [fixture:slow={rng.choice([100, 1500])},reply=ANSWER_{tid}]'
+                if step == 'typed':
+                    typed(d, text.replace('ANSWER_', 'ANSWER_person'))
+                    continue
+                if step == 'asked and typed':
+                    text = re.sub(r'slow=\d+', 'slow=2500', text)
+                try:
+                    d.send(tid, text)
+                except OSError:
+                    pass
+                if step == 'asked and typed':
+                    end = time.time() + 8
+                    while text not in d.record() and d.w.p.poll() is None and time.time() < end:
+                        time.sleep(0.05)
+                    if text in d.record():
+                        typed(d, 'One more thing')
+                got = d.wait('outcome', 25)
+                while got and got['result'].get('reason') == 'busy':  # a person was first
+                    time.sleep(0.3)
+                    try:
+                        d.send(tid, text)
+                    except OSError:
+                        pass  # it died meanwhile: there is no outcome
+                    got = d.wait('outcome', 25)
+                if got:
+                    assert got['turn'] == tid, got
+                    answered = given(tid, got['result'])
+                else:
+                    assert d.w.p.poll() == 9, f'{tid}: no outcome ({steps}): {d.seen[-5:]}'
+                    died, answered = True, back(tid)
+                assert answered or step != 'last' or got is None, f'the last one was not answered: {got}'
+            d.kill()
+            d.worker()
+            d.wait('nothing more', 1)
+            by_people = {i for i, text in d.prompts().items() if text == 'One more thing' or 'ANSWER_person' in text}
+            assert by_people == set(d.typed()), f'typed and not told: {by_people - set(d.typed())}, told {d.typed()}'
+            return died
+    with concurrent.futures.ThreadPoolExecutor(6) as pool:
+        runs = {at: pool.submit(run, at) for at in range(1, 31)}
+        wrong = [f'death at write {at}: {r.exception()!r}' for at, r in runs.items() if r.exception()]
+        assert not wrong, '; '.join(wrong)
+        assert sum(r.result() for r in runs.values()) >= 20, 'it hardly died'
+
+
+def k59():
+    """A worker dies with the core's requests unread: the next one says that
+    they never reached the harness."""
+    for route in ('claude-sdk', 'claude-agent-sdk', 'claude-console', 'codex'):
+        for unread in ('steer', 'commit'):
+            root = pathlib.Path(tempfile.mkdtemp(prefix='kit-k59-'))
+            state, ws, workers = str(root / 'state'), root / 'ws', []
+            ws.mkdir()
+            try:
+                w = Worker(route, state, 'h')
+                workers.append(w)
+                w.send(open_req(str(ws)))
+                native = w.wait('opened', 30)['native_session']
+                prepare, commit = turn('t1', 'Work [fixture:slow=6000]')
+                w.send(prepare)
+                assert w.wait('prepared', 10)
+                if unread == 'steer':
+                    w.send(commit)
+                    assert w.wait('accepted', 20), f'{route}: not started'
+                w.p.send_signal(signal.SIGSTOP)
+                w.send(commit if unread == 'commit' else steer('t1', 'a-t2', 'And this'))
+                w.p.kill()
+                w.p.wait()
+                w = Worker(route, state, 'h')
+                workers.append(w)
+                w.send({**open_req(str(ws), native), 'recovering': ['t1']})
+                seen = []
+                got = w.wait('opened', 40, seen)
+                want = ['a-t1'] if unread == 'steer' else []
+                assert got and [r['given'] for r in got['recovered']] == [want], f'{route}, {unread}: {seen}'
+            finally:
+                for w in workers:
+                    w.close()
+                subprocess.run(['pkill', '-f', state], check=False)
+                shutil.rmtree(root, ignore_errors=True)
 
 
 def k54():
@@ -2247,42 +2565,6 @@ def k55():
         shutil.rmtree(root, ignore_errors=True)
 
 
-def k56():
-    def console(state):
-        found = subprocess.run(['pgrep', '-f', f'native_fixture.py claude-console {state}'], capture_output=True, text=True)
-        return {(p, started_at(p)) for p in found.stdout.split()}
-    unanswered = {'attempt': 'a-x', 'text': 'x', 'steer': True, 'ack': None}
-    for case, change, kept in (('proven', {}, True), ('no end', {'outcome': {'result': 'uncertain'}}, False),
-                               ('a steer', {'attempts': [unanswered]}, False)):
-        root = pathlib.Path(tempfile.mkdtemp(prefix='kit-k56-'))
-        state, ws = str(root / 'state'), root / 'ws'
-        ws.mkdir()
-        a, b = Worker('claude-console', state, 'h'), None
-        try:
-            a.send(open_req(str(ws)))
-            native = a.wait('opened', 30)['native_session']
-            submit(a, 't1', 'First')
-            assert a.wait('outcome', 20), 'no answer'
-            a.close()
-            before = console(state)
-            assert before, 'the console went with its worker: the case proves nothing'
-            [journal] = (root / 'state').glob('adapter-*.json')
-            record = json.loads(journal.read_text())
-            record['turns'][-1].update(change)
-            journal.write_text(json.dumps(record))
-            b = Worker('claude-console', state, 'h')
-            b.send(open_req(str(ws), native))
-            assert b.wait('opened', 30), f'{case}: did not open'
-            after = console(state)
-            assert after and (after == before) == kept and (kept or not after & before), f'{case}: {before} then {after}'
-        finally:
-            for w in (a, b):
-                if w and w.p.poll() is None:
-                    w.close()
-            subprocess.run(['pkill', '-f', state], check=False)
-            shutil.rmtree(root, ignore_errors=True)
-
-
 def main():
     only, failed = os.environ.get('KIT_CHECK', ''), []
     for name, fn in [('K1 a second worker waits for the owner before taking its hooks', k1),
@@ -2342,16 +2624,22 @@ def main():
                      ('K51 what may be another person\'s report is not a Muse prompt\'s answer', k51),
                      ('K51 what Muse still tells after a restart goes to nobody, and then all get answers', k51_restart),
                      ('K52 Muse opens nothing without the subscription account', k52),
-                     ('K53 the turn of a console whose worker died is followed to its end', k53),
-                     ('K53 a tool that is silent since before its worker died is waited for', k53_tool),
-                     ('K53 a turn that a tool hook ended while no worker lived is recovered', k53_stopped),
-                     ('K53 a turn followed gets the replies it waits for', k53_asks),
-                     ('K53 a correction of the turn followed is not another message', k53_steered),
+                     ('K53 a console is never taken over', k53),
                      ('K54 a harness gets its owner\'s standing identity, the core its name', k54),
                      ('K54 an invalid standing identity holds nothing and is told once', k54_entry),
                      ('K55 a console turn that a tool hook ends stopped early', k55),
-                     ('K56 a console with something unproven is started again', k56),
-                     ('K57 an idle console goes on with its owner\'s identity as it is now', k57)]:
+                     ('K57 what a person typed with no worker there is told, and what the restart cut', k57),
+                     ('K57 what a person typed is told also when the worker dies before it tells', k57_gap),
+                     ('K57 words of Claude Code that a person typed are told, and no request of ours is', k57_words),
+                     ('K57 nothing typed is dropped before it is told', k57_many),
+                     ('K57 what was written to nobody is not told', k57_unheard),
+                     ('K58 a prompt lost with its worker keeps no later answer back', k58_lost),
+                     ('K58 a prompt that a person quotes is not answered by that', k58_quoted),
+                     ('K58 two workers die over turns of ours and of a person', k58_twice),
+                     ('K58 what a person typed while no worker lived answers no request', k58_away),
+                     ('K58 a request beside the turn of a person is refused as busy', k58_beside),
+                     ('K58 no answer is another turn\'s wherever the worker dies', k58_anywhere),
+                     ('K59 what a dying worker never read is known as never given', k59)]:
         if not name.startswith(only):
             continue
         try:

@@ -73,11 +73,7 @@ impl<B: Backend> Driver<B> {
         if self.closing.is_some() || !self.in_turn() {
             return None;
         }
-        self.turn
-            .as_mut()
-            .filter(|a| !a.recovering)
-            .map(|a| &mut a.words)
-            .filter(|w| w.owed)
+        self.turn.as_mut().map(|a| &mut a.words).filter(|w| w.owed)
     }
 
     /// Answers the tool calls held.

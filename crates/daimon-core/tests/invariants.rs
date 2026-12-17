@@ -143,6 +143,7 @@ fn steer_attempt_states_and_late_ack() {
                     }],
                 }),
                 stopped_early: None,
+                given: None,
             }],
         },
     );
@@ -1261,6 +1262,7 @@ fn recovered_prepared_only_turn_is_withdrawn() {
                 attempts: vec![(inputs[0].attempt.clone(), SteerAck::Declined)],
                 outcome: None,
                 stopped_early: None,
+                given: None,
             }],
         },
     );

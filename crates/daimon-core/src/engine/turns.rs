@@ -97,6 +97,7 @@ impl Core {
                 // Before the session serves: what this worker reports as lost
                 // ran in an earlier one, and ends nothing here.
                 self.apply_recovered(sid, recovered);
+                self.close_attempts(sid);
                 if let Some(link) = self.links.get_mut(sid) {
                     link.opened = true;
                 }
@@ -193,8 +194,8 @@ impl Core {
                 goal_revision,
                 reason,
             } => self.on_continuation_braked(sid, goal_revision, &reason),
-            AdapterEvent::ExternalOriginal { label, text } => {
-                self.external_original(sid, label, text);
+            AdapterEvent::ExternalOriginal { id, label, text } => {
+                self.external_original(sid, id, label, text);
             }
         }
     }
@@ -425,6 +426,12 @@ impl Core {
         let state = a.state;
         let oid = a.original.clone();
         self.put_attempt(a);
+        if !turn.is_live()
+            && !self.has_open(&turn.id)
+            && let Some(link) = self.links.get_mut(sid)
+        {
+            link.steers_due = None;
+        }
         let Some(mut o) = self.state.originals.get(&oid).cloned() else {
             return;
         };
@@ -464,8 +471,11 @@ impl Core {
                     }
                     self.answer_late(&turn.id, &oid, &parts);
                 }
-                TurnResult::Interrupted { .. } => self.force_phase(&oid, Phase::Interrupted),
-                TurnResult::RefusedBeforeWork { .. } | TurnResult::Uncertain => {}
+                TurnResult::Interrupted { .. } if asked_to_stop(&turn) => {
+                    self.force_phase(&oid, Phase::Interrupted);
+                }
+                // What its turn told was not told for this one.
+                _ => self.mark_uncertain(&oid, &turn),
             }
         } else if via == AttemptVia::Steer || o.phase == Phase::Submitting {
             self.set_phase(&oid, Phase::Accepted);
@@ -555,7 +565,6 @@ impl Core {
         });
         let mut exposed = Vec::new();
         let mut not_sent = Vec::new();
-        let mut unacknowledged_steers = Vec::new();
         for mut a in self.attempts_of(tid) {
             match (a.state, a.via) {
                 (AttemptState::Pending, _) => {
@@ -582,23 +591,20 @@ impl Core {
                         });
                         not_sent.push(a.original.clone());
                     }
-                    TurnResult::Interrupted { .. } | TurnResult::Uncertain => {
+                    TurnResult::Interrupted { .. } => {
+                        a.state = AttemptState::Unknown;
                         a.evidence.push(Evidence {
                             at: self.now,
                             kind: EvidenceKind::NoAcknowledgement,
                         });
                         exposed.push(a.original.clone());
                     }
+                    // Asked for, as a steer is.
+                    TurnResult::Uncertain => {}
                 },
-                (AttemptState::ExposedUnconfirmed, AttemptVia::Steer) => {
-                    a.evidence.push(Evidence {
-                        at: self.now,
-                        kind: EvidenceKind::NoAcknowledgement,
-                    });
-                    unacknowledged_steers.push(a.original.clone());
-                }
                 (AttemptState::Incorporated, _) => exposed.push(a.original.clone()),
-                (AttemptState::NotSent, _) => {}
+                (AttemptState::ExposedUnconfirmed, AttemptVia::Steer)
+                | (AttemptState::NotSent | AttemptState::Unknown, _) => {}
             }
             self.put_attempt(a);
         }
@@ -608,6 +614,10 @@ impl Core {
                 self.answer(&turn, &parts);
             }
             TurnResult::RefusedBeforeWork { reason, reset } => {
+                // Taken by the harness, whatever the refusal says.
+                for oid in &exposed {
+                    self.mark_uncertain(oid, &turn);
+                }
                 let reset = *reset;
                 let mut told = Vec::new();
                 for oid in &not_sent {
@@ -666,7 +676,7 @@ impl Core {
                     self.deliver_last_draft(&turn, &exposed);
                 }
                 for oid in &exposed {
-                    self.mark_uncertain(oid, past_deadline.as_ref());
+                    self.mark_uncertain(oid, &turn);
                 }
                 for oid in &not_sent {
                     self.force_phase(oid, Phase::Queued);
@@ -689,14 +699,60 @@ impl Core {
                 }
             }
         }
-        for oid in &unacknowledged_steers {
-            self.mark_uncertain(oid, None);
+        let link = self.link(&turn.session);
+        if !link.opened || link.ending {
+            return;
         }
-        // A native turn may still run in the worker that lost it: it is ended,
-        // and nothing else is served until a new one opened.
-        let lost = *result == TurnResult::Uncertain || !unacknowledged_steers.is_empty();
-        if lost && self.link(&turn.session).opened {
+        if *result == TurnResult::Uncertain {
+            // A native turn may still run in the worker that lost it: it is
+            // ended, and nothing else is served until a new one opened.
             self.end_worker(&turn.session);
+        } else if self.has_open(tid) {
+            // The answer to a steer may cross the end of its turn.
+            let due = self.now.plus(self.config.interrupt_grace_ms);
+            self.links.entry(turn.session).or_default().steers_due = Some(due);
+        }
+    }
+
+    fn has_open(&self, turn: &TurnId) -> bool {
+        let mut of_it = self.attempts_of(turn).into_iter();
+        of_it.any(|a| a.state == AttemptState::ExposedUnconfirmed)
+    }
+
+    /// What a session's workers were sent in turns that are over and nobody
+    /// answered. The worker that opens next is asked about it.
+    pub(crate) fn open_attempts(&self, sid: &SessionId) -> Vec<crate::model::Attempt> {
+        let over = |id: &TurnId| {
+            let turn = self.state.turns.get(id);
+            turn.is_some_and(|t| &t.session == sid && !t.is_live())
+        };
+        let waits = |a: &crate::model::Attempt| {
+            let original = self.state.originals.get(&a.original);
+            original
+                .is_some_and(|o| o.phase == Phase::Submitting && o.attempts.last() == Some(&a.id))
+        };
+        self.state
+            .attempts
+            .values()
+            .filter(|a| a.state == AttemptState::ExposedUnconfirmed && over(&a.turn) && waits(a))
+            .cloned()
+            .collect()
+    }
+
+    /// Nobody is left to ask: what is still unanswered may have run, and is
+    /// told.
+    pub(crate) fn close_attempts(&mut self, sid: &SessionId) {
+        for mut a in self.open_attempts(sid) {
+            a.state = AttemptState::Unknown;
+            a.evidence.push(Evidence {
+                at: self.now,
+                kind: EvidenceKind::NoAcknowledgement,
+            });
+            let (oid, turn) = (a.original.clone(), a.turn.clone());
+            self.put_attempt(a);
+            if let Some(turn) = self.state.turns.get(&turn).cloned() {
+                self.mark_uncertain(&oid, &turn);
+            }
         }
     }
 
@@ -711,25 +767,35 @@ impl Core {
         }
     }
 
-    /// An exposed original with no outcome: uncertain, told once and never
-    /// sent again by itself. `past`: its turn was asked to stop at its
-    /// deadline and never confirmed it.
-    fn mark_uncertain(&mut self, oid: &OriginalId, past: Option<&EarlyStop>) {
-        if !self.set_phase(oid, Phase::Uncertain { since: self.now }) {
+    /// An original that may have run in `turn`, with no outcome: uncertain,
+    /// told once and never sent again by itself.
+    fn mark_uncertain(&mut self, oid: &OriginalId, turn: &Turn) {
+        let since = self.now;
+        if !self.set_phase(oid, Phase::Uncertain { since, told: true }) {
             return;
         }
-        let Ok(o) = self.original(oid) else { return };
+        let Ok(mut o) = self.original(oid) else {
+            return;
+        };
         if !o.author.is_human() {
-            self.tell_uncertain(&o);
+            if !self.tell_uncertain_item(&o) {
+                o.phase = Phase::Uncertain { since, told: false };
+                self.put_original(o);
+            }
             return;
         }
+        let unconfirmed = matches!(
+            &turn.state,
+            TurnState::Finished { result, .. } if *result == TurnResult::Uncertain
+        );
+        let past = self.past_deadline(turn).filter(|_| unconfirmed);
         let why = past.map_or_else(String::new, |p| {
             format!("Stopped: {}, and it did not confirm the stop. ", p.reason)
         });
         self.notice(
             Some(&o.conversation),
             o.return_address.clone(),
-            vec![oid.clone()],
+            vec![o.id.clone()],
             format!(
                 "{why}The work on this message was cut, and I cannot confirm how far it got. I do not repeat it by myself, and the conversation goes on. Send it again if it is still needed."
             ),
@@ -737,13 +803,13 @@ impl Core {
     }
 
     /// An item no human wrote here (a request, a question, a module's) is told
-    /// where its conversation is read (#1667).
-    fn tell_uncertain(&mut self, o: &Original) {
+    /// where its conversation is read (#1667). False: nowhere yet.
+    fn tell_uncertain_item(&mut self, o: &Original) -> bool {
         self.notice_home(
             &o.conversation,
             vec![o.id.clone()],
             "The work on an item that no person wrote here was cut, and I cannot confirm how far it got. I do not repeat it by myself, and the conversation goes on.".into(),
-        );
+        )
     }
 
     fn tell_lost_step(&mut self, conversation: &crate::ids::ConversationId) {
@@ -788,22 +854,20 @@ impl Core {
         if people.any(|o| o.author.is_human() && o.id != written.id) {
             return;
         }
-        let told = |id: &OriginalId| {
-            let covering = self.state.idx.covering.get(id).into_iter().flatten();
-            covering
-                .filter_map(|d| self.state.deliveries.get(d))
-                .any(|d| d.kind == DeliveryKind::Notice)
-        };
         let untold: Vec<Original> = self
             .state
             .originals
             .values()
             .filter(of_this)
-            .filter(|o| matches!(o.phase, Phase::Uncertain { .. }) && !told(&o.id))
+            .filter(|o| matches!(o.phase, Phase::Uncertain { told: false, .. }))
             .cloned()
             .collect();
-        for o in untold {
-            self.tell_uncertain(&o);
+        for mut o in untold {
+            let now_told = self.tell_uncertain_item(&o);
+            if let Phase::Uncertain { told, .. } = &mut o.phase {
+                *told = now_told;
+            }
+            self.put_original(o);
         }
         let lost_step = |t: &Turn| {
             let uncertain = matches!(
@@ -1376,6 +1440,16 @@ impl Core {
     fn apply_recovered(&mut self, sid: &SessionId, recovered: Vec<RecoveredTurn>) {
         let mut by_turn: BTreeMap<TurnId, RecoveredTurn> =
             recovered.into_iter().map(|r| (r.turn.clone(), r)).collect();
+        // What the last worker died without reading never reached its harness:
+        // it is proven unsent and waits again.
+        for r in by_turn.values_mut() {
+            let Some(given) = &r.given else { continue };
+            for a in self.attempts_of(&r.turn) {
+                if a.state == AttemptState::ExposedUnconfirmed && !given.contains(&a.id) {
+                    r.attempts.push((a.id, SteerAck::Declined));
+                }
+            }
+        }
         let waiting: Vec<Turn> = self
             .state
             .turns
@@ -1650,6 +1724,14 @@ impl Core {
             self.emit(EventKind::ConsultationClosed { consultation: cid });
         }
         self.retry_opens();
+        let unanswered: Vec<SessionId> = self
+            .links
+            .iter_mut()
+            .filter_map(|(sid, l)| l.steers_due.take_if(|at| *at <= now).map(|_| sid.clone()))
+            .collect();
+        for sid in unanswered {
+            self.end_worker(&sid);
+        }
         let live: Vec<Turn> = self.live_turns().cloned().collect();
         for t in live {
             match t.interrupt_requested {
@@ -1714,6 +1796,14 @@ impl Core {
             restart: true,
         });
     }
+}
+
+/// A human or a hold stopped it: they know.
+fn asked_to_stop(turn: &Turn) -> bool {
+    matches!(
+        turn.interrupt_requested,
+        Some((_, InterruptReason::Human | InterruptReason::Hold))
+    )
 }
 
 /// A text as a surface publishes it: without the worker's declaration, in

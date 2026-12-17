@@ -341,7 +341,7 @@ fn uncertain_after_crash(a: &AdapterSpec, p: &str, c: &Capabilities) -> Outcome 
     let mut x = ctx(a, p, c)?;
     let id = x.say(
         "c1",
-        "Crash after accepting [fixture:crash_after_accept_once]",
+        "Crash after accepting [fixture:crash_after_accept_once,work_first=speak,tool_ms=1500]",
     )?;
     x.wait_outcome(&id, "uncertain")?;
     let next = x.say("c1", "After the crash")?;

@@ -107,6 +107,7 @@ impl Core {
             if let Some(mut old) = previous.clone() {
                 old.state = SessionState::Archived;
                 core.put_session(old.clone());
+                core.close_attempts(&old.id);
                 core.effect(Effect::End {
                     session: old.id.clone(),
                     restart: false,
@@ -1354,10 +1355,23 @@ impl Core {
         })
     }
 
-    pub(crate) fn external_original(&mut self, sid: &SessionId, label: String, text: String) {
+    pub(crate) fn external_original(
+        &mut self,
+        sid: &SessionId,
+        id: Option<String>,
+        label: String,
+        text: String,
+    ) {
         let Some(mut s) = self.state.sessions.get(sid).cloned() else {
             return;
         };
+        let dedup = id.map(|id| format!("external:{id}"));
+        if dedup.as_ref().is_some_and(|key| {
+            let key = (s.conversation.clone(), key.clone());
+            self.state.dedup.contains_key(&key)
+        }) {
+            return;
+        }
         s.external_writes = true;
         let conversation = s.conversation.clone();
         self.put_session(s);
@@ -1393,7 +1407,7 @@ impl Core {
             phase: Phase::Answered,
             attempts: Vec::new(),
             declined_by: Vec::new(),
-            dedup: None,
+            dedup,
             envelope: None,
         });
         self.emit(EventKind::OriginalReceived {

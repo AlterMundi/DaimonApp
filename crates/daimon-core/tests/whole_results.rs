@@ -253,6 +253,7 @@ fn reopen_with(s: &mut Sim, sid: &SessionId, turn: &TurnId, attempt: &AttemptId)
                     can_continue: false,
                     ..EarlyStop::default()
                 }),
+                given: None,
             }],
         },
     );

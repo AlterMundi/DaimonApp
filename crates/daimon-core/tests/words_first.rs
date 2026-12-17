@@ -198,6 +198,7 @@ fn nothing_is_told_twice_or_lost_across_a_core_restart() {
                 attempts: Vec::new(),
                 outcome: Some(completed(&["I will build it.", "Half way.", "Built."])),
                 stopped_early: None,
+                given: None,
             }],
         },
     );
