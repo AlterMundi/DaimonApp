@@ -281,7 +281,7 @@ class Worker(unittest.TestCase):
                           "cacheReadInputTokens": 7, "cacheCreationInputTokens": 0})
 
     def composer_fixture(self, module, console, draft, *, working=False, clears=True,
-                         cancel_clears=False, attached=False, attaches_after_escape=False,
+                         cancel_clears=False, cancel_clears_on_second=False, attached=False, attaches_after_escape=False,
                          repaint_after_escape=False):
         """A console whose composer holds DRAFT. Escape twice empties it when
         CLEARS (Claude Code's clear), Escape while working would interrupt;
@@ -311,7 +311,10 @@ class Worker(unittest.TestCase):
                     state["composer"] = ""
             elif name == "C-c":
                 self.assertFalse(working or attached)
-                if cancel_clears:
+                state.setdefault("cancel_times", []).append(clock[0])
+                if len(state["cancel_times"]) == 2:
+                    self.assertGreaterEqual(state["cancel_times"][1] - state["cancel_times"][0], 5)
+                if cancel_clears or (cancel_clears_on_second and len(state["cancel_times"]) == 2):
                     state["composer"] = ""
             elif name == "Enter":
                 if state["composer"]:
@@ -361,10 +364,14 @@ class Worker(unittest.TestCase):
             # A draft that does not clear refuses the paste: nothing is pasted
             # over it and nothing is submitted.
             result, keys, submitted = self.composer_fixture(module, console, "old", clears=False)
-            self.assertEqual((result, keys, submitted), (False, ["Escape", "Escape", "C-c"], []))
+            self.assertEqual((result, keys, submitted), (False, ["Escape", "Escape", "C-c", "C-c"], []))
             self.assertEqual(
                 self.composer_fixture(module, console, "old", clears=False, cancel_clears=True),
                 (True, ["Escape", "Escape", "C-c", "Enter"], ["[Pasted text #2 +2 lines]"]),
+            )
+            self.assertEqual(
+                self.composer_fixture(module, console, "old", clears=False, cancel_clears_on_second=True),
+                (True, ["Escape", "Escape", "C-c", "C-c", "Enter"], ["[Pasted text #2 +2 lines]"]),
             )
             self.assertEqual(
                 self.composer_fixture(module, console, "human draft", attached=True),

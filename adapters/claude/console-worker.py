@@ -193,7 +193,9 @@ PASTED_LABEL = "[Pasted text"
 # emptied before a new paste: pasting after it either submitted the stale draft
 # with the new input or never confirmed the paste, and every retry failed the
 # same way (Eko topic 68627, 2026-12-10: console_draft_unconfirmed x3).
-CLEAR_DRAFT_TIMEOUT = 3
+CLEAR_DRAFT_TIMEOUT = 12
+CLEAR_DRAFT_CANCEL_DELAY = 1.5
+CLEAR_DRAFT_CANCEL_INTERVAL = 5
 CLEARED_DRAFTS = "cleared-drafts.jsonl"
 NATIVE_ACCEPTANCE_TIMEOUT = 20
 
@@ -606,8 +608,8 @@ class Console:
         if still_same(screen):
             self.key("Escape")
         deadline = time.monotonic() + timeout
-        fallback_at = deadline - timeout / 2
-        tried_cancel = False
+        fallback_at = time.monotonic() + CLEAR_DRAFT_CANCEL_DELAY
+        cancels = 0
         while time.monotonic() < deadline:
             time.sleep(.1)
             screen = self.screen()
@@ -621,9 +623,10 @@ class Console:
                 return True
             if composer_draft(screen) and not still_same(screen):
                 return False
-            if not tried_cancel and time.monotonic() >= fallback_at and still_same(screen):
-                tried_cancel = True
+            if cancels < 2 and time.monotonic() >= fallback_at and still_same(screen):
                 self.key("C-c")
+                cancels += 1
+                fallback_at = time.monotonic() + CLEAR_DRAFT_CANCEL_INTERVAL
         return False
 
     def paste(self, text):
