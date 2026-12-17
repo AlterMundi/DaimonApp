@@ -281,9 +281,12 @@ every command line hold only paths. A reference is a file and not the name of a
 variable: the adapter's own environment is empty, and the harness's is readable
 by the model's tools.
 
-A malformed list refuses the start. Afterwards the servers are checked at each
-native start; one whose program, secret or custody is missing, or whose name
-the harness already uses, is left out and the conversation goes on. Reasons name
+A malformed list refuses the start. Afterwards the list is read again at each
+native start: a server or a tool taken out of it is not given any more, and
+while the list cannot be read none of its servers is. One whose program, secret
+or custody is missing, whose name the harness already uses, or which does
+not fit with the ones before it (64 KiB for all, as given to the harness) is
+left out and the conversation goes on. Reasons name
 fields and positions, never a configured value. `GET /v1/health` gives in
 `mcp_servers` what the running harness was started with (the adapter writes it
 to `mcp-servers.json` in its state directory): `configured`, `left_out` with
@@ -367,13 +370,57 @@ subscription account (`account/read`): with an API key it is refused before work
 `--native` must be a fixed release of Muse, not its launcher, which updates
 itself.
 
-**Only Codex, Antigravity and Muse take a list today.** A profile whose harness is not proven to
+**Claude**, profiles `agent-sdk` and `sdk`, always runs with
+`--strict-mcp-config`, list or none: it starts the servers it is given and no
+other. Checked on 2.1.346: without it Claude starts the servers of the user,
+of the project, of the project's local settings, of a plugin, of an agent's
+file and the account's claude.ai connectors; with it, none of them, also on a
+seat of the pool that has plugins and connectors. A plugin's skills stay. The
+configuration is written and the servers are checked at each start of Claude:
+the first turn on a seat, a resume, a workspace change and a move to another
+seat. With an account pool Claude starts with the first turn, so the report is
+there from then on. The owner's selection approves each given
+server whole (`--allowedTools`), which has no other tools than the listed ones.
+This matters where the option `permission-mode` is not its
+default, `bypassPermissions`; the controller's own tools are not approved by it.
+Claude loads the tools of its servers on demand (`ToolSearch`).
+
+**Claude's plugins and settings.** The same two profiles read no settings of the
+seat, the user or the workspace (`--setting-sources` empty), so no plugin and no
+hook of theirs loads. The seats of our pool bring `pyright-lsp`,
+`rust-analyzer-lsp` and `claude-for-nonprofits`. What Claude Code itself
+carries stays: its `cc-plugin-…` plugins and its own skills. The owner gives
+plugins with `adapter.plugins` in the entry's configuration, a list of absolute
+directories (`--plugin-dir DIRECTORY` of the adapter, once for each):
+
+```json
+"plugins": ["/home/daimon/.agents/skills"]
+```
+
+A directory with a `.claude-plugin` is a plugin. Any other is a catalog of
+skills, and Claude gets it as the old engine gives it: as the plugin
+`compaii-shared`, made in the adapter's state directory of links to the skills,
+so it follows the catalog. At each start of Claude the directory must be the
+user's own and writable by nobody else, and so must everything below it (the
+user's own group may write there, as in the old engine), and no link may lead
+out of it. A skill of a catalog may itself be a link to where it is kept: then
+the same holds for that directory. A plugin that does not pass is left out, and of a catalog only the
+skill that does not; the conversation goes on, and `plugins` in
+`GET /v1/health` gives the state and the reason (`plugins.json` in the state
+directory). A relative path, or a profile that takes no plugins, refuses the
+start.
+
+A plugin may hold skills, commands, agents and plain files. One that has hooks
+or anything else that runs on its own (monitors, language servers, an unknown
+part or manifest field) is left out: the plugin the old engine gives Claude has
+none. The hooks a skill names in its own header run while the skill is in
+use, as in the old engine. The MCP servers of a plugin do not start
+(`--strict-mcp-config`).
+
+**The other profiles take no list.** A profile whose harness is not proven to
 start only the listed servers refuses to start with one, even an empty one:
 
-- Claude's `console` and `sdk`. The Agent SDK profile (#1674) is the one meant
-  to take it: `Backend::takes_mcp_servers` answers true for that profile, and
-  its MCP configuration is built from `Kit::mcp_servers`, reported with
-  `Kit::mcp_applied`.
+- Claude's `console`, where a person at the terminal can change its servers.
 - `qwen` and `minimax`, which the rewrite does not keep.
 - `goose`, which is pending for the next stage (#1632, do not start before
   Nicolás launches it); it needs the same proof with its real program.
