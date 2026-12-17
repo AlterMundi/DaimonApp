@@ -370,7 +370,8 @@ fn f12_bounded_retention() {
             s.core
                 .resolve(t, &o.id, daimon_core::model::ResolveAction::Dismissed)
                 .unwrap();
-            s.drain();
+            s.exit(&sid);
+            s.boot(&sid);
         } else {
             s.complete(&sid, &turn, "ok");
         }

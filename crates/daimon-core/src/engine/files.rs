@@ -297,7 +297,8 @@ impl Core {
 
     /// Drops the files nobody needs any more, with the commit that ends the
     /// need: no delivery of it is open, and no steer of a turn that made it
-    /// waits to know whether that turn took it.
+    /// waits to know whether that turn took it. Nobody has to settle such a
+    /// steer, so it waits until the session's next turn at most.
     pub(crate) fn drop_files(&mut self) -> Result<(), CoreError> {
         for digest in self.store.files()? {
             self.file_writes.entry(digest).or_insert(None);
@@ -335,9 +336,14 @@ impl Core {
                 .any(|(f, refused)| f.digest == digest && refused.is_none()),
             _ => false,
         };
+        let last = |t: &Turn| {
+            let mut turns = self.state.turns.values();
+            !turns.any(|n| n.session == t.session && n.started_at > t.started_at)
+        };
         let waits = |a: &crate::model::Attempt| {
+            let turn = self.state.turns.get(&a.turn);
             a.state == AttemptState::ExposedUnconfirmed
-                && self.state.turns.get(&a.turn).is_some_and(made)
+                && turn.is_some_and(|t| made(t) && last(t))
                 && self
                     .state
                     .originals

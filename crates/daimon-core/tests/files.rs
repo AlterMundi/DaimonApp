@@ -557,6 +557,26 @@ fn a_file_waits_for_a_steer_that_may_be_of_its_turn() {
 }
 
 #[test]
+fn a_steer_nobody_settles_keeps_no_file_for_ever() {
+    let mut p = place();
+    let sid = p.sid.clone();
+    let f = file_at(&p.ws().join("m.glb"), b"a model");
+    p.s.say("a", "make it");
+    let (turn, _) = p.s.start(&sid);
+    p.steer();
+    p.s.outcome(&sid, &turn, done("", vec![f.clone()]));
+    p.publish(&p.one());
+    assert!(p.kept(&f).is_some());
+    let path = p.dir.path().join("core.sqlite");
+    p.s = Sim::reopen(&path, settings(p.dir.path()), caps(), p.s.now);
+    p.s.boot(&sid);
+    assert!(p.kept(&f).is_some());
+    p.s.say("a", "go on");
+    p.s.start(&sid);
+    assert_eq!(p.kept(&f), None);
+}
+
+#[test]
 fn a_resolved_steer_keeps_no_file() {
     let mut p = place();
     let sid = p.sid.clone();
@@ -611,18 +631,16 @@ fn a_text_shown_before_is_not_the_whole_answer_while_its_file_waits() {
 }
 
 #[test]
-fn a_message_whose_only_answer_is_missing_stays_open() {
+fn a_message_whose_only_answer_is_missing_is_unanswered() {
     let mut p = place();
     let mut f = file_at(&p.ws().join("m.glb"), b"a model");
     f.path = p.ws().join("gone").display().to_string();
     let (asked, _) = p.run(done("", vec![f]));
     assert_eq!(p.s.outcome_of(&asked), "unanswered");
-    let open = format!(
-        "There is no answer for you but files that could not be sent, so this message stays open. \
-         Resolve {asked}: settled, send again or dismiss."
-    );
+    let open = "There is no answer for you but files that could not be sent, so this message \
+                has no answer. The conversation goes on: ask again if you still need it.";
     assert_eq!(
         p.notices(),
-        ["[Not sent. m.glb: it is not there any more.]", &open]
+        ["[Not sent. m.glb: it is not there any more.]", open]
     );
 }

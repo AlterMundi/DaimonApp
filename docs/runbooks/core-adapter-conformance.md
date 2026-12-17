@@ -28,8 +28,8 @@ declares them; the others are reported as skipped:
 | `two_phase_submit` | — | prepare, prepared, commit; receipts |
 | `worker_dies_before_commit_not_sent` | — | proven not sent, answered once |
 | `exactly_one_terminal_outcome` | — | one `outcome` per turn; parts |
-| `uncertain_on_missing_outcome` | — | `uncertain` fences, resolve action, never replayed |
-| `uncertain_after_worker_dies_exposed` | — | same, after a crash |
+| `uncertain_on_missing_outcome` | — | `uncertain`, told, never replayed; the next message is served by a new worker; a human may send it again |
+| `uncertain_after_worker_dies_exposed` | — | `uncertain`, never replayed, the next message served, after a crash |
 | `quota_refused_before_work_no_provider_change` | — | F3, J12 |
 | `quota_after_work_goes_to_reconciliation` | — | review I2 |
 | `retained_unsent_retried_never_uncertain` | — | F10 |

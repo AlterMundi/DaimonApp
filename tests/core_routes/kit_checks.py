@@ -132,13 +132,23 @@ K52 Without the subscription account no Muse session opens, starts or moves:
 K53 A console outlives its killed worker: the next one follows its turn for as
     long as it shows work, answers its tools, tells the core, and reports the
     answer of that turn and not of an earlier one. A Stop reaches it, and a core
-    that goes away meanwhile does not cut it (#1667).
+    that goes away meanwhile does not cut it (#1667). It reads the turn's record
+    from the prompt on: a tool that stays silent is waited for past the limit,
+    an end that nobody heard is recovered, a call of the turn gets its reply
+    before the turn ends, and a correction that the core sent is not reported
+    as typed by a person, while the same text typed there is, once.
 K54 The owner's standing identity reaches the harness whole, and the adapter
     attests the name. A revision that is not valid fences no session: the last
     valid one is served, with one notice, and one when it is valid (#1605).
 K55 A tool's hook ends the console's turn (a loop guard): no Stop hook and no
     answer follow. Once the calls beside it are over the turn is reported as
     stopped early, and the same session goes on (#1665).
+K56 A console that may still run what its last worker could not account for (a
+    turn with no proven end, a steer nobody answered) is started again before
+    the next worker opens; one whose last turn is proven is kept.
+K57 An idle console that outlives its worker reports once what a person typed in
+    it meanwhile, and nothing older; it goes on as it is, or is started again
+    when its owner's standing identity changed.
 K60 The 3D package a Muse turn saved goes out with its outcome, each file as it
     was and once, though the workspace is gone or another process recovers the
     turn (#1555).
@@ -164,11 +174,13 @@ K67 A package written down before a prompt, because the ledger could not be read
 
 usage: kit_checks.py TARGET_DIR
 """
+import functools
 import hashlib
 import json
 import os
 import pathlib
 import queue
+import re
 import resource
 import shutil
 import signal
@@ -1016,7 +1028,9 @@ def k21():
             b = following(['t1'], stop=True)
             assert b.wait('opened', 1.5) is None, f'{route}: opened beside its owner'
             got = b.wait('opened', 15)
-            assert got and got['recovered'][0]['outcome'] is None, f'{route}: {got}'
+            # The console outlives its owner, and its record shows the Stop.
+            stopped = got and got['recovered'][0]['outcome']
+            assert got and (stopped or {}).get('result') == ('interrupted' if route == 'claude-console' else None), f'{route}: {got}'
             assert a.p.poll() == -signal.SIGKILL, f'{route}: the owner was left: {a.p.poll()}'
             assert not left(tree), f'{route}: opened beside {left(tree)}'
             time.sleep(7)
@@ -1988,49 +2002,53 @@ def k52():
         assert a.record()['opened'] == opened, 'opened in another workspace'
 
 
+def followed(text, body, wait=2000, meanwhile=lambda worker, state: None):
+    """A console answered t1 and runs t2 when its worker is killed, after
+    `meanwhile`."""
+    root = pathlib.Path(tempfile.mkdtemp(prefix='kit-k53-'))
+    state, ws = str(root / 'state'), root / 'ws'
+    ws.mkdir()
+    workers = []
+
+    def worker(**request):
+        w = Worker('claude-console', state, 'h', ['--option', f'recover-wait-ms={wait}', '--option', 'alive-every-ms=200'])
+        workers.append(w)
+        w.send({**open_req(str(ws)), **request})
+        return w
+    try:
+        a = worker()
+        native = a.wait('opened', 30)['native_session']
+        submit(a, 't1', 'First [fixture:reply=The first answer]')
+        assert a.wait('outcome', 20), 'no first answer'
+        submit(a, 't2', text)
+        end = time.time() + 10
+        while not (root / 'state' / 'soak-events.jsonl').exists():
+            assert time.time() < end, 'the turn did not start'
+            time.sleep(0.05)
+        meanwhile(a, state)
+        a.p.kill()
+        a.p.wait()
+        body(lambda: worker(native_session=native, recovering=['t2']), state)
+    finally:
+        for w in workers:
+            if w.p.poll() is None:
+                w.close()
+        subprocess.run(['pkill', '-f', state], check=False)
+        shutil.rmtree(root, ignore_errors=True)
+
+
+def followed_answer(got, state):
+    outcome = got and got['recovered'][0]['outcome']
+    assert outcome and outcome['result'] == 'completed', f'cut: {got}'
+    assert len(ends(state)) == 1, f'run twice: {ends(state)}'
+    return [p['text'] for p in outcome['parts']]
+
+
 def k53():
-    def followed(text, body, wait=2000):
-        """A console answered t1 and runs t2 when its worker is killed."""
-        root = pathlib.Path(tempfile.mkdtemp(prefix='kit-k53-'))
-        state, ws = str(root / 'state'), root / 'ws'
-        ws.mkdir()
-        workers = []
-
-        def worker(**request):
-            w = Worker('claude-console', state, 'h', ['--option', f'recover-wait-ms={wait}', '--option', 'alive-every-ms=200'])
-            workers.append(w)
-            w.send({**open_req(str(ws)), **request})
-            return w
-        try:
-            a = worker()
-            native = a.wait('opened', 30)['native_session']
-            submit(a, 't1', 'First [fixture:reply=The first answer]')
-            assert a.wait('outcome', 20), 'no first answer'
-            submit(a, 't2', text)
-            end = time.time() + 10
-            while not (root / 'state' / 'soak-events.jsonl').exists():
-                assert time.time() < end, 'the turn did not start'
-                time.sleep(0.05)
-            a.p.kill()
-            a.p.wait()
-            body(lambda: worker(native_session=native, recovering=['t2']), state)
-        finally:
-            for w in workers:
-                if w.p.poll() is None:
-                    w.close()
-            subprocess.run(['pkill', '-f', state], check=False)
-            shutil.rmtree(root, ignore_errors=True)
-
-    def answer(got, state):
-        outcome = got and got['recovered'][0]['outcome']
-        assert outcome and outcome['result'] == 'completed', f'cut: {got}'
-        assert len(ends(state)) == 1, f'run twice: {ends(state)}'
-        return [p['text'] for p in outcome['parts']]
-
     def works(following, state):
         b, seen = following(), []
         got = b.wait('opened', 30, seen)
-        said = answer(got, state)
+        said = followed_answer(got, state)
         assert said[-1] == 'The second answer' and 'The first answer' not in said, said
         assert [e for e in seen if e.get('event') == 'work' and e['turn'] == 't2'], 'its work was not told'
         assert not [e for e in seen if e.get('event') == 'external_original'], seen
@@ -2047,8 +2065,115 @@ def k53():
         b = following()
         time.sleep(1)
         b.p.stdin.close()
-        assert answer(following().wait('opened', 30), state) == ['The second answer']
+        assert followed_answer(following().wait('opened', 30), state) == ['The second answer']
     followed('Second [fixture:soak=k53,slow=5000,reply=The second answer]', core_again, wait=15000)
+
+
+def k53_tool():
+    def silent_tool(following, state):
+        said = followed_answer(following().wait('opened', 30), state)
+        assert said[-1] == 'The second answer', said
+    followed('Second [fixture:soak=k53,work_first=speak,tool_ms=4500,reply=The second answer]', silent_tool, wait=1800,
+             meanwhile=lambda *_: time.sleep(0.85))
+
+
+def k53_stopped():
+    def hook_stopped(following, state, late=False):
+        while late and not (pathlib.Path(state) / 'hook-stopped').exists():
+            time.sleep(0.05)
+        time.sleep(0.3 if late else 0)
+        got = following().wait('opened', 30)
+        [turn] = got['recovered']
+        assert turn['outcome'] and [p['text'] for p in turn['outcome']['parts']] == ['I try once more'], got
+        assert turn.get('stopped_early') == {'reason': 'hook_stopped', 'can_continue': True}, got
+    for late in (False, True):
+        followed('Second [fixture:soak=k53,hook_stop]', functools.partial(hook_stopped, late=late),
+                 meanwhile=lambda *_: time.sleep(0.25))
+
+
+def k53_asks():
+    def asks(following, state):
+        b = following()
+        call = b.wait('controller_call', 10)
+        assert call and call['turn'] == 't2' and call['op']['op'] == 'goal_get', call
+        b.send({'op': 'controller', 'call': call['call'], 'reply': {'reply': 'ok', 'goal': None, 'consultation': None}})
+        assert followed_answer(b.wait('opened', 10), state) == ['The second answer']
+    followed('Second [fixture:soak=k53,ask_late=2500,reply=The second answer]', asks, wait=15000)
+
+
+def k53_steered():
+    def corrected(w, state, text='My correction'):
+        w.send(steer('t2', 'a-t3', text))
+        ack = w.wait('steered', 10)
+        assert ack and ack['ack'] == 'incorporated', ack
+
+    def correction(following, state, typed=False):
+        b, seen = following(), []
+        if typed:  # a person types the same text in the console
+            time.sleep(0.5)
+            [journal] = pathlib.Path(state).glob('adapter-*.json')
+            attempts = json.loads(journal.read_text())['turns'][-1]['attempts']
+            type_in(state, next(a['text'] for a in attempts if a['attempt'] == 'a-t3'))
+        got = b.wait('opened', 30, seen)
+        assert 'The second answer' in followed_answer(got, state)[0], got
+        assert ['a-t3', 'incorporated'] in got['recovered'][0]['attempts'], got
+        b.wait('external_original', 2, seen)
+        others = [e['text'] for e in seen if e.get('event') == 'external_original']
+        assert len(others) == typed and all('My correction' in o for o in others), others
+    for typed in (False, True):
+        followed('Second [fixture:soak=k53,slow=6000,reply=The second answer]', functools.partial(correction, typed=typed),
+                 wait=15000, meanwhile=corrected)
+
+    def same_words(following, state):
+        said = followed_answer(following().wait('opened', 30), state)
+        assert said[:2] == ['Understood: Again'] * 2 and said[2].startswith('The second answer'), said
+    again = 'Again [fixture:soak=k53,work_first=speak,slow=6000,reply=The second answer]'
+    followed(again, same_words, wait=15000, meanwhile=functools.partial(corrected, text=again))
+
+
+def type_in(state, text):
+    """A person types this in the console of this state directory."""
+    [server] = {s for s in re.findall(r'-S (\S+)', subprocess.run(['pgrep', '-af', f'tmux.*{state}'], capture_output=True,
+                                                                   text=True).stdout)}
+    for args in (['set-buffer', '-b', 'person', text], ['paste-buffer', '-p', '-d', '-b', 'person', '-t', 'main'],
+                 ['send-keys', '-t', 'main', 'Enter']):
+        subprocess.run(['tmux', '-S', server, *args], check=True)
+        time.sleep(0.3)
+
+
+def k57():
+    root = pathlib.Path(tempfile.mkdtemp(prefix='kit-k57-'))
+    state, ws = str(root / 'state'), root / 'ws'
+    ws.mkdir()
+    a, b = Worker('claude-console', state, 'h'), None
+    try:
+        standing = lambda words: {'config': {'routes': [], 'placeholders': [], 'standing_identity': words}}  # noqa: E731
+        a.send({**open_req(str(ws)), **standing('alpha')})
+        native = a.wait('opened', 30)['native_session']
+        submit(a, 't1', 'First')
+        assert a.wait('outcome', 20), 'no answer'
+        for words, typed in (('alpha', 'Typed with nobody there'), ('beta', None)):
+            (b or a).p.kill()
+            (b or a).p.wait()
+            if typed:
+                type_in(state, typed)
+                time.sleep(1)
+            b, seen = Worker('claude-console', state, 'h'), []
+            b.send({**open_req(str(ws), native), **standing(words)})
+            assert b.wait('opened', 30, seen), f'{words}: did not open'
+            submit(b, f't-{words}', f'For {words}')
+            got = b.wait('outcome', 20, seen)
+            assert got and 'remember' in got['result']['parts'][0]['text'], got
+            others = [e['text'] for e in seen if e.get('event') == 'external_original']
+            assert others == ([typed] if typed else []), others
+            record = json.loads(next(pathlib.Path(state).glob('native-*.json')).read_text())
+            assert record['identity'] == words, record['identity']
+    finally:
+        for w in (a, b):
+            if w and w.p.poll() is None:
+                w.close()
+        subprocess.run(['pkill', '-f', state], check=False)
+        shutil.rmtree(root, ignore_errors=True)
 
 
 def k54():
@@ -2145,6 +2270,42 @@ def k55():
         w.close()
         subprocess.run(['pkill', '-f', str(state)], check=False)
         shutil.rmtree(root, ignore_errors=True)
+
+
+def k56():
+    def console(state):
+        found = subprocess.run(['pgrep', '-f', f'native_fixture.py claude-console {state}'], capture_output=True, text=True)
+        return {(p, started_at(p)) for p in found.stdout.split()}
+    unanswered = {'attempt': 'a-x', 'text': 'x', 'steer': True, 'ack': None}
+    for case, change, kept in (('proven', {}, True), ('no end', {'outcome': {'result': 'uncertain'}}, False),
+                               ('a steer', {'attempts': [unanswered]}, False)):
+        root = pathlib.Path(tempfile.mkdtemp(prefix='kit-k56-'))
+        state, ws = str(root / 'state'), root / 'ws'
+        ws.mkdir()
+        a, b = Worker('claude-console', state, 'h'), None
+        try:
+            a.send(open_req(str(ws)))
+            native = a.wait('opened', 30)['native_session']
+            submit(a, 't1', 'First')
+            assert a.wait('outcome', 20), 'no answer'
+            a.close()
+            before = console(state)
+            assert before, 'the console went with its worker: the case proves nothing'
+            [journal] = (root / 'state').glob('adapter-*.json')
+            record = json.loads(journal.read_text())
+            record['turns'][-1].update(change)
+            journal.write_text(json.dumps(record))
+            b = Worker('claude-console', state, 'h')
+            b.send(open_req(str(ws), native))
+            assert b.wait('opened', 30), f'{case}: did not open'
+            after = console(state)
+            assert after and (after == before) == kept and (kept or not after & before), f'{case}: {before} then {after}'
+        finally:
+            for w in (a, b):
+                if w and w.p.poll() is None:
+                    w.close()
+            subprocess.run(['pkill', '-f', state], check=False)
+            shutil.rmtree(root, ignore_errors=True)
 
 
 def package(job):
@@ -2435,9 +2596,15 @@ def main():
                      ('K51 what Muse still tells after a restart goes to nobody, and then all get answers', k51_restart),
                      ('K52 Muse opens nothing without the subscription account', k52),
                      ('K53 the turn of a console whose worker died is followed to its end', k53),
+                     ('K53 a tool that is silent since before its worker died is waited for', k53_tool),
+                     ('K53 a turn that a tool hook ended while no worker lived is recovered', k53_stopped),
+                     ('K53 a turn followed gets the replies it waits for', k53_asks),
+                     ('K53 a correction of the turn followed is not another message', k53_steered),
                      ('K54 a harness gets its owner\'s standing identity, the core its name', k54),
                      ('K54 an invalid standing identity holds nothing and is told once', k54_entry),
                      ('K55 a console turn that a tool hook ends stopped early', k55),
+                     ('K56 a console with something unproven is started again', k56),
+                     ('K57 an idle console goes on with its owner\'s identity as it is now', k57),
                      ('K60 the 3D package of a Muse turn goes out with its outcome', k60),
                      ('K61 a Muse package no outcome can carry is told', k61),
                      ('K62 a message with a picture is not steered', k62),

@@ -46,10 +46,9 @@ CASES = [
     ('quota: another reason is not quota',
      lambda: not quota(turn_results=[dict(QUOTA, reason='busy'), {'result': 'completed'}])),
     ('lost outcome: settled without uncertainty is not evidence',
-     lambda: not all(Soak.contained('lost_outcome', {'before_resolution': 'settled', 'outcome': 'settled',
-                                                      'exposures': 1}).values())),
-    ('worker crash: uncertain, resolved, exposed once', lambda: all(Soak.contained(
-        'worker_crash', {'before_resolution': 'uncertain', 'outcome': 'resolved', 'exposures': 1}).values())),
+     lambda: not all(Soak.contained('lost_outcome', {'outcome': 'settled', 'exposures': 1}).values())),
+    ('worker crash: uncertain, exposed once', lambda: all(Soak.contained(
+        'worker_crash', {'outcome': 'uncertain', 'exposures': 1}).values())),
 ]
 
 

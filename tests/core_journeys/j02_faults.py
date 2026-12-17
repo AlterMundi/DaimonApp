@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""J2 (C4, C5; F1): under each fault J1 holds and the topic serves again.
+"""J2 (C4, C5; F1): under each fault J1 holds and the topic serves again by
+itself: nobody has to settle what was lost.
 Faults (M2 gate): worker_crash, gateway_restart, quota_refusal and the new
 lost_outcome."""
-import time
 
 from harness import TOPIC, Entry, answers, binaries, check_j1_invariants, run
 
@@ -16,6 +16,15 @@ def serves_again(e, replay_allowed=()):
     return obs
 
 
+def told_once(e, o):
+    """What was lost is told once, with nothing to resolve."""
+    def about(_):
+        return [m['text'] for m in e.bot.messages(*TOPIC) if 'cannot confirm' in m['text']]
+    e.wait('the notice', about)
+    [text] = about(None)
+    assert 'the conversation goes on' in text and 'esolve' not in text and o['id'] not in text, text
+
+
 def worker_crash():
     e = Entry(ENTRY, ADAPTER)
     try:
@@ -24,16 +33,14 @@ def worker_crash():
         obs = e.wait_outcome(lambda o: e.telegram_original(o, u1), 'settled')
         o1 = e.telegram_original(obs, u1)
         assert o1['answers'] == 1 and e.received(o1['id']) == 1
-        # After acceptance: uncertain, shown with a resolve action, never replayed.
+        # After acceptance: uncertain, told, never replayed; the next is served.
         u2, _ = e.bot.send(*TOPIC, 'Second [fixture:crash_after_accept_once]')
         obs = e.wait_outcome(lambda o: e.telegram_original(o, u2), 'uncertain')
         o2 = e.telegram_original(obs, u2)
-        e.wait('resolve notice visible', lambda o: any(o2['id'] in m['text'] for m in e.bot.messages(*TOPIC)))
-        time.sleep(0.5)
+        told_once(e, o2)
+        obs = serves_again(e)
         assert e.received(o2['id']) == 1, 'replayed after the crash'
-        e.bot.send(*TOPIC, f'/resolve {o2["id"]} settled')
-        e.wait_outcome(lambda o: e.telegram_original(o, u2), 'resolved')
-        serves_again(e)
+        assert e.telegram_original(obs, u2)['outcome'] == 'uncertain'
     finally:
         e.close()
 
@@ -78,15 +85,12 @@ def lost_outcome():
         u, _ = e.bot.send(*TOPIC, 'Outcome will be lost [fixture:lost_outcome_once]')
         obs = e.wait_outcome(lambda o: e.telegram_original(o, u), 'uncertain')
         o = e.telegram_original(obs, u)
-        e.wait('resolve notice visible', lambda x: any(o['id'] in m['text'] for m in e.bot.messages(*TOPIC)))
-        held, _ = e.bot.send(*TOPIC, 'While uncertain')
-        time.sleep(0.8)
-        obs = e.observe()
+        told_once(e, o)
+        serves_again(e)
         assert e.received(o['id']) == 1, 'replayed automatically'
-        assert e.telegram_original(obs, held)['outcome'] == 'queued', 'the fenced session served'
-        # The human decides to send it again.
+        # A human may still decide to send it again, where the entry offers it.
         e.bot.send(*TOPIC, f'/resolve {o["id"]} again')
-        obs = e.wait('both settled', lambda x: all((e.telegram_original(x, k) or {}).get('outcome') == 'settled' for k in (u, held)))
+        obs = e.wait_outcome(lambda x: e.telegram_original(x, u), 'settled')
         assert e.telegram_original(obs, u)['answers'] == 1
         serves_again(e, replay_allowed=(o['id'],))
     finally:
