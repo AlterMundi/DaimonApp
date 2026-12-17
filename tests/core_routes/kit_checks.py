@@ -779,6 +779,11 @@ def k71():
             many = ['digest', *(f'tool_{i:04d}_' + 'a' * 50 for i in range(1800))]
             got = after(lambda: owner_list(root, [{'name': 'big', **server, 'tools': many}, {'name': 'two', **server}]), 't2')
             assert got == ({'two': ['digest', 'other']}, {'big': 'left_out', 'two': 'configured'}), f'{route}: {got}'
+            for n in (1200, 1900):  # each is short, their names and entries together are not
+                urls = [{'name': f's{i:04d}' + 'a' * 59, 'url': f'http://127.0.0.1:9/{i}'} for i in range(n)]
+                got, told = after(lambda: owner_list(root, [{'name': 'two', **server}, *urls]), f't-{n}')
+                kept = [s for s in told.values() if s == 'configured']
+                assert got == {'two': ['digest', 'other']} and 100 < len(kept) < n and len(told) == n + 1, f'{route}, {n}: {got} {len(kept)}'
             got = after(lambda: (root / 'mcp-list.json').write_text('{'), 't3')
             assert got == ({}, {'one': 'left_out', 'two': 'left_out'}), f'{route}: {got}'
             got = after(lambda: owner_list(root, []), 't4')

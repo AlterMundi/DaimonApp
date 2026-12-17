@@ -65,13 +65,17 @@ pub struct Offer {
     report: Vec<Value>,
 }
 
-impl Transport {
-    /// What it takes in an argument, as JSON.
+impl Server {
+    /// What it takes of an argument that gives all servers: its entry in the
+    /// configuration, as JSON, and its name in the approvals.
     fn size(&self) -> usize {
-        match self {
-            Self::Stdio { command, args } => json!([command, args]).to_string().len(),
-            Self::Http { url } => url.len(),
-        }
+        let config = match &self.transport {
+            Transport::Stdio { command, args } => {
+                json!({ "type": "stdio", "command": command, "args": args, "env": {} })
+            }
+            Transport::Http { url } => json!({ "type": "http", "url": url }),
+        };
+        json!({ &self.name: config }).to_string().len() + "mcp__,".len() + self.name.len()
     }
 }
 
@@ -106,9 +110,9 @@ pub struct Servers {
     list: Vec<Selected>,
 }
 
-/// What the command lines of the owner's servers may take together. A harness
-/// gets them as one argument, and Linux starts nothing with one of 128 KiB.
-const COMMANDS_MAX: usize = 64 * 1024;
+/// What all servers may take together, the controller included. A harness can
+/// get them as one argument, and Linux starts nothing with one of 128 KiB.
+const ARGUMENT_MAX: usize = 64 * 1024;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -375,7 +379,7 @@ impl Kit {
                 (known.list, Some(e))
             }
         };
-        let mut room = COMMANDS_MAX;
+        let mut room = ARGUMENT_MAX.saturating_sub(offer.servers[0].size());
         for s in &list {
             let name = &s.server.name;
             let chosen = s
@@ -385,10 +389,10 @@ impl Kit {
             let ready = match &unread {
                 Some(e) => Err(e.clone()),
                 None if chosen => s.ready(&helper, home, conversation).and_then(|s| {
-                    let size = s.as_ref().map_or(0, |s| s.transport.size());
-                    room = room
-                        .checked_sub(size)
-                        .ok_or("its command line and tools are too long to start a harness with")?;
+                    let size = s.as_ref().map_or(0, Server::size);
+                    room = room.checked_sub(size).ok_or(
+                        "with the servers before it, it is too long to start a harness with",
+                    )?;
                     Ok(s)
                 }),
                 None => Ok(None),

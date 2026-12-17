@@ -272,9 +272,9 @@ by the model's tools.
 A malformed list refuses the start. Afterwards the list is read again at each
 native start: a server or a tool taken out of it is not given any more, and
 while the list cannot be read none of its servers is. One whose program, secret
-or custody is missing, whose name the harness already uses, or whose command
-line and tools do not fit (64 KiB for all of them) is left out and the
-conversation goes on. Reasons name
+or custody is missing, whose name the harness already uses, or which does
+not fit with the ones before it (64 KiB for all, as given to the harness) is
+left out and the conversation goes on. Reasons name
 fields and positions, never a configured value. `GET /v1/health` gives in
 `mcp_servers` what the running harness was started with (the adapter writes it
 to `mcp-servers.json` in its state directory): `configured`, `left_out` with
