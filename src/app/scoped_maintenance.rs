@@ -218,7 +218,7 @@ async fn mutate(
                 .lock()
                 .await
                 .get(&session.key)
-                .is_some_and(|w| w.cancel.lock().expect("cancel mutex poisoned").is_some())
+                .is_some_and(|w| w.executions.busy())
             {
                 (
                     "known_unsent".into(),
@@ -361,7 +361,7 @@ async fn restore_collector(
         .lock()
         .await
         .get(&target)
-        .is_some_and(|w| w.cancel.lock().expect("cancel mutex poisoned").is_some())
+        .is_some_and(|w| w.executions.busy())
     {
         settled(
             "known_unsent",

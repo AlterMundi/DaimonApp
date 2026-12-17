@@ -22,32 +22,6 @@ pub(super) struct SteerGate {
     held: Vec<String>,
 }
 
-/// The right of each written steer to be sent again if it is refused. A Stop of
-/// its topic takes away the open ones: a later refusal is then only evidence.
-#[derive(Default)]
-pub(super) struct SteerRetries(StdMutex<(u64, std::collections::HashSet<(SessionKey, u64)>)>);
-
-impl SteerRetries {
-    pub(super) fn grant(&self, target: SessionKey) -> u64 {
-        let mut rights = self.0.lock().expect("steer retries mutex poisoned");
-        rights.0 += 1;
-        let steer = rights.0;
-        rights.1.insert((target, steer));
-        steer
-    }
-
-    /// Uses the right, at the steer's outcome. False when a Stop took it away.
-    pub(super) fn take(&self, target: SessionKey, steer: u64) -> bool {
-        let mut rights = self.0.lock().expect("steer retries mutex poisoned");
-        rights.1.remove(&(target, steer))
-    }
-
-    pub(super) fn retire(&self, target: SessionKey) {
-        let mut rights = self.0.lock().expect("steer retries mutex poisoned");
-        rights.1.retain(|(key, _)| *key != target);
-    }
-}
-
 /// Returns true when `input` was retained in the run queue behind earlier steers.
 fn hold_attributed_steer(
     shared: &AppShared,
@@ -3091,13 +3065,11 @@ fn steer(app: App, i: Instruction, active: ActiveTurnSteerHandle) -> Result<()> 
     ) {
         return Ok(());
     }
-    let retry = app.shared.steer_retries.grant(i.target);
     if let Err(error) =
         app.shared
             .store
             .interaction_transport(&i.id, i.human_id, active.turn_id, P::Steering, None)
     {
-        app.shared.steer_retries.take(i.target, retry);
         steers_settled(&app, i.target, &active, &[i.id.as_str()]);
         return Err(error);
     }
@@ -3185,7 +3157,6 @@ fn steer(app: App, i: Instruction, active: ActiveTurnSteerHandle) -> Result<()> 
                 "Owner channel closed before submission".into(),
             )))
         };
-        let retry = app.shared.steer_retries.take(i.target, retry);
         // Any outcome ends this steer's claim on the turn's ordering. A
         // requeued retry below registers again through `steer`.
         steers_settled(&app, i.target, &active, &[i.id.as_str()]);
@@ -3224,7 +3195,7 @@ fn steer(app: App, i: Instruction, active: ActiveTurnSteerHandle) -> Result<()> 
                 );
             }
             Some(Err(CodexSteerError::Rejected(_) | CodexSteerError::FreshExecutionRequired))
-                if !retry =>
+                if active.execution.stopped() =>
             {
                 if app
                     .shared
@@ -4279,6 +4250,7 @@ mod steer_gate_tests {
         ActiveTurnSteerHandle {
             harness: crate::execution::Harness::Claude,
             turn_id,
+            execution: Executions::default().begin(CancellationToken::new()),
             attributed_root: false,
             claude_goal_clear: Default::default(),
             physical_turn: Default::default(),

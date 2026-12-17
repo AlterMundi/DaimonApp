@@ -39,6 +39,7 @@ mod conversation_requests;
 mod creation;
 mod dialogue;
 mod execution_status;
+mod executions;
 mod foreground;
 mod forum;
 mod general;
@@ -149,7 +150,13 @@ use crate::{
     },
 };
 
-use self::{auth::*, presentation::*, support::*, turns::*};
+use self::{
+    auth::*,
+    executions::{Execution, Executions},
+    presentation::*,
+    support::*,
+    turns::*,
+};
 
 #[derive(Clone)]
 pub struct App {
@@ -189,7 +196,6 @@ struct AppShared {
     pending_codex_login: Mutex<Option<PendingCodexLogin>>,
     codex_login_backoff_until: Mutex<Option<Instant>>,
     routing_runs: StdMutex<HashMap<SessionKey, routing::Run>>,
-    steer_retries: routing::SteerRetries,
     /// The running turn of a Claude-served general conversation once its
     /// worker reported steering readiness. Only the general's own ingress
     /// and return sinks read it; Codex keeps the session worker's slot.
@@ -248,7 +254,7 @@ impl Drop for CommandActivity {
 #[derive(Clone)]
 struct SessionWorkerHandle {
     sender: mpsc::UnboundedSender<QueuedTurn>,
-    cancel: Arc<StdMutex<Option<CancellationToken>>>,
+    executions: Executions,
     steer: Arc<StdMutex<Option<ActiveTurnSteerHandle>>>,
 }
 
@@ -256,6 +262,7 @@ struct SessionWorkerHandle {
 struct ActiveTurnSteerHandle {
     harness: crate::execution::Harness,
     turn_id: i64,
+    execution: Execution,
     attributed_root: bool,
     claude_goal_clear: Arc<StdMutex<Option<String>>>,
     physical_turn: Arc<StdMutex<Option<String>>>,
@@ -700,7 +707,6 @@ impl App {
                 pending_codex_login: Mutex::new(None),
                 codex_login_backoff_until: Mutex::new(None),
                 routing_runs: StdMutex::new(HashMap::new()),
-                steer_retries: Default::default(),
                 general_steer: StdMutex::new(None),
                 matrix_foreground_runs: StdMutex::new(HashMap::new()),
                 worker_budget,
@@ -3637,12 +3643,7 @@ impl App {
             stopping::input_epoch(&self.shared, request.session_key)?
         };
         let handle = self.worker_for(request.session_key).await?;
-        let queued_media = !request.attachments.is_empty()
-            && handle
-                .cancel
-                .lock()
-                .expect("cancel mutex poisoned")
-                .is_some();
+        let queued_media = !request.attachments.is_empty() && handle.executions.busy();
         let media_destination = request.session_key;
         let update_id = if stop_resume.is_some() {
             None
@@ -3769,7 +3770,6 @@ impl App {
             self.shared.store.begin_update_steer(id, active.turn_id)?;
         }
         let (response_tx, response_rx) = oneshot::channel();
-        let retry = self.shared.steer_retries.grant(session_key);
         active
             .attachments
             .files
@@ -3813,15 +3813,13 @@ impl App {
             })
             .is_err()
         {
-            let retry = self.shared.steer_retries.take(session_key, retry);
             active.attachments.release(attachments);
-            return self.refused_steer(session_key, update_id, retry).await;
+            return self.refused_steer(session_key, update_id, &active).await;
         }
 
         // An unconfirmed acknowledgement must not block later topic controls.
         // Timing out never authorizes replay of an input already transmitted.
         let response = tokio::time::timeout(Duration::from_secs(10), response_rx).await;
-        let retry = self.shared.steer_retries.take(session_key, retry);
         match response {
             Ok(Ok(Ok(_))) => {
                 if let Some(id) = update_id {
@@ -3844,8 +3842,8 @@ impl App {
                 error @ (CodexSteerError::Rejected(_) | CodexSteerError::FreshExecutionRequired),
             ))) => {
                 active.attachments.release(attachments);
-                tracing::debug!(retry, "active turn rejected steering: {error:?}");
-                self.refused_steer(session_key, update_id, retry).await
+                tracing::debug!("active turn rejected steering: {error:?}");
+                self.refused_steer(session_key, update_id, &active).await
             }
             Ok(Ok(Err(CodexSteerError::Undetermined(_)))) | Ok(Err(_)) | Err(_) => {
                 if let Some(id) = update_id {
@@ -3859,18 +3857,18 @@ impl App {
         }
     }
 
-    /// False when the refused input takes a turn of its own. After a Stop it is
-    /// retained instead, and its human is told.
+    /// False when the refused input takes a turn of its own. When its execution
+    /// was stopped it is retained instead, and its human is told.
     async fn refused_steer(
         &self,
         key: SessionKey,
         update_id: Option<i64>,
-        retry: bool,
+        active: &ActiveTurnSteerHandle,
     ) -> Result<bool> {
         if let Some(id) = update_id {
             self.shared.store.reject_update_steer(id)?;
         }
-        if retry {
+        if !active.execution.stopped() {
             return Ok(false);
         }
         if let Some(id) = update_id {
@@ -3901,11 +3899,11 @@ impl App {
         }
 
         let (tx, mut rx) = mpsc::unbounded_channel::<QueuedTurn>();
-        let cancel = Arc::new(StdMutex::new(None));
+        let executions = Executions::default();
         let steer = Arc::new(StdMutex::new(None));
         let handle = SessionWorkerHandle {
             sender: tx.clone(),
-            cancel: cancel.clone(),
+            executions: executions.clone(),
             steer: steer.clone(),
         };
         workers.insert(key, handle.clone());
@@ -3927,8 +3925,8 @@ impl App {
                 let human = recovery.instruction.human_id;
                 let id = recovery.instruction.id.clone();
                 let outcome =
-                    foreground::recover_resident_turn(&recovery_app, recovery, &cancel).await;
-                *cancel.lock().expect("cancel mutex poisoned") = None;
+                    foreground::recover_resident_turn(&recovery_app, recovery, &executions).await;
+                executions.end();
                 match outcome {
                     Ok(()) if !shared.shutdown.is_cancelled() => routing::finish_execution(
                         &recovery_app,
@@ -3997,8 +3995,7 @@ impl App {
                 // routing::begin/native_started retain and steer the older
                 // queued instruction into it under the existing correlation.
                 let (turn, capacity) = if turn.interaction.is_some() {
-                    let wait_cancel = CancellationToken::new();
-                    *cancel.lock().expect("cancel mutex poisoned") = Some(wait_cancel.clone());
+                    let wait_cancel = executions.begin(CancellationToken::new()).signal();
                     let wait = shared.worker_budget.acquire(key, &wait_cancel);
                     tokio::pin!(wait);
                     loop {
@@ -4073,7 +4070,7 @@ impl App {
                             Ok(lease) => {
                                 process_turn(
                                     app.clone(),
-                                    cancel.clone(),
+                                    executions.clone(),
                                     steer.clone(),
                                     turn,
                                     registration.clone(),
@@ -4087,7 +4084,7 @@ impl App {
                     }
                     Err(error) => (None, Err(error)),
                 };
-                *cancel.lock().expect("cancel mutex poisoned") = None;
+                executions.end();
                 *steer.lock().expect("steer mutex poisoned") = None;
                 // The settled Codex turn's stage on its human originals.
                 acceptance_reactions::wake(&shared);
@@ -4191,8 +4188,6 @@ impl App {
         {
             tracing::warn!("Cross-session withdrawal not in the ledger yet: {error:#}");
         }
-        // Also when the turn has just ended and its last replies are read.
-        self.shared.steer_retries.retire(key);
         self.interrupt_session(key).await
     }
 
@@ -4201,13 +4196,10 @@ impl App {
         let Some(handle) = handle else {
             return false;
         };
-        if let Some(cancel) = handle.cancel.lock().expect("cancel mutex poisoned").clone() {
-            self.shared.steer_retries.retire(key);
-            cancel.cancel();
-            true
-        } else {
-            false
-        }
+        let running = handle.executions.busy();
+        // Also when the turn has just ended and steers of it are still open.
+        executions::stop(&handle.executions.now());
+        running
     }
 
     async fn render_history_page(

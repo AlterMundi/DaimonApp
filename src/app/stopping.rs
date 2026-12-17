@@ -220,18 +220,19 @@ pub(super) async fn command(
         );
         let worker = app.workers.lock().await.get(&key).cloned();
         let requested = if let Some(worker) = worker {
-            let cancel = worker.cancel.lock().expect("cancel mutex poisoned");
-            let token = cancel.as_ref().filter(|token| !token.is_cancelled());
-            if let Some(token) = token
+            let running = worker.executions.running();
+            if let Some(execution) = running.filter(|execution| !execution.is_cancelled())
                 && app
                     .shared
                     .store
                     .owned_topic_turn_running(key, human, local_turn)?
             {
-                app.shared.steer_retries.retire(key);
-                token.cancel();
-                true
+                execution.stop()
             } else {
+                // It has ended; steers written to it may still be open.
+                if let Some(ended) = worker.executions.turn(local_turn) {
+                    ended.stop();
+                }
                 false
             }
         } else {

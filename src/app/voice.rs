@@ -2,38 +2,27 @@
 use super::*;
 
 tokio::task_local! {
-    // Tokens identify exact owned executions. Never look up a newer current turn
-    // when a delayed transcript finally identifies its destination.
-    pub(super) static INTERRUPT_TARGETS: HashMap<SessionKey, CancellationToken>;
+    // The exact executions of each session when the original entered. Never look
+    // up a newer one when a delayed transcript finally identifies its destination.
+    pub(super) static INTERRUPT_TARGETS: HashMap<SessionKey, Vec<Execution>>;
 }
 
 pub(super) fn interrupt_snapshot(target: SessionKey) -> Option<bool> {
     INTERRUPT_TARGETS
         .try_with(|targets| {
-            targets.get(&target).is_some_and(|token| {
-                if token.is_cancelled() {
-                    return false;
-                }
-                token.cancel();
-                true
-            })
+            targets
+                .get(&target)
+                .is_some_and(|selected| executions::stop(selected))
         })
         .ok()
 }
 
-pub(super) async fn snapshot(app: &App) -> HashMap<SessionKey, CancellationToken> {
+pub(super) async fn snapshot(app: &App) -> HashMap<SessionKey, Vec<Execution>> {
     app.workers
         .lock()
         .await
         .iter()
-        .filter_map(|(key, worker)| {
-            worker
-                .cancel
-                .lock()
-                .expect("cancel mutex poisoned")
-                .clone()
-                .map(|token| (*key, token))
-        })
+        .map(|(key, worker)| (*key, worker.executions.now()))
         .collect()
 }
 

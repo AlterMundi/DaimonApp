@@ -43,7 +43,7 @@ pub(super) async fn attach_active(app: &App, human: i64, args: &str) -> Result<s
         .lock()
         .await
         .get(&key)
-        .is_some_and(|w| w.cancel.lock().expect("cancel mutex poisoned").is_some())
+        .is_some_and(|w| w.executions.busy())
     {
         bail!("This receiving process already has a worker for the selected session");
     }
@@ -60,9 +60,7 @@ pub(super) async fn attach_active(app: &App, human: i64, args: &str) -> Result<s
         // Metadata awaits cannot let observation supersede a newly queued human
         // goal command. Hold local admission while comparing the retained intent.
         let workers = app.workers.lock().await;
-        if workers
-            .get(&key)
-            .is_some_and(|w| w.cancel.lock().expect("cancel mutex poisoned").is_some())
+        if workers.get(&key).is_some_and(|w| w.executions.busy())
             || !app
                 .shared
                 .store
@@ -187,8 +185,8 @@ pub(super) fn arbiter_turn_cap(shared: &AppShared, key: SessionKey) -> Option<st
         .map(|minutes| std::time::Duration::from_secs(u64::from(minutes) * 60))
 }
 
-/// Stop an arbiter turn at its cap through the same cancellation a paired
-/// stop order uses. The caller aborts the returned task when the turn ends.
+/// End an arbiter turn at its cap. No human stopped it, so a steer it refuses
+/// then may still run. The caller aborts the returned task when the turn ends.
 pub(super) fn arbiter_turn_deadline(
     shared: &AppShared,
     key: SessionKey,

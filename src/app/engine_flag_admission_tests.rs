@@ -109,7 +109,7 @@ async fn worker(
         k,
         SessionWorkerHandle {
             sender,
-            cancel: Arc::new(StdMutex::new(None)),
+            executions: Default::default(),
             steer: Arc::new(StdMutex::new(None)),
         },
     );
@@ -244,9 +244,9 @@ async fn a_return_its_worker_drops_for_a_new_admission_epoch_is_retained_and_han
         .store
         .save_bot_state("stop_admission_epoch:100", "after-stop")
         .unwrap();
-    let cancel = Arc::new(StdMutex::new(None));
     let steer = Arc::new(StdMutex::new(None));
-    let result = turns::process_turn(app.clone(), cancel, steer, turn, None, None).await;
+    let executions = Executions::default();
+    let result = turns::process_turn(app.clone(), executions, steer, turn, None, None).await;
     super::flag_return_outcome(&app.shared, "ret:3", &result);
     assert_eq!(phase(&db, "ret:3"), "retained");
     for _ in 0..3 {
@@ -272,9 +272,9 @@ async fn a_return_in_the_channel_when_a_handover_reaches_rest_never_reaches_subm
     // hand-off's admission is gone, so nothing holds the rest.
     let h = driver.begin(&key(A), Engine::New, now(), 60_000).unwrap();
     driver.at_rest(&h.id, now()).unwrap();
-    let cancel = Arc::new(StdMutex::new(None));
     let steer = Arc::new(StdMutex::new(None));
-    let result = turns::process_turn(app.clone(), cancel, steer, turn, None, None).await;
+    let executions = Executions::default();
+    let result = turns::process_turn(app.clone(), executions, steer, turn, None, None).await;
     super::flag_return_outcome(&app.shared, "ret:9", &result);
     assert_eq!(phase(&db, "ret:9"), "retained");
     telegram_ingress::deliver_flag_returns(&app).await;
@@ -647,9 +647,9 @@ async fn a_failed_or_empty_submission_phase_update_releases_the_direct_admission
                     .unwrap()
             );
         }
-        let cancel = Arc::new(StdMutex::new(None));
         let steer = Arc::new(StdMutex::new(None));
-        let result = turns::process_turn(app.clone(), cancel, steer, turn, None, None).await;
+        let executions = Executions::default();
+        let result = turns::process_turn(app.clone(), executions, steer, turn, None, None).await;
         if fail {
             let error = format!("{:#}", result.unwrap_err());
             assert!(error.contains("injected phase failure"), "{error}");

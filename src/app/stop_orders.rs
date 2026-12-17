@@ -111,11 +111,9 @@ impl App {
         loop {
             let interrupted = self.workers.lock().await.get(&key).is_some_and(|worker| {
                 worker
-                    .cancel
-                    .lock()
-                    .expect("cancel mutex poisoned")
-                    .as_ref()
-                    .is_some_and(CancellationToken::is_cancelled)
+                    .executions
+                    .running()
+                    .is_some_and(|execution| execution.is_cancelled())
             });
             if !interrupted {
                 return true;

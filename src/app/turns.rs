@@ -7,7 +7,7 @@ use uuid::Uuid;
 
 pub(super) async fn process_turn(
     app: App,
-    cancel_slot: Arc<StdMutex<Option<CancellationToken>>>,
+    executions: Executions,
     steer_slot: Arc<StdMutex<Option<ActiveTurnSteerHandle>>>,
     mut queued: QueuedTurn,
     registration: Option<String>,
@@ -47,7 +47,7 @@ pub(super) async fn process_turn(
             &app,
             &queued.request,
             super::foreground::GeneralSource::Tribu { input },
-            cancel_slot,
+            &executions,
         )
         .await;
     }
@@ -62,7 +62,7 @@ pub(super) async fn process_turn(
             &app,
             &queued.request,
             super::foreground::GeneralSource::Quota { local },
-            cancel_slot,
+            &executions,
         )
         .await;
     }
@@ -87,7 +87,7 @@ pub(super) async fn process_turn(
         } else {
             super::foreground::GeneralSource::Goal { id }
         };
-        return super::foreground::run_general_delivery(&app, &queued.request, source, cancel_slot)
+        return super::foreground::run_general_delivery(&app, &queued.request, source, &executions)
             .await;
     }
     if let Some(input) = conversation
@@ -95,7 +95,7 @@ pub(super) async fn process_turn(
         .filter(|input| input.portable.is_some())
     {
         anyhow::ensure!(!profiled, "This topic uses its retained routed worker");
-        return super::foreground::run_portable_turn(&app, &queued.request, input, cancel_slot)
+        return super::foreground::run_portable_turn(&app, &queued.request, input, &executions)
             .await;
     }
     // A heartbeat return whose offered sources already moved on retires here,
@@ -115,7 +115,7 @@ pub(super) async fn process_turn(
                 id,
                 epoch: &queued.admission_epoch,
             },
-            cancel_slot,
+            &executions,
         )
         .await;
     }
@@ -196,7 +196,7 @@ pub(super) async fn process_turn(
                 &app,
                 &queued.request,
                 &instruction,
-                cancel_slot,
+                &executions,
             )
             .await;
         }
@@ -277,8 +277,8 @@ pub(super) async fn process_turn(
     };
     // Waiting work has a cancellation control but no native steer channel yet.
     // Additional routed inputs stay queued until the worker is actually admitted.
-    let cancel = CancellationToken::new();
-    *cancel_slot.lock().expect("cancel mutex poisoned") = Some(cancel.clone());
+    let execution = executions.begin(CancellationToken::new());
+    let cancel = execution.signal();
     let attaching = queued
         .goal
         .as_ref()
@@ -601,6 +601,7 @@ pub(super) async fn process_turn(
         let active = ActiveTurnSteerHandle {
             harness: crate::execution::Harness::Codex,
             turn_id,
+            execution: execution.of_turn(turn_id),
             attributed_root,
             claude_goal_clear: Default::default(),
             physical_turn: physical_turn.clone(),
@@ -711,8 +712,7 @@ pub(super) async fn process_turn(
                 );
                 create_preview_sink_or_fail(
                     shared.clone(),
-                    cancel_slot.clone(),
-                    cancel.clone(),
+                    &executions,
                     &mut chat_action_task,
                     &queued,
                     &session,
@@ -727,8 +727,7 @@ pub(super) async fn process_turn(
     } else {
         create_preview_sink_or_fail(
             shared.clone(),
-            cancel_slot.clone(),
-            cancel.clone(),
+            &executions,
             &mut chat_action_task,
             &queued,
             &session,
@@ -1714,8 +1713,7 @@ pub(super) async fn process_turn(
         .store
         .finish_native_interactions(turn_id, None, false)?;
     *steer_slot.lock().expect("steer mutex poisoned") = None;
-    *cancel_slot.lock().expect("cancel mutex poisoned") = None;
-    cancel.cancel();
+    executions.end();
     if let Some(chat_action_task) = chat_action_task.take() {
         let _ = chat_action_task.await;
     }
@@ -1947,8 +1945,7 @@ fn retain_presentation_gap(shared: &AppShared, local: i64, gap: bool) -> Result<
 #[allow(clippy::too_many_arguments)]
 async fn create_preview_sink_or_fail(
     shared: Arc<AppShared>,
-    cancel_slot: Arc<StdMutex<Option<CancellationToken>>>,
-    cancel: CancellationToken,
+    executions: &Executions,
     chat_action_task: &mut Option<tokio::task::JoinHandle<()>>,
     queued: &QueuedTurn,
     session: &crate::models::SessionRecord,
@@ -1977,8 +1974,7 @@ async fn create_preview_sink_or_fail(
         Ok(placeholder) => Some(placeholder),
         Err(error) if error.is::<crate::telegram::PublicationRetired>() => None,
         Err(error) => {
-            *cancel_slot.lock().expect("cancel mutex poisoned") = None;
-            cancel.cancel();
+            executions.end();
             if let Some(chat_action_task) = chat_action_task.take() {
                 let _ = chat_action_task.await;
             }

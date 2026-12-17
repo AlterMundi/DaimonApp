@@ -26,7 +26,7 @@ pub(super) fn attach_foreground(
             .lock()
             .await
             .get(&key)
-            .is_some_and(|w| w.cancel.lock().expect("cancel mutex poisoned").is_some())
+            .is_some_and(|w| w.executions.busy())
         {
             return Ok(());
         }
@@ -188,7 +188,7 @@ async fn collect(app: &App, startup: bool) -> Result<()> {
                             .await
                             .get(&selected.key)
                             .is_some_and(|w| {
-                                w.cancel.lock().expect("cancel mutex poisoned").is_some()
+                                w.executions.busy()
                             });
                         if !active {
                             let args = format!(

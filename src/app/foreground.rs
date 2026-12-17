@@ -1901,6 +1901,7 @@ impl<'a> WorkerSteering<'a> {
         session: i64,
         workspace: &'a std::path::Path,
         local: i64,
+        execution: &super::Execution,
     ) -> Self {
         let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
         Self {
@@ -1914,6 +1915,7 @@ impl<'a> WorkerSteering<'a> {
             active: super::ActiveTurnSteerHandle {
                 harness: Harness::Claude,
                 turn_id: local,
+                execution: execution.of_turn(local),
                 attributed_root: false,
                 claude_goal_clear: Default::default(),
                 physical_turn: Default::default(),
@@ -2827,7 +2829,7 @@ pub(super) async fn run_portable_turn(
     app: &super::App,
     request: &crate::models::TurnRequest,
     input: &crate::store::ConversationInput,
-    slot: std::sync::Arc<std::sync::Mutex<Option<tokio_util::sync::CancellationToken>>>,
+    executions: &super::Executions,
 ) -> Result<()> {
     use crate::{execution::Harness, interaction::MatrixDestination, store::MatrixAuthor};
     let target = input
@@ -2858,8 +2860,8 @@ pub(super) async fn run_portable_turn(
         embodiment_id: embodiment_id.clone(),
     };
     let store = &app.shared.store;
-    let cancel = app.shared.shutdown.child_token();
-    *slot.lock().expect("cancel mutex poisoned") = Some(cancel.clone());
+    let execution = executions.begin(app.shared.shutdown.child_token());
+    let cancel = execution.signal();
     // A Claude-served general's running turn takes the paired human's later
     // originals and attributed returns when its worker offers steering.
     let general_session = match cfg.general_claude(request.session_key) {
@@ -2875,6 +2877,7 @@ pub(super) async fn run_portable_turn(
             session.id,
             session.cwd.as_path(),
             local,
+            &execution,
         )
     });
     let observed = tokio::select! {
@@ -3596,7 +3599,7 @@ pub(super) async fn recover_claude_console(
 pub(super) async fn recover_resident_turn(
     app: &super::App,
     selected: crate::store::ResidentRecovery,
-    cancel_slot: &std::sync::Mutex<Option<tokio_util::sync::CancellationToken>>,
+    executions: &super::Executions,
 ) -> Result<()> {
     use crate::{interaction::MatrixDestination, store::MatrixAuthor};
     let input = &selected.instruction;
@@ -3668,9 +3671,11 @@ pub(super) async fn recover_resident_turn(
         store.adopt_resident_recovery(&selected, &steer_ids, &goal_clear_ids)?,
         "Resident owner, target or retained cursor changed"
     );
-    let cancel = tokio_util::sync::CancellationToken::new();
-    if targeted_interrupt && !interrupt_sent {
-        *cancel_slot.lock().expect("cancel mutex poisoned") = Some(cancel.clone());
+    let execution = executions.begin(tokio_util::sync::CancellationToken::new());
+    let cancel = execution.signal();
+    if !targeted_interrupt || interrupt_sent {
+        // Nothing here can interrupt it. A Stop still settles its open steers.
+        executions.end();
     }
     let author = store.interaction_author(&input.id, input.human_id)?;
     let human_authored = author.is_none();
@@ -3703,6 +3708,7 @@ pub(super) async fn recover_resident_turn(
                 active: super::ActiveTurnSteerHandle {
                     harness: engine.harness(),
                     turn_id: local,
+                    execution: execution.of_turn(local),
                     attributed_root,
                     claude_goal_clear: Default::default(),
                     physical_turn: Default::default(),
@@ -4230,7 +4236,7 @@ pub(super) async fn run_routed_portable(
     app: &super::App,
     request: &crate::models::TurnRequest,
     input: &crate::interaction::Instruction,
-    slot: std::sync::Arc<std::sync::Mutex<Option<tokio_util::sync::CancellationToken>>>,
+    executions: &super::Executions,
 ) -> Result<()> {
     use crate::{interaction::MatrixDestination, store::MatrixAuthor};
     let cfg = super::routing::profile(&app.shared)?;
@@ -4260,8 +4266,8 @@ pub(super) async fn run_routed_portable(
         embodiment_id: embodiment_id.clone(),
     };
     let store = &app.shared.store;
-    let cancel = app.shared.shutdown.child_token();
-    *slot.lock().expect("cancel mutex poisoned") = Some(cancel.clone());
+    let execution = executions.begin(app.shared.shutdown.child_token());
+    let cancel = execution.signal();
     let session = store
         .get_session(request.session_key)?
         .filter(|session| session.id == input.target_session)
@@ -4414,6 +4420,7 @@ pub(super) async fn run_routed_portable(
             active: super::ActiveTurnSteerHandle {
                 harness: engine.harness(),
                 turn_id: local,
+                execution: execution.of_turn(local),
                 attributed_root: attributed_steer_root,
                 claude_goal_clear: Default::default(),
                 physical_turn: Default::default(),

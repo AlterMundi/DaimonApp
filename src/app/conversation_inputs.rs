@@ -368,9 +368,7 @@ pub(super) async fn command(app: &App, human: i64, args: &str) -> Result<Value> 
             );
         }
         let worker = app.workers.lock().await.get(&cfg.entry()).cloned();
-        if let Some(worker) =
-            worker.filter(|w| w.cancel.lock().expect("cancel mutex poisoned").is_some())
-        {
+        if let Some(worker) = worker.filter(|w| w.executions.busy()) {
             let local = worker
                 .steer
                 .lock()
@@ -1396,9 +1394,8 @@ fn steer_general(app: &App, input: &ConversationInput) -> Result<bool> {
         goal: None,
         response: send,
     };
-    let retry = app.shared.steer_retries.grant(input.entry);
     if active.sender.send(packet).is_err() {
-        if !app.shared.steer_retries.take(input.entry, retry) {
+        if active.execution.stopped() {
             stopped_steer(app, input, local)?;
             return Ok(true);
         }
@@ -1410,11 +1407,10 @@ fn steer_general(app: &App, input: &ConversationInput) -> Result<bool> {
         // The native receipt is recorded by the turn itself; a correction may
         // wait for a tool boundary, so there is no local deadline.
         let answer = receive.await;
-        let retry = app.shared.steer_retries.take(input.entry, retry);
         let _ingress = app.shared.conversation_ingress.lock().await;
         let result: Result<()> = match answer {
             Ok(Ok(_)) => Ok(()),
-            Ok(Err(error)) if !retry && steer_proven_unsent(&error) => {
+            Ok(Err(error)) if active.execution.stopped() && steer_proven_unsent(&error) => {
                 stopped_steer(&app, &input, local)
             }
             Ok(Err(error)) if steer_proven_unsent(&error) => app
@@ -1953,19 +1949,18 @@ fn steer(
         },
     )?;
     let turn = active.turn_id;
-    let retry = app.shared.steer_retries.grant(entry);
     if active.sender.send(packet).is_err() {
-        if !app.shared.steer_retries.take(entry, retry) {
+        if active.execution.stopped() {
             return stopped_steer(app, &input, turn);
         }
         return defer_and_enqueue(app, &input, worker, Some(turn), "steer_channel_closed");
     }
     let app = app.clone();
     let worker = worker.clone();
+    let execution = active.execution.clone();
     tokio::spawn(async move {
         let result: Result<()> = async {
             let answer = tokio::time::timeout(Duration::from_secs(10), receive).await;
-            let retry = app.shared.steer_retries.take(entry, retry);
             match answer {
                 Ok(Ok(Ok(_))) => {
                     app.shared.store.conversation_input_event(
@@ -1978,7 +1973,7 @@ fn steer(
                         offer_older_inputs(&app, &worker, active, entry, human)?;
                     }
                 }
-                Ok(Ok(Err(error))) if !retry && steer_proven_unsent(&error) => {
+                Ok(Ok(Err(error))) if execution.stopped() && steer_proven_unsent(&error) => {
                     stopped_steer(&app, &input, turn)?;
                 }
                 Ok(Ok(Err(

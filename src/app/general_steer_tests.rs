@@ -437,6 +437,7 @@ async fn codex_general_keeps_its_own_steer_path_when_claude_is_configured() {
     let handle = |sender| ActiveTurnSteerHandle {
         harness: crate::execution::Harness::Codex,
         turn_id: local,
+        execution: Executions::default().begin(CancellationToken::new()),
         attributed_root: false,
         claude_goal_clear: Default::default(),
         physical_turn: Arc::new(StdMutex::new(None)),
@@ -453,7 +454,7 @@ async fn codex_general_keeps_its_own_steer_path_when_claude_is_configured() {
         entry,
         SessionWorkerHandle {
             sender: turn_tx,
-            cancel: Arc::new(StdMutex::new(None)),
+            executions: Default::default(),
             steer: Arc::new(StdMutex::new(Some(handle(codex_tx)))),
         },
     );

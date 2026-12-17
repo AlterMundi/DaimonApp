@@ -544,7 +544,6 @@ pub(super) fn sample_app() -> (App, NamedTempFile) {
         pending_approvals: Mutex::new(HashMap::new()),
         pending_questions: Mutex::new(HashMap::new()),
         routing_runs: StdMutex::new(HashMap::new()),
-        steer_retries: Default::default(),
         general_steer: StdMutex::new(None),
         matrix_foreground_runs: StdMutex::new(HashMap::new()),
         worker_budget: attention::WorkerBudget::new(2),
@@ -719,7 +718,7 @@ async fn maintenance_hold_blocks_queued_turn_and_public_admission() {
         .unwrap();
     let result = turns::process_turn(
         app.clone(),
-        Arc::new(StdMutex::new(None)),
+        Executions::default(),
         Arc::new(StdMutex::new(None)),
         QueuedTurn {
             flag_return: None,
@@ -810,7 +809,7 @@ async fn failed_queue_admission_is_visible_without_redispatch() {
         key,
         SessionWorkerHandle {
             sender,
-            cancel: Arc::new(StdMutex::new(None)),
+            executions: Default::default(),
             steer: Arc::new(StdMutex::new(None)),
         },
     );
@@ -1975,10 +1974,11 @@ async fn sends_plain_text_to_the_active_turn() {
         session_key,
         SessionWorkerHandle {
             sender: turn_tx,
-            cancel: Arc::new(StdMutex::new(None)),
+            executions: Default::default(),
             steer: Arc::new(StdMutex::new(Some(ActiveTurnSteerHandle {
                 harness: crate::execution::Harness::Codex,
                 turn_id: 17,
+                execution: Executions::default().begin(CancellationToken::new()),
                 attributed_root: false,
                 claude_goal_clear: Default::default(),
                 physical_turn: Arc::new(StdMutex::new(None)),
@@ -2017,20 +2017,78 @@ async fn fresh_financial_execution_request_uses_ordinary_human_fallback() {
     check_rejected_steering(CodexSteerError::FreshExecutionRequired).await;
 }
 
-/// The worker already left the turn when the Stop comes: the open steer loses
-/// its retry all the same, and only that one.
+/// Every way a human stops a session, before and after its turn was cleaned
+/// up. A steer still open then is not sent again; one written to a later
+/// execution is, also when the Stop was given before that one and comes late.
 #[tokio::test]
-async fn a_stop_retires_an_open_steer_after_the_turn_was_cleaned_up() {
-    let (app, _db) = sample_app();
-    let (stopped, other) = (SessionKey::new(1, Some(2)), SessionKey::new(1, Some(3)));
-    let retries = &app.shared.steer_retries;
-    let open = [retries.grant(stopped), retries.grant(stopped)];
-    let elsewhere = retries.grant(other);
-    assert!(!app.stop_session(stopped).await);
-    let fresh = retries.grant(stopped);
-    assert!(open.iter().all(|steer| !retries.take(stopped, *steer)));
-    assert!(retries.take(other, elsewhere));
-    assert!(retries.take(stopped, fresh) && !retries.take(stopped, fresh));
+async fn every_stop_settles_the_open_steers_of_what_it_stopped() {
+    let key = SessionKey::new(100, Some(2));
+    for stop in [
+        "/stop",
+        "/interrupt",
+        "stop",
+        "#Alpha stop",
+        "topics interrupt-turn",
+    ] {
+        for ended in [false, true] {
+            let (mut app, _db) = sample_app();
+            Arc::get_mut(&mut app.shared).unwrap().config.interaction = Some(
+                serde_json::from_value(serde_json::json!({
+                    "human_id":100,"chat_id":100,"topic_id":1
+                }))
+                .unwrap(),
+            );
+            app.ensure_session(key, 100).unwrap();
+            let session = app.shared.store.get_session(key).unwrap().unwrap();
+            let turn = app
+                .shared
+                .store
+                .record_turn_started(session.id, &sample_turn_request(key))
+                .unwrap();
+            let executions = Executions::default();
+            app.workers.lock().await.insert(
+                key,
+                SessionWorkerHandle {
+                    sender: mpsc::unbounded_channel().0,
+                    executions: executions.clone(),
+                    steer: Default::default(),
+                },
+            );
+            // As the handle that an open steer holds until its outcome.
+            let open = executions.begin(CancellationToken::new()).of_turn(turn);
+            if ended {
+                executions.end();
+            }
+            let captured = voice::snapshot(&app).await;
+            match stop {
+                "/stop" => assert_eq!(app.stop_session(key).await, !ended),
+                "/interrupt" => assert_eq!(app.interrupt_session(key).await, !ended),
+                "stop" => assert_eq!(app.stop_order_interrupt(key, None).await, !ended),
+                "#Alpha stop" => {
+                    let requested = voice::INTERRUPT_TARGETS
+                        .scope(captured.clone(), async { voice::interrupt_snapshot(key) })
+                        .await;
+                    assert_eq!(requested, Some(!ended));
+                }
+                _ => {
+                    let command = format!("{stop} 2 {turn}");
+                    let reply = stopping::command(&app, 100, &command, None).await.unwrap();
+                    assert_eq!(reply["interruption_requested"], !ended);
+                }
+            }
+            assert!(open.stopped() && open.is_cancelled(), "{stop} {ended}");
+
+            let later = executions.begin(CancellationToken::new()).of_turn(turn + 1);
+            let requested = voice::INTERRUPT_TARGETS
+                .scope(captured, async { voice::interrupt_snapshot(key) })
+                .await;
+            assert_eq!(requested, Some(false), "{stop} {ended}");
+            assert!(!later.stopped() && !later.is_cancelled(), "{stop} {ended}");
+            // The end of a turn is nobody's Stop.
+            executions.end();
+            assert!(!later.stopped() && later.is_cancelled(), "{stop} {ended}");
+        }
+    }
 }
 
 async fn check_rejected_steering(rejection: CodexSteerError) {
@@ -2043,10 +2101,11 @@ async fn check_rejected_steering(rejection: CodexSteerError) {
         session_key,
         SessionWorkerHandle {
             sender: turn_tx,
-            cancel: Arc::new(StdMutex::new(None)),
+            executions: Default::default(),
             steer: Arc::new(StdMutex::new(Some(ActiveTurnSteerHandle {
                 harness: crate::execution::Harness::Codex,
                 turn_id: 17,
+                execution: Executions::default().begin(CancellationToken::new()),
                 attributed_root: false,
                 claude_goal_clear: Default::default(),
                 physical_turn: Arc::new(StdMutex::new(None)),
@@ -2082,10 +2141,11 @@ async fn keeps_steering_pending_past_the_previous_timeout() {
         session_key,
         SessionWorkerHandle {
             sender: turn_tx,
-            cancel: Arc::new(StdMutex::new(None)),
+            executions: Default::default(),
             steer: Arc::new(StdMutex::new(Some(ActiveTurnSteerHandle {
                 harness: crate::execution::Harness::Codex,
                 turn_id: 17,
+                execution: Executions::default().begin(CancellationToken::new()),
                 attributed_root: false,
                 claude_goal_clear: Default::default(),
                 physical_turn: Arc::new(StdMutex::new(None)),
@@ -3599,7 +3659,6 @@ fn rebinds_stale_session_to_latest_active_thread_for_same_cwd() {
         pending_approvals: Mutex::new(HashMap::new()),
         pending_questions: Mutex::new(HashMap::new()),
         routing_runs: StdMutex::new(HashMap::new()),
-        steer_retries: Default::default(),
         general_steer: StdMutex::new(None),
         matrix_foreground_runs: StdMutex::new(HashMap::new()),
         worker_budget: attention::WorkerBudget::new(2),
@@ -3791,7 +3850,6 @@ fn keeps_truly_archived_session_unbound_when_no_active_replacement_exists() {
         pending_approvals: Mutex::new(HashMap::new()),
         pending_questions: Mutex::new(HashMap::new()),
         routing_runs: StdMutex::new(HashMap::new()),
-        steer_retries: Default::default(),
         general_steer: StdMutex::new(None),
         matrix_foreground_runs: StdMutex::new(HashMap::new()),
         worker_budget: attention::WorkerBudget::new(2),
@@ -4169,7 +4227,7 @@ async fn retired_queue_packet_never_runs_after_stop_release() {
     // Dequeue after release. No HTTP/native fixture is available: any execution fails.
     process_turn(
         app.clone(),
-        Arc::new(StdMutex::new(None)),
+        Executions::default(),
         Arc::new(StdMutex::new(None)),
         packet,
         None,
