@@ -281,12 +281,26 @@ pub(crate) struct Link {
     pub probe_at: Option<Timestamp>,
     /// The last answer to a writer yield: its handover, evidence and time.
     pub writer_yield: Option<(Option<String>, Option<String>, Timestamp)>,
-    /// The core asked the host to end this worker and has not yet observed
-    /// its end.
-    pub ending: bool,
+    /// When the core asked the host to end this worker, whose end it has not
+    /// observed yet.
+    pub ending: Option<Timestamp>,
+    /// It did not open, and says that all an earlier one ran has ended.
+    pub alone: bool,
+    /// Its process, once the host tried to end it and could not see that it
+    /// and all it started have ended, and since when.
+    pub unended: Option<(u32, Timestamp)>,
+    /// The human who waits for that end was told that it takes long.
+    pub end_told: bool,
     /// Its turn is over and a steer of it has no answer yet: how long that is
     /// waited for.
     pub steers_due: Option<Timestamp>,
+}
+
+impl Link {
+    /// Since when its worker is to end, if its end was not observed yet.
+    pub(crate) fn leaving(&self) -> Option<Timestamp> {
+        self.ending.or(self.unended.map(|(_, at)| at))
+    }
 }
 
 /// A session that does not open (#1665).
@@ -316,6 +330,9 @@ pub struct Core {
     pub(crate) links: BTreeMap<SessionId, Link>,
     /// The sessions that did not open, and how often in a row (not stored).
     pub(crate) failures: BTreeMap<SessionId, Failures>,
+    /// Sessions whose last turn was lost: it may go on in its harness until
+    /// a new worker opened (not stored: see `recover`).
+    pub(crate) left: BTreeSet<SessionId>,
     /// Writer evidence taken by [`Core::end_writer`] for a handover in
     /// progress (not stored: a restart takes it again).
     pub(crate) handover_evidence: BTreeMap<ConversationId, handover::WriterYield>,
@@ -474,6 +491,7 @@ impl Core {
             config,
             links: BTreeMap::new(),
             failures: BTreeMap::new(),
+            left: BTreeSet::new(),
             handover_evidence: BTreeMap::new(),
             yield_requested: BTreeMap::new(),
             effects: Vec::new(),
@@ -561,6 +579,7 @@ impl Core {
         let mark = self.effects.len();
         let links = self.links.clone();
         let failures = self.failures.clone();
+        let left = self.left.clone();
         let evidence = self.handover_evidence.clone();
         let requested = self.yield_requested.clone();
         self.depth = 1;
@@ -589,6 +608,7 @@ impl Core {
             self.dirty.clear();
             self.links = links;
             self.failures = failures;
+            self.left = left;
             self.handover_evidence = evidence;
             self.yield_requested = requested;
             self.state = State::load(&self.store)?;

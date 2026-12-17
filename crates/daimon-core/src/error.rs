@@ -32,6 +32,9 @@ pub enum CoreError {
     /// The operation needs the conversation at rest.
     #[error("conversation {0} has a running turn")]
     Busy(ConversationId),
+    /// A stop of it is not confirmed: what it waits for.
+    #[error("conversation {0} is still stopping: {1}")]
+    StillStopping(ConversationId, String),
     /// No harness was selected; there is no default harness (F9).
     #[error("conversation {0} has no selected harness")]
     NoHarness(ConversationId),

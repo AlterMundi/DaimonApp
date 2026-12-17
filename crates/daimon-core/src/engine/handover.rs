@@ -750,7 +750,7 @@ impl Core {
             .cloned()
     }
 
-    fn forget(&mut self, kind: &str, id: &str) {
+    pub(super) fn forget(&mut self, kind: &str, id: &str) {
         let s = &mut self.state;
         let known = match kind {
             "conversation" => s.conversations.remove(&ConversationId::new(id)).is_some(),

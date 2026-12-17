@@ -1,8 +1,9 @@
 //! The Claude Code transcript (one JSON entry per line): a native history
 //! the adapter follows in console mode and reads for late evidence.
 
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{ErrorKind, Read, Seek, SeekFrom};
 use std::os::unix::fs::{FileExt as _, MetadataExt as _};
+use std::path::{Path, PathBuf};
 
 use daimon_adapter_kit::{End, Journal};
 use daimon_core::model::EarlyStop;
@@ -330,6 +331,38 @@ pub fn offset(path: &str, reference: &str) -> Option<u64> {
     prefix(&body, reference).map(|p| p.len() as u64)
 }
 
+/// The transcript Claude Code keeps of a session, in its configuration
+/// directory: it resumes no session without one, and begins none that has one.
+/// Where that directory is not known, Claude Code itself refuses to begin one
+/// that has one.
+pub fn find(env: &[(String, String)], native: &str) -> Result<Option<String>, String> {
+    let of = |name: &str| env.iter().find(|(k, _)| k == name).map(|(_, v)| v);
+    let home = of("CLAUDE_CONFIG_DIR").map(PathBuf::from);
+    let home = home.or_else(|| Some(Path::new(of("HOME")?).join(".claude")));
+    let look = |projects: &Path| {
+        for project in projects.read_dir()? {
+            let project = project?.path();
+            let path = project.join(format!("{native}.jsonl"));
+            if project.is_dir() && path.try_exists()? {
+                return Ok(Some(path.display().to_string()));
+            }
+        }
+        Ok(None)
+    };
+    home.map_or(Ok(None), |h| look(&h.join("projects")))
+        .or_else(|e: std::io::Error| match e.kind() {
+            ErrorKind::NotFound => Ok(None),
+            _ => Err(format!("the record of the session: {e}")),
+        })
+}
+
+/// Makes the arguments for a new session those that resume it.
+pub fn resume(args: &mut [String]) {
+    if let Some(a) = args.iter_mut().find(|a| *a == "--session-id") {
+        *a = "--resume".into();
+    }
+}
+
 /// Moves a transcript into the project directory of another workspace
 /// (Claude Code keys sessions by working directory). Returns the new path.
 pub fn relocate(path: &str, workspace: &str) -> Option<String> {
@@ -357,6 +390,29 @@ mod tests {
             .create(true)
             .open(path);
         assert!(f.and_then(|mut f| f.write_all(s.as_bytes())).is_ok());
+    }
+
+    #[test]
+    fn the_record_of_a_session_is_found_wherever_it_worked() {
+        let dir = std::env::temp_dir().join(format!("transcript-find-{}", std::process::id()));
+        let env = [("CLAUDE_CONFIG_DIR".into(), dir.display().to_string())];
+        assert_eq!(super::find(&env, "n1"), Ok(None));
+        let projects = dir.join("projects");
+        assert!(std::fs::create_dir_all(projects.join("-w")).is_ok());
+        assert!(std::fs::write(projects.join("a-file"), "").is_ok());
+        assert_eq!(super::find(&env, "n1"), Ok(None));
+        let path = projects.join("-w/n1.jsonl");
+        assert!(std::fs::write(&path, "").is_ok());
+        assert_eq!(
+            super::find(&env, "n1"),
+            Ok(Some(path.display().to_string()))
+        );
+        // What cannot be looked at is not missing.
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(std::fs::create_dir_all(&dir).is_ok());
+        assert!(std::os::unix::fs::symlink("projects", projects).is_ok());
+        assert!(super::find(&env, "n1").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The incremental count is always the whole-file count, and a

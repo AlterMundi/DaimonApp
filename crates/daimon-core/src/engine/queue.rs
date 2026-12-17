@@ -193,10 +193,46 @@ impl Core {
         }
     }
 
-    /// A requested stop is confirmed once no turn of the conversation can
-    /// still run: its interrupt was acknowledged by an outcome, the turn was
-    /// withdrawn before commit, or its worker was seen to end. Only then is
-    /// the human told it stopped.
+    /// What a conversation asked of its harness may still run: a live turn, a
+    /// steer that nobody answered, a worker that was told to end and has not,
+    /// or a turn that one left behind. The session need not open again for that:
+    /// the worker that finds nothing left of the one before says so.
+    pub(crate) fn may_run(&self, id: &ConversationId) -> bool {
+        let conv = self.state.conversations.get(id);
+        self.live_turn_of(id).is_some()
+            || conv.and_then(|c| c.session.as_ref()).is_some_and(|sid| {
+                self.left.contains(sid)
+                    || self.links.get(sid).is_some_and(|l| l.leaving().is_some())
+                    || (!self.link(sid).alone && !self.open_attempts(sid).is_empty())
+            })
+    }
+
+    /// What [`Core::may_run`] waits for, in words for a person.
+    pub(crate) fn waits_for(&self, id: &ConversationId) -> String {
+        let conv = self.state.conversations.get(id);
+        let sid = conv.and_then(|c| c.session.as_ref());
+        let harness = conv.and_then(|c| c.harness.as_ref());
+        let harness = harness.map_or("harness", |h| h.as_str());
+        let link = sid.and_then(|s| self.links.get(s));
+        if let Some((process, _)) = link.and_then(|l| l.unended) {
+            format!(
+                "worker process {process} ({harness}) was told to end, and it is not proven that it and all it started have ended"
+            )
+        } else if link.is_some_and(|l| l.ending.is_some()) {
+            format!("the {harness} worker was told to end and it has not")
+        } else if sid.is_some_and(|s| self.left.contains(s)) {
+            format!(
+                "the {harness} worker that ran the last turn was lost, and the next one has not yet seen all it started end"
+            )
+        } else if self.live_turn_of(id).is_some() {
+            "the current turn was asked to stop and it has not ended".into()
+        } else {
+            "the last turn has not said whether it took a message".into()
+        }
+    }
+
+    /// A requested stop is confirmed once nothing of the conversation can
+    /// still run. Only then is the human told it stopped.
     fn confirm_stop(&mut self, id: &ConversationId) {
         let Some(mut conv) = self.state.conversations.get(id).cloned() else {
             return;
@@ -204,7 +240,7 @@ impl Core {
         let Some(stop) = conv.stop.as_mut() else {
             return;
         };
-        if stop.confirmed_at.is_some() || self.live_turn_of(id).is_some() {
+        if stop.confirmed_at.is_some() || self.may_run(id) {
             return;
         }
         stop.confirmed_at = Some(self.now);
@@ -218,6 +254,14 @@ impl Core {
             Vec::new(),
             "Stopped. Nothing more runs in this conversation until you resume it.".into(),
         );
+    }
+
+    /// This running turn declined a steer of it.
+    fn declined(&self, o: &Original, turn: &TurnId) -> bool {
+        let attempts = o.attempts.iter();
+        attempts
+            .filter_map(|a| self.state.attempts.get(a))
+            .any(|a| &a.turn == turn && a.state == AttemptState::NotSent)
     }
 
     fn pump_conversation(&mut self, id: &ConversationId) {
@@ -234,9 +278,10 @@ impl Core {
             return;
         }
         // A worker that is being ended takes nothing more: what it ran may go
-        // on until it is gone. So may a steer that has no answer yet.
+        // on until it is gone, also where nobody asked for a stop (a deadline).
+        // So may a steer that has no answer yet.
         let link = self.link(&sid);
-        let busy = link.ending || link.steers_due.is_some();
+        let busy = link.leaving().is_some() || link.steers_due.is_some();
         if session.state != SessionState::Open || !link.opened || busy {
             return;
         }
@@ -557,7 +602,7 @@ impl Core {
                     && first_class(o)
                     && !self.waits_for_input(o)
                     && o.audience == turn_audience
-                    && !o.declined_by.contains(&turn.id)
+                    && !self.declined(o, &turn.id)
             })
             .cloned()
             .collect();

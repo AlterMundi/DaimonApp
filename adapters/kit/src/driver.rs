@@ -223,7 +223,8 @@ pub struct OpenReq {
     pub mcp: Vec<String>,
     /// This executable (hook helpers run it with `--hook SOCKET EVENT`).
     pub helper: String,
-    /// The native session already holds turns (resume it, do not create it).
+    /// The harness showed that the native session took a turn: its history
+    /// must exist (resume it, do not create it).
     pub started: bool,
     /// For a new session, the id the backend chose in advance (see
     /// [`Backend::new_native_id`]).
@@ -246,7 +247,7 @@ pub trait Backend {
     fn takes_plugins(&self, _profile: &str) -> bool {
         false
     }
-    /// The standing identity goes into the first prompt (no instruction channel).
+    /// The standing identity goes into the first prompts (no instruction channel).
     fn identity_in_prompt(&self) -> bool {
         false
     }
@@ -734,7 +735,11 @@ pub(crate) struct Driver<B: Backend> {
     session: Option<SessionId>,
     /// The turns a session that did not open was to recover.
     unsettled: Vec<TurnId>,
+    /// Nothing that an earlier worker of the session ran is left.
+    alone: bool,
     identity: String,
+    /// What the core asked to say first in a new native session (`ready`).
+    seed: Option<String>,
     config: AdapterConfig,
     /// The directories of the turn's files, held since the session opened.
     workspace: Option<Root>,
@@ -883,7 +888,9 @@ fn run<B: Backend>(b: B, args: Args) -> i32 {
         lock: None,
         session: None,
         unsettled: Vec::new(),
+        alone: false,
         identity: String::new(),
+        seed: None,
         config: AdapterConfig::default(),
         workspace: None,
         output_root: None,
@@ -1177,6 +1184,13 @@ impl<B: Backend> Driver<B> {
         }
     }
 
+    /// The worker is gone at this journal write (test faults only).
+    fn die_at(&self, option: &str, save: u32) {
+        if self.kit.args.test_faults && self.kit.args.option(option) == Some(&save.to_string()) {
+            std::process::exit(9);
+        }
+    }
+
     /// Persists the journal; false when it could not be written. It is then
     /// tried again (`over`), and a worker whose core is gone stays for it.
     fn save(&mut self) -> bool {
@@ -1185,6 +1199,7 @@ impl<B: Backend> Driver<B> {
         }
         let recorded = self.record_natives();
         let Some(p) = &self.jpath else { return true };
+        self.die_at("die-before-save", self.saves + 1);
         match (recorded.and_then(|()| self.journal.save(p)), self.unsaved) {
             (Ok(()), failed) => {
                 if failed.is_some() {
@@ -1192,11 +1207,7 @@ impl<B: Backend> Driver<B> {
                 }
                 self.unsaved = None;
                 self.saves += 1;
-                if self.kit.args.test_faults
-                    && self.kit.args.option("die-at-save") == Some(&self.saves.to_string())
-                {
-                    std::process::exit(9);
-                }
+                self.die_at("die-at-save", self.saves);
             }
             (Err(e), failed) => {
                 if failed.is_none() {
@@ -1368,6 +1379,7 @@ impl<B: Backend> Driver<B> {
             .or_else(|| req.fresh.clone())
             .unwrap_or_else(|| req.session.0.clone());
         self.session = Some(req.session.clone());
+        self.seed = seed;
         self.unsettled = recovering.to_vec();
         // Exclusivity first: a second worker of the same native session waits
         // here, and only then takes over the socket the hooks reach.
@@ -1376,31 +1388,34 @@ impl<B: Backend> Driver<B> {
                 Ok(true) => {}
                 Ok(false) => return,
                 Err(e) => {
-                    Kit::emit(&AdapterEvent::OpenFailed {
-                        reason: format!("lock: {e}"),
-                    });
+                    self.open_failed(format!("lock: {e}"));
                     return;
                 }
             }
         }
         let mut left = Vec::new();
         if let Some(n) = &req.native {
-            if let Some(j) = Journal::load(&Journal::path(&state, n)) {
-                self.journal = j;
-            }
+            let (journal, damaged) = match Journal::load(&Journal::path(&state, n)) {
+                Ok(j) => (j.unwrap_or_default(), None),
+                Err(e) => (Journal::default(), Some(e)),
+            };
+            self.journal = journal;
             self.journal.native.clone_from(n);
+            // Before anything else can fail: nothing of the last worker runs.
             match self.b.left(&mut self.kit, &self.journal) {
                 Ok(record) => left = record,
-                Err(reason) => return Kit::emit(&AdapterEvent::OpenFailed { reason }),
+                Err(reason) => return self.open_failed(reason),
+            }
+            self.alone = true;
+            if let Some(e) = damaged {
+                return self.open_failed(format!("journal: {e}"));
             }
         }
         req.socket = bridge::socket_path(&state, &key);
         if let Err(e) =
             bridge::serve(&req.socket, self.kit.sender()).and_then(|()| self.reachable(&req.socket))
         {
-            Kit::emit(&AdapterEvent::OpenFailed {
-                reason: format!("bridge: {e}"),
-            });
+            self.open_failed(format!("bridge: {e}"));
             return;
         }
         let exe = std::env::current_exe()
@@ -1412,7 +1427,7 @@ impl<B: Backend> Driver<B> {
             req.mcp.push("--placeholder".into());
             req.mcp.push(format!("{k}={v}"));
         }
-        req.started = self.journal.turns.iter().any(|t| t.given);
+        req.started = self.journal.taken();
         self.identity.clone_from(&req.identity);
         if self.kit.args.test_faults
             && let Ok(other) = std::fs::read_to_string(state.join("identity-override"))
@@ -1428,7 +1443,7 @@ impl<B: Backend> Driver<B> {
         let native = match self.b.open(&mut self.kit, &req) {
             Ok(n) => n,
             Err(reason) => {
-                Kit::emit(&AdapterEvent::OpenFailed { reason });
+                self.open_failed(reason);
                 return;
             }
         };
@@ -1439,9 +1454,7 @@ impl<B: Backend> Driver<B> {
                     Ok(true) => {}
                     Ok(false) => return,
                     Err(e) => {
-                        Kit::emit(&AdapterEvent::OpenFailed {
-                            reason: format!("lock: {e}"),
-                        });
+                        self.open_failed(format!("lock: {e}"));
                         return;
                     }
                 }
@@ -1449,7 +1462,6 @@ impl<B: Backend> Driver<B> {
             self.journal = Journal {
                 native: native.clone(),
                 workspace: req.workspace.clone(),
-                seed_pending: seed,
                 ..Journal::default()
             };
         }
@@ -1470,6 +1482,13 @@ impl<B: Backend> Driver<B> {
         if self.journal.tell_typed(emit_typed) {
             self.save();
         }
+    }
+
+    fn open_failed(&self, reason: String) {
+        Kit::emit(&AdapterEvent::OpenFailed {
+            reason,
+            ended: self.alone,
+        });
     }
 
     /// What the harness is told it is: its owner's words, or else its name.
@@ -1643,7 +1662,6 @@ impl<B: Backend> Driver<B> {
         a.inputs = inputs;
         self.journal.push(JTurn {
             turn: turn.clone(),
-            native: None,
             attempts: a
                 .inputs
                 .iter()
@@ -1681,10 +1699,6 @@ impl<B: Backend> Driver<B> {
         a.committed = true;
         let prompt = a.prompt.clone();
         self.give(&prompt);
-        self.journal.seed_pending = None;
-        if self.b.identity_in_prompt() {
-            self.journal.identity_sent = true;
-        }
         self.journal.busy = Some(turn.clone());
         let anchor = self.b.anchor(&mut self.kit);
         let anchor_id = anchor.and_then(|_| self.b.anchor_id(&mut self.kit));
@@ -1716,14 +1730,16 @@ impl<B: Backend> Driver<B> {
         }
     }
 
-    /// Everything a prompt needs is there: its text.
+    /// Everything a prompt needs is there: its text. It begins with who the
+    /// harness is and what came before this session until the harness showed
+    /// that it took a turn, and so has read that: twice is harmless.
     fn ready(&mut self, inputs: &mut [TurnInput]) -> Result<String, String> {
         let pictures = self.name_files(inputs)?;
         self.b.revive(&mut self.kit)?;
         self.b.attach(&mut self.kit, inputs)?;
-        let seed = self.journal.seed_pending.as_deref();
-        let identity =
-            (self.b.identity_in_prompt() && !self.journal.identity_sent).then(|| self.standing());
+        let owed = !self.journal.taken();
+        let seed = self.seed.as_deref().filter(|_| owed);
+        let identity = (owed && self.b.identity_in_prompt()).then(|| self.standing());
         let prompt = self.plain(render::prompt(inputs, seed, identity.as_deref()));
         self.b.show(&prompt, pictures, false)?;
         Ok(prompt)
@@ -2449,7 +2465,6 @@ impl<B: Backend> Driver<B> {
             ContinuationDecision::Continue { turn } => {
                 self.journal.push(JTurn {
                     turn: turn.clone(),
-                    native: None,
                     attempts: Vec::new(),
                     outcome: None,
                     given: true,

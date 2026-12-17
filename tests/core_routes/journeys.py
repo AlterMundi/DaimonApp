@@ -245,6 +245,38 @@ def j8(route, other):
         e.close()
 
 
+# ---- J7: a Stop of a turn whose session can never open again --------------
+def j7_lost(route, other):
+    """The worker dies in a turn and its journal is damaged: the session does
+    not open, and what ran has ended. So the Stop is confirmed, and another
+    harness takes the conversation on."""
+    e = entry(route, other=other)
+    try:
+        u, _ = e.bot.send(*TOPIC, 'Work that is lost [fixture:slow=20000]')
+        e.wait('at work', lambda o: received(e, 'Work that is lost') or any(t['state'] == 'running' for t in o['turns']), 20)
+        time.sleep(0.5)
+        native = next(c['native_session'] for c in e.observe()['conversations'] if c['id'] == 'topic')
+        e.kill()
+        subprocess.run(['pkill', '-KILL', '-f', f'^[^ ]*/daimon-[a-z]*-adapter .*{e.root}'], check=False)
+        journal = next(p for p in e.root.rglob('adapter-*.json') if native in p.name)
+        damaged = journal.read_text()[:40]
+        journal.write_text(damaged)
+        e.start()
+        e.bot.send(*TOPIC, '/stop')
+        told = lambda what: [m['text'] for m in e.bot.messages(*TOPIC) if m['text'].startswith(what)]
+        e.wait('stopped', lambda o: told('Stopped'), 30)
+        assert journal.read_text() == damaged, 'the journal was replaced'
+        assert e.control('topic', 'select_harness', harness=other).get('ok')
+        assert e.control('topic', 'resume').get('ok')
+        u2, _ = e.bot.send(*TOPIC, 'Fresh work')
+        obs = tg_settled(e, u2)
+        assert e.telegram_original(obs, u)['outcome'] in ('interrupted', 'uncertain')
+        assert received(e, 'Work that is lost') <= 1, 'given again'
+        assert len(told('Stopped')) == 1, told('Stopped')
+    finally:
+        e.close()
+
+
 # ---- J9: a slow or silent Matrix host does not stop a turn -----------------
 def j9(route):
     e = entry(route, matrix=True)
@@ -752,6 +784,7 @@ def main():
         target = 'codex' if r != 'codex' else 'claude-sdk'
         cases += [(f'J2 {r}: the production entry goes on after its worker is killed', lambda r=r: j2_killed(r)),
                   (f'J6 {r}', lambda r=r: j6(r)),
+                  (f'J7 {r}: a Stop is confirmed though the session cannot open', lambda r=r, t=target: j7_lost(r, t)),
                   (f'J8 {r} (relocate, then -> {target})', lambda r=r, t=target: j8(r, t)),
                   (f'J9 {r}', lambda r=r: j9(r)), (f'J10 {r}', lambda r=r: j10(r)),
                   (f'J11 {r}', lambda r=r: j11(r)), (f'J12 {r}', lambda r=r: j12(r)),

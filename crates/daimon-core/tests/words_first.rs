@@ -233,6 +233,27 @@ fn a_correction_that_enters_the_turn_is_answered_at_its_own_place() {
     }
 }
 
+/// #1701: everything was published while the turn ran, and the correction is
+/// acknowledged only after the turn's end.
+#[test]
+fn a_correction_acknowledged_after_the_end_takes_the_receipt_of_the_answer() {
+    let mut s = sim();
+    let sid = s.conversation("c1", "alpha");
+    s.say("c1", "build it");
+    let (turn, _) = s.start(&sid);
+    let correction = s.say("c1", "in blue");
+    message(&mut s, &sid, &turn, 0, "Built, in blue.");
+    assert_eq!(seen(&mut s), ["Built, in blue."]);
+    s.outcome(&sid, &turn, completed(&["Built, in blue."]));
+    assert_eq!(s.outcome_of(&correction), "in_flight");
+    steered(&mut s, &sid);
+    let own = s.original(&correction);
+    assert_eq!((own.outcome.as_str(), own.answers), ("settled", 1));
+    assert!(own.receipts.publication.is_some(), "no receipt");
+    let notices = s.obs().deliveries;
+    assert!(notices.iter().all(|d| d.kind != DeliveryKind::Notice));
+}
+
 #[test]
 fn a_private_message_is_told_to_its_audience_only() {
     let mut s = sim();
