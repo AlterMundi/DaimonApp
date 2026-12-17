@@ -462,7 +462,10 @@ or today's quota refusal with its reset.
   refused try leaves its prompt and the refusal in the native history.
 - **A goal's continuation** asks for the seat too, before Claude gets it. If
   the seat is out, or the pool does not answer, Claude's turn ends and the
-  continuation runs on another seat or is refused.
+  continuation runs in a new Claude, on the seat the pool gives then (the same
+  one included), or is refused. The kit holds it until then, and gives it only
+  if the goal is still the active one it was granted for: paused or replaced,
+  it is dropped and its turn refused once.
 - **After work** nothing runs again (`quota_after_work`). The next turn moves.
 - **No seat left:** the turn is refused with the earliest reset the pool knows.
   The person gets one notice with that time and the message waits.
@@ -513,8 +516,9 @@ everything else keep the `HOME` of the adapter's configuration (`--env`).
   `agy usage --json` (no model; kept for a minute). One whose quota cannot be
   read serves only if no other shows any. A change ends `agy` and loads the
   session again.
-- **A refusal before any activity** (the quota sentence itself, or an error with
-  the status 429; not a text that quotes one): the same prompt runs on the next
+- **A refusal before any activity** (the quota sentence itself, alone or
+  followed only by `It resets at` and a UTC time, or an error with the status
+  429; not a text that quotes one or says more): the same prompt runs on the next
   account, and the core sees one turn. The account is left alone for that model
   until its reset, or ten minutes if it names none.
 - **A Stop while the account changes** ends the turn: no account gets the prompt.

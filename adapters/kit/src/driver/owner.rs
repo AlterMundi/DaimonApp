@@ -208,7 +208,7 @@ impl<B: Backend> Driver<B> {
             a.stopped = true;
             if let Some(due) = a.due.take() {
                 // The harness has nothing of it.
-                if let Due::Hook(token) = due {
+                if let Due::Hook(token, _) = due {
                     self.b.answer_stop(&mut self.kit, &token, None);
                 }
                 return self.native(Native::Ended(End::Interrupted));

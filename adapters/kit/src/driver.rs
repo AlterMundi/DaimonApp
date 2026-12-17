@@ -308,9 +308,13 @@ pub trait Backend {
         let _ = reply.send(json!({}));
         Vec::new()
     }
-    /// Makes sure that the harness may go on, before [`Backend::answer_stop`]
-    /// says so: what can take long is done here.
-    fn may_continue(&mut self, _kit: &mut Kit) {}
+    /// Whether the process that holds a stop hook may take the continuation
+    /// granted there: false where the session's account is another one now,
+    /// or cannot be told. What can take long is done here, before the kit
+    /// handles what came meanwhile and gives the continuation.
+    fn continues_here(&mut self, _kit: &mut Kit) -> bool {
+        true
+    }
     /// Answers a stop hook: continue with `prompt`, or let the turn end.
     fn answer_stop(&mut self, _kit: &mut Kit, _token: &str, _prompt: Option<&str>) {}
     /// Answers a tool call the harness holds ([`Native::ToolAsk`]): refused
@@ -548,8 +552,10 @@ impl Kit {
 enum Due {
     /// As a prompt, in the process that was brought for it.
     Submit,
-    /// As the answer to this stop hook.
-    Hook(String),
+    /// As the answer to this stop hook, where the process that holds it may
+    /// take it (`here`); or else in a new process, after the hook let the
+    /// native turn end ([`Backend::continues_here`]).
+    Hook(String, bool),
 }
 
 pub(crate) struct Active {
@@ -576,6 +582,9 @@ pub(crate) struct Active {
     /// Its prompt follows a wait, and is given once nothing that came meanwhile
     /// is left to handle (`give`).
     due: Option<Due>,
+    /// A continuation: the goal revision it was granted for, which must still
+    /// be the active goal's when it is given.
+    granted: Option<u64>,
     draft: String,
     worked: bool,
     spend: Spend,
@@ -603,6 +612,7 @@ impl Active {
             files: Vec::new(),
             stopped: false,
             due: None,
+            granted: None,
             draft: String::new(),
             worked: false,
             spend: Spend {
@@ -669,7 +679,7 @@ pub(crate) struct Driver<B: Backend> {
     /// Tool calls the harness holds (#1687).
     pub(crate) asked: Vec<Asked>,
     calls: HashMap<RequestId, Sender<Value>>,
-    hook: Option<(String, RequestId)>,
+    hook: Option<(String, RequestId, u64)>,
     /// A stop hook whose question to the core waits (test faults only).
     asking: Option<(String, Instant)>,
     pub(crate) closing: Option<Instant>,
@@ -1021,7 +1031,7 @@ impl<B: Backend> Driver<B> {
         self.closing = Some(Instant::now());
         // Nobody answers the harness any more: what it holds is let go.
         let asking = self.asking.take().map(|(token, _)| token);
-        let hook = self.hook.take().map(|(token, _)| token);
+        let hook = self.hook.take().map(|(token, ..)| token);
         for token in asking.into_iter().chain(hook) {
             self.b.answer_stop(&mut self.kit, &token, None);
         }
@@ -1824,37 +1834,69 @@ impl<B: Backend> Driver<B> {
             Ok(false) => end,
             Err(e) => {
                 eprintln!("the turn could not change its account: {e}");
-                match self.b.refusal() {
-                    (RefusalReason::Quota, reset) => End::Quota {
-                        reset,
-                        worked: false,
-                    },
-                    _ => End::Unavailable,
-                }
+                self.no_account()
             }
         };
         self.native(Native::Ended(end));
     }
 
+    /// The end of a turn that no account could take.
+    fn no_account(&self) -> End {
+        match self.b.refusal() {
+            (RefusalReason::Quota, reset) => End::Quota {
+                reset,
+                worked: false,
+            },
+            _ => End::Unavailable,
+        }
+    }
+
     /// Nothing waits any more: a prompt that is due goes out, in a process
-    /// that the session's lock names. A Stop would have ended its turn.
+    /// that the session's lock names. A Stop would have ended its turn; a
+    /// continuation goes only to the goal it was granted for, as it is now.
     fn give(&mut self) {
         let Some(a) = self.turn.as_mut() else { return };
+        let Some(due) = a.due.take() else { return };
         let prompt = a.prompt.clone();
-        match a.due.take() {
-            None => {}
-            Some(Due::Hook(token)) => {
+        let goal = &self.goal;
+        let current = a.granted.is_none_or(|revision| {
+            goal.revision == revision && goal.status == Some(GoalStatus::Active)
+        });
+        let end = match due {
+            Due::Hook(token, here) if current && here => {
                 a.echoed = true; // the answer is all that it needs
-                self.b.answer_stop(&mut self.kit, &token, Some(&prompt));
+                return self.b.answer_stop(&mut self.kit, &token, Some(&prompt));
             }
-            Some(Due::Submit) => {
-                let known = self.record_natives().map_err(|e| format!("lock: {e}"));
-                if let Err(e) = known.and_then(|()| self.b.submit(&mut self.kit, &prompt)) {
-                    eprintln!("the turn's new harness is ended: {e}");
-                    self.b.kill(&mut self.kit);
-                    self.native(Native::Ended(End::Unavailable));
+            Due::Hook(token, _) => {
+                // The native turn ends; a continuation goes on in a new
+                // process, on the account the session has now.
+                self.b.answer_stop(&mut self.kit, &token, None);
+                if !current {
+                    return self.native(Native::Ended(End::Unavailable));
+                }
+                self.b.kill(&mut self.kit);
+                match self.b.revive(&mut self.kit) {
+                    Ok(()) => None,
+                    Err(e) => {
+                        eprintln!("the continuation has no harness: {e}");
+                        Some(self.no_account())
+                    }
                 }
             }
+            Due::Submit if !current => Some(End::Unavailable),
+            Due::Submit => None,
+        };
+        let end = end.or_else(|| {
+            let known = self.record_natives().map_err(|e| format!("lock: {e}"));
+            let e = known
+                .and_then(|()| self.b.submit(&mut self.kit, &prompt))
+                .err()?;
+            eprintln!("the turn's new harness is ended: {e}");
+            self.b.kill(&mut self.kit);
+            Some(End::Unavailable)
+        });
+        if let Some(end) = end {
+            self.native(Native::Ended(end));
         }
     }
 
@@ -2147,7 +2189,7 @@ impl<B: Backend> Driver<B> {
             return;
         }
         let request = RequestId::new(self.kit.next_id("continue"));
-        self.hook = Some((token, request.clone()));
+        self.hook = Some((token, request.clone(), self.rev_seen));
         Kit::emit(&AdapterEvent::ContinuationRequest {
             request,
             goal_revision: self.rev_seen,
@@ -2155,7 +2197,7 @@ impl<B: Backend> Driver<B> {
     }
 
     fn continuation(&mut self, request: &RequestId, decision: ContinuationDecision) {
-        let Some((token, _)) = self.hook.take_if(|(_, r)| r == request) else {
+        let Some((token, _, revision)) = self.hook.take_if(|(_, r, _)| r == request) else {
             return;
         };
         match decision {
@@ -2184,6 +2226,7 @@ impl<B: Backend> Driver<B> {
                 self.journal.busy = Some(turn.clone());
                 let mut a = Active::new(turn.clone(), true);
                 a.prompt = render::continuation(&self.goal.objective);
+                a.granted = Some(revision);
                 self.turn = Some(a);
                 self.kit.from_person = false;
                 if !self.save() {
@@ -2204,10 +2247,10 @@ impl<B: Backend> Driver<B> {
                     });
                     return;
                 }
-                self.b.may_continue(&mut self.kit);
+                let here = self.b.continues_here(&mut self.kit);
                 if let Some(a) = self.turn.as_mut() {
                     a.echoed = false;
-                    a.due = Some(Due::Hook(token));
+                    a.due = Some(Due::Hook(token, here));
                 }
             }
             ContinuationDecision::Refuse { .. } => self.b.answer_stop(&mut self.kit, &token, None),

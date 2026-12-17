@@ -216,8 +216,8 @@ impl Backend for Claude {
     fn exited(&mut self, _kit: &mut Kit, generation: u64) -> Vec<daimon_adapter_kit::Native> {
         self.0.exited(generation)
     }
-    fn may_continue(&mut self, kit: &mut Kit) {
-        self.0.may_continue(kit);
+    fn continues_here(&mut self, kit: &mut Kit) -> bool {
+        self.0.continues_here(kit)
     }
     fn answer_stop(&mut self, _kit: &mut Kit, token: &str, prompt: Option<&str>) {
         self.0.answer_stop(token, prompt);

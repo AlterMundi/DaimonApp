@@ -59,15 +59,16 @@ pub(crate) fn refusal(
     End::Failed(format!("session/prompt: {error}"))
 }
 
-/// The refusal itself, with at most its reset behind it: not a text that
-/// quotes it.
+/// The refusal itself, alone or with its whole reset and nothing else: not a
+/// text that quotes it, or says more.
 fn is_quota(message: &str) -> bool {
     let Some(rest) = message.trim().strip_prefix(QUOTA_REFUSAL) else {
         return false;
     };
-    let rest = rest.trim_start();
-    let resets = ["It resets at ", "Quota resets at ", "Resets at "];
-    rest.is_empty() || (resets.iter().any(|r| rest.starts_with(r)) && !rest.contains('\n'))
+    let when = rest
+        .strip_prefix(" It resets at ")
+        .and_then(|r| r.strip_suffix('.'));
+    rest.is_empty() || when.is_some_and(|at| utc(at).is_some())
 }
 
 /// Who asked for a turn.

@@ -1962,7 +1962,10 @@ def k85_stopped():
 def k85_evidence():
     """Only the known refusal is one: a text that quotes it, or another error,
     proves nothing, and nothing runs again."""
-    for said in ('Internal error reading log with RESOURCE_EXHAUSTED in it', 'Internal error: line 429', 'Internal error: 503 lines'):
+    refusal = 'You have exhausted your quota on this model.'
+    for said in ('Internal error reading log with RESOURCE_EXHAUSTED in it', 'Internal error: line 429', 'Internal error: 503 lines',
+                 f'{refusal} Quota resets at 2099-01-01T00:00:00Z. Error reading the result.',
+                 f'{refusal} It resets at an unknown time. Last tool completed before failure.'):
         with Accounts(('one', 'two')) as a:
             a.open()
             assert a.run('t1', f'A [fixture:refuse={said}]') == {'result': 'uncertain'}, (said, a.seen)

@@ -72,9 +72,6 @@ pub struct Sdk {
     unserved: bool,
     /// That prompt reached Claude.
     reached: bool,
-    /// A continuation that its seat could not take: it goes to another one
-    /// once Claude's turn is over.
-    moving: bool,
     /// Work Claude keeps in the background; it ends with its process.
     background: bool,
     /// Claude is in a turn, ours or one its background work woke.
@@ -264,16 +261,9 @@ impl Sdk {
     /// that the one before refused. False when nothing told the pool that this
     /// one is out. A continuation goes where the session has a seat now.
     pub fn elsewhere(&mut self, kit: &mut Kit) -> Result<bool, String> {
-        let moving = std::mem::take(&mut self.moving);
         let moved = self.sit(kit)?;
         self.revive_here(kit)?;
-        Ok(moved || moving)
-    }
-
-    /// Claude's turn is over, and the continuation it was not given is due.
-    fn go_on(&mut self) -> Vec<Native> {
-        (self.working, self.limited) = (false, false);
-        vec![Native::Refused(quota(None))]
+        Ok(moved)
     }
 
     pub fn revive(&mut self, kit: &mut Kit) -> Result<(), String> {
@@ -346,9 +336,6 @@ impl Sdk {
             // In Claude's queue no Stop could take it back.
             return Err("Claude does not cancel queued messages".into());
         }
-        if self.moving {
-            return Err("the turn goes to another seat".into());
-        }
         let id = self.write(text)?;
         self.steers.push((id, attempt.clone()));
         self.unserved = false; // the prompt alone is no longer the turn
@@ -410,15 +397,12 @@ impl Sdk {
         }
     }
 
-    /// Its seat may be out since the turn began: Claude then ends its turn, and
-    /// the continuation goes to another one.
-    pub fn may_continue(&mut self, kit: &mut Kit) {
-        self.moving = self.pool.is_some() && self.sit(kit) != Ok(false);
+    /// Its seat may be out since the turn began, or the pool cannot say.
+    pub fn continues_here(&mut self, kit: &mut Kit) -> bool {
+        self.pool.is_none() || self.sit(kit) == Ok(false)
     }
 
     pub fn answer_stop(&mut self, token: &str, prompt: Option<&str>) {
-        self.moving &= prompt.is_some();
-        let prompt = prompt.filter(|_| !self.moving);
         if prompt.is_some() {
             self.last.clear(); // the continuation answers for itself
             (self.unserved, self.reached) = (true, true);
@@ -582,9 +566,6 @@ impl Sdk {
                 if !ids.is_empty() && ids.iter().all(|i| self.past.iter().any(|p| p == i)) {
                     return out; // the late result of an earlier turn
                 }
-                if std::mem::take(&mut self.moving) {
-                    return self.go_on();
-                }
                 out.extend(ids.into_iter().filter_map(|id| self.settled(id, true)));
                 let end = if v["terminal_reason"] == "hook_stopped" && !self.interrupting {
                     transcript::hook_stopped()
@@ -657,7 +638,7 @@ impl Sdk {
         let keeps = !self.steers.is_empty() || kept.any(|id| *id == self.prompt);
         if answer["terminated"] == true || keeps {
             // Nothing more goes to this process: the next turn starts another.
-            (self.proc, self.moving) = (None, false);
+            self.proc = None;
             out.push(Native::Ended(End::Interrupted));
         }
         out
@@ -665,10 +646,6 @@ impl Sdk {
 
     pub fn exited(&mut self, generation: u64) -> Vec<Native> {
         let ours = self.proc.as_ref().map(|p| p.generation == generation);
-        if ours != Some(false) && std::mem::take(&mut self.moving) {
-            self.proc = None;
-            return self.go_on();
-        }
         if ours == Some(true) {
             self.proc = None;
             return vec![Native::Gone];

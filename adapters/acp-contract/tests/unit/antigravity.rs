@@ -26,7 +26,7 @@ fn args(options: &[(&str, &Path)], env: &[(&str, &Path)], native: &[&str]) -> Ar
 fn only_the_exact_refusal_is_a_quota_and_only_an_idle_agent_a_proven_one() {
     let a = Args::default();
     let error = |m: &str| json!({ "code": -32000, "message": m });
-    let refused = format!("{QUOTA_REFUSAL} Resets at {SOON}.");
+    let refused = format!("{QUOTA_REFUSAL} It resets at {SOON}.");
     assert_eq!(
         refusal(&error(&refused), false, &a, "", false),
         End::Quota {
@@ -43,9 +43,15 @@ fn only_the_exact_refusal_is_a_quota_and_only_an_idle_agent_a_proven_one() {
     );
     let quoted = format!("The log says: {QUOTA_REFUSAL}");
     let followed = format!("{QUOTA_REFUSAL} was the answer of the tool");
+    let more = format!("{QUOTA_REFUSAL} Quota resets at {SOON}. Error reading the result.");
+    let after = format!("{QUOTA_REFUSAL} It resets at {SOON}. Error reading the result.");
+    let vague = format!("{QUOTA_REFUSAL} It resets at an unknown time. Last tool completed.");
     for unproven in [
         quoted.as_str(),
         followed.as_str(),
+        more.as_str(),
+        after.as_str(),
+        vague.as_str(),
         "Rate limit reached (429)",
         "quota exceeded",
         "Internal error",

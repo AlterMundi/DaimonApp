@@ -31,9 +31,13 @@ CLAUDE = '''#!/bin/sh
 read -r who < "$CLAUDE_CONFIG_DIR/account" || exit 1
 echo '{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty","email":"'"$who"'","subscriptionType":"team"}'
 '''
-# The broker, which answers nobody while the test holds it.
-HELD = f'''import pathlib, time
+# The broker, which answers nobody while the test holds it, and fails once
+# where it is told to.
+HELD = f'''import pathlib, sys, time
 here = pathlib.Path(__file__).parent
+if (here / 'fail').exists():
+    (here / 'fail').unlink()
+    sys.exit(1)
 while (here / 'hold').exists():
     (here / 'at').touch()
     time.sleep(0.02)
@@ -780,6 +784,35 @@ def goal_stopped(p):
     assert not times(w, 'Write the report') and times(w, 'Third') == 1, w.history()
 
 
+def goal_changed(p):
+    """The goal is paused or replaced while the pool says whether the seat may
+    go on: what was granted for the goal before never runs."""
+    for change in ('paused', 'replaced'):
+        w, native, origin, _ = asked_to_continue(p)
+        ask = next(e for e in w.seen if e.get('event') == 'continuation_request')
+        objective = 'Check the front door' if change == 'replaced' else 'Write the report'
+        status = 'paused' if change == 'paused' else 'active'
+        with p.held() as there:
+            w.send({'op': 'continuation', 'request': ask['request'], 'decision': {'decision': 'continue', 'turn': 'tc'}})
+            there()
+            w.send({'op': 'goal_sync', 'goal': {'objective': objective, 'revision': 2, 'status': status}})
+        out = w.wait('outcome', 20, turn='tc')
+        assert out and out['result']['result'] == 'refused_before_work', (change, out)
+        texts(w.run('t3', f'Third {change}'))
+        assert not times(w, 'Write the report') and not times(w, 'Check the front door'), (change, w.history())
+        w.close()
+
+
+def goal_recovers(p):
+    """The pool cannot say once whether the seat may go on, and then gives the
+    same one: the continuation runs there, once."""
+    w, native, origin, go = asked_to_continue(p)
+    (p.root / 'fail').touch()
+    result = go()
+    assert result['result'] == 'completed' and not (p.root / 'fail').exists(), result
+    assert times(w, 'Write the report') == 1 and p.pin(native) == origin, w.history()
+
+
 def unregistered(p):
     """The Claude of a moved turn gets nothing before the next worker could
     find it: where the lock cannot name it, it is ended."""
@@ -865,6 +898,8 @@ CHECKS = [
     ('a goal waits for the pool', goal_without_the_pool),
     ('a stopped turn goes to no other seat', stopped),
     ('a goal that is stopped while the pool is asked does not go on', goal_stopped),
+    ('a goal that changes while the pool is asked does not go on', goal_changed),
+    ('a goal goes on on the same seat once the pool answers again', goal_recovers),
     ('a Claude that cannot be registered gets no input', unregistered),
     ('without the pool there is no seat', pool_gone),
     ('both engines share one round robin', both_engines),
