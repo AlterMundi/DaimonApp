@@ -54,8 +54,21 @@ test('a resumed session; the MCP configuration may be the JSON itself', () => {
   assert.equal(o.resume, 's-2');
   assert.equal(o.sessionId, undefined);
   assert.equal(o.permissionMode, 'default');
+  assert.ok(!('allowedTools' in o));
+  assert.ok(!('plugins' in o));
   assert.equal(o.allowDangerouslySkipPermissions, undefined);
   assert.deepEqual(Object.keys(o.mcpServers), ['daimon']);
+});
+
+test("the owner's servers with the approval of their tools, and the owner's plugins", () => {
+  const mcpServers = { daimon: { type: 'stdio', command: 'x' }, docs: { type: 'http', url: 'https://mcp.example.org/mcp' } };
+  const o = sdkOptions(parse([...base, '--resume', 's-2', '--strict-mcp-config', '--mcp-config', JSON.stringify({ mcpServers }),
+    '--permission-mode', 'default', '--allowedTools', 'mcp__docs,mcp__drive__drive_search',
+    '--plugin-dir', '/p/one', '--plugin-dir', '/p/two']), ctx);
+  assert.deepEqual(o.plugins, [{ type: 'local', path: '/p/one' }, { type: 'local', path: '/p/two' }]);
+  assert.deepEqual(o.mcpServers, mcpServers);
+  assert.equal(o.strictMcpConfig, true);
+  assert.deepEqual(o.allowedTools, ['mcp__docs', 'mcp__drive__drive_search']);
 });
 
 test('an unknown argument, or a missing module or executable, stops the bridge', () => {

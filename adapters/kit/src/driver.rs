@@ -20,6 +20,7 @@ use daimon_core::model::{
 use serde_json::{Value, json};
 
 use crate::args::{self, Args, Mode};
+use crate::files::Picture;
 use crate::journal::{JAttempt, JLate, JTurn, JTyped, Journal};
 use crate::words::{Asked, Words};
 use crate::{bridge, launch, mcp, render};
@@ -241,6 +242,10 @@ pub trait Backend {
     fn takes_mcp_servers(&self, _profile: &str) -> bool {
         false
     }
+    /// The profile's harness loads the owner's plugins (`--plugin-dir`).
+    fn takes_plugins(&self, _profile: &str) -> bool {
+        false
+    }
     /// The standing identity goes into the first prompt (no instruction channel).
     fn identity_in_prompt(&self) -> bool {
         false
@@ -283,6 +288,17 @@ pub trait Backend {
     /// Takes the files of the next prompt, before anything is promised about
     /// it: an error refuses the turn before work.
     fn attach(&mut self, _kit: &mut Kit, _inputs: &[TurnInput]) -> Result<(), String> {
+        Ok(())
+    }
+    /// Whether the model opens a file by its path. Its files are then named in
+    /// the text of their message, also in a steer, and not given to `attach`.
+    fn opens_files(&self) -> bool {
+        false
+    }
+    /// The pictures of those files, before their prompt or steer is written:
+    /// they go with exactly this text, whenever it is written. A new prompt
+    /// ends what earlier texts had. An error means that nothing is sent.
+    fn show(&mut self, _text: &str, _pictures: Vec<Picture>, _steer: bool) -> Result<(), String> {
         Ok(())
     }
     /// Writes a committed prompt.
@@ -791,6 +807,12 @@ pub fn main_with<B: Backend>(backend: B) -> i32 {
                 "profile {} takes no MCP server list: its harness is not proven to start only the listed servers",
                 args.profile
             );
+            2
+        }
+        Ok(Mode::Adapter(args))
+            if !args.plugins.is_empty() && !backend.takes_plugins(&args.profile) =>
+        {
+            eprintln!("profile {} takes no plugins", args.profile);
             2
         }
         Ok(Mode::Adapter(args)) if args.check => 0,
@@ -1586,7 +1608,7 @@ impl<B: Backend> Driver<B> {
         self.journal.braked = None;
     }
 
-    fn prepare(&mut self, turn: TurnId, inputs: Vec<TurnInput>) {
+    fn prepare(&mut self, turn: TurnId, mut inputs: Vec<TurnInput>) {
         if self.jpath.is_none() {
             // The session never opened: nothing is accepted here.
             return refuse(turn, RefusalReason::Unavailable, None);
@@ -1604,22 +1626,17 @@ impl<B: Backend> Driver<B> {
             std::process::exit(3);
         }
         self.kit.from_person = inputs.iter().any(render::from_person);
-        let ready = self.b.revive(&mut self.kit);
-        if let Err(e) = ready.and_then(|()| self.b.attach(&mut self.kit, &inputs)) {
-            eprintln!("native unavailable: {e}");
-            let (reason, reset) = self.b.refusal();
-            return refuse(turn, reason, reset);
-        }
+        let prompt = match self.ready(&mut inputs) {
+            Ok(prompt) => prompt,
+            Err(e) => {
+                eprintln!("native unavailable: {e}");
+                let (reason, reset) = self.b.refusal();
+                return refuse(turn, reason, reset);
+            }
+        };
         self.new_input();
-        let seed = self.journal.seed_pending.clone();
-        let identity =
-            (self.b.identity_in_prompt() && !self.journal.identity_sent).then(|| self.standing());
         let mut a = Active::new(turn.clone(), false);
-        a.prompt = self.plain(render::prompt(
-            &inputs,
-            seed.as_deref(),
-            identity.as_deref(),
-        ));
+        a.prompt = prompt;
         if inputs.iter().any(render::from_person) {
             a.words.owe();
         }
@@ -1698,24 +1715,51 @@ impl<B: Backend> Driver<B> {
         }
     }
 
-    fn steer(&mut self, turn: &TurnId, input: TurnInput) {
+    /// Everything a prompt needs is there: its text.
+    fn ready(&mut self, inputs: &mut [TurnInput]) -> Result<String, String> {
+        let pictures = self.name_files(inputs)?;
+        self.b.revive(&mut self.kit)?;
+        self.b.attach(&mut self.kit, inputs)?;
+        let seed = self.journal.seed_pending.as_deref();
+        let identity =
+            (self.b.identity_in_prompt() && !self.journal.identity_sent).then(|| self.standing());
+        let prompt = self.plain(render::prompt(inputs, seed, identity.as_deref()));
+        self.b.show(&prompt, pictures, false)?;
+        Ok(prompt)
+    }
+
+    /// Names the files of each message in its text, for a model that opens
+    /// them. Returns the pictures.
+    fn name_files(&self, inputs: &mut [TurnInput]) -> Result<Vec<Picture>, String> {
+        let mut pictures = Vec::new();
+        for i in inputs.iter_mut().filter(|_| self.b.opens_files()) {
+            pictures.extend(crate::files::named(&self.kit.args, i)?);
+        }
+        Ok(pictures)
+    }
+
+    fn steer(&mut self, turn: &TurnId, mut input: TurnInput) {
         let decline = |attempt| {
             Kit::emit(&AdapterEvent::Steered {
                 attempt,
                 ack: SteerAck::Declined,
             });
         };
+        // A steer is text: a file it cannot name waits for a turn, which takes it.
+        let pictures = self.name_files(std::slice::from_mut(&mut input));
+        let text = self.plain(render::steer(&input));
         let ok = self.caps.steer
+            && input.attachments.is_empty()
             && self
                 .turn
                 .as_ref()
-                .is_some_and(|a| &a.id == turn && a.committed);
+                .is_some_and(|a| &a.id == turn && a.committed)
+            && pictures.is_ok_and(|p| self.b.show(&text, p, true).is_ok());
         if !ok {
             decline(input.attempt);
             return;
         }
         self.new_input();
-        let text = self.plain(render::steer(&input));
         let anchor = self.b.anchor(&mut self.kit);
         let anchor_id = anchor.and_then(|_| self.b.anchor_id(&mut self.kit));
         if let Some(t) = self.journal.turn(turn) {

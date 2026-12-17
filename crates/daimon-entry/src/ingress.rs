@@ -20,6 +20,7 @@ use daimon_engine_flag::{ConversationKey, Engine, EntryPoint, IngressKind, Journ
 use serde_json::Value;
 
 use crate::door::SessionRequest;
+use crate::media::{self, Brought, Media};
 use crate::{Config, Flag, call, human, ledger, now};
 
 /// What one journal item asks of the core.
@@ -27,6 +28,10 @@ use crate::{Config, Flag, call, human, ledger, now};
 pub(crate) enum Item {
     /// An original (human or attributed), received under its dedup key.
     Original(Box<Incoming>),
+    /// A message that brings a file: received once the file is read.
+    Media(Box<Incoming>, Brought),
+    /// The same, read: what is left of the message, and what its human is told.
+    Read(Box<Option<Incoming>>, Option<String>),
     /// A request of an old-engine conversation (`receive_request`).
     Request(Box<SessionRequest>),
     /// A conversation control (`stop`, `resume`), applied once.
@@ -59,6 +64,7 @@ fn unavailable(command: &str) -> Item {
 /// The loop: unapplied items first (a crash after the reservation), then
 /// new ones; the ledger's work after each pass.
 pub(crate) fn run(handle: &HostHandle, config: &Config, flag: &Flag) {
+    let mut media = Media::new(handle, config);
     loop {
         // Only this conversation's items: another conversation owned by the
         // new engine belongs to its own entry.
@@ -73,13 +79,51 @@ pub(crate) fn run(handle: &HostHandle, config: &Config, flag: &Flag) {
             std::thread::sleep(Duration::from_millis(500));
             continue;
         };
+        media.sweep(&items);
         let mut waiting: BTreeSet<String> = BTreeSet::new();
-        for e in &items {
+        let mut asked: Vec<Item> = items.iter().map(|e| item(config, e)).collect();
+        for (n, e) in items.iter().enumerate() {
             if waiting.contains(e.conversation.as_str()) {
                 continue;
             }
-            if apply(handle, config, flag, e) {
-                let _ = flag.with(|s| s.ack(Engine::New, e.seq));
+            let mut what = std::mem::replace(&mut asked[n], Item::Refused(String::new()));
+            if let Item::Media(message, brought) = what {
+                let conv = ConversationId::new(&config.conversation.id);
+                let key = item_key(e);
+                let now = call(handle, move |core, _| {
+                    core.applied(&key).map(|done| (done, core.stopped(&conv)))
+                });
+                // A Stop never waits for the file of an earlier message, and
+                // nothing is read while the conversation is stopped.
+                let stop = asked[n..].contains(&Item::Control("stop".into()));
+                let got = match now {
+                    Some(Ok((true, _))) => {
+                        settle(flag, &media, e.seq);
+                        continue;
+                    }
+                    Some(Ok((_, stopped))) if stop || (stopped && media.reads(e.seq)) => {
+                        Some(media.stopped(e.seq))
+                    }
+                    Some(Ok((_, true))) => {
+                        // A Resume after it does not wait for it either.
+                        let resume = Item::Control("resume".into());
+                        if let Some(i) = asked.iter().skip(n).position(|i| *i == resume) {
+                            apply(handle, config, flag, &items[n + i], resume);
+                        }
+                        None
+                    }
+                    Some(Ok((_, false))) => media.take(e.seq, &brought),
+                    _ => None,
+                };
+                let Some(got) = got else {
+                    waiting.insert(e.conversation.as_str().to_string());
+                    continue;
+                };
+                let (message, told) = media::finish(*message, &brought, got);
+                what = Item::Read(Box::new(message), told);
+            }
+            if apply(handle, config, flag, e, what) {
+                settle(flag, &media, e.seq);
             } else {
                 waiting.insert(e.conversation.as_str().to_string());
             }
@@ -87,6 +131,19 @@ pub(crate) fn run(handle: &HostHandle, config: &Config, flag: &Flag) {
         ledger::pass(handle, config, flag);
         std::thread::sleep(Duration::from_millis(100));
     }
+}
+
+/// Marks an applied item as done in the journal. Until it is, the receipt of its
+/// file stays.
+fn settle(flag: &Flag, media: &Media, seq: u64) {
+    if let Some(Ok(())) = flag.with(|s| s.ack(Engine::New, seq)) {
+        media.settled(seq);
+    }
+}
+
+/// The key under which an item is applied once.
+fn item_key(e: &JournalEntry) -> String {
+    format!("journal:{}", e.seq)
 }
 
 /// One pass's items in journal order: those reserved by an earlier pass and
@@ -147,10 +204,10 @@ pub(crate) fn settled(seq: u64, result: Option<Result<(), CoreError>>) -> bool {
 }
 
 /// Applies one item; true when it is settled (done, or refused for good).
-fn apply(handle: &HostHandle, config: &Config, flag: &Flag, e: &JournalEntry) -> bool {
-    let key = format!("journal:{}", e.seq);
+fn apply(handle: &HostHandle, config: &Config, flag: &Flag, e: &JournalEntry, what: Item) -> bool {
+    let key = item_key(e);
     let conv = ConversationId::new(&config.conversation.id);
-    let result = match item(config, e) {
+    let result = match what {
         Item::Unavailable(text) => {
             let address = home(config, e);
             call(handle, move |core, now| {
@@ -158,6 +215,19 @@ fn apply(handle: &HostHandle, config: &Config, flag: &Flag, e: &JournalEntry) ->
                     .map(|_| ())
             })
         }
+        Item::Read(message, told) => {
+            let address = home(config, e);
+            call(handle, move |core, now| {
+                core.apply_once(now, &key, |core, now| {
+                    if let Some(told) = told {
+                        core.notify(now, address, told)?;
+                    }
+                    message.map_or(Ok(()), |m| core.receive(now, m).map(|_| ()))
+                })
+                .map(|_| ())
+            })
+        }
+        Item::Media(..) => return false,
         Item::RefusedRequest { obligation } => {
             return ledger::refuse_request(flag, &obligation, &e.payload);
         }
@@ -388,6 +458,12 @@ fn recognized(u: &Value) -> Recognized {
     Recognized::Nothing
 }
 
+/// Whether an update is a person's picture or sound of an album.
+fn album(u: &Value) -> bool {
+    let m = &u["message"];
+    m["media_group_id"].is_string() && m["from"]["is_bot"] != true && media::brought(m).is_some()
+}
+
 /// A Telegram update journaled by the old engine for this conversation.
 fn telegram(config: &Config, u: &Value, control: bool) -> Item {
     let m = if u["message"].is_object() {
@@ -419,8 +495,9 @@ fn telegram(config: &Config, u: &Value, control: bool) -> Item {
             };
         }
         Recognized::StopPhrase => return Item::Control("stop".into()),
-        // A control the old engine did not name: no state change.
-        Recognized::Nothing if control => return unavailable("This control"),
+        // A control the old engine did not name: no state change. It journals
+        // the members of an album as controls too (#1554).
+        Recognized::Nothing if control && !album(u) => return unavailable("This control"),
         Recognized::Nothing => {}
     }
     let author = m["from"]["id"].as_i64().map_or_else(
@@ -429,35 +506,12 @@ fn telegram(config: &Config, u: &Value, control: bool) -> Item {
             id: HumanId::new(id.to_string()),
         },
     );
-    let media = [
-        "voice",
-        "audio",
-        "photo",
-        "video",
-        "document",
-        "sticker",
-        "video_note",
-    ]
-    .into_iter()
-    .find(|k| match &m[*k] {
-        Value::Null => false,
-        Value::Array(a) => !a.is_empty(),
-        Value::Object(o) => !o.is_empty(),
-        _ => true,
-    });
-    // Media are not read by this entry yet (#1554): the human gets an answer
-    // saying so instead of silence, and the caption is kept.
-    let text = match media {
-        Some(kind) => format!(
-            "[Telegram {kind}: this entry does not read media yet (#1554); only the caption reached the conversation.]\n{text}"
-        ),
-        None => text.to_string(),
-    };
-    if text.trim().is_empty() {
+    let brought = media::brought(m);
+    if brought.is_none() && text.trim().is_empty() {
         return Item::Refused("a Telegram update with no content".into());
     }
     let kind = match m["reply_to_message"]["text"].as_str() {
-        Some(quoted) if media.is_none() => InputKind::QuotedReply {
+        Some(quoted) if brought.is_none() => InputKind::QuotedReply {
             quoted: quoted.into(),
         },
         _ => InputKind::Text,
@@ -466,14 +520,25 @@ fn telegram(config: &Config, u: &Value, control: bool) -> Item {
         config,
         author,
         Surface::Telegram,
-        &text,
+        text,
         m["message_id"].as_i64(),
         format!("tg:{update}"),
     );
     incoming.kind = kind;
     // The surface's envelope (crosscheck 7f, #1580), as the test entry keeps it.
     incoming.envelope = Some(daimon_core::model::SurfaceEnvelope::telegram(u));
-    Item::Original(Box::new(incoming))
+    match brought {
+        // As the old engine: only what the paired human sends is fetched.
+        Some(brought)
+            if m["from"]["id"].as_i64().map(|id| id.to_string()) != Some(config.human.clone()) =>
+        {
+            let why = "only what this conversation's human sends is".into();
+            let (message, told) = media::finish(incoming, &brought, media::Got::Nothing(why));
+            Item::Read(Box::new(message), told)
+        }
+        Some(brought) => Item::Media(Box::new(incoming), brought),
+        None => Item::Original(Box::new(incoming)),
+    }
 }
 
 /// An original of the conversation; its answer goes to the Telegram home
@@ -715,7 +780,7 @@ mod tests {
         photo["message"]["photo"] = json!([{"file_id": "p"}]);
         assert!(matches!(
             item(&c, &entry(EntryPoint::Telegram, IngressKind::Human, photo)),
-            Item::Original(_)
+            Item::Media(..)
         ));
         // A control the old engine did not name changes nothing.
         assert!(matches!(
@@ -799,17 +864,50 @@ mod tests {
         assert_eq!(o.text, "plain");
     }
 
-    #[test]
-    fn a_voice_note_is_answered_not_dropped() {
-        let mut u = update("");
+    /// What its human gets and is told of a message with a file.
+    fn read(caption: &str, got: media::Got) -> (Option<Incoming>, Option<String>) {
+        let mut u = raw_update("");
+        u["message"]["text"] = Value::Null;
+        u["message"]["caption"] = json!(caption);
         u["message"]["voice"] = json!({"file_id": "f"});
-        let Item::Original(o) = item(
-            &config(),
-            &entry(EntryPoint::Telegram, IngressKind::Human, u),
-        ) else {
-            panic!("not an original")
+        let e = entry(EntryPoint::Telegram, IngressKind::Human, u);
+        let Item::Media(message, brought) = item(&config(), &e) else {
+            panic!("not a message with a file")
         };
-        assert!(o.text.contains("#1554"));
+        assert_eq!(message.dedup.as_deref(), Some("tg:7"));
+        media::finish(*message, &brought, got)
+    }
+
+    #[test]
+    fn what_was_said_is_the_message_and_is_shown() {
+        let said = || media::Got::Speech("hola".into(), None);
+        let (message, told) = read("", said());
+        let message = message.unwrap_or_else(|| panic!("nothing left"));
+        assert_eq!(
+            (message.text.as_str(), &message.kind),
+            ("hola", &InputKind::VoiceTranscript)
+        );
+        assert_eq!(told.as_deref(), Some("Automatic voice transcript:\nhola"));
+        let (message, _) = read("look", said());
+        assert_eq!(message.map(|m| m.text).as_deref(), Some("look\nhola"));
+    }
+
+    #[test]
+    fn a_file_that_is_not_read_is_told_and_its_caption_kept() {
+        let nothing = || media::Got::Nothing("no one hears".into());
+        let (message, told) = read("", nothing());
+        assert_eq!(message, None);
+        assert_eq!(
+            told.as_deref(),
+            Some("[The voice was not read: no one hears.]")
+        );
+        let (message, told) = read("look", nothing());
+        let text = message.map(|m| m.text).unwrap_or_default();
+        assert!(
+            text.contains("not read: no one hears") && text.ends_with("\nlook"),
+            "{text}"
+        );
+        assert!(told.is_some_and(|t| t.contains("Only its caption")));
     }
 
     /// Review r4, item 1: a message, a bare /stop and a later message are

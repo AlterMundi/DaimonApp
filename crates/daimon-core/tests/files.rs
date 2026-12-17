@@ -5,8 +5,9 @@ mod common;
 #[path = "common/place.rs"]
 mod place;
 
-use common::{Sim, c, caps, human};
-use daimon_core::contract::{AdapterEvent, Capabilities, SteerAck};
+use common::{Sim, c, caps, config, human};
+use daimon_core::Store;
+use daimon_core::contract::{AdapterEvent, Capabilities, Request, SteerAck};
 use daimon_core::events::EventKind;
 use daimon_core::files::{MAX_FILE_BYTES, digest};
 use daimon_core::ids::{HarnessName, HumanId};
@@ -274,6 +275,84 @@ fn a_failed_commit_keeps_no_file() {
     let t = p.s.t();
     p.s.core.on_adapter(t, &p.sid, event()).unwrap();
     assert!(p.kept(&f).is_some());
+}
+
+/// #1554: what a turn brings together is what the harnesses take in one
+/// prompt; the rest waits for the next turn, in order.
+#[test]
+fn a_turn_takes_the_files_that_fit() {
+    let mut p = place();
+    let sid = p.sid.clone();
+    p.s.say("a", "start");
+    let (turn, _) = p.s.start(&sid);
+    let picture = |n: usize, bytes: u64| daimon_core::model::Attachment {
+        name: format!("{n}.png"),
+        media_type: "image/png".into(),
+        bytes,
+        digest: format!("sha256:{n}"),
+    };
+    let mut sent = Vec::new();
+    let sizes = [(5 << 20), 1, 3 << 20, 2 << 20, 1, 1, 1, 1, 1, 1, 1, 1];
+    for (n, bytes) in sizes.into_iter().enumerate() {
+        let t = p.s.t();
+        let incoming = daimon_core::engine::Incoming {
+            conversation: c("a"),
+            author: human(),
+            surface: Surface::Telegram,
+            kind: InputKind::File,
+            text: String::new(),
+            attachments: vec![picture(n, bytes)],
+            return_address: daimon_core::model::ReturnAddress {
+                surface: Surface::Telegram,
+                conversation: "a".into(),
+                message: None,
+            },
+            audience: Audience::Everyone,
+            dedup: None,
+            envelope: None,
+        };
+        sent.push(p.s.core.receive(t, incoming).unwrap().original);
+    }
+    p.s.drain();
+    assert_eq!(p.s.core.attached().len(), sizes.len());
+    let mut turns = Vec::new();
+    let mut turn = turn;
+    for _ in 0..4 {
+        while let Some(Request::Steer { input, .. }) =
+            p.s.take_request(&sid, |r| matches!(r, Request::Steer { .. }))
+        {
+            let (attempt, ack) = (input.attempt, SteerAck::Declined);
+            p.s.event(&sid, AdapterEvent::Steered { attempt, ack });
+        }
+        p.s.complete(&sid, &turn, "ok");
+        let (next, inputs) = p.s.start(&sid);
+        assert_eq!(inputs[0].original, sent[turns.iter().sum::<usize>()]);
+        turns.push(inputs.len());
+        turn = next;
+    }
+    p.s.complete(&sid, &turn, "ok");
+    assert_eq!(turns, [1, 2, 8, 1]);
+    assert!(p.s.core.attached().is_empty());
+}
+
+#[test]
+fn a_harness_takes_the_files_it_declares() {
+    let kinds = |kinds: &[&str]| {
+        let mut caps = caps();
+        caps.attachments = kinds.iter().map(ToString::to_string).collect();
+        let mut s = Sim::with(config(), Store::memory().unwrap(), caps);
+        assert_eq!(
+            s.core.takes(&c("a"), "image/png"),
+            None,
+            "no such conversation"
+        );
+        s.conversation("a", "alpha");
+        ["image/png", "audio/ogg"].map(|t| s.core.takes(&c("a"), t))
+    };
+    assert_eq!(kinds(&[]), [Some(false), Some(false)]);
+    assert_eq!(kinds(&["image/png"]), [Some(true), Some(false)]);
+    assert_eq!(kinds(&["audio/*"]), [Some(false), Some(true)]);
+    assert_eq!(kinds(&["*/*"]), [Some(true), Some(true)]);
 }
 
 #[test]

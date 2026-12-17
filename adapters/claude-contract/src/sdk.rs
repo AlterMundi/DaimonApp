@@ -1,11 +1,13 @@
 //! SDK mode: Claude Code over stream-JSON.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::time::Duration;
 
-use daimon_adapter_kit::{End, Kit, Native, OpenReq, Proc, SteerAnswer, bridge};
-use daimon_core::ids::AttemptId;
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
+use daimon_adapter_kit::{End, Kit, Native, OpenReq, Picture, Proc, SteerAnswer, bridge};
+use daimon_core::ids::{AttemptId, ConversationId};
 use daimon_core::model::{RefusalReason, Spend};
 use serde_json::{Value, json};
 
@@ -35,6 +37,9 @@ pub struct Sdk {
     native: String,
     workspace: PathBuf,
     args: Vec<String>,
+    /// What the MCP servers of each start are made from: the controller's
+    /// command line and the conversation.
+    mcp: Option<(Vec<String>, ConversationId)>,
     pub transcript: Option<String>,
     draft: String,
     limited: bool,
@@ -75,7 +80,13 @@ pub struct Sdk {
     background: bool,
     /// Claude is in a turn, ours or one its background work woke.
     working: bool,
+    /// The pictures of this turn's messages, by the text they go with.
+    pictures: HashMap<String, Vec<Value>>,
 }
+
+/// The most picture bytes one message carries, as in the old engine. Claude
+/// opens any other by the path its text gives.
+const MAX_PICTURE_BYTES: u64 = 4 * 1024 * 1024;
 
 /// How many messages of earlier turns are remembered.
 const PAST: usize = 256;
@@ -118,6 +129,22 @@ impl Sdk {
             );
         }
         extra.extend(self.args.iter().cloned());
+        // Checked again at each start: a grant or a secret may have changed.
+        let (controller, conversation) = self.mcp.as_ref().ok_or("the session is not open")?;
+        let offer = crate::mcp_config(kit, controller, conversation, &self.native)?;
+        let approved = crate::approved(offer.selected());
+        if !approved.is_empty() {
+            extra.extend(["--allowedTools".into(), approved.join(",")]);
+        }
+        let plugins = kit.plugins(&self.native);
+        for directory in &plugins.directories {
+            extra.extend(["--plugin-dir".into(), directory.display().to_string()]);
+        }
+        // Nothing of the seat's or the workspace's settings: no plugin or hook
+        // of theirs. The bridge tells the SDK the same.
+        if !bridged {
+            extra.extend(["--setting-sources".into(), String::new()]);
+        }
         let at = extra
             .iter()
             .position(|a| a == "--session-id" || a == "--resume");
@@ -164,6 +191,8 @@ impl Sdk {
                 v["response"]["error"].as_str().unwrap_or("no reason given")
             ));
         }
+        kit.mcp_applied(&offer);
+        kit.plugins_applied(&plugins);
         self.proc = Some(p);
         self.workspace.clone_from(workspace);
         Ok(())
@@ -177,6 +206,7 @@ impl Sdk {
             .unwrap_or_else(crate::new_id);
         self.native.clone_from(&native);
         self.args = crate::common_args(kit, req, &native, req.started)?;
+        self.mcp = Some((req.mcp.clone(), req.conversation.clone()));
         self.pool = Pool::configured(&mut kit.args, &native)?;
         if self.pool.is_some() {
             // Claude starts with the turn that needs it: a session opens
@@ -298,6 +328,25 @@ impl Sdk {
         self.start(kit, &ws, self.transcript.is_some())
     }
 
+    /// Reads the pictures that go with a message, while they fit.
+    pub fn show(&mut self, text: &str, pictures: &[Picture], steer: bool) -> Result<(), String> {
+        if !steer {
+            self.pictures.clear();
+        }
+        let mut left = MAX_PICTURE_BYTES;
+        let mut blocks = Vec::new();
+        for p in pictures {
+            let Some(data) = p.read(left)? else { continue };
+            left -= data.len() as u64;
+            blocks.push(json!({ "type": "image", "source": { "type": "base64",
+                "media_type": p.media_type, "data": STANDARD.encode(data) } }));
+        }
+        if !blocks.is_empty() {
+            self.pictures.insert(text.into(), blocks);
+        }
+        Ok(())
+    }
+
     pub fn submit(&mut self, _kit: &mut Kit, text: &str) -> Result<(), String> {
         self.interrupting = false;
         self.last.clear();
@@ -373,7 +422,9 @@ impl Sdk {
     /// Writes a user message; its identity.
     fn write(&mut self, text: &str) -> Result<String, String> {
         let id = crate::new_id();
-        let m = json!({ "type": "user", "uuid": id, "message": { "role": "user", "content": [{ "type": "text", "text": text }] },
+        let mut content = vec![json!({ "type": "text", "text": text })];
+        content.extend(self.pictures.get(text).into_iter().flatten().cloned());
+        let m = json!({ "type": "user", "uuid": id, "message": { "role": "user", "content": content },
                         "parent_tool_use_id": null, "session_id": self.native });
         if self.proc.as_mut().is_some_and(|p| p.send(&m)) {
             Ok(id)

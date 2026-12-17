@@ -27,7 +27,67 @@ core (`crates/daimon-core`) for the conversations the engine flag names
 
 What it deliberately does not have: R2/R3 routes, handover holds, a way
 back, direct Telegram polling, a web ingress, drafts and reactions (the
-projection of a running turn), media reading (#1554).
+projection of a running turn), and the reading of video, stickers and files that
+are neither a picture nor sound.
+
+## Pictures and voice of a message (#1554)
+
+Telegram's photos, picture documents, voice and audio are read before their
+message is received; the conversation's later messages wait, in order, and a Stop
+does not: it ends the commands at work, and a download that comes later is let go
+and not kept (the file is then told as not read), and what is sent before Resume is read after it. Only what the
+paired human sends is fetched; from anybody else the caption arrives. The members
+of an album arrive as one message each, with its picture and caption (the old
+engine journals them as controls). The relay's `downloadFile` takes a file id
+and gives the bytes back, so neither the token nor Telegram's path leaves it, and
+only for the file of a message of the paired human (`--human`) that waits in this
+conversation's journal (`--journal`, the flag store), and only to who brings the
+secret both read from one file of mode 0600 (`relay_secret` in the entry's
+configuration, `--secret-file` of the relay): another program of the host gets
+nothing, and what is refused is not looked up at Telegram. Without one of the
+three no file is given. A file is kept once in `DIR/attachments` (0700, files
+0600, named by SHA-256) and goes with its message as an attachment **when the
+harness declares its type**; a day after the last waiting message that carried it,
+it is removed (looked at every hour); one that the receipt of a message names stays
+until the core has that message. A file is at most 20 MiB (Telegram's limit for bots); a turn takes at
+most 8 files and 4 MiB together, or one larger file. What a harness gets:
+
+| Harness | Declares | A picture | Any other declared file |
+|---|---|---|---|
+| Claude, `sdk` and `agent-sdk` | `image/*`, `audio/*` | Image block of the user message (PNG, JPEG, GIF, WebP, up to 4 MiB a message), and its path | Its path |
+| Claude, `console` | The same | Its path: a console takes text only | Its path |
+| Codex | `image/*` | `localImage` of `turn/start` and `turn/steer` (the same four types), and its path | Its path |
+| Antigravity, Muse | PNG, JPEG | In the prompt, up to 4 MiB | None is declared |
+
+The path is in `DIR/attachments`, in the text of the message, as in the old engine;
+there a picture has a copy with its ending, by which Claude's tools know it, made
+anew from the checked file for each message.
+With Claude and Codex such a message is also steered into a running turn, with
+its picture. With the others it waits for the next turn.
+
+Only a voice message is written down, as in the old engine and by the same command.
+`audio` messages and sound sent as documents are files like another, whatever
+their length: the command may be paid by use. `voice` in
+the entry's configuration takes two values of `[voice]` in the old engine's (or of
+the profile it selects there by default):
+
+```json
+"voice": {"transcription_command": ["/path/to/the/command", "ITS", "ARGUMENTS"], "timeout_seconds": 60}
+```
+
+`ffmpeg` decodes the clip first (found in the entry's `PATH`); silence and clips
+over two minutes are not sent. The command gets the file's path last and answers
+`{"text": ...}`. Both commands end with the entry, however it ends, with all they
+started in their process group. It runs once: a failure, an entry that stopped meanwhile, or a
+receipt (`DIR/media`) that cannot be read, is told and not asked again. The person sees "Automatic voice transcript", the
+conversation gets the words (`voice_transcript`), and the sound itself too only
+where the harness declares it, which is Claude. A clip over two minutes goes to
+Claude as a file (#1538); elsewhere it is told as not read. Without `voice` every
+shorter clip is. Unlike in the old engine, a caption may come with a clip.
+
+What is not read is told with its reason, and the caption still arrives.
+Photos sent as an album are separate messages. Journey
+`tests/core_journeys/j_files_in.py`.
 
 ## One writer
 
@@ -47,7 +107,7 @@ written right after the topic is created and before any human message
 
 | Journal item (from the old engine) | Becomes |
 |---|---|
-| Telegram update in the home thread | Human original `tg:UPDATE`, author the Telegram user, answered in the thread replying to the message; media are answered with a note (#1554) instead of dropped |
+| Telegram update in the home thread | Human original `tg:UPDATE`, author the Telegram user, answered in the thread replying to the message; a picture or sound comes with its message or is told as not read (below, #1554) |
 | Exactly `/stop` (or `/interrupt`), `/resume`, as the old engine recognized them (`x_control` in the journaled update: its `normalize_command` result, case and spaces normalized, or `stop_phrase` for a stop typed inside a message) | The conversation's stop (ledger withdrawals first, review r11) or resume, applied once by the journal key |
 | Any other command or subcommand (`/status`, `/stop status`, `/stop release`), a control the old engine did not name, a web control | A notice at the home, once: "... is not available in this conversation yet ... keeps serving". No state change |
 | A Telegram update without `x_control` (a caption "/resume", any command-looking text) | An ordinary message. State changes only on an operation the old engine recognized; there is no fallback parse (switch-on requires a Gateway with this PR) |
@@ -221,9 +281,12 @@ every command line hold only paths. A reference is a file and not the name of a
 variable: the adapter's own environment is empty, and the harness's is readable
 by the model's tools.
 
-A malformed list refuses the start. Afterwards the servers are checked at each
-native start; one whose program, secret or custody is missing, or whose name
-the harness already uses, is left out and the conversation goes on. Reasons name
+A malformed list refuses the start. Afterwards the list is read again at each
+native start: a server or a tool taken out of it is not given any more, and
+while the list cannot be read none of its servers is. One whose program, secret
+or custody is missing, whose name the harness already uses, or which does
+not fit with the ones before it (64 KiB for all, as given to the harness) is
+left out and the conversation goes on. Reasons name
 fields and positions, never a configured value. `GET /v1/health` gives in
 `mcp_servers` what the running harness was started with (the adapter writes it
 to `mcp-servers.json` in its state directory): `configured`, `left_out` with
@@ -254,7 +317,8 @@ called as `mcp_SERVER_TOOL` or through `call_mcp_tool`.
 The options of this profile: `model` and `effort` (selected in every native
 session and read back; a change is a new start of the adapter), and
 `attachments`, a directory where each original is named by its SHA-256, from
-which the images of a message are read (nothing fills it yet, #1554).
+which the images of a message are read; the entry fills it and names it in the
+adapter's command line (#1554).
 
 **Muse** (#1631) refuses servers given per session, so each listed server is a
 setting of its process (`muse serve -c mcpServers.NAME={...}`), and Muse starts
@@ -306,13 +370,57 @@ subscription account (`account/read`): with an API key it is refused before work
 `--native` must be a fixed release of Muse, not its launcher, which updates
 itself.
 
-**Only Codex, Antigravity and Muse take a list today.** A profile whose harness is not proven to
+**Claude**, profiles `agent-sdk` and `sdk`, always runs with
+`--strict-mcp-config`, list or none: it starts the servers it is given and no
+other. Checked on 2.1.346: without it Claude starts the servers of the user,
+of the project, of the project's local settings, of a plugin, of an agent's
+file and the account's claude.ai connectors; with it, none of them, also on a
+seat of the pool that has plugins and connectors. A plugin's skills stay. The
+configuration is written and the servers are checked at each start of Claude:
+the first turn on a seat, a resume, a workspace change and a move to another
+seat. With an account pool Claude starts with the first turn, so the report is
+there from then on. The owner's selection approves each given
+server whole (`--allowedTools`), which has no other tools than the listed ones.
+This matters where the option `permission-mode` is not its
+default, `bypassPermissions`; the controller's own tools are not approved by it.
+Claude loads the tools of its servers on demand (`ToolSearch`).
+
+**Claude's plugins and settings.** The same two profiles read no settings of the
+seat, the user or the workspace (`--setting-sources` empty), so no plugin and no
+hook of theirs loads. The seats of our pool bring `pyright-lsp`,
+`rust-analyzer-lsp` and `claude-for-nonprofits`. What Claude Code itself
+carries stays: its `cc-plugin-…` plugins and its own skills. The owner gives
+plugins with `adapter.plugins` in the entry's configuration, a list of absolute
+directories (`--plugin-dir DIRECTORY` of the adapter, once for each):
+
+```json
+"plugins": ["/home/daimon/.agents/skills"]
+```
+
+A directory with a `.claude-plugin` is a plugin. Any other is a catalog of
+skills, and Claude gets it as the old engine gives it: as the plugin
+`compaii-shared`, made in the adapter's state directory of links to the skills,
+so it follows the catalog. At each start of Claude the directory must be the
+user's own and writable by nobody else, and so must everything below it (the
+user's own group may write there, as in the old engine), and no link may lead
+out of it. A skill of a catalog may itself be a link to where it is kept: then
+the same holds for that directory. A plugin that does not pass is left out, and of a catalog only the
+skill that does not; the conversation goes on, and `plugins` in
+`GET /v1/health` gives the state and the reason (`plugins.json` in the state
+directory). A relative path, or a profile that takes no plugins, refuses the
+start.
+
+A plugin may hold skills, commands, agents and plain files. One that has hooks
+or anything else that runs on its own (monitors, language servers, an unknown
+part or manifest field) is left out: the plugin the old engine gives Claude has
+none. The hooks a skill names in its own header run while the skill is in
+use, as in the old engine. The MCP servers of a plugin do not start
+(`--strict-mcp-config`).
+
+**The other profiles take no list.** A profile whose harness is not proven to
 start only the listed servers refuses to start with one, even an empty one:
 
-- Claude's `console` and `sdk`. The Agent SDK profile (#1674) is the one meant
-  to take it: `Backend::takes_mcp_servers` answers true for that profile, and
-  its MCP configuration is built from `Kit::mcp_servers`, reported with
-  `Kit::mcp_applied`.
+- Claude's `console`, where a person at the terminal can change its servers.
 - `qwen` and `minimax`, which the rewrite does not keep.
 - `goose`, which is pending for the next stage (#1632, do not start before
   Nicolás launches it); it needs the same proof with its real program.
@@ -453,4 +561,4 @@ Results in the receipt `rewrite-entry-20261213.md`.
    the portable route has no durable obligation → instruction → turn link
    yet (item 5).
 3. P2: drafts, reactions; media are answered with a note
-   and not read (#1554).
+   and not read (later: read, #1554).
