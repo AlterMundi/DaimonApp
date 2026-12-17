@@ -430,10 +430,8 @@ async fn create_selected(
     }
     // Matrix members are selected live, through matrix_request only; a bare
     // label shared with a local topic is refused there in favour of its address.
-    if cfg.targets.len() >= crate::interaction::MAX_LOCAL_TARGETS
-        || !cfg.resolve(&args.name).is_empty()
-    {
-        return Err(PreflightRejection("destination_unavailable", "The title already selects a destination or destination capacity is full. Inspect candidates; do not create a duplicate.").into());
+    if !cfg.resolve(&args.name).is_empty() {
+        return Err(PreflightRejection("destination_unavailable", "The title already selects a destination. Inspect candidates; do not create a duplicate.").into());
     }
     args.input_ref.validate()?;
     let channel = format!("telegram:{}", shared.bot_id);
@@ -547,14 +545,6 @@ async fn create_selected(
         &args.name,
         &args.reason,
         &context,
-        crate::interaction::MAX_LOCAL_TARGETS
-            - shared
-                .config
-                .interaction
-                .as_ref()
-                .context("Missing profile")?
-                .targets
-                .len(),
         closed,
     )?;
     if !fresh {

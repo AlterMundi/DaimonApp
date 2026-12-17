@@ -458,7 +458,6 @@ impl Store {
         name: &str,
         reason: &str,
         context: &Value,
-        capacity: usize,
         closed: &tokio_util::sync::CancellationToken,
     ) -> Result<(Value, bool)> {
         let update = update.into();
@@ -591,10 +590,6 @@ impl Store {
             return Err(anyhow!(
                 "A retained creation already reserves this title; inspect it instead of duplicating it"
             ));
-        }
-        let reserved:i64=tx.query_row("SELECT count(*) FROM interaction_creations WHERE human_id=?1 AND entry_chat=?2 AND entry_topic=?3 AND json_extract(doc,'$.kind') IS NOT 'telegram_topic'",params![human,key.chat_id,key.thread_id],|r|r.get(0))?;
-        if reserved >= capacity as i64 {
-            return Err(anyhow!("Creation capacity is already reserved"));
         }
         tx.execute("INSERT INTO interaction_creations(id,human_id,entry_chat,entry_topic,input_update,phase,doc,instance_id) VALUES(?1,?2,?3,?4,?5,'prepared',?6,?7)",params![id,human,key.chat_id,key.thread_id,update,doc.to_string(),self.instance_id])?;
         if closed.is_cancelled() {
@@ -1719,7 +1714,6 @@ mod tests {
                 "Gamma",
                 "Distinct task",
                 &json!({"sources":[]}),
-                2,
                 &tokio_util::sync::CancellationToken::new(),
             )
             .unwrap();
@@ -1743,7 +1737,6 @@ mod tests {
                 "Gamma",
                 "Distinct task",
                 &json!({"sources":[],"independent_workspace":"/alternate/workspace"}),
-                2,
                 &tokio_util::sync::CancellationToken::new(),
             )
             .unwrap();
@@ -2164,25 +2157,17 @@ mod tests {
                 .resolve("t2")
                 .is_empty()
         );
-        // A sixty-fifth owned conversation must not take down the whole entry.
-        // One entry + 127 destinations matches the existing web reader ceiling.
-        for topic in 100..223 {
+        // No number of owned conversations takes down the whole entry.
+        for topic in 100..400 {
             let key = SessionKey::new(100, Some(topic));
             store.ensure_session(key, 100, &defaults).unwrap();
             store
                 .set_session_codex_thread(key, &format!("native-{topic}"))
                 .unwrap();
-            if topic == 160 {
-                assert_eq!(store.interaction_profile(&cfg).unwrap().targets.len(), 65);
-            }
         }
-        assert_eq!(store.interaction_profile(&cfg).unwrap().targets.len(), 127);
-        let extra = SessionKey::new(100, Some(223));
-        store.ensure_session(extra, 100, &defaults).unwrap();
-        store
-            .set_session_codex_thread(extra, "native-over-capacity")
-            .unwrap();
-        assert!(store.interaction_profile(&cfg).is_err());
+        let many = store.interaction_profile(&cfg).unwrap();
+        assert_eq!(many.targets.len(), 304);
+        assert_eq!(many.resolve("t399"), vec![SessionKey::new(100, Some(399))]);
         store
             .conn
             .lock()
@@ -2235,7 +2220,6 @@ mod tests {
                 "Gamma",
                 "This is a distinct task",
                 &json!({"sources":[]}),
-                2,
                 token,
             )
         };
@@ -2408,7 +2392,6 @@ mod tests {
                 "Identidad",
                 "Distinct remaining identity clause; existing routed work stays put",
                 &json!({"sources":[]}),
-                2,
                 &token,
             )
         };
@@ -2536,7 +2519,6 @@ mod tests {
                 "Gamma",
                 "This is a distinct task",
                 &json!({"sources":[]}),
-                2,
                 token,
             )
         };

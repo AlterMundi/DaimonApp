@@ -1740,7 +1740,6 @@ mod tests {
                 "Created work",
                 "Distinct authorized task",
                 &json!({}),
-                16,
                 &CancellationToken::new(),
             )
             .unwrap();
