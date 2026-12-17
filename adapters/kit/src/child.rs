@@ -33,14 +33,15 @@ const END: Duration = Duration::from_secs(10);
 
 /// Supervisors whose tree did not end in time (a tool this user may not
 /// kill, for example). They keep at it; no other tree starts meanwhile.
-static LEFT: Mutex<Vec<Pid>> = Mutex::new(Vec::new());
+/// None: what may have come to this process from one that was killed.
+static LEFT: Mutex<Vec<Option<Pid>>> = Mutex::new(Vec::new());
 
 /// One pass over what is below `root`. What starts or changes parent
-/// meanwhile is there in the next pass: it stays below the subreaper.
-fn kill_below(root: Pid) -> Vec<u32> {
-    let root = u32::try_from(root.as_raw_nonzero().get()).ok();
-    let root = root.and_then(ProcessId::of);
-    root.map_or_else(Vec::new, |p| p.kill_below())
+/// meanwhile is there in the next pass: it stays below the subreaper. An
+/// error says that there may be more.
+fn kill_below(root: Pid) -> std::io::Result<Vec<u32>> {
+    let root = u32::try_from(root.as_raw_nonzero().get()).map_err(std::io::Error::other)?;
+    ProcessId::of(root)?.map_or_else(|| Ok(Vec::new()), |p| p.kill_below())
 }
 
 /// True while this child runs. It is not reaped: its number stays its own.
@@ -103,7 +104,7 @@ pub fn supervise(command: &[String]) -> i32 {
     let started = Instant::now();
     let mut pause = Duration::from_millis(2);
     loop {
-        kill_below(rustix::process::getpid());
+        let _ = kill_below(rustix::process::getpid());
         loop {
             match rustix::process::wait(WaitOptions::NOHANG) {
                 Ok(Some(_)) => {}
@@ -130,7 +131,7 @@ fn end_tree(supervisor: Pid) -> bool {
         if Instant::now() > deadline {
             return false;
         }
-        kill_below(supervisor);
+        let _ = kill_below(supervisor);
         std::thread::sleep(Duration::from_millis(5));
     }
     true
@@ -138,17 +139,23 @@ fn end_tree(supervisor: Pid) -> bool {
 
 /// Ends what a supervisor that was itself killed left: it came to this
 /// process, the subreaper above it. One harness runs at a time, and nothing
-/// else is started while it does.
-fn end_adopted() {
-    let deadline = Instant::now() + END;
-    while Instant::now() < deadline {
+/// else is started while it does. True once nothing is seen to be left.
+fn end_adopted(within: Duration) -> bool {
+    let deadline = Instant::now() + within;
+    loop {
         let found = kill_below(rustix::process::getpid());
-        if found.is_empty() {
-            return;
+        if found.as_ref().is_ok_and(Vec::is_empty) {
+            return true;
         }
-        let numbers = found.into_iter().filter_map(|p| i32::try_from(p).ok());
+        let numbers = found
+            .into_iter()
+            .flatten()
+            .filter_map(|p| i32::try_from(p).ok());
         for pid in numbers.filter_map(Pid::from_raw) {
             let _ = rustix::process::waitpid(Some(pid), WaitOptions::NOHANG);
+        }
+        if Instant::now() >= deadline {
+            return false;
         }
         std::thread::sleep(Duration::from_millis(5));
     }
@@ -177,7 +184,7 @@ impl Proc {
             .map_or_else(|_| Stdio::null(), Stdio::from);
         let mut command = if tree {
             let mut left = LEFT.lock().unwrap_or_else(PoisonError::into_inner);
-            left.retain(|pid| runs(*pid));
+            left.retain(|pid| pid.map_or_else(|| !end_adopted(Duration::ZERO), runs));
             if !left.is_empty() {
                 return Err(std::io::Error::other(
                     "a process of the harness before it has not ended",
@@ -273,9 +280,10 @@ impl Proc {
             if !end_tree(pid) {
                 eprintln!("the harness left a process that does not end");
                 let mut left = LEFT.lock().unwrap_or_else(PoisonError::into_inner);
-                left.push(pid);
-            } else if !self.child.wait().is_ok_and(|s| s.success()) {
-                end_adopted();
+                left.push(Some(pid));
+            } else if !self.child.wait().is_ok_and(|s| s.success()) && !end_adopted(END) {
+                let mut left = LEFT.lock().unwrap_or_else(PoisonError::into_inner);
+                left.push(None);
             }
             return;
         }

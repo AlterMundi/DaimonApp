@@ -109,7 +109,8 @@ impl<B: Backend> Driver<B> {
                 Ok(()) => {}
                 Err(TryLockError::WouldBlock) => {
                     let owner = Record::read(&path);
-                    let left = Journal::load(&Journal::path(&state, native)).and_then(|j| j.busy);
+                    let left = Journal::load(&Journal::path(&state, native)).ok().flatten();
+                    let left = left.and_then(|j| j.busy);
                     if awaited.is_none() && (left.is_some() || unsaved) {
                         // Nobody waits for the turn it runs, or ran.
                         stop.get_or_insert_with(Instant::now);
@@ -161,7 +162,7 @@ impl<B: Backend> Driver<B> {
                 _file: file,
                 path,
                 record: Record {
-                    worker: ProcessId::of(std::process::id()),
+                    worker: ProcessId::of(std::process::id())?,
                     ..Record::default()
                 },
                 stale: true,
@@ -188,9 +189,11 @@ impl<B: Backend> Driver<B> {
         let Some(lock) = self.lock.as_mut().filter(|l| new || l.stale) else {
             return Ok(());
         };
-        let started = self.kit.started.drain(..).filter_map(ProcessId::of);
+        let started = self.kit.started.iter().map(|pid| ProcessId::of(*pid));
+        let started = started.collect::<std::io::Result<Vec<_>>>()?;
+        self.kit.started.clear();
         lock.record.natives.retain(ProcessId::runs);
-        lock.record.natives.extend(started);
+        lock.record.natives.extend(started.into_iter().flatten());
         lock.write()
     }
 
@@ -260,7 +263,10 @@ impl<B: Backend> Driver<B> {
         eprintln!("the turn did not stop in time, or could not be written: ending the harness");
         if let Some(lock) = &self.lock {
             for p in &lock.record.natives {
-                let _ = p.terminate(END);
+                // Without its root nobody would find the rest of a harness.
+                while !p.terminate(END) {
+                    eprintln!("the harness does not end");
+                }
             }
         }
         self.b.kill(&mut self.kit);

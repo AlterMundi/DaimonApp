@@ -162,6 +162,11 @@ cannot act out.
    ends the supervisor and all below it. The bridge proves a Stop, or ends
    Claude, within 3 s, before the worker's own 4 s.
 
+   What may have been given is no proof of a native session: the journal's
+   `given` only stops a replay. Claude resumes its session where the harness
+   answered a turn of it or Claude Code has a record of it, and begins it
+   otherwise; one that took a turn and has no record is refused, not replaced.
+
    **A console is never taken over** (#1667). Its tmux server outlives a worker
    that is killed. A new worker ends that console, sees its whole process tree
    gone, and starts another on the same native session before it accepts

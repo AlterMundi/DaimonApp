@@ -768,7 +768,10 @@ keep their own words.
 *"Stopped" follows an observed end, never a request*: it is said once no turn is
 live, no attempt is unanswered, no worker was told to end and is still there, and
 a new one opened after a turn that was lost (`uncertain`), because it opens only
-when what ran before is gone. If a worker's end takes longer than
+when what ran before is gone. A worker ended with all it had started only when
+everything below it was seen and has ended: what cannot be looked at is unknown,
+not gone. Until then its own process stays, stopped, to find the rest by, and it
+is tried again. If a worker's end takes longer than
 `interrupt_grace_ms`, the human is told once that it has not stopped yet.
 *An accepted original always has an owner* (#1667, #1665). A turn that its
 worker does not get ready in `prepare_deadline_ms` (3 minutes) is proven unsent:

@@ -82,18 +82,18 @@ pub struct Host {
 /// A worker killed and not yet seen to end.
 struct Killed {
     session: SessionId,
-    child: Child,
-    /// What still ran of it and of all below it.
-    left: Vec<ProcessId>,
+    /// With its input still open: closed, it could leave what it started.
+    worker: Worker,
     /// The core waits for the observed end.
     report: bool,
 }
 
-impl Killed {
-    fn ended(&mut self) -> bool {
-        self.left.retain(ProcessId::runs);
-        self.left.is_empty() && matches!(self.child.try_wait(), Ok(Some(_)))
-    }
+/// Ends a worker with all below it and reaps it. True only when that was seen;
+/// otherwise its process is left to find the rest by.
+fn ended(child: &mut Child, within: Duration) -> bool {
+    // It is not reaped, so its number is its own.
+    ProcessId::of(child.id()).is_ok_and(|p| p.is_none_or(|p| p.terminate(within)))
+        && matches!(child.try_wait(), Ok(Some(_)))
 }
 
 /// A cloneable handle to the host thread.
@@ -287,17 +287,15 @@ impl Host {
         let Some(mut w) = self.workers.remove(session) else {
             return false;
         };
-        let left = ProcessId::of(w.child.id()).map_or_else(Vec::new, |p| p.end(END));
-        let _ = w.child.kill();
+        let ended = ended(&mut w.child, END);
         if self.fail_waits > 0 {
             self.fail_waits -= 1;
-        } else if left.is_empty() && w.child.wait().is_ok() {
+        } else if ended {
             return true;
         }
         self.unreaped.push(Killed {
             session: session.clone(),
-            child: w.child,
-            left,
+            worker: w,
             report,
         });
         false
@@ -333,7 +331,7 @@ impl Host {
                 self.fail_waits -= 1;
                 false
             } else {
-                killed.ended()
+                ended(&mut killed.worker.child, Duration::ZERO)
             };
             if !reaped {
                 self.unreaped.push(killed);
@@ -499,12 +497,8 @@ impl Host {
             self.end(&s);
         }
         for mut killed in std::mem::take(&mut self.unreaped) {
-            let _ = killed.child.kill();
             // One that cannot be killed would keep this process for ever.
-            killed.left.retain(ProcessId::runs);
-            if killed.left.is_empty() {
-                let _ = killed.child.wait();
-            }
+            let _ = ended(&mut killed.worker.child, END);
         }
     }
 }

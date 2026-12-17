@@ -223,7 +223,8 @@ pub struct OpenReq {
     pub mcp: Vec<String>,
     /// This executable (hook helpers run it with `--hook SOCKET EVENT`).
     pub helper: String,
-    /// The native session already holds turns (resume it, do not create it).
+    /// The harness showed that the native session took a turn: its history
+    /// must exist (resume it, do not create it).
     pub started: bool,
     /// For a new session, the id the backend chose in advance (see
     /// [`Backend::new_native_id`]).
@@ -1385,8 +1386,13 @@ impl<B: Backend> Driver<B> {
         }
         let mut left = Vec::new();
         if let Some(n) = &req.native {
-            if let Some(j) = Journal::load(&Journal::path(&state, n)) {
-                self.journal = j;
+            match Journal::load(&Journal::path(&state, n)) {
+                Ok(j) => self.journal = j.unwrap_or_default(),
+                Err(e) => {
+                    return Kit::emit(&AdapterEvent::OpenFailed {
+                        reason: format!("journal: {e}"),
+                    });
+                }
             }
             self.journal.native.clone_from(n);
             match self.b.left(&mut self.kit, &self.journal) {
@@ -1412,7 +1418,7 @@ impl<B: Backend> Driver<B> {
             req.mcp.push("--placeholder".into());
             req.mcp.push(format!("{k}={v}"));
         }
-        req.started = self.journal.turns.iter().any(|t| t.given);
+        req.started = self.journal.taken();
         self.identity.clone_from(&req.identity);
         if self.kit.args.test_faults
             && let Ok(other) = std::fs::read_to_string(state.join("identity-override"))

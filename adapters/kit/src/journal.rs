@@ -153,9 +153,13 @@ impl Journal {
         state_dir.join(format!("adapter-{}.json", safe(native)))
     }
 
-    /// Loads a journal, if any.
-    pub fn load(path: &Path) -> Option<Self> {
-        serde_json::from_slice(&std::fs::read(path).ok()?).ok()
+    /// Loads a journal, if any. One that cannot be read is not one that is
+    /// not there.
+    pub fn load(path: &Path) -> std::io::Result<Option<Self>> {
+        match std::fs::read(path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            body => Ok(serde_json::from_slice(&body?).ok()),
+        }
     }
 
     /// Writes the journal atomically, and returns once it is on the disk: it
@@ -174,6 +178,13 @@ impl Journal {
     /// The turn's record.
     pub fn turn(&mut self, id: &TurnId) -> Option<&mut JTurn> {
         self.turns.iter_mut().find(|t| &t.turn == id)
+    }
+
+    /// The harness showed that it took a turn of this session. What may have
+    /// been given to it shows nothing.
+    pub fn taken(&self) -> bool {
+        let mut attempts = self.turns.iter().flat_map(|t| &t.attempts);
+        attempts.any(|a| a.ack == Some(SteerAck::Incorporated))
     }
 
     /// Adds a turn.

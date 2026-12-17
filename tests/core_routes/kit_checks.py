@@ -190,6 +190,13 @@ K67 A package goes to the turn whose tool gave its job, and to no other, whateve
     told once with its place, also after a worker died.
 K70 If the power goes once the harness has a prompt or a steer, the journal that
     the disk still has says that it may have been given.
+K77 A worker dies after its journal says that the prompt may have been given and
+    before it gives it, in a new session and in a used one, on every route: the
+    turn is told once as open, is never given again, and later ones are served.
+    Claude resumes a session it has a record of, and one whose record was lost
+    is refused, not replaced.
+K78 What a dead worker's harness left running, 18 side by side or 12 deep, has
+    ended before the next worker opens, which itself may open few files.
 K76 The owner's list is read again at each native start: a server or a tool
     taken back is gone, and without a list that can be read nothing of it is
     given. A server too long for a command line is left out, the rest start.
@@ -2808,6 +2815,128 @@ def k70():
                 shutil.rmtree(root, ignore_errors=True)
 
 
+def gap(route, state, ws, native, tid, text):
+    """A worker that dies once its journal says that it may have given the
+    prompt, and before it gives it."""
+    w = Worker(route, str(state), 'h', ['--option', 'die-at-save=3'])
+    w.send(open_req(str(ws), native))
+    native = w.wait('opened', 30)['native_session']
+    for request in turn(tid, text):
+        w.send(request)
+    assert w.p.wait(30) == 9, f'{route}: {w.p.returncode}'
+    subprocess.run(['pkill', '-f', str(state)], check=False)
+    kept = [t for p in state.glob('adapter-*.json') for t in json.loads(p.read_text())['turns'] if t['turn'] == tid]
+    assert [t['given'] for t in kept] == [True], f'{route}: {kept}'
+    return native
+
+
+def k77():
+    """What may have been given says nothing of the native session: the turn is
+    told once and never given again, and later ones are served. A session that
+    had turns and lost them is not replaced."""
+    for route in ROUTES:
+        claude = route.startswith('claude')
+        for case in ('fresh', 'used', *(('recorded', 'lost') if claude else ())):
+            root = pathlib.Path(tempfile.mkdtemp(prefix='kit-k77-'))
+            state, ws, workers, native = root / 'state', root / 'ws', [], None
+            ws.mkdir()
+
+            def worker(recovering=()):
+                w = Worker(route, str(state), 'h', ['--option', 'start-timeout-ms=8000'])
+                workers.append(w)
+                w.send({**open_req(str(ws), native), 'recovering': list(recovering)})
+                seen = []
+                got = w.wait('opened', 20, seen)
+                return w, got, seen
+
+            def seen():
+                return [p.name for p in state.rglob('*') if p.is_file() and not p.name.startswith('adapter-')
+                        and 'In the gap' in p.read_text(errors='replace')]
+            try:
+                if case in ('used', 'lost'):
+                    w, got, _ = worker()
+                    native = got['native_session']
+                    runs(w, 't0')
+                    w.close()
+                native = gap(route, state, ws, native, 't1', 'In the gap')
+                assert not seen(), f'{route}, {case}: {seen()}'
+                records = list(state.glob(f'projects/*/{native}.jsonl'))
+                if case == 'recorded':  # it was given, and nothing came back of it
+                    entry = {'type': 'user', 'uuid': 'u1', 'message': {'role': 'user', 'content': 'Got it'}}
+                    place = state / 'projects' / re.sub(r'[^A-Za-z0-9]', '-', str(ws))
+                    place.mkdir(parents=True, exist_ok=True)
+                    (place / f'{native}.jsonl').write_text(json.dumps(entry) + '\n')
+                for p in records if case == 'lost' else ():
+                    p.unlink()
+                w, got, told = worker(['t1'])
+                if case == 'lost':
+                    assert records and not got and told[-1]['event'] == 'open_failed', f'{route}: replaced: {told}'
+                    continue
+                assert got and got['native_session'] == native, f'{route}, {case}: {told}'
+                assert [(r['given'], r['outcome']) for r in got['recovered']] == [(['a-t1'], None)], f'{route}, {case}: {got}'
+                runs(w, 't2')
+                w.close()
+                w, got, told = worker()
+                assert got and not got['recovered'], f'{route}, {case}: told again: {told}'
+                runs(w, 't3')
+                assert not seen(), f'{route}, {case}: given again: {seen()}'
+            finally:
+                for w in workers:
+                    w.close()
+                subprocess.run(['pkill', '-f', str(root)], check=False)
+                shutil.rmtree(root, ignore_errors=True)
+
+
+def k78():
+    """What a dead worker's harness left, wide and deep, has all ended before
+    the next one opens, also one that can hardly open a file."""
+    for route, wide, deep in [(r, *tree) for r in ('codex', 'claude-console') for tree in ((18, 1), (1, 12))]:
+        root = pathlib.Path(tempfile.mkdtemp(prefix='kit-k78-'))
+        state, ws, workers = root / 'state', root / 'ws', []
+        ws.mkdir()
+        sleeper, native = root / 'sleeper', root / 'native'
+        sleeper.symlink_to('/usr/bin/sleep')
+        native.write_text(f"""#!/bin/sh
+if [ "$1" = level ]; then
+  for i in $(seq {wide}); do {sleeper} 600 & done
+  [ "$2" -gt 1 ] && "$0" level $(($2 - 1)) &
+  exec {sleeper} 600
+fi
+[ "$1" = {route} ] && "$0" level {deep} </dev/null >/dev/null 2>&1 &
+{FIXTURE} "$@"
+[ "$1" = {route} ] && wait
+""")
+        native.chmod(0o755)
+
+        def sleepers():
+            lines = [p.read_bytes() for p in pathlib.Path('/proc').glob('[0-9]*/cmdline') if p.parent.exists()]
+            return sum(line.startswith(str(sleeper).encode()) for line in lines)
+        try:
+            a = Worker(route, str(state), 'h', ['--native', str(native)])
+            workers.append(a)
+            a.send(open_req(str(ws)))
+            session = a.wait('opened', 30)['native_session']
+            runs(a, 't1')
+            end = time.time() + 10
+            while sleepers() < (wide + 1) * deep:
+                assert time.time() < end, 'no tree'
+                time.sleep(0.05)
+            a.p.kill()
+            a.p.wait()
+            b = Worker(route, str(state), 'h', before=lambda: resource.setrlimit(resource.RLIMIT_NOFILE, (16, 4096)))
+            workers.append(b)
+            b.send(open_req(str(ws), session))
+            seen = []
+            got = b.wait('opened', 30, seen)
+            assert got and not sleepers(), f'{route}, {wide} wide, {deep} deep: {sleepers()} left, {seen}'
+            runs(b, 't2')
+        finally:
+            for w in workers:
+                w.close()
+            subprocess.run(['pkill', '-f', str(root)], check=False)
+            shutil.rmtree(root, ignore_errors=True)
+
+
 def k54():
     words = 'I am Kit.\nI keep "quotes" and $(signs) as they are.'
     for route in ('codex', 'claude-sdk', 'claude-console', 'acp-qwen'):
@@ -3348,6 +3477,8 @@ def main():
                      ('K66 Codex is shown the pictures of a message', k66),
                      ('K67 a Muse package goes to the turn whose tool gave it', k67),
                      ('K70 what may have been given is on the disk before it is given', k70),
+                     ('K77 what may have been given is no proof of a native session', k77),
+                     ('K78 nothing a dead worker left runs when the next one opens', k78),
                      ("K72 Claude runs the owner's MCP servers and no other", k72),
                      ("K73 the owner's MCP servers go with Claude to another seat", k73),
                      ("K74 Claude loads the owner's plugins and not the seat's", k74),
