@@ -65,6 +65,16 @@ pub struct Offer {
     report: Vec<Value>,
 }
 
+impl Transport {
+    /// What it takes in an argument, as JSON.
+    fn size(&self) -> usize {
+        match self {
+            Self::Stdio { command, args } => json!([command, args]).to_string().len(),
+            Self::Http { url } => url.len(),
+        }
+    }
+}
+
 impl Offer {
     /// The owner's servers, without the controller.
     pub fn selected(&self) -> &[Server] {
@@ -89,9 +99,16 @@ struct Selected {
     custody: Option<Custody>,
 }
 
-/// The owner's list.
+/// The owner's list, and the file it is read from again at each native start.
 #[derive(Debug, Clone, Default)]
-pub struct Servers(Vec<Selected>);
+pub struct Servers {
+    path: PathBuf,
+    list: Vec<Selected>,
+}
+
+/// What the command lines of the owner's servers may take together. A harness
+/// gets them as one argument, and Linux starts nothing with one of 128 KiB.
+const COMMANDS_MAX: usize = 64 * 1024;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -166,7 +183,9 @@ impl Servers {
     pub fn load(path: &Path) -> Result<Self, String> {
         let bytes =
             private_bytes(path, 1024 * 1024).map_err(|e| format!("MCP server list: {e}"))?;
-        Self::parse(&bytes).map_err(|e| format!("MCP server list: {e}"))
+        let list = Self::parse(&bytes).map_err(|e| format!("MCP server list: {e}"))?;
+        let path = path.to_path_buf();
+        Ok(Self { path, ..list })
     }
 
     fn parse(bytes: &[u8]) -> Result<Self, String> {
@@ -189,7 +208,10 @@ impl Servers {
             names.push(key);
             servers.push(Selected::new(s).map_err(|e| at(&e))?);
         }
-        Ok(Self(servers))
+        Ok(Self {
+            list: servers,
+            ..Self::default()
+        })
     }
 }
 
@@ -343,16 +365,33 @@ impl Kit {
         };
         let home = self.args.env.iter().rev().find(|(k, _)| k == "HOME");
         let home = home.map(|(_, v)| v.as_str());
-        for s in self.args.servers.iter().flat_map(|Servers(list)| list) {
+        // The list as it is now: what it no longer holds is not given, and
+        // without a list that can be read nothing of the owner's is.
+        let (list, unread) = match self.args.servers.as_ref().map(|s| Servers::load(&s.path)) {
+            None => (Vec::new(), None),
+            Some(Ok(now)) => (now.list, None),
+            Some(Err(e)) => {
+                let known = self.args.servers.clone().unwrap_or_default();
+                (known.list, Some(e))
+            }
+        };
+        let mut room = COMMANDS_MAX;
+        for s in &list {
             let name = &s.server.name;
             let chosen = s
                 .harnesses
                 .as_ref()
                 .is_none_or(|h| h.iter().any(|h| h == harness));
-            let ready = if chosen {
-                s.ready(&helper, home, conversation)
-            } else {
-                Ok(None)
+            let ready = match &unread {
+                Some(e) => Err(e.clone()),
+                None if chosen => s.ready(&helper, home, conversation).and_then(|s| {
+                    let size = s.as_ref().map_or(0, |s| s.transport.size());
+                    room = room
+                        .checked_sub(size)
+                        .ok_or("its command line and tools are too long to start a harness with")?;
+                    Ok(s)
+                }),
+                None => Ok(None),
             };
             offer.report.push(match ready {
                 Ok(Some(server)) => {

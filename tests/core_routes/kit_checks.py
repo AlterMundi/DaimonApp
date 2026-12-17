@@ -171,6 +171,9 @@ K69 The owner's plugins reach Claude, a catalog of skills as the old engine's
 K70 The production entry reports the owner's plugins in its health.
 K66 Codex is shown them as its own local images, in a turn and in a steer; one
     of another type by its path (#1554).
+K71 The owner's list is read again at each native start: a server or a tool
+    taken back is gone, and without a list that can be read nothing of it is
+    given. A server too long for a command line is left out, the rest start.
 
 usage: kit_checks.py TARGET_DIR
 """
@@ -725,21 +728,64 @@ def k68():
             w = p.worker(extra=['--mcp-servers', owner_list(p.root, listed(p.root))])
             native = w.opened()
 
-            def given(what):
+            def given(what, more=('good', 'leaky')):
                 used = json.loads((w.state / 'mcp-used.json').read_text())
                 (w.state / 'mcp-used.json').unlink()
-                assert set(used) == {'daimon', 'good', 'plain', 'leaky', 'remote'}, f'{route}, {what}: Claude got {sorted(used)}'
+                assert set(used) == {'daimon', 'plain', 'remote', *more}, f'{route}, {what}: Claude got {sorted(used)}'
                 assert not mark.exists(), f'{route}, {what}: a seat\'s own server started'
-                assert states(w.state)['good'] == 'configured', states(w.state)
+                assert states(w.state).get('good') == ('configured' if more else None), states(w.state)
             texts(w.run('t1', 'First'))
             origin = p.pin(native)
             given('first seat')
             (w.state / 'mcp-servers.json').unlink()
+            # The owner takes two servers back: the next seat does not get them.
+            owner_list(p.root, [{'name': 'plain', 'command': sys.executable, 'args': [MCP_SERVER]},
+                                {'name': 'remote', 'url': 'http://127.0.0.1:9/mcp'}])
             p.limit(origin, 600)
             assert texts(w.run('t2', 'Second [fixture:reply=Served]')) == ['Served'] and p.pin(native) != origin, 'it did not move'
-            given('second seat')
+            given('second seat', ())
         finally:
             p.done()
+
+
+def k71():
+    for route in ('claude-sdk', 'claude-agent-sdk', 'codex'):
+        root = pathlib.Path(tempfile.mkdtemp(prefix='kit-k71-'))
+        state, places, at = root / 'state', [root / 'ws', root / 'other'], 0
+        for place in places:
+            place.mkdir()
+        server = {'command': sys.executable, 'args': [MCP_SERVER]}
+        mine = [p for p in ('permission-mode=default',) if route != 'codex']
+        w = Worker(route, str(state), route, ['--mcp-servers', owner_list(root, [{'name': 'one', **server}, {'name': 'two', **server}]),
+                                              *[x for o in mine for x in ('--option', o)]])
+        try:
+            w.send(open_req(str(places[0])))
+            assert w.wait('opened', 30), f'{route}: did not open'
+
+            def after(change, tid):
+                """The servers of a native start made after the list changed."""
+                nonlocal at
+                change()
+                (state / 'mcp-used.json').unlink(missing_ok=True)
+                at += 1
+                w.send({'op': 'relocate', 'workspace': str(places[at % 2])})
+                assert w.wait('relocated', 20), f'{route}, {tid}: did not move'
+                runs(w, tid)
+                used = json.loads((state / 'mcp-used.json').read_text())
+                return {n: u['tools'] for n, u in used.items() if n != 'daimon' and 'tools' in u}, states(state)
+            runs(w, 't0')
+            got = after(lambda: owner_list(root, [{'name': 'one', **server, 'tools': ['digest']}]), 't1')
+            assert got == ({'one': ['digest']}, {'one': 'configured'}), f'{route}: {got}'
+            many = ['digest', *(f'tool_{i:04d}_' + 'a' * 50 for i in range(1800))]
+            got = after(lambda: owner_list(root, [{'name': 'big', **server, 'tools': many}, {'name': 'two', **server}]), 't2')
+            assert got == ({'two': ['digest', 'other']}, {'big': 'left_out', 'two': 'configured'}), f'{route}: {got}'
+            got = after(lambda: (root / 'mcp-list.json').write_text('{'), 't3')
+            assert got == ({}, {'one': 'left_out', 'two': 'left_out'}), f'{route}: {got}'
+            got = after(lambda: owner_list(root, []), 't4')
+            assert got == ({}, {}), f'{route}: {got}'
+        finally:
+            w.close()
+            shutil.rmtree(root, ignore_errors=True)
 
 
 def owner_plugins(root):
@@ -2609,7 +2655,8 @@ def main():
                      ("K67 Claude runs the owner's MCP servers and no other", k67),
                      ("K68 the owner's MCP servers go with Claude to another seat", k68),
                      ("K69 Claude loads the owner's plugins and not the seat's", k69),
-                     ("K70 the entry reports the owner's plugins", k70)]:
+                     ("K70 the entry reports the owner's plugins", k70),
+                     ("K71 the owner's list is the one of now at each native start", k71)]:
         if not name.startswith(only):
             continue
         try:

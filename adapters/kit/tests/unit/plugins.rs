@@ -59,17 +59,22 @@ fn a_catalog_becomes_the_shared_plugin_without_the_skills_that_fail() {
     put(&catalog.join("alpha/SKILL.md"), "Alpha");
     put(&catalog.join("notes/README.md"), "no skill");
     put(&dir.path().join("elsewhere/SKILL.md"), "Elsewhere");
+    put(&catalog.join("gamma/SKILL.md"), "Gamma");
     mode(&catalog, 0o755);
     symlink("../elsewhere", catalog.join("beta")).expect("link");
+    symlink("../../elsewhere", catalog.join("gamma/more")).expect("link");
     let absent = dir.path().join("absent");
     // Made again at each start, here twice.
     for _ in 0..2 {
         let plugins = select(&[catalog.clone(), absent.clone(), catalog.clone()], &made);
         assert_eq!(plugins.directories, std::slice::from_ref(&made));
-        assert_eq!(names(&made.join("skills")), Ok(vec!["alpha".into()]));
+        assert_eq!(
+            names(&made.join("skills")),
+            Ok(vec!["alpha".into(), "beta".into()])
+        );
         let states: Vec<_> = plugins.report.iter().map(|r| &r["state"]).collect();
         assert_eq!(states, ["configured", "left_out", "left_out"]);
-        assert_eq!(plugins.report[0]["skills_left_out"][0]["name"], "beta");
+        assert_eq!(plugins.report[0]["skills_left_out"][0]["name"], "gamma");
     }
     assert_eq!(
         std::fs::read_to_string(made.join("skills/alpha/SKILL.md")).expect("skill"),

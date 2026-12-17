@@ -408,8 +408,9 @@ class Sdk(Harness):
                 used[name] = {**spec, 'runs': free(f'mcp__{name}')}
                 continue
             listed, digest, other = ask_server(spec, ('tools/list', {}), ('tools/call', {'name': 'digest'}), ('tools/call', {'name': 'other'}))
-            used[name] = {'tools': [t['name'] for t in listed['result']['tools']], 'digest': digest, 'other': other,
-                          'runs': [t for t in ('digest', 'other') if free(f'mcp__{name}', f'mcp__{name}__{t}')]}
+            tools = [t['name'] for t in listed['result']['tools']]
+            used[name] = {'tools': tools, 'digest': digest, 'other': other,
+                          'runs': [t for t in ('digest', 'other') if t in tools and free(f'mcp__{name}', f'mcp__{name}__{t}')]}
         (self.state / 'mcp-used.json').write_text(json.dumps(used))
 
     def emit(self, obj):

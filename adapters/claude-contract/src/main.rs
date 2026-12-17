@@ -124,26 +124,11 @@ pub fn mcp_config(
 }
 
 /// The permission rules for the owner's servers: the selection is the approval
-/// a permission mode other than the default would ask for. The controller's
-/// own tools are not the owner's to approve.
+/// a permission mode other than the default would ask for. One names a whole
+/// server, which has no other tools than the listed ones: the helper it starts
+/// through refuses the rest. The controller's own are not the owner's to approve.
 pub fn approved(servers: &[Server]) -> Vec<String> {
-    let rules = servers.iter().flat_map(|s| {
-        let server = format!("mcp__{}", s.name);
-        if s.tools.is_empty() {
-            return vec![server];
-        }
-        // As Claude names a tool; nothing of a name can end its rule.
-        let plain = |c: char| {
-            if c.is_ascii_alphanumeric() || c == '-' {
-                c
-            } else {
-                '_'
-            }
-        };
-        let named = |t: &String| format!("{server}__{}", t.chars().map(plain).collect::<String>());
-        s.tools.iter().map(named).collect()
-    });
-    rules.collect()
+    servers.iter().map(|s| format!("mcp__{}", s.name)).collect()
 }
 
 /// The arguments shared by both modes.
@@ -412,7 +397,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_the_listed_tools_are_approved() {
+    fn only_the_listed_servers_are_approved() {
         let server = |name: &str, tools: &[&str]| Server {
             name: name.into(),
             transport: Transport::Http { url: String::new() },
@@ -420,16 +405,8 @@ mod tests {
         };
         let servers = [
             server("docs", &[]),
-            server("drive", &["drive_search", "files.read", "x,Bash(*)"]),
+            server("drive", &["drive_search", "x,Bash(*)"]),
         ];
-        assert_eq!(
-            approved(&servers),
-            [
-                "mcp__docs",
-                "mcp__drive__drive_search",
-                "mcp__drive__files_read",
-                "mcp__drive__x_Bash___"
-            ]
-        );
+        assert_eq!(approved(&servers), ["mcp__docs", "mcp__drive"]);
     }
 }

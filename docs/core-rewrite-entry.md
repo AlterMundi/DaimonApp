@@ -269,9 +269,12 @@ every command line hold only paths. A reference is a file and not the name of a
 variable: the adapter's own environment is empty, and the harness's is readable
 by the model's tools.
 
-A malformed list refuses the start. Afterwards the servers are checked at each
-native start; one whose program, secret or custody is missing, or whose name
-the harness already uses, is left out and the conversation goes on. Reasons name
+A malformed list refuses the start. Afterwards the list is read again at each
+native start: a server or a tool taken out of it is not given any more, and
+while the list cannot be read none of its servers is. One whose program, secret
+or custody is missing, whose name the harness already uses, or whose command
+line and tools do not fit (64 KiB for all of them) is left out and the
+conversation goes on. Reasons name
 fields and positions, never a configured value. `GET /v1/health` gives in
 `mcp_servers` what the running harness was started with (the adapter writes it
 to `mcp-servers.json` in its state directory): `configured`, `left_out` with
@@ -358,8 +361,9 @@ seat of the pool that has plugins and connectors. A plugin's skills stay. The
 configuration is written and the servers are checked at each start of Claude:
 the first turn on a seat, a resume, a workspace change and a move to another
 seat. With an account pool Claude starts with the first turn, so the report is
-there from then on. The owner's selection approves the listed tools
-(`--allowedTools`), which matters where the option `permission-mode` is not its
+there from then on. The owner's selection approves each given
+server whole (`--allowedTools`), which has no other tools than the listed ones.
+This matters where the option `permission-mode` is not its
 default, `bypassPermissions`; the controller's own tools are not approved by it.
 Claude loads the tools of its servers on demand (`ToolSearch`).
 
