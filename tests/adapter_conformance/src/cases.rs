@@ -669,6 +669,12 @@ fn lost_steer_ack(a: &AdapterSpec, p: &str, c: &Capabilities) -> Outcome {
             || found == (AttemptState::Unknown, "uncertain", 0, 1),
         "{found:?}"
     );
+    let told = x.obs().deliveries;
+    let mut told = told.iter().filter(|d| d.kind == DeliveryKind::Notice);
+    ensure!(
+        told.all(|d| d.text.contains("Correction while running")),
+        "not told with its text"
+    );
     Ok(())
 }
 

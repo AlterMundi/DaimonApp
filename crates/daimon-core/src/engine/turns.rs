@@ -802,14 +802,22 @@ impl Core {
         let why = past.map_or_else(String::new, |p| {
             format!("Stopped: {}, and it did not confirm the stop. ", p.reason)
         });
-        self.notice(
-            Some(&o.conversation),
-            o.return_address.clone(),
-            vec![o.id.clone()],
-            format!(
-                "{why}The work on this message was cut, and I cannot confirm how far it got. I do not repeat it by myself, and the conversation goes on. Send it again if it is still needed."
-            ),
+        let last = o.attempts.last().and_then(|a| self.state.attempts.get(a));
+        // Others were written after it: which one is meant is not plain.
+        let which = last
+            .filter(|a| a.via == AttemptVia::Steer)
+            .map_or_else(String::new, |_| format!("\n\n{}", o.text));
+        let text = format!(
+            "{why}The work on this message was cut, and I cannot confirm how far it got. I do not repeat it by myself, and the conversation goes on. Send it again if it is still needed.{which}"
         );
+        for piece in surface_texts(o.return_address.surface, &text) {
+            self.notice(
+                Some(&o.conversation),
+                o.return_address.clone(),
+                vec![o.id.clone()],
+                piece,
+            );
+        }
     }
 
     /// An item no human wrote here (a request, a question, a module's) is told

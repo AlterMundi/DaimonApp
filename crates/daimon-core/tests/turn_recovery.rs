@@ -438,9 +438,29 @@ fn a_steer_whose_answer_never_comes_is_told_once() {
         assert!(notices(&s).is_empty(), "the next worker was not asked");
         s.boot(&sid);
         s.advance(60_000);
-        assert_eq!(notices(&s).len(), 1, "{how}");
+        let told = notices(&s);
+        assert_eq!(told.len(), 1, "{how}");
+        assert!(told[0].ends_with("still needed.\n\nAnd this"), "{told:?}");
         assert_eq!(s.outcome_of(&steer), "uncertain");
     }
+}
+
+/// The person can send it again as it was, whatever its length.
+#[test]
+fn a_long_steer_is_told_whole() {
+    let mut s = Sim::new();
+    let sid = s.conversation("c1", "x");
+    s.say("c1", "Work");
+    let (turn, _) = s.start(&sid);
+    let text = "word ".repeat(1_500);
+    s.say("c1", &text);
+    s.complete(&sid, &turn, "Done");
+    s.exit(&sid);
+    s.boot(&sid);
+    let told = notices(&s);
+    assert!(told.len() > 1 && told.iter().all(|t| t.chars().count() <= 4_096));
+    let words = |t: &str| t.matches("word").count();
+    assert_eq!(told.iter().map(|t| words(t)).sum::<usize>(), 1_500);
 }
 
 /// The next worker knows what the last one could not say any more.
