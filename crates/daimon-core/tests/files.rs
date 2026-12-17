@@ -2,160 +2,19 @@
 //! whom they are for, and never lost in silence.
 
 mod common;
+#[path = "common/place.rs"]
+mod place;
 
-use std::path::{Path, PathBuf};
-
-use common::{Sim, c, caps, config, human};
-use daimon_core::contract::{AdapterEvent, Capabilities, Request, SteerAck};
-use daimon_core::engine::NewConversation;
+use common::{Sim, c, caps, human};
+use daimon_core::contract::{AdapterEvent, Capabilities, SteerAck};
+use daimon_core::events::EventKind;
 use daimon_core::files::{MAX_FILE_BYTES, digest};
-use daimon_core::ids::{AttemptId, HarnessName, HumanId, OriginalId, SessionId, TurnId};
+use daimon_core::ids::{HarnessName, HumanId};
 use daimon_core::model::{
-    Audience, Delivery, DeliveryKind, DeliveryState, Embodiment, HoldScope, InputKind,
-    ObligationState, ResolveAction, ResultPart, Surface, TurnFile, TurnResult,
+    Audience, Delivery, DeliveryKind, DeliveryState, InputKind, ObligationState, RefusalReason,
+    ResolveAction, Surface, TurnFile, TurnResult,
 };
-use daimon_core::{CoreConfig, Store};
-
-struct Place {
-    dir: tempfile::TempDir,
-    s: Sim,
-    sid: SessionId,
-}
-
-fn settings(dir: &Path) -> CoreConfig {
-    let mut config = config();
-    config.adapter.outputs = Some(dir.join("outputs").display().to_string());
-    config
-}
-
-/// A conversation whose workspace is a real directory.
-fn place() -> Place {
-    place_with(caps())
-}
-
-fn place_with(caps: Capabilities) -> Place {
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::create_dir(dir.path().join("ws")).unwrap();
-    let store = Store::open(&dir.path().join("core.sqlite")).unwrap();
-    let mut s = Sim::with(settings(dir.path()), store, caps);
-    let t = s.t();
-    let new = NewConversation {
-        id: c("a"),
-        owner: "test".into(),
-        participants: vec![HumanId::new("100")],
-        workspace: dir.path().join("ws").display().to_string(),
-        embodiment: Embodiment {
-            being: "b".into(),
-            embodiment: "e".into(),
-        },
-        arbiter: false,
-    };
-    s.core.create_conversation(t, new).unwrap();
-    let t = s.t();
-    let sid = s
-        .core
-        .select_harness(t, &c("a"), HarnessName::new("h"), human(), None)
-        .unwrap();
-    s.drain();
-    s.boot(&sid);
-    Place { dir, s, sid }
-}
-
-fn file_at(path: &Path, body: &[u8]) -> TurnFile {
-    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-    std::fs::write(path, body).unwrap();
-    TurnFile {
-        path: path.display().to_string(),
-        name: path.file_name().unwrap().to_str().unwrap().into(),
-        media_type: "application/octet-stream".into(),
-        bytes: body.len() as u64,
-        digest: digest(body),
-        audience: None,
-    }
-}
-
-fn done(text: &str, files: Vec<TurnFile>) -> TurnResult {
-    let parts = (!text.is_empty()).then(|| ResultPart {
-        text: text.into(),
-        audience: None,
-    });
-    TurnResult::Completed {
-        parts: parts.into_iter().collect(),
-        files,
-    }
-}
-
-impl Place {
-    fn ws(&self) -> PathBuf {
-        self.dir.path().join("ws")
-    }
-
-    fn run(&mut self, result: TurnResult) -> (OriginalId, TurnId) {
-        let asked = self.s.say("a", "make it");
-        let (turn, _) = self.s.start(&self.sid);
-        self.s.outcome(&self.sid, &turn, result);
-        (asked, turn)
-    }
-
-    fn all(&self, kind: DeliveryKind) -> Vec<Delivery> {
-        let mut all = self.s.obs().deliveries;
-        all.retain(|d| d.kind == kind);
-        all
-    }
-
-    fn one(&self) -> Delivery {
-        let files = self.all(DeliveryKind::File);
-        assert_eq!(files.len(), 1, "{files:?}");
-        files[0].clone()
-    }
-
-    fn notices(&self) -> Vec<String> {
-        let all = self.all(DeliveryKind::Notice);
-        all.into_iter().map(|d| d.text).collect()
-    }
-
-    fn kept(&self, f: &TurnFile) -> Option<Vec<u8>> {
-        self.s.core.file(&f.digest).unwrap()
-    }
-
-    fn sending(&mut self, d: &Delivery) {
-        let t = self.s.t();
-        self.s.core.delivery_sending(t, &d.id).unwrap();
-    }
-
-    fn publish(&mut self, d: &Delivery) {
-        self.sending(d);
-        let t = self.s.t();
-        self.s.core.delivery_published(t, &d.id, None).unwrap();
-    }
-
-    /// A web message offered to the turn that runs.
-    fn steer(&mut self) -> (OriginalId, AttemptId) {
-        let (surface, kind) = (Surface::Web, InputKind::Text);
-        let id = self
-            .s
-            .say_as("a", "and this", surface, kind, human(), Audience::Everyone);
-        let sent = self
-            .s
-            .take_request(&self.sid, |r| matches!(r, Request::Steer { .. }));
-        let Some(Request::Steer { input, .. }) = sent else {
-            panic!("no steer");
-        };
-        (id, input.attempt)
-    }
-
-    fn acknowledge(&mut self, attempt: &AttemptId, ack: SteerAck) {
-        let attempt = attempt.clone();
-        self.s
-            .event(&self.sid, AdapterEvent::Steered { attempt, ack });
-    }
-
-    fn files_to(&self, surface: Surface) -> Vec<Delivery> {
-        let mut all = self.all(DeliveryKind::File);
-        all.retain(|d| d.destination.surface == surface);
-        all
-    }
-}
+use place::{Place, done, file_at, place, place_with, private, settings};
 
 #[test]
 fn a_file_is_kept_with_the_outcome_and_survives_the_workspace_and_a_restart() {
@@ -567,9 +426,7 @@ fn a_steer_nobody_settles_keeps_no_file_for_ever() {
     p.s.outcome(&sid, &turn, done("", vec![f.clone()]));
     p.publish(&p.one());
     assert!(p.kept(&f).is_some());
-    let path = p.dir.path().join("core.sqlite");
-    p.s = Sim::reopen(&path, settings(p.dir.path()), caps(), p.s.now);
-    p.s.boot(&sid);
+    p.restart();
     assert!(p.kept(&f).is_some());
     p.s.say("a", "go on");
     p.s.start(&sid);
@@ -589,41 +446,209 @@ fn a_steer_nobody_settles_keeps_no_file_for_ever() {
     assert!(p.files_to(Surface::Web).is_empty());
 }
 
+/// Review of #1711, round 7: sending a message again retires its earlier
+/// attempt, whatever the turn of that one had for it.
 #[test]
-fn a_steer_sent_again_is_answered_by_the_turn_that_still_can() {
-    for next in [false, true] {
+fn a_steer_sent_again_is_answered_by_its_last_attempt_only() {
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum First {
+        Refused,
+        Empty,
+        Private,
+        Text,
+        File,
+    }
+    use First::{Empty, File, Private, Refused, Text};
+    let runs = [Refused, Empty, Private, Text, File];
+    for (first, second_is_text) in runs.into_iter().zip([false; 5]).chain([(Private, true)]) {
         let mut p = place();
         let sid = p.sid.clone();
-        let f = file_at(&p.ws().join("m.glb"), b"a model");
+        let f = file_at(&p.ws().join("f.glb"), b"the first");
+        let g = file_at(&p.ws().join("g.glb"), b"the second");
         p.s.say("a", "make it");
         let (turn, _) = p.s.start(&sid);
-        let (steer, attempt) = p.steer();
-        p.s.outcome(&sid, &turn, done("", vec![f.clone()]));
-        p.publish(&p.one());
-        let path = p.dir.path().join("core.sqlite");
-        p.s = Sim::reopen(&path, settings(p.dir.path()), caps(), p.s.now);
-        p.s.boot(&sid);
+        let (steer, old) = p.steer();
+        let result = match first {
+            Refused => {
+                std::fs::remove_file(&f.path).unwrap();
+                done("", vec![f.clone()])
+            }
+            Empty => done("", Vec::new()),
+            Private => private("for one person"),
+            Text => done("Done", Vec::new()),
+            File => done("", vec![f.clone()]),
+        };
+        p.s.outcome(&sid, &turn, result);
+        for d in p.files_to(Surface::Telegram) {
+            p.publish(&d);
+        }
+        p.restart();
         let t = p.s.t();
-        let scope = HoldScope::Conversation { id: c("a") };
-        let hold =
-            p.s.core
-                .place_hold(t, &scope, "test".into(), "wait".into(), 60_000, false)
-                .unwrap();
         p.s.core
             .resolve(t, &steer, ResolveAction::SendAgain)
             .unwrap();
-        assert!(p.kept(&f).is_some());
-        if next {
-            p.s.core.release_hold(t, &hold).unwrap();
-            p.s.drain();
-            p.s.start(&sid);
-            assert_eq!(p.kept(&f), None);
-        }
-        p.acknowledge(&attempt, SteerAck::Incorporated);
-        assert_eq!(p.files_to(Surface::Web).len(), usize::from(!next));
-        let settled = p.s.outcome_of(&steer) == "settled";
-        assert_eq!(settled, !next, "{:?}", p.notices());
+        p.s.drain();
+        assert_eq!(p.kept(&f), None, "{first:?}: kept for a retired attempt");
+        let (turn, inputs) = p.s.start(&sid);
+        assert_eq!(inputs.len(), 1);
+        let before = (p.s.original(&steer).phase, p.notices());
+        p.acknowledge(&old, SteerAck::Incorporated);
+        let after = (p.s.original(&steer).phase, p.notices());
+        assert_eq!(after, before, "{first:?}: a retired attempt changed it");
+        let second = if second_is_text {
+            done("The second", Vec::new())
+        } else {
+            done("", vec![g.clone()])
+        };
+        p.s.outcome(&sid, &turn, second);
+        let web: Vec<Delivery> = p.s.obs().deliveries;
+        let web: Vec<&Delivery> = web
+            .iter()
+            .filter(|d| d.destination.surface == Surface::Web && d.kind != DeliveryKind::Notice)
+            .collect();
+        let [answer] = web[..] else {
+            panic!("{first:?}: {web:?}");
+        };
+        let file = answer.file.as_ref().map(|f| &f.digest);
+        assert_eq!(file, (!second_is_text).then_some(&g.digest));
+        p.publish(answer);
+        assert_eq!(p.s.outcome_of(&steer), "settled", "{first:?}");
     }
+}
+
+/// The next turn waits for the answer to a steer of the one before, not for a
+/// late word about some other turn.
+#[test]
+fn a_late_word_about_another_turn_does_not_end_the_wait_for_a_steer() {
+    let mut p = place();
+    let sid = p.sid.clone();
+    let f = file_at(&p.ws().join("m.glb"), b"a model");
+    p.s.say("a", "make it");
+    p.s.start(&sid);
+    let (_, cut) = p.steer();
+    p.restart();
+    p.s.say("a", "go on");
+    let (turn, _) = p.s.start(&sid);
+    let (steer, attempt) = p.steer();
+    p.s.outcome(&sid, &turn, done("", vec![f.clone()]));
+    p.publish(&p.one());
+    p.s.say("a", "and more");
+    p.acknowledge(&cut, SteerAck::Incorporated);
+    assert!(p.s.take_prepare(&sid).is_none());
+    p.acknowledge(&attempt, SteerAck::Incorporated);
+    let [file] = &p.files_to(Surface::Web)[..] else {
+        panic!("{:?}", p.notices());
+    };
+    assert_eq!(file.covers, [steer]);
+    assert!(p.s.take_prepare(&sid).is_some());
+}
+
+/// The last attempt of a message says late that it was part of a turn that has
+/// nothing for it: it has no answer, at once, and that is told once.
+#[test]
+fn a_late_steer_of_a_turn_without_an_answer_for_it_is_never_accepted() {
+    for refused in [false, true] {
+        let mut p = place();
+        let sid = p.sid.clone();
+        p.s.say("a", "make it");
+        let (turn, _) = p.s.start(&sid);
+        let (steer, attempt) = p.steer();
+        let outside = file_at(&p.dir.path().join("elsewhere/x"), b"not yours");
+        let files = refused.then_some(outside).into_iter().collect();
+        p.s.outcome(&sid, &turn, done("", files));
+        let events = |p: &Place, after| p.s.core.store().events_after(after, 1_000).unwrap();
+        let seen = events(&p, 0).last().unwrap().0;
+        p.acknowledge(&attempt, SteerAck::Incorporated);
+        p.acknowledge(&attempt, SteerAck::Incorporated);
+        let late = events(&p, seen).into_iter();
+        let phases: Vec<String> = late
+            .filter_map(|(_, e)| match e.kind {
+                EventKind::PhaseChanged { original, phase } if original == steer => Some(phase),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(phases, ["unanswered"]);
+        let of_web = |d: &Delivery| d.destination.surface == Surface::Web;
+        let told: Vec<Delivery> = p.s.obs().deliveries.into_iter().filter(of_web).collect();
+        let without = told.iter().filter(|d| d.text.contains("has no answer"));
+        assert_eq!((without.count(), told.len()), (1, 1 + usize::from(refused)));
+    }
+}
+
+/// Review of #1711, round 5: the files of an older turn go with the attempt
+/// that was sent into it, not with the message.
+#[test]
+fn a_steer_sent_again_waits_for_the_file_of_its_last_turn() {
+    for older in [true, false] {
+        let mut p = place();
+        let sid = p.sid.clone();
+        let f = file_at(&p.ws().join("f.glb"), b"the first");
+        let g = file_at(&p.ws().join("g.glb"), b"the second");
+        let publish = |p: &mut Place| {
+            for d in p.files_to(Surface::Telegram) {
+                if d.state == DeliveryState::Pending {
+                    p.publish(&d);
+                }
+            }
+        };
+        p.s.say("a", "make it");
+        let (first, _) = p.s.start(&sid);
+        let (steer, _) = p.steer();
+        let files = older.then(|| f.clone()).into_iter().collect();
+        p.s.outcome(&sid, &first, done("Done", files));
+        publish(&mut p);
+        p.restart();
+        let t = p.s.t();
+        p.s.core
+            .resolve(t, &steer, ResolveAction::SendAgain)
+            .unwrap();
+        p.s.drain();
+        let (refused, _) = p.s.take_prepare(&sid).unwrap();
+        let busy = TurnResult::RefusedBeforeWork {
+            reason: RefusalReason::Busy,
+            reset: None,
+        };
+        p.s.outcome(&sid, &refused, busy);
+        p.s.say("a", "another");
+        let (second, _) = p.s.start(&sid);
+        p.s.advance(600);
+        let attempt = p.offered();
+        p.s.outcome(&sid, &second, done("", vec![g.clone()]));
+        publish(&mut p);
+        p.restart();
+        assert_eq!(p.kept(&f), None);
+        assert!(p.kept(&g).is_some(), "with the older file: {older}");
+        p.acknowledge(&attempt, SteerAck::Incorporated);
+        let web = p.files_to(Surface::Web);
+        assert_eq!(web.len(), 1, "{:?}", p.notices());
+        assert_eq!(web[0].file.as_ref().unwrap().digest, g.digest);
+        p.publish(&web[0]);
+        assert_eq!(
+            (p.kept(&g), p.s.outcome_of(&steer)),
+            (None, "settled".into())
+        );
+    }
+}
+
+/// No turn comes after the last one of a session that was replaced.
+#[test]
+fn a_steer_of_a_replaced_session_keeps_no_file() {
+    let mut p = place();
+    let sid = p.sid.clone();
+    let f = file_at(&p.ws().join("m.glb"), b"a model");
+    p.s.say("a", "make it");
+    let (turn, _) = p.s.start(&sid);
+    let (steer, _) = p.steer();
+    p.s.outcome(&sid, &turn, done("", vec![f.clone()]));
+    p.publish(&p.one());
+    let t = p.s.t();
+    p.s.core
+        .select_harness(t, &c("a"), HarnessName::new("other"), human(), None)
+        .unwrap();
+    assert_eq!(
+        (p.kept(&f), p.s.outcome_of(&steer)),
+        (None, "unanswered".into())
+    );
 }
 
 #[test]
@@ -636,9 +661,7 @@ fn a_resolved_steer_keeps_no_file() {
     let (steer, attempt) = p.steer();
     p.s.outcome(&sid, &turn, done("", vec![f.clone()]));
     p.publish(&p.one());
-    let path = p.dir.path().join("core.sqlite");
-    p.s = Sim::reopen(&path, settings(p.dir.path()), caps(), p.s.now);
-    p.s.boot(&sid);
+    p.restart();
     assert!(p.kept(&f).is_some());
     let t = p.s.t();
     p.s.core

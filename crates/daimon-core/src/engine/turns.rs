@@ -425,9 +425,12 @@ impl Core {
         let via = a.via;
         let state = a.state;
         let oid = a.original.clone();
+        let current = self.current(&a);
         self.put_attempt(a);
-        if !turn.is_live()
-            && !self.has_open(&turn.id)
+        if !current {
+            return;
+        }
+        if self.open_attempts(sid).is_empty()
             && let Some(link) = self.links.get_mut(sid)
         {
             link.steers_due = None;
@@ -437,13 +440,8 @@ impl Core {
         };
         if state == AttemptState::NotSent {
             o.declined_by.push(turn.id.clone());
-            let was_uncertain = matches!(o.phase, Phase::Uncertain { .. });
             self.put_original(o);
-            if matches!(self.original(&oid).map(|o| o.phase), Ok(Phase::Submitting))
-                || was_uncertain
-            {
-                self.force_phase(&oid, Phase::Queued);
-            }
+            self.force_phase(&oid, Phase::Queued);
             return;
         }
         // Incorporated.
@@ -451,16 +449,6 @@ impl Core {
             o.receipts.incorporation = Some(self.now);
         }
         self.put_original(o.clone());
-        let over = matches!(
-            &turn.state,
-            TurnState::Finished {
-                result: TurnResult::Completed { .. },
-                ..
-            }
-        );
-        if over && !self.answers_late(&turn, &o) {
-            return; // It was closed: this is evidence only.
-        }
         if !turn.originals.contains(&oid) {
             let mut t = turn.clone();
             t.originals.push(oid.clone());
@@ -474,7 +462,6 @@ impl Core {
         if let TurnState::Finished { result, .. } = &turn.state {
             match result {
                 TurnResult::Completed { parts, files } => {
-                    self.force_phase(&oid, Phase::Accepted);
                     self.answer_late(&turn.id, &oid, parts, files);
                 }
                 TurnResult::Interrupted { .. } if asked_to_stop(&turn) => {
