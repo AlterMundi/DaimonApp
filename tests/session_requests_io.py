@@ -253,6 +253,60 @@ def attributed_steers_yield_to_human(binary):
     finally:j.close()
 
 
+def steer_as_the_turn_ends(binary, author, reply):
+    """An input is written into a turn that ends before its reply (found by the
+    entry journey of #1694: the answer of another session was lost)."""
+    marker = 'Input at the end of the turn.'
+    j = Sessions(binary, control=True)
+    try:
+        j.prepare()
+        j.admit('#Alpha Work and ask Beta for a detail.', topic=1)
+        j.wait(lambda: j.instructions(7) and j.instructions(7)[0][1] == 'accepted')
+        thread = 'native-topic-7'
+        first = j.instructions(7)[0][0]
+        if author == 'session':
+            j.request()
+            j.wait(lambda: j.instructions(8) and j.instructions(8)[0][1] == 'accepted')
+        j.defer_steer = marker
+        if author == 'session':
+            j.answer(8, marker)
+        else:
+            j.admit('#Alpha ' + marker, topic=1)
+        j.wait(j.steer_deferred.is_set)
+        m, send = j.deferred_steer
+        turn = j.runs[thread]
+        j.answer(7, 'Alpha ends its turn.', covered=[first])
+        time.sleep(.5)
+        answer = {'accepted': {'result': {'turnId': turn}},
+                  'refused': {'error': {'code': -32600, 'message': 'no active turn to steer'}}}.get(reply)
+        if answer:
+            try:
+                send({'id': m['id'], **answer})
+            except OSError:
+                raise AssertionError(f'{reply}: Gateway closed the connection before the reply') from None
+
+        def starts():
+            return [r for r in list(j.rpc) if r.get('method') == 'turn/start'
+                    and r['params']['threadId'] == thread and marker in steer_text(r['params'])]
+
+        def told():
+            return sum('acceptance is unconfirmed' in message['text'] for message, _ in list(j.messages))
+        phase = 'uncertain' if reply == 'absent' else 'accepted'
+        j.wait(lambda: j.instructions(7)[1][1] == phase)
+        if reply == 'absent':
+            j.wait(lambda: told() == 1)
+        time.sleep(1)
+        # Refused: not delivered, so it goes again. Unknown: never again by itself, and told.
+        assert (len(starts()), told()) == (int(reply == 'refused'), int(reply == 'absent')), (starts(), j.messages)
+        if reply == 'refused':
+            j.answer(7, 'Alpha read it.')
+        j.wait(lambda: j.has('Alpha ends its turn.' if reply == 'absent' else 'Alpha', 1))
+        j.idle()
+        print(f'PASS an input of a {author} written as the turn ends, reply {reply}')
+    finally:
+        j.close()
+
+
 def scheduled_local_hold(binary, seconds):
     j = Sessions(binary, control=True)
     try:
@@ -911,6 +965,9 @@ if __name__=='__main__':
     codex_session_goal(binary)
     live_return(binary)
     attributed_steers_yield_to_human(binary)
+    for author, reply in (('session', 'refused'), ('session', 'accepted'), ('session', 'absent'),
+                          ('human', 'refused'), ('human', 'absent')):
+        steer_as_the_turn_ends(binary, author, reply)
     scheduled_local_hold(binary, int(os.environ.get("SESSION_HOLD_TEST_SECONDS", "8")))
     expired_dependency_returns_to_caller_after_restart(binary)
     dependent_hold_and_cancellation(binary)

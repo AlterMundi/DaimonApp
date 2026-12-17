@@ -3245,12 +3245,24 @@ fn steer(app: App, i: Instruction, active: ActiveTurnSteerHandle) -> Result<()> 
                     P::Uncertain,
                     None,
                 );
-                if matches!(
-                    app.shared.store.interaction_author(&i.id, i.human_id),
-                    Ok(None)
-                ) {
-                    notice(app.shared.clone(),i.origin,"The worker may have received this input; acceptance is unconfirmed. It was retained without replay.".into());
-                }
+                let text = match app.shared.store.interaction_author(&i.id, i.human_id) {
+                    Ok(None) => "The worker may have received this input; acceptance is unconfirmed. It was retained without replay.".into(),
+                    // Between sessions: nobody else would say that it may be lost.
+                    Ok(Some(author)) => {
+                        let what = match author["kind"].as_str() {
+                            Some("session_request") => "a request another session sent it",
+                            Some("session_result") => "the result of a request it made",
+                            _ => return,
+                        };
+                        format!(
+                            "#{}: this session may not have received {what}; acceptance is unconfirmed. It was retained without replay (local request {}).",
+                            label(&app.shared, i.target),
+                            author["local_request"].as_str().unwrap_or("unknown"),
+                        )
+                    }
+                    Err(_) => return,
+                };
+                notice_original(app.shared.clone(), i.origin, text);
             }
         }
     });
