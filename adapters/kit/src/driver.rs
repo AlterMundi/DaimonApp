@@ -13,10 +13,12 @@ use daimon_core::contract::{
 };
 use daimon_core::files::Root;
 use daimon_core::ids::{AttemptId, ConversationId, RequestId, SessionId, TurnId};
+use daimon_core::lease::Kept;
 use daimon_core::model::{
     ConsultScope, EarlyStop, GoalStatus, InterruptCause, RefusalReason, ResultPart, Spend,
     TurnFile, TurnResult, Visibility,
 };
+use daimon_core::process::ProcessId;
 use serde_json::{Value, json};
 
 use crate::args::{self, Args, Mode};
@@ -431,6 +433,9 @@ pub struct Kit {
     backlog: VecDeque<Msg>,
     /// Native processes started and not yet written down (`owner`).
     started: Vec<u32>,
+    /// What outlives the worker, and not yet written down; where that is.
+    kept: Option<Kept>,
+    lease: Option<PathBuf>,
     generation: u64,
     seq: u64,
     /// Harness version.
@@ -484,6 +489,34 @@ impl Kit {
         )
         .inspect(|p| self.started.push(p.id()))
         .map_err(|e| format!("cannot start {program} in {}: {e}", cwd.display()))
+    }
+
+    /// How long what outlives the worker lives with no owner
+    /// (`--option lease-ms`).
+    pub(crate) fn term(&self) -> Duration {
+        self.args
+            .option("lease-ms")
+            .and_then(|v| v.parse().ok())
+            .map_or(daimon_core::lease::TERM, Duration::from_millis)
+    }
+
+    /// This process is to go on without the worker.
+    pub fn keep(&mut self, process: ProcessId, purpose: &str) {
+        self.kept = Some(Kept {
+            process,
+            purpose: purpose.into(),
+            term_ms: u64::try_from(self.term().as_millis()).unwrap_or(u64::MAX),
+        });
+    }
+
+    /// The command line that runs `end` when the term of what was kept is over,
+    /// or its record is gone; it ends with its parent.
+    pub fn guard(&self, end: &[&str]) -> Option<Vec<String>> {
+        let exe = std::env::current_exe().ok()?.display().to_string();
+        let lease = self.lease.as_ref()?.display().to_string();
+        let term = self.term().as_millis().to_string();
+        let guard = [exe, "--lease".into(), lease, term].into_iter();
+        Some(guard.chain(end.iter().map(ToString::to_string)).collect())
     }
 
     /// Emits a contract event.
@@ -764,6 +797,8 @@ pub(crate) struct Driver<B: Backend> {
     stop_by: Option<Instant>,
     /// The last sign of the turn, or of a core that waits for it.
     sign_at: Instant,
+    /// When the term of what outlives this worker began.
+    renewed: Instant,
     /// The harness showed something since `follow` began.
     shown: bool,
     /// Where the record of a harness that outlived its worker is read again:
@@ -813,6 +848,7 @@ pub fn main_with<B: Backend>(backend: B) -> i32 {
         }) => launch::main(&command, &env, &secrets, &tools),
         Ok(Mode::Hook { socket, event }) => bridge::hook_main(&socket, &event),
         Ok(Mode::Supervise(program)) => crate::child::supervise(&program),
+        Ok(Mode::Lease { file, term, end }) => guard(&file, term, &end),
         Ok(Mode::Adapter(args))
             if args.servers.is_some() && !backend.takes_mcp_servers(&args.profile) =>
         {
@@ -831,6 +867,17 @@ pub fn main_with<B: Backend>(backend: B) -> i32 {
     }
 }
 
+/// Ends what outlived its worker, once its term is over.
+fn guard(file: &Path, term: Duration, end: &[String]) -> i32 {
+    let parent = std::os::unix::process::parent_id();
+    let over =
+        daimon_core::lease::expire(file, term, || std::os::unix::process::parent_id() == parent);
+    if over && let Some((program, args)) = end.split_first() {
+        let _ = Command::new(program).args(args).status();
+    }
+    0
+}
+
 fn run<B: Backend>(b: B, args: Args) -> i32 {
     let Some(caps) = b.capabilities(&args.profile) else {
         eprintln!("unknown profile {}", args.profile);
@@ -844,6 +891,8 @@ fn run<B: Backend>(b: B, args: Args) -> i32 {
         rx,
         backlog: VecDeque::new(),
         started: Vec::new(),
+        kept: None,
+        lease: None,
         generation: 0,
         seq: 0,
         version: String::new(),
@@ -910,6 +959,7 @@ fn run<B: Backend>(b: B, args: Args) -> i32 {
         closing: None,
         stop_by: None,
         sign_at: Instant::now(),
+        renewed: Instant::now(),
         shown: false,
         sought: None,
         known: Vec::new(),
@@ -1094,6 +1144,7 @@ impl<B: Backend> Driver<B> {
 
     /// Takes one message, if any, and does what is due.
     fn step(&mut self, message: Option<Msg>) {
+        self.renew();
         match message {
             Some(Msg::Request(r)) => self.request(r),
             Some(Msg::Closed) if self.closing.is_none() => self.on_closed(),
@@ -1358,7 +1409,7 @@ impl<B: Backend> Driver<B> {
         // Exclusivity first: a second worker of the same native session waits
         // here, and only then takes over the socket the hooks reach.
         if let Some(n) = req.native.clone().or_else(|| req.fresh.clone()) {
-            match self.take_lock(&n, &req.session, recovering) {
+            match self.take_lock(&n, &req, recovering) {
                 Ok(true) => {}
                 Ok(false) => return,
                 Err(e) => {
@@ -1415,7 +1466,7 @@ impl<B: Backend> Driver<B> {
         };
         if req.native.is_none() {
             if self.lock.is_none() {
-                let own = self.take_lock(&native, &req.session, &[]);
+                let own = self.take_lock(&native, &req, &[]);
                 match own.and_then(|own| self.reachable(&req.socket).map(|()| own)) {
                     Ok(true) => {}
                     Ok(false) => return,
@@ -1433,6 +1484,10 @@ impl<B: Backend> Driver<B> {
                 seed_pending: seed,
                 ..Journal::default()
             };
+        }
+        // Not only with the journal: a turn may be followed first.
+        if let Err(e) = self.record_natives() {
+            eprintln!("lock: {e}");
         }
         self.journal.workspace.clone_from(&req.workspace);
         self.jpath = Some(Journal::path(&state, &native));

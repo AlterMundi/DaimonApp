@@ -177,6 +177,9 @@ cannot act out.
    in the same native session; one that still works keeps the identity it has
    until it next starts.
 
+   A console that no worker takes over ends with its term of 24 h, or when its
+   session is over (#1635, `daimon_core::lease`).
+
    A service manager that kills the whole control group cuts the turn anyway:
    a unit of the new core needs `KillMode=process`, or a stop only when no turn
    runs.

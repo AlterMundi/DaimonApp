@@ -25,7 +25,7 @@ use sha2::{Digest, Sha256};
 
 use crate::error::CoreError;
 use crate::events::EventKind;
-use crate::ids::{ConsultationId, ConversationId, HoldId, OriginalId, Timestamp};
+use crate::ids::{ConsultationId, ConversationId, HoldId, OriginalId, SessionId, Timestamp};
 use crate::model::{
     Author, Consultation, ConsultationState, Delivery, DeliveryState, Hold, HoldScope, Phase,
     SessionState,
@@ -975,6 +975,15 @@ impl Core {
             .conversations
             .get(conversation)
             .is_some_and(|c| c.owner != local_owner)
+    }
+
+    /// The sessions its conversations go on in: what any other one left has
+    /// nobody to take it over.
+    pub fn served_sessions(&self, local_owner: &str) -> Vec<SessionId> {
+        let mine = self.state.conversations.values();
+        mine.filter(|c| c.owner == local_owner)
+            .filter_map(|c| c.session.clone())
+            .collect()
     }
 
     /// Returns queued here for conversations this core gave away: their

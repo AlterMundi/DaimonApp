@@ -2562,6 +2562,63 @@ def k67():
         assert 'files' not in got and sum('/table/' in t for _, t in a.late()) == 4, (got, a.late())
 
 
+def k68():
+    """What becomes of a console whose worker is gone."""
+    def console(state):
+        return subprocess.run(['pgrep', '-f', f'native_fixture.py claude-console {state}|^tmux .*{state}|--lease {state}'],
+                              capture_output=True, text=True).stdout.split()
+
+    def started(root, *extra):
+        state, ws = str(root / 'state'), root / 'ws'
+        ws.mkdir()
+        w = Worker('claude-console', state, 'h', [*extra, '--option', 'lease-ms=3000'])
+        w.send(open_req(str(ws)))
+        native = w.wait('opened', 30)['native_session']
+        assert len(console(state)) == 3, console(state)
+        return w, native, state, ws
+
+    def gone(state, seconds):
+        end = time.time() + seconds
+        while console(state) and time.time() < end:
+            time.sleep(0.1)
+        return not console(state)
+
+    for case in ('its term ends', 'its state directory goes', 'the next worker comes', 'it ends by itself'):
+        root, b = pathlib.Path(tempfile.mkdtemp(prefix='kit-k68-')), None
+        try:
+            a, native, state, ws = started(root)
+            [record] = (root / 'state').glob('adapter-*.owner')
+            kept = json.loads(record.read_text())['kept']
+            assert kept['purpose'] == 'console' and str(kept['process']['pid']) in console(state), kept
+            if case == 'it ends by itself':
+                subprocess.run(['pkill', '-KILL', '-f', f'native_fixture.py claude-console {state}'], check=True)
+                assert gone(state, 2), f'{case}: {console(state)}'
+                continue
+            time.sleep(5)
+            assert len(console(state)) == 3, 'it ended while its worker lives'
+            before = console(state)
+            a.p.kill()
+            a.p.wait()
+            time.sleep(1)
+            assert console(state) == before, 'it ended with its worker'
+            if case == 'its state directory goes':
+                shutil.rmtree(root / 'state')
+            elif case == 'the next worker comes':
+                b = Worker('claude-console', state, 'h', ['--option', 'lease-ms=3000'])
+                b.send(open_req(str(ws), native))
+                assert b.wait('opened', 20), 'not opened'
+                time.sleep(5)
+                assert console(state) == before, 'it ended while the next worker lives'
+                continue
+            assert gone(state, 6), f'{case}: {console(state)}'
+        finally:
+            for w in (a, b):
+                if w:
+                    w.close()
+            subprocess.run(['pkill', '-KILL', '-f', str(root)], check=False)
+            shutil.rmtree(root, ignore_errors=True)
+
+
 def main():
     only, failed = os.environ.get('KIT_CHECK', ''), []
     for name, fn in [('K1 a second worker waits for the owner before taking its hooks', k1),
@@ -2638,7 +2695,8 @@ def main():
                      ('K64 Claude gets where the sound of a message is', k64),
                      ('K65 Claude is shown the pictures of a message', k65),
                      ('K66 Codex is shown the pictures of a message', k66),
-                     ('K67 a Muse package of before a prompt is not for who asks next', k67)]:
+                     ('K67 a Muse package of before a prompt is not for who asks next', k67),
+                     ('K68 a console without a worker ends with its term', k68)]:
         if not name.startswith(only):
             continue
         try:

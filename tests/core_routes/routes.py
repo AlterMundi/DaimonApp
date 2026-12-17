@@ -35,8 +35,9 @@ ROUTES = {
 }
 
 # Options per route: a surviving console's running turn is awaited no
-# longer than the journeys' turn deadline before the console is restarted.
-OPTIONS = {'claude-console': ['recover-wait-ms=2000']}
+# longer than the journeys' turn deadline before the console is restarted. A
+# console left by a test that was itself killed ends after ten minutes.
+OPTIONS = {'claude-console': ['recover-wait-ms=2000', 'lease-ms=600000']}
 
 
 def adapter_args(route, test_faults=True):
