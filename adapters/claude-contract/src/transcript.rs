@@ -32,6 +32,38 @@ pub fn text(content: &Value) -> String {
     }
 }
 
+/// What stands for the end of a turn that was interrupted.
+pub fn interrupted(text: &str) -> bool {
+    matches!(
+        text.trim(),
+        "[Request interrupted by user]" | "[Request interrupted by user for tool use]"
+    )
+}
+
+/// The prompt of an entry that someone submitted, by the entry's own marks and
+/// never by its words: what the console wrote for itself (the summary of a
+/// compaction, a hook's reason) is marked so, and a prompt that joined a
+/// running turn is an attachment.
+pub fn typed(e: &Value) -> Option<String> {
+    let attached = &e["attachment"];
+    let (marks, content) = match e["type"].as_str()? {
+        "user" => (e, &e["message"]["content"]),
+        "attachment"
+            if attached["type"] == "queued_command"
+                && attached["commandMode"] != "task-notification" =>
+        {
+            (attached, &attached["prompt"])
+        }
+        _ => return None,
+    };
+    let its_own = ["isMeta", "isCompactSummary", "isSidechain"]
+        .iter()
+        .any(|mark| marks[*mark] == true);
+    let text = text(content);
+    let its_own = its_own || content[0]["type"] == "tool_result";
+    (!its_own && !text.trim().is_empty() && !interrupted(&text)).then_some(text)
+}
+
 /// The ids of a message's tool calls (`tool_use`, `id`) or of the calls its
 /// results answer (`tool_result`, `tool_use_id`).
 pub fn tools(content: &Value, kind: &str, id: &str) -> Vec<String> {
@@ -142,6 +174,11 @@ impl Cursor {
             return None;
         }
         Some(format!("v3:{}:{:016x}", self.offset, self.prefix))
+    }
+
+    /// The end of the last complete line counted, in bytes.
+    pub fn offset(&self) -> u64 {
+        self.offset
     }
 
     /// The same count as [`lines`] (a last line without its newline
@@ -365,6 +402,31 @@ mod tests {
         assert!(std::fs::remove_dir(&path).is_ok());
         assert_eq!(c.lines(p), Some(0));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// What somebody submitted is told by the marks of its entry, not by its
+    /// words (review of #1710, r3).
+    #[test]
+    fn what_the_console_wrote_for_itself_is_known_by_its_marks() {
+        use serde_json::json;
+        let words = "This session is being continued from a previous conversation";
+        let user = |marks: serde_json::Value| {
+            let mut e = json!({ "type": "user", "message": { "content": words } });
+            if let (Some(e), Some(marks)) = (e.as_object_mut(), marks.as_object()) {
+                e.extend(marks.clone());
+            }
+            super::typed(&e)
+        };
+        assert_eq!(user(json!({})).as_deref(), Some(words));
+        for mark in ["isMeta", "isCompactSummary", "isSidechain"] {
+            assert_eq!(user(json!({ mark: true })), None);
+        }
+        let joined = |mode: &str| {
+            super::typed(&json!({ "type": "attachment", "attachment":
+                { "type": "queued_command", "commandMode": mode, "prompt": words } }))
+        };
+        assert_eq!(joined("prompt").as_deref(), Some(words));
+        assert_eq!(joined("task-notification"), None);
     }
 
     fn entry(kind: &str, uuid: &str, text: &str) -> String {

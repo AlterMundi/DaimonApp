@@ -1114,6 +1114,7 @@ impl Fixture {
         }
         if let Some(text) = external {
             Self::emit(&AdapterEvent::ExternalOriginal {
+                id: None,
                 label: "console".into(),
                 text,
             });
