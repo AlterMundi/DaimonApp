@@ -3,17 +3,24 @@
 use std::fmt::Write as _;
 
 use daimon_core::contract::TurnInput;
-use daimon_core::model::InputKind;
+use daimon_core::model::{InputKind, Surface};
 
-/// One input as the harness reads it: its author, its kind and its text.
+/// One input as the harness reads it: its author, where a person wrote it
+/// (#1611), its kind and its text.
 pub fn input(i: &TurnInput) -> String {
+    let from = match i.surface {
+        Some(Surface::Telegram) => " (from Telegram)",
+        Some(Surface::Web) => " (from DaimonApp web)",
+        Some(Surface::Matrix) => " (from Matrix)",
+        Some(Surface::Internal) | None => "",
+    };
     let how = match &i.kind {
         InputKind::Text => String::new(),
         InputKind::QuotedReply { quoted } => format!(" (replying to \"{quoted}\")"),
         InputKind::VoiceTranscript => " (voice transcript)".into(),
         InputKind::File => " (file)".into(),
     };
-    let mut s = format!("{}{how}: {}", i.author, i.text);
+    let mut s = format!("{}{from}{how}: {}", i.author, i.text);
     for a in &i.attachments {
         let _ = write!(s, "\n[attachment: {a:?}]");
     }

@@ -78,6 +78,7 @@ fn an_asker_is_one_author_in_one_place() {
             attempt: AttemptId::new("a"),
             author: (*author).into(),
             place: place.map(Into::into),
+            surface: None,
             kind: InputKind::Text,
             text: String::new(),
             attachments: Vec::new(),

@@ -431,6 +431,7 @@ impl Core {
                 "{:?} {} {:?}",
                 o.return_address.surface, o.return_address.conversation, o.audience
             )),
+            surface: matches!(o.author, Author::Human { .. }).then_some(o.surface),
             kind: o.kind.clone(),
             text: o.text.clone(),
             attachments: o.attachments.clone(),
