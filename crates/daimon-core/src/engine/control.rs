@@ -518,7 +518,7 @@ impl Core {
             .get(&conv)
             .is_some_and(|g| g.revision == goal_revision)
         {
-            self.pause_loop(&conv, reason);
+            self.pause_loop(&conv, reason, false);
         }
     }
 

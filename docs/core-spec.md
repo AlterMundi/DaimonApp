@@ -727,7 +727,12 @@ in a row, each granted less than `quick_ms` (20 seconds) after the one before,
 whatever they ran: a loop that asks the same useless tool each time looks like
 work by its tool, but takes two seconds (2026-12-03, 12-08 and 12-09: 81 to
 1,413 in a row; in the same weeks nothing else passed 15). A turn or a pause longer than
-that ends the streak, so a wait is not held against it. The rest are backstops:
+that ends the streak, so a wait is not held against it. Work the session left in the
+background that ends is a new result, as a consultation's return is: the text
+the session writes when it is woken (`late_text`) starts both counts again and
+lifts a pause of these two, so the goal goes on with no human. It leaves the
+backstops as they are. Codex is not woken by such work and says nothing: there
+the pause stays, with its notice. The rest are backstops:
 `human_goal_limit` (500) continuations of a goal a human set, who leaves it
 working on purpose, and `automatic_limit` (50) continuations of goals the
 session set itself, or rounds of consultations. At any of them the

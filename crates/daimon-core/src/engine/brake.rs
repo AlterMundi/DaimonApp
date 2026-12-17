@@ -180,9 +180,32 @@ impl Core {
         }
     }
 
+    /// The native session wrote outside any turn: work it had left in the
+    /// background ended and woke it. That is a new result, so the turns that
+    /// did nothing until then are forgotten, and a pause they caused is
+    /// lifted. The backstops stay counted, or it could feed itself for ever.
+    fn background_ended(&mut self, conversation: &ConversationId) {
+        let Some(conv) = self.state.conversations.get(conversation) else {
+            return;
+        };
+        let automatic = conv.automatic.clone();
+        if automatic.paused.as_ref().is_none_or(|p| p.stalled) {
+            self.set_automatic(
+                conversation,
+                Automatic {
+                    idle: 0,
+                    quick: 0,
+                    paused: None,
+                    ..automatic
+                },
+            );
+        }
+    }
+
     /// Counts a text written outside any turn. Past the bound the
     /// conversation pauses, and its later ones wait for the next message.
     pub(crate) fn count_late_text(&mut self, conversation: &ConversationId) {
+        self.background_ended(conversation);
         self.pause_spent(conversation);
         if let Some(mut c) = self.state.conversations.get(conversation).cloned() {
             c.automatic.late_texts += 1;
@@ -204,8 +227,8 @@ impl Core {
             .is_some_and(|turn| self.now.0.saturating_sub(turn.started_at.0) < self.config.quick_ms)
     }
 
-    /// The bound the conversation reached, as the reason of its pause.
-    fn spent(&self, conv: &Conversation) -> Option<String> {
+    /// Its last turns did nothing, as the reason of its pause.
+    fn stalled(&self, conv: &Conversation) -> Option<String> {
         let (a, config) = (&conv.automatic, &self.config);
         if a.idle >= config.idle_limit {
             return Some(format!(
@@ -220,6 +243,12 @@ impl Core {
                 config.quick_ms / 1000
             ));
         }
+        None
+    }
+
+    /// The backstop the conversation reached, as the reason of its pause.
+    fn spent(&self, conv: &Conversation) -> Option<String> {
+        let (a, config) = (&conv.automatic, &self.config);
         let limit = if a.own_goal >= config.automatic_limit
             || a.late_texts >= config.automatic_limit
             || self.chain_spent(conv)
@@ -237,24 +266,31 @@ impl Core {
 
     /// No further continuation until something new arrives.
     pub(crate) fn loop_braked(&self, conv: &Conversation) -> bool {
-        conv.automatic.paused.is_some() || self.spent(conv).is_some()
+        conv.automatic.paused.is_some()
+            || self.stalled(conv).is_some()
+            || self.spent(conv).is_some()
     }
 
     /// Pauses if a bound of the core's own is what stops the conversation.
     pub(crate) fn pause_spent(&mut self, conversation: &ConversationId) {
-        let reason = self
-            .state
-            .conversations
-            .get(conversation)
-            .and_then(|c| self.spent(c));
-        if let Some(reason) = reason {
-            self.pause_loop(conversation, &reason);
+        let Some(conv) = self.state.conversations.get(conversation) else {
+            return;
+        };
+        if let Some(reason) = self.stalled(conv) {
+            self.pause_loop(conversation, &reason, true);
+        } else if let Some(reason) = self.spent(conv) {
+            self.pause_loop(conversation, &reason, false);
         }
     }
 
     /// Records the pause and its reason, once, and shows it at the
     /// conversation's home. The goal keeps its status.
-    pub(crate) fn pause_loop(&mut self, conversation: &ConversationId, reason: &str) {
+    pub(crate) fn pause_loop(
+        &mut self,
+        conversation: &ConversationId,
+        reason: &str,
+        stalled: bool,
+    ) {
         let Some(mut c) = self.state.conversations.get(conversation).cloned() else {
             return;
         };
@@ -264,6 +300,7 @@ impl Core {
         c.automatic.paused = Some(LoopPause {
             reason: reason.to_string(),
             at: self.now,
+            stalled,
         });
         self.put_conversation(c);
         if let Some(mut g) = self.state.goals.get(conversation).cloned()

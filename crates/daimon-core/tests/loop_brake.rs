@@ -995,6 +995,71 @@ fn quick_continuations_around_a_wait_are_not_a_loop() {
     assert_eq!(paused(&s), None);
 }
 
+/// The native session writes on its own, woken by work it left behind.
+fn background_ends(s: &mut Sim, sid: &SessionId, id: &str) {
+    s.event(
+        sid,
+        AdapterEvent::LateText {
+            id: id.into(),
+            turn: None,
+            text: format!("{id} is done"),
+        },
+    );
+}
+
+/// The goal waits for a subagent by asking again and again: it is paused,
+/// and goes on by itself, with no human, when the subagent ends. The report
+/// is read, not held by the pause; sent again, it is not a second result.
+#[test]
+fn background_work_that_ends_lifts_a_stalled_pause() {
+    for (ran_tool, n, again) in [(Some(true), 21, 20), (Some(false), 5, 5)] {
+        let mut s = Sim::new();
+        let sid = with_goal(&mut s);
+        paced(&mut s, &sid, n, ran_tool, 2_000);
+        assert_eq!(ask(&mut s, &sid), Err(ContinuationRefusal::Braked));
+        assert!(paused(&s).is_some());
+        background_ends(&mut s, &sid, "the subagent");
+        assert_eq!(paused(&s), None);
+        assert!(s.obs().goals[0].braked.is_none());
+        paced(&mut s, &sid, again - 1, ran_tool, 2_000);
+        background_ends(&mut s, &sid, "the subagent");
+        paced(&mut s, &sid, 1, ran_tool, 2_000);
+        assert_eq!(ask(&mut s, &sid), Err(ContinuationRefusal::Braked));
+        assert_eq!(notices(&s), 2, "told once for each pause");
+    }
+}
+
+/// A goal that leaves new work in the background each time feeds itself: it
+/// meets the backstop, which that work does not lift. Nor does it lift the
+/// adapter's own brake.
+#[test]
+fn background_work_does_not_lift_a_backstop() {
+    let mut s = Sim::new();
+    let sid = with_goal(&mut s);
+    for i in 0..50 {
+        work_times(&mut s, &sid, 1, Some(false));
+        background_ends(&mut s, &sid, &format!("job {i}"));
+    }
+    assert_eq!(ask(&mut s, &sid), Err(ContinuationRefusal::Braked));
+    assert!(paused(&s).unwrap().starts_with("50 automatic turns"));
+    background_ends(&mut s, &sid, "one more");
+    assert_eq!(ask(&mut s, &sid), Err(ContinuationRefusal::Braked));
+    assert_eq!(notices(&s), 1);
+
+    let mut s = Sim::new();
+    let sid = with_goal(&mut s);
+    let goal_revision = s.obs().goals[0].revision;
+    s.event(
+        &sid,
+        AdapterEvent::ContinuationBraked {
+            goal_revision,
+            reason: "same answer twice".into(),
+        },
+    );
+    background_ends(&mut s, &sid, "a job");
+    assert_eq!(paused(&s).as_deref(), Some("same answer twice"));
+}
+
 /// An adapter that does not say whether a tool ran is unknown, not idle: it
 /// neither adds to the streak nor ends it, and only the backstop applies.
 #[test]

@@ -1219,6 +1219,10 @@ pub struct LoopPause {
     pub reason: String,
     /// When.
     pub at: Timestamp,
+    /// It did nothing in its last turns, so background work of its own that
+    /// ends also lifts the pause.
+    #[serde(default)]
+    pub stalled: bool,
 }
 
 /// Verification state of an identity binding (F11).
