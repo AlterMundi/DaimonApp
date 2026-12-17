@@ -65,6 +65,7 @@ fn unavailable(command: &str) -> Item {
 /// new ones; the ledger's work after each pass.
 pub(crate) fn run(handle: &HostHandle, config: &Config, flag: &Flag) {
     let mut media = Media::new(handle, config);
+    let mut read = None;
     loop {
         // Only this conversation's items: another conversation owned by the
         // new engine belongs to its own entry.
@@ -128,7 +129,7 @@ pub(crate) fn run(handle: &HostHandle, config: &Config, flag: &Flag) {
                 waiting.insert(e.conversation.as_str().to_string());
             }
         }
-        ledger::pass(handle, config, flag);
+        ledger::pass(handle, config, flag, &mut read);
         std::thread::sleep(Duration::from_millis(100));
     }
 }

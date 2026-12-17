@@ -16,7 +16,6 @@
 
 use std::sync::{Arc, OnceLock};
 
-use daimon_core::CoreError;
 use daimon_core::engine::Incoming;
 use daimon_core::host::HostHandle;
 use daimon_core::ids::{ConsultationId, ConversationId};
@@ -24,8 +23,10 @@ use daimon_core::model::{
     Audience, Author, ConsultationState, InputKind, Phase, ReturnAddress, Surface,
 };
 use daimon_core::observe::{LogicalAnswer, Observation};
+use daimon_core::{Core, CoreError};
 use daimon_engine_flag::{
-    ConversationKey, Engine, EntryPoint, EventKind, IngressKind, Obligation, ObligationEvent,
+    ConversationKey, Engine, EntryPoint, EventKind, FlagError, IngressKind, Obligation,
+    ObligationEvent,
 };
 use serde_json::{Value, json};
 
@@ -53,16 +54,40 @@ pub(crate) fn withdraw_requested_by(conv: &str) -> Result<(), CoreError> {
     }
 }
 
-/// One pass of the ledger's work. Without cross-engine coordination
+/// One pass of the ledger's work. The whole history is read only once the
+/// core's outbox went on from `read`, where the last pass that wrote all it
+/// had to left it. Without cross-engine coordination
 /// (`cross_engine: false`, the isolated start) nothing is forwarded: this
 /// conversation's consultations of old-engine conversations are refused by
 /// the core before they open (no reachable copy), and requests from them are
 /// refused at ingress (`refuse_request`).
-pub(crate) fn pass(handle: &HostHandle, config: &Config, flag: &Flag) {
-    emit(handle, flag);
+pub(crate) fn pass(handle: &HostHandle, config: &Config, flag: &Flag, read: &mut Option<u64>) {
+    let after = *read;
+    if let Some((at, view)) = call(handle, move |core, _| news(core, after)).flatten() {
+        let emitted = emit_answers(&view, flag);
+        if (!config.cross_engine || forward(&view, config, flag)) && emitted {
+            *read = Some(at);
+        }
+    }
     deliver(handle, config, flag);
-    if config.cross_engine {
-        forward(handle, config, flag);
+}
+
+/// The history, when the outbox is not where it was, and where it is now.
+fn news(core: &Core, after: Option<u64>) -> Option<(u64, Observation)> {
+    let (_, at) = core.store().outbox_bounds().ok()?;
+    (after != Some(at)).then(|| (at, core.observe()))
+}
+
+/// Whether a write needs no other try. Another content under the same id
+/// stays another.
+fn written<T>(what: &str, r: Option<Result<T, FlagError>>) -> bool {
+    match r {
+        Some(Ok(_)) => true,
+        Some(Err(e)) => {
+            eprintln!("daimon-entry: {what} not written: {e}");
+            matches!(e, FlagError::ObligationConflict(_))
+        }
+        None => false,
     }
 }
 
@@ -157,14 +182,10 @@ fn event(
     Some((kind, format!("{}:{}", kind.as_str(), answer.result), value))
 }
 
-/// Executor: one event per logical answer to an attributed request.
-fn emit(handle: &HostHandle, flag: &Flag) {
-    if let Some(view) = call(handle, |core, _| core.observe()) {
-        emit_answers(&view, flag);
-    }
-}
-
-fn emit_answers(view: &Observation, flag: &Flag) {
+/// Executor: one event per logical answer to an attributed request. False
+/// when one is still to be written.
+fn emit_answers(view: &Observation, flag: &Flag) -> bool {
+    let mut all = true;
     for original in &view.originals {
         let Some(instruction) = original
             .dedup
@@ -197,14 +218,14 @@ fn emit_answers(view: &Observation, flag: &Flag) {
                 continue;
             };
             let event = format!("{obligation}:{suffix}");
-            if let Some(Err(e)) = flag.with(|s| {
+            let r = flag.with(|s| {
                 s.register_obligation(&o, now())?;
                 s.emit(obligation, &event, kind, &body, Engine::New, now())
-            }) {
-                eprintln!("daimon-entry: event {event} not emitted: {e}");
-            }
+            });
+            all &= written(&format!("event {event}"), r);
         }
     }
+    all
 }
 
 /// Requests an entry from before #1694 took (`Author::Module`, named
@@ -379,39 +400,30 @@ fn apply_event(handle: &HostHandle, flag: &Flag, e: &ObligationEvent) -> Applied
 
 /// Requester: this conversation's open consultations of old-engine
 /// conversations, each an obligation and one journal item for the old
-/// engine (both idempotent by their ids).
-fn forward(handle: &HostHandle, config: &Config, flag: &Flag) {
-    let home = ConversationId::new(&config.conversation.id);
-    let remote: Vec<ConversationId> = config
-        .remote
-        .iter()
-        .map(|r| ConversationId::new(&r.id))
-        .collect();
-    let open = call(handle, move |core, _| {
-        core.observe()
-            .consultations
-            .into_iter()
-            .filter(|c| {
-                c.from == home && c.state == ConsultationState::Open && remote.contains(&c.to)
-            })
-            .map(|c| (c.id.0, c.to.0, c.question, c.request.0))
-            .collect::<Vec<_>>()
-    })
-    .unwrap_or_default();
-    for (cid, to, question, request) in open {
-        let id = format!("consult:{}:{cid}", config.conversation.id);
+/// engine (both idempotent by their ids). False when one is still to be
+/// written.
+fn forward(view: &Observation, config: &Config, flag: &Flag) -> bool {
+    let home = &config.conversation.id;
+    let remote = |to: &ConversationId| config.remote.iter().any(|r| r.id == to.as_str());
+    let mut all = true;
+    for c in &view.consultations {
+        if c.from.as_str() != home || c.state != ConsultationState::Open || !remote(&c.to) {
+            continue;
+        }
+        let cid = c.id.as_str();
+        let id = format!("consult:{home}:{cid}");
         let o = Obligation {
             id: id.clone(),
-            requester: ConversationKey::new(&config.conversation.id),
-            executor: ConversationKey::new(&to),
-            instruction: request,
-            author: json!({"kind": "consultation", "consultation": cid, "from": config.conversation.id}),
+            requester: ConversationKey::new(home),
+            executor: ConversationKey::new(c.to.as_str()),
+            instruction: c.request.0.clone(),
+            author: json!({"kind": "consultation", "consultation": cid, "from": home}),
             state: "open".into(),
             epoch: String::new(),
         };
         let payload = json!({
-            "text": question, "obligation": id, "consultation": cid,
-            "from": config.conversation.id, "from_name": config.conversation.name,
+            "text": c.question, "obligation": id, "consultation": cid,
+            "from": home, "from_name": config.conversation.name,
         });
         let r = flag.with(|s| {
             if s.obligation(&id)?.is_some_and(|o| o.state != "open") {
@@ -429,10 +441,9 @@ fn forward(handle: &HostHandle, config: &Config, flag: &Flag) {
             )
             .map(|_| ())
         });
-        if let Some(Err(e)) = r {
-            eprintln!("daimon-entry: consultation {cid} not forwarded yet: {e}");
-        }
+        all &= written(&format!("consultation {cid}"), r);
     }
+    all
 }
 
 #[cfg(test)]
@@ -497,6 +508,35 @@ mod tests {
         );
         s.outcome(&sid, &turn, ended);
         assert_eq!(asks(&mut s, "resume"), (1, None));
+    }
+
+    /// The history is read again only once the core wrote something, and what
+    /// the ledger did not take is there at the next pass.
+    #[test]
+    fn the_history_is_read_once_for_each_thing_the_core_wrote() {
+        let mut s = sim::Sim::new();
+        let sid = s.conversation("100:8", "h");
+        s.request_from("100:8", "what do you know?", asks("100:7", "r1"));
+        let (turn, _) = s.start(&sid);
+        let (at, _) = news(&s.core, None).unwrap_or_else(|| panic!("never read"));
+        let draft = daimon_core::contract::AdapterEvent::Progress {
+            turn: turn.clone(),
+            text: "thin".into(),
+        };
+        s.event(&sid, draft);
+        assert!(news(&s.core, Some(at)).is_none(), "read again for a draft");
+        s.complete(&sid, &turn, "this");
+        let (after, view) = news(&s.core, Some(at)).unwrap_or_else(|| panic!("not read"));
+        assert!(news(&s.core, Some(after)).is_none());
+
+        let broken = Arc::new(flag());
+        let other = broken.clone();
+        let poison = move || other.with(|_| panic!("poisoned for the test"));
+        assert!(std::thread::spawn(poison).join().is_err());
+        assert!(!emit_answers(&view, &broken), "taken for written");
+        let flag = flag();
+        assert!(emit_answers(&view, &flag));
+        assert_eq!(events(&flag).len(), 1);
     }
 
     /// #1694: requests of two conversations that waited together get a turn
