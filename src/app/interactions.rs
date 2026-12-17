@@ -416,12 +416,10 @@ pub(super) async fn handle_text(
     message: &Message,
     user: i64,
     text: &str,
-    copied: bool,
 ) -> Result<TextAnswer> {
     let key = SessionKey::new(message.chat.id, message.message_thread_id);
-    if !copied
-        && normalize_command(text, shared.bot_username().as_deref())
-            .is_some_and(|(command, _)| command == "/stop")
+    if normalize_command(text, shared.bot_username().as_deref())
+        .is_some_and(|(command, _)| command == "/stop")
     {
         disarm_text(shared, key, user).await;
     }

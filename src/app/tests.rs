@@ -718,7 +718,7 @@ async fn maintenance_hold_blocks_queued_turn_and_public_admission() {
         .unwrap();
     let result = turns::process_turn(
         app.clone(),
-        Executions::default(),
+        Arc::new(StdMutex::new(None)),
         Arc::new(StdMutex::new(None)),
         QueuedTurn {
             flag_return: None,
@@ -809,7 +809,7 @@ async fn failed_queue_admission_is_visible_without_redispatch() {
         key,
         SessionWorkerHandle {
             sender,
-            executions: Default::default(),
+            cancel: Arc::new(StdMutex::new(None)),
             steer: Arc::new(StdMutex::new(None)),
         },
     );
@@ -1974,11 +1974,10 @@ async fn sends_plain_text_to_the_active_turn() {
         session_key,
         SessionWorkerHandle {
             sender: turn_tx,
-            executions: Default::default(),
+            cancel: Arc::new(StdMutex::new(None)),
             steer: Arc::new(StdMutex::new(Some(ActiveTurnSteerHandle {
                 harness: crate::execution::Harness::Codex,
                 turn_id: 17,
-                execution: Executions::default().begin(CancellationToken::new()),
                 attributed_root: false,
                 claude_goal_clear: Default::default(),
                 physical_turn: Arc::new(StdMutex::new(None)),
@@ -2017,78 +2016,6 @@ async fn fresh_financial_execution_request_uses_ordinary_human_fallback() {
     check_rejected_steering(CodexSteerError::FreshExecutionRequired).await;
 }
 
-/// Every way a human stops a session closes its turn to what comes after and
-/// settles what it took before. A later execution is not touched, also when the
-/// Stop was given before that one and comes late.
-#[tokio::test]
-async fn every_stop_closes_the_turn_it_stops_and_no_other() {
-    let key = SessionKey::new(100, Some(2));
-    for stop in [
-        "/stop",
-        "/interrupt",
-        "stop",
-        "#Alpha stop",
-        "topics interrupt-turn",
-    ] {
-        let (mut app, _db) = sample_app();
-        Arc::get_mut(&mut app.shared).unwrap().config.interaction = Some(
-            serde_json::from_value(serde_json::json!({
-                "human_id":100,"chat_id":100,"topic_id":1
-            }))
-            .unwrap(),
-        );
-        app.ensure_session(key, 100).unwrap();
-        let session = app.shared.store.get_session(key).unwrap().unwrap();
-        let turn = app
-            .shared
-            .store
-            .record_turn_started(session.id, &sample_turn_request(key))
-            .unwrap();
-        let executions = Executions::default();
-        app.workers.lock().await.insert(
-            key,
-            SessionWorkerHandle {
-                sender: mpsc::unbounded_channel().0,
-                executions: executions.clone(),
-                steer: Default::default(),
-            },
-        );
-        let open = executions.begin(CancellationToken::new());
-        let mut handle = routing::steer_gate_tests::handle(turn);
-        handle.execution = open.clone();
-        assert!(steering(Some(&handle)).is_some(), "{stop}");
-        let captured = voice::snapshot(&app).await;
-        match stop {
-            "/stop" => assert!(app.stop_session(key).await),
-            "/interrupt" => assert!(app.interrupt_session(key).await),
-            "stop" => assert!(app.stop_order_interrupt(key, None).await),
-            "#Alpha stop" => {
-                let requested = voice::INTERRUPT_TARGETS
-                    .scope(captured.clone(), async { voice::interrupt_snapshot(key) })
-                    .await;
-                assert_eq!(requested, Some(true));
-            }
-            _ => {
-                let command = format!("{stop} 2 {turn}");
-                let reply = stopping::command(&app, 100, &command, None).await.unwrap();
-                assert_eq!(reply["interruption_requested"], true);
-            }
-        }
-        assert!(open.stopped() && open.is_cancelled(), "{stop}");
-        assert!(steering(Some(&handle)).is_none(), "{stop}");
-
-        let later = executions.begin(CancellationToken::new());
-        let requested = voice::INTERRUPT_TARGETS
-            .scope(captured, async { voice::interrupt_snapshot(key) })
-            .await;
-        assert_eq!(requested, Some(false), "{stop}");
-        assert!(!later.stopped() && !later.is_cancelled(), "{stop}");
-        // The end of a turn is nobody's Stop.
-        executions.end();
-        assert!(!later.stopped() && later.is_cancelled(), "{stop}");
-    }
-}
-
 async fn check_rejected_steering(rejection: CodexSteerError) {
     let (app, _db) = sample_app();
     let session_key = SessionKey::new(1, Some(2));
@@ -2099,11 +2026,10 @@ async fn check_rejected_steering(rejection: CodexSteerError) {
         session_key,
         SessionWorkerHandle {
             sender: turn_tx,
-            executions: Default::default(),
+            cancel: Arc::new(StdMutex::new(None)),
             steer: Arc::new(StdMutex::new(Some(ActiveTurnSteerHandle {
                 harness: crate::execution::Harness::Codex,
                 turn_id: 17,
-                execution: Executions::default().begin(CancellationToken::new()),
                 attributed_root: false,
                 claude_goal_clear: Default::default(),
                 physical_turn: Arc::new(StdMutex::new(None)),
@@ -2139,11 +2065,10 @@ async fn keeps_steering_pending_past_the_previous_timeout() {
         session_key,
         SessionWorkerHandle {
             sender: turn_tx,
-            executions: Default::default(),
+            cancel: Arc::new(StdMutex::new(None)),
             steer: Arc::new(StdMutex::new(Some(ActiveTurnSteerHandle {
                 harness: crate::execution::Harness::Codex,
                 turn_id: 17,
-                execution: Executions::default().begin(CancellationToken::new()),
                 attributed_root: false,
                 claude_goal_clear: Default::default(),
                 physical_turn: Arc::new(StdMutex::new(None)),
@@ -4225,7 +4150,7 @@ async fn retired_queue_packet_never_runs_after_stop_release() {
     // Dequeue after release. No HTTP/native fixture is available: any execution fails.
     process_turn(
         app.clone(),
-        Executions::default(),
+        Arc::new(StdMutex::new(None)),
         Arc::new(StdMutex::new(None)),
         packet,
         None,

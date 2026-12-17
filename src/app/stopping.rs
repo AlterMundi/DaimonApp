@@ -220,14 +220,16 @@ pub(super) async fn command(
         );
         let worker = app.workers.lock().await.get(&key).cloned();
         let requested = if let Some(worker) = worker {
-            let running = worker.executions.running();
-            if let Some(execution) = running.filter(|execution| !execution.is_cancelled())
+            let cancel = worker.cancel.lock().expect("cancel mutex poisoned");
+            let token = cancel.as_ref().filter(|token| !token.is_cancelled());
+            if let Some(token) = token
                 && app
                     .shared
                     .store
                     .owned_topic_turn_running(key, human, local_turn)?
             {
-                execution.stop()
+                token.cancel();
+                true
             } else {
                 false
             }

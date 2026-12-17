@@ -43,7 +43,7 @@ pub(super) async fn attach_active(app: &App, human: i64, args: &str) -> Result<s
         .lock()
         .await
         .get(&key)
-        .is_some_and(|w| w.executions.busy())
+        .is_some_and(|w| w.cancel.lock().expect("cancel mutex poisoned").is_some())
     {
         bail!("This receiving process already has a worker for the selected session");
     }
@@ -60,7 +60,9 @@ pub(super) async fn attach_active(app: &App, human: i64, args: &str) -> Result<s
         // Metadata awaits cannot let observation supersede a newly queued human
         // goal command. Hold local admission while comparing the retained intent.
         let workers = app.workers.lock().await;
-        if workers.get(&key).is_some_and(|w| w.executions.busy())
+        if workers
+            .get(&key)
+            .is_some_and(|w| w.cancel.lock().expect("cancel mutex poisoned").is_some())
             || !app
                 .shared
                 .store
@@ -185,8 +187,8 @@ pub(super) fn arbiter_turn_cap(shared: &AppShared, key: SessionKey) -> Option<st
         .map(|minutes| std::time::Duration::from_secs(u64::from(minutes) * 60))
 }
 
-/// End an arbiter turn at its cap. No human stopped it, so a steer it refuses
-/// then may still run. The caller aborts the returned task when the turn ends.
+/// Stop an arbiter turn at its cap through the same cancellation a paired
+/// stop order uses. The caller aborts the returned task when the turn ends.
 pub(super) fn arbiter_turn_deadline(
     shared: &AppShared,
     key: SessionKey,
@@ -563,7 +565,7 @@ async fn activate(
         .lock()
         .await
         .get(&session.key)
-        .and_then(SessionWorkerHandle::steering);
+        .and_then(|w| w.steer.lock().expect("steer mutex poisoned").clone());
     if let Some(attached) = attached {
         let activation = GoalActivation {
             intent: Uuid::now_v7().to_string(),
@@ -835,7 +837,7 @@ pub(super) async fn control_live(
         .lock()
         .await
         .get(&session.key)
-        .and_then(SessionWorkerHandle::steering);
+        .and_then(|w| w.steer.lock().expect("steer mutex poisoned").clone());
     let Some(attached) = attached else {
         return Ok(false);
     };
@@ -1064,7 +1066,7 @@ pub(super) async fn session_control(
                 .lock()
                 .await
                 .get(&key)
-                .and_then(SessionWorkerHandle::steering);
+                .and_then(|w| w.steer.lock().expect("steer mutex poisoned").clone());
             let activation = GoalActivation {
                 intent: Uuid::now_v7().to_string(),
                 native_thread: session.codex_thread_id.clone(),

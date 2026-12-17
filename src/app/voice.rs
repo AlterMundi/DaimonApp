@@ -2,23 +2,38 @@
 use super::*;
 
 tokio::task_local! {
-    // The exact execution of each session when the original entered. Never look
-    // up a newer one when a delayed transcript finally identifies its destination.
-    pub(super) static INTERRUPT_TARGETS: HashMap<SessionKey, Execution>;
+    // Tokens identify exact owned executions. Never look up a newer current turn
+    // when a delayed transcript finally identifies its destination.
+    pub(super) static INTERRUPT_TARGETS: HashMap<SessionKey, CancellationToken>;
 }
 
 pub(super) fn interrupt_snapshot(target: SessionKey) -> Option<bool> {
     INTERRUPT_TARGETS
-        .try_with(|targets| targets.get(&target).is_some_and(Execution::stop))
+        .try_with(|targets| {
+            targets.get(&target).is_some_and(|token| {
+                if token.is_cancelled() {
+                    return false;
+                }
+                token.cancel();
+                true
+            })
+        })
         .ok()
 }
 
-pub(super) async fn snapshot(app: &App) -> HashMap<SessionKey, Execution> {
+pub(super) async fn snapshot(app: &App) -> HashMap<SessionKey, CancellationToken> {
     app.workers
         .lock()
         .await
         .iter()
-        .filter_map(|(key, worker)| Some((*key, worker.executions.running()?)))
+        .filter_map(|(key, worker)| {
+            worker
+                .cancel
+                .lock()
+                .expect("cancel mutex poisoned")
+                .clone()
+                .map(|token| (*key, token))
+        })
         .collect()
 }
 
@@ -124,7 +139,7 @@ pub(super) async fn handle(
                 };
                 return super::conversation_inputs::submit_general_telegram_original(&app, human, update, &text, original, Some(voice)).await.map(|_| ());
             }
-            if routing::handle(&app,&message,human,&text,false).await? {return Ok(());}
+            if routing::handle(&app,&message,human,&text).await? {return Ok(());}
             // Voice bypasses the general slash-command dispatcher. Routing/status
             // and scoped controls above retain their existing trusted path; other
             // content reaches the dialogue with explicit machine provenance.

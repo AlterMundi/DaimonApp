@@ -293,7 +293,7 @@ pub(super) async fn tool(
             let (phase,receipt)=match super::goals::control_live(app,&target_session,control).await {
                 Ok(true)=>receipt_slot.lock().expect("goal control receipt mutex poisoned").clone().unwrap_or_else(||("uncertain".into(),json!({"error":"Subscriber returned without a matched goal receipt","automatic_retry":false}))),
                 Ok(false)=>{
-                    if app.workers.lock().await.get(&target).is_some_and(|w| w.executions.busy()) {
+                    if app.workers.lock().await.get(&target).is_some_and(|w| w.cancel.lock().expect("cancel mutex poisoned").is_some()) {
                         ("known_unsent".into(),json!({"error":"Selected writer is preparing; no independent goal mutation submitted","automatic_retry":false}))
                     }else{app.shared.codex.conditional_goal_metadata(native,&plan,&admission,mutation_origin(&value)).await}
                 },
@@ -382,7 +382,7 @@ pub(super) async fn activate_control(
         .lock()
         .await
         .get(&target.key)
-        .and_then(SessionWorkerHandle::steering);
+        .and_then(|w| w.steer.lock().expect("steer mutex poisoned").clone());
     let activation = |control: crate::codex::GoalMetadataControl| crate::codex::GoalActivation {
         intent: id.to_owned(),
         native_thread: Some(native.clone()),
@@ -440,7 +440,7 @@ pub(super) async fn activate_control(
             .lock()
             .await
             .get(&target.key)
-            .is_some_and(|w| w.executions.busy())
+            .is_some_and(|w| w.cancel.lock().expect("cancel mutex poisoned").is_some())
         {
             app.shared.store.goal_control_finish(human,entry,id,&attempt,"known_unsent",&json!({"error":"Selected writer is still preparing; no goal mutation submitted","automatic_retry":false}))?;
             return app.shared.store.goal_control_read(human, entry, id);

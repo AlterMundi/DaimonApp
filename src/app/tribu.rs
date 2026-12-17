@@ -42,7 +42,6 @@ pub(super) async fn handle_topic_control(
     message: &Message,
     human: i64,
     text: &str,
-    copied_stop: bool,
 ) -> Result<bool> {
     let key = SessionKey::new(message.chat.id, message.message_thread_id);
     let Some(p) = app.shared.config.tribu.as_ref().filter(|p| p.key() == key) else {
@@ -96,20 +95,19 @@ pub(super) async fn handle_topic_control(
         app.send_status(key.chat_id,Some(key.thread_id),&format!("Tribu: {}. Maximum {} seconds per turn. Queued inputs withdrawn on pause are not replayed. Unknown execution blocks dispatch.\n{}",if state["paused"]==true {"paused"}else{"accepting human requests"},p.deadline_seconds,serde_json::to_string_pretty(&state)?)).await?;
         return Ok(true);
     }
-    let command = text.starts_with('/') && !copied_stop;
-    if command && !matches!(control, "/stop" | "/status" | "/questions" | "/help") {
+    if text.starts_with('/') && !matches!(control, "/stop" | "/status" | "/questions" | "/help") {
         app.send_status(key.chat_id,Some(key.thread_id),"This dedicated Tribu topic keeps one native conversation and its runtime limits. Use /tribu pause, /tribu resume, /tribu status or /stop; session replacement and goal/review commands are disabled here.").await?;
         return Ok(true);
     }
-    if command && control == "/stop" {
+    if control == "/stop" {
         app.stop_session(key).await;
         interrupt_active(app, key).await;
     }
-    if !command {
+    if !text.starts_with('/') {
         reconcile_pending(&app.shared, key).await?;
     }
     let state = app.shared.store.tribu_status(key)?;
-    if !command
+    if !text.starts_with('/')
         && (state["paused"] == true || state["undetermined_count"].as_i64().is_some_and(|n| n > 0))
     {
         app.send_status(key.chat_id,Some(key.thread_id),"Tribu is paused or has an uncertain native turn. Your input stays in the input journal; no model was started. /tribu status shows the retained state.").await?;

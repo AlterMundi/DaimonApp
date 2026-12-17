@@ -319,21 +319,16 @@ def steer_as_the_turn_ends(binary, author, reply):
         j.close()
 
 
-COPIED = (
-    ('forwarded by the human', {'forward_origin': {'type': 'hidden_user', 'date': 1740000000, 'sender_user_name': 'Fixture'}}),
-    ('written through a bot', {'via_bot': {'id': 77, 'is_bot': True, 'first_name': 'Fixture'}}),
-)
-
-
 class Stopped(Sessions):
     def starts(self, text):
         return sum(r.get('method') == 'turn/start' and text in steer_text(r['params']) for r in list(self.rpc))
 
     def told(self):
-        """On Telegram, or in DaimonApp for what was written there."""
-        texts = [m['text'] for m, _ in list(self.messages)]
-        texts += [value for value, in self.row("SELECT details_json FROM audit_log WHERE action='canonical_routing_notice'")]
-        return sum('stopped before this session took your message' in text.lower() for text in texts)
+        """Inputs kept without an answer of the app-server: a message on Telegram,
+        or the state DaimonApp shows with what was written there."""
+        shown, = self.row("SELECT count(*) FROM conversation_inputs WHERE phase='uncertain'")[0]
+        return shown + sum('acceptance is unconfirmed' in m['text'] or 'acceptance is being checked' in m['text']
+                           for m, _ in list(self.messages))
 
 
 class Stops(Stopped, Voice):
@@ -363,7 +358,10 @@ class Stops(Stopped, Voice):
 
         def refuse():
             for m, send in reversed(steers):
-                send({'id': m['id'], 'error': {'code': -32600, 'message': 'no active turn to steer'}})
+                try:
+                    send({'id': m['id'], 'error': {'code': -32600, 'message': 'no active turn to steer'}})
+                except OSError:
+                    pass  # A stopped turn does not wait for it.
             time.sleep(.3)
         return refuse
 
@@ -374,7 +372,6 @@ def stop_settles_open_steers(binary, stop, refused):
     turn has not ended, starts the next one."""
     markers = ('First open input.', 'Second open input.')
     fresh = 'Fresh work after the Stop.'
-    waited = []
     j = Stops(binary, control=True)
     try:
         j.prepare()
@@ -386,7 +383,6 @@ def stop_settles_open_steers(binary, stop, refused):
             j.admit('#Alpha ' + fresh, topic=1)
             j.wait(lambda: len(j.instructions(7)) == 4)
             time.sleep(.3)
-            waited.append(j.instructions(7)[3][1])
             refuse()
         if refused == 'before the turn ends':
             j.on_interrupt = turn_held
@@ -395,15 +391,13 @@ def stop_settles_open_steers(binary, stop, refused):
         if refused == 'after the turn ended':
             time.sleep(.5)
             refuse()
-        j.wait(lambda: [row[1] for row in j.instructions(7)][1:3] == ['rejected', 'rejected'])
+        j.wait(lambda: [row[1] for row in j.instructions(7)][1:3] == ['uncertain', 'uncertain'])
         j.wait(lambda: j.told() == 2)
         if refused == 'after the turn ended':
             j.idle()
             time.sleep(1)
             assert not any(j.starts(marker) for marker in markers), j.rpc
             j.admit('#Alpha ' + fresh, topic=1)
-        else:
-            assert waited == ['queued'], waited
         j.wait(lambda: len(j.instructions(7)) == 4 and j.instructions(7)[3][1] == 'accepted')
         assert j.starts(fresh) == 1 and not any(fresh in text for text in j.steers('native-topic-7')), j.rpc
         j.answer(7, 'Fresh work is done.', covered=[j.instructions(7)[3][0]])
@@ -454,24 +448,38 @@ def stop_closes_the_turn_of_the_general(binary, surface):
         j.close()
 
 
-def copied_stop_is_text(binary, how, fields):
-    """Only the human's own words stop the work: in a message that was forwarded
-    or came through a bot they are text, as a direct stop phrase's are."""
+def stop_behind_an_open_steer(binary, stop):
+    """A message to the turn and then the Stop, both in its own topic: the Stop
+    waits there until the message has an outcome. The turn ends and the message
+    is refused: it does not start another turn after the Stop."""
+    marker, fresh = 'Open input of this topic.', 'Fresh work after the Stop.'
     j = Stops(binary, control=True)
     try:
         j.prepare()
         j.allow_native_launch = True
-        j.admit('#Alpha Work for a while.', topic=1)
-        j.wait(lambda: j.instructions(7) and j.instructions(7)[0][1] == 'accepted')
-        for number, (text, topic) in enumerate((('#Alpha stop', 1), ('#Alpha /interrupt', 1),
-                                               ('/stop', 7), ('/interrupt', 7)), 1):
-            j.admit(text, topic=topic, message_fields=fields)
-            j.wait(lambda: len(j.steers('native-topic-7')) == number)
-            assert text.split()[-1] in j.steers('native-topic-7')[-1], j.steers('native-topic-7')
-        assert not any(r.get('method') == 'turn/interrupt' for r in list(j.rpc))
-        j.answer(7, 'All the work is done.')
-        j.wait(lambda: j.has('All the work is done.', 1))
-        print(f'PASS a stop in a message {how} is text')
+        thread = 'native-topic-7'
+        j.admit('Work for a while.', topic=7)
+        j.wait(lambda: thread in j.runs)
+        j.defer_steer = marker
+        j.admit(marker, topic=7)
+        j.wait(j.steer_deferred.is_set)
+        m, send = j.deferred_steer
+        update = j.admit(stop, topic=7)
+        j.wait(lambda: j.row('SELECT status FROM incoming_updates WHERE update_id=?', (update,)) == [('received',)])
+        j.answer(7, 'The work is done.')
+        time.sleep(.25)
+        try:
+            send({'id': m['id'], 'error': {'code': -32600, 'message': 'no active turn to steer'}})
+        except OSError:
+            pass
+        j.wait(lambda: j.row('SELECT status FROM incoming_updates WHERE update_id=?', (update,)) == [('handled',)])
+        j.idle()
+        j.admit(fresh, topic=7)
+        j.wait(lambda: j.starts(fresh))
+        j.answer(7, 'Fresh work is done.')
+        j.wait(lambda: j.has('Fresh work is done.', 7))
+        assert (j.starts(marker), j.told(), j.starts(fresh)) == (0, 1, 1), j.rpc
+        print(f'PASS {stop!r} behind an open steer of its topic')
     finally:
         j.close()
 
@@ -1172,8 +1180,8 @@ if __name__=='__main__':
     late_stop_leaves_the_next_execution(binary)
     for surface in ('Telegram', 'DaimonApp'):
         stop_closes_the_turn_of_the_general(binary, surface)
-    for how, fields in COPIED:
-        copied_stop_is_text(binary, how, fields)
+    for stop in ('/stop', '/interrupt'):
+        stop_behind_an_open_steer(binary, stop)
     scheduled_local_hold(binary, int(os.environ.get("SESSION_HOLD_TEST_SECONDS", "8")))
     expired_dependency_returns_to_caller_after_restart(binary)
     dependent_hold_and_cancellation(binary)

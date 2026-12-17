@@ -39,7 +39,6 @@ mod conversation_requests;
 mod creation;
 mod dialogue;
 mod execution_status;
-mod executions;
 mod foreground;
 mod forum;
 mod general;
@@ -150,13 +149,7 @@ use crate::{
     },
 };
 
-use self::{
-    auth::*,
-    executions::{Execution, Executions, steering},
-    presentation::*,
-    support::*,
-    turns::*,
-};
+use self::{auth::*, presentation::*, support::*, turns::*};
 
 #[derive(Clone)]
 pub struct App {
@@ -254,7 +247,7 @@ impl Drop for CommandActivity {
 #[derive(Clone)]
 struct SessionWorkerHandle {
     sender: mpsc::UnboundedSender<QueuedTurn>,
-    executions: Executions,
+    cancel: Arc<StdMutex<Option<CancellationToken>>>,
     steer: Arc<StdMutex<Option<ActiveTurnSteerHandle>>>,
 }
 
@@ -262,7 +255,6 @@ struct SessionWorkerHandle {
 struct ActiveTurnSteerHandle {
     harness: crate::execution::Harness,
     turn_id: i64,
-    execution: Execution,
     attributed_root: bool,
     claude_goal_clear: Arc<StdMutex<Option<String>>>,
     physical_turn: Arc<StdMutex<Option<String>>>,
@@ -273,13 +265,6 @@ struct ActiveTurnSteerHandle {
     steer_gate: Arc<StdMutex<routing::SteerGate>>,
     /// Aggressive steering modes the worker negotiated for this turn.
     steer_modes: Arc<StdMutex<Option<steer_modes::SteerModes>>>,
-}
-
-impl SessionWorkerHandle {
-    /// The turn at work that takes what is written to it now.
-    fn steering(&self) -> Option<ActiveTurnSteerHandle> {
-        steering(self.steer.lock().expect("steer mutex poisoned").as_ref()).cloned()
-    }
 }
 
 impl ActiveTurnSteerHandle {
@@ -516,15 +501,6 @@ struct TurnWorkspace {
 }
 
 impl AppShared {
-    /// The general's turn at work that takes what is written to it now.
-    fn general_steering(&self) -> Option<ActiveTurnSteerHandle> {
-        let turn = self
-            .general_steer
-            .lock()
-            .expect("general steer mutex poisoned");
-        steering(turn.as_ref()).cloned()
-    }
-
     fn bot_username(&self) -> Option<String> {
         self.bot_metadata
             .lock()
@@ -1002,8 +978,6 @@ impl App {
         let direct_human_text = update.direct_human_text;
         let direct_human_attachment = update.direct_human_attachment;
         let forwarded = update.forwarded_origin.is_some();
-        let copied = update.copied;
-        let copied_stop = copied && update.names_stop(self.shared.bot_username().as_deref());
         let Some(message) = update.message else {
             return Ok(());
         };
@@ -1137,7 +1111,7 @@ impl App {
                     .is_some_and(|cfg| cfg.human_id == from.id)
             {
                 if text.starts_with("/interaction") {
-                    routing::handle(self, &message, from.id, text, copied).await?;
+                    routing::handle(self, &message, from.id, text).await?;
                     return Ok(());
                 }
                 if let Some((command, args)) =
@@ -1300,21 +1274,20 @@ impl App {
         {
             return Ok(());
         }
-        if tribu::handle_topic_control(self, &message, from.id, text, copied_stop).await? {
+        if tribu::handle_topic_control(self, &message, from.id, text).await? {
             return Ok(());
         }
         if is_foreign_bot_command(text, self.shared.bot_username().as_deref()) {
             return Ok(());
         }
-        if routing::explicit(text) && routing::handle(self, &message, from.id, text, copied).await?
-        {
+        if routing::explicit(text) && routing::handle(self, &message, from.id, text).await? {
             return Ok(());
         }
         if goals::handle_edit_reply(self, &message, from.id, text).await? {
             return Ok(());
         }
         let task_feedback =
-            interactions::handle_text(&self.shared, &message, from.id, text, copied).await?;
+            interactions::handle_text(&self.shared, &message, from.id, text).await?;
         if matches!(task_feedback, interactions::TextAnswer::Handled) {
             return Ok(());
         }
@@ -1328,19 +1301,17 @@ impl App {
             _ => None,
         };
         let text = feedback.as_deref().unwrap_or(text);
-        if routing::handle(self, &message, from.id, text, copied).await? {
+        if routing::handle(self, &message, from.id, text).await? {
             return Ok(());
         }
-        // A stop inside copied content is text like the rest of it.
-        if !copied_stop
-            && self
-                .dispatch_command_text(
-                    &user,
-                    &message,
-                    text,
-                    direct_human_text.then_some(update.update_id),
-                )
-                .await?
+        if self
+            .dispatch_command_text(
+                &user,
+                &message,
+                text,
+                direct_human_text.then_some(update.update_id),
+            )
+            .await?
         {
             return Ok(());
         }
@@ -3664,7 +3635,12 @@ impl App {
             stopping::input_epoch(&self.shared, request.session_key)?
         };
         let handle = self.worker_for(request.session_key).await?;
-        let queued_media = !request.attachments.is_empty() && handle.executions.busy();
+        let queued_media = !request.attachments.is_empty()
+            && handle
+                .cancel
+                .lock()
+                .expect("cancel mutex poisoned")
+                .is_some();
         let media_destination = request.session_key;
         let update_id = if stop_resume.is_some() {
             None
@@ -3752,7 +3728,7 @@ impl App {
             let Some(worker) = workers.get(&session_key) else {
                 return Ok(false);
             };
-            worker.steering()
+            worker.steer.lock().expect("steer mutex poisoned").clone()
         };
         let Some(active) = active else {
             return Ok(false);
@@ -3835,7 +3811,10 @@ impl App {
             .is_err()
         {
             active.attachments.release(attachments);
-            return self.refused_steer(session_key, update_id, &active).await;
+            if let Some(id) = update_id {
+                self.shared.store.reject_update_steer(id)?;
+            }
+            return Ok(false);
         }
 
         // An unconfirmed acknowledgement must not block later topic controls.
@@ -3863,8 +3842,11 @@ impl App {
                 error @ (CodexSteerError::Rejected(_) | CodexSteerError::FreshExecutionRequired),
             ))) => {
                 active.attachments.release(attachments);
-                tracing::debug!("active turn rejected steering: {error:?}");
-                self.refused_steer(session_key, update_id, &active).await
+                if let Some(id) = update_id {
+                    self.shared.store.reject_update_steer(id)?;
+                }
+                tracing::debug!("active turn rejected steering; queueing as a new turn: {error:?}");
+                Ok(false)
             }
             Ok(Ok(Err(CodexSteerError::Undetermined(_)))) | Ok(Err(_)) | Err(_) => {
                 if let Some(id) = update_id {
@@ -3876,32 +3858,6 @@ impl App {
                 Ok(true)
             }
         }
-    }
-
-    /// False when the refused input takes a turn of its own. When its execution
-    /// was stopped it is retained instead, and its human is told.
-    async fn refused_steer(
-        &self,
-        key: SessionKey,
-        update_id: Option<i64>,
-        active: &ActiveTurnSteerHandle,
-    ) -> Result<bool> {
-        if let Some(id) = update_id {
-            self.shared.store.reject_update_steer(id)?;
-        }
-        if !active.execution.stopped() {
-            return Ok(false);
-        }
-        if let Some(id) = update_id {
-            self.shared.store.stop_retain_input(id)?;
-        }
-        self.send_status(
-            key.chat_id,
-            Some(key.thread_id).filter(|value| *value != 0),
-            "Stopped before this session took your message. It was retained and is not sent again.",
-        )
-        .await?;
-        Ok(true)
     }
 
     async fn worker_for(&self, key: SessionKey) -> Result<SessionWorkerHandle> {
@@ -3920,11 +3876,11 @@ impl App {
         }
 
         let (tx, mut rx) = mpsc::unbounded_channel::<QueuedTurn>();
-        let executions = Executions::default();
+        let cancel = Arc::new(StdMutex::new(None));
         let steer = Arc::new(StdMutex::new(None));
         let handle = SessionWorkerHandle {
             sender: tx.clone(),
-            executions: executions.clone(),
+            cancel: cancel.clone(),
             steer: steer.clone(),
         };
         workers.insert(key, handle.clone());
@@ -3946,8 +3902,8 @@ impl App {
                 let human = recovery.instruction.human_id;
                 let id = recovery.instruction.id.clone();
                 let outcome =
-                    foreground::recover_resident_turn(&recovery_app, recovery, &executions).await;
-                executions.end();
+                    foreground::recover_resident_turn(&recovery_app, recovery, &cancel).await;
+                *cancel.lock().expect("cancel mutex poisoned") = None;
                 match outcome {
                     Ok(()) if !shared.shutdown.is_cancelled() => routing::finish_execution(
                         &recovery_app,
@@ -4016,7 +3972,8 @@ impl App {
                 // routing::begin/native_started retain and steer the older
                 // queued instruction into it under the existing correlation.
                 let (turn, capacity) = if turn.interaction.is_some() {
-                    let wait_cancel = executions.begin(CancellationToken::new()).signal();
+                    let wait_cancel = CancellationToken::new();
+                    *cancel.lock().expect("cancel mutex poisoned") = Some(wait_cancel.clone());
                     let wait = shared.worker_budget.acquire(key, &wait_cancel);
                     tokio::pin!(wait);
                     loop {
@@ -4091,7 +4048,7 @@ impl App {
                             Ok(lease) => {
                                 process_turn(
                                     app.clone(),
-                                    executions.clone(),
+                                    cancel.clone(),
                                     steer.clone(),
                                     turn,
                                     registration.clone(),
@@ -4105,7 +4062,7 @@ impl App {
                     }
                     Err(error) => (None, Err(error)),
                 };
-                executions.end();
+                *cancel.lock().expect("cancel mutex poisoned") = None;
                 *steer.lock().expect("steer mutex poisoned") = None;
                 // The settled Codex turn's stage on its human originals.
                 acceptance_reactions::wake(&shared);
@@ -4213,12 +4170,16 @@ impl App {
     }
 
     async fn interrupt_session(&self, key: SessionKey) -> bool {
-        let workers = self.workers.lock().await;
-        let running = workers.get(&key).and_then(|w| w.executions.running());
-        running.is_some_and(|execution| {
-            execution.stop();
+        let handle = self.workers.lock().await.get(&key).cloned();
+        let Some(handle) = handle else {
+            return false;
+        };
+        if let Some(cancel) = handle.cancel.lock().expect("cancel mutex poisoned").clone() {
+            cancel.cancel();
             true
-        })
+        } else {
+            false
+        }
     }
 
     async fn render_history_page(

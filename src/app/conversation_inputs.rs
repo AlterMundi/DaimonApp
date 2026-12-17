@@ -368,7 +368,9 @@ pub(super) async fn command(app: &App, human: i64, args: &str) -> Result<Value> 
             );
         }
         let worker = app.workers.lock().await.get(&cfg.entry()).cloned();
-        if let Some(worker) = worker.filter(|w| w.executions.busy()) {
+        if let Some(worker) =
+            worker.filter(|w| w.cancel.lock().expect("cancel mutex poisoned").is_some())
+        {
             let local = worker
                 .steer
                 .lock()
@@ -1360,7 +1362,13 @@ fn steer_general(app: &App, input: &ConversationInput) -> Result<bool> {
         }
         format!("{}{references}", input.portable_prompt())
     };
-    let Some(active) = app.shared.general_steering() else {
+    let Some(active) = app
+        .shared
+        .general_steer
+        .lock()
+        .expect("general steer mutex poisoned")
+        .clone()
+    else {
         return Ok(false);
     };
     let local = active.turn_id;
@@ -1389,10 +1397,6 @@ fn steer_general(app: &App, input: &ConversationInput) -> Result<bool> {
         response: send,
     };
     if active.sender.send(packet).is_err() {
-        if active.execution.stopped() {
-            stopped_steer(app, input, local)?;
-            return Ok(true);
-        }
         // The turn ended before the request reached it.
         return Ok(!app.shared.store.portable_steer_known_unsent(input, local)?);
     }
@@ -1404,9 +1408,6 @@ fn steer_general(app: &App, input: &ConversationInput) -> Result<bool> {
         let _ingress = app.shared.conversation_ingress.lock().await;
         let result: Result<()> = match answer {
             Ok(Ok(_)) => Ok(()),
-            Ok(Err(error)) if active.execution.stopped() && steer_proven_unsent(&error) => {
-                stopped_steer(&app, &input, local)
-            }
             Ok(Err(error)) if steer_proven_unsent(&error) => app
                 .shared
                 .store
@@ -1772,7 +1773,7 @@ const STEER_BATCH: usize = 8;
 async fn submit(app: App, input: ConversationInput) -> Result<()> {
     let worker = app.worker_for(input.entry).await?;
     let slot = worker.steer.lock().expect("steer mutex poisoned");
-    let Some(active) = steering(slot.as_ref()) else {
+    let Some(active) = slot.as_ref() else {
         return defer_and_enqueue(&app, &input, &worker, None, "steer_unavailable");
     };
     if !active.human_steer_allowed(&app.shared.store, input.entry, input.human)? {
@@ -1802,7 +1803,7 @@ pub(super) async fn reconsider_at_native_start(
     let worker = app.workers.lock().await.get(&entry).cloned();
     if let Some(worker) = worker {
         let slot = worker.steer.lock().expect("steer mutex poisoned");
-        if let Some(active) = steering(slot.as_ref()).filter(|v| v.turn_id == turn)
+        if let Some(active) = slot.as_ref().filter(|v| v.turn_id == turn)
             && let Err(error) = offer_older_inputs(app, &worker, active, entry, human)
         {
             tracing::warn!(%error, "Could not reconsider queued Conversation inputs");
@@ -1867,22 +1868,6 @@ fn defer_and_enqueue(
     Ok(())
 }
 
-/// A Stop took away this refused steer's retry: it is retained, and told.
-fn stopped_steer(app: &App, input: &ConversationInput, local_turn: i64) -> Result<()> {
-    app.shared.store.conversation_input_event(
-        input.human,
-        &input.id,
-        E::Rejected { local_turn },
-    )?;
-    let origin = crate::interaction::ReturnRoute {
-        chat_id: input.entry.chat_id,
-        thread_id: input.entry.thread_id,
-        message_id: None,
-    };
-    super::routing::notice_stopped(app.shared.clone(), origin, input.entry, "your message");
-    Ok(())
-}
-
 fn steer(
     app: &App,
     input: ConversationInput,
@@ -1944,18 +1929,13 @@ fn steer(
     )?;
     let turn = active.turn_id;
     if active.sender.send(packet).is_err() {
-        if active.execution.stopped() {
-            return stopped_steer(app, &input, turn);
-        }
         return defer_and_enqueue(app, &input, worker, Some(turn), "steer_channel_closed");
     }
     let app = app.clone();
     let worker = worker.clone();
-    let execution = active.execution.clone();
     tokio::spawn(async move {
         let result: Result<()> = async {
-            let answer = tokio::time::timeout(Duration::from_secs(10), receive).await;
-            match answer {
+            match tokio::time::timeout(Duration::from_secs(10), receive).await {
                 Ok(Ok(Ok(_))) => {
                     app.shared.store.conversation_input_event(
                         human,
@@ -1963,12 +1943,9 @@ fn steer(
                         E::Accepted { local_turn: turn },
                     )?;
                     let slot = worker.steer.lock().expect("steer mutex poisoned");
-                    if let Some(active) = steering(slot.as_ref()).filter(|v| v.turn_id == turn) {
+                    if let Some(active) = slot.as_ref().filter(|v| v.turn_id == turn) {
                         offer_older_inputs(&app, &worker, active, entry, human)?;
                     }
-                }
-                Ok(Ok(Err(error))) if execution.stopped() && steer_proven_unsent(&error) => {
-                    stopped_steer(&app, &input, turn)?;
                 }
                 Ok(Ok(Err(
                     error

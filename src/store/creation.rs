@@ -80,7 +80,12 @@ pub(super) fn creation_scope_for_update(
                 OR json_extract(doc,'$.context.empty_profile') IS NOT NULL)",
         params![topic, message.chat.id], |r| r.get(0),
     ).optional()?;
-    let control = id.is_some() && !update.copied && update.names_stop(None);
+    let control = id.is_some()
+        && message
+            .text
+            .as_deref()
+            .and_then(|text| crate::telegram::normalize_command(text, None))
+            .is_some_and(|(command, _)| matches!(command.as_str(), "/stop" | "/interrupt"));
     Ok((id, control))
 }
 

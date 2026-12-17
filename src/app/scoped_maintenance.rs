@@ -218,7 +218,7 @@ async fn mutate(
                 .lock()
                 .await
                 .get(&session.key)
-                .is_some_and(|w| w.executions.busy())
+                .is_some_and(|w| w.cancel.lock().expect("cancel mutex poisoned").is_some())
             {
                 (
                     "known_unsent".into(),
@@ -309,7 +309,7 @@ async fn restore_collector(
         .lock()
         .await
         .get(&target)
-        .and_then(SessionWorkerHandle::steering);
+        .and_then(|w| w.steer.lock().expect("steer mutex poisoned").clone());
     let activation = |control| crate::codex::GoalActivation {
         intent: id.into(),
         native_thread: Some(native.clone()),
@@ -361,7 +361,7 @@ async fn restore_collector(
         .lock()
         .await
         .get(&target)
-        .is_some_and(|w| w.executions.busy())
+        .is_some_and(|w| w.cancel.lock().expect("cancel mutex poisoned").is_some())
     {
         settled(
             "known_unsent",

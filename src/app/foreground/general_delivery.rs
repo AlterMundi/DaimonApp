@@ -73,7 +73,7 @@ pub(in crate::app) async fn run_general_delivery(
     app: &super::super::App,
     request: &crate::models::TurnRequest,
     source: GeneralSource<'_>,
-    executions: &super::super::Executions,
+    slot: std::sync::Arc<std::sync::Mutex<Option<tokio_util::sync::CancellationToken>>>,
 ) -> Result<()> {
     use crate::{interaction::MatrixDestination, store::MatrixAuthor};
     let store = &app.shared.store;
@@ -178,8 +178,8 @@ pub(in crate::app) async fn run_general_delivery(
         Some(selected) => store.workflow_native_submitting(&selected.id),
         None => Ok(()),
     });
-    let execution = executions.begin(app.shared.shutdown.child_token());
-    let cancel = execution.signal();
+    let cancel = app.shared.shutdown.child_token();
+    *slot.lock().expect("cancel mutex poisoned") = Some(cancel.clone());
     let physical = format!("claude-delivery:{local}");
     // Later human originals and returns may enter this running turn.
     let mut steering = WorkerSteering::general(
@@ -189,7 +189,6 @@ pub(in crate::app) async fn run_general_delivery(
         session.id,
         session.cwd.as_path(),
         local,
-        &execution,
     );
     let outcome = async {
         linked?;

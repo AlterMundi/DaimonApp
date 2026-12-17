@@ -375,7 +375,9 @@ async fn deliver(app: &App, id: &str, chat_kind: &str) -> Result<()> {
     }
     let active = {
         let workers = app.workers.lock().await;
-        workers.get(&key).and_then(SessionWorkerHandle::steering)
+        workers
+            .get(&key)
+            .and_then(|w| w.steer.lock().expect("steer mutex poisoned").clone())
     };
     if let Some(active) = active {
         if !app

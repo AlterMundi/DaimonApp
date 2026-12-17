@@ -1688,21 +1688,9 @@ pub struct Update {
     /// context and cannot supply direct human authorisation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) forwarded_origin: Option<serde_json::Value>,
-    /// Forwarded, or written through a bot: no words of it are a person's Stop.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub(crate) copied: bool,
 }
 
 impl Update {
-    /// Whether its text is the command `/stop` or `/interrupt`.
-    pub(crate) fn names_stop(&self, bot: Option<&str>) -> bool {
-        self.message
-            .as_ref()
-            .and_then(|message| message.text.as_deref())
-            .and_then(|text| normalize_command(text, bot))
-            .is_some_and(|(command, _)| matches!(command.as_str(), "/stop" | "/interrupt"))
-    }
-
     pub(crate) fn from_journal(payload: &str, media_group_id: Option<String>) -> Result<Self> {
         let mut input: Self = serde_json::from_str(payload)?;
         if let Some(message) = input.message.as_mut() {
@@ -1748,7 +1736,6 @@ impl Update {
                 .as_ref()
                 .is_some_and(|message| message.from.as_ref().is_some_and(|sender| !sender.is_bot))
         });
-        update.copied = update.message.is_some() && !human_origin;
         update.direct_human_text = human_origin
             && update.message.as_ref().is_some_and(|message| {
                 message.from.as_ref().is_some_and(|sender| !sender.is_bot)
@@ -2933,14 +2920,13 @@ mod forwarded_update_tests {
             }
         });
         let input = Update::from_poll(raw.clone()).unwrap();
-        assert!(input.copied && !input.direct_human_text && !input.direct_human_attachment);
+        assert!(!input.direct_human_text && !input.direct_human_attachment);
         let restored = Update::from_journal(&serde_json::to_string(&input).unwrap(), None).unwrap();
         assert_eq!(restored.forwarded_origin, Some(origin));
         assert_eq!(
             restored.message.unwrap().text.as_deref(),
             Some("/goal clear")
         );
-        assert!(restored.copied);
         assert!(!restored.direct_human_text && !restored.direct_human_attachment);
 
         raw["message"]["is_automatic_forward"] = serde_json::json!(true);

@@ -2645,7 +2645,7 @@ where
                     goal_active=goal.status=="active";
                     let _=on_event(CodexEvent::Progress(format!("Goal {}", goal.status))).await?;
                 } else if let Some(pending)=pending_steers.remove(&id) {
-                    if let Some(turn)=answer_steer(pending,result.as_ref(),error.as_ref(),on_event).await? {
+                    if let Some(turn)=answer_steer(pending,result.as_ref(),error.as_ref(),cancelled||cancel.is_cancelled(),on_event).await? {
                         if detached_returns.len()>=32 {bail!("Detached return observation bound exhausted; exact ACK retained");}
                         detached_returns.insert(turn);
                     }
@@ -2880,7 +2880,9 @@ where
     for (_,closed) in open_inputs.into_values() {
         closed.cancel();
     }
-    drain_steer_replies(&mut process, &mut pending_steers, on_event).await?;
+    if !cancelled {
+        drain_steer_replies(&mut process, &mut pending_steers, &cancel, on_event).await?;
+    }
     reject_outstanding_steers(VecDeque::new(), pending_steers);
     // Dropping deferred receivers tells the presentation task to retire its UI.
     drop(pending_approvals);
@@ -3121,11 +3123,13 @@ where
 }
 
 /// Settles one written steer with the app-server's reply. Returns the turn an
-/// internal return started instead of joining the expected one.
+/// internal return started instead of joining the expected one. A refusal lets
+/// the input run again, unless it is to `stay`: then it counts as no reply.
 async fn answer_steer<F, Fut>(
     pending: PendingSteer,
     result: Option<&Value>,
     error: Option<&RpcError>,
+    stay: bool,
     on_event: &mut F,
 ) -> Result<Option<String>>
 where
@@ -3160,17 +3164,23 @@ where
         })
         .await?;
     }
-    let _ = pending.response.send(response);
+    let _ = pending.response.send(match response {
+        Err(CodexSteerError::Rejected(reason)) if stay => {
+            Err(CodexSteerError::Undetermined(reason))
+        }
+        response => response,
+    });
     Ok(detached)
 }
 
 /// The turn's end may come before the replies to the steers it wrote. Closing
 /// the connection first would lose them, and with them an input the app-server
 /// refused. Only those replies are read: every start, tool and output that
-/// comes meanwhile belongs to other work.
+/// comes meanwhile belongs to other work. A cancel ends the wait.
 async fn drain_steer_replies<F, Fut>(
     process: &mut AppServerProcess,
     pending: &mut HashMap<u64, PendingSteer>,
+    cancel: &CancellationToken,
     on_event: &mut F,
 ) -> Result<()>
 where
@@ -3179,13 +3189,24 @@ where
 {
     let deadline = Instant::now() + STEER_REPLY_WAIT;
     while !pending.is_empty() {
-        let Ok(Ok(Some(message))) = timeout_at(deadline, process.next_message()).await else {
+        let message = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => break,
+            message = timeout_at(deadline, process.next_message()) => message,
+        };
+        let Ok(Ok(Some(message))) = message else {
             break; // Unconfirmed outcomes stay uncertain; never replay.
         };
         if let RpcMessage::Response { id, result, error } = message
             && let Some(steer) = pending.remove(&id)
         {
-            answer_steer(steer, result.as_ref(), error.as_ref(), on_event).await?;
+            // A direct message holds the later ones of its topic until it has an
+            // outcome, and a Stop may be among them: it does not run again.
+            let direct = steer
+                .client_id
+                .as_deref()
+                .is_some_and(|id| id.starts_with("telegram:"));
+            answer_steer(steer, result.as_ref(), error.as_ref(), direct, on_event).await?;
         }
     }
     Ok(())
@@ -5890,29 +5911,31 @@ mod tests {
     }
 
     /// The turn ends right after a steer was written: its reply still comes, or
-    /// the wait for it is bounded.
+    /// the wait for it is bounded. A cancelled run waits for nothing, and no
+    /// refusal of it lets the input run again. Nor does one of a direct message.
     #[cfg(unix)]
     #[tokio::test]
     async fn a_steer_written_as_its_turn_ends_has_an_outcome() {
-        for (reply, status) in [
-            (
-                Some(json!({"result":{"turnId":"ending-turn"}})),
-                "completed",
-            ),
-            (
-                Some(json!({"error":{"code":-32600,"message":"no active turn to steer"}})),
-                "completed",
-            ),
-            (
-                Some(json!({"error":{"code":-32600,"message":"no active turn to steer"}})),
-                "failed",
-            ),
-            (None, "completed"),
+        let accepted = Some(json!({"result":{"turnId":"ending-turn"}}));
+        let refused = Some(json!({"error":{"code":-32600,"message":"no active turn to steer"}}));
+        for (reply, status, how) in [
+            (accepted.clone(), "completed", ""),
+            (refused.clone(), "completed", ""),
+            (refused.clone(), "failed", ""),
+            (None, "completed", ""),
+            (accepted, "interrupted", "cancelled before the reply"),
+            (refused.clone(), "interrupted", "cancelled before the reply"),
+            (None, "interrupted", "cancelled before the reply"),
+            (refused.clone(), "completed", "cancelled during the wait"),
+            (refused, "completed", "direct message"),
         ] {
             let root = tempfile::tempdir().unwrap();
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let binary = proxy_fixture(root.path(), listener.local_addr().unwrap().port());
             let answer = reply.clone();
+            let cancel = CancellationToken::new();
+            let stop = cancel.clone();
+            let mut open = None;
             let server = tokio::spawn(async move {
                 let (stream, _) = listener.accept().await.unwrap();
                 let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
@@ -5936,6 +5959,19 @@ mod tests {
                         Some("turn/start") => packets.push(
                             json!({"id":request["id"],"result":{"turn":{"id":"ending-turn"}}}),
                         ),
+                        Some("turn/steer") if how == "cancelled before the reply" => {
+                            open = Some(request["id"].clone());
+                            stop.cancel();
+                        }
+                        Some("turn/interrupt") => {
+                            packets.push(json!({"id":request["id"],"result":{}}));
+                            if let Some(mut late) = answer.clone() {
+                                late["id"] = open.take().unwrap();
+                                packets.push(late);
+                            }
+                            packets.push(json!({"method":"turn/completed","params":{"threadId":"ending-thread","turn":{
+                                "id":"ending-turn","status":status}}}));
+                        }
                         Some("turn/steer") => {
                             for packet in [
                                 json!({"method":"item/completed","params":{"threadId":"ending-thread","turnId":"ending-turn","item":{
@@ -5950,6 +5986,10 @@ mod tests {
                             ] {
                                 let packet = WsMessage::Text(packet.to_string().into());
                                 socket.send(packet).await.unwrap();
+                            }
+                            if how == "cancelled during the wait" {
+                                tokio::time::sleep(Duration::from_millis(200)).await;
+                                stop.cancel();
                             }
                             if let Some(mut late) = answer.clone() {
                                 tokio::time::sleep(Duration::from_millis(300)).await;
@@ -5976,7 +6016,11 @@ mod tests {
                 images: vec![],
                 admission_check: None,
                 text: "One more thing".into(),
-                client_message_id: Some("one-more".into()),
+                client_message_id: Some(if how == "direct message" {
+                    "telegram:100:100:1".into()
+                } else {
+                    "one-more".into()
+                }),
                 goal: None,
                 response,
             });
@@ -5988,7 +6032,7 @@ mod tests {
                 .run_turn(
                     &session_with_sandbox("read-only"),
                     &request,
-                    CancellationToken::new(),
+                    cancel,
                     receiver,
                     move |event| {
                         assert!(
@@ -6003,28 +6047,28 @@ mod tests {
                     },
                 )
                 .await;
-            let case = format!("{reply:?} {status}");
-            match received.await.unwrap() {
-                Ok(turn) => {
-                    assert!(
-                        reply.as_ref().is_some_and(|r| r.get("result").is_some()),
-                        "{case}"
-                    );
-                    assert_eq!(turn.as_deref(), Some("ending-turn"));
+            let case = format!("{reply:?} {status} {how}");
+            let outcome = received.await.unwrap();
+            let expected = match &reply {
+                Some(reply) if reply.get("result").is_some() => {
+                    matches!(&outcome, Ok(Some(turn)) if turn == "ending-turn")
                 }
-                Err(CodexSteerError::Rejected(_)) => {
-                    assert!(
-                        reply.as_ref().is_some_and(|r| r.get("error").is_some()),
-                        "{case}"
-                    );
+                Some(_) if how.is_empty() => {
+                    matches!(outcome, Err(CodexSteerError::Rejected(_)))
                 }
-                Err(error) => assert!(reply.is_none(), "{case}: {error:?}"),
-            }
+                _ => matches!(outcome, Err(CodexSteerError::Undetermined(_))),
+            };
+            assert!(expected, "{case}: {outcome:?}");
             assert_eq!(result.is_ok(), status == "completed", "{case}");
             if let Ok(summary) = result {
                 assert_eq!(summary.assistant_text, "The answer", "{case}");
             }
-            assert!(started.elapsed() < STEER_REPLY_WAIT + Duration::from_secs(3));
+            let longest = if how.is_empty() {
+                STEER_REPLY_WAIT + Duration::from_secs(3)
+            } else {
+                STEER_REPLY_WAIT
+            };
+            assert!(started.elapsed() < longest, "{case}");
             server.abort();
         }
     }

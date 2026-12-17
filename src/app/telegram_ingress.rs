@@ -209,7 +209,12 @@ async fn dispatch_work(app: &App, key: SessionKey, work: Dispatch) -> Result<()>
             {
                 return Ok(());
             }
-            let stop = !update.copied && update.names_stop(app.shared.bot_username().as_deref());
+            let stop = update
+                .message
+                .as_ref()
+                .and_then(|message| message.text.as_deref())
+                .and_then(|text| normalize_command(text, app.shared.bot_username().as_deref()))
+                .is_some_and(|(command, _)| matches!(command.as_str(), "/stop" | "/interrupt"));
             if app.shared.store.begin_creation_aware_update(&update)? {
                 return Ok(());
             }
@@ -592,16 +597,14 @@ fn engine_flag_route(app: &App, update: &Update) -> Result<Route> {
         .message
         .as_ref()
         .and_then(|message| message.text.as_deref());
-    let bot = app.shared.bot_username();
-    let names_stop = update.names_stop(bot.as_deref());
-    // A stop inside copied content is text.
-    let command = text
-        .filter(|_| !(update.copied && names_stop))
-        .and_then(|text| normalize_command(text, bot.as_deref()));
+    let command =
+        text.and_then(|text| normalize_command(text, app.shared.bot_username().as_deref()));
     // A typed stop order inside an ordinary message is a stop too.
-    let stop_phrase =
-        !update.copied && command.is_none() && text.is_some_and(crate::stop_phrase::is_stop_order);
-    let stop = !update.copied && names_stop || stop_phrase;
+    let stop_phrase = command.is_none() && text.is_some_and(crate::stop_phrase::is_stop_order);
+    let stop = command
+        .as_ref()
+        .is_some_and(|(command, _)| matches!(command.as_str(), "/stop" | "/interrupt"))
+        || stop_phrase;
     let dedup = format!("tg:{}", update.update_id);
     // The operation this engine recognized travels with the update, so the
     // owning engine applies exactly it (`/stop status` is not a stop; a stop
