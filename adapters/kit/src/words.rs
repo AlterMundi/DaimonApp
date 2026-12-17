@@ -108,10 +108,7 @@ impl<B: Backend> Driver<B> {
         match &w.steer {
             None if can_steer && w.refused == 0 => {
                 let id = AttemptId::new(self.kit.next_id("words"));
-                let sent = self
-                    .b
-                    .steer_attempt(&mut self.kit, &id, render::SAY_FIRST)
-                    .is_ok();
+                let sent = self.b.steer(&mut self.kit, &id, render::SAY_FIRST).is_ok();
                 match self.owed() {
                     Some(w) if sent => w.steer = Some((id, Instant::now(), false)),
                     _ => self.silent(),

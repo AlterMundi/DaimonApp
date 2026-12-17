@@ -98,8 +98,10 @@ class Harness:
         self.deferred = []
 
     def entry(self, kind, content, **extra):
-        e = {'type': kind, 'sessionId': self.session, 'uuid': str(uuid.uuid4()), 'cwd': self.cwd,
-             'message': {'role': kind, 'content': content}, **extra}
+        self.record(kind, **{'message': {'role': kind, 'content': content}, **extra})
+
+    def record(self, kind, **fields):
+        e = {'type': kind, 'sessionId': self.session, 'uuid': str(uuid.uuid4()), 'cwd': self.cwd, **fields}
         with self.transcript.open('a') as f:
             f.write(json.dumps(e) + '\n')
 
@@ -239,7 +241,9 @@ class Harness:
             if s is not None:
                 steered.append(s)
                 self.native.received('steer', s)
-                self.entry('user', s)
+                # Seen with 2.1.346: no entry of the user, and only once it is taken in.
+                self.record('attachment', attachment={'type': 'queued_command', 'commandMode': 'prompt',
+                                                      'prompt': [{'type': 'text', 'text': s}], 'source_uuid': self.sent})
                 self.accepted(s, steer=True, silent=bool(d.get('steer_silent')))
                 self.first_work(parse(s), s)
                 continue

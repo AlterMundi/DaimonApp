@@ -155,9 +155,8 @@ pub fn common_args(kit: &Kit, req: &OpenReq, native: &str) -> Vec<String> {
     a
 }
 
-/// The session, and where its transcript was counted up to (a2).
 #[derive(Default)]
-struct Claude(sdk::Sdk, transcript::Cursor);
+struct Claude(sdk::Sdk);
 
 impl Backend for Claude {
     fn harness(&self) -> &'static str {
@@ -194,16 +193,8 @@ impl Backend for Claude {
     fn submit(&mut self, kit: &mut Kit, text: &str) -> Result<(), String> {
         self.0.submit(kit, text)
     }
-    fn steer_attempt(
-        &mut self,
-        _kit: &mut Kit,
-        attempt: &AttemptId,
-        text: &str,
-    ) -> Result<(), String> {
+    fn steer(&mut self, _kit: &mut Kit, attempt: &AttemptId, text: &str) -> Result<(), String> {
         self.0.steer(attempt, text)
-    }
-    fn answers_steers(&self) -> bool {
-        true
     }
     fn result_follows_stop(&self) -> bool {
         true
@@ -231,39 +222,11 @@ impl Backend for Claude {
     fn relocate(&mut self, kit: &mut Kit, workspace: &str) -> Result<(), String> {
         self.0.relocate(kit, workspace)
     }
-    fn history(
-        &mut self,
-        _kit: &mut Kit,
-        journal: &daimon_adapter_kit::Journal,
-    ) -> Vec<(u64, String)> {
-        transcript::history(journal)
-    }
-    fn anchor(&mut self, _kit: &mut Kit) -> Option<u64> {
-        let path = self.transcript();
-        self.1.lines(path.as_deref())
-    }
-    fn anchor_id(&mut self, _kit: &mut Kit) -> Option<String> {
-        self.1.boundary()
-    }
-    fn anchors_by_reference(&self) -> bool {
-        true
-    }
-    fn history_with_anchors(
-        &mut self,
-        _kit: &mut Kit,
-        journal: &daimon_adapter_kit::Journal,
-        refs: &[String],
-    ) -> (Vec<(u64, String)>, Vec<Option<u64>>) {
-        transcript::history_with_anchors(journal, refs)
-    }
     fn shutdown(&mut self, _kit: &mut Kit) {
         self.0.shutdown();
     }
     fn kill(&mut self, kit: &mut Kit) {
         self.0.kill(kit);
-    }
-    fn transcript(&self) -> Option<String> {
-        self.0.transcript.clone()
     }
 }
 

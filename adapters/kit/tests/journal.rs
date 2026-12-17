@@ -43,8 +43,6 @@ fn the_turn_that_shows_that_the_session_was_used_is_kept() {
             text: "Hello".into(),
             steer: false,
             ack,
-            anchor: None,
-            anchor_id: None,
         }],
         outcome: None,
         given: true,
