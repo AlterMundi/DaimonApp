@@ -31,6 +31,11 @@ pub struct JAttempt {
     pub anchor_id: Option<String>,
 }
 
+/// For a turn written before `JTurn::given`.
+const fn yes() -> bool {
+    true
+}
+
 /// One turn.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct JTurn {
@@ -42,6 +47,9 @@ pub struct JTurn {
     pub attempts: Vec<JAttempt>,
     /// The outcome, once known.
     pub outcome: Option<TurnResult>,
+    /// Its prompt may have reached the harness.
+    #[serde(default = "yes")]
+    pub given: bool,
     /// The outcome was never sent to the core.
     pub unreported: bool,
     /// The harness stopped the completed outcome early (#1637).
@@ -71,6 +79,9 @@ pub struct JTyped {
     pub text: String,
     /// The harness was ended before it answered.
     pub cut: bool,
+    /// It was sent to a core.
+    #[serde(default)]
+    pub told: bool,
 }
 
 /// The journal.
@@ -113,10 +124,10 @@ pub struct Journal {
     /// was told (see `Backend::rest`): the next worker reads from there.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rest: Option<String>,
-    /// The prompts given to the harness since, whole (normalized).
+    /// The prompts given to the harness since, byte for byte.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub given: Vec<String>,
-    /// What people typed in the harness, oldest first (bounded).
+    /// What people typed in the harness, oldest first (those told are bounded).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub typed: Vec<JTyped>,
     /// Texts written outside any turn, oldest first (bounded).
@@ -185,8 +196,23 @@ impl Journal {
         if self.typed.iter().all(|known| known.id != t.id) {
             self.typed.push(t);
         }
-        let cut = self.typed.len().saturating_sub(KEEP_LATE);
-        self.typed.drain(..cut);
+        let mut cut = self.typed.len().saturating_sub(KEEP_LATE);
+        self.typed.retain(|t| {
+            let drop = t.told && cut > 0;
+            cut -= usize::from(drop);
+            !drop
+        });
+    }
+
+    /// Tells what people typed, again at each open (the core keeps each once).
+    /// Whether some of it was told for the first time.
+    pub fn tell_typed(&mut self, tell: fn(&JTyped)) -> bool {
+        let mut first = false;
+        for t in &mut self.typed {
+            tell(t);
+            first |= !std::mem::replace(&mut t.told, true);
+        }
+        first
     }
 
     /// Evidence for one turn.
@@ -200,6 +226,14 @@ impl Journal {
                 .collect(),
             outcome: t.outcome.clone(),
             stopped_early: t.stopped_early.clone(),
+            // A steer is written here before the harness gets it.
+            given: Some(
+                t.attempts
+                    .iter()
+                    .filter(|a| a.steer || t.given)
+                    .map(|a| a.attempt.clone())
+                    .collect(),
+            ),
         }
     }
 }

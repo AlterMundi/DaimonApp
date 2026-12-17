@@ -1471,6 +1471,16 @@
           },
           "type": "array"
         },
+        "given": {
+          "description": "The attempts that may have reached the harness (1.9): any other was lost\nwith the worker before that. None where the adapter cannot tell.",
+          "items": {
+            "$ref": "#/$defs/AttemptId"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
         "outcome": {
           "anyOf": [
             {
