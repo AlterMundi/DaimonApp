@@ -528,6 +528,7 @@ pub(crate) struct Active {
     inputs: Vec<TurnInput>,
     prompt: String,
     committed: bool,
+    /// The harness took the prompt, which was committed before.
     echoed: bool,
     accepted: bool,
     steers: Vec<TurnInput>,
@@ -1516,7 +1517,7 @@ impl<B: Backend> Driver<B> {
     }
 
     pub(crate) fn in_turn(&self) -> bool {
-        self.turn.as_ref().is_some_and(|a| a.committed && a.echoed)
+        self.turn.as_ref().is_some_and(|a| a.echoed)
     }
 
     /// The one turn whose background work runs outside any turn, if known.
@@ -1670,7 +1671,7 @@ impl<B: Backend> Driver<B> {
                 }
             }
             Native::DraftsOver => {
-                if let Some(a) = self.turn.as_mut().filter(|a| a.committed && a.echoed) {
+                if let Some(a) = self.turn.as_mut().filter(|a| a.echoed) {
                     a.draft.clear();
                 } else {
                     self.outside_draft.clear();
@@ -1679,9 +1680,7 @@ impl<B: Backend> Driver<B> {
             Native::Text(draft) => {
                 self.seen();
                 // An empty chunk is no evidence that the model started.
-                if !draft.trim().is_empty()
-                    && self.turn.as_ref().is_some_and(|a| a.committed && a.echoed)
-                {
+                if !draft.trim().is_empty() {
                     self.accept();
                     if let Some(a) = self.turn.as_mut() {
                         a.draft = draft;
@@ -1692,14 +1691,12 @@ impl<B: Backend> Driver<B> {
             }
             Native::Part(text) => {
                 self.seen();
-                if self.turn.as_ref().is_some_and(|a| a.committed && a.echoed) {
-                    self.accept();
-                    if let Some(a) = self.turn.as_mut() {
-                        a.draft.clone_from(&text);
-                        a.parts.push(text.clone());
-                    }
-                    self.said(&text);
+                self.accept();
+                if let Some(a) = self.turn.as_mut() {
+                    a.draft.clone_from(&text);
+                    a.parts.push(text.clone());
                 }
+                self.said(&text);
             }
             Native::Aside(text) => {
                 self.seen();
@@ -1721,7 +1718,7 @@ impl<B: Backend> Driver<B> {
             }
             Native::Unrefused => self.unrefused(),
             Native::Work(spend) => {
-                if self.turn.as_ref().is_some_and(|a| a.committed && a.echoed) {
+                if self.in_turn() {
                     self.accept();
                     if let Some(a) = self.turn.as_mut() {
                         a.worked = true;
@@ -1864,7 +1861,7 @@ impl<B: Backend> Driver<B> {
     fn ended(&mut self, end: &End) {
         if let End::Incomplete(stopped) = end {
             // It completed; the core is told why it is short (#1637).
-            if let Some(a) = self.turn.as_mut().filter(|a| a.committed && a.echoed) {
+            if let Some(a) = self.turn.as_mut().filter(|a| a.echoed) {
                 a.stopped_early = Some(stopped.clone());
             }
             return self.ended(&End::Completed);
@@ -2014,13 +2011,6 @@ impl<B: Backend> Driver<B> {
             }
             return;
         }
-        // A turn whose prompt has not reached the model yet is the next one;
-        // the hook belongs to the turn that already ended. The core is still
-        // asked (it refuses while that turn is pending).
-        let next_queued = self
-            .turn
-            .as_ref()
-            .is_some_and(|a| !a.committed || !a.echoed);
         // An unconfirmed native goal state grants no continuation.
         let asks = self.closing.is_none()
             && self.caps.native_goal.is_some()
@@ -2033,7 +2023,10 @@ impl<B: Backend> Driver<B> {
             .as_ref()
             .filter(|_| self.kit.args.test_faults && self.b.result_follows_stop())
             .and_then(|a| hook_delay(&a.inputs));
-        if self.turn.is_some() && !next_queued && (asks || !self.b.result_follows_stop()) {
+        // A turn whose prompt has not reached the model yet is the next one;
+        // the hook belongs to the turn that already ended. The core is still
+        // asked (it refuses while that turn is pending).
+        if self.in_turn() && (asks || !self.b.result_follows_stop()) {
             self.accept();
             let r = self.completed();
             self.end_turn(r);
