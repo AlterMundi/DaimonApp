@@ -4,6 +4,7 @@
 
 use std::collections::BTreeMap;
 
+use super::files::completed;
 use super::{Core, Effect, conformance_key};
 use crate::contract::{
     AdapterEvent, CONTRACT_VERSION, InterruptSupport, RecoveredTurn, Request, SteerAck,
@@ -401,6 +402,7 @@ impl Core {
             return;
         }
         let late = !turn.is_live() || turn.state == TurnState::Recovering;
+        let open = self.may_answer(&a);
         match (a.state, ack) {
             (AttemptState::Incorporated | AttemptState::NotSent, _) => return,
             (_, SteerAck::Incorporated) => {
@@ -435,13 +437,14 @@ impl Core {
         let Some(mut o) = self.state.originals.get(&oid).cloned() else {
             return;
         };
+        // An earlier attempt can still bring an answer. Else it says nothing of a
+        // message that was sent again.
+        let last = o.attempts.last() == Some(attempt);
         if state == AttemptState::NotSent {
             o.declined_by.push(turn.id.clone());
-            let was_uncertain = matches!(o.phase, Phase::Uncertain { .. });
+            let again = last && matches!(o.phase, Phase::Submitting | Phase::Uncertain { .. });
             self.put_original(o);
-            if matches!(self.original(&oid).map(|o| o.phase), Ok(Phase::Submitting))
-                || was_uncertain
-            {
+            if again {
                 self.force_phase(&oid, Phase::Queued);
             }
             return;
@@ -451,15 +454,8 @@ impl Core {
             o.receipts.incorporation = Some(self.now);
         }
         self.put_original(o.clone());
-        let over = matches!(
-            &turn.state,
-            TurnState::Finished {
-                result: TurnResult::Completed { .. },
-                ..
-            }
-        );
-        if over && !self.answers_late(&turn, &o) {
-            return; // It was closed: this is evidence only.
+        if completed(&turn) && !open {
+            return; // This is evidence only.
         }
         if !turn.originals.contains(&oid) {
             let mut t = turn.clone();
@@ -473,6 +469,7 @@ impl Core {
         // Late: the turn already ended (or is being recovered).
         if let TurnState::Finished { result, .. } = &turn.state {
             match result {
+                _ if !last && !completed(&turn) => {}
                 TurnResult::Completed { parts, files } => {
                     self.force_phase(&oid, Phase::Accepted);
                     self.answer_late(&turn.id, &oid, parts, files);
