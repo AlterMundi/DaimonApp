@@ -328,7 +328,7 @@ impl Console {
         };
         let told = match &journal.rest {
             Some(rest) => transcript::offset(path, rest),
-            None => journal.turns.is_empty().then_some(0),
+            None => (!journal.turns.iter().any(|t| t.given)).then_some(0),
         };
         if told.is_none() {
             eprintln!("{path} is not what was read before: what was typed since is not told");
@@ -524,7 +524,7 @@ impl Console {
                     }
                     out.extend(ended.into_iter().map(Native::ToolEnd));
                 }
-                Some("user") if transcript::interrupted(&text) => {
+                Some("user") if transcript::interrupted(&e["message"]["content"]) => {
                     out.push(Native::Ended(End::Interrupted));
                 }
                 // A Stop hook leaves the same record, after the answer.

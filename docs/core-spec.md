@@ -774,7 +774,13 @@ end of, what an earlier worker left (a console that outlives its worker is ended
 The original stays recorded as `uncertain`; its notice, told once, says that the
 work was cut, that nothing is repeated and that the conversation goes on. The
 next turn's input carries one line that says so to the model, which then checks
-before it repeats an effect. An entry may let a human settle it or send it again
+before it repeats an effect. The answer to a steer may cross the end of its turn:
+the worker gets `interrupt_grace_ms` to give it and serves nothing meanwhile,
+then it is ended and the next one is asked in `open` (`recovering`). Declined, it
+waits again; incorporated, that turn answered it; only without an answer from
+either is it told. What a worker died without reading is not uncertain: the next
+one names the attempts that may have reached the harness (`given`, 1.9), and any
+other is proven unsent and waits again. An entry may let a human settle it or send it again
 (the test entry's `/resolve`); nothing waits for that, nor for an original in
 `reconciliation` or `unanswered`, nor for an uncertain delivery. An original
 that no human wrote (a request, a question, a module's) is told at the

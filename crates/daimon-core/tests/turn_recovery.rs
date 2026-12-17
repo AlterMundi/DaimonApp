@@ -9,7 +9,8 @@ use std::time::Duration;
 
 use common::{Sim, c, caps, config, human};
 use daimon_core::contract::{
-    AdapterEvent, CONTRACT_VERSION, ContinuationDecision, Descriptor, IdentityCheck, Request,
+    AdapterEvent, CONTRACT_VERSION, ContinuationDecision, Descriptor, IdentityCheck, RecoveredTurn,
+    Request, SteerAck,
 };
 use daimon_core::host::{Host, Launcher};
 use daimon_core::ids::{HarnessName, OriginalId, RequestId, SessionId, SystemClock, TurnId};
@@ -24,7 +25,7 @@ fn notices(s: &Sim) -> Vec<String> {
     all.into_iter().map(|d| d.text).collect()
 }
 
-fn up(s: &mut Sim, sid: &SessionId) -> Option<String> {
+fn up(s: &mut Sim, sid: &SessionId) -> (Option<String>, Vec<TurnId>) {
     let descriptor = Descriptor {
         contract: CONTRACT_VERSION,
         harness: "x".into(),
@@ -34,7 +35,11 @@ fn up(s: &mut Sim, sid: &SessionId) -> Option<String> {
     };
     s.event(sid, AdapterEvent::Descriptor { descriptor });
     match s.take_request(sid, |r| matches!(r, Request::Open { .. })) {
-        Some(Request::Open { native_session, .. }) => native_session,
+        Some(Request::Open {
+            native_session,
+            recovering,
+            ..
+        }) => (native_session, recovering),
         _ => panic!("no open"),
     }
 }
@@ -285,7 +290,7 @@ fn a_session_that_does_not_open_is_tried_again_and_told_once() {
     s.say("c1", "And now?");
     s.advance(10);
     assert!(ended(&mut s, &sid), "a new message tries at once");
-    assert_eq!(up(&mut s, &sid), Some(format!("native-{sid}")));
+    assert_eq!(up(&mut s, &sid).0, Some(format!("native-{sid}")));
     opened(&mut s, &sid);
     s.serve(&sid, "I am");
     assert_eq!(notices(&s).len(), 1, "told again");
@@ -357,6 +362,159 @@ fn the_conversation_goes_on_after_its_worker_died_in_a_turn() {
     }
 }
 
+/// The answer to a steer crosses the end of its turn (J16 under load): the
+/// worker is left to give it, and nothing is served or told meanwhile.
+#[test]
+fn a_steer_answered_after_the_end_of_its_turn_is_not_lost() {
+    for declined in [true, false] {
+        let mut s = Sim::new();
+        let sid = s.conversation("c1", "x");
+        s.say("c1", "Work");
+        let (turn, _) = s.start(&sid);
+        let steer = s.say("c1", "And this");
+        let Some(Request::Steer { input, .. }) =
+            s.take_request(&sid, |r| matches!(r, Request::Steer { .. }))
+        else {
+            panic!("not steered");
+        };
+        s.complete(&sid, &turn, "Done");
+        let next = s.say("c1", "Are you there?");
+        assert!(s.take_prepare(&sid).is_none(), "it may still run");
+        s.advance(300);
+        assert!(s.ended.is_empty() && notices(&s).is_empty());
+        let ack = if declined {
+            SteerAck::Declined
+        } else {
+            SteerAck::Incorporated
+        };
+        s.event(
+            &sid,
+            AdapterEvent::Steered {
+                attempt: input.attempt,
+                ack,
+            },
+        );
+        while s.outcome_of(&next) != "settled" {
+            s.serve(&sid, "Yes");
+        }
+        assert_eq!(s.outcome_of(&steer), "settled", "declined: {declined}");
+        s.advance(60_000);
+        assert!(s.ended.is_empty() && notices(&s).is_empty());
+    }
+}
+
+/// Its worker ends, the wait is over, or the core restarts meanwhile.
+#[test]
+fn a_steer_whose_answer_never_comes_is_told_once() {
+    for how in ["exit", "wait", "restart"] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("core.db");
+        let mut s = Sim::with(config(), Store::open(&path).unwrap(), caps());
+        let sid = s.conversation("c1", "x");
+        s.say("c1", "Work");
+        let (turn, _) = s.start(&sid);
+        let steer = s.say("c1", "And this");
+        s.complete(&sid, &turn, "Done");
+        assert_eq!(s.outcome_of(&steer), "uncertain");
+        assert!(notices(&s).is_empty(), "told before it is known");
+        match how {
+            "exit" => s.exit(&sid),
+            "wait" => {
+                s.advance(1_100);
+                assert!(ended(&mut s, &sid));
+            }
+            _ => {
+                let now = s.now;
+                drop(s);
+                s = Sim::reopen(&path, config(), caps(), now);
+            }
+        }
+        assert!(notices(&s).is_empty(), "the next worker was not asked");
+        s.boot(&sid);
+        s.advance(60_000);
+        assert_eq!(notices(&s).len(), 1, "{how}");
+        assert_eq!(s.outcome_of(&steer), "uncertain");
+    }
+}
+
+/// The next worker knows what the last one could not say any more.
+#[test]
+fn the_next_worker_may_answer_for_a_steer_of_a_turn_that_is_over() {
+    for ack in [SteerAck::Declined, SteerAck::Incorporated] {
+        let mut s = Sim::new();
+        let sid = s.conversation("c1", "x");
+        s.say("c1", "Work");
+        let (turn, _) = s.start(&sid);
+        let steer = s.say("c1", "And this");
+        let sent = s.obs().originals.into_iter().find(|o| o.id == steer);
+        let attempt = sent.unwrap().attempts[0].id.clone();
+        s.complete(&sid, &turn, "Done");
+        s.exit(&sid);
+        let (_, recovering) = up(&mut s, &sid);
+        assert_eq!(recovering, std::slice::from_ref(&turn), "not asked for");
+        s.event(
+            &sid,
+            AdapterEvent::Opened {
+                native_session: format!("native-{sid}"),
+                identity: IdentityCheck::Attestation {
+                    identity: "b@e".into(),
+                },
+                recovered: vec![RecoveredTurn {
+                    turn,
+                    attempts: vec![(attempt, ack)],
+                    outcome: None,
+                    stopped_early: None,
+                    given: None,
+                }],
+            },
+        );
+        if ack == SteerAck::Declined {
+            s.serve(&sid, "Yes");
+        }
+        assert_eq!(s.outcome_of(&steer), "settled", "{ack:?}");
+        assert!(notices(&s).is_empty());
+    }
+}
+
+/// What the worker died without reading was never given to its harness (J2 on
+/// the production entry, under load): it is served, and only the rest is told.
+#[test]
+fn what_a_dying_worker_never_read_waits_again() {
+    for prompt_given in [true, false] {
+        let mut s = Sim::new();
+        let sid = s.conversation("c1", "x");
+        let work = s.say("c1", "Work");
+        let (turn, inputs) = s.take_prepare(&sid).unwrap();
+        s.event(&sid, AdapterEvent::Prepared { turn: turn.clone() });
+        let after = s.say("c1", "And this");
+        s.exit(&sid);
+        up(&mut s, &sid);
+        let given = prompt_given.then(|| inputs[0].attempt.clone());
+        s.event(
+            &sid,
+            AdapterEvent::Opened {
+                native_session: format!("native-{sid}"),
+                identity: IdentityCheck::Attestation {
+                    identity: "b@e".into(),
+                },
+                recovered: vec![RecoveredTurn {
+                    turn,
+                    attempts: Vec::new(),
+                    outcome: None,
+                    stopped_early: None,
+                    given: Some(given.into_iter().collect()),
+                }],
+            },
+        );
+        while s.outcome_of(&after) != "settled" {
+            s.serve(&sid, "Yes");
+        }
+        let expected = if prompt_given { "uncertain" } else { "settled" };
+        assert_eq!(s.outcome_of(&work), expected);
+        assert_eq!(notices(&s).len(), usize::from(prompt_given));
+    }
+}
+
 /// A steer nobody acknowledged may run as a native turn of its own.
 #[test]
 fn a_lost_steer_holds_only_until_a_new_worker_opened() {
@@ -368,6 +526,7 @@ fn a_lost_steer_holds_only_until_a_new_worker_opened() {
     s.complete(&sid, &turn, "Done");
     assert_eq!(s.outcome_of(&steer), "uncertain");
     let next = s.say("c1", "Are you there?");
+    s.advance(1_100);
     assert!(s.take_prepare(&sid).is_none(), "ran beside the native turn");
     replaced(&mut s, &sid);
     s.serve(&sid, "I am");
@@ -521,7 +680,7 @@ fn a_turn_that_fails_never_hides_the_session_to_resume() {
     s.outcome(&sid, &turn, TurnResult::Uncertain);
     assert_eq!(s.outcome_of(&failed), "uncertain");
     s.exit(&sid);
-    assert_eq!(up(&mut s, &sid), Some(format!("native-{sid}")));
+    assert_eq!(up(&mut s, &sid).0, Some(format!("native-{sid}")));
 }
 
 /// What a person typed in a console is sent again at every open, by its name in

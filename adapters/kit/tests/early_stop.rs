@@ -13,6 +13,7 @@ fn recovered_evidence_keeps_the_early_stop() {
         ..EarlyStop::default()
     };
     let turn = JTurn {
+        given: true,
         turn: TurnId::new("t1"),
         native: None,
         attempts: Vec::new(),

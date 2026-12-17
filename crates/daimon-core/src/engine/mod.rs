@@ -284,6 +284,9 @@ pub(crate) struct Link {
     /// The core asked the host to end this worker and has not yet observed
     /// its end.
     pub ending: bool,
+    /// Its turn is over and a steer of it has no answer yet: how long that is
+    /// waited for.
+    pub steers_due: Option<Timestamp>,
 }
 
 /// A session that does not open (#1665).

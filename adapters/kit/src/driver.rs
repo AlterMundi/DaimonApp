@@ -1448,7 +1448,7 @@ impl<B: Backend> Driver<B> {
             req.mcp.push("--placeholder".into());
             req.mcp.push(format!("{k}={v}"));
         }
-        req.started = !self.journal.turns.is_empty();
+        req.started = self.journal.turns.iter().any(|t| t.given);
         self.identity.clone_from(&req.identity);
         if self.kit.args.test_faults
             && let Ok(other) = std::fs::read_to_string(state.join("identity-override"))
@@ -1491,8 +1491,8 @@ impl<B: Backend> Driver<B> {
         }
         self.journal.workspace.clone_from(&req.workspace);
         self.jpath = Some(Journal::path(&state, &native));
-        self.left(&left);
-        let recovered = self.recover(recovering);
+        let ours = self.left(&left);
+        let recovered = self.recover(recovering, &ours);
         self.unsettled.clear();
         self.save();
         Kit::emit(&AdapterEvent::Opened {
@@ -1503,7 +1503,9 @@ impl<B: Backend> Driver<B> {
             recovered,
         });
         self.journal.late.iter().for_each(emit_late);
-        self.journal.typed.iter().for_each(emit_typed);
+        if self.journal.tell_typed(emit_typed) {
+            self.save();
+        }
     }
 
     /// What the harness is told it is: its owner's words, or else its name.
@@ -1513,65 +1515,41 @@ impl<B: Backend> Driver<B> {
     }
 
     /// Reads what the harness of the last worker recorded and nobody heard. It
-    /// is gone, so nothing of it runs. Its turn of ours has an outcome only if
-    /// its prompt was the only one of ours, came first, and was answered before
-    /// any other: whatever else became of it is uncertain. What a person typed
-    /// is kept, to be told.
-    fn left(&mut self, record: &[Native]) {
-        let is_prompt = |e: &Native| matches!(e, Native::Recorded { .. });
-        let is_end = |e: &Native| matches!(e, Native::Ended(_));
-        let busy = self.journal.busy.take();
-        if let [given] = &self.journal.given[..]
-            && let Some(i) = record.iter().position(is_prompt)
-            && matches!(&record[i], Native::Recorded { text, .. } if render::norm(text) == *given)
-            && let after = &record[i + 1..]
-            && let Some(n) = after.iter().position(|e| is_prompt(e) || is_end(e))
-            && let Native::Ended(end @ (End::Completed | End::Incomplete(_))) = &after[n]
-            && let Some(t) = self
-                .journal
-                .turns
-                .iter_mut()
-                .find(|t| Some(&t.turn) == busy.as_ref() && !t.attempts.is_empty())
-        {
-            let parts = after[..n].iter().filter_map(|e| match e {
-                Native::Part(text) => Some(text.as_str()),
-                _ => None,
-            });
-            t.outcome = Some(TurnResult::Completed {
-                parts: result_parts(parts),
-                files: Vec::new(),
-            });
-            if let End::Incomplete(stopped) = end {
-                t.stopped_early = Some(stopped.clone());
-            }
-        }
+    /// is gone, so nothing of it runs. Gives the prompts of ours in it: how
+    /// their turn ended is never read from here, so it is uncertain. What a
+    /// person typed is kept, to be told.
+    fn left(&mut self, record: &[Native]) -> Vec<String> {
+        self.journal.busy = None;
         for (i, e) in record.iter().enumerate() {
             if let Native::Recorded { id, text } = e
                 && !self.is_ours(text)
             {
+                let answered = |e: &Native| matches!(e, Native::Ended(_));
                 self.journal.push_typed(JTyped {
                     id: id.clone(),
                     text: text.trim().into(),
-                    cut: !record[i..].iter().any(is_end),
+                    cut: !record[i..].iter().any(answered),
+                    told: false,
                 });
             }
         }
+        let ours = self.recorded.clone();
         self.mark_rest();
+        ours
     }
 
     /// Whether the record shows a prompt given to the harness since the last
-    /// rest, each once.
+    /// rest, byte for byte, each once. Any other is a person's.
     fn is_ours(&mut self, text: &str) -> bool {
-        let key = render::norm(text);
-        let ours = self.awaits_record(&key);
+        let ours = self.awaits_record(text);
         if ours {
-            self.recorded.push(key);
+            self.recorded.push(text.into());
         }
         ours
     }
 
-    fn awaits_record(&self, key: &str) -> bool {
-        let count = |of: &[String]| of.iter().filter(|k| *k == key).count();
+    fn awaits_record(&self, text: &str) -> bool {
+        let count = |of: &[String]| of.iter().filter(|k| *k == text).count();
         count(&self.journal.given) > count(&self.recorded)
     }
 
@@ -1591,8 +1569,9 @@ impl<B: Backend> Driver<B> {
     }
 
     /// Late evidence for the turns the core is recovering, from the journal
-    /// and the native history.
-    fn recover(&mut self, recovering: &[TurnId]) -> Vec<RecoveredTurn> {
+    /// and the native history. Where people type too, only what is `ours` in
+    /// the record shows what became of an attempt.
+    fn recover(&mut self, recovering: &[TurnId], ours: &[String]) -> Vec<RecoveredTurn> {
         let journal = self.journal.clone();
         // The history and every anchor reference from one read: anchors
         // with a reference are placed by it (unknown if it cannot be
@@ -1604,7 +1583,10 @@ impl<B: Backend> Driver<B> {
             .flat_map(|t| &t.attempts)
             .filter_map(|a| a.anchor_id.clone())
             .collect();
-        let (history, placed) = self.b.history_with_anchors(&mut self.kit, &journal, &refs);
+        let (mut history, placed) = self.b.history_with_anchors(&mut self.kit, &journal, &refs);
+        if self.caps.external_writer {
+            history.retain(|(_, text)| ours.contains(text));
+        }
         let by_reference = self.b.anchors_by_reference();
         let resolved: HashMap<String, Option<u64>> = refs.into_iter().zip(placed).collect();
         let anchor_of = |a: &JAttempt| match &a.anchor_id {
@@ -1648,6 +1630,7 @@ impl<B: Backend> Driver<B> {
                     attempts: Vec::new(),
                     outcome: None,
                     stopped_early: None,
+                    given: None,
                 });
             }
         }
@@ -1711,6 +1694,7 @@ impl<B: Backend> Driver<B> {
                 })
                 .collect(),
             outcome: None,
+            given: false,
             unreported: false,
             stopped_early: None,
         });
@@ -1741,6 +1725,7 @@ impl<B: Backend> Driver<B> {
         let anchor = self.b.anchor(&mut self.kit);
         let anchor_id = anchor.and_then(|_| self.b.anchor_id(&mut self.kit));
         if let Some(t) = self.journal.turn(turn) {
+            t.given = true;
             t.attempts.iter_mut().for_each(|a| {
                 a.anchor = anchor;
                 a.anchor_id.clone_from(&anchor_id);
@@ -1775,7 +1760,7 @@ impl<B: Backend> Driver<B> {
         let seed = self.journal.seed_pending.as_deref();
         let identity =
             (self.b.identity_in_prompt() && !self.journal.identity_sent).then(|| self.standing());
-        let prompt = render::prompt(inputs, seed, identity.as_deref());
+        let prompt = self.plain(render::prompt(inputs, seed, identity.as_deref()));
         self.b.show(&prompt, pictures, false)?;
         Ok(prompt)
     }
@@ -1799,7 +1784,7 @@ impl<B: Backend> Driver<B> {
         };
         // A steer is text: a file it cannot name waits for a turn, which takes it.
         let pictures = self.name_files(std::slice::from_mut(&mut input));
-        let text = render::steer(&input);
+        let text = self.plain(render::steer(&input));
         let ok = self.caps.steer
             && input.attachments.is_empty()
             && self
@@ -1913,10 +1898,21 @@ impl<B: Backend> Driver<B> {
         }
     }
 
+    /// A prompt as a harness that people type into takes it whole: its record
+    /// has the same bytes whether or not its input field turns a tab into
+    /// spaces and a carriage return into a line end.
+    fn plain(&self, prompt: String) -> String {
+        if !self.caps.external_writer {
+            return prompt;
+        }
+        let lines = prompt.replace("\r\n", "\n").replace('\r', "\n");
+        lines.replace('\t', "    ")
+    }
+
     /// Writes down that the harness gets this prompt: its record shows it.
     fn give(&mut self, prompt: &str) {
         if self.caps.external_writer {
-            self.journal.given.push(render::norm(prompt));
+            self.journal.given.push(prompt.into());
         }
     }
 
@@ -2019,7 +2015,7 @@ impl<B: Backend> Driver<B> {
             }
             Native::Prompted(text) => self.prompted(&text),
             Native::Submitted(text) => {
-                self.outside |= !self.in_turn() && !self.awaits_record(&render::norm(&text));
+                self.outside |= !self.in_turn() && !self.awaits_record(&text);
             }
             Native::Recorded { id, text } => self.recorded(id, &text),
             Native::SteerAck { attempt, answer } => self.steer_answered(&attempt, answer),
@@ -2204,10 +2200,14 @@ impl<B: Backend> Driver<B> {
             id,
             text: text.trim().into(),
             cut: false,
+            told: false,
         };
         self.journal.push_typed(typed.clone());
         self.save();
         emit_typed(&typed);
+        if let Some(last) = self.journal.typed.last_mut() {
+            last.told = true;
+        }
     }
 
     /// A prompt of ours reached the model, submitted or steered.
@@ -2488,6 +2488,7 @@ impl<B: Backend> Driver<B> {
                     native: None,
                     attempts: Vec::new(),
                     outcome: None,
+                    given: true,
                     unreported: false,
                     stopped_early: None,
                 });

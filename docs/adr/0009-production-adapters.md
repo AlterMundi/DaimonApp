@@ -167,14 +167,16 @@ cannot act out.
    is given. What the old console recorded since the last point where nothing
    ran and all was told (the journal keeps it) is read once:
 
-   - The turn of ours it was given has its own outcome only if exactly its
-     prompt was the first one after that point, the only one of ours, and was
-     answered before any other. Anything else is uncertain: told once, nothing
-     is sent again.
+   - The turn of ours it had is uncertain, also where the record shows an
+     answer: told once, nothing is sent again.
+   - An entry is ours only if it is the prompt that was given, byte for byte.
+     Any other is a person's. For this a prompt for a console has no tabs (four
+     spaces) and no carriage returns, which an input field may change.
    - What a person typed goes to the journal and then to the core, under the
      record's own id, at every open; the core keeps each id once. A label says
-     when the restart cut it. Entries that the console wrote for itself are told
-     apart by their marks, not by their words.
+     when the restart cut it. The journal drops an old one only after it was
+     told. Entries that the console wrote for itself are told apart by their
+     marks and form, not by their words.
 
    Beside a live worker, a request that comes while a person's own turn runs is
    refused as busy, and the core sends it again. Where a prompt still got into
