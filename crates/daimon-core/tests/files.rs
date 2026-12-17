@@ -7,13 +7,14 @@ mod place;
 
 use common::{Sim, c, caps, human};
 use daimon_core::contract::{AdapterEvent, Capabilities, SteerAck};
+use daimon_core::events::EventKind;
 use daimon_core::files::{MAX_FILE_BYTES, digest};
 use daimon_core::ids::{HarnessName, HumanId};
 use daimon_core::model::{
-    Audience, DeliveryKind, DeliveryState, HoldScope, InputKind, ObligationState, RefusalReason,
+    Audience, Delivery, DeliveryKind, DeliveryState, InputKind, ObligationState, RefusalReason,
     ResolveAction, Surface, TurnFile, TurnResult,
 };
-use place::{Place, done, file_at, place, place_with, settings};
+use place::{Place, done, file_at, place, place_with, private, settings};
 
 #[test]
 fn a_file_is_kept_with_the_outcome_and_survives_the_workspace_and_a_restart() {
@@ -445,38 +446,132 @@ fn a_steer_nobody_settles_keeps_no_file_for_ever() {
     assert!(p.files_to(Surface::Web).is_empty());
 }
 
+/// Review of #1711, round 7: sending a message again retires its earlier
+/// attempt, whatever the turn of that one had for it.
 #[test]
-fn a_steer_sent_again_is_answered_by_the_turn_that_still_can() {
-    for next in [false, true] {
+fn a_steer_sent_again_is_answered_by_its_last_attempt_only() {
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum First {
+        Refused,
+        Empty,
+        Private,
+        Text,
+        File,
+    }
+    use First::{Empty, File, Private, Refused, Text};
+    let runs = [Refused, Empty, Private, Text, File];
+    for (first, second_is_text) in runs.into_iter().zip([false; 5]).chain([(Private, true)]) {
         let mut p = place();
         let sid = p.sid.clone();
-        let f = file_at(&p.ws().join("m.glb"), b"a model");
+        let f = file_at(&p.ws().join("f.glb"), b"the first");
+        let g = file_at(&p.ws().join("g.glb"), b"the second");
         p.s.say("a", "make it");
         let (turn, _) = p.s.start(&sid);
-        let (steer, attempt) = p.steer();
-        p.s.outcome(&sid, &turn, done("", vec![f.clone()]));
-        p.publish(&p.one());
+        let (steer, old) = p.steer();
+        let result = match first {
+            Refused => {
+                std::fs::remove_file(&f.path).unwrap();
+                done("", vec![f.clone()])
+            }
+            Empty => done("", Vec::new()),
+            Private => private("for one person"),
+            Text => done("Done", Vec::new()),
+            File => done("", vec![f.clone()]),
+        };
+        p.s.outcome(&sid, &turn, result);
+        for d in p.files_to(Surface::Telegram) {
+            p.publish(&d);
+        }
         p.restart();
         let t = p.s.t();
-        let scope = HoldScope::Conversation { id: c("a") };
-        let hold =
-            p.s.core
-                .place_hold(t, &scope, "test".into(), "wait".into(), 60_000, false)
-                .unwrap();
         p.s.core
             .resolve(t, &steer, ResolveAction::SendAgain)
             .unwrap();
-        assert!(p.kept(&f).is_some());
-        if next {
-            p.s.core.release_hold(t, &hold).unwrap();
-            p.s.drain();
-            p.s.start(&sid);
-            assert_eq!(p.kept(&f), None);
-        }
+        p.s.drain();
+        assert_eq!(p.kept(&f), None, "{first:?}: kept for a retired attempt");
+        let (turn, inputs) = p.s.start(&sid);
+        assert_eq!(inputs.len(), 1);
+        let before = (p.s.original(&steer).phase, p.notices());
+        p.acknowledge(&old, SteerAck::Incorporated);
+        let after = (p.s.original(&steer).phase, p.notices());
+        assert_eq!(after, before, "{first:?}: a retired attempt changed it");
+        let second = if second_is_text {
+            done("The second", Vec::new())
+        } else {
+            done("", vec![g.clone()])
+        };
+        p.s.outcome(&sid, &turn, second);
+        let web: Vec<Delivery> = p.s.obs().deliveries;
+        let web: Vec<&Delivery> = web
+            .iter()
+            .filter(|d| d.destination.surface == Surface::Web && d.kind != DeliveryKind::Notice)
+            .collect();
+        let [answer] = web[..] else {
+            panic!("{first:?}: {web:?}");
+        };
+        let file = answer.file.as_ref().map(|f| &f.digest);
+        assert_eq!(file, (!second_is_text).then_some(&g.digest));
+        p.publish(answer);
+        assert_eq!(p.s.outcome_of(&steer), "settled", "{first:?}");
+    }
+}
+
+/// The next turn waits for the answer to a steer of the one before, not for a
+/// late word about some other turn.
+#[test]
+fn a_late_word_about_another_turn_does_not_end_the_wait_for_a_steer() {
+    let mut p = place();
+    let sid = p.sid.clone();
+    let f = file_at(&p.ws().join("m.glb"), b"a model");
+    p.s.say("a", "make it");
+    p.s.start(&sid);
+    let (_, cut) = p.steer();
+    p.restart();
+    p.s.say("a", "go on");
+    let (turn, _) = p.s.start(&sid);
+    let (steer, attempt) = p.steer();
+    p.s.outcome(&sid, &turn, done("", vec![f.clone()]));
+    p.publish(&p.one());
+    p.s.say("a", "and more");
+    p.acknowledge(&cut, SteerAck::Incorporated);
+    assert!(p.s.take_prepare(&sid).is_none());
+    p.acknowledge(&attempt, SteerAck::Incorporated);
+    let [file] = &p.files_to(Surface::Web)[..] else {
+        panic!("{:?}", p.notices());
+    };
+    assert_eq!(file.covers, [steer]);
+    assert!(p.s.take_prepare(&sid).is_some());
+}
+
+/// The last attempt of a message says late that it was part of a turn that has
+/// nothing for it: it has no answer, at once, and that is told once.
+#[test]
+fn a_late_steer_of_a_turn_without_an_answer_for_it_is_never_accepted() {
+    for refused in [false, true] {
+        let mut p = place();
+        let sid = p.sid.clone();
+        p.s.say("a", "make it");
+        let (turn, _) = p.s.start(&sid);
+        let (steer, attempt) = p.steer();
+        let outside = file_at(&p.dir.path().join("elsewhere/x"), b"not yours");
+        let files = refused.then_some(outside).into_iter().collect();
+        p.s.outcome(&sid, &turn, done("", files));
+        let events = |p: &Place, after| p.s.core.store().events_after(after, 1_000).unwrap();
+        let seen = events(&p, 0).last().unwrap().0;
         p.acknowledge(&attempt, SteerAck::Incorporated);
-        assert_eq!(p.files_to(Surface::Web).len(), usize::from(!next));
-        let settled = p.s.outcome_of(&steer) == "settled";
-        assert_eq!(settled, !next, "{:?}", p.notices());
+        p.acknowledge(&attempt, SteerAck::Incorporated);
+        let late = events(&p, seen).into_iter();
+        let phases: Vec<String> = late
+            .filter_map(|(_, e)| match e.kind {
+                EventKind::PhaseChanged { original, phase } if original == steer => Some(phase),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(phases, ["unanswered"]);
+        let of_web = |d: &Delivery| d.destination.surface == Surface::Web;
+        let told: Vec<Delivery> = p.s.obs().deliveries.into_iter().filter(of_web).collect();
+        let without = told.iter().filter(|d| d.text.contains("has no answer"));
+        assert_eq!((without.count(), told.len()), (1, 1 + usize::from(refused)));
     }
 }
 

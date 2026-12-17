@@ -1911,14 +1911,19 @@ worker.main(sys.argv[3])
             profile = {"forward": {"chat": "100", "thread": "7", "gateway": str(gateway), "config": "-"}}
             self.assertTrue(console.console_notice(profile, "lease-wait-x", console.LEASE_NOTICE))
             argv = calls.read_text().splitlines()
-            self.assertEqual(argv[:7], ["--control", "-", "topics", "console-output", "100", "7", "lease-wait-x"])
+            self.assertEqual(argv[:7], ["--control", "-", "topics", "console-output", "100", "7", str(UUID(argv[6]))])
+            # The same notice has the same UUID, another turn's another one.
+            for key in ("lease-wait-x", "lease-wait-y"):
+                console.console_notice(profile, key, console.LEASE_NOTICE)
+            sources = calls.read_text().splitlines()[6::8]
+            self.assertEqual((sources[1], len(set(sources))), (sources[0], 2))
             self.assertEqual(base64.b64decode(argv[7]).decode(), console.LEASE_NOTICE)
             # Without a forward target nothing is published and nothing fails.
             self.assertFalse(console.console_notice({}, "x", "text"))
             self.assertFalse(console.console_notice({"forward": {**profile["forward"], "gateway": str(base / "missing")}},
                                                     "x", "text"))
             reset = int(datetime(2026, 1, 2, 0, 50, tzinfo=timezone.utc).timestamp())
-            self.assertIn("hasta las 00:50 (UTC)", console.quota_notice({"resets_at": reset}))
+            self.assertIn("hasta las 21:50 (hora de Argentina)", console.quota_notice({"resets_at": reset}))
             self.assertNotIn("hasta", console.quota_notice({}))
             for text in (console.LEASE_NOTICE, console.quota_notice({"resets_at": reset})):
                 self.assertNotRegex(text, r"lease|quota|inputId|[0-9a-f]{8}-")

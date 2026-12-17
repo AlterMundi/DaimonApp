@@ -20,7 +20,7 @@ use daimon_core::model::{
     Attempt, AttemptState, DeliveryKind, DeliveryState, InterruptCause, Phase, RefusalReason,
     ResolveAction, ResultPart, Surface, TurnFile, TurnResult,
 };
-use place::{Place, done as made, file_at, place_in};
+use place::{Place, done as made, file_at, place_in, private};
 
 /// What a run may contain. Message A was said before.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -570,6 +570,11 @@ enum Act {
     Work,
     Text,
     File,
+    /// The turn is done, with nothing for the web message: no word, a file the
+    /// core refuses, or a text for somebody else.
+    Empty,
+    Refused,
+    Private,
     /// The harness is busy with a person: the next turn is refused.
     Busy,
     /// The worker, or the core too, dies; the next one cannot say anything.
@@ -579,30 +584,41 @@ enum Act {
     Again,
     /// The newest attempt without an answer, or the oldest, gets a late one.
     Took,
+    TookOld,
     Declined,
-    DeclinedOld,
     Wait,
 }
 
-const ACTS: [Act; 11] = [
+const ACTS: [Act; 14] = [
     Act::Work,
     Act::Text,
     Act::File,
+    Act::Empty,
+    Act::Refused,
+    Act::Private,
     Act::Busy,
     Act::Exit,
     Act::Restart,
     Act::Again,
     Act::Took,
+    Act::TookOld,
     Act::Declined,
-    Act::DeclinedOld,
     Act::Wait,
 ];
+
+#[derive(Debug, Clone)]
+enum Has {
+    Text,
+    File(TurnFile),
+    Nothing,
+}
 
 struct Files {
     p: Place,
     web: OriginalId,
     turn: Option<TurnId>,
-    made: Vec<(TurnId, Option<TurnFile>)>,
+    /// The turns that were done, with what they have for the web message.
+    made: Vec<(TurnId, Has)>,
     waits: u8,
 }
 
@@ -662,16 +678,25 @@ impl Files {
                     self.turn = Some(self.p.s.start(&sid).0);
                 }
             }
-            Act::Text | Act::File if self.turn.is_some() => {
+            Act::Text | Act::File | Act::Empty | Act::Refused | Act::Private
+                if self.turn.is_some() =>
+            {
                 let turn = self.turn.take().unwrap();
                 let n = self.made.len();
                 let body = format!("file {n}");
-                let file = (act == Act::File)
-                    .then(|| file_at(&self.p.ws().join(format!("{n}.glb")), body.as_bytes()));
-                let text = if act == Act::Text { "Done" } else { "" };
-                let result = made(text, file.clone().into_iter().collect());
+                let file = file_at(&self.p.ws().join(format!("{n}.glb")), body.as_bytes());
+                let (result, has) = match act {
+                    Act::Text => (made("Done", Vec::new()), Has::Text),
+                    Act::File => (made("", vec![file.clone()]), Has::File(file)),
+                    Act::Private => (private("Done"), Has::Nothing),
+                    Act::Refused => {
+                        std::fs::remove_file(&file.path).unwrap();
+                        (made("", vec![file]), Has::Nothing)
+                    }
+                    _ => (made("", Vec::new()), Has::Nothing),
+                };
                 self.p.s.outcome(&sid, &turn, result);
-                self.made.push((turn, file));
+                self.made.push((turn, has));
                 self.waits = 0;
             }
             Act::Busy if self.turn.is_none() => {
@@ -697,12 +722,15 @@ impl Files {
                 self.p.s.core.resolve(t, &self.web, again).unwrap();
                 self.p.s.drain();
             }
-            Act::Took | Act::Declined | Act::DeclinedOld => {
+            Act::Took | Act::TookOld | Act::Declined => {
                 let all = self.of_web();
                 let (one, ack) = match act {
                     Act::Took => (all.last(), SteerAck::Incorporated),
                     Act::Declined => (all.last(), SteerAck::Declined),
-                    _ => (all.first().filter(|_| all.len() > 1), SteerAck::Declined),
+                    _ => (
+                        all.first().filter(|_| all.len() > 1),
+                        SteerAck::Incorporated,
+                    ),
                 };
                 let Some(one) = one else { return false };
                 self.p.acknowledge(&one.id, ack);
@@ -737,22 +765,31 @@ impl Files {
         }
     }
 
-    /// Whether the answer of its turn can still go to the attempt's message.
-    fn may_come(&self, a: &Attempt) -> bool {
-        let Some((turn, file)) = self.made.iter().find(|(t, _)| *t == a.turn) else {
-            return false;
-        };
-        let answered = ["settled", "resolved"].contains(&&*self.p.s.outcome_of(&a.original));
-        let last = self.p.s.obs().turns.iter().all(|t| t.id.0 <= turn.0);
-        !answered && (file.is_none() || last)
+    /// Whether a late word of this attempt still counts: its message was not
+    /// sent again, answered, closed or resolved since.
+    fn counts(&self, a: &Attempt) -> bool {
+        let o = self.p.s.original(&a.original);
+        let waits = matches!(o.phase, Phase::Submitting | Phase::Uncertain { .. });
+        waits && o.attempts.last().is_some_and(|last| last.id == a.id)
     }
 
-    /// All is published: only an attempt can still need a file.
+    /// What its turn had for the web message, if it was done.
+    fn has(&self, a: &Attempt) -> Option<&Has> {
+        let made = self.made.iter().find(|(t, _)| *t == a.turn);
+        made.map(|(_, has)| has)
+    }
+
+    /// Whether no turn came after this one.
+    fn newest(&self, turn: &TurnId) -> bool {
+        self.p.s.obs().turns.iter().all(|t| t.id.0 <= turn.0)
+    }
+
+    /// All is published: only the attempt that counts can still need a file.
     fn check_kept(&self) -> Result<(), String> {
-        for (n, (turn, file)) in self.made.iter().enumerate() {
-            let Some(file) = file else { continue };
+        for (n, (turn, has)) in self.made.iter().enumerate() {
+            let Has::File(file) = has else { continue };
             let mut all = self.unanswered().into_iter();
-            let needed = all.any(|a| a.turn == *turn && self.may_come(&a));
+            let needed = self.newest(turn) && all.any(|a| a.turn == *turn && self.counts(&a));
             let kept = self.p.kept(file).is_some();
             if kept != needed {
                 return Err(format!("file {n}: needed {needed}, kept {kept}"));
@@ -761,56 +798,56 @@ impl Files {
         Ok(())
     }
 
+    /// What the web message came to: its phase, its answers in text and in
+    /// files, and how often it was told that it has none.
+    fn web(&self) -> (String, usize, usize, usize) {
+        let o = self.p.s.original(&self.web);
+        let notices = self.p.s.obs().deliveries.into_iter().filter(|d| {
+            d.kind == DeliveryKind::Notice
+                && d.covers.contains(&self.web)
+                && (d.text.contains("not kept any more") || d.text.contains("has no answer"))
+        });
+        let files = self.p.files_to(Surface::Web).len();
+        (o.phase.name().into(), o.answers, files, notices.count())
+    }
+
     fn check(acts: &[Act]) -> Result<(), String> {
         let f = Self::played(acts, false);
         f.check_kept()?;
-        let before = f.p.s.original(&f.web);
-        let notices = f.p.notices();
-        let told = notices.iter().filter(|n| n.contains("not kept any more"));
-        let closed = before.outcome == "unanswered";
+        let before = f.web();
+        let (phase, texts, files, told) = before.clone();
         let most = 1 + acts.iter().filter(|a| **a == Act::Again).count();
-        let told = told.count();
-        let open = f.of_web().iter().any(|a| f.may_come(a));
-        if told > most || closed && (told == 0 || open) {
-            return Err(format!("closed {closed}, open {open}, told {told} times"));
+        if told > most || phase == "unanswered" && told == 0 || texts + files > 1 {
+            return Err(format!("{before:?}"));
         }
-        let files = f.p.files_to(Surface::Web).len();
-        // A late word for each attempt: its answer arrives, or nothing changes.
         for a in f.of_web() {
-            let Some((_, file)) = f.made.iter().find(|(t, _)| *t == a.turn) else {
+            let counts = f.counts(&a);
+            // While its turn runs, or where it was cut: the other walk.
+            let has = f.has(&a);
+            if counts && has.is_none() {
                 continue;
-            };
-            let may = f.may_come(&a);
-            let mut f = Self::played(acts, false);
-            f.p.acknowledge(&a.id, SteerAck::Incorporated);
-            f.publish();
-            f.check_kept()?;
-            let after = f.p.s.original(&f.web);
-            let files = f.p.files_to(Surface::Web).len() - files;
-            let got = (&*after.outcome, after.answers, files);
-            let due = if may {
-                let text = usize::from(file.is_none());
-                ("settled", before.answers + text, 1 - text)
-            } else {
-                (&*before.outcome, before.answers, 0)
-            };
-            if got != due {
-                return Err(format!("late: {got:?} and not {due:?}"));
             }
-        }
-        // One before the last that brings no answer says nothing of the message.
-        let last = before.attempts.last().map(|a| &a.id);
-        for a in f.of_web().iter().filter(|a| Some(&a.id) != last) {
-            let answer = f.made.iter().any(|(t, _)| *t == a.turn);
-            for ack in [SteerAck::Declined, SteerAck::Incorporated] {
-                if ack == SteerAck::Incorporated && (answer || f.turn.as_ref() == Some(&a.turn)) {
-                    continue;
-                }
+            for ack in [SteerAck::Incorporated, SteerAck::Declined] {
+                let due = match (has, ack) {
+                    _ if !counts => before.clone(),
+                    (_, SteerAck::Declined) => ("in_flight".into(), texts, files, told),
+                    (Some(Has::Text), _) => ("settled".into(), texts + 1, files, told),
+                    (Some(Has::File(_)), _) => ("settled".into(), texts, files + 1, told),
+                    _ => ("unanswered".into(), texts, files, told + 1),
+                };
                 let mut f = Self::played(acts, false);
                 f.p.acknowledge(&a.id, ack);
-                let after = f.p.s.outcome_of(&f.web);
-                if after != before.outcome {
-                    return Err(format!("{after} after an older one: {ack:?}"));
+                f.publish();
+                f.check_kept()?;
+                let mut got = f.web();
+                if counts && ack == SteerAck::Declined && ["queued", "in_flight"].contains(&&*got.0)
+                {
+                    got.0 = "in_flight".into();
+                }
+                if got != due {
+                    return Err(format!(
+                        "late {ack:?}, counts {counts}: {got:?} and not {due:?}"
+                    ));
                 }
             }
         }
@@ -833,9 +870,14 @@ impl Files {
             k.push(';');
         }
         for t in &o.turns {
-            let file = self.made.iter().find(|(id, _)| *id == t.id);
-            let file = file.map(|(_, f)| f.as_ref().map(|f| self.p.kept(f).is_some()));
-            let _ = write!(k, "{}{file:?};", t.state);
+            let has = self.made.iter().find(|(id, _)| *id == t.id);
+            let has = has.map(|(_, has)| match has {
+                Has::Text => "text",
+                Has::Nothing => "nothing",
+                Has::File(f) if self.p.kept(f).is_some() => "file",
+                Has::File(_) => "file gone",
+            });
+            let _ = write!(k, "{}{has:?};", t.state);
         }
         for (_, r) in &self.p.s.sent {
             let r = serde_json::to_value(r).unwrap();
@@ -859,7 +901,7 @@ fn a_file_is_kept_while_an_attempt_can_still_bring_it() {
             for act in ACTS {
                 let restart = act == Act::Restart;
                 // Where it differs from the end of the worker: an outcome is new.
-                if restart && !matches!(path.last(), Some(Act::Text | Act::File)) {
+                if restart && !matches!(path.last(), Some(Act::Text | Act::File | Act::Empty)) {
                     continue;
                 }
                 // An act that cannot happen changes nothing.
