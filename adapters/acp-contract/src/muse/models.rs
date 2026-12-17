@@ -1,25 +1,22 @@
 //! The packages the generation tools save (#1555). Their server writes each job
-//! down in the topic's ledger; what the ledger gained during a turn is that
-//! turn's, as in the old engine (`adapters/muse/models.mjs`). What it gained
-//! outside of one is nobody's for certain.
+//! down in the topic's ledger and names it in the result of the tool: a package
+//! is of the turn whose tool gave that result, and of no other. Any other one is
+//! told once, for nobody.
 
 use std::collections::HashSet;
 use std::fs::File;
-use std::io::{BufRead as _, BufReader, ErrorKind, Read as _, Seek as _, SeekFrom};
-use std::os::unix::fs::MetadataExt as _;
+use std::io::{BufRead as _, BufReader, Read as _};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime};
 
 use daimon_core::files::{Root, digest};
 use serde_json::Value;
 
 const LEDGER: &str = ".muse-3d-jobs.jsonl";
 const SCHEMA: &str = "daimon-gateway.muse-3d-job/v1";
+const TOOLS: [&str; 2] = ["generate_3d_model", "check_3d_job"];
 const MAX_LINE: u64 = 1024 * 1024;
-/// How much of what was read last is compared.
-const TAIL: u64 = 512;
-/// How far the time of a new file may be behind the clock.
-const CLOCK: Duration = Duration::from_millis(10);
+/// How many jobs are remembered beside those the ledger has.
+pub(super) const KNOWN: usize = 1000;
 
 /// One saved file: its path, the name the person sees and its digest.
 pub(super) struct Made {
@@ -28,173 +25,142 @@ pub(super) struct Made {
     pub digest: Option<String>,
 }
 
-/// A point of the ledger: the file, how far into it, and what stands right
-/// before that. It holds while the same file still has that there.
-struct Point {
-    file: (u64, u64),
-    at: u64,
-    before: Vec<u8>,
-}
-
-impl Point {
-    fn of(file: &File, at: u64) -> Option<Self> {
-        let m = file.metadata().ok()?;
-        Some(Self {
-            file: (m.dev(), m.ino()),
-            at,
-            before: tail(file, at)?,
-        })
-    }
-
-    fn holds(&self, file: &File) -> bool {
-        Self::of(file, self.at).is_some_and(|p| p.file == self.file && p.before == self.before)
-    }
-}
-
-/// Where the turn in hand begins.
-#[derive(Default)]
-enum Begin {
-    #[default]
-    Unknown,
-    /// There was no ledger at this time.
-    Absent(SystemTime),
-    At(Point),
-}
-
-/// What of a workspace's ledger was told, and where the turn in hand begins.
+/// A workspace's ledger, and what became of its jobs.
 #[derive(Default)]
 pub(super) struct Ledger {
-    workspace: PathBuf,
+    path: PathBuf,
     root: Option<Root>,
-    /// How far it was read: what is written after that was never told.
-    read: Option<Point>,
-    /// The packages of any ledger that was here, told or of before, by the
-    /// digest of their line: in a ledger that was replaced, the place says
-    /// nothing.
-    told: HashSet<String>,
-    turn: Begin,
+    /// The jobs whose package was sent or told, oldest first, and where they are
+    /// written down.
+    known: Vec<String>,
+    kept: PathBuf,
+    changed: bool,
+    /// The jobs that the tools of the turn that runs downloaded.
+    heard: Vec<String>,
 }
 
 impl Ledger {
-    /// What is there now is of before.
-    pub fn of(workspace: &Path) -> Self {
+    /// Without a file of its own, what is there now is of before.
+    pub fn of(workspace: &Path, state: &Path) -> Self {
+        let id = digest(workspace.as_os_str().as_encoded_bytes()).replace(':', "-");
         let mut ledger = Self {
-            workspace: workspace.into(),
+            path: workspace.join(LEDGER),
             root: Root::of(workspace).ok(),
+            kept: state.join(format!("muse-jobs-{id}.json")),
             ..Self::default()
         };
-        ledger.gained();
+        let known = std::fs::read(&ledger.kept).ok();
+        if let Some(known) = known.and_then(|k| serde_json::from_slice(&k).ok()) {
+            ledger.known = known;
+        } else {
+            ledger.gained();
+            ledger.changed = true;
+        }
         ledger
     }
 
-    /// A prompt is about to be given: what the ledger gains from here on is its
-    /// turn's.
-    pub fn begin(&mut self) {
-        let now = SystemTime::now();
-        self.turn = match self.open() {
-            Some((file, len)) => Point::of(&file, len).map_or(Begin::Unknown, Begin::At),
-            None => match std::fs::symlink_metadata(self.workspace.join(LEDGER)) {
-                Err(e) if e.kind() == ErrorKind::NotFound => Begin::Absent(now),
-                _ => Begin::Unknown,
-            },
-        };
+    /// Takes the result of a tool of the turn that runs.
+    pub fn hear(&mut self, item: &Value) {
+        let tool = item["tool"].as_str().unwrap_or_default();
+        if TOOLS.iter().any(|t| tool.ends_with(t)) {
+            let result = item["visibleOutput"].as_str().unwrap_or_default();
+            self.heard.extend(result.lines().filter_map(downloaded));
+        }
     }
 
-    /// No turn has what it gains.
-    pub fn end(&mut self) {
-        self.turn = Begin::Unknown;
+    /// That turn is gone.
+    pub fn forget(&mut self) {
+        self.heard.clear();
     }
 
-    /// The packages that were not told yet, and whether each is of the turn in
-    /// hand for certain. Where the ledger cannot be read, a later call gives
-    /// them.
+    /// The packages of the turn that ends, and those not told yet, each with
+    /// whether it is of that turn. Where the ledger cannot be read, a later call
+    /// gives them, for nobody.
     pub fn gained(&mut self) -> Vec<(Made, bool)> {
-        let turn = std::mem::take(&mut self.turn);
-        self.begin();
-        let Some((file, _)) = self.open() else {
+        let heard = std::mem::take(&mut self.heard);
+        let root = self.root.as_ref();
+        let Some((file, _)) = root.and_then(|r| r.open(&self.path).ok()) else {
             return Vec::new();
         };
-        let read = self.read.take().filter(|p| p.holds(&file));
-        let from = read.as_ref().map_or(0, |p| p.at);
-        let mut rows = Vec::new();
-        let to = lines(&file, from, |at, line| {
-            let made = package(line);
-            if !made.is_empty() {
-                rows.push((at, digest(line), made));
-            }
-        });
-        let of_turn = match turn {
-            Begin::At(p) if p.holds(&file) => Some(p.at),
-            // One made since, and not from another: none of it is known.
-            Begin::Absent(then) => {
-                let made = file.metadata().and_then(|m| m.created());
-                let new = made.is_ok_and(|made| made + CLOCK >= then);
-                let known = rows.iter().any(|(_, row, _)| self.told.contains(row));
-                (new && !known).then_some(0)
-            }
-            _ => None,
-        };
+        let packages = packages(file);
+        let there: HashSet<String> = packages.iter().map(|(job, _)| job.clone()).collect();
         let mut all = Vec::new();
-        for (at, row, made) in rows {
-            let of_it = of_turn.is_some_and(|begin| at >= begin);
-            if self.told.insert(row) || read.is_some() || of_it {
+        for (job, made) in packages {
+            let of_it = heard.contains(&job);
+            let new = !self.known.contains(&job);
+            if of_it || new {
                 all.extend(made.into_iter().map(|m| (m, of_it)));
             }
+            if new {
+                self.known.push(job);
+                self.changed = true;
+            }
         }
-        self.read = Point::of(&file, to);
+        let mut over = self.known.len().saturating_sub(KNOWN);
+        self.known.retain(|job| {
+            let keep = over == 0 || there.contains(job);
+            over -= usize::from(!keep);
+            keep
+        });
         all
     }
 
-    fn open(&self) -> Option<(File, u64)> {
-        let root = self.root.as_ref()?;
-        root.open(&self.workspace.join(LEDGER)).ok()
+    /// Writes down what was sent and told, once the kit has it: what a crash
+    /// between the two leaves out is told again.
+    pub fn save(&mut self) {
+        if !self.changed {
+            return;
+        }
+        self.changed = false;
+        let tmp = self.kept.with_extension("tmp");
+        let known = serde_json::json!(self.known).to_string();
+        let kept = std::fs::write(&tmp, known).and_then(|()| std::fs::rename(&tmp, &self.kept));
+        if let Err(e) = kept {
+            eprintln!("the generation jobs already told: {e}");
+        }
     }
 }
 
-/// The last bytes before a point.
-fn tail(mut file: &File, at: u64) -> Option<Vec<u8>> {
-    let from = at.saturating_sub(TAIL);
-    let mut bytes = Vec::new();
-    file.seek(SeekFrom::Start(from)).ok()?;
-    file.take(at - from).read_to_end(&mut bytes).ok()?;
-    (bytes.len() as u64 == at - from).then_some(bytes)
+/// The job of a tool's line `3D model downloaded (OPERATION, job ID, ...`.
+fn downloaded(line: &str) -> Option<String> {
+    let what = line.strip_prefix("3D model downloaded (")?;
+    let job = what.split(", ").nth(1)?.strip_prefix("job ")?;
+    Some(job.into())
 }
 
-/// Gives the whole lines from `at` on, each with its place, and where they end.
-fn lines(mut file: &File, mut at: u64, mut found: impl FnMut(u64, &[u8])) -> u64 {
-    if let Err(e) = file.seek(SeekFrom::Start(at)) {
-        eprintln!("the ledger of generation jobs: {e}");
-        return at;
-    }
+/// The last package of each job, from the whole lines.
+fn packages(file: File) -> Vec<(String, Vec<Made>)> {
+    let mut packages: Vec<(String, Vec<Made>)> = Vec::new();
     let mut lines = BufReader::new(file);
     loop {
         let mut line = Vec::new();
         match lines.by_ref().take(MAX_LINE).read_until(b'\n', &mut line) {
             Ok(n) if n as u64 == MAX_LINE || line.ends_with(b"\n") => {
-                found(at, &line);
-                at += n as u64;
+                if let Some((job, made)) = package(&line) {
+                    packages.retain(|(other, _)| *other != job);
+                    packages.push((job, made));
+                }
             }
-            // The end, or a line still being written: read when it is whole.
-            Ok(_) => return at,
+            // The end, or a line still being written.
+            Ok(_) => return packages,
             Err(e) => {
                 eprintln!("the ledger of generation jobs: {e}");
-                return at;
+                return packages;
             }
         }
     }
 }
 
-/// The model first, then its preview, the concept image and the companions.
-fn package(line: &[u8]) -> Vec<Made> {
-    let receipt: Value = serde_json::from_slice(line).unwrap_or_default();
+/// A job and its files: the model first, then its preview, the concept image
+/// and the companions.
+fn package(line: &[u8]) -> Option<(String, Vec<Made>)> {
+    let receipt: Value = serde_json::from_slice(line).ok()?;
     if receipt["schema"] != SCHEMA {
-        return Vec::new();
+        return None;
     }
+    let job = receipt["jobId"].as_str()?;
     let saved = &receipt["saved"];
-    let base = format!(
-        "muse-3d-{}",
-        safe(receipt["jobId"].as_str().unwrap_or_default())
-    );
+    let base = format!("muse-3d-{}", safe(job));
     let made = |path: &Value, name: &str, or: &str, sha: &Value| {
         let path = PathBuf::from(path.as_str()?);
         let end = path.extension().and_then(|e| e.to_str()).unwrap_or(or);
@@ -205,9 +171,7 @@ fn package(line: &[u8]) -> Vec<Made> {
         })
     };
     let primary = &saved["primary"];
-    let Some(model) = made(&primary["path"], "", "glb", &primary["sha256"]) else {
-        return Vec::new();
-    };
+    let model = made(&primary["path"], "", "glb", &primary["sha256"])?;
     let images = [
         made(&saved["preview"], "-preview", "png", &Value::Null),
         made(&receipt["conceptImage"], "-concept", "png", &Value::Null),
@@ -219,10 +183,10 @@ fn package(line: &[u8]) -> Vec<Made> {
         let name = format!("-{}-{}", safe(kind), safe(stem));
         made(&c["path"], &name, "bin", &c["sha256"])
     });
-    std::iter::once(model)
+    let files = std::iter::once(model)
         .chain(images.into_iter().flatten())
-        .chain(companions)
-        .collect()
+        .chain(companions);
+    Some((job.into(), files.collect()))
 }
 
 fn safe(name: &str) -> String {

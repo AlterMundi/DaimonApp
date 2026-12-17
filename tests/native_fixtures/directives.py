@@ -56,7 +56,7 @@ KEYS = {'steer_late', 'steer_order', 'start_reply_late', 'reply', 'slow', 'hold'
         # With monitor it is of a kind that is told of after its process ended.
         'wake_joins', 'wake_stop', 'monitor',
         # #1555, Muse's face: the 3D job it saves in this turn, or in its own.
-        'model', 'wake_model'}
+        'model', 'wake_model', 'late_model', 'accepted', 'check'}
 
 
 def parse(text):
