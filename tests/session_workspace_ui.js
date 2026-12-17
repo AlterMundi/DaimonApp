@@ -287,6 +287,32 @@ if(require.main===module)(async()=>{
   assert.equal(restored.rows().length,3,'All/recent preference survives reload');
   const persisted=storage.get('interaction.followed-session.v1');assert(!persisted.includes('session:')&&!persisted.includes('Earlier work'),'Only opaque navigation preferences are retained');
   const missing=boot({storage});missing.setSessions([]);await missing.control.refresh('binding');assert.throws(()=>missing.control.capture(),/saved session is unavailable/);
+  // A long list is no reason to lose the saved destination.
+  for(const count of [128,129,200]){
+    const long=boot({storage});long.setSessions([...inventory,...Array.from({length:count-inventory.length},(_,n)=>({...inventory[0],id:(n+1).toString(16).padStart(24,'0'),title:'Other '+n,audio_key:`100:${n+100}`}))]);
+    await long.control.refresh('binding');await tick();
+    assert.equal(long.control.capture().reference.source,'session:7',`${count} sessions keep the saved destination`);assert.equal(long.control.canSend(),true);
+  }
+  // Until the sessions were read once, it holds the input: nothing goes elsewhere.
+  const down=boot({storage});down.setSessions(inventory);down.failWorkspace(true);await down.control.refresh('binding');
+  assert.equal(down.control.canSend(),false);assert.throws(()=>down.control.capture(),/saved session is unavailable/);
+  down.failWorkspace(false);await down.control.refresh('binding');await tick();
+  assert.equal(down.control.canSend(),true);assert.equal(down.control.capture().reference.source,'session:7');
+  const released=boot({storage:new Map(storage)});released.setSessions(inventory);released.failWorkspace(true);await released.control.refresh('binding');
+  released.byLabel('Back to the conversation').click();released.byLabel('Send to the conversation').click();
+  assert.equal(released.control.canSend(),true,'The person can always return the input to the conversation');
+  released.failWorkspace(false);await released.control.refresh('binding');assert.equal(released.control.capture(),undefined);
+  // The choice of this view stays, also when it cannot be stored or another tab stores its own.
+  for(const spoil of [view=>{view.storage.set=()=>{throw Error('full');};},view=>{const value=JSON.parse(storage.get('interaction.followed-session.v1'));other=JSON.stringify({...value,id:inventory.find(row=>row.destination?.source==='session:8').id});}]){
+    for(const release of [true,false]){
+      var other;const view=boot({storage:new Map(storage)});view.setSessions(inventory);view.failWorkspace(true);await view.control.refresh('binding');
+      other=undefined;spoil(view);
+      if(release)view.byLabel('Send to the conversation').click();
+      if(other)view.storage.set('interaction.followed-session.v1',other);
+      view.failWorkspace(false);await view.control.refresh('binding');await tick();
+      assert.equal(view.control.canSend(),true);assert.equal(view.control.capture()?.reference.source,release?undefined:'session:7');
+    }
+  }
   const foreign=boot({storage});await foreign.control.refresh('different-binding');assert.equal(foreign.control.capture(),undefined,'Another binding cannot adopt the saved target');
   const allProfile=boot({defaultFilter:'all'});allProfile.setSessions(inventory);await allProfile.control.refresh('binding');assert.equal(allProfile.rows().length,3,'Explicit receiving profile can select all registered sessions');
   const f=boot();await f.control.refresh('binding');

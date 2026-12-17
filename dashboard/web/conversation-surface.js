@@ -102,7 +102,7 @@ window.ConversationSurface=(()=>{
       try{
         const value=await readTopics(room);
         if(!current())return;
-        if(value?.schema!=='daimon.topic-rooms/v1'||!Array.isArray(value.rooms)||value.rooms.length>128)
+        if(value?.schema!=='daimon.topic-rooms/v1'||!Array.isArray(value.rooms))
           throw Error('Topic catalogue unavailable');
         const rows=value.rooms.map(item=>{
           if(!topicKey(item?.room)||typeof item.title!=='string'||typeof item.general!=='boolean'||
