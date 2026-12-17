@@ -26,7 +26,7 @@ CONT = 'Continue working on the goal: '
 def opts(argv):
     o = {'resume': None, 'session': None, 'identity': '', 'mcp': None,
          'mode': 'default', 'ask': None, 'strict': False, 'allowed': [],
-         'sources': None, 'plugins': []}
+         'sources': None, 'plugins': [], 'dirs': []}
     # `--key value` or `--key=value` (the Agent SDK writes the second).
     it = iter([x for a in argv for x in (a.split('=', 1) if re.match(r'--[A-Za-z-]+=', a) else [a])])
     for a in it:
@@ -46,6 +46,8 @@ def opts(argv):
             o['sources'] = next(it)
         elif a == '--plugin-dir':
             o['plugins'].append(pathlib.Path(next(it)))
+        elif a == '--add-dir':
+            o['dirs'].append(next(it))
         elif a == '--settings':
             next(it)
         elif a == '--permission-mode':
@@ -83,7 +85,7 @@ class Harness:
             print(f'Error: Session ID {self.session} is already in use.', file=sys.stderr)
             sys.exit(1)
         self.native = Native(state, self.session, self.cwd)
-        self.native.record['identity'] = self.o['identity']
+        self.native.record.update(identity=self.o['identity'], dirs=[d for d in self.o['dirs'] if os.path.isdir(d)])
         self.native.save()
         self.mcp, self.servers = None, {}
         if self.o['mcp']:

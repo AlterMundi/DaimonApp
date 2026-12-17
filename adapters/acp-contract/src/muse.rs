@@ -48,7 +48,8 @@ const SETTLE: Duration = Duration::from_secs(2);
 const GOAL_WAIT: Duration = Duration::from_secs(2);
 /// The one model of the Contributor subscription.
 const MODEL: &str = "muse-wonder-1.0-contributor";
-const MAX_IDENTITY_BYTES: usize = 16 * 1024;
+/// The entry's limit for the owner's words, and the kit's line with a path.
+const MAX_IDENTITY_BYTES: usize = 16 * 1024 + 8 * 1024;
 const PAGE: usize = 500;
 const MAX_PAGES: usize = 200;
 

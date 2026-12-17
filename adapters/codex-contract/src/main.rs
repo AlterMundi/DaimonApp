@@ -85,6 +85,7 @@ struct Codex {
 struct OpenParams {
     conversation: ConversationId,
     identity: String,
+    out: Option<PathBuf>,
     mcp: Vec<String>,
     hook: String,
 }
@@ -185,6 +186,7 @@ impl Codex {
             conversation: o.map_or_else(|| ConversationId::new(""), |o| o.conversation.clone()),
             workspace: self.workspace.display().to_string(),
             identity: o.map(|o| o.identity.clone()).unwrap_or_default(),
+            out: o.and_then(|o| o.out.clone()),
             native: Some(self.thread.clone()),
             socket: PathBuf::new(),
             mcp: o.map(|o| o.mcp.clone()).unwrap_or_default(),
@@ -383,6 +385,10 @@ impl Codex {
             "sandbox": kit.args.option("sandbox").unwrap_or("workspace-write"),
             "config": config,
         });
+        if let Some(out) = &req.out {
+            // Instead of those of Codex's own configuration.
+            p["config"]["sandbox_workspace_write.writable_roots"] = json!([out]);
+        }
         if !self.trust.is_null() {
             p["config"]["hooks.state"] = self.trust.clone();
         }
@@ -463,6 +469,7 @@ impl Backend for Codex {
         self.open_req = Some(OpenParams {
             conversation: req.conversation.clone(),
             identity: req.identity.clone(),
+            out: req.out.clone(),
             mcp: req.mcp.clone(),
             hook: bridge::hook_command(&req.helper, &req.socket, "PreToolUse"),
         });

@@ -118,8 +118,8 @@ def j4_audiences(route):
     try:
         u0, _ = e.bot.send(*TOPIC, 'Busy for a while [fixture:slow=800]')
         e.wait('running', lambda o: any(t['state'] == 'running' for t in o['turns']))
-        private = e.web_send('topic', 'For human 200 only', 'w1', audience='200')
-        u1, _ = e.bot.send(*TOPIC, 'A public question')
+        private = e.web_send('topic', 'For human 200 only [fixture:leave=theirs.txt]', 'w1', audience='200')
+        u1, _ = e.bot.send(*TOPIC, 'A public question [fixture:leave=ours.txt]')
         for u in (u0, u1):
             tg_settled(e, u)
         obs = e.wait_outcome(lambda o: e.web_original(o, 'w1'), 'settled', timeout=30)
@@ -130,6 +130,9 @@ def j4_audiences(route):
         for t in obs['turns']:
             assert not (private in t['originals'] and pub in t['originals']), 'two audiences in one turn'
         mine = [d for d in obs['deliveries'] if private in d['covers'] and d['kind'] == 'answer']
+        files = {d['file']['name']: (d['audience'].get('id'), private in d['covers'], pub in d['covers'])
+                 for d in obs['deliveries'] if d.get('file')}
+        assert files == {'theirs.txt': ('200', True, False), 'ours.txt': (None, False, True)}, files
         assert mine and all(d['audience'] == {'kind': 'human', 'id': '200'} for d in mine), mine
         assert not any(private in d['covers'] for d in obs['deliveries'] if d['audience'] == {'kind': 'everyone'})
         assert not any('For human 200 only' in m.get('text', '') for m in e.bot.messages(*TOPIC)), 'private text on Telegram'
@@ -309,7 +312,7 @@ def j10(route):
         mine = [r for r in records(e) if any('Who are you?' in h['text'] for h in r['history'])]
         assert mine, 'no native record'
         r = mine[0]
-        at_rank = r.get('identity') == IDENTITY
+        at_rank = (r.get('identity') or '').split('\n')[0] == IDENTITY
         in_prompt = IDENTITY in r['history'][0]['text'] and '[Standing identity]' in r['history'][0]['text']
         assert at_rank or in_prompt, f'the harness never received the standing identity: {r.get("identity")!r}'
     finally:

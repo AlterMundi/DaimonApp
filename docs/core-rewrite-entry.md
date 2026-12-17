@@ -350,8 +350,26 @@ a tool that ended after its turn, or saved while the adapter was down.
 the state directory (`muse-jobs-*.json`, 1000 beside those the ledger still
 has); without that file, what the ledger has when the session opens is known. A
 crash just after a notice can repeat it.
-Any other adapter declares a file by giving
-the kit `Native::File {path, name, digest}` during the turn.
+An adapter that learns of a file declares it by giving the kit
+`Native::File {path, name, digest}` during the turn.
+
+Every harness returns a file by leaving it in the session's output directory,
+`outputs/SESSION/out` (mode 0700) in the entry's directory. Its standing text
+names the path, which never changes, so no prompt carries it. When a turn
+completes, the kit declares the regular files that are directly there (ten at
+most), keeps a private copy of each and empties the directory by moving it, as
+it is, to `outputs/SESSION/left/ID`. A subdirectory, a link, an eleventh file,
+what was there before the turn began, and what a turn that was stopped, failed
+or lost left there is told once with that place, and not sent. Nothing under
+`left` is ever deleted, as the old engine keeps the directory of each turn. A
+steered message shares the directory of the turn it enters, and so does work
+that goes on in the background while another turn runs: what it leaves goes out
+with that turn. A crash between the outcome and the move tells a file that was
+sent as not sent. Codex gets the directory as its one
+`sandbox_workspace_write.writable_roots`, which takes the place of those in its
+own configuration, and Claude as `--add-dir`. Qwen and MiniMax read their
+standing text with the first prompt only, so a session that already took a turn
+is not told of the directory.
 The options of this profile: `attachments`, as for Antigravity (the images are
 also written to `telegram_images/` in the workspace, for the tools that take a
 path); `lean-resume-tokens` (1024 to 4000000), the old engine's

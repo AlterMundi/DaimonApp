@@ -78,6 +78,7 @@ export function parse(argv) {
       case '--disallowedTools': o.disallowedTools = value().split(','); break;
       case '--allowedTools': o.allowedTools = value().split(','); break;
       case '--plugin-dir': (o.plugins ??= []).push({ type: 'local', path: value() }); break;
+      case '--add-dir': (o.additionalDirectories ??= []).push(value()); break;
       case '--permission-mode': o.permissionMode = value(); break;
       case '--append-system-prompt': o.append = value(); break;
       case '--model': o.model = value(); break;
@@ -115,6 +116,7 @@ export function sdkOptions(o, { hooks, cwd, env, spawnClaude }) {
     mcpServersDelivery: 'argv',
     ...(o.disallowedTools ? { disallowedTools: o.disallowedTools } : {}),
     ...(o.allowedTools ? { allowedTools: o.allowedTools } : {}),
+    ...(o.additionalDirectories ? { additionalDirectories: o.additionalDirectories } : {}),
     ...(o.permissionMode ? { permissionMode: o.permissionMode } : {}),
     ...(bypass ? { allowDangerouslySkipPermissions: true } : {}),
     includePartialMessages: true,

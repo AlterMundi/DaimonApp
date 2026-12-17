@@ -20,7 +20,7 @@ use daimon_core::model::{
 use serde_json::{Value, json};
 
 use crate::args::{self, Args, Mode};
-use crate::files::Picture;
+use crate::files::{Outputs, Picture};
 use crate::journal::{JAttempt, JLate, JTurn, Journal};
 use crate::words::{Asked, Words};
 use crate::{bridge, launch, mcp, render};
@@ -205,6 +205,9 @@ pub struct OpenReq {
     pub workspace: String,
     /// Standing identity.
     pub identity: String,
+    /// Where the harness leaves the files it returns: it must be able to write
+    /// there, which is outside the workspace.
+    pub out: Option<PathBuf>,
     /// The native session to resume, if any.
     pub native: Option<String>,
     /// The bridge socket for helpers.
@@ -635,6 +638,9 @@ pub(crate) struct Active {
     parts: Vec<String>,
     /// With what is told of each where the turn does not complete.
     files: Vec<(String, TurnFile)>,
+    /// Those of them taken from `out`, and as what it is put away then.
+    taken: Vec<String>,
+    left: Option<String>,
     draft: String,
     worked: bool,
     spend: Spend,
@@ -659,6 +665,8 @@ impl Active {
             stop: None,
             parts: Vec::new(),
             files: Vec::new(),
+            taken: Vec::new(),
+            left: None,
             draft: String::new(),
             worked: false,
             spend: Spend {
@@ -714,7 +722,7 @@ pub(crate) struct Driver<B: Backend> {
     config: AdapterConfig,
     /// The directories of the turn's files, held since the session opened.
     workspace: Option<Root>,
-    output_root: Option<Root>,
+    outputs: Option<Outputs>,
     goal: GoalView,
     rev_seen: u64,
     active_seen: bool,
@@ -863,7 +871,7 @@ fn run<B: Backend>(b: B, args: Args) -> i32 {
         seed: None,
         config: AdapterConfig::default(),
         workspace: None,
-        output_root: None,
+        outputs: None,
         goal: GoalView {
             objective: String::new(),
             revision: 0,
@@ -1240,6 +1248,7 @@ impl<B: Backend> Driver<B> {
                     socket: PathBuf::new(),
                     mcp: Vec::new(),
                     helper: String::new(),
+                    out: None,
                     started: false,
                     fresh: None,
                 },
@@ -1393,8 +1402,12 @@ impl<B: Backend> Driver<B> {
             self.identity = other.trim().to_string();
         }
         self.workspace = Root::of(Path::new(&req.workspace)).ok();
-        let outputs = config.outputs.as_ref().and_then(|o| Path::new(o).parent());
-        self.output_root = outputs.and_then(|dir| Root::made(dir).ok());
+        self.outputs = config.outputs.as_ref().and_then(|dir| {
+            Outputs::made(Path::new(dir))
+                .inspect_err(|e| eprintln!("no file can be returned: {e}"))
+                .ok()
+        });
+        req.out = self.outputs.as_ref().map(Outputs::out);
         self.config = config;
         req.identity = self.standing();
         let model = self.kit.choose_model();
@@ -1437,6 +1450,7 @@ impl<B: Backend> Driver<B> {
             recovered,
         });
         self.journal.late.iter().for_each(emit_late);
+        self.leftover(None);
     }
 
     fn open_failed(&self, reason: String) {
@@ -1446,10 +1460,16 @@ impl<B: Backend> Driver<B> {
         });
     }
 
-    /// What the harness is told it is: its owner's words, or else its name.
+    /// What the harness is told it is, its owner's words or else its name, and
+    /// how it returns a file.
     fn standing(&self) -> String {
         let text = self.config.standing_identity.as_ref();
-        text.unwrap_or(&self.identity).clone()
+        let text = text.unwrap_or(&self.identity);
+        let Some(outputs) = &self.outputs else {
+            return text.clone();
+        };
+        let rule = crate::files::rule(&outputs.out());
+        format!("{}\n\n{rule}", text.trim_end())
     }
 
     /// Late evidence for the turns the core is recovering, from the journal
@@ -1590,6 +1610,8 @@ impl<B: Backend> Driver<B> {
         };
         a.committed = true;
         let prompt = a.prompt.clone();
+        // What is there already is not this turn's.
+        self.leftover(None);
         self.journal.busy = Some(turn.clone());
         let anchor = self.b.anchor(&mut self.kit);
         let anchor_id = anchor.and_then(|_| self.b.anchor_id(&mut self.kit));
@@ -1792,11 +1814,7 @@ impl<B: Backend> Driver<B> {
         if !self.in_turn() {
             return self.late(self.origin(), ready);
         }
-        let outputs = self.config.outputs.as_ref().map(Path::new);
-        let outputs = self
-            .output_root
-            .as_ref()
-            .zip(outputs.and_then(Path::file_name));
+        let outputs = self.outputs.as_ref();
         let workspace = self.workspace.as_ref();
         if let Some(a) = self.turn.as_mut() {
             let n = a.files.len();
@@ -1805,8 +1823,60 @@ impl<B: Backend> Driver<B> {
         }
     }
 
+    /// Takes the files the completed turn left in `out`.
+    fn take_files(&mut self) {
+        let (Some(outputs), Some(a)) = (&self.outputs, self.turn.as_mut()) else {
+            return;
+        };
+        let id = self.kit.next_id("left");
+        for name in outputs.names().unwrap_or_default() {
+            let n = a.files.len();
+            if n < crate::files::MOST
+                && let Some(file) = outputs.take(n, &name, &id)
+            {
+                a.files.push((String::new(), file));
+                a.taken.push(name);
+            }
+        }
+        a.left = Some(id);
+    }
+
+    /// Clears `out`. Returns what is told of what was there and is not in
+    /// `taken`, if anything.
+    fn put_away(&mut self, id: Option<String>, taken: &[String]) -> String {
+        let Some(outputs) = &self.outputs else {
+            return String::new();
+        };
+        let id = id.unwrap_or_else(|| self.kit.next_id("left"));
+        match outputs.put_away(&id) {
+            Ok(mut names) => {
+                names.retain(|n| !taken.contains(n));
+                if names.is_empty() {
+                    return String::new();
+                }
+                crate::files::unsent(&names, &outputs.left(&id))
+            }
+            // The next turn must not send what this one left.
+            Err(e) => {
+                let out = outputs.out();
+                self.outputs = None;
+                format!(
+                    "[{} cannot be cleared ({e}): no file left there is sent until this session opens again]",
+                    out.display()
+                )
+            }
+        }
+    }
+
+    /// What is in `out` is no completed turn's: it is put away and told.
+    fn leftover(&mut self, turn: Option<TurnId>) {
+        let told = self.put_away(None, &[]);
+        self.late(turn, told);
+    }
+
     /// What the native session did outside any turn is over.
     fn outside_over(&mut self) {
+        self.leftover(self.origin());
         let draft = std::mem::take(&mut self.outside_draft);
         self.late(self.origin(), draft);
         self.outside = false;
@@ -2059,7 +2129,8 @@ impl<B: Backend> Driver<B> {
         });
     }
 
-    fn completed(&self) -> TurnResult {
+    fn completed(&mut self) -> TurnResult {
+        self.take_files();
         let a = self.turn.as_ref();
         let mut parts: Vec<&str> =
             a.map_or_else(Vec::new, |a| a.parts.iter().map(String::as_str).collect());
@@ -2178,6 +2249,8 @@ impl<B: Backend> Driver<B> {
         self.save();
         // Only a completed turn carries files; the others' are told.
         let completed = matches!(result, TurnResult::Completed { .. });
+        // The directory is empty before the core can start another turn.
+        let told = self.put_away(a.left, &a.taken);
         if !silent {
             Kit::emit(&AdapterEvent::Outcome {
                 turn: a.id.clone(),
@@ -2189,6 +2262,7 @@ impl<B: Backend> Driver<B> {
         for (ready, _) in a.files.into_iter().filter(|_| !completed) {
             self.late(Some(a.id.clone()), ready);
         }
+        self.late(Some(a.id), told);
     }
 
     /// The stop hook: the native turn is ending. The outcome is written,

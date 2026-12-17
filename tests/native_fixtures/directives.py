@@ -53,7 +53,10 @@ KEYS = {'steer_late', 'steer_order', 'start_reply_late', 'reply', 'slow', 'hold'
         # With monitor it is of a kind that is told of after its process ended.
         'wake_joins', 'wake_stop', 'monitor',
         # #1555, Muse's face: the 3D job it saves in this turn, or in its own.
-        'model', 'wake_model', 'late_model', 'accepted', 'check'}
+        'model', 'wake_model', 'late_model', 'accepted', 'check',
+        # Files left where the standing text says: NAME+NAME/+NAME@ (a file, a
+        # directory, a link).
+        'leave'}
 
 
 def parse(text):
@@ -137,6 +140,21 @@ class Native:
     def received(self, via, text):
         self.record['history'].append({'via': via, 'text': text, 'original': None, 't': time.time()})
         self.save()
+        self.leave(parse(text).get('leave'))
+
+    def leave(self, names):
+        if not names:
+            return
+        told = [self.record.get('identity') or '', *(h['text'] for h in self.record['history'])]
+        out = next(m[1] for m in (re.search(r'A file you leave in (.+) is sent to who asked', t) for t in told) if m)
+        for name in names.split('+'):
+            path = pathlib.Path(out) / name.rstrip('/@')
+            if name.endswith('/'):
+                path.mkdir()
+            elif name.endswith('@'):
+                path.symlink_to(self.path)
+            else:
+                path.write_text(f'{name} of {self.record["id"]}')
 
     def once(self, key, text):
         # Once per input carrying the directive, whatever else shares its turn.
