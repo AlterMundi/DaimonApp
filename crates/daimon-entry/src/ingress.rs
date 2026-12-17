@@ -72,9 +72,9 @@ pub(crate) fn run(handle: &HostHandle, config: &Config, flag: &Flag) {
             }
         };
         media.sweep(&items);
-        let mut asked: Vec<Item> = items.iter().map(|e| item(config, e)).collect();
-        for (n, e) in items.iter().enumerate() {
-            let mut what = std::mem::replace(&mut asked[n], Item::Refused(String::new()));
+        let asked: Vec<_> = items.iter().map(|e| (e, item(config, e))).collect();
+        let mut asked = asked.into_iter();
+        while let Some((e, mut what)) = asked.next() {
             if let Item::Media(message, brought) = what {
                 let conv = ConversationId::new(&config.conversation.id);
                 let key = item_key(e);
@@ -83,20 +83,24 @@ pub(crate) fn run(handle: &HostHandle, config: &Config, flag: &Flag) {
                 });
                 // A Stop never waits for the file of an earlier message, and
                 // nothing is read while the conversation is stopped.
-                let stop = asked[n..].contains(&Item::Control("stop".into()));
+                let later = |op: &str| {
+                    let op = Item::Control(op.into());
+                    asked.as_slice().iter().find(|(_, i)| *i == op)
+                };
                 let got = match now {
                     Some(Ok((true, _))) => {
                         settle(flag, &media, e.seq);
                         continue;
                     }
-                    Some(Ok((_, stopped))) if stop || (stopped && media.reads(e.seq)) => {
+                    Some(Ok((_, stopped)))
+                        if later("stop").is_some() || (stopped && media.reads(e.seq)) =>
+                    {
                         Some(media.stopped(e.seq))
                     }
                     Some(Ok((_, true))) => {
                         // A Resume after it does not wait for it either.
-                        let resume = Item::Control("resume".into());
-                        if let Some(i) = asked.iter().skip(n).position(|i| *i == resume) {
-                            apply(handle, config, &items[n + i], resume);
+                        if let Some((e, resume)) = later("resume") {
+                            apply(handle, config, e, resume.clone());
                         }
                         None
                     }
