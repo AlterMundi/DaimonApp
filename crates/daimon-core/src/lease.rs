@@ -8,11 +8,16 @@
 //!
 //! A process that is meant to outlive its worker has a term too: the time of
 //! the last change of that file plus [`Kept::term_ms`]. The worker renews it, and
-//! the entry for a session it still serves; whoever guards the process ends it
-//! when the term is over or the file is gone ([`expire`]), so also where no
-//! entry runs any more.
+//! the entry for a session it still serves. A guard below the process ends it
+//! when the term is over ([`guard`]), so also where no entry runs any more.
+//!
+//! Whoever ends or replaces what a record names holds the lock and has read
+//! the record. One that is there and cannot be read ([`Lease::read`]) names
+//! somebody unknown: the session is not taken over and nothing is ended.
 
 use std::fs::File;
+use std::io::{Error, ErrorKind};
+use std::os::unix::process::parent_id;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -21,7 +26,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::ids::{ConversationId, SessionId};
-use crate::process::ProcessId;
+use crate::process::{self, ProcessId};
 
 /// The term of a process that outlives its worker.
 pub const TERM: Duration = Duration::from_secs(24 * 3600);
@@ -40,7 +45,6 @@ pub struct Kept {
 
 /// What the holder of a session's lock says of itself.
 #[derive(Debug, Default, Serialize, Deserialize)]
-#[serde(default)]
 pub struct Lease {
     /// The worker.
     pub worker: Option<ProcessId>,
@@ -57,53 +61,79 @@ pub struct Lease {
 }
 
 impl Lease {
-    /// What a file says; nothing when it cannot be read.
-    #[must_use]
-    pub fn read(path: &Path) -> Self {
-        std::fs::read(path)
-            .ok()
-            .and_then(|body| serde_json::from_slice(&body).ok())
-            .unwrap_or_default()
+    /// What a file says; none where there is no file, or where it was written
+    /// before this boot, which ended all it could name.
+    ///
+    /// # Errors
+    /// It is there and cannot be read: whom it names is not known.
+    pub fn read(path: &Path) -> std::io::Result<Option<Self>> {
+        let body = std::fs::read(path);
+        let e = match body.and_then(|body| Ok(serde_json::from_slice(&body)?)) {
+            Ok(lease) => return Ok(Some(lease)),
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(e) => e,
+        };
+        let written = std::fs::metadata(path).and_then(|m| m.modified()).ok();
+        if written
+            .zip(process::booted())
+            .is_some_and(|(at, boot)| at < boot)
+        {
+            return Ok(None);
+        }
+        let path = path.display();
+        Err(Error::new(
+            e.kind(),
+            format!("{path} does not say which processes may still run: {e}"),
+        ))
     }
 
     /// Replaces the file whole: after a write that fails, even halfway, it
     /// still names its holder.
     pub fn write(&self, path: &Path) -> std::io::Result<()> {
-        let body = serde_json::to_vec(self).map_err(std::io::Error::other)?;
+        let body = serde_json::to_vec(self)?;
         let tmp = path.with_extension("owner-tmp");
         std::fs::write(&tmp, body)?;
         std::fs::rename(&tmp, path)
     }
 }
 
-/// Starts the term again.
-pub fn renew(path: &Path) {
-    let _ = File::open(path).and_then(|f| f.set_modified(SystemTime::now()));
-}
-
-fn over(path: &Path, term: Duration) -> bool {
-    match std::fs::metadata(path).and_then(|m| m.modified()) {
-        Ok(at) => SystemTime::now()
-            .duration_since(at)
-            .is_ok_and(|age| age > term),
-        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
-    }
-}
-
-/// Waits for the end of a term, while `goes_on`. It is looked at twice, so a
-/// machine that slept does not end what its owner is about to renew.
-pub fn expire(path: &Path, term: Duration, goes_on: impl Fn() -> bool) -> bool {
+/// Ends the parent of this process, number `server`, once nobody has held the
+/// lock of its session, or renewed its record, for the term. Without a record
+/// the term runs from now. Returns when the parent is gone.
+pub fn guard(lock: &Path, term: Duration, server: u32) {
+    let owned = ProcessId::of(server);
+    let started = SystemTime::now();
+    // Held open, so it says who holds it also once its directory is gone.
+    let mut file = File::options().write(true).open(lock);
+    let over = || {
+        let at = match std::fs::metadata(lock.with_extension("owner")).and_then(|m| m.modified()) {
+            Err(e) if e.kind() == ErrorKind::NotFound => started,
+            at => at?,
+        };
+        Ok::<_, Error>(
+            SystemTime::now()
+                .duration_since(at)
+                .is_ok_and(|age| age > term),
+        )
+    };
     let step = (term / 8).clamp(Duration::from_millis(50), Duration::from_secs(60));
     let mut seen = false;
-    while goes_on() {
+    while parent_id() == server {
         std::thread::sleep(step);
-        let now = over(path, term);
-        if seen && now {
-            return true;
+        // Looked at twice, so a machine that slept does not end what its
+        // owner is about to renew.
+        let twice = std::mem::replace(&mut seen, over().unwrap_or(false)) && seen;
+        match &file {
+            Ok(lock) if twice && flock(lock, FlockOperation::NonBlockingLockExclusive).is_ok() => {
+                if over().unwrap_or(false) && parent_id() == server {
+                    let _ = owned.as_ref().is_some_and(|p| p.terminate(END));
+                }
+                let _ = flock(lock, FlockOperation::Unlock);
+            }
+            Ok(_) => {}
+            Err(_) => file = File::options().write(true).open(lock),
         }
-        seen = now;
     }
-    false
 }
 
 fn all(dir: &Path) -> impl Iterator<Item = PathBuf> {
@@ -117,7 +147,8 @@ fn all(dir: &Path) -> impl Iterator<Item = PathBuf> {
 /// Ends what the workers of a state directory left and nobody will take over:
 /// the harness processes of a worker that is gone, and what it kept for a
 /// session that is not among `served`. A session whose lock is held is not
-/// touched, nor a process that is not the one written down.
+/// touched, nor a process that is not the one written down, nor anything
+/// where that cannot be read.
 pub fn reap(dir: &Path, served: &[SessionId]) {
     for path in all(dir) {
         let Ok(lock) = File::options()
@@ -130,25 +161,38 @@ pub fn reap(dir: &Path, served: &[SessionId]) {
             continue;
         }
         // The next worker waits for the lock meanwhile.
-        let lease = Lease::read(&path);
+        let lease = match Lease::read(&path) {
+            Ok(lease) => lease.unwrap_or_default(),
+            Err(e) => {
+                eprintln!("{e}");
+                continue;
+            }
+        };
         let ended = lease.natives.iter().all(|p| p.terminate(END));
         let Some(session) = lease.session else {
             continue;
         };
         if served.contains(&session) {
-            renew(&path);
+            let _ = File::open(&path).and_then(|f| f.set_modified(SystemTime::now()));
         } else if ended && lease.kept.is_none_or(|k| k.process.terminate(END)) {
             let _ = std::fs::remove_file(&path);
         }
     }
 }
 
-/// The processes of a state directory that run now, for a health report.
+/// The processes of a state directory that run now, for a health report, and
+/// the records that do not say which.
 #[must_use]
 pub fn alive(dir: &Path) -> Vec<Value> {
     let mut found = Vec::new();
     for path in all(dir) {
-        let lease = Lease::read(&path);
+        let lease = match Lease::read(&path) {
+            Ok(lease) => lease.unwrap_or_default(),
+            Err(e) => {
+                found.push(json!({ "unknown": e.to_string() }));
+                continue;
+            }
+        };
         let worker = lease.worker.filter(ProcessId::runs).map(|p| p.pid);
         let until = |k: &Kept| {
             let at = std::fs::metadata(&path).and_then(|m| m.modified()).ok()?;

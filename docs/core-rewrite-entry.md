@@ -510,10 +510,17 @@ A process that is not the one written down is not touched.
 
 A console has a term of 24 h (`--option lease-ms`). Its worker renews it, and the
 entry does while it serves the session, so one whose worker is gone stays until
-the next one comes. A guard started inside the tmux server ends it
-when the term is over or the record is gone: also where the entry never comes
-back or the directory was deleted. `GET /v1/health` lists in `processes` what is
-alive: conversation, purpose, number, worker and end of the term.
+the next one comes. A guard started by the tmux server ends that server, its own
+parent, when the term is over and nobody holds the lock: also where the entry
+never comes back, or the directory, the record or the socket is gone.
+`GET /v1/health` lists in `processes` what is alive: conversation, purpose,
+number, worker and end of the term.
+
+A record that is there and cannot be read names somebody unknown. The session
+does not open and says which file it is, the entry ends nothing of it, and
+`processes` has it as `unknown`; the file stays as it is. Once the host has
+started again it blocks nothing, as no process it named is alive. Before that,
+whoever has seen that none of them runs may remove the file.
 
 What a turn starts on purpose to outlive it is for `scripts/process_lease.py`
 ([process leases](process-leases.md)).

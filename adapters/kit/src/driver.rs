@@ -524,14 +524,13 @@ impl Kit {
         });
     }
 
-    /// The command line that runs `end` when the term of what was kept is over,
-    /// or its record is gone; it ends with its parent.
-    pub fn guard(&self, end: &[&str]) -> Option<Vec<String>> {
+    /// The command line that ends its parent once the term is over
+    /// (`daimon_core::lease`); the parent's number goes after it.
+    pub fn guard(&self) -> Option<[String; 4]> {
         let exe = std::env::current_exe().ok()?.display().to_string();
         let lease = self.lease.as_ref()?.display().to_string();
         let term = self.term().as_millis().to_string();
-        let guard = [exe, "--lease".into(), lease, term].into_iter();
-        Some(guard.chain(end.iter().map(ToString::to_string)).collect())
+        Some([exe, "--lease".into(), lease, term])
     }
 
     /// Emits a contract event.
@@ -850,7 +849,10 @@ pub fn main_with<B: Backend>(backend: B) -> i32 {
         }) => launch::main(&command, &env, &secrets, &tools),
         Ok(Mode::Hook { socket, event }) => bridge::hook_main(&socket, &event),
         Ok(Mode::Supervise(program)) => crate::child::supervise(&program),
-        Ok(Mode::Lease { file, term, end }) => guard(&file, term, &end),
+        Ok(Mode::Lease { lock, term, parent }) => {
+            daimon_core::lease::guard(&lock, term, parent);
+            0
+        }
         Ok(Mode::Adapter(args))
             if args.servers.is_some() && !backend.takes_mcp_servers(&args.profile) =>
         {
@@ -873,17 +875,6 @@ pub fn main_with<B: Backend>(backend: B) -> i32 {
             2
         }
     }
-}
-
-/// Ends what outlived its worker, once its term is over.
-fn guard(file: &Path, term: Duration, end: &[String]) -> i32 {
-    let parent = std::os::unix::process::parent_id();
-    let over =
-        daimon_core::lease::expire(file, term, || std::os::unix::process::parent_id() == parent);
-    if over && let Some((program, args)) = end.split_first() {
-        let _ = Command::new(program).args(args).status();
-    }
-    0
 }
 
 fn run<B: Backend>(b: B, args: Args) -> i32 {

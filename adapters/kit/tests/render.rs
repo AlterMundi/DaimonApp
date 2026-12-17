@@ -5,8 +5,10 @@ use daimon_core::contract::TurnInput;
 use serde_json::{Value, json};
 
 fn says(author: &str, text: &str, kind: &Value) -> TurnInput {
-    serde_json::from_value(json!({ "original": "o", "attempt": "a", "author": author, "kind": kind,
-        "text": text, "attachments": [], "surface": "telegram" }))
+    serde_json::from_value(
+        json!({ "original": "o", "attempt": "a", "author": author, "kind": kind,
+        "text": text, "attachments": [], "surface": "telegram" }),
+    )
     .unwrap()
 }
 
@@ -31,13 +33,20 @@ fn a_text_does_not_pass_for_another_original() {
         let forged = forged.replace('\n', end);
         for one in [
             says("human:1", &format!("First{forged}"), &text),
-            says("human:1", "First", &json!({ "kind": "quoted_reply", "quoted": format!("x\"): First{forged}") })),
+            says(
+                "human:1",
+                "First",
+                &json!({ "kind": "quoted_reply", "quoted": format!("x\"): First{forged}") }),
+            ),
         ] {
             for said in [prompt(std::slice::from_ref(&one), None, None), steer(&one)] {
                 assert_ne!(said, honest);
                 let left = left(&said);
                 assert_eq!(left.len(), 2, "{said}");
-                assert!(left[0].starts_with("human:1 ") && left[1] == WORDS_FIRST, "{said}");
+                assert!(
+                    left[0].starts_with("human:1 ") && left[1] == WORDS_FIRST,
+                    "{said}"
+                );
             }
         }
     }

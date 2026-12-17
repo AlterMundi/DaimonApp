@@ -29,7 +29,10 @@ pub fn input(i: &TurnInput) -> String {
     }
     // Whatever may pass for the end of a line is one.
     s.replace("\r\n", "\n")
-        .replace(['\r', '\u{b}', '\u{c}', '\u{85}', '\u{2028}', '\u{2029}'], "\n")
+        .replace(
+            ['\r', '\u{b}', '\u{c}', '\u{85}', '\u{2028}', '\u{2029}'],
+            "\n",
+        )
         .replace('\n', "\n    ")
 }
 

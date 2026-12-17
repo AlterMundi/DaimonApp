@@ -195,6 +195,12 @@ K76 The owner's list is read again at each native start: a server or a tool
     taken back is gone, and without a list that can be read nothing of it is
     given. A server too long for a command line is left out, the rest start.
 K77 Claude has none of the tools that publish on claude.ai (#1616).
+K68 A console whose worker is gone ends with its term, by its guard: that very
+    server, whatever became of its directory, its socket and who has that path
+    now. While its worker lives nobody ends it, whatever its record. An owner
+    whose record cannot be read is not taken for nobody: the session does not
+    open and the record stays, until a boot has ended what it named. A harness
+    that cannot be written down gets no work (#1635).
 
 usage: kit_checks.py TARGET_DIR
 """
@@ -3217,39 +3223,58 @@ def k68():
     def started(root, *extra):
         state, ws = str(root / 'state'), root / 'ws'
         ws.mkdir()
+        (root / 'state').mkdir()
+        (root / 'state' / 'stays').touch()
         w = Worker('claude-console', state, 'h', [*extra, '--option', 'lease-ms=3000'])
         w.send(open_req(str(ws)))
         native = w.wait('opened', 30)['native_session']
         assert len(console(state)) == 3, console(state)
         return w, native, state, ws
 
-    def gone(state, seconds):
+    def gone(state, before, seconds):
         end = time.time() + seconds
-        while console(state) and time.time() < end:
+        while set(console(state)) & set(before) and time.time() < end:
             time.sleep(0.1)
-        return not console(state)
+        return not set(console(state)) & set(before)
 
-    for case in ('its term ends', 'its state directory goes', 'the next worker comes', 'it ends by itself'):
+    for case in ('its term ends', 'its state directory goes', 'its socket goes', 'another server has its socket',
+                 'the next worker comes', 'it ends by itself'):
         root, b = pathlib.Path(tempfile.mkdtemp(prefix='kit-k68-')), None
         try:
             a, native, state, ws = started(root)
+            before = console(state)
             [record] = (root / 'state').glob('adapter-*.owner')
             kept = json.loads(record.read_text())['kept']
-            assert kept['purpose'] == 'console' and str(kept['process']['pid']) in console(state), kept
+            assert kept['purpose'] == 'console' and str(kept['process']['pid']) in before, kept
             if case == 'it ends by itself':
                 subprocess.run(['pkill', '-KILL', '-f', f'native_fixture.py claude-console {state}'], check=True)
-                assert gone(state, 2), f'{case}: {console(state)}'
+                assert gone(state, before, 2), f'{case}: {console(state)}'
                 continue
+            if case == 'its term ends':
+                # What a live worker owns is nobody else's to end, whatever its record.
+                submit(a, 't1', 'Work [fixture:slow=9000]')
+                time.sleep(0.5)
+                record.unlink()
+                out = a.wait('outcome', 20)
+                assert out and out['result']['result'] == 'completed', f'its turn was cut: {out}'
+                assert record.exists(), 'its worker did not write it again'
             time.sleep(5)
-            assert len(console(state)) == 3, 'it ended while its worker lives'
-            before = console(state)
+            assert console(state) == before, 'it ended while its worker lives'
+            [socket] = re.findall(r'^\S*tmux -S (\S+) ', subprocess.run(
+                ['ps', '-o', 'args=', '-p', str(kept['process']['pid'])], capture_output=True, text=True).stdout)
             a.p.kill()
             a.p.wait()
             time.sleep(1)
             assert console(state) == before, 'it ended with its worker'
             if case == 'its state directory goes':
                 shutil.rmtree(root / 'state')
+            elif case == 'its socket goes':
+                os.unlink(socket)
+            elif case == 'another server has its socket':
+                os.rename(socket, f'{socket}.old')
+                subprocess.run(['tmux', '-S', socket, 'new-session', '-d', 'sleep 300'], check=True)
             elif case == 'the next worker comes':
+                os.unlink(socket)  # it is found all the same
                 b = Worker('claude-console', state, 'h', ['--option', 'lease-ms=3000'])
                 b.send(open_req(str(ws), native))
                 assert b.wait('opened', 20), 'not opened'
@@ -3257,7 +3282,10 @@ def k68():
                 now = console(state)
                 assert len(now) == 3 and not set(now) & set(before), f'{before} then {now}'
                 continue
-            assert gone(state, 6), f'{case}: {console(state)}'
+            assert gone(state, before, 6), f'{case}: {console(state)}'
+            if case == 'another server has its socket':
+                assert subprocess.run(['tmux', '-S', socket, 'has-session'], check=False).returncode == 0, 'it ended the other'
+                subprocess.run(['tmux', '-S', socket, 'kill-server'], check=True)
         finally:
             for w in (a, b):
                 if w:
@@ -3338,6 +3366,52 @@ def k77():
             w.close()
             subprocess.run(['pkill', '-f', str(root)], check=False)
             shutil.rmtree(root, ignore_errors=True)
+
+
+def k68_unknown():
+    """A record that cannot be read does not say that nobody is there."""
+    for damage in (lambda r: r.write_bytes(r.read_bytes()[:40]), lambda r: r.chmod(0)):
+        def body(a, following, state, damage=damage):
+            tree = below(a.p.pid)
+            a.p.kill()
+            a.p.wait()
+            [record] = pathlib.Path(state).glob('adapter-*.owner')
+            damage(record)
+            as_it_was = record.stat()
+            for recovering in (['t1'], []):
+                b = following(recovering)
+                seen = []
+                got = b.wait('open_failed', 5, seen)
+                assert got and record.name in got['reason'], f'opened beside an owner nobody knows: {seen}'
+                assert record.stat() == as_it_was and left(tree), 'it was not left as it is'
+            for pid in left(tree):
+                os.kill(int(pid), signal.SIGKILL)
+            os.utime(record, (1, 1))  # before this boot: nothing it named is alive
+            assert following(['t1']).wait('opened', 10), 'a damaged record blocks its session for ever'
+            json.loads(record.read_text())
+        left_turn('claude-sdk', 'Work [fixture:slow=20000,soak=unknown,deaf]', body)
+
+
+def k68_unwritten():
+    """Who cannot be written down gets no work, and the record stays."""
+    def body(a, following, state):
+        assert a.wait('outcome', 10)
+        [record] = pathlib.Path(state).glob('adapter-*.owner')
+        said, tmp = record.read_text(), record.with_suffix('.owner-tmp')
+        tmp.mkdir()
+        for pid, _ in below(a.p.pid):
+            os.kill(int(pid), signal.SIGKILL)
+        time.sleep(0.5)
+        for request in turn('t2', 'Second'):
+            a.send(request)
+        out = a.wait('outcome', 10)
+        assert out and out['result']['result'] == 'refused_before_work' and record.read_text() == said, out
+        a.close()
+        b = following([])
+        assert b.wait('open_failed', 10) and record.read_text() == said, 'opened with nobody written down'
+        tmp.rmdir()
+        assert following([]).wait('opened', 10), 'not opened once it can be written'
+    left_turn('claude-sdk', 'Work [fixture:slow=300,soak=unwritten]', body)
 
 
 def main():
@@ -3425,6 +3499,8 @@ def main():
                      ('K67 a Muse package goes to the turn whose tool gave it', k67),
                      ('K68 a console without a worker ends with its term', k68),
                      ('K69 a model family is the registry\'s model at each turn', k69),
+                     ('K68 a record that cannot be read gives no session away', k68_unknown),
+                     ('K68 a harness that cannot be written down gets no work', k68_unwritten),
                      ("K72 Claude runs the owner's MCP servers and no other", k72),
                      ("K73 the owner's MCP servers go with Claude to another seat", k73),
                      ("K74 Claude loads the owner's plugins and not the seat's", k74),

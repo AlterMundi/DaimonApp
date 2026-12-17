@@ -11,7 +11,7 @@
 
 use std::fs::{File, TryLockError};
 
-use daimon_core::lease::{self, Lease};
+use daimon_core::lease::Lease;
 use daimon_core::process::ProcessId;
 
 use super::{
@@ -77,14 +77,18 @@ impl<B: Backend> Driver<B> {
         let mut kept = VecDeque::new();
         let taken = loop {
             match file.try_lock() {
-                // The owner is gone; a harness it left running is not a
-                // writer anyone can follow.
-                Ok(()) if Lease::read(&path).natives.iter().all(|p| p.terminate(END)) => {
-                    break true;
+                // The owner is gone; a harness it left running, or a console,
+                // is not a writer anyone can follow.
+                Ok(()) => {
+                    let left = Lease::read(&path)?.unwrap_or_default();
+                    let kept = left.kept.iter().map(|k| &k.process);
+                    if left.natives.iter().chain(kept).all(|p| p.terminate(END)) {
+                        break true;
+                    }
                 }
-                Ok(()) => {}
                 Err(TryLockError::WouldBlock) => {
-                    let owner = Lease::read(&path);
+                    // One that cannot be asked is waited for.
+                    let owner = Lease::read(&path).ok().flatten().unwrap_or_default();
                     let left = Journal::load(&Journal::path(&state, native)).and_then(|j| j.busy);
                     if awaited.is_none() && (left.is_some() || unsaved) {
                         // Nobody waits for the turn it runs, or ran.
@@ -133,7 +137,6 @@ impl<B: Backend> Driver<B> {
         kept.append(&mut self.kit.backlog);
         self.kit.backlog = kept;
         if taken {
-            let kept = Lease::read(&path).kept.filter(|k| k.process.runs());
             let mut lock = Lock {
                 _file: file,
                 path,
@@ -141,13 +144,12 @@ impl<B: Backend> Driver<B> {
                     worker: ProcessId::of(std::process::id()),
                     session: Some(req.session.clone()),
                     conversation: Some(req.conversation.clone()),
-                    kept,
                     ..Lease::default()
                 },
                 stale: true,
             };
             lock.write()?;
-            self.kit.lease = std::path::absolute(&lock.path).ok();
+            self.kit.lease = std::path::absolute(lock.path.with_extension("lock")).ok();
             self.lock = Some(lock);
         }
         Ok(taken)
@@ -178,10 +180,12 @@ impl<B: Backend> Driver<B> {
 
     /// What outlives this worker does so for its term only.
     pub(super) fn renew(&mut self) {
-        if let Some(lock) = &self.lock
+        if let Some(lock) = &mut self.lock
             && self.renewed.elapsed() > self.kit.term() / 4
         {
-            lease::renew(&lock.path);
+            if let Err(e) = lock.write() {
+                eprintln!("the lease cannot be renewed: {e}");
+            }
             self.renewed = Instant::now();
         }
     }

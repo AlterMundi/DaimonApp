@@ -8,8 +8,9 @@ L1. at its start the entry ends a process kept for a session nobody serves, and
 L2. the same for what is left later, with no restart.
 L3. not touched: what is kept for the session that is served, whose term it
     renews; anything under a lock that is held; a process that is not the one
-    written down; another entry's.
-L4. GET /v1/health names those that are alive.
+    written down; what another running entry serves; what a record that cannot be
+    read may name.
+L4. GET /v1/health names those that are alive, and the records it cannot read.
 
 usage: j_leases.py <daimon-test-entry> <daimon-reference-adapter>
 """
@@ -64,7 +65,7 @@ def ended(*processes):
 
 
 def left():
-    with Rig(lease_check_ms=500) as x, Left() as some:
+    with Rig(lease_check_ms=500) as x, Rig(lease_check_ms=500) as y, Left() as some:
         state = x.root / 'entry' / 'adapter'
         x.say('Hello')
         wait('the answer', lambda: x.texts('Hello'))
@@ -78,7 +79,14 @@ def left():
         mine = some.record(state, 'own', served, kept=own)
         os.utime(mine, (time.time() - 50,) * 2)
         some.record(state, 'other', 's~gone', native=other, kept=other, start=1)
-        some.record(x.root / 'elsewhere' / 'adapter', 'gone', 's~gone', kept=elsewhere)
+        y.say('Hello')
+        wait('the answer of the other entry', lambda: y.texts('Hello'))
+        [theirs] = [c['session'] for c in y.observe()['conversations'] if c['id'] == KEY]
+        theirs = some.record(y.root / 'entry' / 'adapter', 'own', theirs, kept=elsewhere)
+        os.utime(theirs, (time.time() - 50,) * 2)
+        unknown, cut = state / 'adapter-unknown.owner', '{"worker": null, "nat'
+        (state / 'adapter-unknown.lock').touch()
+        unknown.write_text(cut)
         some.record(state, 'locked', 's~gone', native=locked, kept=locked)
         with open(state / 'adapter-locked.lock') as held:
             fcntl.flock(held, fcntl.LOCK_EX)
@@ -93,7 +101,10 @@ def left():
             assert time.time() - mine.stat().st_mtime < 5, 'its term was not renewed'
             with contextlib.closing(urllib.request.urlopen(x.status + '/v1/health', timeout=10)) as r:
                 health = json.load(r)
-            alive = {p['pid']: p for p in health['processes']}
+            assert time.time() - theirs.stat().st_mtime < 5, 'the other entry does not run'
+            [said] = [p['unknown'] for p in health['processes'] if 'unknown' in p]
+            assert unknown.name in said and unknown.read_text() == cut, health
+            alive = {p['pid']: p for p in health['processes'] if 'pid' in p}
             assert health['ok'] and set(alive) == {own.pid, locked.pid}, health
             assert alive[own.pid]['conversation'] == KEY and alive[own.pid]['purpose'] == 'console', health
             assert alive[own.pid]['expires_at'] > time.time() * 1000, health

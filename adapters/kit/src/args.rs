@@ -18,8 +18,8 @@
 //!
 //! `ADAPTER --supervise PROGRAM [ARG]...` runs a harness that is a tree of
 //! processes and owns all of them ([`crate::child::supervise`]).
-//! `ADAPTER --lease FILE MS COMMAND [ARG]...` runs the command once the file was
-//! not renewed for so long, or is gone (`daimon_core::lease`).
+//! `ADAPTER --lease LOCK MS PARENT` ends its parent, which has that number, once
+//! the owner of the session is gone for so long (`daimon_core::lease`).
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -99,15 +99,14 @@ pub enum Mode {
     },
     /// The owner of a harness's processes: the program and its arguments.
     Supervise(Vec<String>),
-    /// The guard of a process that outlives its worker: the file whose
-    /// changes renew its term, the term, and the command that ends it.
+    /// The guard of a process that outlives its worker, which is its parent.
     Lease {
-        /// The file.
-        file: PathBuf,
+        /// The lock of the session.
+        lock: PathBuf,
         /// The term.
         term: Duration,
-        /// The command.
-        end: Vec<String>,
+        /// The number of the parent.
+        parent: u32,
     },
 }
 
@@ -122,13 +121,14 @@ pub fn parse(argv: &[String]) -> Result<Mode, String> {
     if let Some(("--supervise", program)) = argv.split_first().map(|(a, p)| (a.as_str(), p)) {
         return Ok(Mode::Supervise(program.to_vec()));
     }
-    if let [first, file, term, end @ ..] = argv
+    if let [first, lock, term, parent] = argv
         && first == "--lease"
     {
+        let number = |_| "--lease LOCK MS PARENT";
         return Ok(Mode::Lease {
-            file: file.into(),
-            term: Duration::from_millis(term.parse().map_err(|_| "--lease FILE MS COMMAND")?),
-            end: end.to_vec(),
+            lock: lock.into(),
+            term: Duration::from_millis(term.parse().map_err(number)?),
+            parent: parent.parse().map_err(number)?,
         });
     }
     let mut it = argv.iter();

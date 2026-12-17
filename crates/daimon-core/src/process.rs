@@ -4,7 +4,7 @@
 //! be asked to stop.
 
 use std::os::fd::OwnedFd;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use rustix::process::{Pid, PidfdFlags, Signal, pidfd_open, pidfd_send_signal};
 use serde::{Deserialize, Serialize};
@@ -23,6 +23,13 @@ pub struct ProcessId {
 fn boot() -> Option<String> {
     let id = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
     Some(id.trim().to_string())
+}
+
+/// When this boot began.
+pub(crate) fn booted() -> Option<SystemTime> {
+    let up = std::fs::read_to_string("/proc/uptime").ok()?;
+    let up = up.split_whitespace().next()?.parse().ok()?;
+    SystemTime::now().checked_sub(Duration::try_from_secs_f64(up).ok()?)
 }
 
 /// Parent and start time of a running process; one that ended and waits to
@@ -61,7 +68,7 @@ impl ProcessId {
         self.runs().then_some(fd)
     }
 
-    /// The running processes whose parent is one of these.
+    /// The running processes whose parent is one of these, but this one.
     fn children(of: &[(Self, OwnedFd)]) -> Vec<Self> {
         let Some(boot) = boot() else {
             return Vec::new();
@@ -73,7 +80,9 @@ impl ProcessId {
             .filter_map(|e| e.file_name().to_str()?.parse::<u32>().ok())
             .filter_map(|pid| stat(pid).map(|(parent, start)| (pid, parent, start)))
             .filter(|(pid, parent, _)| {
-                of.iter().any(|(p, _)| p.pid == *parent) && of.iter().all(|(p, _)| p.pid != *pid)
+                of.iter().any(|(p, _)| p.pid == *parent)
+                    && of.iter().all(|(p, _)| p.pid != *pid)
+                    && *pid != std::process::id()
             })
             .map(|(pid, _, start)| Self {
                 pid,
@@ -83,8 +92,8 @@ impl ProcessId {
             .collect()
     }
 
-    /// Kills this process and everything below it, and waits until none of
-    /// them runs: true only then. Each is stopped before its children are
+    /// Kills this process and everything below it (but the caller, where it is
+    /// one of those), and waits until none of them runs: true only then. Each is stopped before its children are
     /// listed, so none starts another or leaves the tree meanwhile. One that
     /// had already left it (its parent ended before) is not found.
     #[must_use]
