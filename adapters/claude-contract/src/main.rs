@@ -173,6 +173,14 @@ pub fn common_args(
     Ok(a)
 }
 
+/// The argument of the model, where it is not the model of now.
+fn other_model<'a>(args: &'a mut [String], kit: &Kit) -> Option<(&'a mut String, String)> {
+    let at = args.iter().position(|a| a == "--model")? + 1;
+    let now = kit.args.option("model")?;
+    let given = args.get_mut(at).filter(|given| *given != now)?;
+    Some((given, now.into()))
+}
+
 enum Mode {
     Sdk(Box<sdk::Sdk>),
     Console(Box<console::Console>),

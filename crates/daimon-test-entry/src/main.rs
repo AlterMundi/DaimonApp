@@ -36,7 +36,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use daimon_core::CoreError;
-use daimon_core::budget::{LiveDrafts, Permit, SurfaceBudget, WriteKind};
+use daimon_core::budget::{Permit, SurfaceBudget, WriteKind};
 use daimon_core::contract::ControllerOp;
 use daimon_core::engine::{Incoming, NewConversation};
 use daimon_core::host::{Host, HostHandle, Launcher};
@@ -77,7 +77,8 @@ struct Config {
     /// a draft taking the chat's write first.
     #[serde(default = "draft_settle")]
     telegram_draft_settle_ms: u64,
-    /// Project running turns' drafts to Telegram (on unless false).
+    /// Project running turns' drafts to the groups of Telegram (on unless
+    /// false).
     #[serde(default = "default_true")]
     telegram_drafts: bool,
     /// The attention module (heartbeat, alerts, inbox, mailbox; J6).
@@ -1206,25 +1207,13 @@ fn retry_after(sent: &Sent) -> Option<u64> {
     Some(v["parameters"]["retry_after"].as_u64().unwrap_or(1))
 }
 
-/// The chat and the topic of a place, if it is in a private chat: only those
-/// show drafts.
-fn private_topic(place: &str) -> Option<(i64, i64)> {
-    let (chat, topic) = place.split_once(':')?;
-    let chat = chat.parse().ok().filter(|chat| *chat > 0)?;
-    Some((chat, topic.parse().unwrap_or(0)))
-}
-
 /// The account is rate limited now: hold every writer until it lifts.
 fn limited(budget: &SurfaceBudget, pace: &mut ChatPace) -> bool {
-    held_until(budget.blocked(Timestamp::now()), pace)
-}
-
-/// Holds a write until then, if there is such a time.
-fn held_until(until: Option<Timestamp>, pace: &mut ChatPace) -> bool {
-    until.is_some_and(|until| {
-        let left = until.0.saturating_sub(Timestamp::now().0).max(1);
-        !pace.hold(Duration::from_millis(left))
-    })
+    let now = Timestamp::now();
+    match budget.blocked(now) {
+        Some(until) => !pace.hold(Duration::from_millis(until.0.saturating_sub(now.0).max(1))),
+        None => false,
+    }
 }
 
 /// A 429 from any writer stops them all (F15).
@@ -1248,7 +1237,6 @@ fn telegram_send(
 ) {
     let mut budget = SurfaceBudget::new(1_000, 20, 5);
     let mut pace = ChatPace::new(pacing_ms, burst);
-    let mut live = LiveDrafts::default();
     // Woken by every core change (a6); the timeout only retries writes the
     // per-chat allowance or a rate limit held back.
     let Some((wake, mut cursor)) = call(handle, |core, _| {
@@ -1292,12 +1280,6 @@ fn telegram_send(
                 .next()
                 .unwrap_or("0")
                 .to_string();
-            let private = private_topic(&d.destination.conversation);
-            let other = private.and_then(|(c, topic)| live.wait(Timestamp::now(), c, topic));
-            if held_until(other, &mut pace) {
-                held = true;
-                continue;
-            }
             if !pace.take(&chat_of, Lane::Reply) {
                 held = true;
                 continue;
@@ -1340,9 +1322,6 @@ fn telegram_send(
                 Duration::from_secs(5),
             );
             held |= rate_limited(&mut budget, &sent);
-            if let (Some((chat, _)), Sent::Answered { status: 200, .. }) = (private, &sent) {
-                live.ended(chat);
-            }
             let id = d.id.clone();
             let _ = call(handle, move |core, now| match sent {
                 Sent::Answered { status: 200, body } => {
@@ -1363,7 +1342,11 @@ fn telegram_send(
                 core.drafts(Surface::Telegram)
                     .into_iter()
                     .filter_map(|d| {
-                        let (chat, thread) = homes.get(d.conversation.as_str())?;
+                        // Not in a private chat: there a message for another
+                        // topic would land on it (#1601).
+                        let (chat, thread) = homes
+                            .get(d.conversation.as_str())
+                            .filter(|(chat, _)| *chat < 0)?;
                         Some((d.turn.0, format!("{chat}:{thread}"), d.text))
                     })
                     .collect::<Vec<_>>()
@@ -1403,12 +1386,6 @@ fn telegram_send(
                 held = true;
                 break;
             }
-            let private = private_topic(&chat_thread);
-            let other = private.and_then(|(c, topic)| live.refused(Timestamp::now(), c, topic));
-            if held_until(other, &mut pace) {
-                held = true;
-                continue;
-            }
             let chat_of = chat_thread.split(':').next().unwrap_or("0").to_string();
             if !pace.take(&chat_of, Lane::Draft) {
                 held = true;
@@ -1424,9 +1401,6 @@ fn telegram_send(
                 pace.refund(&chat_of);
                 held = true;
                 break;
-            }
-            if let Some((chat, topic)) = private {
-                live.shown(Timestamp::now(), chat, topic);
             }
             let (chat, thread) = chat_thread.split_once(':').unwrap_or(("0", "0"));
             let sent = http::post(

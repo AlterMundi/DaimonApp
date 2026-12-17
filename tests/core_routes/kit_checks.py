@@ -3273,7 +3273,8 @@ def k69():
             text += f'[families."{family.replace("_", ":")}"]\nmodel = "{model}"\n'
         path.write_text(text)
 
-    for route, family, models in (('claude-sdk', 'openai_kit', ('one', 'two')), ('codex', 'openai_kit', ('one', 'two')),
+    for route, family, models in (('claude-sdk', 'openai_kit', ('one', 'two')),
+                                  ('claude-console', 'openai_kit', ('one', 'two')), ('codex', 'openai_kit', ('one', 'two')),
                                   ('acp-antigravity', 'google_kit', ('gemini-4-neon', 'gemini-4-carbon'))):
         root = pathlib.Path(tempfile.mkdtemp(prefix='kit-k69-'))
         state, ws, host = root / 'state', root / 'ws', root / 'registry.toml'
@@ -3285,7 +3286,7 @@ def k69():
         def used():
             if route == 'codex':
                 return record()['models'][-1]
-            if route == 'claude-sdk':
+            if route.startswith('claude'):
                 argv = json.loads((state / 'claude-argv.json').read_text())
                 return argv[argv.index('--model') + 1]
             return record()['prompts'][-1]['config']['model']
@@ -3299,6 +3300,9 @@ def k69():
             runs(w, 't1')
             assert used() == models[0], f'{route}: {used()}'
             registry(host, **{family: models[1]})
+            if route == 'claude-console':  # it takes it when it starts again
+                subprocess.run(['pkill', '-KILL', '-f', f'native_fixture.py claude-console {state}'], check=True)
+                time.sleep(1)
             runs(w, 't2')
             assert used() == models[1], f'{route}: {used()}'
             host.unlink()

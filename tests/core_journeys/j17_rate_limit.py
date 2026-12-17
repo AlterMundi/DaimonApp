@@ -5,8 +5,7 @@ retry_after while final replies are pending in two chats: nothing is
 written to any chat until it lifts, then a final reply goes first, and the
 refused reaction is not lost (it is written once the limit lifts). A draft
 refused for good (400) is retired: tried once, and the reply is not held
-behind retries of it. In a private chat, a message for another topic waits
-while a draft shows (#1601)."""
+behind retries of it."""
 from harness import Entry, binaries, run
 
 ENTRY, ADAPTER = binaries()
@@ -76,26 +75,5 @@ def a_refused_draft_is_retired():
         e.close()
 
 
-def no_message_lands_on_the_draft_of_another_topic():
-    one, two = (100, 7), (100, 9)
-    convs = [{'id': 'topic', 'harness': 'reference', 'telegram': list(one)},
-             {'id': 'other', 'harness': 'reference', 'telegram': list(two)}]
-    e = Entry(ENTRY, ADAPTER, profile='one-audience', conversations=convs)
-    try:
-        e.wait('sessions open', lambda o: all(c['native_session'] for c in o['conversations']))
-        ua, _ = e.bot.send(*one, 'a question [fixture:draft=Working on it,slow=2500]')
-        e.wait('the draft shown', lambda o: e.bot.drafts)
-        ub, _ = e.bot.send(*two, 'another question [fixture:slow=200]')
-        e.wait('both answered', lambda o: all((e.telegram_original(o, u) or {}).get('outcome') == 'settled'
-                                              for u in (ua, ub)), timeout=20)
-        e.wait('both replies visible', lambda o: len([m for m in e.bot.sent if m.get('x_kind') == 'answer']) >= 2)
-        with e.bot.lock:
-            topics = [m['message_thread_id'] for m in e.bot.sent if m.get('x_kind') == 'answer']
-        assert topics == [7, 9], f'answers in the order of topics {topics}: one landed on the draft of the other'
-    finally:
-        e.close()
-
-
 run([('J17 a 429 stops every writer; the final reply goes first when it lifts', rate_limit_stops_every_writer),
-     ('J17 a draft refused for good is tried once; the reply takes the next free write', a_refused_draft_is_retired),
-     ('J17 a message for another topic waits for the draft that shows', no_message_lands_on_the_draft_of_another_topic)])
+     ('J17 a draft refused for good is tried once; the reply takes the next free write', a_refused_draft_is_retired)])

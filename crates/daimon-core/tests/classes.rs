@@ -4,7 +4,7 @@
 mod common;
 
 use common::{Sim, c, caps, config, human};
-use daimon_core::budget::{LiveDrafts, Permit, SurfaceBudget, WriteKind};
+use daimon_core::budget::{Permit, SurfaceBudget, WriteKind};
 use daimon_core::contract::{
     AdapterEvent, CONTRACT_VERSION, ControllerOp, ControllerRefusal, ControllerReply, Descriptor,
     ProbeResult, Request,
@@ -618,25 +618,6 @@ fn f15_replies_before_projections() {
         b.request(Timestamp(2_000), &WriteKind::Reply),
         Permit::NotBefore(Timestamp(5_000))
     );
-}
-
-/// #1601: a message for another topic of a private chat waits for the draft
-/// that shows, which is not renewed meanwhile.
-#[test]
-fn a_message_waits_for_the_draft_of_another_topic() {
-    let mut d = LiveDrafts::default();
-    let (t, end) = (Timestamp(0), Timestamp(31_000));
-    d.shown(t, 100, 1);
-    assert_eq!(d.refused(t, 100, 1), None);
-    assert_eq!(d.wait(t, 100, 1), None);
-    assert_eq!(d.refused(t, 100, 2), Some(end));
-    assert_eq!(d.refused(t, 100, 1), None);
-    assert_eq!(d.wait(t, 100, 2), Some(end));
-    assert_eq!(d.refused(t, 100, 1), Some(end), "renewed while one waits");
-    assert_eq!(d.wait(t, 200, 2), None);
-    assert_eq!(d.wait(end, 100, 2), None);
-    d.ended(100);
-    assert_eq!(d.wait(t, 100, 2), None);
 }
 
 /// F16 ambient environment: everything the adapter needs comes in `open`;

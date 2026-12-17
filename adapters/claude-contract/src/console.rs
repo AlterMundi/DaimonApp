@@ -211,6 +211,9 @@ impl Console {
         timeout_ms: u64,
     ) -> Result<(), String> {
         let program = kit.args.native.clone().ok_or("no --native program")?;
+        if let Some((given, now)) = crate::other_model(&mut self.args, kit) {
+            *given = now;
+        }
         let mut argv: Vec<String> = kit.args.native_args.clone();
         argv.extend(self.args.iter().cloned());
         if let Some(i) = argv

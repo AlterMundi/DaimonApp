@@ -324,13 +324,10 @@ impl Sdk {
     /// Claude starts again on the same session for a newer model, once it does
     /// nothing that would end with it.
     fn follow_model(&mut self, kit: &Kit) {
-        let at = self.args.iter().position(|a| a == "--model");
-        if let Some(given) = at.and_then(|at| self.args.get_mut(at + 1))
-            && let Some(now) = kit.args.option("model")
-            && given != now
-            && (self.proc.is_none() || !(self.background || self.working))
+        if (self.proc.is_none() || !(self.background || self.working))
+            && let Some((given, now)) = crate::other_model(&mut self.args, kit)
         {
-            *given = now.into();
+            *given = now;
             self.proc = None;
         }
     }
