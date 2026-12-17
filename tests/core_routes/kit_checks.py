@@ -2727,17 +2727,24 @@ def k81(route):
             assert sent(got) == [] and answer(got) == [], got
         assert a.late() == [], a.late()
 
-        for tid, how in (('s1', 'slow=1600,deaf'), ('s2', 'hold,early')):
+        hows = ['slow=1600,deaf', *(f'hold,early{end}{more}' for end in ('', '=bare', '=line')
+                                    for more in ('', ',message')[:1 if route.startswith('acp') and route != 'acp-muse' else 2])]
+        for tid, (stop, how) in enumerate([(True, how) for how in hows] + [(False, how) for how in hows[1:]]):
+            tid, one, two = f's{tid}', f's{tid}.txt', f's{tid}b.txt'
             a.seen.clear()
-            a.submit(tid, f'Stop [fixture:{how},sends={tid}.txt]')
+            a.submit(tid, f'Stop [fixture:{how},sends={one}+{two}]')
             end = time.time() + 10
-            while not (a.ws / f'{tid}.txt').exists() and time.time() < end:
+            while not (a.ws / two).exists() and time.time() < end:
                 time.sleep(0.02)
             time.sleep(0.4)
-            a.w.send({'op': 'interrupt', 'turn': tid})
-            assert sent(a.outcome(tid)) == [], 'sent after a Stop'
+            if stop:
+                a.w.send({'op': 'interrupt', 'turn': tid})
+            else:  # the harness dies
+                subprocess.run(['pkill', '-KILL', '-f', rf'^(\S*/)?(python|node)\S* .*{a.state}'], check=True)
+            got = a.outcome(tid)
+            assert sent(got) == [] and (stop or got['result'] != 'completed'), (how, got)
             a.watch(0.4)
-            assert a.late() == [(tid, f'[{tid}.txt is ready in the workspace: {a.ws}/{tid}.txt]')], a.late()
+            assert a.late() == [(tid, f'[{n} is ready in the workspace: {a.ws}/{n}]') for n in (one, two)], (stop, how, a.late())
         assert sent(a.run('t8', 'And now?')) == []
 
 

@@ -353,6 +353,8 @@ class Muse:
         draft = self.item(turn, 'agentMessage', 'started', True, text='', messagePhase='finalAnswer')
         if not d.get('reply_empty'):
             self.note('item/delta', True, itemId=draft, field='text', delta=working(d))
+        if d.get('message'):
+            self.say(turn, working(d))
         if d.get('aside'):
             self.say(turn, aside(d), 'commentary')
         self.first_work(turn, d, text)

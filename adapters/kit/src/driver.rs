@@ -21,7 +21,7 @@ use daimon_core::model::{
 use serde_json::{Value, json};
 
 use crate::args::{self, Args, Mode};
-use crate::files::Picture;
+use crate::files::{Picture, names_in};
 use crate::journal::{JAttempt, JLate, JTurn, Journal};
 use crate::words::{Asked, Words};
 use crate::{bridge, launch, mcp, render};
@@ -679,15 +679,13 @@ impl Active {
 
     /// What it had written when it was stopped: the complete messages and
     /// the unfinished one (a draft may repeat the message it continues).
-    fn written<'a>(&'a self) -> Vec<ResultPart> {
-        let whole = |text: &'a String| crate::files::unnamed(text);
-        let last = self.parts.last().map_or("", whole);
-        let rest = whole(&self.draft);
-        let rest = rest.strip_prefix(last).unwrap_or(rest);
+    fn written(&self) -> Vec<ResultPart> {
+        let last = self.parts.last().map_or("", String::as_str);
+        let rest = self.draft.strip_prefix(last).unwrap_or(&self.draft);
         result_parts(
             self.parts
                 .iter()
-                .map(whole)
+                .map(String::as_str)
                 .chain((!rest.trim().is_empty()).then_some(rest)),
         )
     }
@@ -1789,7 +1787,7 @@ impl<B: Backend> Driver<B> {
     /// Puts it in the journal, which is still to be saved. It sends no file:
     /// those it names are told.
     fn keep_late(&mut self, turn: Option<TurnId>, text: &str) -> Option<JLate> {
-        let (mut text, named) = crate::files::names_in(text);
+        let (mut text, named) = names_in(text);
         for named in named {
             let _ = write!(text, "\n{}", self.place(&named).2);
         }
@@ -1827,7 +1825,7 @@ impl<B: Backend> Driver<B> {
     fn read(&mut self, mut texts: Vec<ResultPart>) -> Vec<ResultPart> {
         let mut seen = HashSet::new();
         for part in &mut texts {
-            let (text, named) = crate::files::names_in(&part.text);
+            let (text, named) = names_in(&part.text);
             part.text = text;
             for named in named {
                 let (path, name, told) = self.place(&named);
@@ -2037,16 +2035,11 @@ impl<B: Backend> Driver<B> {
         let Some(a) = self.turn.as_mut() else { return };
         a.progress_pending = false;
         let number = a.words.said();
-        // A Stop may have cut it.
-        let text = if a.stopped {
-            crate::files::unnamed(text)
-        } else {
-            text
-        };
+        let (text, _) = names_in(text);
         Kit::emit(&AdapterEvent::Message {
             turn: a.id.clone(),
             number,
-            text: crate::files::names_in(text).0,
+            text,
         });
     }
 
@@ -2118,7 +2111,7 @@ impl<B: Backend> Driver<B> {
         }
         a.progress_pending = false;
         a.progress_at = Some(Instant::now());
-        let (text, _) = crate::files::names_in(crate::files::unnamed(&a.draft));
+        let (text, _) = names_in(&a.draft);
         if !text.trim().is_empty() {
             let turn = a.id.clone();
             Kit::emit(&AdapterEvent::Progress { turn, text });
@@ -2203,9 +2196,10 @@ impl<B: Backend> Driver<B> {
     }
 
     fn end_turn(&mut self, mut result: TurnResult) {
-        let texts = match &mut result {
-            TurnResult::Completed { parts, .. } => std::mem::take(parts),
-            _ => self.turn.as_ref().map_or_else(Vec::new, Active::written),
+        let texts = match (&mut result, &self.turn) {
+            (TurnResult::Completed { parts, .. }, _) => std::mem::take(parts),
+            (_, Some(a)) => a.written(),
+            _ => return,
         };
         let texts = self.read(texts);
         let Some(a) = self.turn.take() else { return };

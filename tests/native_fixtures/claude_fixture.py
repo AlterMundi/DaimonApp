@@ -207,7 +207,7 @@ class Harness:
         start = time.monotonic()
         self.soak('first_text')
         if not d.get('reply_empty'):
-            self.draft(working(d))
+            self.answer_part(working(d), last=False) if d.get('message') else self.draft(working(d))
         if d.get('aside'):
             self.draft(aside(d))
         self.first_work(d, text)

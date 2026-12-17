@@ -56,10 +56,12 @@ KEYS = {'steer_late', 'steer_order', 'start_reply_late', 'reply', 'slow', 'hold'
         'model', 'wake_model', 'late_model', 'accepted', 'check',
         # sends=A+B writes these files in the workspace and the answer names
         # them (A? is not written, /PATH is absolute); with `early` the first
-        # draft does too, with `quoted` it only shows how that is written.
+        # draft does too (early=bare ends with the name, early=line with its
+        # newline, else another begins), as a complete message with `message`
+        # (Codex, Claude, Muse); with `quoted` it only shows how that is written.
         # aside=A names it in a text that is not in the answer: commentary
         # (Codex, Muse), a draft that is given up (Claude), a thought (ACP).
-        'sends', 'early', 'quoted', 'aside'}
+        'sends', 'early', 'quoted', 'message', 'aside'}
 
 
 def parse(text):
@@ -309,5 +311,5 @@ def soak_mark(state, d, kind, once=None):
 def working(d):
     """The first draft a fixture shows; it carries the soak key."""
     if d.get('early'):
-        return f'Working\n{naming(d)}\n<daimon-fi'
+        return f'Working\n{naming(d)}' + {'bare': '', 'line': '\n'}.get(d['early'], '\n<daimon-fi')
     return f"soak:{d['soak']} working" if d.get('soak') else 'Working'

@@ -118,7 +118,8 @@ const OPEN: &str = "<daimon-file>";
 const CLOSE: &str = "</daimon-file>";
 
 /// A text without the lines that name a file to send, and those names. One in
-/// a code block, in a quote or after anything else on its line is text.
+/// a code block, in a quote or after anything else on its line is text. A last
+/// line that only begins to name one (a draft, a text that was cut) is left out.
 pub(crate) fn names_in(text: &str) -> (String, Vec<String>) {
     let (mut rest, mut names, mut block) = (String::new(), Vec::new(), None);
     for line in text.split_inclusive('\n') {
@@ -142,6 +143,13 @@ pub(crate) fn names_in(text: &str) -> (String, Vec<String>) {
     if !names.is_empty() {
         rest.truncate(rest.trim_end().len());
     }
+    // Only now: before the whole names are out, the last line may be one.
+    let at = rest.rfind('\n').map_or(0, |at| at + 1);
+    let last = &rest[at..];
+    let begun = last.starts_with(OPEN) && !last.contains(CLOSE);
+    if block.is_none() && !last.is_empty() && (begun || OPEN.starts_with(last)) {
+        rest.truncate(at);
+    }
     (rest, names)
 }
 
@@ -151,13 +159,6 @@ fn fence(line: &str) -> Option<(&str, &str)> {
     let info = text.trim_start_matches(text.chars().next().filter(|c| "`~".contains(*c))?);
     let mark = &text[..text.len() - info.len()];
     (mark.len() >= 3 && line.len() - text.len() <= 3).then_some((mark, info))
-}
-
-/// A draft without its last line while that may become a name.
-pub(crate) fn unnamed(draft: &str) -> &str {
-    let (above, last) = draft.split_at(draft.rfind('\n').map_or(0, |at| at + 1));
-    let naming = !last.is_empty() && (OPEN.starts_with(last) || last.starts_with(OPEN));
-    if naming { above } else { draft }
 }
 
 /// What is told of a file that no turn can send.
@@ -258,23 +259,41 @@ mod tests {
             format!("```text\n{a}\n```"),
             format!("~~~~\n~~~\n{a}\n````\n{a}"),
             tag(" "),
-            format!("{OPEN}a.glb"),
         ] {
             assert_eq!(names_in(&text), (text.clone(), vec![]));
         }
         let closed = format!("```\n{a}\n```\n```x```\n{b}");
         assert_eq!(names_in(&closed).1, ["b c.txt"]);
 
-        for half in [
+        let half = [
             "<",
             "<daimon-f",
             "<daimon-file>a.g",
             "<daimon-file>a</daimon-fi",
-        ] {
-            assert_eq!(unnamed(&format!("Here:\n{half}")), "Here:\n");
+        ];
+        for half in half {
+            assert_eq!(
+                names_in(&format!("Here:\n{half}")),
+                ("Here:\n".into(), vec![])
+            );
+            let after = format!("Here:\n{a}\n{b}\n{half}");
+            assert_eq!(names_in(&after), ("Here:\n".into(), names_in(&text).1));
         }
-        for whole in ["Here", "Here:\n", "a <", "<b", ""] {
-            assert_eq!(unnamed(whole), whole);
+        for end in ["", "\n"] {
+            assert_eq!(
+                names_in(&format!("Here:\n{a}\nand\n{b}{end}")),
+                names_in(&text)
+            );
+        }
+        for whole in [
+            "Here",
+            "Here:\n",
+            "a <",
+            "<b",
+            "",
+            "```\n<daimon-file>a</daimon-file>",
+        ] {
+            assert_eq!(names_in(whole), (whole.into(), vec![]));
         }
     }
 

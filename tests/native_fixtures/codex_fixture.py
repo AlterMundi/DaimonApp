@@ -436,6 +436,8 @@ class AppServer:
         soak_mark(self.state, d, 'first_text')
         if not d.get('reply_empty'):
             self.note('item/agentMessage/delta', {'turnId': tid, 'itemId': 'draft', 'delta': working(d)})
+        if d.get('message'):
+            self.item(turn, {'type': 'agentMessage', 'id': str(uuid.uuid4()), 'text': working(d), 'phase': 'final_answer'})
         if d.get('aside'):
             self.item(turn, {'type': 'agentMessage', 'id': str(uuid.uuid4()), 'text': aside(d), 'phase': 'commentary'})
         self.first_work(turn, d, text)
