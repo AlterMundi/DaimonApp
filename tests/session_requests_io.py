@@ -333,6 +333,12 @@ class Stopped(Sessions):
 
 class Stops(Stopped, Voice):
     """Every surface where the human can stop Alpha (topic 7)."""
+    slow_notice = 0  # Seconds until Telegram confirms that a message is kept.
+
+    def before_send_message_reply(self, payload):
+        if 'acceptance is being checked' in payload['text']:
+            time.sleep(self.slow_notice)
+        return super().before_send_message_reply(payload)
 
     def give(self, stop):
         if stop == 'voice':
@@ -356,14 +362,11 @@ class Stops(Stopped, Voice):
             self.wait(self.steer_deferred.is_set)
             steers.append(self.deferred_steer)
 
-        def refuse():
-            for m, send in reversed(steers):
-                try:
-                    send({'id': m['id'], 'error': {'code': -32600, 'message': 'no active turn to steer'}})
-                except OSError:
-                    pass  # A stopped turn does not wait for it.
+        def refuse_them():
+            for steer in reversed(steers):
+                refuse(steer)
             time.sleep(.3)
-        return refuse
+        return refuse_them
 
 
 def stop_settles_open_steers(binary, stop, refused):
@@ -448,38 +451,83 @@ def stop_closes_the_turn_of_the_general(binary, surface):
         j.close()
 
 
-def stop_behind_an_open_steer(binary, stop):
+def refuse(steer):
+    m, send = steer
+    try:
+        send({'id': m['id'], 'error': {'code': -32600, 'message': 'no active turn to steer'}})
+    except OSError:
+        pass  # Gateway does not wait for it any more.
+
+
+def stop_behind_an_open_steer(binary, stop, routed):
     """A message to the turn and then the Stop, both in its own topic: the Stop
     waits there until the message has an outcome. The turn ends and the message
-    is refused: it does not start another turn after the Stop."""
-    marker, fresh = 'Open input of this topic.', 'Fresh work after the Stop.'
+    is refused, `routed` with one from the general topic: none of them starts
+    another turn after the Stop."""
+    markers, fresh = ['Open input of this topic.'], 'Fresh work after the Stop.'
     j = Stops(binary, control=True)
     try:
         j.prepare()
         j.allow_native_launch = True
-        thread = 'native-topic-7'
-        j.admit('Work for a while.', topic=7)
-        j.wait(lambda: thread in j.runs)
-        j.defer_steer = marker
-        j.admit(marker, topic=7)
+        j.admit('#Alpha Work for a while.', topic=1)
+        j.wait(lambda: j.instructions(7) and j.instructions(7)[0][1] == 'accepted')
+        steers = []
+        if routed:
+            markers.append('Open input of the general.')
+            j.open_steers(markers[1])
+            steers.append(j.deferred_steer)
+            j.steer_deferred.clear()
+        j.defer_steer = markers[0]
+        j.admit(markers[0], topic=7)
         j.wait(j.steer_deferred.is_set)
-        m, send = j.deferred_steer
+        steers.insert(0 if routed == 'refused after it' else len(steers), j.deferred_steer)
+        j.slow_notice = 1
         update = j.admit(stop, topic=7)
         j.wait(lambda: j.row('SELECT status FROM incoming_updates WHERE update_id=?', (update,)) == [('received',)])
         j.answer(7, 'The work is done.')
-        time.sleep(.25)
-        try:
-            send({'id': m['id'], 'error': {'code': -32600, 'message': 'no active turn to steer'}})
-        except OSError:
-            pass
+        for steer in steers:
+            time.sleep(.3)
+            refuse(steer)
         j.wait(lambda: j.row('SELECT status FROM incoming_updates WHERE update_id=?', (update,)) == [('handled',)])
+        j.wait(lambda: j.told() == len(markers))
         j.idle()
         j.admit(fresh, topic=7)
         j.wait(lambda: j.starts(fresh))
         j.answer(7, 'Fresh work is done.')
         j.wait(lambda: j.has('Fresh work is done.', 7))
-        assert (j.starts(marker), j.told(), j.starts(fresh)) == (0, 1, 1), j.rpc
-        print(f'PASS {stop!r} behind an open steer of its topic')
+        assert ([j.starts(m) for m in markers], j.told(), j.starts(fresh)) == ([0] * len(markers), len(markers), 1), j.rpc
+        print(f'PASS {stop!r} behind an open steer of its topic', f'and one from the general, {routed}' if routed else '')
+    finally:
+        j.close()
+
+
+def stop_between_the_replies(binary):
+    """The turn ended and one of its steers was refused; the Stop comes while
+    the reply to the other is still awaited. Neither runs after it."""
+    markers, fresh = ('First open input.', 'Second open input.'), 'Fresh work after the Stop.'
+    j = Stops(binary, control=True)
+    try:
+        j.prepare()
+        j.admit('#Alpha Work for a while.', topic=1)
+        j.wait(lambda: j.instructions(7) and j.instructions(7)[0][1] == 'accepted')
+        steers = []
+        for marker in markers:
+            j.open_steers(marker)
+            steers.append(j.deferred_steer)
+        j.answer(7, 'The work is done.', covered=[j.instructions(7)[0][0]])
+        refuse(steers[0])
+        time.sleep(.2)
+        j.give('owner socket')
+        refuse(steers[1])
+        j.wait(lambda: [row[1] for row in j.instructions(7)][1:] == ['uncertain', 'uncertain'])
+        j.wait(lambda: j.told() == 2)
+        j.idle()
+        j.admit('#Alpha ' + fresh, topic=1)
+        j.wait(lambda: j.starts(fresh) == 1)
+        j.answer(7, 'Fresh work is done.', covered=[j.instructions(7)[3][0]])
+        j.wait(lambda: j.has('Fresh work is done.', 1))
+        assert not any(j.starts(marker) for marker in markers) and j.told() == 2 and j.starts(fresh) == 1, j.rpc
+        print('PASS a Stop between the replies to two open steers')
     finally:
         j.close()
 
@@ -1181,7 +1229,9 @@ if __name__=='__main__':
     for surface in ('Telegram', 'DaimonApp'):
         stop_closes_the_turn_of_the_general(binary, surface)
     for stop in ('/stop', '/interrupt'):
-        stop_behind_an_open_steer(binary, stop)
+        for routed in (None, 'refused before it', 'refused after it'):
+            stop_behind_an_open_steer(binary, stop, routed)
+    stop_between_the_replies(binary)
     scheduled_local_hold(binary, int(os.environ.get("SESSION_HOLD_TEST_SECONDS", "8")))
     expired_dependency_returns_to_caller_after_restart(binary)
     dependent_hold_and_cancellation(binary)

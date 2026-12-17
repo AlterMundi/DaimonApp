@@ -3176,7 +3176,10 @@ where
 /// The turn's end may come before the replies to the steers it wrote. Closing
 /// the connection first would lose them, and with them an input the app-server
 /// refused. Only those replies are read: every start, tool and output that
-/// comes meanwhile belongs to other work. A cancel ends the wait.
+/// comes meanwhile belongs to other work. A cancel ends the wait. The refusals
+/// are settled together at the end: the inputs run again unless the run was
+/// cancelled by then, or a direct message was open. That one holds the later
+/// ones of its topic, and a Stop may be among them.
 async fn drain_steer_replies<F, Fut>(
     process: &mut AppServerProcess,
     pending: &mut HashMap<u64, PendingSteer>,
@@ -3188,6 +3191,11 @@ where
     Fut: std::future::Future<Output = Result<CodexEventOutcome>>,
 {
     let deadline = Instant::now() + STEER_REPLY_WAIT;
+    let direct = pending.values().any(|steer| {
+        let id = steer.client_id.as_deref();
+        id.is_some_and(|id| id.starts_with("telegram:"))
+    });
+    let mut refused = vec![];
     while !pending.is_empty() {
         let message = tokio::select! {
             biased;
@@ -3200,14 +3208,16 @@ where
         if let RpcMessage::Response { id, result, error } = message
             && let Some(steer) = pending.remove(&id)
         {
-            // A direct message holds the later ones of its topic until it has an
-            // outcome, and a Stop may be among them: it does not run again.
-            let direct = steer
-                .client_id
-                .as_deref()
-                .is_some_and(|id| id.starts_with("telegram:"));
-            answer_steer(steer, result.as_ref(), error.as_ref(), direct, on_event).await?;
+            if let Some(error) = error {
+                refused.push((steer, error));
+            } else {
+                answer_steer(steer, result.as_ref(), None, false, on_event).await?;
+            }
         }
+    }
+    let stay = direct || cancel.is_cancelled();
+    for (steer, error) in refused {
+        answer_steer(steer, None, Some(&error), stay, on_event).await?;
     }
     Ok(())
 }
