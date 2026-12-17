@@ -376,6 +376,12 @@ class MarkedReplies(Forwarder):
     def test_a_block_with_a_placeholder_id_is_held(self):
         self.held_then_next(reply(self.block.format(sid="abc")))
 
+    def test_an_empty_marked_reply_is_held(self):
+        for body in ("", "   "):
+            self.held_then_next(reply("[Gateway reply {sid}]\n{body}\n[Gateway end reply {sid}]".format(
+                sid=uuid.uuid4(), body=body).replace("\n\n", "\n")))
+            (self.state / forwarder.UNRESOLVED).unlink()
+
     def test_a_block_over_gateway_s_bound_is_held(self):
         oversize = "[Gateway reply {sid}]\n" + "x" * 65537 + "\n[Gateway end reply {sid}]"
         self.held_then_next(reply(oversize.format(sid=uuid.uuid4())))
@@ -613,6 +619,31 @@ class FirstWords(unittest.TestCase):
         for _ in range(rows):
             self.append(self.calls_tool(f"[Gateway reply {steer}]\nSí.\n[Gateway end reply {steer}]"))
         return turn, steer
+
+    def test_a_session_s_reply_nested_with_an_update_never_becomes_words(self):
+        # Either nesting order, with the turn running or closed: only the
+        # correction's own route may carry the private text; the human's
+        # update next to it goes to the topic once.
+        for order in ("update outside", "reply outside"):
+            for active in (True, False):
+                self.setUp()
+                turn, steer = self.open(), str(uuid.uuid4())
+                self.prompt(turn)
+                self.queued(self.SESSION, steer)
+                reply_block = f"[Gateway reply {steer}]\n{{}}\n[Gateway end reply {steer}]"
+                update = "[Gateway update]\n{}\n[Gateway end update]"
+                nested = (update.format(reply_block.format("Private.")) if order == "update outside"
+                          else reply_block.format(update.format("Private.")))
+                self.append(self.calls_tool(nested), self.calls_tool(update.format("Mirando.")))
+                if not active:
+                    (self.state / "turn-active").unlink()
+                self.words()
+                self.step(self.send)
+                topic = [text for _, text, meta in self.offers if "steer=" not in meta]
+                self.assertFalse(any("Private." in text for text in topic), (order, active, self.offers))
+                # One source, so Gateway publishes it once.
+                mirando = {source for source, text, meta in self.offers if text == "Mirando."}
+                self.assertEqual(len(mirando), 1, (order, active, self.offers))
 
     def test_a_marked_reply_to_another_session_says_nothing_to_the_human(self):
         turn, _ = self.steered(self.SESSION)

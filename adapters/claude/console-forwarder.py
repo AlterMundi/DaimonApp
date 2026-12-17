@@ -40,6 +40,7 @@ while no Gateway turn is collecting (a native goal or a queued reply that
 continues after a turn closed).
 """
 import base64
+import collections
 import fcntl
 import functools
 import importlib.util
@@ -497,12 +498,15 @@ def _find_first_words(stream, state, record, running):
         if not text or not row.get("uuid"):
             continue
         withheld = record.get("audience") == "withheld"
-        updates, rest = update_blocks(text)
-        if guard.MARKED_OPEN.match(rest):
+        reading = classify(text)
+        if reading.held:
+            continue  # Whose text it is cannot be told: never words; step() holds it.
+        updates, rest = reading.updates, reading.narration
+        if reading.replies:
             # The worker publishes a human steer's marked reply, but the
             # transcript does not say that it did: only Gateway does.
-            replies = [[sid, row["uuid"], reply] for sid, reply in guard.marked_replies(rest)
-                       if reply and sid in record.get("steers", ())]
+            replies = [[sid, row["uuid"], reply] for sid, reply in reading.replies
+                       if sid in record.get("steers", ())]
             if replies:
                 record["replies"] = replies
                 return
@@ -663,17 +667,21 @@ CORRECTION_REPLY_BYTES = 65536
 UNRESOLVED = "unresolved-replies.jsonl"
 
 
-def classify(text, tool_use=False):
-    """(replies, topic, held) for the visible text of one assistant row.
+Reading = collections.namedtuple("Reading", "replies held text updates narration")
+
+
+def classify(text):
+    """The one reading of the visible text of an assistant message, before
+    anything of it is published (by step() or as first words).
 
     A marked reply belongs to its correction, never to the topic. `replies`
     are the closed blocks opening the text that Gateway can deliver as their
-    correction's reply ((steer, reply): a UUID, within Gateway's bound).
-    `topic` is what is safe for the topic: the rest of a finished reply, or
-    the update blocks of a message that calls a tool (its narration never).
-    `held` stays unresolved: a block Gateway could never take (placeholder id,
-    oversize, a marker nested in it), and the whole rest when a marker stands
-    anywhere in it, since whose text it is cannot be told."""
+    correction's reply ((steer, reply): a UUID, a reply that is not empty and
+    within Gateway's bound). `held` stays unresolved: any other block
+    (placeholder id, empty, oversize, a marker nested in it), and the whole
+    rest when a marker stands anywhere in it, since whose text it is cannot
+    be told. What is left is safe for the topic: `text` (empty when nothing
+    visible remains), its `updates` blocks and the `narration` around them."""
     replies, held = [], []
     text = text.strip()
     while opening := MARKED_OPEN.match(text):
@@ -688,16 +696,15 @@ def classify(text, tool_use=False):
             valid = str(uuid.UUID(sid)) == sid.lower()
         except ValueError:
             valid = False
-        if valid and not MARKER.search(reply) and len(reply.encode()) <= CORRECTION_REPLY_BYTES:
+        if valid and reply and not MARKER.search(reply) and len(reply.encode()) <= CORRECTION_REPLY_BYTES:
             replies.append((sid, reply))
-        elif reply:
-            held.append(reply)
+        else:
+            held.append(reply or opening.group(0))
     if MARKER.search(text):
-        return replies, [], held + [text]
-    if tool_use:
-        return replies, update_blocks(text)[0], held
+        return Reading(replies, held + [text], "", [], "")
+    updates, narration = update_blocks(text)
     visible = re.sub(r"<daimon-result>.*?</daimon-result>", "", text, flags=re.S).strip()
-    return replies, [text] if visible else [], held
+    return Reading(replies, held, text if visible else "", updates, narration)
 
 
 def hold_unresolved(state, source, held):
@@ -799,8 +806,10 @@ def step(state, chat, thread, gateway, config, pool_file, cursor, path, send=pos
         if not notice:
             # One audience rule for the whole message, before anything goes out.
             body = text if text is not None else tool_use_text(row)
-            replies, topic, held = classify(body, text is None) if body else ([], [], [])
-            text, updates = (None, topic) if text is None else (topic[0] if topic else None, [])
+            reading = classify(body or "")
+            replies, held = reading.replies, list(reading.held)
+            # A finished reply goes whole; a message that calls a tool, only its updates.
+            text, updates = (None, reading.updates) if text is None else (reading.text or None, [])
             for sid, answer in replies:
                 # Only as its correction's reply, by Gateway's per-correction
                 # delivery, deduplicated by the correction.
