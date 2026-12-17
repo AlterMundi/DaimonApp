@@ -3,6 +3,9 @@
 //! the core gave for this session, so it is still there, unchanged, when the
 //! core takes the outcome, also after the core was away.
 //!
+//! Any harness sends one by naming it in its answer, on a line of its own
+//! ([`RULE`]): only the turn's own words make a file the turn's.
+//!
 //! And those a message brings, where the model opens them by their path (#1554).
 
 use std::ffi::OsStr;
@@ -109,6 +112,59 @@ fn replace(path: &Path, body: &[u8]) -> std::io::Result<()> {
     std::fs::rename(part, path)
 }
 
+/// What every harness is told, with who it is.
+pub const RULE: &str = "To send a file to who asked, write it in your workspace and name it in your final answer, on a line of its own: <daimon-file>PATH</daimon-file>";
+const OPEN: &str = "<daimon-file>";
+const CLOSE: &str = "</daimon-file>";
+
+/// A text without the lines that name a file to send, and those names. One in
+/// a code block, in a quote or after anything else on its line is text.
+pub(crate) fn names_in(text: &str) -> (String, Vec<String>) {
+    let (mut rest, mut names, mut block) = (String::new(), Vec::new(), None);
+    for line in text.split_inclusive('\n') {
+        let bare = line.trim_end();
+        match (block, fence(bare)) {
+            (Some(open), Some((mark, ""))) if mark.starts_with(open) => block = None,
+            (None, Some((mark, info))) if !(mark.starts_with('`') && info.contains('`')) => {
+                block = Some(mark);
+            }
+            _ => {}
+        }
+        let name = bare.strip_prefix(OPEN).and_then(|n| n.strip_suffix(CLOSE));
+        match name
+            .map(str::trim)
+            .filter(|n| block.is_none() && !n.is_empty())
+        {
+            Some(name) => names.push(name.to_string()),
+            None => rest.push_str(line),
+        }
+    }
+    if !names.is_empty() {
+        rest.truncate(rest.trim_end().len());
+    }
+    (rest, names)
+}
+
+/// A draft as it is shown while it is being written: without the names, and
+/// only then without a last line that may still become one.
+pub(crate) fn draft(text: &str) -> String {
+    let (mut rest, _) = names_in(text);
+    let at = rest.rfind('\n').map_or(0, |at| at + 1);
+    let last = &rest[at..];
+    if !last.is_empty() && (OPEN.starts_with(last) || last.starts_with(OPEN)) {
+        rest.truncate(at);
+    }
+    rest
+}
+
+/// The mark that opens or closes a code block, and what follows it.
+fn fence(line: &str) -> Option<(&str, &str)> {
+    let text = line.trim_start_matches(' ');
+    let info = text.trim_start_matches(text.chars().next().filter(|c| "`~".contains(*c))?);
+    let mark = &text[..text.len() - info.len()];
+    (mark.len() >= 3 && line.len() - text.len() <= 3).then_some((mark, info))
+}
+
 /// What is told of a file that no turn can send.
 #[must_use]
 pub fn ready(name: &str, path: &Path) -> String {
@@ -187,6 +243,51 @@ pub(crate) fn declare(
 mod tests {
     use super::*;
     use std::os::unix::fs::symlink;
+
+    #[test]
+    fn only_a_line_of_its_own_names_a_file() {
+        let tag = |name: &str| format!("{OPEN}{name}{CLOSE}");
+        let (a, b) = (tag("a.glb"), tag(" b c.txt "));
+        let text = format!("Here:\n{a}\r\nand\n{b}\n");
+        assert_eq!(
+            names_in(&text),
+            ("Here:\nand".into(), vec!["a.glb".into(), "b c.txt".into()])
+        );
+        assert_eq!(names_in(&a), (String::new(), vec!["a.glb".into()]));
+        for text in [
+            format!("See {a}"),
+            format!("{a}."),
+            format!("> {a}"),
+            format!("    {a}"),
+            format!("`{a}`"),
+            format!("```text\n{a}\n```"),
+            format!("~~~~\n~~~\n{a}\n````\n{a}"),
+            tag(" "),
+            format!("{OPEN}a.glb"),
+            "Is a\n<".into(),
+        ] {
+            assert_eq!(names_in(&text), (text.clone(), vec![]));
+        }
+        let closed = format!("```\n{a}\n```\n```x```\n{b}");
+        assert_eq!(names_in(&closed).1, ["b c.txt"]);
+
+        for half in [
+            "<",
+            "<daimon-f",
+            "<daimon-file>a.g",
+            "<daimon-file>a</daimon-fi",
+        ] {
+            assert_eq!(draft(&format!("Here:\n{half}")), "Here:\n");
+            let cut = format!("Here:\n{a}\nand\n{b}\n{half}");
+            assert_eq!(draft(&cut), "Here:\nand\n");
+            let kept = (format!("Here:\nand\n{half}"), names_in(&text).1);
+            assert_eq!(names_in(&cut), kept);
+        }
+        for whole in ["Here", "Here:\n", "a <", "<b", ""] {
+            assert_eq!(draft(whole), whole);
+        }
+        assert_eq!(draft(text.trim_end()), "Here:\nand");
+    }
 
     #[test]
     fn a_copy_is_never_kept_through_a_link() {

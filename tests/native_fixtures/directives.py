@@ -53,7 +53,16 @@ KEYS = {'steer_late', 'steer_order', 'start_reply_late', 'reply', 'slow', 'hold'
         # With monitor it is of a kind that is told of after its process ended.
         'wake_joins', 'wake_stop', 'monitor',
         # #1555, Muse's face: the 3D job it saves in this turn, or in its own.
-        'model', 'wake_model', 'late_model', 'accepted', 'check'}
+        'model', 'wake_model', 'late_model', 'accepted', 'check',
+        # sends=A+B writes these files in the workspace and the answer names
+        # them (A? is not written, /PATH is absolute); with `early` the first
+        # draft does too (early=bare ends with the name, early=line with its
+        # newline, else another begins), as a complete message with `message`
+        # (Codex, Claude, Muse); with `quoted` it only shows how that is written.
+        # tail=TEXT is the last line of that answer.
+        # aside=A names it in a text that is not in the answer: commentary
+        # (Codex, Muse), a draft that is given up (Claude), a thought (ACP).
+        'sends', 'early', 'quoted', 'message', 'tail', 'aside'}
 
 
 def parse(text):
@@ -137,6 +146,9 @@ class Native:
     def received(self, via, text):
         self.record['history'].append({'via': via, 'text': text, 'original': None, 't': time.time()})
         self.save()
+        for name in str(parse(text).get('sends') or '').split('+'):
+            if name and not name.endswith('?'):
+                (pathlib.Path(self.record['workspace']) / name).write_text(f'{name} of {self.record["id"]}')
 
     def once(self, key, text):
         # Once per input carrying the directive, whatever else shares its turn.
@@ -243,7 +255,24 @@ def controller(mcp_spec, d, prompt, refuses=None):
     return consulted, hook
 
 
-def compose(prompt, d, consulted, steered, hook, earlier, continuation=None, memory=()):
+def naming(d):
+    """The lines of an answer that name the files it sends."""
+    lines = [f'<daimon-file>{n.rstrip("?")}</daimon-file>' for n in str(d.get('sends') or '').split('+') if n]
+    return '\n'.join(['```', *lines, '```'] if d.get('quoted') else lines)
+
+
+def aside(d):
+    return f'I could send this:\n{naming({"sends": d["aside"]})}'
+
+
+def compose(prompt, d, *told, **more):
+    parts = answer_parts(prompt, d, *told, **more)
+    if d.get('sends') and len(parts) < 2:
+        return ['\n'.join([*parts[-1:], naming(d), *([d['tail']] if d.get('tail') else [])])]
+    return parts
+
+
+def answer_parts(prompt, d, consulted, steered, hook, earlier, continuation=None, memory=()):
     if d.get('reply_empty'):  # a continuation's are its goal's objective's
         return []
     if continuation is not None:
@@ -284,4 +313,6 @@ def soak_mark(state, d, kind, once=None):
 
 def working(d):
     """The first draft a fixture shows; it carries the soak key."""
+    if d.get('early'):
+        return f'Working\n{naming(d)}' + {'bare': '', 'line': '\n'}.get(d['early'], '\n<daimon-fi')
     return f"soak:{d['soak']} working" if d.get('soak') else 'Working'

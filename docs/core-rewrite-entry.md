@@ -343,8 +343,27 @@ a tool that ended after its turn, or saved while the adapter was down.
 the state directory (`muse-jobs-*.json`, 1000 beside those the ledger still
 has); without that file, what the ledger has when the session opens is known. A
 crash just after a notice can repeat it.
-Any other adapter declares a file by giving
-the kit `Native::File {path, name, digest}` during the turn.
+An adapter that learns of a file declares it by giving the kit
+`Native::File {path, name, digest}` during the turn.
+
+Every harness sends a file by naming it in its answer, on a line of its own:
+`<daimon-file>PATH</daimon-file>`, absolute or from the workspace. Its standing
+text says so (`RULE` in `adapters/kit/src/files.rs`). Only the turn's own words
+make a file the turn's: when it ends, the kit reads the names from the very
+texts it publishes as the answer, takes those lines out and declares the files
+with the completed outcome, a private copy of each where the core gave a
+directory. Commentary beside an answer, and a draft that was given up, send
+nothing; commentary that is all a turn said is its answer. One that is missing
+or outside the workspace is declared as it was named, and the core tells why it
+is not sent. The line counts only at the start of a line and outside code
+blocks, so a quote or an example stays text. No message or draft shows the
+line. One that is not whole is text and stays, except at the end of a draft that
+is still being written. A turn that was asked to stop sends no file, however it ends, and neither
+does text outside any turn: each file they name is told once with its place.
+The `<daimon-result>` declaration cannot carry this: it is one valid block with
+its requests, read alike by both engines. Qwen and MiniMax read their standing
+text with the first prompt only, so a session that already took a turn is not
+told of the line.
 The options of this profile: `attachments`, as for Antigravity (the images are
 also written to `telegram_images/` in the workspace, for the tools that take a
 path); `lean-resume-tokens` (1024 to 4000000), the old engine's
