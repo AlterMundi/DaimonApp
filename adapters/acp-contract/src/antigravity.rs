@@ -22,8 +22,8 @@ const QUOTA_REFUSAL: &str = "You have exhausted your quota on this model.";
 const MAX_QUOTA_MESSAGE: usize = 2048;
 const USAGE_DEADLINE: Duration = Duration::from_secs(8);
 const MAX_USAGE_BYTES: u64 = 64 * 1024;
-/// The entry's limit for the owner's words, and the kit's line with a path.
-const MAX_IDENTITY_BYTES: usize = 16 * 1024 + 8 * 1024;
+/// The entry's limit for the owner's words, and the kit's line.
+const MAX_IDENTITY_BYTES: usize = 16 * 1024 + 2 + daimon_adapter_kit::files::RULE.len();
 /// The images a harness takes, and their bounds in one prompt.
 pub(crate) const IMAGES: [&str; 2] = ["image/png", "image/jpeg"];
 const MAX_IMAGES: usize = 8;

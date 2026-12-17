@@ -116,10 +116,10 @@ def j4_cross(a, b):
 def j4_audiences(route):
     e = entry(route)
     try:
-        u0, _ = e.bot.send(*TOPIC, 'Busy for a while [fixture:slow=800]')
+        u0, _ = e.bot.send(*TOPIC, 'Busy for a while [fixture:slow=800,sends=ours.txt]')
         e.wait('running', lambda o: any(t['state'] == 'running' for t in o['turns']))
-        private = e.web_send('topic', 'For human 200 only [fixture:leave=theirs.txt]', 'w1', audience='200')
-        u1, _ = e.bot.send(*TOPIC, 'A public question [fixture:leave=ours.txt]')
+        private = e.web_send('topic', 'For human 200 only [fixture:sends=theirs.txt]', 'w1', audience='200')
+        u1, _ = e.bot.send(*TOPIC, 'A public question')
         for u in (u0, u1):
             tg_settled(e, u)
         obs = e.wait_outcome(lambda o: e.web_original(o, 'w1'), 'settled', timeout=30)
@@ -130,7 +130,8 @@ def j4_audiences(route):
         for t in obs['turns']:
             assert not (private in t['originals'] and pub in t['originals']), 'two audiences in one turn'
         mine = [d for d in obs['deliveries'] if private in d['covers'] and d['kind'] == 'answer']
-        files = {d['file']['name']: (d['audience'].get('id'), private in d['covers'], pub in d['covers'])
+        busy = e.telegram_original(obs, u0)['id']
+        files = {d['file']['name']: (d['audience'].get('id'), private in d['covers'], busy in d['covers'])
                  for d in obs['deliveries'] if d.get('file')}
         assert files == {'theirs.txt': ('200', True, False), 'ours.txt': (None, False, True)}, files
         assert mine and all(d['audience'] == {'kind': 'human', 'id': '200'} for d in mine), mine

@@ -193,14 +193,16 @@ K68 An owner whose record cannot be read is not taken for nobody: the session
     does not open and the record stays, until a boot has ended what it named. A
     harness that cannot be written down gets no work (#1635).
 K80 Claude has none of the tools that publish on claude.ai (#1616).
-K81 On every route, what the harness leaves in the directory its standing text
-    names goes out with the turn that completes, once, and the directory is
-    empty again. What was there before the turn, what a stopped turn or a dead
-    worker left, a subdirectory, a link and an eleventh file are told once with
-    their place, and not sent.
-K82 Through the production entry, with Claude: such a file arrives in the topic
-    after its answer, once, also across a restart; one left by a stopped turn
-    does not arrive, and its place is told when the conversation goes on.
+K81 On every route a file goes out with the turn whose answer names it, and only
+    so: one, two, one named twice, one that is missing, an answer with nothing
+    else. No text or draft shows the line. One that is only written, also by work
+    of an earlier turn, or named in a code block, is not sent. A turn that was
+    asked to stop sends none, however it ends, and its files are told once.
+K82 A goal's continuation sends what it names, and nothing else.
+K83 Wherever the worker dies around an outcome, the next one knows of each file:
+    sent with the outcome, or told once for a turn that was stopped.
+K84 Through the production entry: such a file arrives in the topic after its
+    answer, once, also across a restart; a stopped turn's does not, and is told.
 
 usage: kit_checks.py TARGET_DIR
 """
@@ -270,6 +272,13 @@ class Worker:
 def open_req(ws, native=None, conversation='c'):
     return {'op': 'open', 'session': 's~1', 'conversation': conversation, 'workspace': ws, 'identity': 'k@body',
             'native_session': native, 'seed': None, 'config': {'routes': [], 'placeholders': []}, 'recovering': []}
+
+
+def own(standing):
+    """The owner's part of what a harness is told it is; the rest is the kit's."""
+    words, rule = standing.rsplit('\n\n', 1)
+    assert rule.endswith('<daimon-file>PATH</daimon-file>'), standing
+    return words
 
 
 def turn(tid, text):
@@ -1552,7 +1561,7 @@ def k26():
         a.open(native)
         a.run('t3', 'After a restart')
         r = a.record()
-        assert [(m, who) for m, who, _ in r['opened']] == [('session/new', 'k@body'), *[('session/load', 'k@body')] * 3], r['opened']
+        assert [(m, own(who)) for m, who, _ in r['opened']] == [('session/new', 'k@body'), *[('session/load', 'k@body')] * 3], r['opened']
         assert len(r['history']) == 3 and not [h for h in r['history'] if 'k@body' in h['text']], r['history']
     with Agy(['--native-arg', '--no-append']) as a:
         refused = a.open()
@@ -1855,7 +1864,7 @@ def k40():
         a.run('t3', 'After a restart')
         r = a.record()
         start, resume = 'session/start', 'session/resume'
-        assert r['opened'] == [[start, str(a.ws), 'k@body'], [resume, str(a.root), 'k@body'],
+        assert [[m, ws, own(who)] for m, ws, who in r['opened']] == [[start, str(a.ws), 'k@body'], [resume, str(a.root), 'k@body'],
                                [resume, str(a.root), 'k@body'], [resume, str(a.ws), 'k@body']], r['opened']
         assert not [h for h in r['history'] if 'k@body' in h['text']], r['history']
         assert '--contributor-mode on' in ' '.join(r['argv']), r['argv']
@@ -1949,7 +1958,7 @@ def k43():
         for part in ('(CONTINUITY.md):\nWe build a bridge.', 'goal (active):\nReach the other side', 'Human: human:1: First',
                      'Daimon: Reply: human:1: Fourth'):
             assert part in seed, (part, seed)
-        assert new['identity'] == 'k@body', new
+        assert own(new['identity']) == 'k@body', new
 
         # The core knows one id; the new session goes on after a restart.
         got = a.open(native, lean, recovering=['t5'])
@@ -2594,7 +2603,7 @@ def k54_entry():
                    and len(told(view)) == 1)
         file.write_text('I am Kit again.')
         served(lambda health, view: health['standing_identity'] == 'valid' and len(told(view)) == 2
-               and given().startswith('I am Kit again.\n\nA file you leave in '))
+               and own(given()) == 'I am Kit again.')
     finally:
         subprocess.run(['pkill', '-f', str(root)], check=False)
         shutil.rmtree(root, ignore_errors=True)
@@ -2617,7 +2626,7 @@ def k60():
             files = result.get('files', [])
             for f in files:
                 body = pathlib.Path(f['path'])
-                assert body.parent == a.outputs / 'kept' and stat.S_IMODE(body.stat().st_mode) == 0o600, f
+                assert body.parent == a.outputs and stat.S_IMODE(body.stat().st_mode) == 0o600, f
                 assert f['digest'] == 'sha256:' + hashlib.sha256(body.read_bytes()).hexdigest(), f
                 assert f['bytes'] == body.stat().st_size, f
             return [(f['name'], f['media_type'], pathlib.Path(f['path']).read_text()) for f in files]
@@ -2674,92 +2683,125 @@ def k61():
 def k81(route):
     with (Muse() if route == 'acp-muse' else Agy((), route)) as a:
         a.outputs = a.root / 'outputs' / 's~1'
-        out = a.outputs / 'out'
 
         def sent(result):
+            """Name and content of each; a missing one has no digest."""
+            shown = json.dumps([answer(result), a.seen]).replace('<daimon-file>PATH</daimon-file>', '')  # in an echoed prompt
+            assert '<daimon-f' not in shown, shown
             files = result.get('files', [])
             for f in files:
-                body = pathlib.Path(f['path'])
-                assert body.parent == a.outputs / 'kept' and stat.S_IMODE(body.stat().st_mode) == 0o600, f
-                assert f['digest'] == 'sha256:' + hashlib.sha256(body.read_bytes()).hexdigest(), f
                 assert not f.get('audience'), f'the kit guessed who it is for: {f}'
-            assert not list(out.iterdir()) and stat.S_IMODE(out.stat().st_mode) == 0o700, 'not cleared'
-            return [(f['name'], f['media_type'], pathlib.Path(f['path']).read_text().split(' of ')[0]) for f in files]
+                body = pathlib.Path(f['path'])
+                if f['digest']:
+                    assert body.parent == a.outputs and stat.S_IMODE(body.stat().st_mode) == 0o600, f
+                    assert f['digest'] == 'sha256:' + hashlib.sha256(body.read_bytes()).hexdigest(), f
+                else:
+                    assert body == a.ws / f['name'], f
+            return [(f['name'], f['media_type'], bool(f['digest'])) for f in files]
 
-        def told(turn, *names):
-            """Each was told once for this turn, with the place where it is now."""
-            a.watch(0.5)
-            found = {e['id']: e['text'] for e in a.seen if e['event'] == 'late_text' and e.get('turn') == turn
-                     and all(f'"{n}"' in e['text'] for n in names)}
-            assert len(found) == 1, (turn, names, a.late())
-            [text] = found.values()
-            place = pathlib.Path(text.rstrip(']').split(' is now in ')[1])
-            assert place.parent == a.outputs / 'left' and all(os.path.lexists(place / n) for n in names), text
-            return text
+        a.open()
+        glb, txt = ('a.glb', 'model/gltf-binary', True), ('b.txt', 'text/plain', True)
+        got = a.run('t1', 'One [fixture:sends=a.glb,early]')
+        assert sent(got) == [glb] and 'One' in answer(got)[0], got
+        assert sent(a.run('t2', 'Two [fixture:sends=b.txt+a.glb]')) == [txt, glb]
+        (a.ws / 'private.txt').write_text('what work of t1 wrote later')
+        assert sent(a.run('t3', 'None')) == [], 'a file nobody named'
+        twice = f'Twice [fixture:sends=b.txt+b.txt+{a.ws}/b.txt]'
+        assert sent(a.run('t4', twice)) == [txt]
+        assert sent(a.run('t5', 'Missing [fixture:sends=c.txt?]')) == [('c.txt', 'text/plain', False)]
+        got = a.run('t6', 'Only it [fixture:sends=b.txt,reply_empty]')
+        assert sent(got) == [txt] and answer(got) == [], got
+        got = a.run('t7', 'How [fixture:sends=b.txt,quoted]')
+        assert not got.get('files') and '```\n<daimon-file>b.txt</daimon-file>\n```' in answer(got)[-1], got
+        assert a.late() == [], a.late()
 
-        def left(name):
+        for tid, how in (('s1', 'slow=1600,deaf'), ('s2', 'hold,early')):
+            a.seen.clear()
+            a.submit(tid, f'Stop [fixture:{how},sends={tid}.txt]')
             end = time.time() + 10
-            while not (out / name).exists():
-                assert time.time() < end, f'{name} was not left'
+            while not (a.ws / f'{tid}.txt').exists() and time.time() < end:
                 time.sleep(0.02)
-
-        native = a.open()['native_session']
-        glb, txt = ('a.glb', 'model/gltf-binary', 'a.glb'), ('b.txt', 'text/plain', 'b.txt')
-        if route in ('codex', 'claude-sdk', 'claude-agent-sdk'):
-            assert a.record()['dirs'] == [str(out)], 'the harness was started without leave to write there'
-        assert sent(a.run('t1', 'One [fixture:leave=a.glb]')) == [glb]
-        assert sent(a.run('t2', 'Two [fixture:leave=b.txt+a.glb]')) == [glb, txt]
-        assert sent(a.run('t3', 'None')) == [] and a.late() == [], a.late()
-
-        (out / 'old.txt').write_text('old')
-        assert sent(a.run('t4', 'Mine [fixture:leave=b.txt+sub/+link@]')) == [txt]
-        assert '"b.txt"' not in told(None, 'old.txt') + told('t4', 'link', 'sub'), a.late()
-        assert len(sent(a.run('t5', 'Many [fixture:leave=' + '+'.join(f'f{n:02}' for n in range(12)) + ']'))) == 10
-        told('t5', 'f10', 'f11')
-
-        a.submit('t6', 'Stop [fixture:hold,leave=c.txt]')
-        left('c.txt')
-        time.sleep(0.3)
-        a.w.send({'op': 'interrupt', 'turn': 't6'})
-        assert a.outcome('t6')['result'] == 'interrupted', a.seen
-        told('t6', 'c.txt')
-
-        a.submit('t7', 'Die [fixture:hold,leave=d.txt]')
-        left('d.txt')
-        a.w.p.kill()
-        a.w.p.wait()
-        a.open(native, recovering=['t7'])
-        told(None, 'd.txt')
-        assert sent(a.run('t8', 'And now? [fixture:leave=a.glb]')) == [glb]
-        a.open(native)
-        told(None, 'd.txt')
-        assert len({e['id'] for e in a.seen if e['event'] == 'late_text'}) == 5, a.late()
+            time.sleep(0.4)
+            a.w.send({'op': 'interrupt', 'turn': tid})
+            assert sent(a.outcome(tid)) == [], 'sent after a Stop'
+            a.watch(0.4)
+            assert a.late() == [(tid, f'[{tid}.txt is ready in the workspace: {a.ws}/{tid}.txt]')], a.late()
+        assert sent(a.run('t8', 'And now?')) == []
 
 
-def k82():
+def k82(route):
+    with Agy((), route) as a:
+        # The harness has another name for a workspace below a link.
+        (a.root / 'via').symlink_to(a.root)
+        real, a.ws = a.ws, a.root / 'via' / 'ws'
+        a.open()
+        a.w.send(goal(1, f'Write it [fixture:sends={real}/x.txt]'))
+        assert a.w.wait('goal_synced', 10), 'goal not synced'
+        a.run('t1', 'Go on')
+        asked = a.w.wait('continuation_request', 10)
+        (a.ws / 'before.txt').write_text('nobody named it')
+        a.w.send({'op': 'continuation', 'request': asked['request'], 'decision': {'decision': 'continue', 'turn': 'c1'}})
+        got = a.outcome('c1')
+        assert [(f['name'], f['path']) for f in got['files']] == [('x.txt', f'{a.ws}/x.txt')], got
+
+
+def k83():
+    seen = set()
+    for how in ('sends=a.txt', 'sends=a.txt,slow=1600,deaf', 'hold,sends=a.txt,early'):
+        for option in ('die-before-save', 'die-at-save'):
+            for n in range(3, 9):
+                with Agy(['--option', f'{option}={n}'], 'claude-sdk') as a:
+                    native = a.open().get('native_session')
+                    if not native:
+                        continue
+                    try:
+                        a.submit('t1', f'Work [fixture:{how}]')
+                        if 'sends=a.txt' != how:
+                            time.sleep(1)
+                            a.w.send({'op': 'interrupt', 'turn': 't1'})
+                    except BrokenPipeError:
+                        pass
+                    try:
+                        a.w.p.wait(3)
+                    except subprocess.TimeoutExpired:
+                        continue  # it wrote less often than this
+                    got = a.open(native, [], recovering=['t1'])['recovered'][0]['outcome']
+                    a.watch(0.3)
+                    told = {e['id'] for e in a.seen if e['event'] == 'late_text'}
+                    sent = len((got or {}).get('files', []))
+                    stopped = how != 'sends=a.txt'
+                    assert (sent, len(told)) == ((0, 0) if not got else (0, 1) if stopped else (1, 0)), (how, option, n, got, a.late())
+                    seen.add((how, bool(got)))
+    assert len(seen) == 6, f'not every side of the outcome was reached: {seen}'
+
+
+def k84():
     sys.path.append(str(pathlib.Path(__file__).resolve().parents[1] / 'core_journeys'))
     sys.argv[1:] = [f'{TARGET}/daimon-test-entry', f'{TARGET}/daimon-reference-adapter']
     from j_files import CHAT, THREAD, Rig, wait
     route = 'claude-sdk'
     with Rig(adapter={'program': program(TARGET, route), 'profile': 'sdk', 'args': adapter_args(route)}) as x:
-        asked = x.say('Make it [fixture:leave=model.glb]')
+        asked = x.say('Make it [fixture:sends=model.glb]')
         [got] = wait('the document', lambda: x.files('model.glb'))
-        assert got['file'][1:] == ('model/gltf-binary', got['file'][2]) and got['file'][2].startswith(b'model.glb of '), got
+        assert got['file'][1] == 'model/gltf-binary' and got['file'][2].startswith(b'model.glb of '), got
         assert (got['chat_id'], got['message_thread_id'], got['reply_parameters']['message_id']) == (CHAT, THREAD, asked)
-        assert [m['x_method'] for m in x.bot.sent if 'Make it' in m.get('text', '') or 'file' in m][-1] == 'sendDocument'
+        assert [m['x_method'] for m in x.bot.sent] == ['sendMessage', 'sendDocument'], x.bot.sent
         wait('its receipt', lambda: x.delivery('model.glb') == 'published')
-        x.say('Work [fixture:hold,leave=half.glb]')
-        wait('the file', lambda: list((x.root / 'entry' / 'outputs').glob('*/out/half.glb')))
+        x.say('Missing [fixture:sends=none.glb?]')
+        [told] = wait('the notice', lambda: x.texts('Not sent. none.glb'))
+        x.say('Work [fixture:slow=1600,deaf,sends=half.glb]')
+        wait('the file', lambda: (x.root / 'entry' / 'workspace' / 'half.glb').exists())
+        time.sleep(0.4)
         x.say('/stop', control={'command': '/stop', 'args': ''})
-        [place] = wait('the file put away', lambda: list((x.root / 'entry' / 'outputs').glob('*/left/*/half.glb')))
+        wait('the stop', lambda: not any(t['state'] == 'running' for t in x.observe()['turns']))
         x.restart()
         x.say('/resume', control={'command': '/resume', 'args': ''})
         x.say('Anything else?')
         wait('the next answer', lambda: x.texts('Anything else?'))
         # A stopped conversation is told nothing until it goes on.
-        [told] = wait('the notice', lambda: x.texts('Not sent: "half.glb"'))
-        assert str(place.parent) in told, told
-        assert len(x.writes('model.glb')) == 1 and not x.writes('half.glb') and len(x.texts('half.glb')) == 1, x.bot.sent
+        wait('the notice', lambda: x.texts('half.glb is ready in the workspace'))
+        counts = len(x.writes('model.glb')), len(x.writes('half.glb')), len(x.texts('half.glb is ready')), len(x.texts('<daimon-file>'))
+        assert counts == (1, 0, 1, 0), (counts, x.bot.sent)
 
 
 def k62():
@@ -3252,9 +3294,12 @@ def main():
                      ("K75 the entry reports the owner's plugins", k75),
                      ("K76 the owner's list is the one of now at each native start", k76),
                      ('K80 Claude cannot publish on claude.ai', k80),
-                     ('K82 a file Claude leaves arrives in the topic, a stopped one does not', k82),
-                     *((f'K81 {r}: a file left in the output directory goes out with its turn', lambda r=r: k81(r))
-                       for r in ROUTES if r != 'acp-goose')]:
+                     *((f'K81 {r}: a file goes out with the turn whose answer names it', lambda r=r: k81(r))
+                       for r in ROUTES if r != 'acp-goose'),
+                     *((f'K82 {r}: a continuation sends the file it names', lambda r=r: k82(r))
+                       for r in ('codex', 'claude-sdk')),
+                     ('K83 a crash around an outcome leaves no file untold', k83),
+                     ('K84 a file an answer names arrives in the topic, a stopped one is told', k84)]:
         if not name.startswith(only):
             continue
         try:

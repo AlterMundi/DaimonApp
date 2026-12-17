@@ -138,10 +138,6 @@ pub fn common_args(kit: &Kit, req: &OpenReq, native: &str) -> Vec<String> {
             .unwrap_or("bypassPermissions")
             .into(),
     ];
-    if let Some(out) = &req.out {
-        a.push("--add-dir".into());
-        a.push(out.display().to_string());
-    }
     if !req.identity.is_empty() {
         a.push("--append-system-prompt".into());
         a.push(req.identity.clone());

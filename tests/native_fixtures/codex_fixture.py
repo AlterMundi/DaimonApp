@@ -210,9 +210,7 @@ class AppServer:
                 self.thread = {'id': str(uuid.uuid4()), 'cwd': self.cwd, 'instructions': p.get('developerInstructions'),
                                'turns': []}
                 self.native = Native(self.state, self.thread['id'], self.cwd)
-                self.native.record.update(identity=p.get('developerInstructions'),
-                                          dirs=[d for d in p['config'].get('sandbox_workspace_write.writable_roots', [])
-                                                if os.path.isdir(d)])
+                self.native.record['identity'] = p.get('developerInstructions')
                 self.native.save()
                 self.save()
                 self.ok(msg, {'thread': {'id': self.thread['id']}, 'cwd': self.cwd, 'model': 'fixture'})
@@ -240,9 +238,7 @@ class AppServer:
                 self.thread = t
                 self.thread['cwd'] = self.cwd
                 self.native = Native(self.state, t['id'], self.cwd)
-                self.native.record.update(identity=p.get('developerInstructions'),
-                                          dirs=[d for d in p['config'].get('sandbox_workspace_write.writable_roots', [])
-                                                if os.path.isdir(d)])
+                self.native.record['identity'] = p.get('developerInstructions')
                 self.native.save()
                 self.save()
                 self.ok(msg, {'thread': {'id': t['id']}, 'cwd': self.cwd, 'model': 'fixture'})

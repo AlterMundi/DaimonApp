@@ -12,7 +12,7 @@ import threading
 import time
 import uuid
 
-from directives import Native, compose, controller, first_work, parse, soak_mark
+from directives import Native, compose, controller, first_work, parse, soak_mark, working
 
 
 class Agent:
@@ -188,6 +188,8 @@ class Agent:
         delay = float(d.get('slow') or 40) / 1000.0
         start = time.monotonic()
         self.update(sessionUpdate='agent_thought_chunk', content={'type': 'text', 'text': 'Working'})
+        if d.get('early') and hold:  # otherwise its chunks would be the answer's
+            self.update(sessionUpdate='agent_message_chunk', messageId='m', content={'type': 'text', 'text': working(d)})
         self.first_work(d, text)
         self.at_work(d)
         if d.get('long_tool'):

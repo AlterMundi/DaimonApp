@@ -353,23 +353,21 @@ crash just after a notice can repeat it.
 An adapter that learns of a file declares it by giving the kit
 `Native::File {path, name, digest}` during the turn.
 
-Every harness returns a file by leaving it in the session's output directory,
-`outputs/SESSION/out` (mode 0700) in the entry's directory. Its standing text
-names the path, which never changes, so no prompt carries it. When a turn
-completes, the kit declares the regular files that are directly there (ten at
-most), keeps a private copy of each and empties the directory by moving it, as
-it is, to `outputs/SESSION/left/ID`. A subdirectory, a link, an eleventh file,
-what was there before the turn began, and what a turn that was stopped, failed
-or lost left there is told once with that place, and not sent. Nothing under
-`left` is ever deleted, as the old engine keeps the directory of each turn. A
-steered message shares the directory of the turn it enters, and so does work
-that goes on in the background while another turn runs: what it leaves goes out
-with that turn. A crash between the outcome and the move tells a file that was
-sent as not sent. Codex gets the directory as its one
-`sandbox_workspace_write.writable_roots`, which takes the place of those in its
-own configuration, and Claude as `--add-dir`. Qwen and MiniMax read their
-standing text with the first prompt only, so a session that already took a turn
-is not told of the directory.
+Every harness sends a file by naming it in its answer, on a line of its own:
+`<daimon-file>PATH</daimon-file>`, absolute or from the workspace. Its standing
+text says so (`RULE` in `adapters/kit/src/files.rs`). Only the turn's own words
+make a file the turn's: the kit takes the line out of the text and declares the
+file with the completed outcome, a private copy of it where the core gave a
+directory. One that is missing or outside the workspace is declared as it was
+named, and the core tells why it is not sent. The line counts only at the start
+of a line and outside code blocks, so a quote or an example stays text. A
+message that names a file waits for the end of the turn, and no draft shows the
+line. A turn that was asked to stop sends no file, however it ends, and neither
+does text outside any turn: each file they name is told once with its place.
+The `<daimon-result>` declaration cannot carry this: it is one valid block with
+its requests, read alike by both engines. Qwen and MiniMax read their standing
+text with the first prompt only, so a session that already took a turn is not
+told of the line.
 The options of this profile: `attachments`, as for Antigravity (the images are
 also written to `telegram_images/` in the workspace, for the tools that take a
 path); `lean-resume-tokens` (1024 to 4000000), the old engine's

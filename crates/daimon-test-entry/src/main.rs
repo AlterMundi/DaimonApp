@@ -252,7 +252,6 @@ fn run(config: &Config) -> Result<(), String> {
         adapter: daimon_core::contract::AdapterConfig {
             routes: Vec::new(),
             placeholders: config.placeholders.clone(),
-            outputs: Some(config.dir.join("outputs").display().to_string()),
             ..Default::default()
         },
         ..defaults
