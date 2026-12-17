@@ -2880,7 +2880,7 @@ where
     for (_,closed) in open_inputs.into_values() {
         closed.cancel();
     }
-    if !cancelled {
+    if !cancelled && turn_error.is_none() {
         drain_steer_replies(&mut process, &mut pending_steers, &cancel, on_event).await?;
     }
     reject_outstanding_steers(VecDeque::new(), pending_steers);
@@ -3125,6 +3125,7 @@ where
 /// Settles one written steer with the app-server's reply. Returns the turn an
 /// internal return started instead of joining the expected one. A refusal lets
 /// the input run again, unless it is to `stay`: then it counts as no reply.
+/// That of an internal return is always recorded; it never runs again.
 async fn answer_steer<F, Fut>(
     pending: PendingSteer,
     result: Option<&Value>,
@@ -3165,7 +3166,7 @@ where
         .await?;
     }
     let _ = pending.response.send(match response {
-        Err(CodexSteerError::Rejected(reason)) if stay => {
+        Err(CodexSteerError::Rejected(reason)) if stay && !pending.tool_output => {
             Err(CodexSteerError::Undetermined(reason))
         }
         response => response,
@@ -3174,9 +3175,10 @@ where
 }
 
 /// The turn's end may come before the replies to the steers it wrote. Closing
-/// the connection first would leave an accepted input unconfirmed. Only those replies are read: every start, tool and output that
-/// comes meanwhile belongs to other work. A cancel ends the wait. A refusal does
-/// not let its input run again: a Stop may already be on its way.
+/// the connection first would leave an accepted input unconfirmed. Only those
+/// replies are read: every start, tool and output that comes meanwhile belongs
+/// to other work. A cancel ends the wait. A refusal does not let its input run
+/// again: a Stop may already be on its way.
 async fn drain_steer_replies<F, Fut>(
     process: &mut AppServerProcess,
     pending: &mut HashMap<u64, PendingSteer>,
@@ -5904,158 +5906,280 @@ mod tests {
         }
     }
 
-    /// The turn ends right after a steer was written: that it was accepted is
-    /// still read, and the wait for it is bounded. A cancelled run waits for
+    /// Runs one turn that ends with `status` right after a steer was written,
+    /// and gives the steer's reply then or, `how`, around a cancel. Returns the
+    /// steer's outcome, what was recorded of it, the run and its time.
+    #[cfg(unix)]
+    async fn steer_as_the_turn_ends(
+        reply: Option<Value>,
+        status: &'static str,
+        how: &'static str,
+        internal: bool,
+    ) -> (
+        CodexSteerResponse,
+        Vec<String>,
+        Result<RunSummary>,
+        Duration,
+    ) {
+        let root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let binary = proxy_fixture(root.path(), listener.local_addr().unwrap().port());
+        let cancel = CancellationToken::new();
+        let stop = cancel.clone();
+        let mut open = None;
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            while let Some(Ok(message)) = socket.next().await {
+                if message.is_close() {
+                    break;
+                }
+                let request: Value = serde_json::from_str(message.to_text().unwrap()).unwrap();
+                let mut packets = vec![];
+                let steer = request["params"].get("toolOutput").map(|_| "turn/steer");
+                match steer.or(request["method"].as_str()) {
+                    Some("initialize") => packets.push(json!({"id":request["id"],"result":{}})),
+                    Some("config/read") => {
+                        packets.push(json!({"id":request["id"],"result":{"config":{}}}));
+                    }
+                    Some("initialized") => {}
+                    Some("thread/start") => packets.push(json!({"id":request["id"],"result":{
+                        "thread":{"id":"ending-thread"},"model":"synthetic-model"}})),
+                    Some("thread/goal/get") => {
+                        packets.push(json!({"id":request["id"],"result":{"goal":null}}));
+                    }
+                    Some("turn/start") => packets
+                        .push(json!({"id":request["id"],"result":{"turn":{"id":"ending-turn"}}})),
+                    Some("turn/steer") if how == "cancelled before the reply" => {
+                        open = Some(request["id"].clone());
+                        stop.cancel();
+                    }
+                    Some("turn/interrupt") => {
+                        packets.push(json!({"id":request["id"],"result":{}}));
+                        if let Some(mut late) = reply.clone() {
+                            late["id"] = open.take().unwrap();
+                            packets.push(late);
+                        }
+                        packets.push(json!({"method":"turn/completed","params":{"threadId":"ending-thread","turn":{
+                            "id":"ending-turn","status":status}}}));
+                    }
+                    Some("turn/steer") => {
+                        for packet in [
+                            json!({"method":"item/completed","params":{"threadId":"ending-thread","turnId":"ending-turn","item":{
+                                "type":"agentMessage","id":"answer","phase":"final_answer","text":"The answer"}}}),
+                            json!({"method":"turn/completed","params":{"threadId":"ending-thread","turn":{
+                                "id":"ending-turn","status":status}}}),
+                            // Other work starts on the thread and keeps running.
+                            json!({"method":"turn/started","params":{"threadId":"ending-thread","turn":{
+                                "id":"other-turn","status":"inProgress"}}}),
+                            json!({"method":"item/completed","params":{"threadId":"ending-thread","turnId":"other-turn","item":{
+                                "type":"agentMessage","id":"other","phase":"final_answer","text":"Other work"}}}),
+                        ] {
+                            let packet = WsMessage::Text(packet.to_string().into());
+                            socket.send(packet).await.unwrap();
+                        }
+                        if how == "cancelled during the wait" {
+                            tokio::time::sleep(Duration::from_millis(200)).await;
+                            stop.cancel();
+                        }
+                        if let Some(mut late) = reply.clone() {
+                            tokio::time::sleep(Duration::from_millis(300)).await;
+                            late["id"] = request["id"].clone();
+                            packets.push(late);
+                        }
+                    }
+                    other => panic!("Unexpected request: {other:?}"),
+                }
+                for packet in packets {
+                    let packet = WsMessage::Text(packet.to_string().into());
+                    // The old collector was gone by the time of a late reply.
+                    if socket.send(packet).await.is_err() {
+                        return;
+                    }
+                }
+            }
+        });
+        let (sender, receiver) = mpsc::unbounded_channel();
+        let (response, received) = oneshot::channel();
+        let mut packet = Some(CodexSteerRequest {
+            tool_output: internal.then(|| NativeToolOutput {
+                name: "attention".into(),
+                namespace: None,
+                output: "{}".into(),
+                retain: true,
+            }),
+            observation: None,
+            images: vec![],
+            admission_check: None,
+            text: if internal {
+                String::new()
+            } else {
+                "One more thing".into()
+            },
+            client_message_id: Some("one-more".into()),
+            goal: None,
+            response,
+        });
+        let mut request = review_request();
+        request.review_mode = None;
+        let events = Arc::new(std::sync::Mutex::new(vec![]));
+        let seen = events.clone();
+        let started = Instant::now();
+        let result = CodexRunner::new(binary)
+            .with_shared_app_server(true)
+            .run_turn(
+                &session_with_sandbox("read-only"),
+                &request,
+                cancel,
+                receiver,
+                move |event| {
+                    assert!(
+                        !matches!(&event, CodexEvent::NativeTurnStarted(turn) if turn == "other-turn")
+                    );
+                    match &event {
+                        CodexEvent::NativeSteerAccepted { turn_id, .. } => {
+                            seen.lock().unwrap().push(format!("accepted {turn_id}"));
+                        }
+                        CodexEvent::NativeInternalReturnDetached { turn_id, .. } => {
+                            seen.lock().unwrap().push(format!("detached {turn_id}"));
+                        }
+                        _ => {}
+                    }
+                    if matches!(event, CodexEvent::NativeInputAccepted(_))
+                        && let Some(packet) = packet.take()
+                    {
+                        sender.send(packet).unwrap();
+                    }
+                    async { Ok(CodexEventOutcome::None) }
+                },
+            )
+            .await;
+        server.abort();
+        let outcome = received.await.unwrap();
+        let events = events.lock().unwrap().clone();
+        (outcome, events, result, started.elapsed())
+    }
+
+    /// That the steer was accepted is still read after the turn's end, and the
+    /// wait for it is bounded. A run that failed or was cancelled waits for
     /// nothing. No refusal lets the input run again.
     #[cfg(unix)]
     #[tokio::test]
     async fn a_steer_written_as_its_turn_ends_has_an_outcome() {
         let accepted = Some(json!({"result":{"turnId":"ending-turn"}}));
         let refused = Some(json!({"error":{"code":-32600,"message":"no active turn to steer"}}));
-        for (reply, status, how) in [
-            (accepted.clone(), "completed", ""),
-            (refused.clone(), "completed", ""),
-            (refused.clone(), "failed", ""),
-            (None, "completed", ""),
-            (accepted, "interrupted", "cancelled before the reply"),
-            (refused.clone(), "interrupted", "cancelled before the reply"),
-            (None, "interrupted", "cancelled before the reply"),
-            (refused, "completed", "cancelled during the wait"),
+        for (reply, status, how, known) in [
+            (accepted.clone(), "completed", "", true),
+            (refused.clone(), "completed", "", false),
+            (None, "completed", "", false),
+            (refused.clone(), "failed", "", false),
+            (accepted, "interrupted", "cancelled before the reply", true),
+            (
+                refused.clone(),
+                "interrupted",
+                "cancelled before the reply",
+                false,
+            ),
+            (None, "interrupted", "cancelled before the reply", false),
+            (refused, "completed", "cancelled during the wait", false),
         ] {
-            let root = tempfile::tempdir().unwrap();
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let binary = proxy_fixture(root.path(), listener.local_addr().unwrap().port());
-            let answer = reply.clone();
-            let cancel = CancellationToken::new();
-            let stop = cancel.clone();
-            let mut open = None;
-            let server = tokio::spawn(async move {
-                let (stream, _) = listener.accept().await.unwrap();
-                let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
-                while let Some(Ok(message)) = socket.next().await {
-                    if message.is_close() {
-                        break;
-                    }
-                    let request: Value = serde_json::from_str(message.to_text().unwrap()).unwrap();
-                    let mut packets = vec![];
-                    match request["method"].as_str() {
-                        Some("initialize") => packets.push(json!({"id":request["id"],"result":{}})),
-                        Some("config/read") => {
-                            packets.push(json!({"id":request["id"],"result":{"config":{}}}));
-                        }
-                        Some("initialized") => {}
-                        Some("thread/start") => packets.push(json!({"id":request["id"],"result":{
-                            "thread":{"id":"ending-thread"},"model":"synthetic-model"}})),
-                        Some("thread/goal/get") => {
-                            packets.push(json!({"id":request["id"],"result":{"goal":null}}));
-                        }
-                        Some("turn/start") => packets.push(
-                            json!({"id":request["id"],"result":{"turn":{"id":"ending-turn"}}}),
-                        ),
-                        Some("turn/steer") if how == "cancelled before the reply" => {
-                            open = Some(request["id"].clone());
-                            stop.cancel();
-                        }
-                        Some("turn/interrupt") => {
-                            packets.push(json!({"id":request["id"],"result":{}}));
-                            if let Some(mut late) = answer.clone() {
-                                late["id"] = open.take().unwrap();
-                                packets.push(late);
-                            }
-                            packets.push(json!({"method":"turn/completed","params":{"threadId":"ending-thread","turn":{
-                                "id":"ending-turn","status":status}}}));
-                        }
-                        Some("turn/steer") => {
-                            for packet in [
-                                json!({"method":"item/completed","params":{"threadId":"ending-thread","turnId":"ending-turn","item":{
-                                    "type":"agentMessage","id":"answer","phase":"final_answer","text":"The answer"}}}),
-                                json!({"method":"turn/completed","params":{"threadId":"ending-thread","turn":{
-                                    "id":"ending-turn","status":status}}}),
-                                // Other work starts on the thread and keeps running.
-                                json!({"method":"turn/started","params":{"threadId":"ending-thread","turn":{
-                                    "id":"other-turn","status":"inProgress"}}}),
-                                json!({"method":"item/completed","params":{"threadId":"ending-thread","turnId":"other-turn","item":{
-                                    "type":"agentMessage","id":"other","phase":"final_answer","text":"Other work"}}}),
-                            ] {
-                                let packet = WsMessage::Text(packet.to_string().into());
-                                socket.send(packet).await.unwrap();
-                            }
-                            if how == "cancelled during the wait" {
-                                tokio::time::sleep(Duration::from_millis(200)).await;
-                                stop.cancel();
-                            }
-                            if let Some(mut late) = answer.clone() {
-                                tokio::time::sleep(Duration::from_millis(300)).await;
-                                late["id"] = request["id"].clone();
-                                packets.push(late);
-                            }
-                        }
-                        other => panic!("Unexpected request: {other:?}"),
-                    }
-                    for packet in packets {
-                        let packet = WsMessage::Text(packet.to_string().into());
-                        // The old collector was gone by the time of a late reply.
-                        if socket.send(packet).await.is_err() {
-                            return;
-                        }
-                    }
-                }
-            });
-            let (sender, receiver) = mpsc::unbounded_channel();
-            let (response, received) = oneshot::channel();
-            let mut packet = Some(CodexSteerRequest {
-                tool_output: None,
-                observation: None,
-                images: vec![],
-                admission_check: None,
-                text: "One more thing".into(),
-                client_message_id: Some("one-more".into()),
-                goal: None,
-                response,
-            });
-            let mut request = review_request();
-            request.review_mode = None;
-            let started = Instant::now();
-            let result = CodexRunner::new(binary)
-                .with_shared_app_server(true)
-                .run_turn(
-                    &session_with_sandbox("read-only"),
-                    &request,
-                    cancel,
-                    receiver,
-                    move |event| {
-                        assert!(
-                            !matches!(&event, CodexEvent::NativeTurnStarted(turn) if turn == "other-turn")
-                        );
-                        if matches!(event, CodexEvent::NativeInputAccepted(_))
-                            && let Some(packet) = packet.take()
-                        {
-                            sender.send(packet).unwrap();
-                        }
-                        async { Ok(CodexEventOutcome::None) }
-                    },
-                )
-                .await;
             let case = format!("{reply:?} {status} {how}");
-            let outcome = received.await.unwrap();
-            let expected = match &reply {
-                Some(reply) if reply.get("result").is_some() => {
-                    matches!(&outcome, Ok(Some(turn)) if turn == "ending-turn")
-                }
-                _ => matches!(outcome, Err(CodexSteerError::Undetermined(_))),
-            };
-            assert!(expected, "{case}: {outcome:?}");
+            let (outcome, _, result, took) =
+                steer_as_the_turn_ends(reply, status, how, false).await;
+            if known {
+                assert!(
+                    matches!(&outcome, Ok(Some(turn)) if turn == "ending-turn"),
+                    "{case}: {outcome:?}"
+                );
+            } else {
+                assert!(
+                    matches!(outcome, Err(CodexSteerError::Undetermined(_))),
+                    "{case}: {outcome:?}"
+                );
+            }
             assert_eq!(result.is_ok(), status == "completed", "{case}");
             if let Ok(summary) = result {
                 assert_eq!(summary.assistant_text, "The answer", "{case}");
             }
-            let longest = if how.is_empty() {
+            let longest = if status == "completed" && how.is_empty() {
                 STEER_REPLY_WAIT + Duration::from_secs(3)
             } else {
                 STEER_REPLY_WAIT
             };
-            assert!(started.elapsed() < longest, "{case}");
-            server.abort();
+            assert!(took < longest, "{case}");
+        }
+    }
+
+    /// An internal return never runs again by itself, so its refusal is
+    /// recorded: the result of another return may wait for that.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_internal_return_written_as_the_turn_ends_is_recorded() {
+        let same = Some(json!({"result":{"turn":{"id":"ending-turn"}}}));
+        let distinct = Some(json!({"result":{"turn":{"id":"return-turn"}}}));
+        let refused = Some(json!({"error":{"code":-32600,"message":"refused"}}));
+        let unreadable = Some(json!({"result":{}}));
+        let cancelled = "cancelled before the reply";
+        for (reply, status, how, outcome, event) in [
+            (
+                same.clone(),
+                "completed",
+                "",
+                "accepted",
+                "accepted ending-turn",
+            ),
+            (
+                distinct.clone(),
+                "completed",
+                "",
+                "uncertain",
+                "detached return-turn",
+            ),
+            (refused.clone(), "completed", "", "rejected", ""),
+            (unreadable.clone(), "completed", "", "uncertain", ""),
+            (None, "completed", "", "uncertain", ""),
+            (same.clone(), "failed", "", "uncertain", ""),
+            (distinct.clone(), "failed", "", "uncertain", ""),
+            (refused.clone(), "failed", "", "uncertain", ""),
+            (unreadable.clone(), "failed", "", "uncertain", ""),
+            (None, "failed", "", "uncertain", ""),
+            (
+                same,
+                "interrupted",
+                cancelled,
+                "accepted",
+                "accepted ending-turn",
+            ),
+            (
+                distinct,
+                "interrupted",
+                cancelled,
+                "uncertain",
+                "detached return-turn",
+            ),
+            (refused.clone(), "interrupted", cancelled, "rejected", ""),
+            (unreadable, "interrupted", cancelled, "uncertain", ""),
+            (None, "interrupted", cancelled, "uncertain", ""),
+            (
+                refused,
+                "completed",
+                "cancelled during the wait",
+                "uncertain",
+                "",
+            ),
+        ] {
+            let case = format!("{reply:?} {status} {how}");
+            let (answer, events, ..) = steer_as_the_turn_ends(reply, status, how, true).await;
+            let recorded = match answer {
+                Ok(_) => "accepted",
+                Err(CodexSteerError::Rejected(_)) => "rejected",
+                Err(_) => "uncertain",
+            };
+            assert_eq!(
+                (recorded, events.join(",").as_str()),
+                (outcome, event),
+                "{case}"
+            );
         }
     }
 
