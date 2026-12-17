@@ -1875,29 +1875,30 @@ impl<B: Backend> Driver<B> {
                     return self.native(Native::Ended(End::Unavailable));
                 }
                 self.b.kill(&mut self.kit);
-                match self.b.revive(&mut self.kit) {
-                    Ok(()) => None,
-                    Err(e) => {
-                        eprintln!("the continuation has no harness: {e}");
-                        Some(self.no_account())
-                    }
+                if let Err(e) = self.b.revive(&mut self.kit) {
+                    eprintln!("the continuation has no harness: {e}");
+                    let end = self.no_account();
+                    return self.native(Native::Ended(end));
                 }
+                // Bringing the process authorizes nothing: the prompt is due
+                // again, given once what came meanwhile is handled.
+                if let Some(a) = self.turn.as_mut() {
+                    a.due = Some(Due::Submit);
+                }
+                return;
             }
-            Due::Submit if !current => Some(End::Unavailable),
-            Due::Submit => None,
+            Due::Submit if !current => End::Unavailable,
+            Due::Submit => {
+                let known = self.record_natives().map_err(|e| format!("lock: {e}"));
+                let Err(e) = known.and_then(|()| self.b.submit(&mut self.kit, &prompt)) else {
+                    return;
+                };
+                eprintln!("the turn's new harness is ended: {e}");
+                self.b.kill(&mut self.kit);
+                End::Unavailable
+            }
         };
-        let end = end.or_else(|| {
-            let known = self.record_natives().map_err(|e| format!("lock: {e}"));
-            let e = known
-                .and_then(|()| self.b.submit(&mut self.kit, &prompt))
-                .err()?;
-            eprintln!("the turn's new harness is ended: {e}");
-            self.b.kill(&mut self.kit);
-            Some(End::Unavailable)
-        });
-        if let Some(end) = end {
-            self.native(Native::Ended(end));
-        }
+        self.native(Native::Ended(end));
     }
 
     /// A message of the turn is complete: the core may deliver it now.

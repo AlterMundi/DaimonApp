@@ -109,7 +109,8 @@ cannot act out.
    gives a prompt again, or lets a goal go on, only once nothing that came during
    the change is left to handle, so a Stop wins; a continuation only while the
    goal is still the active one it was granted for. The kit alone holds it until
-   then; on another account it goes to a new process.
+   then; on another account it goes to a new process, and bringing that process
+   authorizes nothing: the prompt is due again and passes the same checks.
    Muse (#1631) is in the same adapter but not over ACP: `muse acp` has no steer, no system rank, no account and no reset, so it
    runs as `muse serve` (MSP v1), one process for the life of the session where
    the old engine starts one per turn. Its own turns have an id and an end, and a

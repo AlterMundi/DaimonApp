@@ -7,6 +7,7 @@ seats made here; Claude is the native fixture. No account, no network.
 usage: pool_checks.py TARGET_DIR [claude-agent-sdk|claude-sdk]...
 """
 import contextlib
+import functools
 import hashlib
 import json
 import os
@@ -803,6 +804,41 @@ def goal_changed(p):
         w.close()
 
 
+def goal_brought(where, change, p):
+    """A Stop, pause or replacement while the continuation's new Claude is
+    brought (the second lookup of the seat, or its start, on the same seat or
+    another one): it never gets the continuation."""
+    w, native, origin, _ = asked_to_continue(p)
+    ask = next(e for e in w.seen if e.get('event') == 'continuation_request')
+    before = (w.state / 'claude.pid').read_text()
+    if where == 'moved':
+        p.old_engine_saw(origin, int(time.time()) + 600)
+    else:
+        (p.root / 'fail').touch()  # the first lookup, before the wait
+    for s in ({'s1', 's2', 's3'} - {origin} if where == 'moved' else {origin} if where == 'same' else ()):
+        (p.seat(s) / 'slow-start').write_text('2')
+    controls = {
+        'paused': {'op': 'goal_sync', 'goal': {'objective': 'Write the report', 'revision': 2, 'status': 'paused'}},
+        'replaced': {'op': 'goal_sync', 'goal': {'objective': 'Check the front door', 'revision': 2, 'status': 'active'}},
+        'interrupt': {'op': 'interrupt', 'turn': 'tc'},
+    }
+    grant = {'op': 'continuation', 'request': ask['request'], 'decision': {'decision': 'continue', 'turn': 'tc'}}
+    if where == 'lookup':
+        with p.held() as there:
+            w.send(grant)
+            there()
+            w.send(controls[change])
+    else:
+        w.send(grant)
+        until('Claude did not start again', lambda: (w.state / 'claude.pid').read_text() not in ('', before), 20)
+        w.send(controls[change])
+    out = w.wait('outcome', 20, turn='tc')
+    expected = 'interrupted' if change == 'interrupt' else 'refused_before_work'
+    assert out and out['result']['result'] == expected, (where, change, out)
+    time.sleep(0.5)
+    assert not times(w, 'Write the report') and not times(w, 'Check the front door'), (where, change, w.history())
+
+
 def goal_recovers(p):
     """The pool cannot say once whether the seat may go on, and then gives the
     same one: the continuation runs there, once."""
@@ -900,6 +936,8 @@ CHECKS = [
     ('a goal that is stopped while the pool is asked does not go on', goal_stopped),
     ('a goal that changes while the pool is asked does not go on', goal_changed),
     ('a goal goes on on the same seat once the pool answers again', goal_recovers),
+    *[(f'a goal {change} while its Claude is brought ({where}) does not go on', functools.partial(goal_brought, where, change))
+      for where in ('lookup', 'same', 'moved') for change in ('paused', 'replaced', 'interrupt')],
     ('a Claude that cannot be registered gets no input', unregistered),
     ('without the pool there is no seat', pool_gone),
     ('both engines share one round robin', both_engines),
