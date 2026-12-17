@@ -2574,6 +2574,48 @@ def k67():
         got = a.outcome('t2')
         assert 'files' not in got and sum('/table/' in t for _, t in a.late()) == 4, (got, a.late())
 
+    def told(a):
+        jobs = [re.search('/generated_models/([^/]+)/', t) for _, t in a.late()]
+        return sorted(m[1] for m in jobs if m)
+
+    def write(a, job, ledger):  # by nobody's turn
+        of = json.dumps({'schema': 'daimon-gateway.muse-3d-job/v1', 'jobId': job,
+                         'saved': {'primary': {'path': f'{a.ws}/generated_models/{job}/model.glb'}}})
+        with ledger.open('a') as f:
+            f.write(of + '\n')
+
+    # Another ledger comes in its place while a turn runs: nothing is of that
+    # turn, also where there was none when it began.
+    for case, back in (('one', os.rename), ('none', os.rename), ('none', shutil.copyfile)):
+        with Muse() as a:
+            a.open()
+            ledger, kept = a.ws / '.muse-3d-jobs.jsonl', a.ws / 'kept'
+            for tid, job in (('t1', 'chair'), ('t2', 'shelf')):
+                assert len(a.run(tid, f'Make it [fixture:model={job}]')['files']) == 4
+            ledger.rename(kept)
+            write(a, 'lost', kept)
+            a.run('t3', 'Good morning')
+            if case == 'one':
+                write(a, 'table', ledger)
+            a.submit('t4', 'Hello [fixture:slow=1500]', author='human:2')
+            time.sleep(0.5)
+            back(kept, ledger)
+            got = a.outcome('t4')
+            assert 'files' not in got and told(a) == ['lost'], (case, got, a.late())
+            got = a.run('t5', 'And this [fixture:model=lamp]', author='human:2')
+            assert len(got['files']) == 4 and told(a) == ['lost'], (case, got, a.late())
+
+    with Muse() as a:  # what a new ledger had before the prompt is told, once
+        a.open()
+        ledger = a.ws / '.muse-3d-jobs.jsonl'
+        assert len(a.run('t1', 'A chair [fixture:model=chair]')['files']) == 4
+        ledger.rename(a.ws / 'old')
+        write(a, 'shelf', ledger)
+        got = a.run('t2', 'A table [fixture:model=table]', author='human:2')
+        assert [f['name'] for f in got['files']] == [n for n, _, _ in package('table')], got
+        a.run('t3', 'Good evening')
+        assert told(a) == ['shelf'], a.late()
+
 
 def main():
     only, failed = os.environ.get('KIT_CHECK', ''), []
