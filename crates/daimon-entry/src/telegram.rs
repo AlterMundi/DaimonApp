@@ -109,7 +109,8 @@ pub(crate) fn run(handle: &HostHandle, config: &Config) {
 }
 
 fn post(config: &Config, method: &str, kind: &str, body: &[u8], wait: Duration) -> Sent {
-    http::post(&format!("{}/{method}", config.telegram), kind, body, wait)
+    let url = format!("{}/{method}", config.telegram);
+    http::post(&url, &[("Content-Type", kind)], body, wait)
 }
 
 /// Where a delivery goes, as the Bot API names it.

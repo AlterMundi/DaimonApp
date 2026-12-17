@@ -525,7 +525,7 @@ impl Reader {
                 break;
             }
             let wait_for = Duration::from_secs(60);
-            match http::post_with(&url, &headers, ask.as_bytes(), wait_for) {
+            match http::post(&url, &headers, ask.as_bytes(), wait_for) {
                 Sent::Answered { status: 200, body } if body.len() as u64 > most => {
                     return Err(large());
                 }
