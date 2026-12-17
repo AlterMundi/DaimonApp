@@ -3,8 +3,7 @@
 //! Codex behind the contract: one `codex app-server` per session over
 //! standard input and output (JSON-RPC lines). A thread is the native
 //! session; `turn/start` submits after the core's commit, `turn/steer`
-//! delivers into the running turn, `turn/interrupt` stops it, and
-//! `thread/read` is the native history read for late evidence. The
+//! delivers into the running turn, `turn/interrupt` stops it. The
 //! controller tools reach Codex as an MCP server in the thread's
 //! configuration.
 //!

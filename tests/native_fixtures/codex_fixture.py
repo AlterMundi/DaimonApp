@@ -1,7 +1,7 @@
 """Fake `codex app-server` (JSON-RPC lines on standard input and output) for
 the conformance suite. It implements the v2 methods the adapter uses:
-initialize, thread/start, thread/resume, thread/read, turn/start, turn/steer
-and turn/interrupt, with turn/started, item/completed, agentMessage deltas,
+initialize, thread/start, thread/resume, turn/start, turn/steer and
+turn/interrupt, with turn/started, item/completed, agentMessage deltas,
 error and turn/completed notifications. Threads persist in the state
 directory. No model and no network.
 
@@ -242,9 +242,6 @@ class AppServer:
                 self.native.save()
                 self.save()
                 self.ok(msg, {'thread': {'id': t['id']}, 'cwd': self.cwd, 'model': 'fixture'})
-            elif method == 'thread/read':
-                t = self.load(p['threadId']) or {'id': p['threadId'], 'turns': []}
-                self.ok(msg, {'thread': t})
             elif method == 'turn/start':
                 self.images(p)
                 self.native.record.setdefault('models', []).append(p.get('model'))

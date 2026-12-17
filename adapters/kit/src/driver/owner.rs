@@ -240,7 +240,7 @@ impl<B: Backend> Driver<B> {
 
     /// The harness does not stop, or the journal still fails at a stop: the
     /// harness is ended, and this worker with it. The next one reports what
-    /// the journal and the native history show.
+    /// the journal shows.
     fn fence(&mut self) -> i32 {
         eprintln!("the turn did not stop in time, or could not be written: ending the harness");
         if let Some(lock) = &self.lock {
