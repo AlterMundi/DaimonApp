@@ -6,19 +6,24 @@ on loopback, adds the bot token read from a file (it never appears in a
 command line or in the core's configuration) and forwards only the writes the
 entry makes (messages and drafts, never reactions), only to the one test
 conversation. A file goes as multipart/form-data, with the same filter.
-`downloadFile` gives the bytes of a file a message brought, by its file id
-(getFile and the download in one; only the bytes come back):
+`downloadFile` gives the bytes of a file, by its file id (getFile and the
+download in one; only the bytes come back), and only of one that a message of
+this conversation brings while it waits in the engine flag's journal for the new
+engine. Without --journal no file is given:
 
-  telegram_relay.py --token-file FILE --listen 127.0.0.1:PORT --chat CHAT --thread THREAD
+  telegram_relay.py --token-file FILE --listen 127.0.0.1:PORT --chat CHAT --thread THREAD --journal FLAG_STORE
 
 The entry's Bot API base is then http://127.0.0.1:PORT/bot (no token).
 getUpdates is refused: the old engine's TeleDaimon stays the only poller.
 """
 import argparse
+import contextlib
 import email
 import email.policy
 import http.client
 import json
+import pathlib
+import sqlite3
 import sys
 import time
 import urllib.error
@@ -55,12 +60,32 @@ def form(content_type, body):
     return fields
 
 
+def brings(update, file_id):
+    """Whether the message of an update brings this file, itself: what it
+    quotes or answers does not count."""
+    message = update.get('message') or update.get('edited_message') or {}
+    files = [f for v in message.values() for f in (v if isinstance(v, list) else [v]) if isinstance(f, dict)]
+    return any(f.get('file_id') == file_id for f in files)
+
+
+def waits(journal, conversation, file_id):
+    """Whether a message that this conversation's entry has not settled yet
+    brings this file."""
+    if not journal or not isinstance(file_id, str):
+        return False
+    with contextlib.closing(sqlite3.connect(pathlib.Path(journal).resolve().as_uri() + '?mode=ro', uri=True, timeout=10)) as db:
+        found = db.execute("SELECT payload FROM journal WHERE conversation = ? AND entry = 'telegram'"
+                           " AND taken_by = 'new' AND applied = 0", (conversation,))
+        return any(brings(json.loads(payload), file_id) for payload, in found)
+
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument('--token-file', required=True)
     p.add_argument('--listen', default='127.0.0.1:0')
     p.add_argument('--chat', type=int, required=True)
     p.add_argument('--thread', type=int, required=True)
+    p.add_argument('--journal', default=None, help='the engine flag store: whose files may be downloaded')
     p.add_argument('--log', default=None)
     p.add_argument('--api', default='https://api.telegram.org', help='another Bot API (tests)')
     a = p.parse_args()
@@ -91,6 +116,9 @@ def main():
             """The bytes of one file. Its path and the token stay here."""
             try:
                 file_id = json.loads(body)['file_id']
+                if not waits(a.journal, f'{a.chat}:{a.thread}', file_id):
+                    note({'refused': 'downloadFile', 'reason': 'of no message that waits here'})
+                    return self.reply(403, {'ok': False, 'description': 'relay: of no message that waits here'})
                 asked = urllib.request.Request(f'{a.api}/bot{token}/getFile', data=json.dumps({'file_id': file_id}).encode(),
                                                headers={'Content-Type': 'application/json'}, method='POST')
                 with urllib.request.urlopen(asked, timeout=20) as r:
@@ -101,7 +129,7 @@ def main():
             except urllib.error.HTTPError as e:
                 note({'method': 'downloadFile', 'status': e.code})
                 return self.reply(e.code, {'ok': False, 'description': 'relay: not downloaded'})
-            except OSError as e:
+            except (OSError, sqlite3.Error) as e:
                 return self.reply(502, {'ok': False, 'description': f'relay: {type(e).__name__}'})
             except (KeyError, TypeError, ValueError, http.client.HTTPException):
                 return self.reply(400, {'ok': False, 'description': 'relay: bad request'})

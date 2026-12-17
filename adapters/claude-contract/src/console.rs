@@ -8,6 +8,7 @@ use std::process::Command;
 use std::sync::mpsc::Sender;
 use std::time::Duration;
 
+use daimon_adapter_kit::journal::JTurn;
 use daimon_adapter_kit::{End, Kit, Msg, Native, OpenReq, bridge};
 use daimon_core::model::Spend;
 use daimon_core::process::ProcessId;
@@ -34,6 +35,9 @@ pub struct Console {
     /// the turn: it is over once they are.
     calls: HashSet<String>,
     hook_stopped: bool,
+    /// For each prompt, how often its hook told it more than its record did:
+    /// both tell each one, in either order, and it is one message.
+    told: HashMap<String, i64>,
     seq: u64,
     ticks: u32,
 }
@@ -335,12 +339,43 @@ impl Console {
             // let people attach again (a handover that ended with this
             // worker's start no longer holds the writer).
             self.survived = true;
+            self.transcript.clone_from(&req.transcript);
             self.reclaim_writer();
         } else {
             let ws = self.workspace.clone();
             self.launch(kit, &ws, req.started, Self::timeout(kit))?;
         }
         Ok(native)
+    }
+
+    /// What the transcript says since this turn was given to the console, and
+    /// whether that point is proven.
+    pub fn record(&mut self, turn: &JTurn) -> (Vec<Native>, bool) {
+        let prompt = turn.attempts.iter().find(|a| !a.steer);
+        let from = prompt
+            .and_then(|a| a.anchor_id.as_deref())
+            .zip(self.transcript.as_deref())
+            .and_then(|(anchor, path)| transcript::offset(path, anchor));
+        self.offset = from.unwrap_or(0);
+        (self.drain(), from.is_some())
+    }
+
+    /// The console was started with another standing identity than this one.
+    pub fn stale(&self, identity: &str) -> bool {
+        let given = format!("{} {}", quote("--append-system-prompt"), quote(identity));
+        std::fs::read_to_string(self.socket.with_extension("launch.sh"))
+            .is_ok_and(|launched| !launched.contains(&given))
+    }
+
+    /// A prompt that its hook (1) or its record (-1) tells: the first of the
+    /// two counts.
+    fn prompted(&mut self, text: String, from: i64) -> Option<Native> {
+        let key = packed(&text);
+        let balance = self.told.remove(&key).unwrap_or(0);
+        if balance + from != 0 {
+            self.told.insert(key, balance + from);
+        }
+        (balance * from >= 0).then_some(Native::Prompted(text))
     }
 
     pub fn busy(&mut self, _kit: &mut Kit) -> bool {
@@ -478,7 +513,7 @@ impl Console {
                     self.since_prompt.clear();
                     self.calls.clear();
                     self.hook_stopped = false;
-                    out.push(Native::Prompted(text));
+                    out.extend(self.prompted(text, -1));
                 }
                 // A Stop hook leaves the same record, after the answer.
                 Some("attachment") => {
@@ -555,9 +590,8 @@ impl Console {
         let mut out = self.drain();
         match event {
             "UserPromptSubmit" => {
-                out.push(Native::Prompted(
-                    input["prompt"].as_str().unwrap_or_default().into(),
-                ));
+                let text = input["prompt"].as_str().unwrap_or_default();
+                out.extend(self.prompted(text.into(), 1));
                 let _ = reply.send(json!({}));
             }
             "Stop" => {

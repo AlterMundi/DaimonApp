@@ -169,8 +169,14 @@ cannot act out.
    console has shown anything, its end will arrive too, so only the core's
    deadline bounds the turn; a console that shows nothing for 2 min
    (`recover-wait-ms`) may have ended while nobody listened, so it is started
-   again and the turn is uncertain. What the transcript holds from before the
-   turn's own prompt is not that turn's.
+   again and the turn is uncertain, unless a tool still runs. The worker reads
+   the transcript from where the journal says the turn's prompt was given, so it
+   knows the tools that run, an end that nobody heard, and which prompts are the
+   core's own corrections; what else was typed there is reported, once. The
+   calls of the turn get the core's replies while it is followed. An idle
+   console whose owner changed the standing identity meanwhile is started again
+   in the same native session; one that still works keeps the identity it has
+   until it next starts.
 
    A service manager that kills the whole control group cuts the turn anyway:
    a unit of the new core needs `KillMode=process`, or a stop only when no turn

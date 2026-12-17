@@ -254,11 +254,16 @@ fn a_hung_worker_is_ended_with_one_notice() {
     assert_eq!(seen[0].text, "I was saying");
     assert_eq!(seen[0].kind, DeliveryKind::Progress);
     assert!(
-        seen[1].text.contains("no sign of work for 10 seconds") && seen[1].text.contains("Resolve"),
+        seen[1].text.contains("no sign of work for 10 seconds")
+            && seen[1].text.contains("the conversation goes on"),
         "{}",
         seen[1].text
     );
     assert_eq!(notices(&s).len(), 1);
+    // Nobody has to settle it: the next message is served.
+    let next = s.say("c1", "are you there?");
+    s.serve(&sid, "I am");
+    assert_eq!(s.outcome_of(&next), "settled");
 }
 
 #[test]

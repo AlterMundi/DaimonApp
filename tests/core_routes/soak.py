@@ -240,11 +240,8 @@ class Soak:
                 hit = self.send(route, topic, directive({'worker_crash': 'crash_after_accept_once',
                                                          'lost_outcome': 'lost_outcome_once'}[name]), name)
                 os_.append(hit)
-                # Uncertain: never replayed; the human resolves it (C4).
-                v = self.wait(hit, ('uncertain', 'settled'), 60)
-                ev['before_resolution'] = v and v['outcome']
-                if v and v['outcome'] == 'uncertain':
-                    e.resolve(original=v['id'], action='settled')
+                # Uncertain: never replayed, and nobody has to settle it (C4).
+                self.wait(hit, ('uncertain', 'settled'), 60)
             elif name == 'quota_refusal':
                 hit = self.send(route, topic, directive('quota_once'), name)
                 os_.append(hit)
@@ -257,10 +254,7 @@ class Soak:
                 if armed:
                     os.kill(pid, signal.SIGKILL)  # the connection drops
                     ev['killed'] = True
-                v = self.wait(hit, ('uncertain', 'settled'), 60)
-                ev['before_resolution'] = v and v['outcome']
-                if v and v['outcome'] == 'uncertain':
-                    e.resolve(original=v['id'], action='settled')
+                self.wait(hit, ('uncertain', 'settled'), 60)
             elif name == 'telegram_restart':
                 hit = self.send(route, topic, 'slow=1000', name)
                 os_.append(hit)
@@ -358,12 +352,11 @@ class Soak:
         """The specific evidence each fault needs (all must hold)."""
         once = ev.get('exposures') == 1  # exposed once: never replayed
         if name in ('worker_crash', 'lost_outcome'):
-            return {'uncertain before the human resolved it': ev.get('before_resolution') == 'uncertain',
-                    'resolved by the human': ev.get('outcome') == 'resolved',
+            return {'uncertain': ev.get('outcome') == 'uncertain',
                     'exposed once, never replayed': once}
         if name == 'acp_reconnect':
             return {'the ACP agent was killed mid-turn': ev.get('killed') is True,
-                    'uncertain or settled after the drop': ev.get('before_resolution') in ('uncertain', 'settled'),
+                    'uncertain or settled after the drop': ev.get('outcome') in ('uncertain', 'settled'),
                     'exposed once, never replayed': once,
                     'a new agent serves the session': ev.get('new_agent_serves') is True}
         if name == 'quota_refusal':

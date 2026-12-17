@@ -220,6 +220,18 @@ impl Backend for Claude {
         }
         each!(self, kit, m => m.open(kit, req))
     }
+    fn record(
+        &mut self,
+        turn: &daimon_adapter_kit::journal::JTurn,
+    ) -> (Vec<daimon_adapter_kit::Native>, bool) {
+        match &mut self.0 {
+            Some(Mode::Console(m)) => m.record(turn),
+            _ => (Vec::new(), true),
+        }
+    }
+    fn stale(&self, identity: &str) -> bool {
+        matches!(&self.0, Some(Mode::Console(m)) if m.stale(identity))
+    }
     fn busy(&mut self, kit: &mut Kit) -> bool {
         match self.mode(kit) {
             Mode::Console(m) => m.busy(kit),

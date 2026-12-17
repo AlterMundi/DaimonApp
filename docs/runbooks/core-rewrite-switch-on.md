@@ -123,7 +123,8 @@ cat > $ST/entry.json <<EOF
 EOF
 export XDG_RUNTIME_DIR=/run/user/$(id -u)
 systemd-run --user --unit=daimon-rewrite-relay --collect /usr/bin/python3 -I $PKG/scripts/telegram_relay.py \
-  --token-file "$TOKEN_FILE" --listen 127.0.0.1:18797 --chat $CHAT --thread $THREAD --log $ST/relay.log
+  --token-file "$TOKEN_FILE" --listen 127.0.0.1:18797 --chat $CHAT --thread $THREAD \
+  --journal $FLAG --log $ST/relay.log
 systemd-run --user --unit=daimon-rewrite --collect -p Restart=on-failure $PKG/bin/daimon-entry $ST/entry.json
 curl -s http://127.0.0.1:18798/v1/health                  # {"ok":true}
 ```
@@ -131,7 +132,8 @@ curl -s http://127.0.0.1:18798/v1/health                  # {"ok":true}
 For voice messages add `"voice"`, with the command of `[voice]` in the old engine's
 configuration (docs/core-rewrite-entry.md, "Pictures and voice of a message"), and
 start the entry with a `PATH` that has `ffmpeg`. Pictures need nothing, but the
-relay must be of the same release as the entry (`downloadFile`, uploads).
+relay must be of the same release as the entry (`downloadFile`, uploads) and have
+`--journal`: it downloads only the files of messages that wait there.
 
 `core` also takes `turn_deadline_ms` (how long a turn may stay silent, 30
 minutes by default) and `turn_max_ms` (how long it may run in all, 12 hours).

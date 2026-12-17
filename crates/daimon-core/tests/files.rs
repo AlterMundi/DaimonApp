@@ -6,10 +6,10 @@ mod common;
 use std::path::{Path, PathBuf};
 
 use common::{Sim, c, caps, config, human};
-use daimon_core::contract::{AdapterEvent, Request, SteerAck};
+use daimon_core::contract::{AdapterEvent, Capabilities, Request, SteerAck};
 use daimon_core::engine::NewConversation;
 use daimon_core::files::{MAX_FILE_BYTES, digest};
-use daimon_core::ids::{HarnessName, HumanId, OriginalId, SessionId, TurnId};
+use daimon_core::ids::{AttemptId, HarnessName, HumanId, OriginalId, SessionId, TurnId};
 use daimon_core::model::{
     Audience, Delivery, DeliveryKind, DeliveryState, Embodiment, InputKind, ResolveAction,
     ResultPart, Surface, TurnFile, TurnResult,
@@ -30,10 +30,14 @@ fn settings(dir: &Path) -> CoreConfig {
 
 /// A conversation whose workspace is a real directory.
 fn place() -> Place {
+    place_with(caps())
+}
+
+fn place_with(caps: Capabilities) -> Place {
     let dir = tempfile::tempdir().unwrap();
     std::fs::create_dir(dir.path().join("ws")).unwrap();
     let store = Store::open(&dir.path().join("core.sqlite")).unwrap();
-    let mut s = Sim::with(settings(dir.path()), store, caps());
+    let mut s = Sim::with(settings(dir.path()), store, caps);
     let t = s.t();
     let new = NewConversation {
         id: c("a"),
@@ -117,6 +121,39 @@ impl Place {
     fn sending(&mut self, d: &Delivery) {
         let t = self.s.t();
         self.s.core.delivery_sending(t, &d.id).unwrap();
+    }
+
+    fn publish(&mut self, d: &Delivery) {
+        self.sending(d);
+        let t = self.s.t();
+        self.s.core.delivery_published(t, &d.id, None).unwrap();
+    }
+
+    /// A web message offered to the turn that runs.
+    fn steer(&mut self) -> (OriginalId, AttemptId) {
+        let (surface, kind) = (Surface::Web, InputKind::Text);
+        let id = self
+            .s
+            .say_as("a", "and this", surface, kind, human(), Audience::Everyone);
+        let sent = self
+            .s
+            .take_request(&self.sid, |r| matches!(r, Request::Steer { .. }));
+        let Some(Request::Steer { input, .. }) = sent else {
+            panic!("no steer");
+        };
+        (id, input.attempt)
+    }
+
+    fn acknowledge(&mut self, attempt: &AttemptId, ack: SteerAck) {
+        let attempt = attempt.clone();
+        self.s
+            .event(&self.sid, AdapterEvent::Steered { attempt, ack });
+    }
+
+    fn files_to(&self, surface: Surface) -> Vec<Delivery> {
+        let mut all = self.all(DeliveryKind::File);
+        all.retain(|d| d.destination.surface == surface);
+        all
     }
 }
 
@@ -456,4 +493,154 @@ fn a_harness_takes_the_files_it_declares() {
     assert_eq!(kinds(&["image/png"]), [Some(true), Some(false)]);
     assert_eq!(kinds(&["audio/*"]), [Some(false), Some(true)]);
     assert_eq!(kinds(&["*/*"]), [Some(true), Some(true)]);
+}
+
+#[test]
+fn a_refused_file_stays_refused_for_a_late_steer() {
+    let mut p = place();
+    let sid = p.sid.clone();
+    // Another answer's private file waits, with the same content.
+    let private = Audience::Human {
+        id: HumanId::new("100"),
+    };
+    let (surface, kind) = (Surface::Telegram, InputKind::Text);
+    p.s.say_as("a", "for me", surface, kind, human(), private.clone());
+    let (turn, _) = p.s.start(&sid);
+    let mine = file_at(&p.ws().join("mine"), b"private");
+    p.s.outcome(&sid, &turn, done("Done", vec![mine]));
+    assert_eq!(p.one().audience, private);
+
+    p.s.say("a", "make it");
+    let (turn, _) = p.s.start(&sid);
+    let (_, attempt) = p.steer();
+    let outside = file_at(&p.dir.path().join("elsewhere/x"), b"private");
+    p.s.outcome(&sid, &turn, done("Done", vec![outside]));
+    p.acknowledge(&attempt, SteerAck::Incorporated);
+    assert_eq!(p.one().audience, private);
+    let told = "[Not sent. x: it is outside the workspace.]";
+    assert_eq!(p.notices().iter().filter(|n| *n == told).count(), 2);
+}
+
+#[test]
+fn a_file_waits_for_a_steer_that_may_be_of_its_turn() {
+    for (restart, ack) in [
+        (false, SteerAck::Incorporated),
+        (true, SteerAck::Incorporated),
+        (false, SteerAck::Declined),
+    ] {
+        let mut p = place();
+        let sid = p.sid.clone();
+        let f = file_at(&p.ws().join("m.glb"), b"a model");
+        p.s.say("a", "make it");
+        let (turn, _) = p.s.start(&sid);
+        let (steer, attempt) = p.steer();
+        p.s.outcome(&sid, &turn, done("", vec![f.clone()]));
+        p.publish(&p.one());
+        assert!(p.kept(&f).is_some(), "the steer may still need it");
+        if restart {
+            let path = p.dir.path().join("core.sqlite");
+            p.s = Sim::reopen(&path, settings(p.dir.path()), caps(), p.s.now);
+        }
+        p.acknowledge(&attempt, ack);
+        p.acknowledge(&attempt, ack);
+        let web = p.files_to(Surface::Web);
+        if ack == SteerAck::Declined {
+            assert!(web.is_empty());
+        } else {
+            assert_eq!(web.len(), 1, "{:?}", p.notices());
+            assert_eq!(web[0].covers, [steer]);
+            p.publish(&web[0]);
+        }
+        assert_eq!(p.files_to(Surface::Telegram).len(), 1);
+        assert_eq!(p.kept(&f), None, "bytes nobody needs are still kept");
+    }
+}
+
+#[test]
+fn a_steer_nobody_settles_keeps_no_file_for_ever() {
+    let mut p = place();
+    let sid = p.sid.clone();
+    let f = file_at(&p.ws().join("m.glb"), b"a model");
+    p.s.say("a", "make it");
+    let (turn, _) = p.s.start(&sid);
+    p.steer();
+    p.s.outcome(&sid, &turn, done("", vec![f.clone()]));
+    p.publish(&p.one());
+    assert!(p.kept(&f).is_some());
+    let path = p.dir.path().join("core.sqlite");
+    p.s = Sim::reopen(&path, settings(p.dir.path()), caps(), p.s.now);
+    p.s.boot(&sid);
+    assert!(p.kept(&f).is_some());
+    p.s.say("a", "go on");
+    p.s.start(&sid);
+    assert_eq!(p.kept(&f), None);
+}
+
+#[test]
+fn a_resolved_steer_keeps_no_file() {
+    let mut p = place();
+    let sid = p.sid.clone();
+    let f = file_at(&p.ws().join("m.glb"), b"a model");
+    p.s.say("a", "make it");
+    let (turn, _) = p.s.start(&sid);
+    let (steer, _) = p.steer();
+    p.s.outcome(&sid, &turn, done("", vec![f.clone()]));
+    p.publish(&p.one());
+    let t = p.s.t();
+    p.s.core
+        .resolve(t, &steer, ResolveAction::Dismissed)
+        .unwrap();
+    assert_eq!(p.kept(&f), None);
+}
+
+#[test]
+fn an_output_directory_that_is_a_link_is_refused() {
+    let mut p = place();
+    let outputs = p.dir.path().join("outputs");
+    let mut f = file_at(&outputs.join("other/0"), b"of another session");
+    std::os::unix::fs::symlink(outputs.join("other"), outputs.join(&p.sid.0)).unwrap();
+    f.path = outputs.join(&p.sid.0).join("0").display().to_string();
+    p.run(done("Done", vec![f]));
+    assert!(p.all(DeliveryKind::File).is_empty());
+    assert_eq!(p.notices(), ["[Not sent. 0: there is a link in its path.]"]);
+}
+
+#[test]
+fn a_text_shown_before_is_not_the_whole_answer_while_its_file_waits() {
+    let mut p = place_with(Capabilities {
+        part_audiences: false,
+        ..caps()
+    });
+    let f = file_at(&p.ws().join("m.glb"), b"a model");
+    let asked = p.s.say("a", "make it");
+    let (turn, _) = p.s.start(&p.sid.clone());
+    let text = "Here it is".to_string();
+    let event = AdapterEvent::Message {
+        turn: turn.clone(),
+        number: 0,
+        text,
+    };
+    p.s.event(&p.sid.clone(), event);
+    let shown = p.s.core.pending_deliveries(Surface::Telegram);
+    assert_eq!(shown.len(), 1);
+    p.publish(&shown[0]);
+    p.s.outcome(&p.sid.clone(), &turn, done("Here it is", vec![f]));
+    assert_eq!(p.s.original(&asked).receipts.publication, None);
+    p.publish(&p.one());
+    assert!(p.s.original(&asked).receipts.publication.is_some());
+}
+
+#[test]
+fn a_message_whose_only_answer_is_missing_is_unanswered() {
+    let mut p = place();
+    let mut f = file_at(&p.ws().join("m.glb"), b"a model");
+    f.path = p.ws().join("gone").display().to_string();
+    let (asked, _) = p.run(done("", vec![f]));
+    assert_eq!(p.s.outcome_of(&asked), "unanswered");
+    let open = "There is no answer for you but files that could not be sent, so this message \
+                has no answer. The conversation goes on: ask again if you still need it.";
+    assert_eq!(
+        p.notices(),
+        ["[Not sent. m.glb: it is not there any more.]", open]
+    );
 }

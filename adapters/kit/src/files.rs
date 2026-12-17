@@ -54,8 +54,9 @@ impl Picture {
 
 /// Says in the text of a message where its files are, in the directory of
 /// originals (`--option attachments=DIR`): each is there under its digest. A
-/// picture gets a second name there with its ending, by which a model's tool
-/// knows that it is one. Returns the pictures.
+/// picture gets a copy there with its ending, by which a model's tool knows that
+/// it is one; it is made anew from the checked file, whatever a tool did to an
+/// earlier one. Returns the pictures.
 pub(crate) fn named(args: &Args, input: &mut TurnInput) -> Result<Vec<Picture>, String> {
     let mut pictures = Vec::new();
     for a in std::mem::take(&mut input.attachments) {
@@ -66,19 +67,16 @@ pub(crate) fn named(args: &Args, input: &mut TurnInput) -> Result<Vec<Picture>, 
         if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(of("no digest"));
         }
-        let mut path = Path::new(dir).join(hex);
-        let found = std::fs::symlink_metadata(&path).map_err(|e| of(&e.to_string()))?;
-        if !found.is_file() || found.len() != a.bytes {
+        let dir = Path::new(dir);
+        let mut path = dir.join(hex);
+        let (file, _) = open_inside(dir, &path).map_err(|e| of(&e))?;
+        let body = read(file, MAX_FILE_BYTES).map_err(|e| of(&e))?;
+        if digest(&body) != a.digest {
             return Err(of("not the file that was kept"));
         }
         if let Some((_, end)) = PICTURES.iter().find(|(t, _)| *t == a.media_type) {
-            let also = path.with_extension(end);
-            match std::fs::hard_link(&path, &also) {
-                Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => {
-                    return Err(of(&e.to_string()));
-                }
-                _ => path = also,
-            }
+            path = path.with_extension(end);
+            replace(&path, &body).map_err(|e| of(&e.to_string()))?;
             pictures.push(Picture {
                 path: path.clone(),
                 media_type: a.media_type.clone(),
@@ -93,6 +91,20 @@ pub(crate) fn named(args: &Args, input: &mut TurnInput) -> Result<Vec<Picture>, 
         );
     }
     Ok(pictures)
+}
+
+/// Writes a private file in the place of whatever has its name.
+fn replace(path: &Path, body: &[u8]) -> std::io::Result<()> {
+    let mut part = path.as_os_str().to_owned();
+    part.push(".part");
+    match std::fs::remove_file(&part) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    let mut new = std::fs::OpenOptions::new();
+    let mut file = new.write(true).create_new(true).mode(0o600).open(&part)?;
+    file.write_all(body)?;
+    std::fs::rename(part, path)
 }
 
 /// What is told of a file that no turn can send.

@@ -423,6 +423,7 @@ impl Core {
             .ok_or(ContinuationRefusal::Held)?;
         if conv.stop.is_some()
             || session.state != SessionState::Open
+            || self.link(sid).ending
             || conv.session.as_ref() != Some(sid)
             || self.held(&conv.id, sid)
         {
@@ -511,6 +512,7 @@ impl Core {
                     progress: Vec::new(),
                     consultations: Vec::new(),
                     stopped_early: None,
+                    refused: Vec::new(),
                 });
                 self.count_continuation(&session.conversation, &turn);
                 self.emit(EventKind::TurnStarted {
@@ -1149,9 +1151,9 @@ impl Core {
 
     // ---- resolve actions ------------------------------------------------
 
-    /// The human resolves an uncertain original. `send_again` queues it
-    /// again by the human's explicit decision; nothing is ever replayed
-    /// automatically.
+    /// A human settles an uncertain original, where the entry offers it: no
+    /// conversation waits for it. `send_again` queues it again by the human's
+    /// explicit decision; nothing is ever replayed automatically.
     pub fn resolve(
         &mut self,
         now: Timestamp,
@@ -1172,14 +1174,6 @@ impl Core {
                 Phase::Resolved { action }
             };
             core.force_phase(original, phase);
-            let session = core
-                .state
-                .conversations
-                .get(&o.conversation)
-                .and_then(|c| c.session.clone());
-            if let Some(sid) = session {
-                core.refresh_fence(&sid);
-            }
             Ok(())
         })
     }
@@ -1206,7 +1200,6 @@ impl Core {
                 DeliveryState::Resolved { action }
             };
             core.put_delivery(d.clone());
-            core.release_file(&d);
             Ok(())
         })
     }
@@ -1226,6 +1219,28 @@ impl Core {
             core.notice(None, address, Vec::new(), text);
             Ok(())
         })
+    }
+
+    /// The same, about a state that changes: `state` is written with the
+    /// notice, as the last one told of `topic` ([`Core::told_state`]).
+    pub fn notify_state(
+        &mut self,
+        now: Timestamp,
+        address: crate::model::ReturnAddress,
+        text: String,
+        (topic, state): (&str, &str),
+    ) -> Result<(), CoreError> {
+        self.run(now, |core| {
+            core.notice(None, address, Vec::new(), text);
+            core.meta_writes
+                .push((format!("told:{topic}"), state.to_string()));
+            Ok(())
+        })
+    }
+
+    /// The state of `topic` that was told last, if any was.
+    pub fn told_state(&self, topic: &str) -> Result<Option<String>, CoreError> {
+        self.store.meta(&format!("told:{topic}"))
     }
 
     /// The owner's standing identity as it is now: a session takes it when
@@ -1287,7 +1302,6 @@ impl Core {
                 _ => None,
             })?;
             let d = delivery(core, id)?;
-            core.release_file(&d);
             if matches!(d.kind, DeliveryKind::Answer | DeliveryKind::File) {
                 for oid in &d.covers {
                     core.publication_receipt(oid);

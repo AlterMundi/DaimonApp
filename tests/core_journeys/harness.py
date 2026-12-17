@@ -70,7 +70,10 @@ class FakeBot:
         self.hold_when = None     # predicate: publish, then wait for release before closing
         self.release = threading.Event()
         self.files = {}           # what a human attached, by file id
+        self.looked_up = []       # every getFile, by file id
         self.downloads = []
+        self.give = threading.Event()  # cleared: a download waits for it
+        self.give.set()
         bot = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -81,6 +84,7 @@ class FakeBot:
                 file_id = self.path.rsplit('/', 1)[-1]
                 with bot.lock:
                     bot.downloads.append(file_id)
+                bot.give.wait(60)
                 self.reply(bot.files[file_id])
 
             def do_POST(self):
@@ -138,6 +142,7 @@ class FakeBot:
                         return
                     return self.reply({'ok': True, 'result': {'message_id': message_id}})
                 if method == 'getFile':
+                    bot.looked_up.append(body['file_id'])
                     if body['file_id'] not in bot.files:
                         return self.reply({'ok': False, 'description': 'Bad Request: wrong file_id'}, 400)
                     return self.reply({'ok': True, 'result': {'file_path': f'photos/{body["file_id"]}'}})

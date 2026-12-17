@@ -21,7 +21,7 @@ import time
 import uuid
 
 from codex_fixture import ask_server
-from directives import Native, compose, controller, first_work, parse, soak_mark, strip, working
+from directives import Mcp, Native, compose, controller, first_work, parse, soak_mark, strip, working
 
 CONT = 'Continue working on the goal: '
 
@@ -212,13 +212,22 @@ class Harness:
         self.first_work(d, text)
         if d.get('hook_stop'):
             return self.hook_stopped()
+        if d.get('ask_late'):
+            time.sleep(float(d['ask_late']) / 1000.0)
+            asked = Mcp(*self.mcp)
+            asked.tool('goal_get', {})
+            asked.close()
         if d.get('long_tool'):
             self.tool('long', started=True)
         if d.get('background'):
             self.background(d)
+        gone = False
         while (hold and time.monotonic() < ends) or time.monotonic() - start < delay:
             ev = self.get(0.02)
             if ev is None:
+                continue
+            if ev == 'EOF' and d.get('deaf'):
+                gone = True  # it does not see its worker go, and works on
                 continue
             if ev == 'EOF':
                 self.complete(text, d, consulted, steered, hook, earlier, continuation, final=True)
@@ -241,7 +250,10 @@ class Harness:
             self.deferred.append(ev)
         if d.get('long_tool'):
             self.tool('long', started=False)
-        return self.complete(text, d, consulted, steered, hook, earlier, continuation)
+        done = self.complete(text, d, consulted, steered, hook, earlier, continuation, final=gone)
+        if gone:
+            sys.exit(0)
+        return done
 
     def work(self):
         pass

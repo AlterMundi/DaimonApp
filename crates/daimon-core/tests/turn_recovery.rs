@@ -13,7 +13,9 @@ use daimon_core::contract::{
 };
 use daimon_core::host::{Host, Launcher};
 use daimon_core::ids::{HarnessName, OriginalId, RequestId, SessionId, SystemClock, TurnId};
-use daimon_core::model::{DeliveryKind, EarlyStop, TurnResult};
+use daimon_core::model::{
+    DeliveryKind, EarlyStop, FenceReason, ResolveAction, SessionState, TurnResult,
+};
 use daimon_core::{CoreConfig, Store};
 
 fn notices(s: &Sim) -> Vec<String> {
@@ -64,6 +66,21 @@ fn opened(s: &mut Sim, sid: &SessionId) {
             recovered: Vec::new(),
         },
     );
+}
+
+/// The worker the core ended is gone and another opened.
+fn replaced(s: &mut Sim, sid: &SessionId) {
+    assert!(ended(s, sid), "its worker was left alone with the turn");
+    s.boot(sid);
+}
+
+/// A notice asks nobody to settle anything.
+fn nothing_to_resolve(told: &[String], original: &OriginalId) {
+    for text in told {
+        assert!(!text.contains("esolve"), "{text}");
+        assert!(!text.contains(original.as_str()), "{text}");
+        assert!(text.contains("the conversation goes on"), "{text}");
+    }
 }
 
 fn cut(s: &mut Sim, sid: &SessionId) -> (TurnId, OriginalId) {
@@ -131,7 +148,8 @@ fn an_item_of_no_human_that_may_be_lost_is_told_at_home() {
     let (_, original) = cut(&mut s, &sid);
     let told = notices(&s);
     assert_eq!(told.len(), 1, "{told:?}");
-    assert!(told[0].contains(&format!("Resolve {original}")), "{told:?}");
+    assert!(told[0].contains("no person wrote"), "{told:?}");
+    nothing_to_resolve(&told, &original);
 }
 
 #[test]
@@ -140,19 +158,65 @@ fn what_nobody_could_be_told_is_told_at_the_first_message() {
     let sid = s.conversation("c1", "x");
     let (_, original) = cut(&mut s, &sid);
     assert!(notices(&s).is_empty());
+    replaced(&mut s, &sid);
     s.say("c1", "Hello");
     s.say("c1", "Are you there?");
     let told = notices(&s);
     assert_eq!(told.len(), 1, "{told:?}");
-    assert!(told[0].contains(&format!("Resolve {original}")), "{told:?}");
+    assert!(told[0].contains("no person wrote"), "{told:?}");
+    nothing_to_resolve(&told, &original);
+}
+
+/// The review's sequence: the person writes while the session does not open.
+#[test]
+fn what_nobody_could_be_told_is_told_also_while_the_session_does_not_open() {
+    // The item is uncertain before the person writes, or only once the worker
+    // that was lost with it is replaced.
+    for known in [true, false] {
+        let mut s = Sim::new();
+        let sid = s.conversation("c1", "x");
+        if known {
+            cut(&mut s, &sid);
+            assert!(ended(&mut s, &sid));
+        } else {
+            s.module("c1", "Check the disk");
+            s.start(&sid);
+            s.exit(&sid);
+        }
+        open_failed(&mut s, &sid);
+        let waiting = s.say("c1", "Hello");
+        s.advance(10);
+        assert!(ended(&mut s, &sid), "a message tries at once");
+        s.boot(&sid);
+        let (turn, inputs) = s.start(&sid);
+        assert_eq!(inputs.len(), 1, "sent again: {inputs:?}");
+        s.complete(&sid, &turn, "Hi");
+        assert_eq!(s.outcome_of(&waiting), "settled");
+        let told = notices(&s);
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert!(told[0].contains("no person wrote"), "{told:?}");
+    }
 }
 
 #[test]
-fn a_continuation_that_may_be_lost_is_told() {
+fn a_goal_step_lost_before_anybody_wrote_is_told_at_the_first_message() {
     let mut s = Sim::new();
     let sid = s.conversation("c1", "x");
+    s.module("c1", "Check the disk");
+    s.serve(&sid, "Full");
+    let turn = goal_step(&mut s, &sid);
+    s.outcome(&sid, &turn, TurnResult::Uncertain);
+    assert!(notices(&s).is_empty());
+    replaced(&mut s, &sid);
     s.say("c1", "Hello");
-    s.serve(&sid, "Hi");
+    s.say("c1", "Are you there?");
+    let told = notices(&s);
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert!(told[0].contains("goal"), "{told:?}");
+}
+
+/// The session goes on with its goal by itself.
+fn goal_step(s: &mut Sim, sid: &SessionId) -> TurnId {
     let t = s.t();
     let goal = s
         .core
@@ -162,7 +226,7 @@ fn a_continuation_that_may_be_lost_is_told() {
     let request = RequestId::new("r1");
     let goal_revision = goal.revision;
     s.event(
-        &sid,
+        sid,
         AdapterEvent::ContinuationRequest {
             request,
             goal_revision,
@@ -171,14 +235,29 @@ fn a_continuation_that_may_be_lost_is_told() {
     let Some(Request::Continuation {
         decision: ContinuationDecision::Continue { turn },
         ..
-    }) = s.take_request(&sid, |r| matches!(r, Request::Continuation { .. }))
+    }) = s.take_request(sid, |r| matches!(r, Request::Continuation { .. }))
     else {
         panic!("no continuation");
     };
+    turn
+}
+
+#[test]
+fn a_continuation_that_may_be_lost_is_told_and_the_conversation_goes_on() {
+    let mut s = Sim::new();
+    let sid = s.conversation("c1", "x");
+    s.say("c1", "Hello");
+    s.serve(&sid, "Hi");
+    let turn = goal_step(&mut s, &sid);
     s.outcome(&sid, &turn, TurnResult::Uncertain);
     let told = notices(&s);
     assert_eq!(told.len(), 1, "{told:?}");
     assert!(told[0].contains("goal"), "{told:?}");
+    let next = s.say("c1", "Are you there?");
+    assert!(s.take_prepare(&sid).is_none(), "ran beside the native turn");
+    replaced(&mut s, &sid);
+    s.serve(&sid, "I am");
+    assert_eq!(s.outcome_of(&next), "settled");
 }
 
 #[test]
@@ -214,23 +293,155 @@ fn a_session_that_does_not_open_is_tried_again_and_told_once() {
     assert_eq!(s.outcome_of(&waiting), "settled");
 }
 
+/// The worker that says it lost a turn may still run it: it is ended, and only
+/// the next one serves. Nothing is sent again, nobody has to decide anything.
 #[test]
-fn trying_again_does_not_lift_the_hold_of_what_may_be_lost() {
+fn what_may_be_lost_holds_only_until_a_new_worker_opened() {
     let mut s = Sim::new();
     let sid = s.conversation("c1", "x");
     let lost = s.say("c1", "Work");
     let (turn, _) = s.start(&sid);
     s.outcome(&sid, &turn, TurnResult::Uncertain);
-    s.exit(&sid);
-    open_failed(&mut s, &sid);
+    nothing_to_resolve(&notices(&s), &lost);
     let next = s.say("c1", "Are you there?");
-    s.advance(10);
+    s.advance(60_000);
+    assert!(s.take_prepare(&sid).is_none(), "ran beside the native turn");
+    assert!(
+        ended(&mut s, &sid),
+        "its worker was left alone with the turn"
+    );
+    // A worker that does not open serves nothing either.
+    open_failed(&mut s, &sid);
+    assert!(s.take_prepare(&sid).is_none());
+    s.advance(600);
     assert!(ended(&mut s, &sid));
-    up(&mut s, &sid);
-    opened(&mut s, &sid);
+    s.boot(&sid);
+    let (turn, inputs) = s.start(&sid);
+    assert_eq!(inputs.len(), 1, "sent again: {inputs:?}");
+    assert_eq!(inputs[0].original, next);
+    assert!(inputs[0].text.contains("was cut"), "{}", inputs[0].text);
+    s.complete(&sid, &turn, "I am");
+    assert_eq!(s.outcome_of(&next), "settled");
     assert_eq!(s.outcome_of(&lost), "uncertain");
+    assert_eq!(notices(&s).len(), 1, "told again");
+    // The turn after it needs no warning.
+    s.say("c1", "Good");
+    assert_eq!(s.start(&sid).1[0].text, "Good");
+}
+
+/// The worker died while its turn ran and the next one knows nothing of it.
+#[test]
+fn the_conversation_goes_on_after_its_worker_died_in_a_turn() {
+    for module in [false, true] {
+        let mut s = Sim::new();
+        let sid = s.conversation("c1", "x");
+        let lost = if module {
+            s.module("c1", "Check the disk")
+        } else {
+            s.say("c1", "Work")
+        };
+        s.start(&sid);
+        s.exit(&sid);
+        let next = s.say("c1", "Are you there?");
+        assert!(s.take_prepare(&sid).is_none(), "served before it opened");
+        s.ended.clear();
+        s.boot(&sid);
+        assert!(s.ended.is_empty(), "the new worker was ended too");
+        let (turn, inputs) = s.start(&sid);
+        assert_eq!(inputs.len(), 1, "sent again: {inputs:?}");
+        s.complete(&sid, &turn, "I am");
+        assert_eq!(s.outcome_of(&next), "settled");
+        assert_eq!(s.outcome_of(&lost), "uncertain");
+        assert_eq!(notices(&s).len(), 1);
+        nothing_to_resolve(&notices(&s), &lost);
+    }
+}
+
+/// A steer nobody acknowledged may run as a native turn of its own.
+#[test]
+fn a_lost_steer_holds_only_until_a_new_worker_opened() {
+    let mut s = Sim::new();
+    let sid = s.conversation("c1", "x");
+    s.say("c1", "Work");
+    let (turn, _) = s.start(&sid);
+    let steer = s.say("c1", "And this");
+    s.complete(&sid, &turn, "Done");
+    assert_eq!(s.outcome_of(&steer), "uncertain");
+    let next = s.say("c1", "Are you there?");
+    assert!(s.take_prepare(&sid).is_none(), "ran beside the native turn");
+    replaced(&mut s, &sid);
+    s.serve(&sid, "I am");
+    assert_eq!(s.outcome_of(&next), "settled");
+    assert_eq!(s.outcome_of(&steer), "uncertain");
+}
+
+/// A worker that is being ended takes nothing more.
+#[test]
+fn nothing_is_handed_to_a_worker_that_is_being_ended() {
+    let mut s = Sim::new();
+    let sid = s.conversation("c1", "x");
+    let lost = s.say("c1", "Work");
+    s.start(&sid);
+    s.advance(11_000);
+    s.advance(1_100);
+    assert_eq!(s.ended, std::slice::from_ref(&sid));
+    let next = s.say("c1", "Are you there?");
     assert_eq!(s.outcome_of(&next), "queued");
-    assert!(s.take_prepare(&sid).is_none(), "went on past it");
+    replaced(&mut s, &sid);
+    s.serve(&sid, "I am");
+    assert_eq!(s.outcome_of(&next), "settled");
+    assert_eq!(s.outcome_of(&lost), "uncertain");
+}
+
+/// A session an earlier version left waiting for somebody's decision.
+#[test]
+fn a_stored_hold_ends_at_the_next_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("core.sqlite");
+    let mut s = Sim::with(config(), Store::open(&path).unwrap(), caps());
+    let sid = s.conversation("c1", "x");
+    let lost = s.say("c1", "Work");
+    let (turn, _) = s.start(&sid);
+    s.outcome(&sid, &turn, TurnResult::Uncertain);
+    let waiting = s.say("c1", "Are you there?");
+    let now = s.now + 10;
+    drop(s);
+    let db = rusqlite::Connection::open(&path).unwrap();
+    let read = "SELECT body FROM docs WHERE kind = 'session'";
+    let body: String = db.query_row(read, [], |r| r.get(0)).unwrap();
+    let mut body: serde_json::Value = serde_json::from_str(&body).unwrap();
+    body["state"] = serde_json::to_value(SessionState::Fenced {
+        reason: FenceReason::Uncertain { original: lost },
+    })
+    .unwrap();
+    let wrote = db.execute(
+        "UPDATE docs SET body = ?1 WHERE kind = 'session'",
+        [body.to_string()],
+    );
+    assert_eq!(wrote, Ok(1));
+    drop(db);
+    let mut s = Sim::reopen(&path, config(), caps(), now);
+    let state = |s: &Sim| s.obs().conversations[0].session_state.clone();
+    assert!(state(&s).starts_with("fenced:Uncertain"), "{}", state(&s));
+    s.boot(&sid);
+    s.serve(&sid, "I am");
+    assert_eq!(s.outcome_of(&waiting), "settled");
+}
+
+#[test]
+fn a_person_may_still_send_a_lost_message_again() {
+    let mut s = Sim::new();
+    let sid = s.conversation("c1", "x");
+    let lost = s.say("c1", "Work");
+    let (turn, _) = s.start(&sid);
+    s.outcome(&sid, &turn, TurnResult::Uncertain);
+    let t = s.t();
+    s.core.resolve(t, &lost, ResolveAction::SendAgain).unwrap();
+    s.drain();
+    assert!(s.take_prepare(&sid).is_none(), "ran beside the native turn");
+    replaced(&mut s, &sid);
+    s.serve(&sid, "Done");
+    assert_eq!(s.outcome_of(&lost), "settled");
 }
 
 #[test]

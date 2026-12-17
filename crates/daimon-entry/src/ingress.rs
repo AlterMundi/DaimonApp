@@ -79,6 +79,7 @@ pub(crate) fn run(handle: &HostHandle, config: &Config, flag: &Flag) {
             std::thread::sleep(Duration::from_millis(500));
             continue;
         };
+        media.sweep(&items);
         let mut waiting: BTreeSet<String> = BTreeSet::new();
         let mut asked: Vec<Item> = items.iter().map(|e| item(config, e)).collect();
         for (n, e) in items.iter().enumerate() {
@@ -87,10 +88,34 @@ pub(crate) fn run(handle: &HostHandle, config: &Config, flag: &Flag) {
             }
             let mut what = std::mem::replace(&mut asked[n], Item::Refused(String::new()));
             if let Item::Media(message, brought) = what {
-                // A Stop never waits for the file of an earlier message.
-                let stop = || asked[n..].contains(&Item::Control("stop".into()));
-                let got = media.take(e.seq, &brought);
-                let Some(got) = got.or_else(|| stop().then(|| media.stopped(e.seq))) else {
+                let conv = ConversationId::new(&config.conversation.id);
+                let key = item_key(e);
+                let now = call(handle, move |core, _| {
+                    core.applied(&key).map(|done| (done, core.stopped(&conv)))
+                });
+                // A Stop never waits for the file of an earlier message, and
+                // nothing is read while the conversation is stopped.
+                let stop = asked[n..].contains(&Item::Control("stop".into()));
+                let got = match now {
+                    Some(Ok((true, _))) => {
+                        settle(flag, &media, e.seq);
+                        continue;
+                    }
+                    Some(Ok((_, stopped))) if stop || (stopped && media.reads(e.seq)) => {
+                        Some(media.stopped(e.seq))
+                    }
+                    Some(Ok((_, true))) => {
+                        // A Resume after it does not wait for it either.
+                        let resume = Item::Control("resume".into());
+                        if let Some(i) = asked.iter().skip(n).position(|i| *i == resume) {
+                            apply(handle, config, flag, &items[n + i], resume);
+                        }
+                        None
+                    }
+                    Some(Ok((_, false))) => media.take(e.seq, &brought),
+                    _ => None,
+                };
+                let Some(got) = got else {
                     waiting.insert(e.conversation.as_str().to_string());
                     continue;
                 };
@@ -98,8 +123,7 @@ pub(crate) fn run(handle: &HostHandle, config: &Config, flag: &Flag) {
                 what = Item::Read(Box::new(message), told);
             }
             if apply(handle, config, flag, e, what) {
-                let _ = flag.with(|s| s.ack(Engine::New, e.seq));
-                media.settled(e.seq);
+                settle(flag, &media, e.seq);
             } else {
                 waiting.insert(e.conversation.as_str().to_string());
             }
@@ -107,6 +131,19 @@ pub(crate) fn run(handle: &HostHandle, config: &Config, flag: &Flag) {
         ledger::pass(handle, config, flag);
         std::thread::sleep(Duration::from_millis(100));
     }
+}
+
+/// Marks an applied item as done in the journal. Until it is, the receipt of its
+/// file stays.
+fn settle(flag: &Flag, media: &Media, seq: u64) {
+    if let Some(Ok(())) = flag.with(|s| s.ack(Engine::New, seq)) {
+        media.settled(seq);
+    }
+}
+
+/// The key under which an item is applied once.
+fn item_key(e: &JournalEntry) -> String {
+    format!("journal:{}", e.seq)
 }
 
 /// One pass's items in journal order: those reserved by an earlier pass and
@@ -168,7 +205,7 @@ pub(crate) fn settled(seq: u64, result: Option<Result<(), CoreError>>) -> bool {
 
 /// Applies one item; true when it is settled (done, or refused for good).
 fn apply(handle: &HostHandle, config: &Config, flag: &Flag, e: &JournalEntry, what: Item) -> bool {
-    let key = format!("journal:{}", e.seq);
+    let key = item_key(e);
     let conv = ConversationId::new(&config.conversation.id);
     let result = match what {
         Item::Unavailable(text) => {
@@ -421,6 +458,12 @@ fn recognized(u: &Value) -> Recognized {
     Recognized::Nothing
 }
 
+/// Whether an update is a person's picture or sound of an album.
+fn album(u: &Value) -> bool {
+    let m = &u["message"];
+    m["media_group_id"].is_string() && m["from"]["is_bot"] != true && media::brought(m).is_some()
+}
+
 /// A Telegram update journaled by the old engine for this conversation.
 fn telegram(config: &Config, u: &Value, control: bool) -> Item {
     let m = if u["message"].is_object() {
@@ -452,8 +495,9 @@ fn telegram(config: &Config, u: &Value, control: bool) -> Item {
             };
         }
         Recognized::StopPhrase => return Item::Control("stop".into()),
-        // A control the old engine did not name: no state change.
-        Recognized::Nothing if control => return unavailable("This control"),
+        // A control the old engine did not name: no state change. It journals
+        // the members of an album as controls too (#1554).
+        Recognized::Nothing if control && !album(u) => return unavailable("This control"),
         Recognized::Nothing => {}
     }
     let author = m["from"]["id"].as_i64().map_or_else(
@@ -484,6 +528,14 @@ fn telegram(config: &Config, u: &Value, control: bool) -> Item {
     // The surface's envelope (crosscheck 7f, #1580), as the test entry keeps it.
     incoming.envelope = Some(daimon_core::model::SurfaceEnvelope::telegram(u));
     match brought {
+        // As the old engine: only what the paired human sends is fetched.
+        Some(brought)
+            if m["from"]["id"].as_i64().map(|id| id.to_string()) != Some(config.human.clone()) =>
+        {
+            let why = "only what this conversation's human sends is".into();
+            let (message, told) = media::finish(incoming, &brought, media::Got::Nothing(why));
+            Item::Read(Box::new(message), told)
+        }
         Some(brought) => Item::Media(Box::new(incoming), brought),
         None => Item::Original(Box::new(incoming)),
     }
