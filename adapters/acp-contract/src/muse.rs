@@ -14,13 +14,13 @@
 //! then, so while another asker has any, the text of a prompt is kept and not
 //! taken for its answer (the rule of Antigravity, #1629).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use daimon_adapter_kit::journal::safe;
 use daimon_adapter_kit::{
-    Backend, End, Journal, Kit, Msg, Native, Offer, OpenReq, Proc, SteerAnswer, Transport,
+    Backend, End, Kit, Msg, Native, Offer, OpenReq, Proc, SteerAnswer, Transport,
 };
 use daimon_core::contract::{
     AdapterEvent, Capabilities, ControllerOp, ControllerReply, GoalView, InterruptSupport, Request,
@@ -56,15 +56,13 @@ const MAX_PAGES: usize = 200;
 #[derive(Default)]
 pub(crate) struct Muse {
     proc: Option<Proc>,
-    /// The session Muse runs, its durable log and its last user message.
+    /// The session Muse runs, its durable log and whether it has a user message.
     session: String,
     /// Whether no prompt was sent to it, and the session it goes on from.
     unused: bool,
     before: Option<String>,
-    /// A session without a turn that this one took the place of.
-    replaced: Option<String>,
     log: PathBuf,
-    last_user: Option<String>,
+    used: bool,
     /// The id the core knows, and the file that says which session is in use
     /// for it.
     named: String,
@@ -275,7 +273,6 @@ impl Muse {
         let mut opened = Self::open_session(kit, &mut p, cwd, session.as_deref(), timeout);
         if self.unused && opened.as_ref().is_err_and(|e| e.contains(NOT_FOUND)) {
             // Muse removes a session that never had a turn.
-            self.replaced = session;
             session = self.before.take();
             if session.is_some() {
                 (self.unused, self.seed) = (false, None);
@@ -482,22 +479,22 @@ impl Muse {
         Ok(false)
     }
 
-    /// Reads the session's last user message; an empty session has none.
-    fn read_last_user(&mut self, kit: &mut Kit) -> Result<(), String> {
-        let mut last = None;
+    /// Reads whether the session has a user message.
+    fn read_used(&mut self, kit: &mut Kit) -> Result<(), String> {
+        let mut used = false;
         self.events(kit, |e| {
-            last = user_message(e).map(|(id, _)| id);
-            last.is_none()
+            used = e["method"] == "item/completed" && e["params"]["item"]["kind"] == "userMessage";
+            !used
         })?;
-        self.last_user = last;
+        self.used = used;
         Ok(())
     }
 
     fn resume(&mut self, kit: &mut Kit, id: &str) -> Result<(), String> {
         let ws = self.workspace.clone();
         self.launch(kit, &ws, Some(id), START)?;
-        self.read_last_user(kit)?;
-        if self.last_user.is_some() || self.before.is_none() {
+        self.read_used(kit)?;
+        if self.used || self.before.is_none() {
             return Ok(());
         }
         // Muse did find the session, but its first prompt, with the account of
@@ -508,7 +505,7 @@ impl Muse {
             (self.unused, self.before) = (unused, before);
             return Err(e);
         }
-        self.read_last_user(kit)
+        self.read_used(kit)
     }
 
     /// Asks Muse whether anything is left of the work it had in the background.
@@ -623,7 +620,7 @@ impl Muse {
             return Err(format!("lean resume: {e}"));
         }
         eprintln!("lean resume: {old} is history, {} goes on", self.session);
-        self.last_user = None;
+        self.used = false;
         self.seed = Some(seed);
         Ok(())
     }
@@ -704,9 +701,7 @@ impl Muse {
         let id = item["itemId"].as_str().unwrap_or_default();
         let over = method == "item/completed";
         if item["kind"] == "userMessage" {
-            if over {
-                self.last_user = Some(id.to_string());
-            }
+            self.used |= over;
             return;
         }
         if is_tool(item) {
@@ -907,14 +902,6 @@ impl Muse {
     }
 }
 
-/// The id and the text of a user message.
-fn user_message(event: &Value) -> Option<(String, String)> {
-    let item = &event["params"]["item"];
-    let user = event["method"] == "item/completed" && item["kind"] == "userMessage";
-    let text = item["text"].as_str().unwrap_or_default();
-    user.then(|| Some((item["itemId"].as_str()?.into(), text.into())))?
-}
-
 fn save_image(path: &Path, data: &Value) -> std::io::Result<()> {
     use base64::Engine as _;
     use std::io::Write as _;
@@ -1015,7 +1002,7 @@ impl Backend for Muse {
     fn attach(&mut self, kit: &mut Kit, inputs: &[TurnInput]) -> Result<(), String> {
         let command = inputs.iter().any(|i| i.text.starts_with('/'));
         if let Some(most) = lean::threshold(&kit.args)?
-            && self.last_user.is_some()
+            && self.used
             && !command
             && log::prompt_tokens(&self.log) >= most
             && self.at_rest(kit)
@@ -1063,16 +1050,7 @@ impl Backend for Muse {
         }
     }
 
-    fn answers_steers(&self) -> bool {
-        true
-    }
-
-    fn steer_attempt(
-        &mut self,
-        _kit: &mut Kit,
-        attempt: &AttemptId,
-        text: &str,
-    ) -> Result<(), String> {
+    fn steer(&mut self, _kit: &mut Kit, attempt: &AttemptId, text: &str) -> Result<(), String> {
         let ours = self.ours.as_mut().ok_or("the native turn already ended")?;
         if !ours.started {
             ours.held.push((attempt.clone(), text.to_string()));
@@ -1192,60 +1170,6 @@ impl Backend for Muse {
         let there = self.made();
         self.left.extend(there);
         Ok(())
-    }
-
-    /// The anchor is the last user message itself, or the empty session.
-    fn anchor_id(&mut self, _kit: &mut Kit) -> Option<String> {
-        self.last_user
-            .clone()
-            .or_else(|| Some(self.session.clone()))
-    }
-
-    fn anchors_by_reference(&self) -> bool {
-        true
-    }
-
-    fn history_with_anchors(
-        &mut self,
-        kit: &mut Kit,
-        _journal: &Journal,
-        refs: &[String],
-    ) -> (Vec<(u64, String)>, Vec<Option<u64>>) {
-        let mut missing: Vec<&String> = refs.iter().collect();
-        let mut found = Vec::new();
-        let whole = !missing.is_empty()
-            && self
-                .events(kit, |e| {
-                    if let Some((id, text)) = user_message(e) {
-                        missing.retain(|r| **r != id);
-                        found.push((id, text));
-                    }
-                    !missing.is_empty()
-                })
-                .unwrap_or_else(|e| {
-                    eprintln!("history: {e}");
-                    found.clear();
-                    false
-                });
-        found.reverse();
-        let mut known: BTreeMap<&str, u64> = (1..)
-            .zip(&found)
-            .map(|(n, (id, _))| (id.as_str(), n))
-            .collect();
-        if whole {
-            known.insert(&self.session, 0);
-            if let Some(empty) = &self.replaced {
-                known.insert(empty, found.len() as u64);
-            }
-        }
-        let placed = refs
-            .iter()
-            .map(|r| known.get(r.as_str()).copied())
-            .collect();
-        let history = (0..)
-            .zip(found.iter().map(|(_, text)| text.clone()))
-            .collect();
-        (history, placed)
     }
 
     fn shutdown(&mut self, _kit: &mut Kit) {

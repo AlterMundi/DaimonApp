@@ -22,9 +22,9 @@ from routes import ROUTES, adapter_args, program
 
 
 class Worker:
-    def __init__(self, target, route, options=(), workspace='ws', native=None, root=None, env=(), extra=()):
+    def __init__(self, target, route, options=(), workspace='ws', native=None, root=None, env=(), extra=(), recovering=()):
         self.root = root or pathlib.Path(tempfile.mkdtemp(prefix='claude-checks-'))
-        self.state = self.root / 'state'
+        self.state, self.route = self.root / 'state', route
         ws = self.ws = self.root / workspace
         ws.mkdir(exist_ok=True)
         args = [a.replace('{state_dir}', str(self.state)) for a in adapter_args(route)]
@@ -40,7 +40,7 @@ class Worker:
         self.seen, self.q = [], queue.Queue()
         threading.Thread(target=self.read, daemon=True).start()
         self.send({'op': 'open', 'session': 's~1', 'conversation': 'c', 'workspace': str(ws), 'identity': 'k@body',
-                   'native_session': native, 'seed': None, 'config': {'routes': [], 'placeholders': []}, 'recovering': []})
+                   'native_session': native, 'seed': None, 'config': {'routes': [], 'placeholders': []}, 'recovering': list(recovering)})
 
     def read(self):
         for line in self.p.stdout:
@@ -67,6 +67,9 @@ class Worker:
         ev = self.wait('opened', 30)
         assert ev, f'did not open: {self.seen}'
         return ev['native_session']
+
+    def transcript(self):
+        return [json.loads(x) for p in self.state.glob('projects/*/*.jsonl') for x in p.read_text().splitlines()]
 
     def history(self):
         # Without the rule the kit adds for the model (#1687).
@@ -227,8 +230,7 @@ def stop_queued(w):
     assert texts(w.run('t2', 'Next')), 'the session does not serve after the Stop'
     ran = [h for h in w.history() if 'queued correction' in h]
     assert keeps or not ran, f'it ran after the Stop: {w.history()}'
-    entries = [json.loads(x) for p in w.state.glob('projects/*/*.jsonl') for x in p.read_text().splitlines()]
-    said = [str(e['message']['content']) for e in entries if e['type'] == 'assistant']
+    said = [str(e['message']['content']) for e in w.transcript() if e['type'] == 'assistant']
     assert len(said) == 1 and 'Next' in said[0], said
     acks = [(e['attempt'], e['ack']) for e in w.seen if e.get('event') == 'steered']
     assert acks == ([] if keeps else [('a-s', 'declined')]), acks
@@ -267,6 +269,28 @@ def received_twin(w):
     assert w.wait('outcome', 10, turn='t1'), w.seen
     acks = [(e['attempt'], e['ack']) for e in w.seen if e.get('event') == 'steered']
     assert acks == [('a-twin', 'incorporated')], acks
+
+
+def lost_answer(w):
+    """Claude took a steer in and its worker died before the replay: Claude's
+    transcript holds it as an attachment, and the next worker says only that
+    it was given."""
+    native = w.opened()
+    w.send(*turn('t1', 'Work [fixture:hold,steer_silent]'))
+    assert w.wait('accepted', 10)
+    w.send(steer('t1', 'a-s', 'a correction'))
+    taken = lambda: [e['attachment'] for e in w.transcript() if e['type'] == 'attachment']
+    until('not taken in', taken)
+    assert taken()[0]['type'] == 'queued_command' and 'a correction' in taken()[0]['prompt'][0]['text'], taken()
+    assert not [e for e in w.transcript() if e['type'] == 'user' and 'a correction' in str(e)]
+    w.close()
+    again = Worker(sys.argv[1], w.route, native=native, root=w.root, recovering=['t1'])
+    try:
+        told = again.wait('opened', 30)['recovered'][0]
+        assert told['attempts'] == [['a-t1', 'incorporated']] and told['given'] == ['a-t1', 'a-s'], told
+        assert told['outcome']['result'] == 'completed', told
+    finally:
+        again.close()
 
 
 def steer_runs_next(w):
@@ -479,6 +503,7 @@ CHECKS = [
     ('2 a lost steer equal to its prompt stays unconfirmed', lost_twin, BOTH, {}),
     ('2 of two equal steers the received one is confirmed', twins, BOTH, {}),
     ('2 a received steer equal to its prompt is confirmed once', received_twin, BOTH, {}),
+    ('2 a steer taken in whose replay is lost is not confirmed', lost_answer, BOTH, {}),
     ('2 a steer that runs next ends with the turn', steer_runs_next, BOTH, {}),
     ('3 a subagent neither speaks nor ends the turn', nested, BOTH, {}),
     ('3 the answer in the result only, once', result_only, BOTH, {}),

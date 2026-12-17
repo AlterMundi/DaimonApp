@@ -25,8 +25,8 @@ use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
 
 use daimon_adapter_kit::{
-    Backend, CONTROLLER, End, Journal, Kit, Native, Offer, OpenReq, Picture, Proc, SteerAnswer,
-    Transport, bridge,
+    Backend, CONTROLLER, End, Kit, Native, Offer, OpenReq, Picture, Proc, SteerAnswer, Transport,
+    bridge,
 };
 use daimon_core::contract::{Capabilities, ControllerOp, GoalView, InterruptSupport, NativeGoal};
 use daimon_core::ids::{AttemptId, ConversationId};
@@ -62,7 +62,6 @@ struct Codex {
     resting: bool,
     idle: u64,
     mirrored: Option<String>,
-    user_items: Option<u64>,
     /// Codex confirmed the goal state last asked for.
     synced: bool,
     /// The core goal revision last mirrored (asked of Codex).
@@ -90,7 +89,7 @@ struct OpenParams {
 }
 
 enum Pending {
-    Start(String),
+    Start,
     /// A steer of the running turn (`expectedTurnId`: never of another).
     Steer(AttemptId),
     /// A native goal change (paused mirror or clear) awaiting its answer,
@@ -99,18 +98,6 @@ enum Pending {
         thread: String,
         revision: u64,
     },
-}
-
-fn user_text(item: &Value) -> String {
-    item["content"]
-        .as_array()
-        .map(|c| {
-            c.iter()
-                .filter_map(|x| x["text"].as_str())
-                .collect::<Vec<_>>()
-                .join("")
-        })
-        .unwrap_or_default()
 }
 
 /// Tools a hook cannot hold where Codex starts them unasked (a web search
@@ -192,29 +179,6 @@ impl Codex {
             started: true,
             fresh: None,
         }
-    }
-
-    /// The thread's user messages in order (their index is the position).
-    fn user_messages(&mut self, kit: &mut Kit) -> Option<Vec<(u64, String)>> {
-        let mut p = self.proc.take()?;
-        let r = kit.rpc(
-            &mut p,
-            "thread/read",
-            &json!({ "threadId": self.thread, "includeTurns": true }),
-            START,
-        );
-        self.proc = Some(p);
-        let r = r.ok()?;
-        let turns = r["thread"]["turns"].as_array()?.clone();
-        Some(
-            turns
-                .iter()
-                .flat_map(|turn| turn["items"].as_array().cloned().unwrap_or_default())
-                .filter(|i| i["type"] == "userMessage")
-                .enumerate()
-                .map(|(n, i)| (n as u64, user_text(&i)))
-                .collect(),
-        )
     }
 
     /// Asks Codex to hold the mirrored goal paused; in effect only once its
@@ -471,10 +435,7 @@ impl Backend for Codex {
             self.thread.clone_from(thread);
             self.resume_when_free(kit, req, &req.workspace)
                 .map_err(|e| format!("thread/resume: {e}"))?;
-            // Unknown (not zero) when the thread cannot be read now.
-            self.user_items = self.user_messages(kit).map(|m| m.len() as u64);
         } else {
-            self.user_items = Some(0);
             let (params, offer) = self
                 .thread_params(kit, req, &req.workspace, START)
                 .map_err(|e| format!("thread/start: {e}"))?;
@@ -526,25 +487,12 @@ impl Backend for Codex {
         if let Some(m) = kit.args.option("model") {
             params["model"] = json!(m);
         }
-        let sent = self.send(
-            "turn/start",
-            &params,
-            Some(Pending::Start(text.to_string())),
-        );
+        let sent = self.send("turn/start", &params, Some(Pending::Start));
         self.start_id = format!("a{}", self.seq);
         sent
     }
 
-    fn answers_steers(&self) -> bool {
-        true
-    }
-
-    fn steer_attempt(
-        &mut self,
-        _kit: &mut Kit,
-        attempt: &AttemptId,
-        text: &str,
-    ) -> Result<(), String> {
+    fn steer(&mut self, _kit: &mut Kit, attempt: &AttemptId, text: &str) -> Result<(), String> {
         if self.turn.is_none() && !self.starting {
             return Err("the native turn already ended".into());
         }
@@ -580,12 +528,12 @@ impl Backend for Codex {
             let id = v["id"].as_str().unwrap_or_default();
             match self.pending.remove(id) {
                 // An earlier turn's start, answered late.
-                Some(Pending::Start(_)) if id != self.start_id => {}
-                Some(Pending::Start(text)) => {
+                Some(Pending::Start) if id != self.start_id => {}
+                Some(Pending::Start) => {
                     if v.get("error").is_some() {
                         let e = v["error"].to_string().to_lowercase();
                         self.starting = false;
-                        out.push(Native::Prompted(text));
+                        out.push(Native::Echoed);
                         out.push(Native::Ended(if e.contains("limit") {
                             End::Quota {
                                 reset: None,
@@ -705,9 +653,11 @@ impl Backend for Codex {
             "item/completed" => {
                 let item = &p["item"];
                 match item["type"].as_str().unwrap_or_default() {
+                    // The first of a turn is its prompt; a steer's says nothing
+                    // that the answer to it did not.
                     "userMessage" => {
-                        self.user_items = self.user_items.map(|n| n + 1);
-                        out.push(Native::Prompted(user_text(item)));
+                        let ours = self.turn.is_some() && p["turnId"] == json!(self.turn);
+                        out.extend(ours.then_some(Native::Echoed));
                     }
                     "agentMessage" => {
                         self.draft.clear();
@@ -886,14 +836,6 @@ impl Backend for Codex {
             }
             Err(e) => Err(e.to_string()),
         }
-    }
-
-    fn history(&mut self, kit: &mut Kit, _journal: &Journal) -> Vec<(u64, String)> {
-        self.user_messages(kit).unwrap_or_default()
-    }
-
-    fn anchor(&mut self, _kit: &mut Kit) -> Option<u64> {
-        self.user_items
     }
 
     fn shutdown(&mut self, _kit: &mut Kit) {

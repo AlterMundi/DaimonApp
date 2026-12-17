@@ -19,8 +19,8 @@ K5  A steer that reaches Codex after its turn ended is declined and the turn
     first is answered (J4 codex -> claude lost the outcome this way).
 K6  Codex took one of two identical corrections (it answers and echoes that
     one, in either order) and refused the other: one is incorporated, the
-    other declined. After a restart, one native entry does not confirm a
-    correction identical to the turn's own prompt either.
+    other declined. After a restart, a correction identical to the turn's own
+    prompt that had no answer is not confirmed.
 K7  Codex accepts a steer after it reported the turn's end: that end is the
     turn's outcome, once, whatever the order of the answers and of the idle
     status, and the goal is asked about after it.
@@ -3250,7 +3250,7 @@ def main():
                      ('K4 a long answer is whole and one stopped early says so', k4),
                      ('K5 a steer after the native end is declined and the outcome is kept', k5),
                      ('K6 one of two identical corrections reached Codex: only that one is credited', k6),
-                     ('K6 after a restart one native entry does not confirm the prompt and its twin', k6_restart),
+                     ('K6 after a restart a correction without an answer is not confirmed by its twin', k6_restart),
                      ('K7 a steer accepted after the native end keeps the one outcome', k7),
                      ('K8 a late answer to an earlier start leaves the next turn alone', k8),
                      ('K9 the owner\'s MCP servers reach Codex, the rest are left out', k9),

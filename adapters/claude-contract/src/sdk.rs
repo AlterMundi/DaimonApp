@@ -40,7 +40,7 @@ pub struct Sdk {
     /// What the MCP servers of each start are made from: the controller's
     /// command line and the conversation.
     mcp: Option<(Vec<String>, ConversationId)>,
-    pub transcript: Option<String>,
+    transcript: Option<String>,
     draft: String,
     limited: bool,
     limit_reset: Option<u64>,
