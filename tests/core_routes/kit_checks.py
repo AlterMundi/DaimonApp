@@ -158,6 +158,9 @@ K65 Claude is shown the pictures of a message, also of one steered into a turn:
     another type, and every one in a console by its path (#1554).
 K66 Codex is shown them as its own local images, in a turn and in a steer; one
     of another type by its path (#1554).
+K67 A package written down before a prompt, because the ledger could not be read
+    when its turn ended or because nothing ran then, never goes to the next
+    asker: it is told with its place. A long ledger is read whole.
 
 usage: kit_checks.py TARGET_DIR
 """
@@ -2339,6 +2342,39 @@ def k66():
     shown('codex', local)
 
 
+def k67():
+    with Muse() as a:
+        a.open()
+        ledger = a.ws / '.muse-3d-jobs.jsonl'
+
+        def told(job):
+            return sum(f'/generated_models/{job}/' in t and 'is ready' in t for _, t in a.late())
+
+        a.submit('t1', 'A chair [fixture:slow=1500,model=chair]')
+        end = time.time() + 10
+        while not ledger.exists() and time.time() < end:
+            time.sleep(0.02)
+        time.sleep(0.2)  # its lines are whole
+        ledger.chmod(0)
+        assert 'files' not in a.outcome('t1')
+        ledger.chmod(0o600)
+        got = a.run('t2', 'Good morning', author='human:2')
+        assert 'files' not in got and told('chair') == 4, (got, a.late())
+
+        idle = ledger.read_text().replace('chair', 'idle')
+        with ledger.open('a') as f:
+            f.write(idle)
+        got = a.run('t3', 'Good evening', author='human:2')
+        assert 'files' not in got and told('idle') == 4, (got, a.late())
+
+        with ledger.open('a') as f:
+            f.write('{"schema": "other"}\n' * 120_000)  # over 2 MiB
+            f.write(idle.replace('idle', 'last'))
+        got = a.run('t4', 'A table [fixture:model=table]', author='human:2')
+        assert [f['name'] for f in got['files']] == [n for n, _, _ in package('table')], got
+        assert told('last') == 4 and len(a.late()) == 12, a.late()
+
+
 def main():
     only, failed = os.environ.get('KIT_CHECK', ''), []
     for name, fn in [('K1 a second worker waits for the owner before taking its hooks', k1),
@@ -2408,7 +2444,8 @@ def main():
                      ('K63 a harness gets of a message only what it declares', k63),
                      ('K64 Claude gets where the sound of a message is', k64),
                      ('K65 Claude is shown the pictures of a message', k65),
-                     ('K66 Codex is shown the pictures of a message', k66)]:
+                     ('K66 Codex is shown the pictures of a message', k66),
+                     ('K67 a Muse package of before a prompt is not for who asks next', k67)]:
         if not name.startswith(only):
             continue
         try:

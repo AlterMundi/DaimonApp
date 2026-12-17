@@ -292,9 +292,11 @@ def owed_reason(sid, live, human, retried=False, silent=False):
     reason = (f"{GUARD_PREFIX} {who[0].upper() + who[1:]} wrote [Gateway original {sid}] while you worked and "
               f"has no visible answer yet: {how}, then call the tool again. Thinking is not visible.")
     if silent:
-        return (reason + " Your refused message held no visible text. Write the answer as text: in the same message "
-                "as the tool call, or in a message with no tool call; ending the turn there is "
-                "fine (Stop is never held, and an active goal continues the work).")
+        # Claude Code 2.1.346 sometimes loses the text of a message that also
+        # calls a tool (#1662), so the same form could be refused for ever.
+        return (reason + " No visible text of your refused message was recorded; this harness can lose text written "
+                "beside a tool call. Write the answer in a message with no tool call, and end the turn there: "
+                "Stop is never held, and an active goal continues the work.")
     if retried:
         # The refused message is recorded now and held no answer that counts:
         # repeating the same call would only be refused again.

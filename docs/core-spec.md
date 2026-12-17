@@ -675,17 +675,21 @@ says why. A notice about an original is for that original's audience only. Any b
 asked, each `{path, name, media_type, bytes, digest, audience?}`. The core
 reads each before it commits the outcome, only below the conversation's
 workspace or the session's output directory, one name at a time and through no
-link, and only if it has the declared size and digest; it keeps the bytes in its
+link, not even where those directories are, and only if it has the declared size
+and digest; it keeps the bytes in its
 own store, in the outcome's commit, so nothing that happens to the workspace
-later matters. An `audience` limits a file as it limits a part; without one it
+later matters. What it took and refused of each declaration is written in that
+same commit and stands for every destination, also a late one. An `audience` limits a file as it limits a part; without one it
 is for the turn's one audience. Each destination gets a file once per turn and
 digest, as a delivery of its own after the text, whose identity is written in
 that same commit: a repeated or recovered outcome makes no second one. A file is
 at most 50 MB, a turn sends at most 10 files and 100 MB, and what is refused is
-told in one notice with the reason. Another conversation or session gets the
+told in one notice with the reason; a message that only had refused files for an
+answer stays open. Another conversation or session gets the
 names only. A delivery nobody confirmed stays `uncertain`, is told once and is
 sent again only by a person's decision; the bytes go when the last delivery that
-needs them is published or dismissed, and they are not part of a handover.
+needs them is published or dismissed and no steer waits to know whether it was
+of that turn, and they are not part of a handover.
 *Delivery*: one per destination and per published part, with its own receipt;
 a partially published answer is a delivery state (that delivery stays uncertain), not a result, and it never
 stops the conversation from admitting originals or the human from stopping

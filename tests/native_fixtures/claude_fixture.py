@@ -204,9 +204,13 @@ class Harness:
             self.tool('long', started=True)
         if d.get('background'):
             self.background(d)
+        gone = False
         while (hold and time.monotonic() < ends) or time.monotonic() - start < delay:
             ev = self.get(0.02)
             if ev is None:
+                continue
+            if ev == 'EOF' and d.get('deaf'):
+                gone = True  # it does not see its worker go, and works on
                 continue
             if ev == 'EOF':
                 self.complete(text, d, consulted, steered, hook, earlier, continuation, final=True)
@@ -229,7 +233,10 @@ class Harness:
             self.deferred.append(ev)
         if d.get('long_tool'):
             self.tool('long', started=False)
-        return self.complete(text, d, consulted, steered, hook, earlier, continuation)
+        done = self.complete(text, d, consulted, steered, hook, earlier, continuation, final=gone)
+        if gone:
+            sys.exit(0)
+        return done
 
     def work(self):
         pass
