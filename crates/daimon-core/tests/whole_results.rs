@@ -217,7 +217,7 @@ fn an_early_stop_without_text_leaves_a_human_original_open_with_its_reason() {
         assert!(o.receipts.publication.is_none());
         let told = notices(&s);
         assert_eq!(told.len(), 1, "{told:?}");
-        assert!(told[0].text.contains("(refusal)") && told[0].text.contains("stays open"));
+        assert!(told[0].text.contains("(refusal)") && told[0].text.contains("has no answer"));
         assert!(!told[0].text.contains("continue"), "{}", told[0].text);
     }
 }

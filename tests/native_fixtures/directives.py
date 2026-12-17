@@ -38,6 +38,8 @@ KEYS = {'steer_late', 'steer_order', 'start_reply_late', 'reply', 'slow', 'hold'
         'work_first', 'tool_ms', 'work_after',
         # #1665: a hook of a tool ends Claude's turn (`continue: false`).
         'hook_stop',
+        # The model asks for the goal after this many ms and waits for the reply.
+        'ask_late',
         # #1629, Antigravity's face: `asks` asks permission for these MCP
         # tools (SERVER/TOOL+SERVER/TOOL) in every shape it has for one;
         # `refuse` refuses the prompt once with this message; with
