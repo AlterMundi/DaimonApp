@@ -145,6 +145,9 @@ pub struct TurnInput {
     /// equal names, equal readers. Absent: not known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub place: Option<String>,
+    /// Where a person wrote it (1.10, #1611). Absent: no person did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub surface: Option<crate::model::Surface>,
     /// Input kind.
     pub kind: InputKind,
     /// Text.

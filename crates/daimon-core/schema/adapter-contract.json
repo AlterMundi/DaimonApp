@@ -1873,6 +1873,31 @@
         }
       ]
     },
+    "Surface": {
+      "description": "Where an original came from and where its answer goes.",
+      "oneOf": [
+        {
+          "const": "telegram",
+          "description": "A Telegram chat or topic.",
+          "type": "string"
+        },
+        {
+          "const": "web",
+          "description": "The web client (DaimonApp).",
+          "type": "string"
+        },
+        {
+          "const": "matrix",
+          "description": "A Matrix (Tribe) conversation.",
+          "type": "string"
+        },
+        {
+          "const": "internal",
+          "description": "Inside the core: module returns and consultations between conversations.",
+          "type": "string"
+        }
+      ]
+    },
     "Timestamp": {
       "description": "Milliseconds since the Unix epoch.",
       "format": "uint64",
@@ -1961,6 +1986,17 @@
             "string",
             "null"
           ]
+        },
+        "surface": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Surface"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Where a person wrote it (1.10, #1611). Absent: no person did."
         },
         "text": {
           "description": "Text.",

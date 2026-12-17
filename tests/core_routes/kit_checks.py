@@ -170,6 +170,9 @@ K67 A package goes to the turn whose tool gave its job, and to no other, whateve
     becomes of the ledger and whoever asks next: two people's jobs at once, one
     fetched in a later turn, a ledger emptied, replaced or put back. Any other is
     told once with its place, also after a worker died.
+K69 A model family is the model of the registry at each start of a turn, also in
+    a session that is open; one that the registry does not have is refused, and
+    nothing is submitted (#1613).
 K70 If the power goes once the harness has a prompt or a steer, the journal that
     the disk still has says that it may have been given.
 K77 A worker dies after its journal says that the prompt may have been given,
@@ -189,6 +192,7 @@ K76 The owner's list is read again at each native start: a server or a tool
 K68 An owner whose record cannot be read is not taken for nobody: the session
     does not open and the record stays, until a boot has ended what it named. A
     harness that cannot be written down gets no work (#1635).
+K80 Claude has none of the tools that publish on claude.ai (#1616).
 
 usage: kit_checks.py TARGET_DIR
 """
@@ -2046,7 +2050,7 @@ def k48():
     done when that turn is over, or the process is."""
     def waiting(a, how):
         a.open()
-        a.run('t1', f'Again [fixture:background=200,wake_slow=6000,wake_stop={how},wake_text=TOO_LATE]')
+        a.run('t1', f'Again [fixture:background=200,wake_slow=20000,wake_stop={how},wake_text=TOO_LATE]')
         time.sleep(0.5)
         a.submit('t2', 'Never mind')
         time.sleep(0.3)
@@ -2946,6 +2950,77 @@ def k67():
         assert told(a) == ['chair'] * 4, a.late()
 
 
+def k69():
+    def registry(path, **families):
+        text = 'schema = "daimon.model-registry/v1"\n'
+        for family, model in families.items():
+            text += f'[families."{family.replace("_", ":")}"]\nmodel = "{model}"\n'
+        path.write_text(text)
+
+    for route, family, models in (('claude-sdk', 'openai_kit', ('one', 'two')),
+                                  ('codex', 'openai_kit', ('one', 'two')),
+                                  ('acp-antigravity', 'google_kit', ('gemini-4-neon', 'gemini-4-carbon'))):
+        root = pathlib.Path(tempfile.mkdtemp(prefix='kit-k69-'))
+        state, ws, host = root / 'state', root / 'ws', root / 'registry.toml'
+        ws.mkdir()
+
+        def record():
+            return json.loads(next(state.glob('native-*.json')).read_text())
+
+        def used():
+            if route == 'codex':
+                return record()['models'][-1]
+            if route.startswith('claude'):
+                argv = json.loads((state / 'claude-argv.json').read_text())
+                return argv[argv.index('--model') + 1]
+            return record()['prompts'][-1]['config']['model']
+
+        registry(host, **{family: models[0]})
+        options = ['--option', f'model={family.replace("_", ":")}', '--option', f'model-registry={host}']
+        w = Worker(route, str(state), 'h', options)
+        try:
+            w.send(open_req(str(ws)))
+            assert w.wait('opened', 30), f'{route}: not opened'
+            runs(w, 't1')
+            assert used() == models[0], f'{route}: {used()}'
+            registry(host, **{family: models[1]})
+            runs(w, 't2')
+            assert used() == models[1], f'{route}: {used()}'
+            host.unlink()
+            for request in turn('t3', 'To whom?')[:1]:
+                w.send(request)
+            got = w.wait('outcome', 10)
+            assert got and got['result']['result'] == 'refused_before_work', f'{route}: {got}'
+            assert len(record()['history']) == 2, f'{route}: it was submitted'
+            w.close()
+            w = Worker(route, str(state), 'h', options)
+            w.send(open_req(str(ws)))
+            got = w.wait('open_failed', 30)
+            assert got and family.replace('_', ':') in got['reason'], f'{route}: {got}'
+        finally:
+            w.close()
+            subprocess.run(['pkill', '-f', str(root)], check=False)
+            shutil.rmtree(root, ignore_errors=True)
+
+
+def k80():
+    for route in ('claude-sdk', 'claude-agent-sdk'):
+        root = pathlib.Path(tempfile.mkdtemp(prefix='kit-k80-'))
+        state, ws = root / 'state', root / 'ws'
+        ws.mkdir()
+        w = Worker(route, str(state), route)
+        try:
+            w.send(open_req(str(ws)))
+            assert w.wait('opened', 30), f'{route}: not opened'
+            runs(w, 't1')
+            argv = ' '.join(json.loads((state / 'claude-argv.json').read_text())).replace('=', ' ')
+            assert '--disallowedTools Artifact,ArtifactData,ArtifactComments,ArtifactCheck' in argv, f'{route}: {argv}'
+        finally:
+            w.close()
+            subprocess.run(['pkill', '-f', str(root)], check=False)
+            shutil.rmtree(root, ignore_errors=True)
+
+
 def k68_unknown():
     """A record that cannot be read does not say that nobody is there."""
     def as_is(record):  # without the time of reading
@@ -3067,6 +3142,7 @@ def main():
                      ('K67 a Muse package goes to the turn whose tool gave it', k67),
                      ('K68 a record that cannot be read gives no session away', k68_unknown),
                      ('K68 a harness that cannot be written down gets no work', k68_unwritten),
+                     ("K69 a model family is the registry's model at each turn", k69),
                      ('K70 what may have been given is on the disk before it is given', k70),
                      ('K77 what may have been given is no proof of a native session', k77),
                      ('K78 nothing a dead worker left runs when the next one opens', k78),
@@ -3075,7 +3151,8 @@ def main():
                      ("K73 the owner's MCP servers go with Claude to another seat", k73),
                      ("K74 Claude loads the owner's plugins and not the seat's", k74),
                      ("K75 the entry reports the owner's plugins", k75),
-                     ("K76 the owner's list is the one of now at each native start", k76)]:
+                     ("K76 the owner's list is the one of now at each native start", k76),
+                     ('K80 Claude cannot publish on claude.ai', k80)]:
         if not name.startswith(only):
             continue
         try:

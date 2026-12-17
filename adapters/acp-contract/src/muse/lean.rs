@@ -136,7 +136,8 @@ fn plain(prompt: &str) -> String {
     } else {
         text
     };
-    text.replace(render::WORDS_FIRST, "").trim().to_string()
+    let text = text.replace(render::WORDS_FIRST, "");
+    text.replace(render::FRAMING, "").trim().to_string()
 }
 
 fn clip(text: &str, limit: usize) -> String {

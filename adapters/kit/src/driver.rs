@@ -249,7 +249,8 @@ pub trait Backend {
     }
     /// Opens or resumes the native session; returns its id.
     fn open(&mut self, kit: &mut Kit, req: &OpenReq) -> Result<String, String>;
-    /// Restarts a native process that went away.
+    /// Before a turn: restarts a native process that went away, or one that
+    /// runs another model than the option `model` names now.
     fn revive(&mut self, kit: &mut Kit) -> Result<(), String>;
     /// Why the last [`Backend::revive`] failed: the turn is refused for it,
     /// until then (milliseconds since the epoch) where that is known.
@@ -399,9 +400,23 @@ pub struct Kit {
     pub version: String,
     /// The latest turn answers a person.
     pub from_person: bool,
+    /// The model of the configuration: one, or a family of them.
+    wanted_model: Option<String>,
 }
 
 impl Kit {
+    /// The option `model` is what the registry says now; an error where it has
+    /// no such family: nothing is sent to a model nobody chose.
+    fn choose_model(&mut self) -> Result<(), String> {
+        let Some(wanted) = &self.wanted_model else {
+            return Ok(());
+        };
+        let model = crate::models::resolve(self.args.option("model-registry"), wanted)?;
+        self.args.options.retain(|(k, _)| k != "model");
+        self.args.options.push(("model".into(), model));
+        Ok(())
+    }
+
     /// A sender for helper threads and native readers.
     pub fn sender(&self) -> Sender<Msg> {
         self.tx.clone()
@@ -791,6 +806,7 @@ fn run<B: Backend>(b: B, args: Args) -> i32 {
     let _ = std::fs::create_dir_all(&args.state_dir);
     let (tx, rx) = mpsc::channel();
     let mut kit = Kit {
+        wanted_model: args.option("model").map(String::from),
         args,
         tx: tx.clone(),
         rx,
@@ -1381,7 +1397,8 @@ impl<B: Backend> Driver<B> {
         self.output_root = outputs.and_then(|dir| Root::made(dir).ok());
         self.config = config;
         req.identity = self.standing();
-        let native = match self.b.open(&mut self.kit, &req) {
+        let model = self.kit.choose_model();
+        let native = match model.and_then(|()| self.b.open(&mut self.kit, &req)) {
             Ok(n) => n,
             Err(reason) => {
                 self.open_failed(reason);
@@ -1602,6 +1619,7 @@ impl<B: Backend> Driver<B> {
     /// that it took a turn, and so has read that: twice is harmless.
     fn ready(&mut self, inputs: &mut [TurnInput]) -> Result<String, String> {
         let pictures = self.name_files(inputs)?;
+        self.kit.choose_model()?;
         self.b.revive(&mut self.kit)?;
         self.b.attach(&mut self.kit, inputs)?;
         let owed = !self.journal.taken();

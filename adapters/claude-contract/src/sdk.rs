@@ -316,7 +316,21 @@ impl Sdk {
 
     pub fn revive(&mut self, kit: &mut Kit) -> Result<(), String> {
         self.sit(kit)?;
+        self.follow_model(kit);
         self.revive_here(kit)
+    }
+
+    /// Claude starts again on the same session for a newer model, once it does
+    /// nothing that would end with it.
+    fn follow_model(&mut self, kit: &Kit) {
+        let model = self.args.iter().position(|a| a == "--model");
+        if (self.proc.is_none() || !(self.background || self.working))
+            && let Some(given) = model.and_then(|at| self.args.get_mut(at + 1))
+            && let Some(now) = kit.args.option("model").filter(|now| *given != **now)
+        {
+            *given = now.into();
+            self.proc = None;
+        }
     }
 
     fn revive_here(&mut self, kit: &mut Kit) -> Result<(), String> {

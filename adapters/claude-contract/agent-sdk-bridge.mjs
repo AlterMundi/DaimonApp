@@ -75,6 +75,7 @@ export function parse(argv) {
       case '--session-id': o.sessionId = value(); break;
       case '--resume': o.resume = value(); break;
       case '--mcp-config': o.mcpConfig = value(); break;
+      case '--disallowedTools': o.disallowedTools = value().split(','); break;
       case '--allowedTools': o.allowedTools = value().split(','); break;
       case '--plugin-dir': (o.plugins ??= []).push({ type: 'local', path: value() }); break;
       case '--permission-mode': o.permissionMode = value(); break;
@@ -112,6 +113,7 @@ export function sdkOptions(o, { hooks, cwd, env, spawnClaude }) {
     // On Claude's command line, as in the `sdk` profile's configuration file:
     // it holds no secret (only the helper's command, placeholders and paths).
     mcpServersDelivery: 'argv',
+    ...(o.disallowedTools ? { disallowedTools: o.disallowedTools } : {}),
     ...(o.allowedTools ? { allowedTools: o.allowedTools } : {}),
     ...(o.permissionMode ? { permissionMode: o.permissionMode } : {}),
     ...(bypass ? { allowDangerouslySkipPermissions: true } : {}),

@@ -129,6 +129,28 @@ fn inputs_for_the_same_readers_name_one_place() {
 }
 
 #[test]
+fn an_input_names_the_surface_where_a_person_wrote_it() {
+    let mut s = Sim::new();
+    let sid = s.conversation("c1", "alpha");
+    for surface in [Surface::Telegram, Surface::Web] {
+        s.say_as(
+            "c1",
+            "a question",
+            surface,
+            InputKind::Text,
+            human(),
+            Audience::Everyone,
+        );
+        let (turn, inputs) = s.start(&sid);
+        assert_eq!(inputs[0].surface, Some(surface));
+        s.complete(&sid, &turn, "an answer");
+    }
+    s.session_request("c1", "a request");
+    let (_, inputs) = s.start(&sid);
+    assert_eq!(inputs[0].surface, None);
+}
+
+#[test]
 fn a_turn_that_shows_work_outlives_the_deadline() {
     let mut s = Sim::new();
     let sid = s.conversation("c1", "alpha");

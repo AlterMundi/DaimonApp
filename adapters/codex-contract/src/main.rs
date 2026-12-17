@@ -514,7 +514,7 @@ impl Backend for Codex {
         Ok(())
     }
 
-    fn submit(&mut self, _kit: &mut Kit, text: &str) -> Result<(), String> {
+    fn submit(&mut self, kit: &mut Kit, text: &str) -> Result<(), String> {
         self.draft.clear();
         self.worked = false;
         self.error = None;
@@ -522,7 +522,10 @@ impl Backend for Codex {
         self.held.clear();
         self.asked_tools.clear();
         self.starting = true;
-        let params = json!({ "threadId": self.thread, "input": self.input(text) });
+        let mut params = json!({ "threadId": self.thread, "input": self.input(text) });
+        if let Some(m) = kit.args.option("model") {
+            params["model"] = json!(m);
+        }
         let sent = self.send(
             "turn/start",
             &params,

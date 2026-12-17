@@ -62,6 +62,7 @@ class Harness:
     def __init__(self, state, argv):
         self.o = opts(argv)
         self.state = pathlib.Path(state)
+        (self.state / 'claude-argv.json').write_text(json.dumps(argv))
         self.cwd = os.getcwd()
         if self.cwd.endswith('#fail'):
             print('refusing this workspace', file=sys.stderr)
@@ -355,7 +356,6 @@ class Sdk(Harness):
         # #oldqueue says so and answers as one; #keepqueue claims it can.
         self.old = self.cwd.endswith('#oldqueue')
         self.keeps = self.old or self.cwd.endswith('#keepqueue')
-        (self.state / 'claude-argv.json').write_text(json.dumps(argv))
         (self.state / 'claude-env.json').write_text(json.dumps(dict(os.environ)))
         (self.state / 'claude.pid').write_text(str(os.getpid()))
         self.wakes = []

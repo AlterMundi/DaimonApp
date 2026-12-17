@@ -77,7 +77,8 @@ struct Config {
     /// a draft taking the chat's write first.
     #[serde(default = "draft_settle")]
     telegram_draft_settle_ms: u64,
-    /// Project running turns' drafts to Telegram (on unless false).
+    /// Project running turns' drafts to the groups of Telegram (on unless
+    /// false).
     #[serde(default = "default_true")]
     telegram_drafts: bool,
     /// The attention module (heartbeat, alerts, inbox, mailbox; J6).
@@ -1357,7 +1358,11 @@ fn telegram_send(
                 core.drafts(Surface::Telegram)
                     .into_iter()
                     .filter_map(|d| {
-                        let (chat, thread) = homes.get(d.conversation.as_str())?;
+                        // Not in a private chat: there a message for another
+                        // topic would land on it (#1601).
+                        let (chat, thread) = homes
+                            .get(d.conversation.as_str())
+                            .filter(|(chat, _)| *chat < 0)?;
                         Some((d.turn.0, format!("{chat}:{thread}"), d.text))
                     })
                     .collect::<Vec<_>>()

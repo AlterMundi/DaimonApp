@@ -118,6 +118,10 @@ pub fn approved(servers: &[Server]) -> Vec<String> {
     servers.iter().map(|s| format!("mcp__{}", s.name)).collect()
 }
 
+/// Claude Code's tools that publish on claude.ai: a daimon publishes from its
+/// own home, as in the old engine (#1616).
+const PUBLICATION_TOOLS: &str = "Artifact,ArtifactData,ArtifactComments,ArtifactCheck";
+
 /// The arguments for a new session.
 pub fn common_args(kit: &Kit, req: &OpenReq, native: &str) -> Vec<String> {
     let mut a = vec![
@@ -126,6 +130,8 @@ pub fn common_args(kit: &Kit, req: &OpenReq, native: &str) -> Vec<String> {
         "--strict-mcp-config".into(),
         "--mcp-config".into(),
         mcp_path(kit, native).display().to_string(),
+        "--disallowedTools".into(),
+        PUBLICATION_TOOLS.into(),
         "--permission-mode".into(),
         kit.args
             .option("permission-mode")

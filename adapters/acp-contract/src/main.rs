@@ -109,6 +109,8 @@ struct Acp {
     meta: Value,
     /// The model in use, by the agent's own configuration.
     model: String,
+    /// What the agent last said of its options (Antigravity).
+    state: Value,
     grants: Grants,
     http: bool,
     outside: Option<Outside>,
@@ -297,14 +299,15 @@ impl Acp {
             None => Grants::All,
         };
         if self.antigravity {
-            self.configure(kit, state)?;
+            self.state = state;
+            self.configure(kit)?;
         }
         Ok(())
     }
 
     /// Selects the model and the effort of the adapter's configuration, and
     /// reads them back.
-    fn configure(&mut self, kit: &mut Kit, mut state: Value) -> Result<(), String> {
+    fn configure(&mut self, kit: &mut Kit) -> Result<(), String> {
         fn selected<'a>(state: &'a Value, category: &str) -> Option<&'a Value> {
             let mut of = state["configOptions"]
                 .as_array()?
@@ -312,6 +315,7 @@ impl Acp {
                 .filter(|o| o["category"] == category);
             of.next().filter(|_| of.next().is_none())
         }
+        let mut state = self.state.clone();
         let wanted: Vec<(&str, String)> = [("model", "model"), ("thought_level", "effort")]
             .into_iter()
             .filter_map(|(category, key)| Some((category, kit.args.option(key)?.to_string())))
@@ -337,6 +341,7 @@ impl Acp {
             .and_then(|o| o["currentValue"].as_str())
             .unwrap_or_default()
             .into();
+        self.state = state;
         Ok(())
     }
 
@@ -661,7 +666,12 @@ impl Backend for Acp {
 
     fn revive(&mut self, kit: &mut Kit) -> Result<(), String> {
         if self.proc.as_mut().is_some_and(Proc::alive) {
-            return Ok(());
+            let other = kit.args.option("model").is_some_and(|m| m != self.model);
+            return if self.antigravity && other {
+                self.configure(kit)
+            } else {
+                Ok(())
+            };
         }
         let ws = self.workspace.clone();
         let ready = self.start(kit, &ws, None).and_then(|()| {
