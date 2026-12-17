@@ -73,8 +73,10 @@ CompAII's English rendering, not Nicolás's wording, except the quote:
 - **Antigravity:** over ACP (`adapters/acp-contract`; parity in #1629);
   `adapters/antigravity` is dropped.
 - **Muse:** kept, with its 3D generation and `lean_resume` (#1555).
-- **Goose with DeepSeek:** a real harness with a DeepSeek provider (#1632),
-  separate from a zero-quota canary adapter.
+- **Next stage, do not start** (Nicolás, 2026-12-17): **Goose** with DeepSeek
+  (#1632) and Microsoft's minimal harness **Freehand** (#1719). Both stay
+  pending until he launches that stage. The harnesses of this migration are
+  the four above.
 - **Dropped:** Qwen and MiniMax.
 - **M6:** old code leaves production only once the Rewrite is confirmed a
   viable replacement (no calendar wait); it stays in git under the
@@ -108,8 +110,9 @@ CompAII's English rendering, not Nicolás's wording, except the quote:
   line), #1613 (model families from the registry), #1620 (per-body Matrix
   messaging MCP in ACP).
 - **Rewrite issues:** #1586 (tracking), #1628 (Claude Agent SDK adapter),
-  #1629 (Antigravity ACP parity), #1632 (Goose with DeepSeek), #1638 (lean
-  v1 acceptance list and release gate), #1596 (M6 decision).
+  #1629 (Antigravity ACP parity), #1638 (lean v1 acceptance list and release
+  gate), #1596 (M6 decision). Next stage, not to be started: #1632 (Goose),
+  #1719 (Freehand).
 - **Reviews:** Antigravity's final review
   (`antigravity-final-review-20261213.md`: the core is sound; the dual-engine
   seam held most P0s; a production entry was missing; ~66% of the repo is

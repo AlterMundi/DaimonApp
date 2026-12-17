@@ -849,7 +849,8 @@ What we take from it is the contract's minimality, not necessarily the program:
    same adapter: a deterministic *fixture* backend (no
    model, no network; scripted replies, refusals, quota results, crashes and
    lost outcomes, like today's soak fixture worker and canary worker).
-   Freehand over ACP may be added later as a real backend, in a
+   Freehand over ACP is pending for the next stage, with Goose
+   (#1719, #1632; not started before Nicolás launches it), in a
    contained body, on one provider account with no fallback, and outside the
    gates. Its minimal profile declares only `resume`, `interrupt` and
    `acceptance_receipt`, so the absent-capability paths (no steer, no native
