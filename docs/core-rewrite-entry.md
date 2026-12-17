@@ -150,11 +150,14 @@ A revision that is not valid stops nothing. The entry keeps the last valid one i
 `dir/standing-identity.last-valid` and serves it (or else the old engine's
 `FILE.last-valid`). It reads the file every 10 s: an invalid revision seen twice
 gives the conversation one notice with the reason, also across restarts, and one
-more when the file is valid again. `GET /v1/health` says which is served in
+more when the file is valid again. The core writes down with the notice what it
+told, so a notice that could not be written is tried again. `GET /v1/health` says which is served in
 `standing_identity`; `ok` stays true. Only where no revision was ever valid does
 the entry refuse to start, with the reason.
 
-A session takes a new revision when its next worker opens it. A harness that gets
+A session takes a new revision when its next worker opens it. A console that
+outlived its worker is started again for it if it is idle; if it still runs a
+turn, it keeps the old one until it next starts. A harness that gets
 its identity in the first prompt (Qwen, Goose, MiniMax) takes it in its next
 native session. There is no Alerts producer in the new core yet, so the incident
 is the notice and the health field; `--identity-check` and `--identity-write` of

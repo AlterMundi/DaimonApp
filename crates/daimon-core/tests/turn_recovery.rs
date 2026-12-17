@@ -167,12 +167,56 @@ fn what_nobody_could_be_told_is_told_at_the_first_message() {
     nothing_to_resolve(&told, &original);
 }
 
+/// The review's sequence: the person writes while the session does not open.
 #[test]
-fn a_continuation_that_may_be_lost_is_told_and_the_conversation_goes_on() {
+fn what_nobody_could_be_told_is_told_also_while_the_session_does_not_open() {
+    // The item is uncertain before the person writes, or only once the worker
+    // that was lost with it is replaced.
+    for known in [true, false] {
+        let mut s = Sim::new();
+        let sid = s.conversation("c1", "x");
+        if known {
+            cut(&mut s, &sid);
+            assert!(ended(&mut s, &sid));
+        } else {
+            s.module("c1", "Check the disk");
+            s.start(&sid);
+            s.exit(&sid);
+        }
+        open_failed(&mut s, &sid);
+        let waiting = s.say("c1", "Hello");
+        s.advance(10);
+        assert!(ended(&mut s, &sid), "a message tries at once");
+        s.boot(&sid);
+        let (turn, inputs) = s.start(&sid);
+        assert_eq!(inputs.len(), 1, "sent again: {inputs:?}");
+        s.complete(&sid, &turn, "Hi");
+        assert_eq!(s.outcome_of(&waiting), "settled");
+        let told = notices(&s);
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert!(told[0].contains("no person wrote"), "{told:?}");
+    }
+}
+
+#[test]
+fn a_goal_step_lost_before_anybody_wrote_is_told_at_the_first_message() {
     let mut s = Sim::new();
     let sid = s.conversation("c1", "x");
+    s.module("c1", "Check the disk");
+    s.serve(&sid, "Full");
+    let turn = goal_step(&mut s, &sid);
+    s.outcome(&sid, &turn, TurnResult::Uncertain);
+    assert!(notices(&s).is_empty());
+    replaced(&mut s, &sid);
     s.say("c1", "Hello");
-    s.serve(&sid, "Hi");
+    s.say("c1", "Are you there?");
+    let told = notices(&s);
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert!(told[0].contains("goal"), "{told:?}");
+}
+
+/// The session goes on with its goal by itself.
+fn goal_step(s: &mut Sim, sid: &SessionId) -> TurnId {
     let t = s.t();
     let goal = s
         .core
@@ -182,7 +226,7 @@ fn a_continuation_that_may_be_lost_is_told_and_the_conversation_goes_on() {
     let request = RequestId::new("r1");
     let goal_revision = goal.revision;
     s.event(
-        &sid,
+        sid,
         AdapterEvent::ContinuationRequest {
             request,
             goal_revision,
@@ -191,10 +235,20 @@ fn a_continuation_that_may_be_lost_is_told_and_the_conversation_goes_on() {
     let Some(Request::Continuation {
         decision: ContinuationDecision::Continue { turn },
         ..
-    }) = s.take_request(&sid, |r| matches!(r, Request::Continuation { .. }))
+    }) = s.take_request(sid, |r| matches!(r, Request::Continuation { .. }))
     else {
         panic!("no continuation");
     };
+    turn
+}
+
+#[test]
+fn a_continuation_that_may_be_lost_is_told_and_the_conversation_goes_on() {
+    let mut s = Sim::new();
+    let sid = s.conversation("c1", "x");
+    s.say("c1", "Hello");
+    s.serve(&sid, "Hi");
+    let turn = goal_step(&mut s, &sid);
     s.outcome(&sid, &turn, TurnResult::Uncertain);
     let told = notices(&s);
     assert_eq!(told.len(), 1, "{told:?}");

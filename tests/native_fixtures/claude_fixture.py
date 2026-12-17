@@ -17,7 +17,7 @@ import threading
 import time
 import uuid
 
-from directives import Native, compose, controller, first_work, parse, soak_mark, strip, working
+from directives import Mcp, Native, compose, controller, first_work, parse, soak_mark, strip, working
 
 CONT = 'Continue working on the goal: '
 
@@ -198,6 +198,11 @@ class Harness:
         self.first_work(d, text)
         if d.get('hook_stop'):
             return self.hook_stopped()
+        if d.get('ask_late'):
+            time.sleep(float(d['ask_late']) / 1000.0)
+            asked = Mcp(*self.mcp)
+            asked.tool('goal_get', {})
+            asked.close()
         if d.get('long_tool'):
             self.tool('long', started=True)
         if d.get('background'):

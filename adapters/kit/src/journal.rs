@@ -104,6 +104,10 @@ pub struct Journal {
     pub braked: Option<u64>,
     /// Test faults already used (once per original).
     pub faults: Vec<String>,
+    /// What a person typed in the harness since the last turn was given to it,
+    /// as the core was told (normalized).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub typed: Vec<String>,
     /// A turn was running when the last adapter left.
     pub busy: Option<TurnId>,
     /// Texts written outside any turn, oldest first (bounded).
@@ -153,6 +157,7 @@ impl Journal {
 
     /// Adds a turn.
     pub fn push(&mut self, t: JTurn) {
+        self.typed.clear();
         self.turns.push(t);
         if self.turns.len() > KEEP_TURNS {
             let cut = self.turns.len() - KEEP_TURNS;

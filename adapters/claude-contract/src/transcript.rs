@@ -261,24 +261,32 @@ pub fn history_with_anchors(
         })
         .filter(|(_, t)| !t.trim().is_empty())
         .collect();
-    let place = |r: &String| -> Option<u64> {
-        let mut parts = r.split(':');
-        if parts.next() != Some("v3") {
-            return None;
-        }
-        let len: usize = parts.next()?.parse().ok()?;
-        let hash = u64::from_str_radix(parts.next()?, 16).ok()?;
-        if parts.next().is_some() || len > body.len() {
-            return None;
-        }
-        let prefix = &body[..len];
-        if len > 0 && prefix.last() != Some(&b'\n') {
-            return None;
-        }
-        (fnv_more(FNV_BASIS, prefix) == hash)
-            .then(|| prefix.iter().fold(0, |n, b| n + u64::from(*b == b'\n')))
-    };
+    let place =
+        |r: &String| prefix(&body, r).map(|p| p.iter().fold(0, |n, b| n + u64::from(*b == b'\n')));
     (history, refs.iter().map(place).collect())
+}
+
+/// The part of a transcript that an anchor reference stands after, if the
+/// transcript still begins with exactly that.
+fn prefix<'a>(body: &'a [u8], reference: &str) -> Option<&'a [u8]> {
+    let mut parts = reference.split(':');
+    if parts.next() != Some("v3") {
+        return None;
+    }
+    let len: usize = parts.next()?.parse().ok()?;
+    let hash = u64::from_str_radix(parts.next()?, 16).ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    let prefix = body.get(..len)?;
+    let whole_lines = prefix.last().is_none_or(|b| *b == b'\n');
+    (whole_lines && fnv_more(FNV_BASIS, prefix) == hash).then_some(prefix)
+}
+
+/// Where in this transcript an anchor reference stands, in bytes.
+pub fn offset(path: &str, reference: &str) -> Option<u64> {
+    let body = std::fs::read(path).ok()?;
+    prefix(&body, reference).map(|p| p.len() as u64)
 }
 
 /// Moves a transcript into the project directory of another workspace

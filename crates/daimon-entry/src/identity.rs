@@ -22,6 +22,11 @@ use crate::{Config, call};
 const MAX_BYTES: u64 = 16 * 1024;
 const EVERY: Duration = Duration::from_secs(10);
 
+/// What the core keeps the state told last under: the invalid revision, or
+/// [`VALID`].
+const TOPIC: &str = "standing-identity";
+const VALID: &str = "valid";
+
 /// Why the owner's file is not served.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Fault {
@@ -45,9 +50,6 @@ pub(crate) struct Identity {
     file: PathBuf,
     /// The last valid revision.
     kept: PathBuf,
-    /// The invalid revision the conversation was told of, until it is told
-    /// that the file is valid again.
-    told: PathBuf,
     fault: Mutex<Option<Fault>>,
 }
 
@@ -56,7 +58,6 @@ impl Identity {
         Self {
             file: file.into(),
             kept: dir.join("standing-identity.last-valid"),
-            told: dir.join("standing-identity.invalid"),
             fault: Mutex::default(),
         }
     }
@@ -122,39 +123,39 @@ impl Identity {
                 Err(e) => eprintln!("{e}"),
             }
             // A file seen halfway through a write is another one next time.
-            if self.fault() == before
-                && let Some(text) = self.news()
-            {
+            let fault = self.fault();
+            if fault == before {
                 let home = home.clone();
-                let _ = call(handle, move |core, now| tell(core, now, home, text));
+                let _ = call(handle, move |core, now| tell(core, now, home, fault));
             }
             std::thread::sleep(EVERY);
         }
     }
-
-    /// What the conversation is not told yet. It is written down first: told
-    /// at most once.
-    fn news(&self) -> Option<String> {
-        let told = std::fs::read_to_string(&self.told).ok();
-        match self.fault() {
-            Some(f) if told.as_ref() != Some(&f.revision) => {
-                replace(&self.told, &f.revision).ok()?;
-                Some(format!(
-                    "The standing identity file is not valid: {}. Nothing stops: the last valid revision is served until the file is corrected.",
-                    f.reason
-                ))
-            }
-            None if told.is_some() => {
-                std::fs::remove_file(&self.told).ok()?;
-                Some("The standing identity file is valid again. A session takes it when it next opens.".into())
-            }
-            _ => None,
-        }
-    }
 }
 
-fn tell(core: &mut Core, now: Timestamp, home: ReturnAddress, text: String) {
-    if let Err(e) = core.notify(now, home, text) {
+/// Tells the conversation what it was not told yet. The core writes down with
+/// the notice that it was told, so one that failed is tried at the next pass.
+fn tell(core: &mut Core, now: Timestamp, home: ReturnAddress, fault: Option<Fault>) {
+    let told = match core.told_state(TOPIC) {
+        Ok(told) => told.unwrap_or_else(|| VALID.into()),
+        Err(e) => return eprintln!("standing identity: {e}"),
+    };
+    let (state, text) = match fault {
+        Some(f) => (
+            f.revision,
+            format!(
+                "The standing identity file is not valid: {}. Nothing stops: the last valid revision is served until the file is corrected.",
+                f.reason
+            ),
+        ),
+        None => (
+            VALID.into(),
+            "The standing identity file is valid again. A session takes it when its harness next starts.".into(),
+        ),
+    };
+    if state != told
+        && let Err(e) = core.notify_state(now, home, text, (TOPIC, &state))
+    {
         eprintln!("standing identity: {e}");
     }
 }
@@ -233,39 +234,83 @@ mod tests {
         assert!(std::fs::set_permissions(path, mode).is_ok());
     }
 
+    /// One pass of the entry; what the conversation was told of it so far.
+    fn pass(core: &mut Core, i: &Identity) -> Vec<String> {
+        assert_eq!(i.read().map(|t| t.starts_with("I am Kit")), Ok(true));
+        let home = ReturnAddress {
+            surface: Surface::Telegram,
+            conversation: "100:8".into(),
+            message: None,
+        };
+        tell(core, Timestamp::now(), home, i.fault());
+        let all = core.observe().deliveries;
+        all.into_iter().map(|d| d.text).collect()
+    }
+
+    fn core(d: &Dir) -> Core {
+        let store = daimon_core::Store::open(&d.0.join("core.sqlite"));
+        let config = daimon_core::CoreConfig::default();
+        store
+            .and_then(|s| Core::open(s, config, Timestamp::now()))
+            .unwrap_or_else(|e| panic!("{e}"))
+    }
+
     #[test]
     fn an_invalid_revision_serves_the_last_valid_one_and_is_told_once() {
         let d = dir("told");
         let file = d.0.join("identity.md");
         put(&file, b"I am Kit.");
-        let identity = || Identity::new(&file, &d.0);
-        let i = identity();
-        assert_eq!(i.read().as_deref(), Ok("I am Kit."));
-        assert_eq!(i.news(), None);
+        let i = Identity::new(&file, &d.0);
+        assert!(pass(&mut core(&d), &i).is_empty());
 
-        let long = vec![b'x'; 16 * 1024 + 1];
-        for (body, reason) in [
+        let long = [b"I am Kit".as_slice(), &[b'x'; 16 * 1024 - 7]].concat();
+        for (n, (body, reason)) in [
             (&long[..], "over the limit of 16384"),
             (b" \n", "empty"),
             (b"\xff", "UTF-8"),
             (b"a\0b", "NUL"),
-        ] {
+        ]
+        .into_iter()
+        .enumerate()
+        {
             put(&file, body);
             // Also for an entry that starts with the file invalid.
-            let i = identity();
-            assert_eq!(i.read().as_deref(), Ok("I am Kit."));
-            let news = i.news().unwrap_or_default();
-            assert!(news.contains(reason), "{news}");
-            assert_eq!(i.read().as_deref(), Ok("I am Kit."));
-            assert_eq!(i.news(), None, "told twice");
+            let i = Identity::new(&file, &d.0);
+            for _ in 0..2 {
+                let told = pass(&mut core(&d), &i);
+                assert_eq!(told.len(), n + 1, "{told:?}");
+                assert!(told.iter().any(|t| t.contains(reason)), "{told:?}");
+            }
             assert!(i.health().to_string().contains(reason));
         }
 
-        put(&file, &long[1..]);
-        assert_eq!(i.read().map(|t| t.len()), Ok(16 * 1024));
-        assert!(i.news().unwrap_or_default().contains("valid again"));
-        assert_eq!(i.news(), None);
+        put(&file, &long[..16 * 1024]);
+        for _ in 0..2 {
+            let told = pass(&mut core(&d), &i);
+            assert_eq!(told.len(), 5, "{told:?}");
+            assert!(told.iter().any(|t| t.contains("valid again")), "{told:?}");
+        }
         assert_eq!(i.health(), "valid");
+    }
+
+    /// Review of #1710: what the core could not write is not told yet.
+    #[test]
+    fn a_notice_that_could_not_be_written_is_told_at_the_next_pass() {
+        let d = dir("failed");
+        let file = d.0.join("identity.md");
+        put(&file, b"I am Kit.");
+        let i = Identity::new(&file, &d.0);
+        let mut c = core(&d);
+        assert!(pass(&mut c, &i).is_empty());
+        for (n, body) in [(0, " "), (1, "I am Kit again.")] {
+            put(&file, body.as_bytes());
+            c.inject_commit_failures(1);
+            assert_eq!(pass(&mut c, &i).len(), n);
+            c = core(&d);
+            let i = Identity::new(&file, &d.0);
+            assert_eq!(pass(&mut c, &i).len(), n + 1);
+            assert_eq!(pass(&mut c, &i).len(), n + 1, "told twice");
+        }
     }
 
     #[test]

@@ -669,11 +669,7 @@ impl Core {
                     self.force_phase(oid, Phase::Queued);
                 }
                 if turn.originals.is_empty() {
-                    self.notice_home(
-                        &turn.conversation,
-                        Vec::new(),
-                        "A step of the goal was cut, and I cannot confirm how far it got. I do not repeat it by myself, and the conversation goes on; the goal goes on after your next message.".into(),
-                    );
+                    self.tell_lost_step(&turn.conversation);
                 }
             }
         }
@@ -747,6 +743,14 @@ impl Core {
         );
     }
 
+    fn tell_lost_step(&mut self, conversation: &crate::ids::ConversationId) {
+        self.notice_home(
+            conversation,
+            Vec::new(),
+            "A step of the goal was cut, and I cannot confirm how far it got. I do not repeat it by myself, and the conversation goes on; the goal goes on after your next message.".into(),
+        );
+    }
+
     /// A human wrote: what had no address to be told at is told now, and a
     /// session that did not open is tried at once.
     pub(crate) fn human_waits(&mut self, message: &OriginalId) {
@@ -797,6 +801,16 @@ impl Core {
             .collect();
         for o in untold {
             self.tell_uncertain(&o);
+        }
+        let lost_step = |t: &Turn| {
+            let uncertain = matches!(
+                &t.state,
+                TurnState::Finished { result, .. } if *result == TurnResult::Uncertain
+            );
+            t.conversation == written.conversation && t.originals.is_empty() && uncertain
+        };
+        if self.state.turns.values().any(lost_step) {
+            self.tell_lost_step(&written.conversation);
         }
     }
 

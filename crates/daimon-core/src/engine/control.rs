@@ -1216,6 +1216,28 @@ impl Core {
         })
     }
 
+    /// The same, about a state that changes: `state` is written with the
+    /// notice, as the last one told of `topic` ([`Core::told_state`]).
+    pub fn notify_state(
+        &mut self,
+        now: Timestamp,
+        address: crate::model::ReturnAddress,
+        text: String,
+        (topic, state): (&str, &str),
+    ) -> Result<(), CoreError> {
+        self.run(now, |core| {
+            core.notice(None, address, Vec::new(), text);
+            core.meta_writes
+                .push((format!("told:{topic}"), state.to_string()));
+            Ok(())
+        })
+    }
+
+    /// The state of `topic` that was told last, if any was.
+    pub fn told_state(&self, topic: &str) -> Result<Option<String>, CoreError> {
+        self.store.meta(&format!("told:{topic}"))
+    }
+
     /// The owner's standing identity as it is now: a session takes it when
     /// its next worker opens it. One that is open is not disturbed (#1605).
     pub fn set_standing_identity(&mut self, text: String) {
