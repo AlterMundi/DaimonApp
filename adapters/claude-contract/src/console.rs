@@ -240,6 +240,18 @@ impl Console {
         let script = self.socket.with_extension("launch.sh");
         write_launch_script(&script, &cmd).map_err(|e| format!("launch script: {e}"))?;
         let launch = launch_command(&script);
+        // Whatever becomes of this worker and the next: without an owner the
+        // console ends with its term. Its guard starts with it, as one.
+        let end = [
+            self.tmux.as_str(),
+            "-S",
+            &self.socket.display().to_string(),
+            "kill-server",
+        ];
+        let guard = kit.guard(&end).ok_or("the console has no owner")?;
+        let guard: Vec<String> = guard.iter().map(|a| quote(a)).collect();
+        // tmux expands what begins with # in it.
+        let guard = format!("exec {}", guard.join(" ")).replace('#', "##");
         if !self.tmux(&[
             "new-session",
             "-d",
@@ -252,9 +264,14 @@ impl Console {
             "-c",
             &ws,
             &launch,
+            ";",
+            "run-shell",
+            "-b",
+            &guard,
         ]) {
             return Err("tmux could not start the console".into());
         }
+        self.kept(kit);
         // Wait for the console's SessionStart hook; an unattended start may
         // first show a confirmation (folder trust, bypass mode), accepted here.
         let deadline = std::time::Instant::now() + Duration::from_millis(timeout_ms);
@@ -311,7 +328,7 @@ impl Console {
         };
         let told = match &journal.rest {
             Some(rest) => transcript::offset(path, rest),
-            None => journal.turns.is_empty().then_some(0),
+            None => (!journal.turns.iter().any(|t| t.given)).then_some(0),
         };
         if told.is_none() {
             eprintln!("{path} is not what was read before: what was typed since is not told");
@@ -507,7 +524,7 @@ impl Console {
                     }
                     out.extend(ended.into_iter().map(Native::ToolEnd));
                 }
-                Some("user") if transcript::interrupted(&text) => {
+                Some("user") if transcript::interrupted(&e["message"]["content"]) => {
                     out.push(Native::Ended(End::Interrupted));
                 }
                 // A Stop hook leaves the same record, after the answer.
@@ -684,6 +701,13 @@ impl Console {
             .ok()
             .and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse().ok())
             .and_then(ProcessId::of)
+    }
+
+    /// Its record names the console, which goes on without this worker.
+    fn kept(&self, kit: &mut Kit) {
+        if let Some(server) = self.server() {
+            kit.keep(server, "console");
+        }
     }
 
     /// Closes the console in order. tmux answers before its server is gone,

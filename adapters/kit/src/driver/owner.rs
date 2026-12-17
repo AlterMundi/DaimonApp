@@ -10,14 +10,13 @@
 //! until it can or a stop comes.
 
 use std::fs::{File, TryLockError};
-use std::path::Path;
 
+use daimon_core::lease::{self, Lease};
 use daimon_core::process::ProcessId;
-use serde::{Deserialize, Serialize};
 
 use super::{
-    AdapterEvent, Backend, Driver, Duration, Instant, InterruptCause, Journal, Kit, Msg, PathBuf,
-    Request, Sender, SessionId, TurnId, TurnResult, Value, VecDeque, bridge, json,
+    AdapterEvent, Backend, Driver, Duration, Instant, InterruptCause, Journal, Kit, Msg, OpenReq,
+    PathBuf, Request, Sender, TurnId, TurnResult, Value, VecDeque, bridge, json,
 };
 use crate::journal::safe;
 
@@ -35,43 +34,20 @@ const LEAVE: Duration = Duration::from_secs(3);
 const ORPHAN: Duration = Duration::from_secs(30 * 60);
 const END: Duration = Duration::from_secs(2);
 
-/// What the holder of a lock says of itself, in a file beside the lock.
-#[derive(Default, Serialize, Deserialize)]
-struct Record {
-    worker: Option<ProcessId>,
-    socket: PathBuf,
-    /// The harness processes it started, which could outlive it.
-    natives: Vec<ProcessId>,
-}
-
-impl Record {
-    fn read(path: &Path) -> Self {
-        std::fs::read(path)
-            .ok()
-            .and_then(|body| serde_json::from_slice(&body).ok())
-            .unwrap_or_default()
-    }
-}
-
 /// The one-writer lock of a native session, held.
 pub(super) struct Lock {
     /// Held open for the lock on it; it has no content.
     _file: File,
     path: PathBuf,
-    record: Record,
+    record: Lease,
     /// The file may not say what the record does.
     stale: bool,
 }
 
 impl Lock {
-    /// Replaced whole: after a write that fails, even halfway, the file still
-    /// names its holder, who could not be asked to stop otherwise.
     fn write(&mut self) -> std::io::Result<()> {
         self.stale = true;
-        let body = serde_json::to_vec(&self.record).map_err(std::io::Error::other)?;
-        let tmp = self.path.with_extension("owner-tmp");
-        std::fs::write(&tmp, body)?;
-        std::fs::rename(&tmp, &self.path)?;
+        self.record.write(&self.path)?;
         self.stale = false;
         Ok(())
     }
@@ -83,7 +59,7 @@ impl<B: Backend> Driver<B> {
     pub(super) fn take_lock(
         &mut self,
         native: &str,
-        session: &SessionId,
+        req: &OpenReq,
         recovering: &[TurnId],
     ) -> std::io::Result<bool> {
         let state = self.kit.args.state_dir.clone();
@@ -103,18 +79,18 @@ impl<B: Backend> Driver<B> {
             match file.try_lock() {
                 // The owner is gone; a harness it left running is not a
                 // writer anyone can follow.
-                Ok(()) if Record::read(&path).natives.iter().all(|p| p.terminate(END)) => {
+                Ok(()) if Lease::read(&path).natives.iter().all(|p| p.terminate(END)) => {
                     break true;
                 }
                 Ok(()) => {}
                 Err(TryLockError::WouldBlock) => {
-                    let owner = Record::read(&path);
+                    let owner = Lease::read(&path);
                     let left = Journal::load(&Journal::path(&state, native)).and_then(|j| j.busy);
                     if awaited.is_none() && (left.is_some() || unsaved) {
                         // Nobody waits for the turn it runs, or ran.
                         stop.get_or_insert_with(Instant::now);
                     }
-                    let ask = json!({ "kind": "writer", "session": session,
+                    let ask = json!({ "kind": "writer", "session": req.session,
                         "turn": awaited.or(left.as_ref()), "stop": stop.is_some() });
                     let mut attached = false;
                     if let Ok(said) = bridge::ask(&owner.socket, &ask, ASK) {
@@ -157,16 +133,21 @@ impl<B: Backend> Driver<B> {
         kept.append(&mut self.kit.backlog);
         self.kit.backlog = kept;
         if taken {
+            let kept = Lease::read(&path).kept.filter(|k| k.process.runs());
             let mut lock = Lock {
                 _file: file,
                 path,
-                record: Record {
+                record: Lease {
                     worker: ProcessId::of(std::process::id()),
-                    ..Record::default()
+                    session: Some(req.session.clone()),
+                    conversation: Some(req.conversation.clone()),
+                    kept,
+                    ..Lease::default()
                 },
                 stale: true,
             };
             lock.write()?;
+            self.kit.lease = std::path::absolute(&lock.path).ok();
             self.lock = Some(lock);
         }
         Ok(taken)
@@ -184,14 +165,25 @@ impl<B: Backend> Driver<B> {
     /// Writes down the harness processes started since the last time; done
     /// with the journal, so before anything is sent to them.
     pub(super) fn record_natives(&mut self) -> std::io::Result<()> {
-        let new = !self.kit.started.is_empty();
+        let new = !self.kit.started.is_empty() || self.kit.kept.is_some();
         let Some(lock) = self.lock.as_mut().filter(|l| new || l.stale) else {
             return Ok(());
         };
         let started = self.kit.started.drain(..).filter_map(ProcessId::of);
         lock.record.natives.retain(ProcessId::runs);
         lock.record.natives.extend(started);
+        lock.record.kept = self.kit.kept.take().or(lock.record.kept.take());
         lock.write()
+    }
+
+    /// What outlives this worker does so for its term only.
+    pub(super) fn renew(&mut self) {
+        if let Some(lock) = &self.lock
+            && self.renewed.elapsed() > self.kit.term() / 4
+        {
+            lease::renew(&lock.path);
+            self.renewed = Instant::now();
+        }
     }
 
     /// The next worker asks about the turn this one kept from the last core,

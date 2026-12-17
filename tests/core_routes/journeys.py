@@ -376,13 +376,19 @@ class Production:
         with urllib.request.urlopen(self.status + '/v1/observe', timeout=10) as r:
             return next((o['outcome'] for o in json.loads(r.read())['originals'] if o['dedup'] == dedup), None)
 
-    def kill_worker(self):
+    def kill_worker(self, unread=None):
+        """`unread` is said while the worker does not read, and dies with it."""
         mine = subprocess.run(['pgrep', '-f', f'^[^ ]*/daimon-[a-z]*-adapter .*{self.root}'], capture_output=True, text=True).stdout
         # Not the helpers it started: a worker is the entry's own child.
         workers = [p for p in map(int, mine.split())
                    if pathlib.Path(f'/proc/{p}/stat').read_text().rsplit(')', 1)[1].split()[1] == str(self.proc.pid)]
         assert len(workers) == 1, workers
+        if unread:
+            os.kill(workers[0], signal.SIGSTOP)
+            said = self.say(unread)
+            self.wait('it on its way', lambda: self.outcome(said) in ('in_flight', 'queued'))
         os.kill(workers[0], signal.SIGKILL)
+        return unread and said
 
     def native_records(self):
         return [json.loads(p.read_text()) for p in (self.root / 'entry' / 'adapter').glob('native-*.json')]
@@ -414,15 +420,13 @@ def j2_killed(route):
             e.wait('the turn at work', lambda: received(e, what) and (
                 'slow' in how or any(f'Understood: {what}' in m['text'] for m in e.bot.sent)))
             time.sleep(0.5)
-            e.kill_worker()
-            following = e.say(f'After: {what}')
+            following = e.kill_worker(unread=f'After: {what}' if what == 'Thinking' else None) or e.say(f'After: {what}')
             e.wait('the next message served', lambda: e.outcome(following) == 'settled')
-            assert any(f'After: {what}' in m['text'] for m in e.bot.sent), e.bot.sent
+            # It is settled in the core before it is sent.
+            e.wait('its answer shown', lambda: any(f'After: {what}' in m['text'] for m in list(e.bot.sent)))
             assert (received(e, what), received(e, f'After: {what}')) == (2, 1), 'sent again'
-            # A console outlives its worker: its turn is followed, not lost.
             told = sum('cannot confirm' in m['text'] for m in e.bot.sent)
-            ended = e.outcome(lost)
-            assert (ended, told) in [('uncertain', 1)] + [('settled', 0)] * (route == 'claude-console'), (ended, told)
+            assert (e.outcome(lost), told) == ('uncertain', 1), (e.outcome(lost), told)
             with e.bot.lock:
                 assert not any('esolve' in m['text'] for m in e.bot.sent), e.bot.sent
                 e.bot.sent.clear()

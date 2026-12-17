@@ -17,8 +17,11 @@
 //!
 //! `ADAPTER --supervise PROGRAM [ARG]...` runs a harness that is a tree of
 //! processes and owns all of them ([`crate::child::supervise`]).
+//! `ADAPTER --lease FILE MS COMMAND [ARG]...` runs the command once the file was
+//! not renewed for so long, or is gone (`daimon_core::lease`).
 
 use std::path::PathBuf;
+use std::time::Duration;
 
 use crate::custody::secret;
 use crate::servers::Servers;
@@ -93,6 +96,16 @@ pub enum Mode {
     },
     /// The owner of a harness's processes: the program and its arguments.
     Supervise(Vec<String>),
+    /// The guard of a process that outlives its worker: the file whose
+    /// changes renew its term, the term, and the command that ends it.
+    Lease {
+        /// The file.
+        file: PathBuf,
+        /// The term.
+        term: Duration,
+        /// The command.
+        end: Vec<String>,
+    },
 }
 
 fn pair(s: &str) -> Result<(String, String), String> {
@@ -105,6 +118,15 @@ fn pair(s: &str) -> Result<(String, String), String> {
 pub fn parse(argv: &[String]) -> Result<Mode, String> {
     if let Some(("--supervise", program)) = argv.split_first().map(|(a, p)| (a.as_str(), p)) {
         return Ok(Mode::Supervise(program.to_vec()));
+    }
+    if let [first, file, term, end @ ..] = argv
+        && first == "--lease"
+    {
+        return Ok(Mode::Lease {
+            file: file.into(),
+            term: Duration::from_millis(term.parse().map_err(|_| "--lease FILE MS COMMAND")?),
+            end: end.to_vec(),
+        });
     }
     let mut it = argv.iter();
     let mut a = Args {

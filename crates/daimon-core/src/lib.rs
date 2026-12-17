@@ -30,6 +30,7 @@ pub mod events;
 pub mod files;
 pub mod host;
 pub mod ids;
+pub mod lease;
 pub mod model;
 pub mod observe;
 pub mod process;

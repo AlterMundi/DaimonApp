@@ -218,7 +218,7 @@ class Harness:
             if self.is_interrupt(ev) and d.get('deaf'):
                 continue
             if self.is_interrupt(ev):
-                self.entry('user', '[Request interrupted by user]')
+                self.entry('user', [{'type': 'text', 'text': '[Request interrupted by user]'}])
                 return self.interrupted()
             s = self.is_steer(ev)
             if s is not None and (d.get('steer_drop') or d.pop('steer_drop_first', None)):

@@ -127,7 +127,7 @@ export XDG_RUNTIME_DIR=/run/user/$(id -u)
 (umask 077; head -c 32 /dev/urandom | base64 > $ST/relay.secret)systemd-run --user --unit=daimon-rewrite-relay --collect /usr/bin/python3 -I $PKG/scripts/telegram_relay.py \
   --token-file "$TOKEN_FILE" --listen 127.0.0.1:18797 --chat $CHAT --thread $THREAD \
   --journal $FLAG --human $CHAT --secret-file $ST/relay.secret --log $ST/relay.log
-systemd-run --user --unit=daimon-rewrite --collect -p Restart=on-failure $PKG/bin/daimon-entry $ST/entry.json
+systemd-run --user --unit=daimon-rewrite --collect -p Restart=on-failure -p KillMode=process $PKG/bin/daimon-entry $ST/entry.json
 curl -s http://127.0.0.1:18798/v1/health                  # {"ok":true}
 ```
 
