@@ -75,6 +75,8 @@ struct Codex {
     steps: u64,
     /// The trust of that hook alone (`hooks.state` of the thread).
     trust: Value,
+    /// The thread was resumed, so it keeps the standing identity it has.
+    resumed: bool,
     /// The pictures of this turn's messages, by the text they go with.
     pictures: HashMap<String, Vec<Picture>>,
 }
@@ -349,7 +351,7 @@ impl Codex {
             vec!["-c".into(), set]
         });
         let mut p = kit.spawn(&extra, cwd)?;
-        kit.rpc(&mut p, "initialize", &json!({ "clientInfo": { "name": "daimon-core", "version": env!("CARGO_PKG_VERSION") } }), START)
+        kit.rpc(&mut p, "initialize", &json!({ "clientInfo": { "name": "daimon-core", "version": env!("CARGO_PKG_VERSION") }, "capabilities": { "experimentalApi": true } }), START)
             .map_err(|e| format!("initialize: {e}"))?;
         p.send(&json!({ "jsonrpc": "2.0", "method": "initialized" }));
         self.proc = Some(p);
@@ -371,7 +373,10 @@ impl Codex {
         let mut p = self.proc.take().ok_or(json!("app-server not running"))?;
         let r = kit.rpc(&mut p, "thread/resume", &params, timeout);
         self.proc = Some(p);
-        r.map(|_| kit.mcp_applied(&offer))
+        r.map(|_| {
+            self.resumed = true;
+            kit.mcp_applied(&offer);
+        })
     }
 }
 
@@ -465,6 +470,15 @@ impl Backend for Codex {
         let mut params = json!({ "threadId": self.thread, "input": self.input(text) });
         if let Some(m) = kit.args.option("model") {
             params["model"] = json!(m);
+        }
+        // Codex gives a thread its developer instructions once: a resumed one
+        // goes on with the old ones. It remembers this context by its key and
+        // adds it to the thread only when it changed.
+        let identity = self.open_req.as_ref().map_or("", |o| &o.identity);
+        if self.resumed && !identity.is_empty() {
+            let value = format!("This replaces any earlier standing identity:\n\n{identity}");
+            params["additionalContext"] =
+                json!({ "standing_identity": { "value": value, "kind": "application" } });
         }
         let sent = self.send("turn/start", &params, Some(Pending::Start));
         self.start_id = format!("a{}", self.seq);
