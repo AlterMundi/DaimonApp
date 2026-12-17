@@ -2803,13 +2803,18 @@ impl Store {
                                    OR json_extract(i.doc,'$.native_claude_collector_abort_boundary.turn') IS NOT exposed.id)
                               AND (json_extract(i.doc,'$.native_claude_goal_boundary.native') IS NOT exposed.native_thread_id
                                    OR json_extract(i.doc,'$.native_claude_goal_boundary.turn') IS NOT exposed.id)
+                              -- The root's boundary retires its whole turn: a
+                              -- correction it took along can stay uncertain.
                               AND NOT EXISTS (
                                   SELECT 1 FROM interaction_instructions root
+                                  JOIN json_each(json_array('native_claude_quota_resume_observed',
+                                    'native_claude_sdk_abort_observed',
+                                    'native_claude_collector_abort_boundary')) boundary
                                   WHERE root.session_id=i.session_id
                                     AND json_extract(root.doc,'$.local_turn')=exposed.id
                                     AND root.phase IN ('rejected','uncertain')
-                                    AND json_extract(root.doc,'$.native_claude_quota_resume_observed.native')=exposed.native_thread_id
-                                    AND json_extract(root.doc,'$.native_claude_quota_resume_observed.turn')=exposed.id
+                                    AND json_extract(root.doc,'$.'||boundary.value||'.native')=exposed.native_thread_id
+                                    AND json_extract(root.doc,'$.'||boundary.value||'.turn')=exposed.id
                               )
                               -- A later settled writer in the same session and scope
                               -- proves continuity independently of earlier reply outcomes.
@@ -9035,6 +9040,122 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    /// A correction that never reached the console's Enter ended its turn as
+    /// uncertain, so the repair of the retired writer must free the session
+    /// although the correction itself stays uncertain.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_retired_writer_with_an_unsent_correction_frees_its_session() {
+        for accepted in [false, true] {
+            let file = tempfile::NamedTempFile::new().unwrap();
+            let defaults = super::super::tests::defaults();
+            let store = Store::open(file.path(), &[100], &defaults).unwrap();
+            let key = SessionKey::new(100, Some(7));
+            let session = store.ensure_session(key, 100, &defaults).unwrap();
+            let body = json!({"beingRef":"same","embodimentId":"same","incarnationId":"same"});
+            let (scope, native) = ("a".repeat(64), Uuid::new_v4().to_string());
+            let attempt = Uuid::new_v4();
+            let ids = [Uuid::new_v4().to_string(), Uuid::new_v4().to_string()];
+            let next = {
+                let conn = store.conn.lock().unwrap();
+                conn.execute(
+                    "INSERT OR REPLACE INTO conversation_entry_generations(session_id,generation)
+                     VALUES(?1,'same')",
+                    [session.id],
+                )
+                .unwrap();
+                let turn = |status: &str, native: Option<&str>| -> i64 {
+                    conn.query_row(
+                        "INSERT INTO turns (session_id,from_user_id,prompt,status,started_at,native_thread_id,
+                             execution_harness,execution_generation,execution_native_scope,execution_body,resident_attempt)
+                         VALUES (?1,100,'x',?2,'2026-12-17',?3,'claude','same',?4,?5,?6) RETURNING id",
+                        params![session.id, status, native, native.map(|_| &scope), body.to_string(),
+                            native.map(|_| attempt.to_string())],
+                        |r| r.get(0),
+                    )
+                    .unwrap()
+                };
+                turn("completed", Some(&native));
+                let cut = turn("failed", Some(&native));
+                conn.execute(
+                    "INSERT INTO bot_state(key,value) VALUES(?1,json_quote(?2))",
+                    params![format!("execution_root:{cut}"), ids[0]],
+                )
+                .unwrap();
+                for (sequence, id) in ids.iter().enumerate() {
+                    conn.execute(
+                        "INSERT INTO interaction_sources
+                        (id,human_id,channel,event_id,origin_chat,origin_thread,doc,created_at)
+                        VALUES(?1,100,'conversation',?1,100,7,'{}','2026-12-17')",
+                        [id],
+                    )
+                    .unwrap();
+                    conn.execute(
+                        "INSERT INTO interaction_instructions
+                        (id,input_id,session_id,sequence,phase,doc,instance_id)
+                        VALUES(?1,?1,?2,?3,'uncertain',?4,'test')",
+                        params![
+                            id,
+                            session.id,
+                            sequence,
+                            json!({
+                                "id":id,"input_id":id,"human_id":100,"target_session":session.id,
+                                "target":{"chat_id":100,"thread_id":7},
+                                "origin":{"chat_id":100,"thread_id":7,"message_id":null},
+                                "sequence":sequence,"relation":{"kind":"new"},"requests":[],
+                                "text":"x","phase":"uncertain","local_turn":cut,
+                                "native_thread":native,"native_turn":null,
+                                "native_input_accepted":accepted && sequence == 0,
+                            })
+                            .to_string()
+                        ],
+                    )
+                    .unwrap();
+                }
+                turn("running", None)
+            };
+            let resumed = || {
+                store
+                    .routed_claude_continuations(next, &body, false)
+                    .unwrap()
+                    .into_iter()
+                    .map(|c| c.session_id)
+                    .collect::<Vec<_>>()
+            };
+            assert!(resumed().is_empty(), "an unproved writer keeps its fence");
+            store
+                .conn
+                .lock()
+                .unwrap()
+                .execute("UPDATE turns SET status='queued' WHERE id=?1", [next])
+                .unwrap();
+            let (root, pending, _, _, seen) = store
+                .pending_claude_resume_boundary(session.id, 100)
+                .unwrap()
+                .expect("the repair finds the retired root");
+            assert_eq!((&root, pending, seen), (&ids[0], attempt, accepted));
+            let input = store.interaction_instruction(&root, 100).unwrap().unwrap();
+            let boundary = if accepted {
+                "native_claude_sdk_abort_observed"
+            } else {
+                "native_claude_collector_abort_boundary"
+            };
+            store
+                .reconcile_retired_claude(
+                    &input,
+                    input.local_turn.unwrap(),
+                    attempt,
+                    &native,
+                    &scope,
+                    boundary,
+                )
+                .unwrap();
+            assert_eq!(resumed(), [native.as_str()]);
+            let correction = store.interaction_instruction(&ids[1], 100).unwrap();
+            assert_eq!(correction.unwrap().phase, Phase::Uncertain);
+        }
     }
 
     #[test]
