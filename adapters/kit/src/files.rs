@@ -5,13 +5,14 @@
 //!
 //! And those a message brings, where the model opens them by their path (#1554).
 
+use std::ffi::OsStr;
 use std::fmt::Write as _;
 use std::io::Write as _;
-use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
+use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 
 use daimon_core::contract::TurnInput;
-use daimon_core::files::{MAX_FILE_BYTES, digest, open_inside, read};
+use daimon_core::files::{MAX_FILE_BYTES, Root, digest, read, root};
 use daimon_core::model::TurnFile;
 
 use crate::args::Args;
@@ -69,7 +70,8 @@ pub(crate) fn named(args: &Args, input: &mut TurnInput) -> Result<Vec<Picture>, 
         }
         let dir = Path::new(dir);
         let mut path = dir.join(hex);
-        let (file, _) = open_inside(dir, &path).map_err(|e| of(&e))?;
+        let file = root(dir).and_then(|dir| dir.open(&path));
+        let (file, _) = file.map_err(|e| of(&e))?;
         let body = read(file, MAX_FILE_BYTES).map_err(|e| of(&e))?;
         if digest(&body) != a.digest {
             return Err(of("not the file that was kept"));
@@ -140,8 +142,8 @@ fn media_type(name: &str) -> &'static str {
 /// content `expected`, is declared as it was named: the core refuses it and
 /// tells the person why.
 pub(crate) fn declare(
-    workspace: &Path,
-    outputs: Option<&Path>,
+    workspace: Option<&Root>,
+    outputs: Option<(&Root, &OsStr)>,
     n: usize,
     path: &Path,
     name: &str,
@@ -155,7 +157,7 @@ pub(crate) fn declare(
         digest: expected.clone().unwrap_or_default(),
         audience: None,
     };
-    let Ok((file, bytes)) = open_inside(workspace, path) else {
+    let Some((file, bytes)) = workspace.and_then(|w| w.open(path).ok()) else {
         return f;
     };
     f.bytes = bytes;
@@ -170,8 +172,10 @@ pub(crate) fn declare(
         return f;
     }
     (f.bytes, f.digest) = (body.len() as u64, now);
-    if let Some(dir) = outputs {
-        match keep(dir, n, &body) {
+    // The first of a turn takes the place of those of the turn before: the core
+    // starts no turn before it has the last outcome.
+    if let Some((root, session)) = outputs {
+        match root.keep(session, n, &body) {
             Ok(copy) => f.path = copy.display().to_string(),
             Err(e) => eprintln!("no copy of {name} is kept: {e}"),
         }
@@ -179,21 +183,40 @@ pub(crate) fn declare(
     f
 }
 
-/// Keeps a private copy. The first of a turn takes the place of those of the
-/// turn before: the core starts no turn before it has the last outcome.
-fn keep(dir: &Path, n: usize, body: &[u8]) -> std::io::Result<PathBuf> {
-    if n == 0 && dir.exists() {
-        std::fs::remove_dir_all(dir)?;
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn a_copy_is_never_kept_through_a_link() {
+        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let at = |name: &str| dir.path().join(name);
+        let ok = |r: std::io::Result<()>| r.unwrap_or_else(|e| panic!("{e}"));
+        let session = OsStr::new("s~1");
+        let root = Root::made(&at("outputs")).unwrap_or_else(|e| panic!("{e}"));
+        for n in [0, 1, 0] {
+            assert!(root.keep(session, n, b"mine").is_ok());
+        }
+        assert_eq!(
+            std::fs::read_dir(at("outputs/s~1"))
+                .map(Iterator::count)
+                .ok(),
+            Some(1)
+        );
+
+        ok(std::fs::create_dir_all(at("second/s~1")));
+        ok(std::fs::write(at("second/s~1/0"), "theirs"));
+        ok(std::fs::rename(at("outputs"), at("away")));
+        ok(symlink(at("second"), at("outputs")));
+        assert!(root.keep(session, 0, b"mine").is_err());
+        assert!(Root::made(&at("outputs")).is_err());
+        ok(std::fs::remove_file(at("outputs")));
+        ok(std::fs::rename(at("away"), at("outputs")));
+        ok(std::fs::remove_dir_all(at("outputs/s~1")));
+        ok(symlink(at("second/s~1"), at("outputs/s~1")));
+        assert!(root.keep(session, 0, b"mine").is_err());
+        let theirs = std::fs::read_to_string(at("second/s~1/0"));
+        assert_eq!(theirs.ok().as_deref(), Some("theirs"));
     }
-    let mut new = std::fs::DirBuilder::new();
-    new.recursive(true).mode(0o700).create(dir)?;
-    let path = dir.join(n.to_string());
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&path)?;
-    file.write_all(body)?;
-    file.sync_all()?;
-    Ok(path)
 }
