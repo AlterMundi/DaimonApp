@@ -111,7 +111,7 @@ written right after the topic is created and before any human message
 | Any other command or subcommand (`/status`, `/stop status`, `/stop release`), a control the old engine did not name, a web control | A notice at the home, once: "... is not available in this conversation yet ... keeps serving". No state change |
 | A Telegram update without `x_control` (a caption "/resume", any command-looking text) | An ordinary message. State changes only on an operation the old engine recognized; there is no fallback parse (switch-on requires a Gateway with this PR) |
 | Instruction routed by a human from another surface (DaimonApp, another topic) | Cancelled by the old engine before it is journaled (`routing::dispatch`), in both modes; the entry refuses one that still arrives. The new engine has no path to answer at that origin, and answering anywhere else is the wrong destination |
-| Session request of an old-engine conversation (`obligation`, `from`) | With a door (below) it does not come through the journal. Without one, coordination off: refused by the old engine before admission (the tool's answer says so); one that still arrives gets a refusal event. On: an original attributed to that conversation, answered internally |
+| Session request of an old-engine conversation (`obligation`, `from`) | With a door (below) it does not come through the journal. Without one, coordination off: refused by the old engine before admission (the tool's answer says so); one that still arrives is refused and logged. On: an original attributed to that conversation, answered internally |
 
 ## Cross-engine coordination is a switch
 

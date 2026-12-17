@@ -40,13 +40,6 @@ pub(crate) enum Item {
     /// An operation this entry does not offer: answered with this notice at
     /// the conversation's home, once; nothing else changes (never a stop).
     Unavailable(String),
-    /// A session request of an old-engine conversation while cross-engine
-    /// coordination is off: refused with a visible answer to the requester
-    /// (one ledger event), never run here.
-    RefusedRequest {
-        /// The obligation.
-        obligation: String,
-    },
     /// Nothing to do (logged with its reason).
     Refused(String),
 }
@@ -103,7 +96,7 @@ pub(crate) fn run(handle: &HostHandle, config: &Config, flag: &Flag) {
                         // A Resume after it does not wait for it either.
                         let resume = Item::Control("resume".into());
                         if let Some(i) = asked.iter().skip(n).position(|i| *i == resume) {
-                            apply(handle, config, flag, &items[n + i], resume);
+                            apply(handle, config, &items[n + i], resume);
                         }
                         None
                     }
@@ -115,7 +108,7 @@ pub(crate) fn run(handle: &HostHandle, config: &Config, flag: &Flag) {
                 what = Item::Read(Box::new(message), told);
             }
             // The items after one that waits do too.
-            if !apply(handle, config, flag, e, what) {
+            if !apply(handle, config, e, what) {
                 break;
             }
             settle(flag, &media, e.seq);
@@ -176,7 +169,7 @@ pub(crate) fn settled(seq: u64, result: Option<Result<(), CoreError>>) -> bool {
 }
 
 /// Applies one item; true when it is settled (done, or refused for good).
-fn apply(handle: &HostHandle, config: &Config, flag: &Flag, e: &JournalEntry, what: Item) -> bool {
+fn apply(handle: &HostHandle, config: &Config, e: &JournalEntry, what: Item) -> bool {
     let key = item_key(e);
     let conv = ConversationId::new(&config.conversation.id);
     let result = match what {
@@ -200,9 +193,6 @@ fn apply(handle: &HostHandle, config: &Config, flag: &Flag, e: &JournalEntry, wh
             })
         }
         Item::Media(..) => return false,
-        Item::RefusedRequest { obligation } => {
-            return ledger::refuse_request(flag, &obligation, &e.payload);
-        }
         Item::Request(request) => receive_request(handle, config, &request).map(|r| r.map(|_| ())),
         Item::Original(incoming) => call(handle, move |core, now| {
             core.receive(now, *incoming).map(|_| ())
@@ -362,9 +352,10 @@ fn returned(config: &Config, p: &Value) -> Item {
     };
     let dedup = format!("instruction:{instruction}");
     match (p["obligation"].as_str(), p["from"].as_str()) {
-        (Some(obligation), Some(_)) if !config.cross_engine => Item::RefusedRequest {
-            obligation: obligation.into(),
-        },
+        // The old engine refuses it first, with the reason.
+        (Some(_), Some(_)) if !config.cross_engine => {
+            Item::Refused("a session request while coordination is off".into())
+        }
         // A session request of another conversation: attributed to it, never
         // to the human; its answer returns as a ledger event (ledger.rs).
         (Some(_), Some(_)) => match serde_json::from_value(p.clone()) {
@@ -619,15 +610,8 @@ mod tests {
     #[test]
     fn a_session_request_is_refused_while_coordination_is_off() {
         let p = json!({"instruction": "i1", "dedup": "instruction:i1", "text": "q", "from": "100:7", "obligation": "r1"});
-        assert_eq!(
-            item(
-                &config(),
-                &entry(EntryPoint::SessionRequest, IngressKind::Return, p)
-            ),
-            Item::RefusedRequest {
-                obligation: "r1".into()
-            }
-        );
+        let asked = entry(EntryPoint::SessionRequest, IngressKind::Return, p);
+        assert!(matches!(item(&config(), &asked), Item::Refused(_)));
     }
 
     fn recognized_update(text: &str, control: Value) -> Value {

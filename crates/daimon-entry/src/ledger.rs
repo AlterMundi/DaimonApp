@@ -68,49 +68,6 @@ fn news(core: &Core, after: Option<u64>) -> Option<(u64, Observation)> {
     (after != Some(at)).then(|| (at, core.observe()))
 }
 
-/// The text a requester receives when this conversation does not take
-/// cross-engine requests.
-pub(crate) const REFUSAL: &str = "Refused, not run: this conversation is on the new engine and does not take requests from conversations on the old engine yet. Ask the human in that conversation instead.";
-
-/// A session request that reached this entry while coordination is off (an
-/// old-engine release that does not refuse it first): one ledger event with
-/// the refusal, so the requester sees an answer; nothing runs here. True
-/// when settled.
-pub(crate) fn refuse_request(flag: &Flag, obligation: &str, payload: &Value) -> bool {
-    let event = format!(
-        "{obligation}:{}:refused",
-        EventKind::FinalUnconfirmed.as_str()
-    );
-    let body = json!({"text": REFUSAL, "refused": payload["instruction"]});
-    match flag.with(|s| {
-        if s.obligation(obligation)?.is_none() {
-            return Ok(false);
-        }
-        s.emit(
-            obligation,
-            &event,
-            EventKind::FinalUnconfirmed,
-            &body,
-            Engine::New,
-            now(),
-        )
-        .map(|_| true)
-    }) {
-        Some(Ok(true)) => true,
-        Some(Ok(false)) => {
-            eprintln!(
-                "daimon-entry: refused request {obligation} is not in the ledger; nothing to answer"
-            );
-            true
-        }
-        Some(Err(e)) => {
-            eprintln!("daimon-entry: refusal of {obligation} not recorded yet: {e}");
-            false
-        }
-        None => false,
-    }
-}
-
 /// The disposition of an answer by the shared rule, and the answer without
 /// its declaration; `None`: a declaration that does not cover it returns
 /// nothing.
