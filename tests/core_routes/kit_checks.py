@@ -196,7 +196,8 @@ K80 Claude has none of the tools that publish on claude.ai (#1616).
 K81 On every route a file goes out with the turn whose answer names it, and only
     so: one, two, one named twice, one that is missing, an answer with nothing
     else. No text or draft shows the line. One that is only written, also by work
-    of an earlier turn, or named in a code block, is not sent. A turn that was
+    of an earlier turn, or named in a code block, in commentary or in a draft
+    that is not the answer, is not sent. A turn that was
     asked to stop sends none, however it ends, and its files are told once.
 K82 A goal's continuation sends what it names, and nothing else.
 K83 Wherever the worker dies around an outcome, the next one knows of each file:
@@ -2713,6 +2714,17 @@ def k81(route):
         assert sent(got) == [txt] and answer(got) == [], got
         got = a.run('t7', 'How [fixture:sends=b.txt,quoted]')
         assert not got.get('files') and '```\n<daimon-file>b.txt</daimon-file>\n```' in answer(got)[-1], got
+        assert a.late() == [], a.late()
+        a.seen.clear()  # it shows the line, as it should
+        # What is not in the answer names nothing for it.
+        for tid, more, files in (('a1', '', []), ('a2', ',sends=b.txt', [txt]), ('a3', ',sends=b.txt,reply_empty', [txt])):
+            got = a.run(tid, f'Aside [fixture:aside=private.txt{more}]')
+            assert sent(got) == files and 'could send' not in json.dumps(answer(got)), got
+        got = a.run('a4', 'Aside [fixture:aside=private.txt,reply_empty]')
+        if route in ('codex', 'acp-muse'):  # with no other message, the commentary is the answer
+            assert len(sent(got)) == 1 and answer(got) == ['I could send this:'], got
+        else:
+            assert sent(got) == [] and answer(got) == [], got
         assert a.late() == [], a.late()
 
         for tid, how in (('s1', 'slow=1600,deaf'), ('s2', 'hold,early')):

@@ -57,7 +57,9 @@ KEYS = {'steer_late', 'steer_order', 'start_reply_late', 'reply', 'slow', 'hold'
         # sends=A+B writes these files in the workspace and the answer names
         # them (A? is not written, /PATH is absolute); with `early` the first
         # draft does too, with `quoted` it only shows how that is written.
-        'sends', 'early', 'quoted'}
+        # aside=A names it in a text that is not in the answer: commentary
+        # (Codex, Muse), a draft that is given up (Claude), a thought (ACP).
+        'sends', 'early', 'quoted', 'aside'}
 
 
 def parse(text):
@@ -254,6 +256,10 @@ def naming(d):
     """The lines of an answer that name the files it sends."""
     lines = [f'<daimon-file>{n.rstrip("?")}</daimon-file>' for n in str(d.get('sends') or '').split('+') if n]
     return '\n'.join(['```', *lines, '```'] if d.get('quoted') else lines)
+
+
+def aside(d):
+    return f'I could send this:\n{naming({"sends": d["aside"]})}'
 
 
 def compose(prompt, d, *told, **more):

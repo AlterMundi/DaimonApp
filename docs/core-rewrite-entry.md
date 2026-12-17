@@ -356,12 +356,14 @@ An adapter that learns of a file declares it by giving the kit
 Every harness sends a file by naming it in its answer, on a line of its own:
 `<daimon-file>PATH</daimon-file>`, absolute or from the workspace. Its standing
 text says so (`RULE` in `adapters/kit/src/files.rs`). Only the turn's own words
-make a file the turn's: the kit takes the line out of the text and declares the
-file with the completed outcome, a private copy of it where the core gave a
-directory. One that is missing or outside the workspace is declared as it was
-named, and the core tells why it is not sent. The line counts only at the start
-of a line and outside code blocks, so a quote or an example stays text. A
-message that names a file waits for the end of the turn, and no draft shows the
+make a file the turn's: when it ends, the kit reads the names from the very
+texts it publishes as the answer, takes those lines out and declares the files
+with the completed outcome, a private copy of each where the core gave a
+directory. Commentary beside an answer, and a draft that was given up, send
+nothing; commentary that is all a turn said is its answer. One that is missing
+or outside the workspace is declared as it was named, and the core tells why it
+is not sent. The line counts only at the start of a line and outside code
+blocks, so a quote or an example stays text. No message or draft shows the
 line. A turn that was asked to stop sends no file, however it ends, and neither
 does text outside any turn: each file they name is told once with its place.
 The `<daimon-result>` declaration cannot carry this: it is one valid block with

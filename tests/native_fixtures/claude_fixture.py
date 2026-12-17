@@ -18,7 +18,7 @@ import time
 import uuid
 
 from codex_fixture import ask_server
-from directives import Mcp, Native, compose, controller, first_work, parse, soak_mark, strip, working
+from directives import Mcp, Native, aside, compose, controller, first_work, parse, soak_mark, strip, working
 
 CONT = 'Continue working on the goal: '
 
@@ -208,6 +208,8 @@ class Harness:
         self.soak('first_text')
         if not d.get('reply_empty'):
             self.draft(working(d))
+        if d.get('aside'):
+            self.draft(aside(d))
         self.first_work(d, text)
         if d.get('hook_stop'):
             return self.hook_stopped()

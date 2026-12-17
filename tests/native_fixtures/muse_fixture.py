@@ -21,7 +21,7 @@ import time
 import uuid
 
 from codex_fixture import ask_server
-from directives import Native, compose, controller, first_work, parse, soak_mark, working
+from directives import Native, aside, compose, controller, first_work, parse, soak_mark, working
 
 QUOTA = 'API error 429 Too Many Requests: Subscription quota exhausted.'
 
@@ -353,6 +353,8 @@ class Muse:
         draft = self.item(turn, 'agentMessage', 'started', True, text='', messagePhase='finalAnswer')
         if not d.get('reply_empty'):
             self.note('item/delta', True, itemId=draft, field='text', delta=working(d))
+        if d.get('aside'):
+            self.say(turn, aside(d), 'commentary')
         self.first_work(turn, d, text)
         if late := self.session.pop('late_model', None):
             self.give(*late)
