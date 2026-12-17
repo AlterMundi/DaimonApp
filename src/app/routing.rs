@@ -822,6 +822,24 @@ pub(super) fn context_unavailable_notice(spanish: bool) -> &'static str {
     }
 }
 
+/// A correction the session may not have received. It names the text, because
+/// nothing sends it again: the human decides.
+fn unconfirmed_notice(text: &str, spanish: bool) -> String {
+    let mut quoted: String = text.chars().take(3000).collect();
+    if quoted.len() < text.len() {
+        quoted.push('…');
+    }
+    if spanish {
+        format!(
+            "No pude confirmar que la sesión haya recibido este mensaje. No lo repito, para no mandarlo dos veces. Si no ves una respuesta, mandalo de nuevo:\n\n{quoted}"
+        )
+    } else {
+        format!(
+            "The session may have received this message; acceptance is unconfirmed. I will not repeat it, so that it is not sent twice. If you see no answer, send it again:\n\n{quoted}"
+        )
+    }
+}
+
 pub(super) fn is_native_session_unavailable(reason: &str) -> bool {
     matches!(
         reason,
@@ -3233,15 +3251,26 @@ fn steer(app: App, i: Instruction, active: ActiveTurnSteerHandle) -> Result<()> 
                 }
             }
             _ => {
-                let _ = app.shared.store.interaction_transport(
+                let settled = app.shared.store.interaction_transport(
                     &i.id,
                     i.human_id,
                     active.turn_id,
                     P::Uncertain,
                     None,
                 );
+                if settled.is_err() {
+                    return; // Its turn's recovery found the native receipt meanwhile.
+                }
                 match app.shared.store.interaction_author(&i.id, i.human_id) {
-                    Ok(None) => notice(app.shared.clone(),i.origin,"The worker may have received this input; acceptance is unconfirmed. It was retained without replay.".into()),
+                    // The human's own words, also when they waited and went as a late packet.
+                    Ok(author)
+                        if author
+                            .as_ref()
+                            .is_none_or(|author| author["kind"] == "late_originals") =>
+                    {
+                        let text = unconfirmed_notice(&i.text, human_spanish(&app.shared));
+                        notice(app.shared.clone(), i.origin, text);
+                    }
                     // Between sessions, nobody else would say that it may be lost.
                     Ok(Some(author)) => {
                         let what = match author["kind"].as_str() {
@@ -3256,7 +3285,7 @@ fn steer(app: App, i: Instruction, active: ActiveTurnSteerHandle) -> Result<()> 
                         );
                         notice_original(app.shared.clone(), i.origin, text);
                     }
-                    Err(_) => {}
+                    Ok(None) | Err(_) => {}
                 }
             }
         }

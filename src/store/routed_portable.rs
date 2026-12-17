@@ -19,6 +19,9 @@ pub(crate) struct ConsoleTerminalReceipt {
     pub answer_id: Uuid,
     pub terminal_id: Uuid,
     pub text: String,
+    /// The turn's corrections that Claude took before this answer.
+    #[serde(default)]
+    pub corrections: Vec<Uuid>,
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -4218,10 +4221,15 @@ impl Store {
         receipt: &ConsoleTerminalReceipt,
         projection_entry: SessionKey,
     ) -> Result<Vec<Delivery>> {
+        let mut outcome =
+            json!({"phase":"completed","sessionId":receipt.session_id,"text":receipt.text});
+        if !receipt.corrections.is_empty() {
+            outcome["steerResults"] = json!([{"ids":receipt.corrections,"text":null}]);
+        }
         self.finish_routed_portable_inner(
             input,
             local,
-            &json!({"phase":"completed","sessionId":receipt.session_id,"text":receipt.text}),
+            &outcome,
             Some(projection_entry),
             None,
             Some((attempt, receipt)),
@@ -4838,11 +4846,8 @@ impl Store {
                    AND t.execution_harness='claude' AND t.status='failed' AND s.busy=0
                    AND NOT EXISTS(SELECT 1 FROM turns newer
                      WHERE newer.session_id=s.id AND newer.id>t.id
-                     AND (newer.native_thread_id IS NOT NULL OR newer.status='running'))
-                   AND NOT EXISTS(SELECT 1 FROM interaction_instructions correction
-                     WHERE correction.session_id=s.id AND correction.id<>?5
-                     AND json_extract(correction.doc,'$.local_turn')=t.id))",
-                params![local, input.human_id, attempt.to_string(), native, current.id],
+                     AND (newer.native_thread_id IS NOT NULL OR newer.status='running')))",
+                params![local, input.human_id, attempt.to_string(), native],
                 |row| row.get(0),
             )?;
             if current.phase == Phase::Accepted {
@@ -4918,7 +4923,6 @@ impl Store {
         .flatten();
         let mut deliveries = Vec::new();
         let mut exchange_inputs = Vec::new();
-        let mut cancelled_steers = 0;
         if current.phase == Phase::Submitting
             && matches!(outcome["phase"].as_str(), Some("completed" | "interrupted"))
             && current
@@ -4928,7 +4932,6 @@ impl Store {
             && current.native_thread.as_deref() == outcome["sessionId"].as_str()
             && let Some(cancelled) = outcome["cancelled"].as_array()
         {
-            cancelled_steers = cancelled.len();
             for id in cancelled {
                 let id = id.as_str().context("Invalid cancelled correction")?;
                 let steer = super::interaction::instruction_on(&tx, id, input.human_id)?
@@ -4994,6 +4997,7 @@ impl Store {
                             .context("Claude steer input missing")?;
                         anyhow::ensure!(
                             (steered.phase == Phase::Steering
+                                || (recovery.is_some() && steered.phase == Phase::Uncertain)
                                 || (steered.phase == Phase::Accepted
                                     && steered.native_turn.as_deref()
                                         == Some(result_anchor.as_str())))
@@ -5084,13 +5088,24 @@ impl Store {
             } else {
                 0
             };
-            if harness == Harness::Claude
-                && outcome["steerSubmitted"]
-                    .as_array()
-                    .is_some_and(|submitted| {
-                        submitted.len() > covered_steers + cancelled_steers + live_steers
-                    })
-            {
+            // Only a correction Claude took can still be working in the
+            // session. One it never confirmed is uncertain by itself.
+            let taken_steers: usize = if outcome["steerSubmitted"].is_array() {
+                tx.query_row(
+                    "SELECT count(*) FROM json_each(?1) sent JOIN interaction_instructions i
+                       ON i.id=sent.value AND i.session_id=?2 AND i.phase='accepted'
+                        AND json_extract(i.doc,'$.local_turn')=?3",
+                    params![
+                        outcome["steerSubmitted"].to_string(),
+                        current.target_session,
+                        local
+                    ],
+                    |r| r.get(0),
+                )?
+            } else {
+                0
+            };
+            if harness == Harness::Claude && taken_steers > covered_steers + live_steers {
                 tx.execute(
                     "UPDATE interaction_instructions
                     SET doc=json_set(doc,'$.native_claude_resume_fenced',json('true')) WHERE id=?1",
@@ -7424,6 +7439,8 @@ mod tests {
             "not handed over",
             "not confirmed",
             "the turn's answer",
+            "the turn completed without it",
+            "the turn completed and left it unanswered",
         ] {
             let file = tempfile::NamedTempFile::new()?;
             let defaults = super::super::tests::defaults();
@@ -7509,7 +7526,8 @@ mod tests {
             let steer = admit(42)?;
             let correction = Uuid::parse_str(&steer.id)?;
             store.interaction_transport(&steer.id, 100, local, Phase::Steering, None)?;
-            if case != "not confirmed" {
+            let confirmed = !matches!(case, "not confirmed" | "the turn completed without it");
+            if confirmed {
                 store.acknowledge_claude_steer(&root, local, &[&steer.id], None, false)?;
             }
             let reply = Uuid::new_v4();
@@ -7528,11 +7546,21 @@ mod tests {
             let outcome = if case == "the turn's answer" {
                 json!({"phase":"completed","sessionId":native,"text":"Sí.","steerSubmitted":[steer.id],
                     "steerResults":[{"ids":[steer.id],"text":null}]})
+            } else if case.starts_with("the turn completed") {
+                json!({"phase":"completed","sessionId":native,"text":"Listo.","steerSubmitted":[steer.id]})
             } else {
                 json!({"phase":"uncertain","sessionId":native,"steerSubmitted":[steer.id]})
             };
             store.finish_routed_portable(&root, local, &outcome, None, None)?;
-            if case == "not confirmed" {
+            let fenced: Option<bool> = store.conn.lock().unwrap().query_row(
+                "SELECT json_extract(doc,'$.native_claude_resume_fenced')
+                 FROM interaction_instructions WHERE id=?1",
+                [&root.id],
+                |row| row.get(0),
+            )?;
+            let unanswered = case == "the turn completed and left it unanswered";
+            assert_eq!(fenced, unanswered.then_some(true), "{case}");
+            if !confirmed {
                 store.interaction_transport(&steer.id, 100, local, Phase::Uncertain, None)?;
             }
             assert_eq!(offer(key, Uuid::new_v4())?.0, Receipt::Missing);
@@ -7714,7 +7742,18 @@ mod tests {
                 None,
             )?;
             assert!(!store.interaction_recover_telegram_owner(&blocked.id, 100)?);
+            // Claude took the first correction; nothing shows the second one.
+            let (taken, missed) = (admit(61)?, admit(62)?);
+            for steer in [&taken, &missed] {
+                store.conn.lock().unwrap().execute(
+                    "UPDATE interaction_instructions SET phase='uncertain',
+                       doc=json_set(doc,'$.phase','uncertain','$.local_turn',?2,'$.native_thread',?3)
+                     WHERE id=?1",
+                    params![steer.id, local, native],
+                )?;
+            }
             let receipt = ConsoleTerminalReceipt {
+                corrections: vec![Uuid::parse_str(&taken.id)?],
                 input_id: Uuid::parse_str(&first.id)?,
                 session_id: Uuid::parse_str(native)?,
                 root_id: Uuid::new_v4(),
@@ -7745,6 +7784,13 @@ mod tests {
                 |row| row.get(0),
             )?;
             assert_eq!(result_count, 1);
+            let phase = |id| {
+                store
+                    .interaction_instruction(id, 100)
+                    .map(|i| i.unwrap().phase)
+            };
+            assert_eq!(phase(&taken.id)?, Phase::Accepted);
+            assert_eq!(phase(&missed.id)?, Phase::Uncertain);
             let refused = admit(50)?;
             let conn = store.conn.lock().unwrap();
             let refused_turn: i64 = conn.query_row(
@@ -7851,6 +7897,7 @@ mod tests {
             )?;
             drop(conn);
             let late_reply = ConsoleTerminalReceipt {
+                corrections: Vec::new(),
                 input_id: Uuid::parse_str(&late.id)?,
                 session_id: Uuid::parse_str(native)?,
                 root_id: Uuid::new_v4(),

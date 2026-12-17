@@ -198,6 +198,9 @@ CLEAR_DRAFT_CANCEL_DELAY = 1.5
 CLEAR_DRAFT_CANCEL_INTERVAL = 5
 CLEARED_DRAFTS = "cleared-drafts.jsonl"
 NATIVE_ACCEPTANCE_TIMEOUT = 20
+# A submitted correction the transcript still does not show this long after Claude
+# finished and went idle is unconfirmed: the turn ends without it.
+CORRECTION_ARRIVAL_SECONDS = 15
 
 
 SUBSCRIPTION_TYPES = ("pro", "max", "team", "enterprise")
@@ -630,6 +633,9 @@ class Console:
         return False
 
     def paste(self, text):
+        """True once the text left the composer. After False the text was not
+        submitted if `paste_reached_enter` is False; otherwise only the
+        transcript can tell."""
         self.paste_reached_enter = False
         marker = text.split("\n", 1)[0]
         if not self.clear_draft():
@@ -1346,18 +1352,26 @@ def quota_continuation_packet(packet, transcript):
     return f"{packet}\n\n[Gateway resume context]\n{context}"
 
 
-def retained_terminal_receipt(path, native, input_id, *, correction=False, published=()):
+def retained_terminal_receipt(path, native, input_id, *, correction=False, published=(), corrections=()):
     """Read a finished original from the pinned console's native transcript.
 
+    `corrections` are the ones its turn pasted: the answer is the one after the
+    last of them that Claude took, and the receipt names those it took.
     `published` holds the replies the console forwarder publishes as their
     own messages; such a reply is never also recovered as a turn's answer.
     """
     root = answer = summary = terminal = met = snapshot = None
     parents = {}
+    taken = []
     for row in retained_transcript_rows(path, native):
         if row.get("uuid") and row.get("parentUuid"):
             parents[row["uuid"]] = row["parentUuid"]
         prompt = prompt_of(row)
+        arrived = {sid for sid, _ in goal_guard.gateway_packets(prompt or "")}.intersection(corrections)
+        if root is not None and arrived:
+            taken += [sid for sid in corrections if sid in arrived and sid not in taken]
+            answer = summary = terminal = met = snapshot = None
+            continue
         if goal_guard.names_original(prompt, input_id):
             if correction and row.get("type") == "attachment":
                 continue  # The separate user row proves native incorporation.
@@ -1404,10 +1418,14 @@ def retained_terminal_receipt(path, native, input_id, *, correction=False, publi
     if answer["uuid"] in published:
         raise ValueError("Native answer was published as its own message")
     text = text_of(answer).strip()
+    blocks, rest = split_marked_replies(text, taken)
+    if blocks:
+        text = rest or "\n\n".join(reply for _, reply in blocks)
     if len(text.encode()) > 65000:
         raise ValueError("Native answer exceeds the retained result bound")
     return {"inputId": input_id, "sessionId": native, "rootId": root["uuid"],
-            "answerId": answer["uuid"], "terminalId": terminal["uuid"], "text": text}
+            "answerId": answer["uuid"], "terminalId": terminal["uuid"], "text": text,
+            **({"corrections": taken} if corrections else {})}
 
 
 
@@ -3519,6 +3537,8 @@ def console_workspace(console):
 def run_turn(profile, scope, config, env, start, coordinates, send_outcome, console, acknowledgement, writer_fd):
     submitted_steers = []
     accepted_steers = set()
+    # Enter was pressed, but the write is not confirmed: only the transcript tells.
+    unconfirmed_steers = set()
     published_steers = set()
     released_steers = set()
     # Session-authored inputs steered into the turn: never published as the
@@ -3861,6 +3881,7 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
         return (goal_condition is not None and transcript_finished_at is not None
                 and set(submitted_steers).issubset(published_steers.union(answered_steers)))
 
+    written = True
     try:
         try:
             if "nativeGoalRearm" in start:
@@ -3881,20 +3902,28 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
             else:
                 declare_turn_origin(profile, native, packet, human_turn)
                 submission = original_paste(console, packet, transcript, native, start["inputId"])
-                if submission != "submitted":
-                    if submission == "not_submitted" and opening_created:
+                if submission == "not_submitted":
+                    if opening_created:
                         goal_guard.opening_path(console.state, start["inputId"]).unlink(missing_ok=True)
-                    reason = ("console_draft_not_submitted" if submission == "not_submitted"
-                              else "console_draft_unconfirmed")
-                    return outcome({"phase": submission, "sessionId": native, "reason": reason})
+                    return outcome({"phase": submission, "sessionId": native, "reason": "console_draft_not_submitted"})
+                written = submission == "submitted"
         except (OSError, subprocess.SubprocessError):
-            return outcome({"phase": "uncertain", "sessionId": native,
-                            "reason": "console_original_write_unconfirmed"})
+            if command_turn:
+                return outcome({"phase": "uncertain", "sessionId": native,
+                                "reason": "console_original_write_unconfirmed"})
+            written = False
         pasted_at = time.monotonic()
-        if steering:
+        # An original whose write is not confirmed can still appear in the
+        # transcript. Until it does, no correction is pasted: that would clear
+        # its draft from the composer.
+        steers_open = steering and written
+        if steers_open:
             cmw.send(coordinates, "steer_ready")
         while True:
             clear = None
+            if steering and not steers_open and root_seen:
+                steers_open = True
+                cmw.send(coordinates, "steer_ready")
             # Gateway frames: interrupt, steer, controller replies (via bridge).
             buffered = cmw.buffered_frame()
             ready = [] if inbox or buffered else select.select([sys.stdin] + ([listener] if listener else []), [], [], .5)[0]
@@ -3936,19 +3965,31 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
                             session_steers.add(sid)
                         if author_kind == "session_context":
                             no_reply_steers.add(sid)
-                        pending_steers[steer_packet] = sid
-                        # A failed paste may still have crossed the PTY boundary.
-                        submitted_steers.append(sid)
+                        console.paste_reached_enter = False
                         try:
                             declare_turn_origin(profile, native, steer_packet, human_turn)
-                            if console.paste(steer_packet) is False:
-                                return outcome({"phase": "uncertain", "sessionId": native,
-                                                "reason": "console_correction_write_unconfirmed"})
-                            if decider and (verdict == "urgent" or (mode in ("on", "reactive") and verdict == "normal")):
-                                decider.steer(sid)
+                            pasted = console.paste(steer_packet) is not False
                         except (OSError, subprocess.SubprocessError):
-                            return outcome({"phase": "uncertain", "sessionId": native,
-                                            "reason": "console_correction_write_unconfirmed"})
+                            pasted = False
+                        if pasted or console.paste_reached_enter:
+                            pending_steers[steer_packet] = sid
+                            submitted_steers.append(sid)
+                        if not pasted:
+                            # This says nothing about the turn, which goes on.
+                            # After Enter the correction can still appear in the
+                            # transcript. Before it, the correction was not
+                            # submitted: Gateway delivers it after this turn.
+                            # Neither is pasted again here nor owes an answer now.
+                            if console.paste_reached_enter:
+                                unconfirmed_steers.add(sid)
+                            else:
+                                session_steers.discard(sid)
+                                no_reply_steers.discard(sid)
+                            release_steer_replies(console.state, {sid})
+                            turn_wait_log(console.state)({"event": "steer_write_unconfirmed", "steerId": sid,
+                                                          "submitted": console.paste_reached_enter})
+                        elif decider and (verdict == "urgent" or (mode in ("on", "reactive") and verdict == "normal")):
+                            decider.steer(sid)
             if listener is not None and listener in ready:
                 bridge.serve()
             for row in () if goal_settling() else journal.poll():
@@ -4000,6 +4041,10 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
                     for sid in steers:
                         accepted_steers.add(sid)
                         last_accepted_at = time.monotonic()
+                        if sid in unconfirmed_steers:
+                            unconfirmed_steers.discard(sid)
+                            if sid not in session_steers:
+                                owe_steer_reply(console.state, start["inputId"], sid, live_replies)
                         if decider is not None:
                             decider.accepted(sid)
                         last_text = ""
@@ -4077,7 +4122,8 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
                     continued = goal_continues_after_reply(continued_goal, row, final_answer_id)
                     if continued is True:
                         if (root_seen and last_text and not goal_condition and not interrupted
-                                and set(submitted_steers).issubset(published_steers.union(answered_steers))):
+                                and set(submitted_steers).issubset(
+                                    published_steers.union(answered_steers, unconfirmed_steers))):
                             return outcome({"phase": "completed", "sessionId": native,
                                             **full_reply(last_text, start)})
                     if parent == final_answer_id and completed_goal_status(row, goal_condition):
@@ -4199,8 +4245,15 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
                     return outcome({"phase": "interrupted", "sessionId": native, "cancelled": []})
                 return outcome({"phase": "completed", "sessionId": native,
                                 **full_reply(last_text, start)})
-            if (transcript_finished_at is not None and now - transcript_finished_at >= 15
-                    and not set(submitted_steers).issubset(published_steers.union(answered_steers)) and idle_now(console)):
+            unanswered = set(submitted_steers) - published_steers.union(answered_steers)
+            if (transcript_finished_at is not None and unanswered
+                    and now - transcript_finished_at >= CORRECTION_ARRIVAL_SECONDS and idle_now(console)):
+                if (root_seen and last_text and not unanswered & accepted_steers
+                        and (not goal_condition or goal_verified)):
+                    # The turn is complete without them: Gateway reads from the
+                    # missing receipt that each of these is uncertain by itself.
+                    return outcome({"phase": "completed", "sessionId": native,
+                                    **full_reply(last_text, start)})
                 return outcome({"phase": "uncertain", "sessionId": native,
                                 "reason": "console_correction_terminal_unconfirmed"})
             if interrupted and time.monotonic() - interrupted_at > 3 and (stop_seen_at or not console.working()):
@@ -4266,7 +4319,9 @@ if __name__ == "__main__":
             profile, _ = load_profile(sys.argv[2])
             request = cmw.frame(5)
             known = {"inputId", "sessionId", "workspace"}
+            corrections = request.pop("corrections", []) if sys.argv[1] == "--terminal-receipt" else []
             if set(request) != known or not all(cmw.canonical_uuid(request.get(key)) for key in ("inputId", "sessionId")) \
+                    or not isinstance(corrections, list) or not all(map(cmw.canonical_uuid, corrections)) \
                     or request.get("workspace") != profile["workspace"]:
                 raise ValueError("Terminal receipt does not match the selected console")
             cfg = selected_config(profile, request["sessionId"])
@@ -4278,7 +4333,7 @@ if __name__ == "__main__":
                              if publish}
                 print(json.dumps(retained_terminal_receipt(path, request["sessionId"], request["inputId"],
                                                            correction=sys.argv[1] == "--correction-receipt",
-                                                           published=published)))
+                                                           published=published, corrections=corrections)))
         elif sys.argv[1] == "--unanswered-receipt":
             profile, _ = load_profile(sys.argv[2])
             request = cmw.frame(5)

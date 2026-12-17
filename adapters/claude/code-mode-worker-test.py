@@ -4260,6 +4260,178 @@ def load_console():
     return module
 
 
+class UnconfirmedPaste(unittest.TestCase):
+    """The composer cannot always confirm a paste. The transcript tells what
+    Claude took, and one unconfirmed write never costs the turn its answers."""
+    HARNESS = r"""import importlib.util, json, sys, threading, time
+from pathlib import Path
+from types import SimpleNamespace
+from uuid import uuid4
+
+spec = importlib.util.spec_from_file_location("console", sys.argv[1])
+worker = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(worker)
+state, native, mode = Path(sys.argv[2]), sys.argv[3], sys.argv[4]
+worker.CORRECTION_ARRIVAL_SECONDS = 4
+worker.NATIVE_ACCEPTANCE_TIMEOUT = 2
+transcript = state / "transcript.jsonl"
+worker.cmw.workspace_transcript = lambda *_: transcript
+worker.cmw.account_verified = lambda *_: True
+last = [None]
+
+def append(*rows):
+    with transcript.open("a") as out:
+        for row in rows:
+            row = dict(sessionId=native, isSidechain=False, uuid=str(uuid4()), parentUuid=last[0], **row)
+            last[0] = row["uuid"]
+            out.write(json.dumps(row) + "\n")
+
+def ask(packet):
+    append(dict(type="user", message={"content": packet}))
+
+def answer(text):
+    append(dict(type="assistant", requestId="req", message={
+        "model": "fixture", "stop_reason": "end_turn", "content": [{"type": "text", "text": text}]}))
+
+def stop():
+    append(dict(type="system", subtype="stop_hook_summary", preventedContinuation=False))
+    append(dict(type="system", subtype="turn_duration"))
+
+def later(seconds, *steps):
+    def run():
+        time.sleep(seconds)
+        for step in steps:
+            step()
+    threading.Thread(target=run, daemon=True).start()
+
+pasted = []
+def paste(packet):
+    pasted.append(packet)
+    first = len(pasted) == 1
+    if first and mode.startswith("original"):
+        console.paste_reached_enter = True
+        if mode == "original late":
+            later(1, lambda: ask(packet), lambda: answer("First answer."), stop)
+        return False
+    if first:
+        ask(packet)
+        return True
+    # The correction is written just as Claude ends its answer.
+    answer("First answer.")
+    if mode == "late":
+        later(.5, stop, lambda: ask(packet), lambda: answer("Second answer."), stop)
+    else:
+        stop()
+    console.paste_reached_enter = mode != "before enter"
+    return False
+
+console = SimpleNamespace(state=state, owned_server=lambda: True, running_session=lambda: native,
+                          screen=lambda: "", paste=paste, server_alive=lambda: True, working=lambda: False)
+start = worker.cmw.frame(3)
+coordinates = {key: start[key] for key in ("schema", "inputId", "sessionId")}
+worker.run_turn({"workspace": str(state)}, "fixture-scope", "", {}, start, coordinates,
+                lambda value: worker.cmw.send(coordinates, "outcome", outcome=value), console, False, None)
+assert len(pasted) <= 2, "a paste was repeated"
+"""
+
+    def turn(self, mode):
+        """(correction, frames after the decision, interim replies) of one turn."""
+        native, steer = str(uuid4()), str(uuid4())
+        coords = dict(schema=SCHEMA, inputId=str(uuid4()), sessionId=str(uuid4()))
+        frames = []
+        with TemporaryDirectory(prefix="claude-console-unconfirmed-") as root:
+            child = subprocess.Popen(["/usr/bin/python3", "-B", "-c", self.HARNESS, str(CONSOLE), root, native, mode],
+                                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0)
+            with child:
+                try:
+                    send(child, dict(**coords, type="start", freshNativeSessionId=native,
+                                     text="Fixture original", humanOriginal=True))
+                    self.assertEqual(read(child)["type"], "prepare_submission")
+                    send(child, dict(**coords, type="submission_decision", committed=True, observeAcceptance=True,
+                                     steering=True, liveCorrectionReplies=True))
+                    while not frames or frames[-1]["type"] != "outcome":
+                        frames.append(read(child))
+                        if frames[-1]["type"] == "steer_ready" and not mode.startswith("original"):
+                            send(child, dict(**coords, type="steer", id=steer, text="Fixture correction"))
+                    self.assertEqual(child.wait(timeout=5), 0)
+                finally:
+                    if child.poll() is None:
+                        child.kill()
+            interim = Path(root) / "interim-replies"
+            texts = interim.read_text() if interim.exists() else ""
+        return steer, frames, texts
+
+    def test_a_correction_written_as_claude_ends_its_answer_keeps_both_answers(self):
+        # Eko topic 69921, 2026-12-17: the paste was not confirmed, the turn
+        # ended as uncertain and both answers were lost.
+        steer, frames, interim = self.turn("late")
+        kinds = [frame["type"] for frame in frames]
+        self.assertEqual(kinds, ["steer_ready", "input_accepted", "steer_accepted", "steer_result", "outcome"])
+        self.assertEqual((frames[2]["ids"], frames[3]["ids"]), ([steer], [steer]))
+        outcome = frames[-1]["outcome"]
+        self.assertEqual((outcome["phase"], outcome["text"], outcome["steerSubmitted"]),
+                         ("completed", "Second answer.", [steer]))
+        self.assertTrue(interim, "the first answer goes out as its own message")
+
+    def test_a_correction_that_never_appears_is_uncertain_alone(self):
+        steer, frames, _ = self.turn("never")
+        outcome = frames[-1]["outcome"]
+        self.assertEqual((outcome["phase"], outcome["text"], outcome["steerSubmitted"]),
+                         ("completed", "First answer.", [steer]))
+        self.assertNotIn("steer_accepted", [frame["type"] for frame in frames])
+
+    def test_a_correction_that_never_reached_enter_stays_unsent(self):
+        # Gateway delivers it after the turn: it is not among the submitted ones.
+        _, frames, _ = self.turn("before enter")
+        outcome = frames[-1]["outcome"]
+        self.assertEqual((outcome["phase"], outcome["text"], outcome["steerSubmitted"]),
+                         ("completed", "First answer.", []))
+
+    def test_an_unconfirmed_original_is_watched_before_any_correction(self):
+        _, frames, _ = self.turn("original late")
+        self.assertEqual([frame["type"] for frame in frames], ["input_accepted", "steer_ready", "outcome"])
+        self.assertEqual(frames[-1]["outcome"]["text"], "First answer.")
+        _, frames, _ = self.turn("original never")
+        self.assertEqual([frame["type"] for frame in frames], ["outcome"])
+        self.assertEqual((frames[0]["outcome"]["phase"], frames[0]["outcome"]["reason"]),
+                         ("uncertain", "console_native_acceptance_unconfirmed"))
+
+    def test_the_retained_receipt_accounts_for_the_turn_s_corrections(self):
+        console = load_console()
+        native, original, taken, missed = [str(uuid4()) for _ in range(4)]
+        rows, last = [], None
+
+        def add(**row):
+            nonlocal last
+            rows.append(dict(sessionId=native, uuid=str(uuid4()), parentUuid=last, **row))
+            last = rows[-1]["uuid"]
+
+        def exchange(sid, text):
+            add(type="user", message={"content": f"[Gateway original {sid}]\nFixture."})
+            add(type="assistant", message={"content": text, "stop_reason": "end_turn"})
+            add(type="system", subtype="stop_hook_summary", preventedContinuation=False)
+            add(type="system", subtype="turn_duration")
+
+        exchange(original, "First answer.")
+        with TemporaryDirectory(prefix="claude-console-receipt-") as root:
+            path = Path(root) / "native.jsonl"
+
+            def receipt(*corrections):
+                path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+                path.chmod(0o600)
+                found = console.retained_terminal_receipt(path, native, original, corrections=corrections)
+                return found["text"], found.get("corrections")
+
+            self.assertEqual(receipt(taken, missed), ("First answer.", []))
+            add(type="user", message={"content": f"[Gateway original {taken}]\nFixture."})
+            with self.assertRaises(ValueError):
+                receipt(taken, missed)  # Claude took the correction and still works.
+            rows.pop()
+            last = rows[-1]["uuid"]
+            exchange(taken, f"[Gateway reply {taken}]\nSecond answer.\n[Gateway end reply {taken}]")
+            self.assertEqual(receipt(taken, missed), ("Second answer.", [taken]))
+
+
 class ConsoleWorkspaceSettle(unittest.TestCase):
     """Owner settle of a committed topic workspace on a pooled console."""
 

@@ -3472,6 +3472,7 @@ pub(super) async fn recover_claude_console(
     let sdk_receipt = sdk_quota || receipt_flag == "--sdk-topic-receipt";
     let correction = receipt_flag == "--console-correction-receipt";
     let unanswered = receipt_flag == "--console-unanswered-receipt";
+    let mut corrections = Vec::new();
     let root = if unanswered || correction {
         let root = store
             .bot_state_value(&format!("execution_root:{local}"))?
@@ -3486,7 +3487,13 @@ pub(super) async fn recover_claude_console(
     } else if sdk_receipt {
         None
     } else {
-        let aborted = resident::verify_console_receipt_boundary(resident, attempt, id, native)?;
+        let (aborted, written) =
+            resident::verify_console_receipt_boundary(resident, attempt, id, native)?;
+        anyhow::ensure!(
+            written.is_empty() || receipt_flag == "--console-terminal-receipt",
+            "This receipt does not account for the turn's corrections"
+        );
+        corrections = written;
         anyhow::ensure!(
             !aborted || resident::writer_unit_gone(resident, attempt).await,
             "The aborted console collector is still present"
@@ -3521,8 +3528,12 @@ pub(super) async fn recover_claude_console(
         .kill_on_drop(true)
         .spawn()?;
     let mut stdin = child.stdin.take().context("Console receipt pipe missing")?;
-    let mut request = serde_json::to_vec(&json!({"topicId":session.id.to_string(),
-        "inputId":id,"sessionId":native,"workspace":session.cwd}))?;
+    let mut request = json!({"topicId":session.id.to_string(),
+        "inputId":id,"sessionId":native,"workspace":session.cwd});
+    if !corrections.is_empty() {
+        request["corrections"] = json!(corrections);
+    }
+    let mut request = serde_json::to_vec(&request)?;
     request.push(b'\n');
     stdin.write_all(&request).await?;
     drop(stdin);

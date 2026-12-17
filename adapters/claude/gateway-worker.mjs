@@ -996,7 +996,10 @@ async function main() {
   const [flag, path, ...extra] = process.argv.slice(2);
   if (['--console-terminal-receipt', '--console-input-receipt', '--console-unanswered-receipt', '--console-correction-receipt'].includes(flag) && extra.length === 0) {
     const request = (await frames(process.stdin).next()).value;
-    if (!closed(request, ['topicId', 'inputId', 'sessionId', 'workspace'])
+    const { corrections, ...plain } = request ?? {};
+    if (!closed(plain, ['topicId', 'inputId', 'sessionId', 'workspace'])
+        || (corrections !== undefined && (flag !== '--console-terminal-receipt'
+          || !Array.isArray(corrections) || !corrections.every(id => UUID.test(id))))
         || !UUID.test(request.inputId) || !UUID.test(request.sessionId)
         || typeof request.workspace !== 'string' || !isAbsolute(request.workspace)) {
       throw new Error('Invalid console receipt coordinates');

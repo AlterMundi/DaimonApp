@@ -56,10 +56,20 @@ looks for a proof that the old writer is gone:
 
 - the existing exact proofs (aborted collector, accepted goal deadline);
 - a **terminated writer**: the worker journal has a terminal receipt; every
-  frame belongs to that original, its attempt and the pinned session and scope;
+  frame belongs to that original, its attempt and the pinned session and scope
+  (the one the turn resumed, or the one it created once Claude took the
+  original); the console itself can live on;
   the journal's native acceptance matches Gateway's receipt; and systemd reports
   the attempt's `daimon-worker-*.service` (`KillMode=control-group`) as
   inactive.
+
+A Claude console cannot always confirm a paste. One that failed before Enter was
+not submitted: an original is retained, and a correction is delivered after the
+turn. After Enter only the native transcript tells. The turn goes on and watches
+it: an original or a correction that appears is accepted and answered as any
+other. A correction that does not appear within 15 s of Claude's last answer is
+uncertain by itself. The turn completes with its answers, the session stays
+free, and the human is told once, with the text, because nothing sends it again.
 
 With a proof, Gateway records the existing boundary marker and releases only the
 resume fence. The older original stays uncertain and is **never replayed**. The
