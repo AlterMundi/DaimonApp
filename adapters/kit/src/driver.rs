@@ -1331,7 +1331,7 @@ impl<B: Backend> Driver<B> {
         // Exclusivity first: a second worker of the same native session waits
         // here, and only then takes over the socket the hooks reach.
         if let Some(n) = req.native.clone().or_else(|| req.fresh.clone()) {
-            match self.take_lock(&n, &req.session, recovering) {
+            match self.take_lock(&n, &req, recovering) {
                 Ok(true) => {}
                 Ok(false) => return,
                 Err(e) => {
@@ -1390,7 +1390,7 @@ impl<B: Backend> Driver<B> {
         };
         if req.native.is_none() {
             if self.lock.is_none() {
-                let own = self.take_lock(&native, &req.session, &[]);
+                let own = self.take_lock(&native, &req, &[]);
                 match own.and_then(|own| self.reachable(&req.socket).map(|()| own)) {
                     Ok(true) => {}
                     Ok(false) => return,

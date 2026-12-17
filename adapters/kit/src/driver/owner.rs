@@ -10,14 +10,13 @@
 //! until it can or a stop comes.
 
 use std::fs::{File, TryLockError};
-use std::path::Path;
 
+use daimon_core::lease::Lease;
 use daimon_core::process::ProcessId;
-use serde::{Deserialize, Serialize};
 
 use super::{
-    AdapterEvent, Backend, Driver, Duration, Instant, InterruptCause, Journal, Kit, Msg, PathBuf,
-    Request, Sender, SessionId, TurnId, TurnResult, Value, VecDeque, bridge, json,
+    AdapterEvent, Backend, Driver, Duration, Instant, InterruptCause, Journal, Kit, Msg, OpenReq,
+    PathBuf, Request, Sender, TurnId, TurnResult, Value, VecDeque, bridge, json,
 };
 use crate::journal::safe;
 
@@ -35,43 +34,20 @@ const LEAVE: Duration = Duration::from_secs(3);
 const ORPHAN: Duration = Duration::from_secs(30 * 60);
 const END: Duration = Duration::from_secs(2);
 
-/// What the holder of a lock says of itself, in a file beside the lock.
-#[derive(Default, Serialize, Deserialize)]
-struct Record {
-    worker: Option<ProcessId>,
-    socket: PathBuf,
-    /// The harness processes it started, which could outlive it.
-    natives: Vec<ProcessId>,
-}
-
-impl Record {
-    fn read(path: &Path) -> Self {
-        std::fs::read(path)
-            .ok()
-            .and_then(|body| serde_json::from_slice(&body).ok())
-            .unwrap_or_default()
-    }
-}
-
 /// The one-writer lock of a native session, held.
 pub(super) struct Lock {
     /// Held open for the lock on it; it has no content.
     _file: File,
     path: PathBuf,
-    record: Record,
+    record: Lease,
     /// The file may not say what the record does.
     stale: bool,
 }
 
 impl Lock {
-    /// Replaced whole: after a write that fails, even halfway, the file still
-    /// names its holder, who could not be asked to stop otherwise.
     fn write(&mut self) -> std::io::Result<()> {
         self.stale = true;
-        let body = serde_json::to_vec(&self.record).map_err(std::io::Error::other)?;
-        let tmp = self.path.with_extension("owner-tmp");
-        std::fs::write(&tmp, body)?;
-        std::fs::rename(&tmp, &self.path)?;
+        self.record.write(&self.path)?;
         self.stale = false;
         Ok(())
     }
@@ -83,7 +59,7 @@ impl<B: Backend> Driver<B> {
     pub(super) fn take_lock(
         &mut self,
         native: &str,
-        session: &SessionId,
+        req: &OpenReq,
         recovering: &[TurnId],
     ) -> std::io::Result<bool> {
         let state = self.kit.args.state_dir.clone();
@@ -103,19 +79,22 @@ impl<B: Backend> Driver<B> {
             match file.try_lock() {
                 // The owner is gone; a harness it left running is not a
                 // writer anyone can follow.
-                Ok(()) if Record::read(&path).natives.iter().all(|p| p.terminate(END)) => {
-                    break true;
+                Ok(()) => {
+                    let left = Lease::read(&path)?.unwrap_or_default();
+                    if left.natives.iter().all(|p| p.terminate(END)) {
+                        break true;
+                    }
                 }
-                Ok(()) => {}
                 Err(TryLockError::WouldBlock) => {
-                    let owner = Record::read(&path);
+                    // One that cannot be asked is waited for.
+                    let owner = Lease::read(&path).ok().flatten().unwrap_or_default();
                     let left = Journal::load(&Journal::path(&state, native)).ok().flatten();
                     let left = left.and_then(|j| j.busy);
                     if awaited.is_none() && (left.is_some() || unsaved) {
                         // Nobody waits for the turn it runs, or ran.
                         stop.get_or_insert_with(Instant::now);
                     }
-                    let ask = json!({ "kind": "writer", "session": session,
+                    let ask = json!({ "kind": "writer", "session": req.session,
                         "turn": awaited.or(left.as_ref()), "stop": stop.is_some() });
                     let mut attached = false;
                     if let Ok(said) = bridge::ask(&owner.socket, &ask, ASK) {
@@ -161,9 +140,11 @@ impl<B: Backend> Driver<B> {
             let mut lock = Lock {
                 _file: file,
                 path,
-                record: Record {
+                record: Lease {
                     worker: ProcessId::of(std::process::id())?,
-                    ..Record::default()
+                    session: Some(req.session.clone()),
+                    conversation: Some(req.conversation.clone()),
+                    ..Lease::default()
                 },
                 stale: true,
             };

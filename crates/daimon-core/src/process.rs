@@ -4,9 +4,7 @@
 //! be asked to stop.
 
 use std::io::{self, ErrorKind};
-use std::os::unix::net::UnixStream;
-use std::path::Path;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use rustix::io::Errno;
 use rustix::process::{Pid, PidfdFlags, Signal, pidfd_open, pidfd_send_signal};
@@ -26,6 +24,13 @@ pub struct ProcessId {
 fn boot() -> io::Result<String> {
     let id = std::fs::read_to_string("/proc/sys/kernel/random/boot_id")?;
     Ok(id.trim().to_string())
+}
+
+/// When this boot began.
+pub(crate) fn booted() -> Option<SystemTime> {
+    let up = std::fs::read_to_string("/proc/uptime").ok()?;
+    let up = up.split_whitespace().next()?.parse().ok()?;
+    SystemTime::now().checked_sub(Duration::try_from_secs_f64(up).ok()?)
 }
 
 /// A process as the kernel shows it.
@@ -85,21 +90,6 @@ impl ProcessId {
             start: s.start,
             boot,
         }))
-    }
-
-    /// The process that listens on this Unix socket, as the kernel says: it
-    /// need not answer. None when nobody does.
-    pub fn listening(socket: &Path) -> io::Result<Option<Self>> {
-        match UnixStream::connect(socket) {
-            Ok(stream) => {
-                let peer = rustix::net::sockopt::socket_peercred(&stream)?.pid;
-                Self::of(u32::try_from(peer.as_raw_pid()).map_err(io::Error::other)?)
-            }
-            Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::ConnectionRefused) => {
-                Ok(None)
-            }
-            Err(e) => Err(e),
-        }
     }
 
     /// This very process, until it is reaped.

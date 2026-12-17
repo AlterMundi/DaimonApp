@@ -40,6 +40,7 @@ use std::net::TcpListener;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use daimon_core::contract::AdapterConfig;
 use daimon_core::engine::NewConversation;
@@ -78,6 +79,9 @@ pub(crate) struct Config {
     /// read it). None: no file of a message is read.
     #[serde(default)]
     pub relay_secret: Option<PathBuf>,
+    /// How often what the workers left running is looked at.
+    #[serde(default = "lease_check")]
+    pub lease_check_ms: u64,
     /// Telegram writes per chat at most once per this many milliseconds.
     #[serde(default = "pacing")]
     pub telegram_pacing_ms: u64,
@@ -119,6 +123,23 @@ impl Config {
     /// Where the files of messages are, each named by its SHA-256.
     pub fn attachments(&self) -> PathBuf {
         self.dir.join("attachments")
+    }
+}
+
+fn lease_check() -> u64 {
+    600_000
+}
+
+/// Where the adapters keep their state, and what their workers started.
+fn adapter_state(config: &Config) -> PathBuf {
+    config.dir.join("adapter")
+}
+
+/// Ends, now and then, what the workers left.
+fn reap(handle: &HostHandle, config: &Config) {
+    while call(handle, |_, _| ()).is_some() {
+        daimon_core::lease::reap(&adapter_state(config));
+        std::thread::sleep(Duration::from_millis(config.lease_check_ms));
     }
 }
 
@@ -488,7 +509,7 @@ fn run(config: Config) -> Result<(), String> {
     std::fs::create_dir_all(&config.dir).map_err(|e| e.to_string())?;
     let launcher = EntryLauncher {
         adapter: config.adapter.clone(),
-        state_dir: config.dir.join("adapter"),
+        state_dir: adapter_state(&config),
         attachments: config.attachments(),
     };
     launcher.check(&config.conversation.harness)?;
@@ -555,6 +576,10 @@ fn run(config: Config) -> Result<(), String> {
     }
     {
         let (handle, config) = (handle.clone(), config.clone());
+        std::thread::spawn(move || reap(&handle, &config));
+    }
+    {
+        let (handle, config) = (handle.clone(), config.clone());
         std::thread::spawn(move || telegram::run(&handle, &config));
     }
     if let Some(identity) = standing.clone() {
@@ -569,10 +594,10 @@ fn run(config: Config) -> Result<(), String> {
     let listener = TcpListener::bind(&config.status).map_err(|e| e.to_string())?;
     let addr = listener.local_addr().map_err(|e| e.to_string())?;
     {
-        let handle = handle.clone();
+        let (handle, state) = (handle.clone(), adapter_state(&config));
         std::thread::spawn(move || {
             http::serve(&listener, move |req| {
-                status(&handle, &reports, standing.as_deref(), req)
+                status(&handle, &state, &reports, standing.as_deref(), req)
             });
         });
     }
@@ -588,10 +613,11 @@ fn run(config: Config) -> Result<(), String> {
 /// The entry serves with or without the owner's MCP servers and plugins: one
 /// left out is named here with its reason and `ok` stays true.
 fn health(
+    state: &std::path::Path,
     reports: &[(&'static str, PathBuf)],
     standing: Option<&identity::Identity>,
 ) -> serde_json::Value {
-    let mut health = json!({ "ok": true });
+    let mut health = json!({ "ok": true, "processes": daimon_core::lease::alive(state) });
     if let Some(identity) = standing {
         health["standing_identity"] = identity.health();
     }
@@ -606,12 +632,13 @@ fn health(
 
 fn status(
     handle: &HostHandle,
+    state: &std::path::Path,
     reports: &[(&'static str, PathBuf)],
     standing: Option<&identity::Identity>,
     req: &http::Request,
 ) -> (u16, String) {
     match (req.method.as_str(), req.path.as_str()) {
-        ("GET", "/v1/health") => (200, health(reports, standing).to_string()),
+        ("GET", "/v1/health") => (200, health(state, reports, standing).to_string()),
         ("GET", "/v1/observe") => {
             match call(handle, |core, _| serde_json::to_value(core.observe())) {
                 Some(Ok(v)) => (200, v.to_string()),

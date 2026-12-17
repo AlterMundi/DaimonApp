@@ -186,6 +186,9 @@ K79 A damaged journal is no new one: the session does not open, and says why, an
 K76 The owner's list is read again at each native start: a server or a tool
     taken back is gone, and without a list that can be read nothing of it is
     given. A server too long for a command line is left out, the rest start.
+K68 An owner whose record cannot be read is not taken for nobody: the session
+    does not open and the record stays, until a boot has ended what it named. A
+    harness that cannot be written down gets no work (#1635).
 
 usage: kit_checks.py TARGET_DIR
 """
@@ -2943,6 +2946,56 @@ def k67():
         assert told(a) == ['chair'] * 4, a.late()
 
 
+def k68_unknown():
+    """A record that cannot be read does not say that nobody is there."""
+    def as_is(record):  # without the time of reading
+        s = record.stat()
+        return s.st_ino, s.st_mode, s.st_size, s.st_mtime_ns
+
+    for damage in (lambda r: r.write_bytes(r.read_bytes()[:40]), lambda r: r.chmod(0)):
+        def body(a, following, state, damage=damage):
+            tree = below(a.p.pid)
+            a.p.kill()
+            a.p.wait()
+            [record] = pathlib.Path(state).glob('adapter-*.owner')
+            damage(record)
+            as_it_was = as_is(record)
+            for recovering in (['t1'], []):
+                b = following(recovering)
+                seen = []
+                got = b.wait('open_failed', 5, seen)
+                assert got and record.name in got['reason'], f'opened beside an owner nobody knows: {seen}'
+                assert as_is(record) == as_it_was and left(tree), 'it was not left as it is'
+            for pid in left(tree):
+                os.kill(int(pid), signal.SIGKILL)
+            os.utime(record, (1, 1))  # before this boot: nothing it named is alive
+            assert following(['t1']).wait('opened', 10), 'a damaged record blocks its session for ever'
+            json.loads(record.read_text())
+        left_turn('claude-sdk', 'Work [fixture:slow=20000,soak=unknown,deaf]', body)
+
+
+def k68_unwritten():
+    """Who cannot be written down gets no work, and the record stays."""
+    def body(a, following, state):
+        assert a.wait('outcome', 10)
+        [record] = pathlib.Path(state).glob('adapter-*.owner')
+        said, tmp = record.read_text(), record.with_suffix('.owner-tmp')
+        tmp.mkdir()
+        for pid, _ in below(a.p.pid):
+            os.kill(int(pid), signal.SIGKILL)
+        time.sleep(0.5)
+        for request in turn('t2', 'Second'):
+            a.send(request)
+        out = a.wait('outcome', 10)
+        assert out and out['result']['result'] == 'refused_before_work' and record.read_text() == said, out
+        a.close()
+        b = following([])
+        assert b.wait('open_failed', 10) and record.read_text() == said, 'opened with nobody written down'
+        tmp.rmdir()
+        assert following([]).wait('opened', 10), 'not opened once it can be written'
+    left_turn('claude-sdk', 'Work [fixture:slow=300,soak=unwritten]', body)
+
+
 def main():
     only, failed = os.environ.get('KIT_CHECK', ''), []
     for name, fn in [('K1 a second worker waits for the owner before taking its hooks', k1),
@@ -3012,6 +3065,8 @@ def main():
                      ('K65 Claude is shown the pictures of a message', k65),
                      ('K66 Codex is shown the pictures of a message', k66),
                      ('K67 a Muse package goes to the turn whose tool gave it', k67),
+                     ('K68 a record that cannot be read gives no session away', k68_unknown),
+                     ('K68 a harness that cannot be written down gets no work', k68_unwritten),
                      ('K70 what may have been given is on the disk before it is given', k70),
                      ('K77 what may have been given is no proof of a native session', k77),
                      ('K78 nothing a dead worker left runs when the next one opens', k78),
