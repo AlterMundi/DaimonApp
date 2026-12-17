@@ -736,6 +736,7 @@ impl Muse {
                 Native::Woken(None)
             });
         } else if is_tool(item) {
+            self.ledger.hear(item);
             out.push(Native::Work(Spend::default()));
             if method == "item/started" {
                 // Muse asks nobody before a tool.
@@ -810,18 +811,16 @@ impl Muse {
         out.push(end);
     }
 
-    /// The files of the ledger that were not told yet. The turn in hand has
-    /// those written down since it was asked for; one from before, and any
-    /// while another asker has work here, is told with its place only.
+    /// The files of the packages this turn's tools gave. Any other that was not
+    /// told yet is told with its place only.
     fn made(&mut self) -> Vec<Native> {
-        let doubt = self.doubt();
         let told = self.ledger.gained().into_iter().map(|(made, of_it)| {
             let (path, name, digest) = (made.path, made.name, made.digest);
-            if doubt || !of_it {
+            if of_it {
+                Native::File { path, name, digest }
+            } else {
                 let text = daimon_adapter_kit::files::ready(&name, &path);
                 Native::Elsewhere { tool: None, text }
-            } else {
-                Native::File { path, name, digest }
             }
         });
         told.collect()
@@ -987,7 +986,6 @@ impl Backend for Muse {
         }
         lean::threshold(&kit.args)?;
         self.workspace = PathBuf::from(&req.workspace);
-        self.ledger = models::Ledger::of(&self.workspace);
         self.conversation.clone_from(&req.conversation.0);
         self.identity.clone_from(&req.identity);
         self.mcp.clone_from(&req.mcp);
@@ -1000,6 +998,8 @@ impl Backend for Muse {
             (self.before, self.unused) = (now.before, now.unused);
             self.resume(kit, &now.session)?;
         }
+        self.ledger = models::Ledger::of(&self.workspace, &kit.args.state_dir);
+        self.left = self.made();
         Ok(self.named.clone())
     }
 
@@ -1044,10 +1044,6 @@ impl Backend for Muse {
         );
         let mut input = vec![text_input(&text)];
         input.append(&mut self.images);
-        // A turn of Muse's own that runs still has what is written down now.
-        if self.running.is_none() {
-            self.ledger.begin();
-        }
         self.ours = Some(Ours {
             turn: command.clone(),
             command: command.clone(),
@@ -1168,6 +1164,9 @@ impl Backend for Muse {
     fn tick(&mut self, _kit: &mut Kit) -> Vec<Native> {
         let unsent = std::mem::take(&mut self.unsent);
         let mut out = std::mem::take(&mut self.left);
+        if out.is_empty() {
+            self.ledger.save();
+        }
         out.extend(unsent.then_some(Native::Ended(End::Unavailable)));
         out
     }
@@ -1184,11 +1183,13 @@ impl Backend for Muse {
         // not, the next turn resumes it where it was.
         let session = self.session.clone();
         self.launch(kit, &to, Some(&session), RELOCATE)?;
-        self.ledger.end();
         let left = self.made();
         self.left.extend(left);
+        self.ledger.save();
         self.workspace = to;
-        self.ledger = models::Ledger::of(&self.workspace);
+        self.ledger = models::Ledger::of(&self.workspace, &kit.args.state_dir);
+        let there = self.made();
+        self.left.extend(there);
         Ok(())
     }
 
@@ -1270,6 +1271,7 @@ impl Muse {
         self.pending.clear();
         self.work.clear();
         self.settled.clear();
+        self.ledger.forget();
     }
 }
 
