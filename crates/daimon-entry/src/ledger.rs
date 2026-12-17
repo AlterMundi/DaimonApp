@@ -299,13 +299,8 @@ fn deliver(handle: &HostHandle, config: &Config, flag: &Flag) {
         };
         let applied = apply_event(handle, flag, &e);
         if let Applied::Receipt(receipt) = &applied {
-            // Test hook (journeys): the receipt is lost after the effect
-            // while this file exists; the next pass finds the same return.
-            let lost = std::env::var_os("DAIMON_TEST_RECEIPT_FAILS")
-                .is_some_and(|m| std::path::Path::new(&m).exists());
-            if !lost
-                && let Some(Err(err)) =
-                    flag.with(|s| s.deliver(&e.event_id, Engine::New, receipt, now()))
+            if let Some(Err(err)) =
+                flag.with(|s| s.deliver(&e.event_id, Engine::New, receipt, now()))
             {
                 eprintln!(
                     "daimon-entry: receipt of {} not recorded yet: {err}",

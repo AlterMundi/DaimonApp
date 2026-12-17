@@ -36,8 +36,8 @@ Rows with coordination on:
    engine) and gets one reply; then #Rewrite consults the Integradora
    (a consultation of the new core) and gets one reply. Counted: what each
    harness received and what reached each promised destination.
-2. lost receipt: the entry applies a consultation's answer and loses the
-   ledger receipt; the redelivery finds the same return (one return, read
+2. lost receipt: the entry applies a consultation's answer and ends before
+   the ledger has its receipt; the redelivery finds the same return (one return, read
    once).
 3. lost journal ack: a human message the entry applied is marked unapplied
    (the ack was lost) and the entry restarts: one original, answered once.
@@ -75,7 +75,6 @@ D6. a Stop that waits in the journal goes before a request that comes while
 usage: j_rewrite_entry.py <daimon-entry> <daimon-reference-adapter> <telecodex> <daimon-engine-flag>
 """
 import json
-import os
 import pathlib
 import sqlite3
 import subprocess
@@ -144,7 +143,6 @@ class Rig:
         self.tmp = tempfile.TemporaryDirectory(prefix='core-rewrite-entry-')
         self.root = pathlib.Path(self.tmp.name)
         self.store = self.root / 'flag.sqlite'
-        self.receipt_fails = self.root / 'receipt-fails'
         self.j = old_fixture()
         with open(self.j.config, 'a') as fh:
             fh.write(f'\n[engine_flag]\nstore = "{self.store}"\ncross_engine = {str(cross_engine).lower()}\n')
@@ -185,8 +183,7 @@ class Rig:
         self.start()
 
     def spawn(self, config_path):
-        env = dict(os.environ, DAIMON_TEST_RECEIPT_FAILS=str(self.receipt_fails))
-        return subprocess.Popen([ENTRY, str(config_path)], stdout=self.log, stderr=self.log, env=env)
+        return subprocess.Popen([ENTRY, str(config_path)], stdout=self.log, stderr=self.log)
 
     def start(self):
         ready = pathlib.Path(self.config['ready_file'])
@@ -318,12 +315,17 @@ def lost_receipt(x):
     before = len(j.consulted)
     x.say(f'Ask the Integradora {q}. [fixture:consult={x.alpha}]')
     thread, turn, _ = x.consulted_turn(before + 1)
-    x.receipt_fails.touch()
     j.reply(thread, turn, f'The Integradora answers {m}')
-    wait('the return was applied with its receipt lost', lambda: x.harness_read(m) >= 1, 60)
-    pending = [e for e in x.events(x.rewrite) if m in json.dumps(e['body'])]
-    assert len(pending) == 1 and pending[0]['receipt'] is None, pending
-    x.receipt_fails.unlink()
+    wait('the return was applied and answered', lambda: x.posts(m), 60)
+    applied = [e for e in x.events(x.rewrite) if m in json.dumps(e['body'])]
+    assert len(applied) == 1 and applied[0]['receipt'], applied
+    x.kill()
+    with sqlite3.connect(x.store) as db:   # it ended before the receipt was written
+        event = (applied[0]['event_id'],)
+        db.execute('UPDATE obligation_events SET receipt=NULL, delivered_by=NULL, delivered_at=NULL WHERE event_id=?', event)
+        db.execute('DELETE FROM obligation_log WHERE event_id=?', event)
+        db.execute("UPDATE obligations SET state='open' WHERE id=?", (applied[0]['obligation']['id'],))
+    x.start()
     wait('the redelivery recorded the receipt', lambda: all(e['receipt'] for e in x.events(x.rewrite) if m in json.dumps(e['body'])))
     time.sleep(2)
     event = [e for e in x.events(x.rewrite) if m in json.dumps(e['body'])][0]
