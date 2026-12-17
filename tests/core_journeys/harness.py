@@ -69,11 +69,23 @@ class FakeBot:
         self.drop_when = None     # predicate: publish, then close without answering
         self.hold_when = None     # predicate: publish, then wait for release before closing
         self.release = threading.Event()
+        self.files = {}           # what a human attached, by file id
+        self.looked_up = []       # every getFile, by file id
+        self.downloads = []
+        self.give = threading.Event()  # cleared: a download waits for it
+        self.give.set()
         bot = self
 
         class Handler(BaseHTTPRequestHandler):
             def log_message(self, *a):
                 pass
+
+            def do_GET(self):
+                file_id = self.path.rsplit('/', 1)[-1]
+                with bot.lock:
+                    bot.downloads.append(file_id)
+                bot.give.wait(60)
+                self.reply(bot.files[file_id])
 
             def do_POST(self):
                 length = int(self.headers.get('Content-Length') or 0)
@@ -129,6 +141,11 @@ class FakeBot:
                             pass
                         return
                     return self.reply({'ok': True, 'result': {'message_id': message_id}})
+                if method == 'getFile':
+                    bot.looked_up.append(body['file_id'])
+                    if body['file_id'] not in bot.files:
+                        return self.reply({'ok': False, 'description': 'Bad Request: wrong file_id'}, 400)
+                    return self.reply({'ok': True, 'result': {'file_path': f'photos/{body["file_id"]}'}})
                 if method == 'sendMessageDraft':
                     with bot.lock:
                         bot.drafts.append(dict(body, t=time.monotonic()))
@@ -139,7 +156,7 @@ class FakeBot:
                 self.reply({'ok': False}, 404)
 
             def reply(self, value, status=200):
-                data = json.dumps(value).encode()
+                data = value if isinstance(value, bytes) else json.dumps(value).encode()
                 try:
                     self.send_response(status)
                     self.send_header('Content-Type', 'application/json')

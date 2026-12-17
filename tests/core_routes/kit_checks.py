@@ -158,6 +158,19 @@ K61 A package that no outcome can carry is told, with its place: one of Muse's
     own turn, or of a turn that was stopped. One of this turn goes out with it
     while another's work runs. One that changed is declared with the content it
     was to have, so the core refuses it.
+K62 A message with a picture is not steered into a running turn, where the
+    picture would be lost: it is declined and the next turn takes it (#1554).
+K63 A harness gets of a Telegram message only what it declares: Antigravity
+    sees the picture and gets the words of a clip, which is not kept; it is told
+    that a song is not read, and nobody is asked to write it down (#1554).
+K64 Claude gets where a voice message, a longer one and a song are, beside the
+    words of the first, also in a running turn. A file that is gone refuses the
+    turn before work (#1538, #1554).
+K65 Claude is shown the pictures of a message, also of one steered into a turn:
+    as image blocks in both stream profiles, up to 4 MiB; a larger one, one of
+    another type, and every one in a console by its path (#1554).
+K66 Codex is shown them as its own local images, in a turn and in a steer; one
+    of another type by its path (#1554).
 K67 A package goes to the turn whose tool gave its job, and to no other, whatever
     becomes of the ledger and whoever asks next: two people's jobs at once, one
     fetched in a later turn, a ledger emptied, replaced or put back. Any other is
@@ -2650,6 +2663,130 @@ def k61():
         assert (got[0]['path'], got[0]['digest']) == (str(model), was) and len(got) == 4, got
 
 
+def k62():
+    with Muse() as a:
+        a.open()
+        a.submit('t1', 'Work [fixture:slow=1500]')
+        time.sleep(0.6)
+        for attempt, files in (('s1', [{'name': 'photo.jpg', 'media_type': 'image/jpeg', 'bytes': 1, 'digest': 'sha256:0'}]), ('s2', [])):
+            request = steer('t1', attempt, 'Look')
+            request['input']['attachments'] = files
+            a.w.send(request)
+        a.outcome('t1')
+        acks = {e['attempt']: e['ack'] for e in a.seen if e['event'] == 'steered'}
+        assert acks == {'s1': 'declined', 's2': 'incorporated'}, acks
+
+
+def k63():
+    sys.path.append(str(pathlib.Path(__file__).resolve().parents[1] / 'core_journeys'))
+    sys.argv[1:] = [f'{TARGET}/daimon-test-entry', f'{TARGET}/daimon-reference-adapter']
+    from j_files_in import PNG, In, wait
+    route = 'acp-antigravity'
+    with In(adapter={'program': program(TARGET, route), 'profile': 'antigravity', 'args': adapter_args(route)}) as x:
+        x.send('p1', PNG, 'photo', caption='What is this?')
+        x.send('v1', b'good morning')
+        wait('both answers', lambda: x.texts('What is this?') and [t for t in x.texts('good morning') if 'Reply' in t])
+        [record] = (x.root / 'entry' / 'adapter').glob('native-*.json')
+        seen = [image for p in json.loads(record.read_text())['prompts'] for image in p['images']]
+        assert seen == [['image/png', hashlib.sha256(PNG).hexdigest()]], seen
+        picture, voice = x.originals()
+        assert picture['attachments'][0]['media_type'] == 'image/png' and voice['attachments'] == [], (picture, voice)
+        assert len(list((x.root / 'entry' / 'attachments').iterdir())) == 1, 'the clip was left'
+        x.send('a1', b'a song', 'audio')
+        wait('the notice', lambda: x.texts('The audio was not read: the harness of this conversation takes no sound'))
+        assert x.asked() == ['good morning'] and x.bot.downloads == ['p1', 'v1'], (x.asked(), x.bot.downloads)
+        for file_id, body, kind, size, why in (('w', b'x', 'webp', 1, 'takes no such picture'), ('g', b'GIF89a', 'png', 6, 'not the picture it says'),
+                                               ('l', b'x', 'png', 5 << 20, 'over 4 MB')):
+            x.send(file_id, body, 'document', file={'mime_type': 'image/' + kind, 'file_size': size})
+            wait(why, lambda: x.texts(why))
+
+
+def k64():
+    sys.path.append(str(pathlib.Path(__file__).resolve().parents[1] / 'core_journeys'))
+    sys.argv[1:] = [f'{TARGET}/daimon-test-entry', f'{TARGET}/daimon-reference-adapter']
+    from j_files_in import In, wait
+    for route in ('claude-sdk', 'claude-console'):
+        with In(adapter={'program': program(TARGET, route), 'profile': ROUTES[route][1], 'args': adapter_args(route)}) as x:
+            def named(body):
+                path = x.root / 'entry' / 'attachments' / hashlib.sha256(body).hexdigest()
+                return x.texts(str(path)) if path.exists() and path.read_bytes() == body else []
+
+            x.send('v1', b'good morning')
+            wait('the words and the clip', lambda: [t for t in named(b'good morning') if 'good morning' in t])
+            x.send('v2', b'a long story', file={'duration': 200})
+            wait('the long clip', lambda: named(b'a long story'))
+            x.send('a1', b'a song', 'audio')
+            wait('the song', lambda: named(b'a song'))
+            x.say('Work [fixture:slow=4000]')
+            wait('the turn', lambda: any(t['state'] == 'running' for t in x.observe()['turns']))
+            x.send('v3', b'and this')
+            [answer] = wait('the steered clip', lambda: named(b'and this'))
+            assert 'Reply: ' in answer and 'Work' in answer, answer
+            assert x.asked() == ['good morning', 'and this'], x.asked()
+
+    with Agy(route='claude-sdk') as a:
+        a.extra = ['--option', f'attachments={a.root}']
+        a.open()
+        gone = {'name': 'voice.ogg', 'media_type': 'audio/ogg', 'bytes': 1, 'digest': 'sha256:' + '0' * 64}
+        assert a.run('t1', 'Never sent', [gone]) == UNAVAILABLE and a.answers('t2'), a.seen
+
+
+def shown(route, pictures):
+    """What a harness that opens files gets of pictures. `pictures` reads, from
+    the fixture's record, what it was shown of them."""
+    sys.path.append(str(pathlib.Path(__file__).resolve().parents[1] / 'core_journeys'))
+    sys.argv[1:] = [f'{TARGET}/daimon-test-entry', f'{TARGET}/daimon-reference-adapter']
+    from j_files_in import JPEG, PNG, In, wait
+    large = PNG + bytes(5 << 20)
+    webp, gif = b'RIFF\0\0\0\0WEBP picture', b'GIF89a picture'
+    with In(adapter={'program': program(TARGET, route), 'profile': ROUTES[route][1], 'args': adapter_args(route)}) as x:
+        def kept(body, end):
+            return x.root / 'entry' / 'attachments' / (hashlib.sha256(body).hexdigest() + end)
+
+        def named(body, end):
+            path = kept(body, end)
+            return x.texts(str(path)) if path.exists() and path.read_bytes() == body else []
+
+        x.send('p1', JPEG, 'photo', caption='What is this?')
+        [answer] = wait('the answer', lambda: named(JPEG, '.jpg'))
+        assert 'What is this?' in answer, answer
+        # A tool changed it in place; the same picture is sent again.
+        kept(JPEG, '.jpg').write_bytes(JPEG[::-1])
+        x.send('p1', JPEG, 'photo', caption='Once more')
+        wait('the picture as it was sent', lambda: [t for t in named(JPEG, '.jpg') if 'Once more' in t])
+        for n, (body, kind, end) in enumerate(((gif, 'image/gif', '.gif'), (webp, 'image/webp', '.webp'), (large, 'image/png', '.png'),
+                                                (b'another', 'image/heic', ''), (b'not one', 'image/png', ''))):
+            x.send(f'd{n}', body, 'document', file={'mime_type': kind})
+            wait(kind, lambda: named(body, end))
+        x.say('Work [fixture:slow=4000]')
+        wait('the turn', lambda: any(t['state'] == 'running' for t in x.observe()['turns']))
+        x.send('p2', PNG, 'photo')
+        [answer] = wait('the steered picture', lambda: named(PNG, '.png'))
+        assert 'Reply: ' in answer and 'Work' in answer, answer
+        [record] = (x.root / 'entry' / 'adapter').glob('native-*.json')
+        record = json.loads(record.read_text())
+        pictures(record, [(JPEG, 'image/jpeg', kept(JPEG, '.jpg'))] * 2 + [(gif, 'image/gif', kept(gif, '.gif')),
+                          (webp, 'image/webp', kept(webp, '.webp')), (large, 'image/png', kept(large, '.png')),
+                          (PNG, 'image/png', kept(PNG, '.png'))])
+
+
+def k65():
+    def blocks(record, sent):
+        want = [[[kind, hashlib.sha256(body).hexdigest()]] for body, kind, _ in sent if len(body) <= 4 << 20]
+        assert len(want) == 5 and list(record['images'].values()) == want, record['images']
+
+    shown('claude-sdk', blocks)
+    shown('claude-agent-sdk', blocks)
+    shown('claude-console', lambda record, sent: None)
+
+
+def k66():
+    def local(record, sent):
+        assert record['images'] == [[str(path)] for _, _, path in sent], record['images']
+
+    shown('codex', local)
+
+
 def k67():
     with Muse() as a:
         a.open()
@@ -2892,6 +3029,11 @@ def main():
                      ('K59 what a dying worker never read is known as never given', k59),
                      ('K60 the 3D package of a Muse turn goes out with its outcome', k60),
                      ('K61 a Muse package no outcome can carry is told', k61),
+                     ('K62 a message with a picture is not steered', k62),
+                     ('K63 a harness gets of a message only what it declares', k63),
+                     ('K64 Claude gets where the sound of a message is', k64),
+                     ('K65 Claude is shown the pictures of a message', k65),
+                     ('K66 Codex is shown the pictures of a message', k66),
                      ('K67 a Muse package goes to the turn whose tool gave it', k67)]:
         if not name.startswith(only):
             continue

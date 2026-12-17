@@ -5,6 +5,8 @@ adapter uses: initialize with hook callbacks, user messages and their
 replay, partial text, assistant messages, rate-limit events, results,
 interrupts, Stop and UserPromptSubmit hooks, command hooks from --settings,
 the --mcp-config controller helper and the session transcript."""
+import base64
+import hashlib
 import json
 import os
 import pathlib
@@ -628,6 +630,9 @@ class Sdk(Harness):
     def is_steer(self, ev):
         if isinstance(ev, dict) and ev.get('type') == 'user':
             self.sent = ev.get('uuid')
+            if images := [b['source'] for b in ev['message']['content'] if b['type'] == 'image']:
+                self.native.record.setdefault('images', {})[self.sent] = [
+                    [i['media_type'], hashlib.sha256(base64.b64decode(i['data'])).hexdigest()] for i in images]
             return ''.join(b.get('text', '') for b in ev['message']['content'])
         return None
 

@@ -45,7 +45,7 @@ pub(crate) enum Outcome {
 pub(crate) fn outcome(sent: Sent) -> Outcome {
     match sent {
         Sent::Answered { status: 200, body } => {
-            let v: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+            let v: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
             Outcome::Published(v["result"]["message_id"].as_i64().map(|m| m.to_string()))
         }
         Sent::Answered { status: 429, .. } | Sent::Refused => Outcome::NotSent,
@@ -101,7 +101,7 @@ pub(crate) fn run(handle: &HostHandle, config: &Config) {
             };
             last = Some(Instant::now());
             if let Sent::Answered { status: 429, body } = &sent {
-                let v: Value = serde_json::from_str(body).unwrap_or(Value::Null);
+                let v: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
                 let secs = v["parameters"]["retry_after"].as_u64().unwrap_or(1).max(1);
                 blocked_until = Some(Instant::now() + Duration::from_secs(secs));
             }

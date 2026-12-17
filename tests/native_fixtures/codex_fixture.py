@@ -246,6 +246,7 @@ class AppServer:
                 t = self.load(p['threadId']) or {'id': p['threadId'], 'turns': []}
                 self.ok(msg, {'thread': t})
             elif method == 'turn/start':
+                self.images(p)
                 text = ''.join(i.get('text', '') for i in p.get('input', []))
                 tid = str(uuid.uuid4())
                 late, self.late = self.late, None
@@ -360,6 +361,10 @@ class AppServer:
             self.note('thread/status/changed', {'status': {'type': 'idle'}})
         self.note('turn/completed', {'turn': {'id': turn['id'], 'status': status, 'items': [], 'error': error}})
 
+    def images(self, p):
+        if paths := [i['path'] for i in p.get('input', []) if i['type'] == 'localImage']:
+            self.native.record.setdefault('images', []).append(paths)
+
     def scripted(self, turn, steps, steers, answer):
         """The steers of one turn, a, b... in order of arrival, acted out
         step by step: rX answers X as incorporated, eX echoes it as a user
@@ -465,6 +470,7 @@ class AppServer:
                 if p.get('expectedTurnId') != tid:
                     self.fail(msg, 'expected turn mismatch')
                     continue
+                self.images(p)
                 s = ''.join(i.get('text', '') for i in p.get('input', []))
                 steered.append(s)
                 self.native.received('steer', s)
