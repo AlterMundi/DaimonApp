@@ -543,6 +543,7 @@ impl Fixture {
                     attempts: t.attempts.clone(),
                     outcome: t.outcome.clone(),
                     stopped_early: None,
+                    given: None,
                 });
                 t.unreported = false;
             }
@@ -554,6 +555,7 @@ impl Fixture {
                     attempts: Vec::new(),
                     outcome: None,
                     stopped_early: None,
+                    given: None,
                 });
             }
         }

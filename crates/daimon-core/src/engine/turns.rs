@@ -97,6 +97,7 @@ impl Core {
                 // Before the session serves: what this worker reports as lost
                 // ran in an earlier one, and ends nothing here.
                 self.apply_recovered(sid, recovered);
+                self.tell_unanswered_steers(sid);
                 if let Some(link) = self.links.get_mut(sid) {
                     link.opened = true;
                 }
@@ -425,6 +426,15 @@ impl Core {
         let state = a.state;
         let oid = a.original.clone();
         self.put_attempt(a);
+        let waits = |a: &crate::model::Attempt| {
+            a.via == AttemptVia::Steer && a.state == AttemptState::ExposedUnconfirmed
+        };
+        if !turn.is_live()
+            && !self.attempts_of(&turn.id).iter().any(waits)
+            && let Some(link) = self.links.get_mut(sid)
+        {
+            link.steers_due = None;
+        }
         let Some(mut o) = self.state.originals.get(&oid).cloned() else {
             return;
         };
@@ -686,15 +696,67 @@ impl Core {
                 }
             }
         }
+        let link = self.link(&turn.session);
+        let here = link.opened && !link.ending;
+        // The answer to a steer may cross the end of its turn. The turn is
+        // over, so its worker may still give it for a while, and then the next
+        // one, which reads what this one left. Only then it is told.
+        let lost = *result == TurnResult::Uncertain;
         for oid in &unacknowledged_steers {
-            self.mark_uncertain(oid, None);
+            if lost {
+                self.mark_uncertain(oid, None);
+            } else {
+                self.set_phase(oid, Phase::Uncertain { since: self.now });
+            }
         }
-        // A native turn may still run in the worker that lost it: it is ended,
-        // and nothing else is served until a new one opened.
-        let lost = *result == TurnResult::Uncertain || !unacknowledged_steers.is_empty();
-        if lost && self.link(&turn.session).opened {
+        if here && !lost && !unacknowledged_steers.is_empty() {
+            let due = self.now.plus(self.config.interrupt_grace_ms);
+            self.links.entry(turn.session).or_default().steers_due = Some(due);
+        } else if here && lost {
+            // A native turn may still run in the worker that lost it: it is
+            // ended, and nothing else is served until a new one opened.
             self.end_worker(&turn.session);
         }
+    }
+
+    /// The steers of turns that are over with no answer, and nothing told.
+    pub(crate) fn unanswered_steers(&self, sid: &SessionId) -> Vec<(TurnId, OriginalId)> {
+        let of_this = |id: &TurnId| {
+            let turn = self.state.turns.get(id);
+            turn.is_some_and(|t| &t.session == sid && !t.is_live())
+        };
+        self.state
+            .attempts
+            .values()
+            .filter(|a| {
+                let original = self.state.originals.get(&a.original);
+                a.via == AttemptVia::Steer
+                    && a.state == AttemptState::ExposedUnconfirmed
+                    && original.is_some_and(|o| matches!(o.phase, Phase::Uncertain { .. }))
+                    && of_this(&a.turn)
+                    && !self.noticed(&a.original)
+            })
+            .map(|a| (a.turn.clone(), a.original.clone()))
+            .collect()
+    }
+
+    /// No answer to them comes any more: they are told, once.
+    fn tell_unanswered_steers(&mut self, sid: &SessionId) {
+        for (_, oid) in self.unanswered_steers(sid) {
+            if !self.noticed(&oid)
+                && let Ok(o) = self.original(&oid)
+            {
+                self.tell_uncertain(&o, None);
+            }
+        }
+    }
+
+    /// A notice said what became of it.
+    fn noticed(&self, id: &OriginalId) -> bool {
+        let covering = self.state.idx.covering.get(id).into_iter().flatten();
+        covering
+            .filter_map(|d| self.state.deliveries.get(d))
+            .any(|d| d.kind == DeliveryKind::Notice)
     }
 
     fn release_obligation(&mut self, oid: &OriginalId) {
@@ -715,9 +777,14 @@ impl Core {
         if !self.set_phase(oid, Phase::Uncertain { since: self.now }) {
             return;
         }
-        let Ok(o) = self.original(oid) else { return };
+        if let Ok(o) = self.original(oid) {
+            self.tell_uncertain(&o, past);
+        }
+    }
+
+    fn tell_uncertain(&mut self, o: &Original, past: Option<&EarlyStop>) {
         if !o.author.is_human() {
-            self.tell_uncertain(&o);
+            self.tell_uncertain_item(o);
             return;
         }
         let why = past.map_or_else(String::new, |p| {
@@ -726,7 +793,7 @@ impl Core {
         self.notice(
             Some(&o.conversation),
             o.return_address.clone(),
-            vec![oid.clone()],
+            vec![o.id.clone()],
             format!(
                 "{why}The work on this message was cut, and I cannot confirm how far it got. I do not repeat it by myself, and the conversation goes on. Send it again if it is still needed."
             ),
@@ -735,7 +802,7 @@ impl Core {
 
     /// An item no human wrote here (a request, a question, a module's) is told
     /// where its conversation is read (#1667).
-    fn tell_uncertain(&mut self, o: &Original) {
+    fn tell_uncertain_item(&mut self, o: &Original) {
         self.notice_home(
             &o.conversation,
             vec![o.id.clone()],
@@ -785,22 +852,16 @@ impl Core {
         if people.any(|o| o.author.is_human() && o.id != written.id) {
             return;
         }
-        let told = |id: &OriginalId| {
-            let covering = self.state.idx.covering.get(id).into_iter().flatten();
-            covering
-                .filter_map(|d| self.state.deliveries.get(d))
-                .any(|d| d.kind == DeliveryKind::Notice)
-        };
         let untold: Vec<Original> = self
             .state
             .originals
             .values()
             .filter(of_this)
-            .filter(|o| matches!(o.phase, Phase::Uncertain { .. }) && !told(&o.id))
+            .filter(|o| matches!(o.phase, Phase::Uncertain { .. }) && !self.noticed(&o.id))
             .cloned()
             .collect();
         for o in untold {
-            self.tell_uncertain(&o);
+            self.tell_uncertain_item(&o);
         }
         let lost_step = |t: &Turn| {
             let uncertain = matches!(
@@ -1349,6 +1410,16 @@ impl Core {
     fn apply_recovered(&mut self, sid: &SessionId, recovered: Vec<RecoveredTurn>) {
         let mut by_turn: BTreeMap<TurnId, RecoveredTurn> =
             recovered.into_iter().map(|r| (r.turn.clone(), r)).collect();
+        // What the last worker died without reading never reached its harness:
+        // it is proven unsent and waits again.
+        for r in by_turn.values_mut() {
+            let Some(given) = &r.given else { continue };
+            for a in self.attempts_of(&r.turn) {
+                if a.state == AttemptState::ExposedUnconfirmed && !given.contains(&a.id) {
+                    r.attempts.push((a.id, SteerAck::Declined));
+                }
+            }
+        }
         let waiting: Vec<Turn> = self
             .state
             .turns
@@ -1492,6 +1563,7 @@ impl Core {
             }
         }
         if !restart || session.state == SessionState::Archived {
+            self.tell_unanswered_steers(sid);
             return;
         }
         let waits = |core: &Self| core.failures.get(sid).is_some_and(|f| f.retry_at.is_some());
@@ -1623,6 +1695,14 @@ impl Core {
             self.emit(EventKind::ConsultationClosed { consultation: cid });
         }
         self.retry_opens();
+        let unanswered: Vec<SessionId> = self
+            .links
+            .iter_mut()
+            .filter_map(|(sid, l)| l.steers_due.take_if(|at| *at <= now).map(|_| sid.clone()))
+            .collect();
+        for sid in unanswered {
+            self.end_worker(&sid);
+        }
         let live: Vec<Turn> = self.live_turns().cloned().collect();
         for t in live {
             match t.interrupt_requested {
