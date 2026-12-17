@@ -34,12 +34,6 @@ ROUTES = {
     'acp-minimax': ('daimon-acp-adapter', 'minimax', 'acp'),
 }
 
-# Options per route: a surviving console's running turn is awaited no
-# longer than the journeys' turn deadline before the console is restarted. A
-# console left by a test that was itself killed ends after ten minutes.
-OPTIONS = {'claude-console': ['recover-wait-ms=2000', 'lease-ms=600000']}
-
-
 def adapter_args(route, test_faults=True):
     """The adapter's own configuration for a route: the fixture harness."""
     _, profile, face = ROUTES[route]
@@ -57,10 +51,11 @@ def adapter_args(route, test_faults=True):
                 '--version-arg', 'version', '--version-arg', '{state_dir}']
     if face == 'agy':
         args += ['--env', 'DAIMON_FIXTURE_STATE={state_dir}']
-    for o in OPTIONS.get(route, []):
-        args += ['--option', o]
     if test_faults:
         args.append('--test-faults')
+    if route == 'claude-console':
+        # One left by a test that was itself killed ends after ten minutes.
+        args += ['--option', 'lease-ms=600000']
     return args
 
 

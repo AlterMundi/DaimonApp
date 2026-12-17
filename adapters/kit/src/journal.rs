@@ -49,15 +49,6 @@ pub struct JTurn {
     pub stopped_early: Option<EarlyStop>,
 }
 
-impl JTurn {
-    /// It was given up with something of it perhaps still running: no proven
-    /// end, or a steer nobody answered, which runs as a turn of its own.
-    pub fn unproven(&self) -> bool {
-        self.outcome == Some(TurnResult::Uncertain)
-            || self.attempts.iter().any(|a| a.steer && a.ack.is_none())
-    }
-}
-
 /// A text the native session wrote outside any turn (#1680), kept so that a
 /// core that missed it gets it at the next open.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -68,6 +59,18 @@ pub struct JLate {
     pub turn: Option<TurnId>,
     /// Text.
     pub text: String,
+}
+
+/// What a person typed in the harness (its record has it), kept so that a core
+/// that missed it gets it at the next open.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct JTyped {
+    /// The record's own name for it, the same for every worker that reads it.
+    pub id: String,
+    /// Text.
+    pub text: String,
+    /// The harness was ended before it answered.
+    pub cut: bool,
 }
 
 /// The journal.
@@ -104,12 +107,18 @@ pub struct Journal {
     pub braked: Option<u64>,
     /// Test faults already used (once per original).
     pub faults: Vec<String>,
-    /// What a person typed in the harness since the last turn was given to it,
-    /// as the core was told (normalized).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub typed: Vec<String>,
     /// A turn was running when the last adapter left.
     pub busy: Option<TurnId>,
+    /// The last point of the native record where nothing ran and all before it
+    /// was told (see `Backend::rest`): the next worker reads from there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rest: Option<String>,
+    /// The prompts given to the harness since, whole (normalized).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub given: Vec<String>,
+    /// What people typed in the harness, oldest first (bounded).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub typed: Vec<JTyped>,
     /// Texts written outside any turn, oldest first (bounded).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub late: Vec<JLate>,
@@ -157,7 +166,6 @@ impl Journal {
 
     /// Adds a turn.
     pub fn push(&mut self, t: JTurn) {
-        self.typed.clear();
         self.turns.push(t);
         if self.turns.len() > KEEP_TURNS {
             let cut = self.turns.len() - KEEP_TURNS;
@@ -170,6 +178,15 @@ impl Journal {
         self.late.push(l);
         let cut = self.late.len().saturating_sub(KEEP_LATE);
         self.late.drain(..cut);
+    }
+
+    /// Adds what a person typed, once.
+    pub fn push_typed(&mut self, t: JTyped) {
+        if self.typed.iter().all(|known| known.id != t.id) {
+            self.typed.push(t);
+        }
+        let cut = self.typed.len().saturating_sub(KEEP_LATE);
+        self.typed.drain(..cut);
     }
 
     /// Evidence for one turn.

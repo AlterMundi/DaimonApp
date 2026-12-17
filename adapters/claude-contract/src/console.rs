@@ -8,8 +8,7 @@ use std::process::Command;
 use std::sync::mpsc::Sender;
 use std::time::Duration;
 
-use daimon_adapter_kit::journal::JTurn;
-use daimon_adapter_kit::{End, Kit, Msg, Native, OpenReq, bridge};
+use daimon_adapter_kit::{End, Journal, Kit, Msg, Native, OpenReq, bridge};
 use daimon_core::model::Spend;
 use daimon_core::process::ProcessId;
 use serde_json::{Value, json};
@@ -22,9 +21,9 @@ pub struct Console {
     socket: PathBuf,
     workspace: PathBuf,
     args: Vec<String>,
-    survived: bool,
     pub transcript: Option<String>,
-    offset: u64,
+    /// What was read of it, in bytes.
+    pub offset: u64,
     /// The stop and tool hooks that wait for their answer.
     held: HashMap<String, Sender<Value>>,
     /// The text of the messages since the prompt, without its spaces.
@@ -35,9 +34,6 @@ pub struct Console {
     /// the turn: it is over once they are.
     calls: HashSet<String>,
     hook_stopped: bool,
-    /// For each prompt, how often its hook told it more than its record did:
-    /// both tell each one, in either order, and it is one message.
-    told: HashMap<String, i64>,
     seq: u64,
     ticks: u32,
 }
@@ -314,14 +310,44 @@ impl Console {
             .unwrap_or(30_000)
     }
 
+    fn place(&mut self, kit: &Kit, native: &str) {
+        self.tmux = kit.args.option("tmux").unwrap_or("tmux").into();
+        self.socket = bridge::socket_path(&kit.args.state_dir, &format!("tmux:{native}"));
+    }
+
+    /// The console of the last worker is never taken over: it is ended, and
+    /// then what it recorded is read, once (#1667).
+    pub fn left(&mut self, kit: &Kit, journal: &Journal) -> Result<Vec<Native>, String> {
+        self.place(kit, &journal.native);
+        if !self.end() {
+            return Err("the console of the last worker does not end".into());
+        }
+        self.transcript.clone_from(&journal.transcript);
+        let Some(path) = &self.transcript else {
+            return Ok(Vec::new());
+        };
+        let told = match &journal.rest {
+            Some(rest) => transcript::offset(path, rest),
+            None => journal.turns.is_empty().then_some(0),
+        };
+        if told.is_none() {
+            eprintln!("{path} is not what was read before: what was typed since is not told");
+        }
+        let end = || std::fs::metadata(path).map_or(0, |m| m.len());
+        self.offset = told.unwrap_or_else(end);
+        let record = self.drain();
+        self.calls.clear();
+        self.hook_stopped = false;
+        Ok(record)
+    }
+
     pub fn open(&mut self, kit: &mut Kit, req: &OpenReq) -> Result<String, String> {
         let native = req
             .native
             .clone()
             .or_else(|| req.fresh.clone())
             .unwrap_or_else(crate::new_id);
-        self.tmux = kit.args.option("tmux").unwrap_or("tmux").into();
-        self.socket = bridge::socket_path(&kit.args.state_dir, &format!("tmux:{native}"));
+        self.place(kit, &native);
         let hook = |event: &str| {
             let command = [
                 req.helper.as_str(),
@@ -350,53 +376,18 @@ impl Console {
         self.args.push("--settings".into());
         self.args.push(path.display().to_string());
         self.workspace = PathBuf::from(&req.workspace);
-        if self.alive() {
-            // The console outlived the previous worker: take it over, and
-            // let people attach again (a handover that ended with this
-            // worker's start no longer holds the writer).
-            self.survived = true;
-            self.transcript.clone_from(&req.transcript);
-            self.reclaim_writer();
-            self.kept(kit);
-        } else {
-            let ws = self.workspace.clone();
-            self.launch(kit, &ws, req.started, Self::timeout(kit))?;
-        }
+        let ws = self.workspace.clone();
+        let resume = self.recorded() || (self.transcript.is_none() && req.started);
+        self.launch(kit, &ws, resume, Self::timeout(kit))?;
         Ok(native)
     }
 
-    /// What the transcript says since this turn was given to the console, and
-    /// whether that point is proven.
-    pub fn record(&mut self, turn: &JTurn) -> (Vec<Native>, bool) {
-        let prompt = turn.attempts.iter().find(|a| !a.steer);
-        let from = prompt
-            .and_then(|a| a.anchor_id.as_deref())
-            .zip(self.transcript.as_deref())
-            .and_then(|(anchor, path)| transcript::offset(path, anchor));
-        self.offset = from.unwrap_or(0);
-        (self.drain(), from.is_some())
-    }
-
-    /// The console was started with another standing identity than this one.
-    pub fn stale(&self, identity: &str) -> bool {
-        let given = format!("{} {}", quote("--append-system-prompt"), quote(identity));
-        std::fs::read_to_string(self.socket.with_extension("launch.sh"))
-            .is_ok_and(|launched| !launched.contains(&given))
-    }
-
-    /// A prompt that its hook (1) or its record (-1) tells: the first of the
-    /// two counts.
-    fn prompted(&mut self, text: String, from: i64) -> Option<Native> {
-        let key = packed(&text);
-        let balance = self.told.remove(&key).unwrap_or(0);
-        if balance + from != 0 {
-            self.told.insert(key, balance + from);
-        }
-        (balance * from >= 0).then_some(Native::Prompted(text))
-    }
-
-    pub fn busy(&mut self, _kit: &mut Kit) -> bool {
-        self.survived && self.alive()
+    /// The session has a record: Claude Code resumes no other. One whose first
+    /// prompt never reached it has none.
+    fn recorded(&self) -> bool {
+        self.transcript
+            .as_deref()
+            .is_some_and(|t| std::path::Path::new(t).exists())
     }
 
     pub fn revive(&mut self, kit: &mut Kit) -> Result<(), String> {
@@ -404,7 +395,7 @@ impl Console {
             return Ok(());
         }
         let ws = self.workspace.clone();
-        let resume = self.transcript.is_some();
+        let resume = self.recorded();
         self.launch(kit, &ws, resume, Self::timeout(kit))
     }
 
@@ -514,6 +505,16 @@ impl Console {
         let mut out = Vec::new();
         for e in transcript::read_new(&path, &mut self.offset) {
             let text = transcript::text(&e["message"]["content"]);
+            if let Some(text) = transcript::typed(&e) {
+                self.since_prompt.clear();
+                self.calls.clear();
+                self.hook_stopped = false;
+                out.push(Native::Recorded {
+                    id: e["uuid"].as_str().unwrap_or(&text).into(),
+                    text,
+                });
+                continue;
+            }
             match e["type"].as_str() {
                 Some("user") if e["message"]["content"][0]["type"] == "tool_result" => {
                     let ended =
@@ -523,14 +524,8 @@ impl Console {
                     }
                     out.extend(ended.into_iter().map(Native::ToolEnd));
                 }
-                Some("user") if text.starts_with("[Request interrupted") => {
+                Some("user") if transcript::interrupted(&text) => {
                     out.push(Native::Ended(End::Interrupted));
-                }
-                Some("user") if !text.trim().is_empty() => {
-                    self.since_prompt.clear();
-                    self.calls.clear();
-                    self.hook_stopped = false;
-                    out.extend(self.prompted(text, -1));
                 }
                 // A Stop hook leaves the same record, after the answer.
                 Some("attachment") => {
@@ -607,8 +602,9 @@ impl Console {
         let mut out = self.drain();
         match event {
             "UserPromptSubmit" => {
-                let text = input["prompt"].as_str().unwrap_or_default();
-                out.extend(self.prompted(text.into(), 1));
+                out.push(Native::Submitted(
+                    input["prompt"].as_str().unwrap_or_default().into(),
+                ));
                 let _ = reply.send(json!({}));
             }
             "Stop" => {
@@ -673,13 +669,9 @@ impl Console {
         let resume = moved.is_some();
         if let Some(t) = moved {
             self.transcript = Some(t);
-            self.offset = u64::MAX;
         }
         match self.launch(kit, &target, resume, 1_500) {
-            Ok(()) => {
-                self.skip_to_end();
-                Ok(())
-            }
+            Ok(()) => Ok(()),
             Err(e) => {
                 if let Some(t) = self
                     .transcript
@@ -689,7 +681,6 @@ impl Console {
                     self.transcript = Some(t);
                 }
                 let _ = self.launch(kit, &old, resume, Self::timeout(kit));
-                self.skip_to_end();
                 Err(if e == "unconfirmed" {
                     "silent".into()
                 } else {
@@ -697,14 +688,6 @@ impl Console {
                 })
             }
         }
-    }
-
-    fn skip_to_end(&mut self) {
-        self.offset = self
-            .transcript
-            .as_deref()
-            .and_then(|t| std::fs::metadata(t).ok())
-            .map_or(0, |m| m.len());
     }
 
     /// The console's own tmux server.
@@ -738,23 +721,18 @@ impl Console {
         }
     }
 
-    /// Ends the console and everything it runs, and sees it end.
-    pub fn kill(&mut self, _kit: &mut Kit) {
-        if !self
-            .server()
-            .is_some_and(|p| p.terminate(Duration::from_secs(2)))
-        {
-            self.tmux(&["kill-server"]);
-        }
+    /// Ends the console and everything it runs; true once it is seen gone.
+    fn end(&self) -> bool {
+        !self.alive()
+            || self
+                .server()
+                .is_some_and(|p| p.terminate(Duration::from_secs(2)))
     }
 
-    pub fn reset(&mut self, kit: &mut Kit) {
-        self.kill(kit);
-        self.survived = false;
-        let ws = self.workspace.clone();
-        let resume = self.transcript.is_some();
-        let _ = self.launch(kit, &ws, resume, Self::timeout(kit));
-        self.skip_to_end();
+    pub fn kill(&mut self, _kit: &mut Kit) {
+        if !self.end() {
+            self.tmux(&["kill-server"]);
+        }
     }
 }
 
