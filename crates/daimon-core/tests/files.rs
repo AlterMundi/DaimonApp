@@ -5,8 +5,9 @@ mod common;
 #[path = "common/place.rs"]
 mod place;
 
-use common::{Sim, c, caps, human};
-use daimon_core::contract::{AdapterEvent, Capabilities, SteerAck};
+use common::{Sim, c, caps, config, human};
+use daimon_core::Store;
+use daimon_core::contract::{AdapterEvent, Capabilities, Request, SteerAck};
 use daimon_core::events::EventKind;
 use daimon_core::files::{MAX_FILE_BYTES, digest};
 use daimon_core::ids::{HarnessName, HumanId};
