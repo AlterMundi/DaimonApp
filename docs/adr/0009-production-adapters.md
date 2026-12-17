@@ -168,14 +168,21 @@ cannot act out.
    console has shown anything, its end will arrive too, so only the core's
    deadline bounds the turn; a console that shows nothing for 2 min
    (`recover-wait-ms`) may have ended while nobody listened, so it is started
-   again and the turn is uncertain, unless a tool still runs. The worker reads
-   the transcript from where the journal says the turn's prompt was given, so it
-   knows the tools that run, an end that nobody heard, and which prompts are the
-   core's own corrections; what else was typed there is reported, once. The
-   calls of the turn get the core's replies while it is followed. An idle
-   console whose owner changed the standing identity meanwhile is started again
-   in the same native session; one that still works keeps the identity it has
-   until it next starts.
+   again and the turn is uncertain, unless a tool still runs. The calls of the
+   turn get the core's replies while it is followed. A console whose owner
+   changed the standing identity meanwhile is started again in the same native
+   session once nothing runs in it.
+
+   **The journal names the native turn the console works on**, ours or one that
+   a person typed there, in every write, until its end is proven or the console
+   is started again. While one is open no prompt is given to the console: the
+   session opens, or the turn is prepared, after that end, and a Stop takes the
+   waiting prompt back. Where a prompt of ours still got into a person's turn,
+   no answer can be told to be its own, and it is uncertain. The journal also
+   keeps the last point of the transcript where nothing ran and all was told:
+   the next worker reads from there, so it knows the tools that run, an end that
+   nobody heard, and which prompts are the core's own; what a person typed is
+   reported, once.
 
    A service manager that kills the whole control group cuts the turn anyway:
    a unit of the new core needs `KillMode=process`, or a stop only when no turn

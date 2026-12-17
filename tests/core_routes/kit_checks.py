@@ -149,15 +149,25 @@ K56 A console that may still run what its last worker could not account for (a
 K57 An idle console that outlives its worker reports once what a person typed in
     it meanwhile, and nothing older; it goes on as it is, or is started again
     when its owner's standing identity changed.
+K58 A console works on one native turn at a time, ours or one that a person
+    typed, and the journal names it until its end is proven or the console is
+    started again: no request gets the answer of another turn, whatever dies
+    when. A prompt that never reached the console is given up, once, and the
+    next one is answered; a turn is followed by a third worker as by the second;
+    a request waits for the end of the person's own turn, where a Stop takes it
+    back; what a person typed is told once, also after a request that was
+    prepared and not sent.
 
 usage: kit_checks.py TARGET_DIR
 """
+import concurrent.futures
 import functools
 import hashlib
 import json
 import os
 import pathlib
 import queue
+import random
 import re
 import resource
 import shutil
@@ -2151,6 +2161,237 @@ def k57():
         shutil.rmtree(root, ignore_errors=True)
 
 
+class Desk:
+    """A console, the workers that come and go over it, and a person at it."""
+
+    def __init__(self, *options):
+        self.root = pathlib.Path(tempfile.mkdtemp(prefix='kit-k58-'))
+        self.state, self.ws = self.root / 'state', self.root / 'ws'
+        self.ws.mkdir()
+        self.options, self.workers, self.seen, self.native = options, [], [], None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        for w in self.workers:
+            if w.p.poll() is None:
+                w.close()
+        subprocess.run(['pkill', '-f', str(self.root)], check=False)
+        shutil.rmtree(self.root, ignore_errors=True)
+
+    def worker(self, *options, recovering=()):
+        """The next worker, once it is open: the turns it recovered."""
+        given = [x for o in ('recover-wait-ms=1200', 'alive-every-ms=200', *self.options, *options) for x in ('--option', o)]
+        self.w = Worker('claude-console', str(self.state), 'h', given)
+        self.workers.append(self.w)
+        self.w.send({**open_req(str(self.ws), self.native), 'recovering': list(recovering)})
+        return self.opened()
+
+    def opened(self):
+        got = self.wait('opened', 40)
+        if got:
+            self.native = got['native_session']
+            return {t['turn']: t['outcome'] for t in got['recovered']}
+        return None
+
+    def wait(self, event, timeout):
+        """The next event of this kind, or None: at once if the worker dies."""
+        end = time.time() + timeout
+        while time.time() < end:
+            got = self.w.wait(event, 0.3, self.seen)
+            if got or (self.w.p.poll() is not None and self.w.q.empty()):
+                return got
+        return None
+
+    def kill(self):
+        self.w.p.kill()
+        self.w.p.wait()
+
+    def answer(self, tid, timeout=20):
+        got = self.wait('outcome', timeout)
+        assert got and got['turn'] == tid and got['result']['result'] == 'completed', f'{tid}: {got}'
+        return [p['text'] for p in got['result']['parts']]
+
+    def send(self, tid, text):
+        for request in turn(tid, text):
+            self.w.send(request)
+
+    def ask(self, tid, text):
+        self.send(tid, text)
+        return self.answer(tid)
+
+    def journal(self):
+        return json.loads(next(self.state.glob('adapter-*.json')).read_text())
+
+    def until(self, what):
+        end = time.time() + 10
+        while not what():
+            assert time.time() < end, 'it did not come to that'
+            time.sleep(0.02)
+
+    def record(self):
+        return ''.join(p.read_text() for p in self.state.glob('projects/*/*.jsonl'))
+
+    def typed(self):
+        return [e['text'] for e in self.seen if e.get('event') == 'external_original']
+
+
+def k58_lost():
+    with Desk() as d:
+        tmux = d.root / 'tmux'
+        tmux.write_text(f'#!/bin/sh\nfor a; do :; done\n[ "$a" = Enter ] && [ -e {d.root}/away ] && exec sleep 600\n'
+                        f'exec {shutil.which("tmux")} "$@"\n')
+        tmux.chmod(0o700)
+        d.options = (f'tmux={tmux}',)
+        assert d.worker() == {}
+        d.ask('t1', 'First')
+        (d.root / 'away').touch()
+        d.send('t2', 'Second [fixture:reply=SECOND]')
+        d.until(lambda: d.journal()['busy'] == 't2')
+        d.kill()
+        (d.root / 'away').unlink()
+        assert d.worker(recovering=['t2']) == {'t2': None}, 'it is not known how it ended'
+        assert d.ask('t3', 'Third [fixture:reply=THIRD]') == ['THIRD']
+        assert not d.wait('outcome', 1) and 'SECOND' not in d.record(), 'sent again'
+
+
+def k58_twice():
+    with Desk('recover-wait-ms=5000') as d:
+        d.worker()
+        d.ask('t1', 'First')
+        d.send('t2', 'Second [fixture:slow=6500,reply=PRIVATE_A]')
+        d.until(lambda: 'PRIVATE_A' in d.record())
+        d.kill()
+        d.w = Worker('claude-console', str(d.state), 'h', ['--option', 'recover-wait-ms=5000'])
+        d.workers.append(d.w)
+        d.w.send({**open_req(str(d.ws), d.native), 'recovering': ['t2']})
+        time.sleep(0.7)
+        type_in(str(d.state), 'A correction')
+        assert d.wait('external_original', 10), 'not told'
+        d.kill()
+        assert d.journal()['busy'] == 't2', 'nobody knows whose turn runs'
+        got = d.worker(recovering=['t2'])
+        assert got['t2'] and 'PRIVATE_A' in got['t2']['parts'][0]['text'], got
+        assert d.ask('t3', 'Third [fixture:reply=PUBLIC_B]') == ['PUBLIC_B']
+        assert d.typed() == ['A correction'], d.typed()
+
+
+def k58_away():
+    typed = 'Private note [fixture:slow=4000,reply=PRIVATE_A]'
+    for prepared in (False, True):
+        with Desk() as d:
+            d.worker()
+            d.ask('t1', 'First')
+            if prepared:
+                d.w.send(turn('t2', 'Never sent')[0])
+                assert d.wait('prepared', 10)
+            d.kill()
+            type_in(str(d.state), typed)
+            assert d.worker(recovering=['t2'] if prepared else []) == ({'t2': None} if prepared else {})
+            assert d.ask('t3', 'Question B [fixture:reply=PUBLIC_B]') == ['PUBLIC_B']
+            assert d.typed() == [typed] and 'Never sent' not in d.record(), d.typed()
+            d.kill()
+            d.worker()
+            d.ask('t4', 'Fourth')
+            assert d.typed() == [typed], 'told again'
+
+
+def k58_beside():
+    typed = 'Private note [fixture:slow=3000,reply=PRIVATE_A]'
+    with Desk() as d:
+        d.worker()
+        d.ask('t1', 'First')
+        type_in(str(d.state), typed)
+        assert d.wait('external_original', 5)
+        assert d.ask('t2', 'Question B [fixture:reply=PUBLIC_B]') == ['PUBLIC_B']
+        type_in(str(d.state), typed)
+        assert d.wait('external_original', 5)
+        d.send('t3', 'Taken back')
+        d.w.send({'op': 'interrupt', 'turn': 't3'})
+        got = d.wait('outcome', 2)
+        assert got and got['turn'] == 't3' and got['result']['result'] == 'interrupted', got
+        d.w.send(turn('t4', 'Only prepared')[0])
+        d.w.send({'op': 'interrupt', 'turn': 't4'})
+        assert d.wait('prepared', 2), 'a Stop waits for the turn of somebody else'
+        assert d.ask('t5', 'Question C [fixture:reply=PUBLIC_C]') == ['PUBLIC_C']
+        assert 'Taken back' not in d.record() and 'Only prepared' not in d.record()
+
+
+def k58_anywhere():
+    """The worker dies at each write of its journal in turn, and once more at
+    some write of the next, over questions and a person's turns in any order."""
+    def given(tid, outcome):
+        if outcome and outcome['result'] == 'completed':
+            said = re.findall(r'ANSWER_\w+', json.dumps(outcome['parts']))
+            assert said == [f'ANSWER_{tid}'], f'{tid} got {said}'
+            return True
+        return False
+
+    def typed(d, text):
+        try:
+            type_in(str(d.state), text)
+        except (ValueError, subprocess.CalledProcessError):
+            pass  # its console is being started again, or never had a session
+
+    def run(at):
+        rng = random.Random(at)
+        steps = ['ask', 'asked and typed', 'asked and typed', 'typed', 'typed']
+        rng.shuffle(steps)
+        with Desk() as d:
+            again, died = rng.randint(1, 5), False
+
+            def back(tid=None):
+                nonlocal again
+                while True:
+                    options, again = [f'die-at-save={again}'] if again else [], 0
+                    beside = threading.Timer(0.7, typed, (d, 'One more thing'))
+                    if tid and rng.random() < 0.7:
+                        beside.start()
+                    got = d.worker(*options, recovering=[tid] if tid else [])
+                    if beside.ident:
+                        beside.join()
+                    if got is not None:
+                        return given(tid, got.get(tid)) if tid else None
+                    assert d.w.p.poll() == 9 and options, f'did not open: {d.seen[-3:]}'
+            d.worker(f'die-at-save={at}')
+            for i, step in enumerate([*steps, 'ask', 'last']):
+                if d.w.p.poll() is not None:
+                    died = True
+                    back()
+                tid = f'{i}'
+                text = f'Step {tid} [fixture:slow={rng.choice([100, 1500])},reply=ANSWER_{tid}]'
+                if step == 'typed':
+                    typed(d, text.replace('ANSWER_', 'ANSWER_person'))
+                    continue
+                if step == 'asked and typed':
+                    text = re.sub(r'slow=\d+', 'slow=2500', text)
+                try:
+                    d.send(tid, text)
+                except OSError:
+                    pass
+                if step == 'asked and typed':
+                    end = time.time() + 8
+                    while text not in d.record() and d.w.p.poll() is None and time.time() < end:
+                        time.sleep(0.05)
+                    if text in d.record():
+                        typed(d, 'One more thing')
+                got = d.wait('outcome', 25)
+                if got:
+                    assert got['turn'] == tid, got
+                    answered = given(tid, got['result'])
+                else:
+                    assert d.w.p.poll() == 9, f'{tid}: no outcome ({steps}): {d.seen[-5:]}'
+                    died, answered = True, back(tid)
+                assert answered or step != 'last' or got is None, f'the last one was not answered: {got}'
+            return died
+    with concurrent.futures.ThreadPoolExecutor(6) as pool:
+        runs = {at: pool.submit(run, at) for at in range(1, 31)}
+        wrong = [f'death at write {at}: {r.exception()!r}' for at, r in runs.items() if r.exception()]
+        assert not wrong, '; '.join(wrong)
+        assert sum(r.result() for r in runs.values()) >= 20, 'it hardly died'
+
+
 def k54():
     words = 'I am Kit.\nI keep "quotes" and $(signs) as they are.'
     for route in ('codex', 'claude-sdk', 'claude-console', 'acp-qwen'):
@@ -2351,7 +2592,12 @@ def main():
                      ('K54 an invalid standing identity holds nothing and is told once', k54_entry),
                      ('K55 a console turn that a tool hook ends stopped early', k55),
                      ('K56 a console with something unproven is started again', k56),
-                     ('K57 an idle console goes on with its owner\'s identity as it is now', k57)]:
+                     ('K57 an idle console goes on with its owner\'s identity as it is now', k57),
+                     ('K58 a prompt lost with its worker keeps no later answer back', k58_lost),
+                     ('K58 a turn is followed also by the third worker', k58_twice),
+                     ('K58 a request waits for what a person typed while no worker lived', k58_away),
+                     ('K58 a request waits for what a person typed beside it, or is taken back', k58_beside),
+                     ('K58 no answer is another turn\'s wherever the worker dies', k58_anywhere)]:
         if not name.startswith(only):
             continue
         try:

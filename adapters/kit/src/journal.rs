@@ -70,6 +70,15 @@ pub struct JLate {
     pub text: String,
 }
 
+/// A point of the native record where nothing ran.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JRest {
+    /// Its reference (see `Backend::rest`).
+    pub at: String,
+    /// The last turn that had ended by then.
+    pub after: Option<TurnId>,
+}
+
 /// The journal.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Journal {
@@ -104,12 +113,22 @@ pub struct Journal {
     pub braked: Option<u64>,
     /// Test faults already used (once per original).
     pub faults: Vec<String>,
-    /// What a person typed in the harness since the last turn was given to it,
-    /// as the core was told (normalized).
+    /// The turn given to the harness, until its end or its stop is proven, or
+    /// its harness is started again.
+    pub busy: Option<TurnId>,
+    /// The harness runs a turn of the person's own, typed in it, until the
+    /// same.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub theirs: bool,
+    /// The last point of the native record where neither ran, and all before
+    /// it was told: what a harness that outlives its worker did is read from
+    /// there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rest: Option<JRest>,
+    /// What a person typed in the harness after that point, as the core was
+    /// told (normalized).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub typed: Vec<String>,
-    /// A turn was running when the last adapter left.
-    pub busy: Option<TurnId>,
     /// Texts written outside any turn, oldest first (bounded).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub late: Vec<JLate>,
@@ -155,9 +174,13 @@ impl Journal {
         self.turns.iter_mut().find(|t| &t.turn == id)
     }
 
+    /// The last turn that ended.
+    pub fn last_ended(&self) -> Option<&JTurn> {
+        self.turns.iter().rev().find(|t| t.outcome.is_some())
+    }
+
     /// Adds a turn.
     pub fn push(&mut self, t: JTurn) {
-        self.typed.clear();
         self.turns.push(t);
         if self.turns.len() > KEEP_TURNS {
             let cut = self.turns.len() - KEEP_TURNS;

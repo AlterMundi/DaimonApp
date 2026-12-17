@@ -265,6 +265,7 @@ impl<B: Backend> Driver<B> {
         }
         self.b.kill(&mut self.kit);
         self.journal.busy = None;
+        self.journal.theirs = false;
         if !self.save() {
             eprintln!("the journal cannot be written: what it does not hold is lost");
         }

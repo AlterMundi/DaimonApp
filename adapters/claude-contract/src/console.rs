@@ -8,7 +8,6 @@ use std::process::Command;
 use std::sync::mpsc::Sender;
 use std::time::Duration;
 
-use daimon_adapter_kit::journal::JTurn;
 use daimon_adapter_kit::{End, Kit, Msg, Native, OpenReq, bridge};
 use daimon_core::model::Spend;
 use daimon_core::process::ProcessId;
@@ -24,7 +23,8 @@ pub struct Console {
     args: Vec<String>,
     survived: bool,
     pub transcript: Option<String>,
-    offset: u64,
+    /// What was read of it, in bytes.
+    pub offset: u64,
     /// The stop and tool hooks that wait for their answer.
     held: HashMap<String, Sender<Value>>,
     /// The text of the messages since the prompt, without its spaces.
@@ -347,12 +347,9 @@ impl Console {
         Ok(native)
     }
 
-    /// What the transcript says since this turn was given to the console, and
-    /// whether that point is proven.
-    pub fn record(&mut self, turn: &JTurn) -> (Vec<Native>, bool) {
-        let prompt = turn.attempts.iter().find(|a| !a.steer);
-        let from = prompt
-            .and_then(|a| a.anchor_id.as_deref())
+    /// What the transcript says since this point, and whether it is proven.
+    pub fn record(&mut self, from: Option<&str>) -> (Vec<Native>, bool) {
+        let from = from
             .zip(self.transcript.as_deref())
             .and_then(|(anchor, path)| transcript::offset(path, anchor));
         self.offset = from.unwrap_or(0);
@@ -366,19 +363,36 @@ impl Console {
             .is_ok_and(|launched| !launched.contains(&given))
     }
 
+    /// Its hook told this prompt, its record did not yet.
+    pub fn unrecorded(&self, text: &str) -> bool {
+        self.told.get(&packed(text)).is_some_and(|n| *n > 0)
+    }
+
     /// A prompt that its hook (1) or its record (-1) tells: the first of the
-    /// two counts.
+    /// two counts. One told while another turn ran starts with its record.
     fn prompted(&mut self, text: String, from: i64) -> Option<Native> {
         let key = packed(&text);
         let balance = self.told.remove(&key).unwrap_or(0);
         if balance + from != 0 {
             self.told.insert(key, balance + from);
         }
-        (balance * from >= 0).then_some(Native::Prompted(text))
+        if balance * from >= 0 {
+            Some(Native::Prompted(text))
+        } else {
+            (from < 0).then_some(Native::Began)
+        }
     }
 
     pub fn busy(&mut self, _kit: &mut Kit) -> bool {
         self.survived && self.alive()
+    }
+
+    /// The session has a record: Claude Code resumes no other. One whose first
+    /// prompt never reached it has none.
+    fn recorded(&self) -> bool {
+        self.transcript
+            .as_deref()
+            .is_some_and(|t| std::path::Path::new(t).exists())
     }
 
     pub fn revive(&mut self, kit: &mut Kit) -> Result<(), String> {
@@ -386,7 +400,7 @@ impl Console {
             return Ok(());
         }
         let ws = self.workspace.clone();
-        let resume = self.transcript.is_some();
+        let resume = self.recorded();
         self.launch(kit, &ws, resume, Self::timeout(kit))
     }
 
@@ -727,7 +741,7 @@ impl Console {
         self.kill(kit);
         self.survived = false;
         let ws = self.workspace.clone();
-        let resume = self.transcript.is_some();
+        let resume = self.recorded();
         let _ = self.launch(kit, &ws, resume, Self::timeout(kit));
         self.skip_to_end();
     }

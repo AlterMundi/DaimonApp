@@ -179,14 +179,25 @@ impl Backend for Claude {
         }
         each!(self, kit, m => m.open(kit, req))
     }
-    fn record(
-        &mut self,
-        turn: &daimon_adapter_kit::journal::JTurn,
-    ) -> (Vec<daimon_adapter_kit::Native>, bool) {
+    fn record(&mut self, from: Option<&str>) -> (Vec<daimon_adapter_kit::Native>, bool) {
         match &mut self.0 {
-            Some(Mode::Console(m)) => m.record(turn),
+            Some(Mode::Console(m)) => m.record(from),
             _ => (Vec::new(), true),
         }
+    }
+    fn rest(&mut self, kit: &mut Kit) -> Option<String> {
+        let Some(Mode::Console(m)) = &self.0 else {
+            return None;
+        };
+        let read = m.offset;
+        self.anchor(kit)?;
+        self.1.boundary().filter(|_| self.1.offset() == read)
+    }
+    fn unrecorded(&self, prompt: &str) -> bool {
+        matches!(&self.0, Some(Mode::Console(m)) if m.unrecorded(prompt))
+    }
+    fn starts_turn(&self, prompt: &str) -> bool {
+        !transcript::of_the_console(prompt)
     }
     fn stale(&self, identity: &str) -> bool {
         matches!(&self.0, Some(Mode::Console(m)) if m.stale(identity))
