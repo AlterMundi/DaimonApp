@@ -25,7 +25,6 @@ ROUTES = {
     # The Agent SDK profile (#1628): Node runs the bridge, the Agent SDK
     # stand-in runs the same fixture face as the Claude executable.
     'claude-agent-sdk': ('daimon-claude-adapter', 'agent-sdk', 'claude-sdk'),
-    'claude-console': ('daimon-claude-adapter', 'console', 'claude-console'),
     'codex': ('daimon-codex-adapter', 'app-server', 'codex'),
     'acp-qwen': ('daimon-acp-adapter', 'qwen', 'acp'),
     'acp-goose': ('daimon-acp-adapter', 'goose', 'acp'),
@@ -49,6 +48,8 @@ def adapter_args(route, test_faults=True):
     else:
         args = ['--native', FIXTURE, '--native-arg', face, '--native-arg', '{state_dir}',
                 '--version-arg', 'version', '--version-arg', '{state_dir}']
+    if face.startswith('claude'):
+        args += ['--env', 'CLAUDE_CONFIG_DIR={state_dir}']
     if face == 'agy':
         args += ['--env', 'DAIMON_FIXTURE_STATE={state_dir}']
     if test_faults:

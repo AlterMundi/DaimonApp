@@ -924,8 +924,6 @@ jobs:
         env:
           CORE_JOURNEY_ENGINE: new
         run: python3 -B tests/core_journeys/run_all.py target/debug/daimon-test-entry target/debug/daimon-reference-adapter
-      - name: tmux for the Claude console route's fixture
-        run: command -v tmux || (sudo apt-get update && sudo apt-get install -y tmux)
       - name: Conformance suite on every production adapter route (A.4, R4, M3 gate)
         run: python3 -B tests/core_routes/conformance.py target/debug --jobs 1 --json conformance-routes.json
       - name: Claude's stream-JSON profiles, Stop, evidence, turn ends, permissions and process ownership (#1674)
@@ -941,7 +939,9 @@ jobs:
           python3 -B tests/core_routes/conformance.py target/debug claude-agent-sdk
           python3 -B tests/core_routes/journeys.py target/debug claude-agent-sdk codex
       - name: Size budgets (A.5, informative)
-        run: python3 -B scripts/size_budget.py | tee -a "$GITHUB_STEP_SUMMARY"
+        run: |
+          python3 -B scripts/test_size_budget.py
+          python3 -B scripts/size_budget.py | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Save core Rust build cache
         if: steps.rust-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
@@ -984,12 +984,10 @@ jobs:
             ${{ runner.os }}-${{ runner.arch }}-core-rust195-v1-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml') }}-
       - name: Build the adapters, the test entry, the suite, the engine flag and the bridge
         run: cargo build --locked -p daimon-adapter-reference -p daimon-entry -p daimon-test-entry -p daimon-conformance -p daimon-adapter-claude -p daimon-adapter-codex -p daimon-adapter-acp -p daimon-engine-flag -p daimon-continuity-bridge
-      - name: tmux for the Claude console route's fixture
-        run: command -v tmux || (sudo apt-get update && sudo apt-get install -y tmux)
       - name: M3 journeys, J4 Claude and Codex both ways, J8-J15 per route (M3 gate)
         if: matrix.part == 'journeys-old'
         run: python3 -B tests/core_routes/journeys.py target/debug
-      - name: The same M3 journeys with the engine flag set to the new engine on every entry point (M4 gate; J6, J8-J15 per route, console writer evidence)
+      - name: The same M3 journeys with the engine flag set to the new engine on every entry point (M4 gate; J6, J8-J15 per route)
         if: matrix.part == 'journeys-new'
         env:
           CORE_JOURNEY_ENGINE: new

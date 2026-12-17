@@ -97,9 +97,12 @@ Each production adapter runs the suite with its native fixture harness
 | Route | Adapter | Profile | Fixture face |
 |---|---|---|---|
 | `claude-sdk` | `daimon-claude-adapter` | `sdk` | `claude-sdk` |
-| `claude-console` | `daimon-claude-adapter` | `console` | `claude-console` (needs tmux) |
 | `codex` | `daimon-codex-adapter` | `app-server` | `codex` |
 | `acp-qwen`, `acp-goose`, `acp-antigravity`, `acp-muse`, `acp-minimax` | `daimon-acp-adapter` | the agent's name | `acp`; `agy` for Antigravity, `muse` for Muse (`muse serve`) |
+
+The profile `console` (Claude Code in tmux) was removed: the Agent SDK is the one way for
+Claude (#1628) and no conversation of the new core used it. It
+is last in commit `1ad13562` (#1722).
 
 ```
 python3 -B tests/core_routes/conformance.py target/debug --json conformance-routes.json

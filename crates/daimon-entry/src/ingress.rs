@@ -347,7 +347,7 @@ pub(crate) fn control(
         "stop" => {
             ledger::withdraw_requested_by(conv.as_str()).and_then(|()| core.stop(now, conv, author))
         }
-        "resume" => core.resume(now, conv),
+        "resume" => core.resume_or_tell(now, conv),
         other => Err(CoreError::Rejected(format!("unknown control {other}"))),
     }
 }

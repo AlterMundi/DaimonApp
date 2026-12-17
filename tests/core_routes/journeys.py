@@ -245,6 +245,38 @@ def j8(route, other):
         e.close()
 
 
+# ---- J7: a Stop of a turn whose session can never open again --------------
+def j7_lost(route, other):
+    """The worker dies in a turn and its journal is damaged: the session does
+    not open, and what ran has ended. So the Stop is confirmed, and another
+    harness takes the conversation on."""
+    e = entry(route, other=other)
+    try:
+        u, _ = e.bot.send(*TOPIC, 'Work that is lost [fixture:slow=20000]')
+        e.wait('at work', lambda o: received(e, 'Work that is lost') or any(t['state'] == 'running' for t in o['turns']), 20)
+        time.sleep(0.5)
+        native = next(c['native_session'] for c in e.observe()['conversations'] if c['id'] == 'topic')
+        e.kill()
+        subprocess.run(['pkill', '-KILL', '-f', f'^[^ ]*/daimon-[a-z]*-adapter .*{e.root}'], check=False)
+        journal = next(p for p in e.root.rglob('adapter-*.json') if native in p.name)
+        damaged = journal.read_text()[:40]
+        journal.write_text(damaged)
+        e.start()
+        e.bot.send(*TOPIC, '/stop')
+        told = lambda what: [m['text'] for m in e.bot.messages(*TOPIC) if m['text'].startswith(what)]
+        e.wait('stopped', lambda o: told('Stopped'), 30)
+        assert journal.read_text() == damaged, 'the journal was replaced'
+        assert e.control('topic', 'select_harness', harness=other).get('ok')
+        assert e.control('topic', 'resume').get('ok')
+        u2, _ = e.bot.send(*TOPIC, 'Fresh work')
+        obs = tg_settled(e, u2)
+        assert e.telegram_original(obs, u)['outcome'] in ('interrupted', 'uncertain')
+        assert received(e, 'Work that is lost') <= 1, 'given again'
+        assert len(told('Stopped')) == 1, told('Stopped')
+    finally:
+        e.close()
+
+
 # ---- J9: a slow or silent Matrix host does not stop a turn -----------------
 def j9(route):
     e = entry(route, matrix=True)
@@ -532,7 +564,7 @@ def j16_wakes(route):
 
 
 # ---- J18: after a person's message, words before work (#1687) ---------------
-REFUSES = ('claude-sdk', 'claude-agent-sdk', 'claude-console', 'codex')
+REFUSES = ('claude-sdk', 'claude-agent-sdk', 'codex')
 STEERS = ('claude-sdk', 'claude-agent-sdk', 'codex', 'acp-minimax')
 NO_ANSWER_YET = 'there is no answer to it yet'
 RULE = '[Before any tool call'
@@ -618,140 +650,26 @@ def j18(route):
         e.close()
 
 
-# ---- M4: the console's evidence that its external writer yielded ------------
-def console_socket(e, conv):
-    """The conversation's console tmux socket, named as the adapter kit
-    names it (bridge::socket_path: FNV-1a of the key and the state
-    directory; in the temporary directory when the path is too long)."""
-    import tempfile
-    native = next(c['native_session'] for c in e.observe()['conversations'] if c['id'] == conv)
-    state = str(e.adapter_state)
-    h = 0xcbf29ce484222325
-    for b in (f'tmux:{native}' + state).encode():
-        h ^= b
-        h = (h * 0x100000001b3) & 0xFFFFFFFFFFFFFFFF
-    name = f'b-{h:016x}.sock'
-    local = pathlib.Path(state) / name
-    return local if len(str(local)) < 100 else pathlib.Path(tempfile.gettempdir()) / f'daimon-adapter-{name}'
-
-
-class attach:
-    """A person attaching to the console: a tmux client on its own
-    pseudo-terminal (its screen output drained so it never blocks)."""
-
-    def __init__(self, socket):
-        import os
-        import pty
-        import subprocess
-        import threading
-        self.master, slave = pty.openpty()
-        env = dict(os.environ, TERM='xterm-256color')
-        env.pop('TMUX', None)
-        self.proc = subprocess.Popen(['tmux', '-S', str(socket), 'attach', '-t', 'main'], stdin=slave, stdout=slave,
-                                     stderr=slave, env=env, start_new_session=True)
-        os.close(slave)
-        threading.Thread(target=self.drain, daemon=True).start()
-
-    def drain(self):
-        import os
-        try:
-            while os.read(self.master, 4096):
-                pass
-        except OSError:
-            pass
-
-    def kill(self):
-        import os
-        self.proc.kill()
-        try:
-            os.close(self.master)
-        except OSError:
-            pass
-
-
-def clients(socket):
-    import subprocess
-    out = subprocess.run(['tmux', '-S', str(socket), 'list-clients', '-t', 'main', '-F', '#{client_name}'],
-                         capture_output=True, text=True)
-    return [line for line in out.stdout.splitlines() if line]
-
-
-def console_writer_yields():
-    """The Claude console declares an external writer (a human can type into
-    its tmux console). A health probe (a version check) is read-only: the
-    person stays attached. For one handover the adapter detaches every
-    client and refuses new attachments until the handover ends (contract
-    1.3, YieldWriter); a probe is never evidence. An aborted handover lets
-    people attach again."""
-    e = entry('claude-console')
-    people = []
-    try:
-        u, _ = e.bot.send(*TOPIC, 'Open the console')
-        tg_settled(e, u)
-        socket = console_socket(e, 'topic')
-        assert socket.is_socket(), socket
-        people.append(attach(socket))
-        deadline = time.time() + 15
-        while time.time() < deadline and len(clients(socket)) != 1:
-            time.sleep(0.1)
-        assert len(clients(socket)) == 1, f'no person attached (tmux client exit {people[-1].proc.poll()})'
-        # A version check: the person stays attached; no evidence.
-        e.request('GET', '/v1/handover/probe/topic')
-        time.sleep(1.0)
-        assert len(clients(socket)) == 1, 'a probe detached the person'
-        assert e.request('GET', '/v1/handover/rest/topic')['writer'] is None
-        # A hold that names no handover (with the flag on, a hold naming a
-        # handover that is not in progress is released as an orphan).
-        e.request('POST', '/v1/handover/hold', {'conversation': 'topic'})
-        e.request('GET', '/v1/handover/probe/topic')
-        time.sleep(0.5)
-        assert e.request('GET', '/v1/handover/rest/topic')['writer'] is None, 'a probe is never evidence'
-        e.request('POST', '/v1/handover/yield-writer', {'conversation': 'topic', 'handover': 'h-test'})
-        deadline = time.time() + 10
-        while time.time() < deadline and e.request('GET', '/v1/handover/rest/topic')['writer'] is None:
-            time.sleep(0.1)
-        writer = e.request('GET', '/v1/handover/rest/topic')['writer']
-        assert writer and writer['writer'] == 'yielded' and 'h-test' in writer['evidence'], writer
-        assert clients(socket) == [], 'a client stayed attached'
-        # While the hold lasts, attaching again is refused.
-        people.append(attach(socket))
-        time.sleep(1.5)
-        assert clients(socket) == [], 'a person reattached during the handover'
-        # Aborted: people may attach again.
-        e.request('POST', '/v1/handover/release', {'conversation': 'topic'})
-        time.sleep(0.5)
-        people.append(attach(socket))
-        e.wait('attached again', lambda _: len(clients(socket)) == 1, timeout=10)
-    finally:
-        for p in people:
-            p.kill()
-        e.close()
-
-
 def main():
     cases = []
-    if 'claude-console' in SELECTED:
-        cases.append(('M4 claude-console: a probe keeps the person attached; the writer yields for one handover and stays yielded until it ends', console_writer_yields))
     for claude in ('claude-sdk', 'claude-agent-sdk'):
         if claude in SELECTED and 'codex' in SELECTED:
             cases += [(f'J4 {claude} -> codex', lambda c=claude: j4_cross(c, 'codex')),
                       (f'J4 codex -> {claude}', lambda c=claude: j4_cross('codex', c))]
-    if 'claude-console' in SELECTED and 'codex' in SELECTED:
-        cases += [('J4 claude-console -> codex', lambda: j4_cross('claude-console', 'codex')),
-                  ('J4 codex -> claude-console', lambda: j4_cross('codex', 'claude-console'))]
     if 'codex' in SELECTED:
         cases.append(('J5 codex: the native goal runner is held by the core', j5_codex_runner))
         cases.append(('J3 codex: of two identical corrections, the one sent too late is submitted once next', j3_codex_identical))
     for r in ('claude-sdk', 'claude-agent-sdk'):
         if r in SELECTED:
             cases.append((f'J16 {r}: a background report goes to a certain request or is kept', lambda r=r: j16_wakes(r)))
-    for r in ('claude-sdk', 'claude-agent-sdk', 'claude-console', 'codex'):
+    for r in ('claude-sdk', 'claude-agent-sdk', 'codex'):
         if r in SELECTED:
             cases.append((f'J4 {r}: audiences kept apart, an empty result answers nobody', lambda r=r: j4_audiences(r)))
     for r in SELECTED:
         target = 'codex' if r != 'codex' else 'claude-sdk'
         cases += [(f'J2 {r}: the production entry goes on after its worker is killed', lambda r=r: j2_killed(r)),
                   (f'J6 {r}', lambda r=r: j6(r)),
+                  (f'J7 {r}: a Stop is confirmed though the session cannot open', lambda r=r, t=target: j7_lost(r, t)),
                   (f'J8 {r} (relocate, then -> {target})', lambda r=r, t=target: j8(r, t)),
                   (f'J9 {r}', lambda r=r: j9(r)), (f'J10 {r}', lambda r=r: j10(r)),
                   (f'J11 {r}', lambda r=r: j11(r)), (f'J12 {r}', lambda r=r: j12(r)),

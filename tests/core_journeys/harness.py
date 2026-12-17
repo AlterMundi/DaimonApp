@@ -402,7 +402,7 @@ class Entry:
     def close(self):
         self.kill()
         # What outlives the entry does not outlive the test: workers that
-        # finish a turn, and consoles.
+        # finish a turn.
         subprocess.run(['pkill', '-KILL', '-f', '--', f'{self.root}/'], check=False)
         if self.bot and self.own_bot:
             self.bot.close()

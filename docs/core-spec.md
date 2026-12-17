@@ -378,10 +378,12 @@ supported way to do the step.
    one-writer rule before import. A previous body is not assumed gone because
    a lease expired: while it can still write, the new body does not take the
    conversation (J9).
-2. **A human typing into a Claude console** is a second writer; the adapter
-   reports it as an attributed original (capability `external_writer`). It is
-   seen only after the fact, so a move requires the adapter's evidence that the
-   writer yielded (R2).
+2. **A second writer of a native session** (capability `external_writer`) is
+   reported as an attributed original. It is seen only after the fact, so a
+   move requires the adapter's evidence that the writer yielded (R2). No
+   production adapter declares it: the Claude profile `console` did, and was
+   removed because the Agent SDK is the one way for Claude (#1628); it is last
+   in commit `1ad13562` (#1722).
 3. **Native sessions the new adapter cannot resume:** seed plus archive; the
    live proof checks that the daimon still knows what it was doing.
 4. **Multi-human conversations:** if M0 finds any, the conversation record
@@ -765,6 +767,22 @@ for its audience, that says why and that it can be continued; a
 consultation or a session request returns the same. One that never confirms the
 stop stays `uncertain`, and its one notice says both. A human's Stop and a hold
 keep their own words.
+*"Stopped" follows an observed end, never a request*: it is said once no turn is
+live, no attempt is unanswered, no worker was told to end and is still there, and
+after a turn that was lost (`uncertain`) a new one opened, or said that what ran
+before is gone. A worker ended with all it had started only when
+everything below it was seen and has ended: what cannot be looked at is unknown,
+not gone. Until then its own process stays, stopped, to find the rest by, and it
+is tried again. If a worker's end takes longer than
+`interrupt_grace_ms`, the human is told once that it has not stopped yet, and
+which process is waited for. *A stop is one state until then*: a resume before
+"Stopped" is refused with the same reason and changes nothing. An entry that
+answers returns it as an error; one that cannot (a chat, the journal) tells it in
+the conversation. A change of harness is refused the same way. *That nothing runs
+is one fact, that the session opens is another*: a worker that has the session to
+itself, and ended what the last one ran, says so also when it cannot open it
+(`open_failed` with `ended`, 1.10). Then the stop is confirmed, and the
+conversation can be resumed or given another harness.
 *An accepted original always has an owner* (#1667, #1665). A turn that its
 worker does not get ready in `prepare_deadline_ms` (3 minutes) is proven unsent:
 the worker is ended and the originals are `retained_unsent`, with the usual
@@ -774,7 +792,7 @@ the worker that lost it, so the core ends that worker and its processes, and
 nothing is served until a new one opened. That open is the end of the hold, for
 every author and for a goal continuation, also where a stop at the deadline was
 never confirmed, because an adapter opens only after it ended, or waited for the
-end of, what an earlier worker left (a console that outlives its worker is ended).
+end of, what an earlier worker left.
 The original stays recorded as `uncertain`; its notice, told once, says that the
 work was cut, that nothing is repeated and that the conversation goes on. The
 next turn's input carries one line that says so to the model, which then checks
@@ -848,8 +866,7 @@ first consumer.
 
 **Descriptor** (returned at adapter start, versioned): harness name and
 version; capabilities: `resume`, `steer`, `interrupt`, `external_writer`
-(another writer can type into the native session, as a human in the Claude
-console's terminal; the adapter reports such input as an attributed original
+(another writer can type into the native session; the adapter reports such input as an attributed original
 after the fact, kept once per id (1.9), and the core treats the session as
 possibly written between turns),
 `native_goal: {set, clear, pause?}`,

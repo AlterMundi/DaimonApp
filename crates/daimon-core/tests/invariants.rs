@@ -726,6 +726,86 @@ fn stop_is_stopped_only_on_confirmation() {
     assert_eq!(stop_state(&s, "c1").as_deref(), Some("stopped"));
 }
 
+/// A stop is one state until what was stopped is proven to have ended: a resume
+/// before that is refused with what it waits for, and changes nothing.
+#[test]
+fn a_resume_before_the_stop_is_confirmed_is_refused() {
+    let end_caps = daimon_core::contract::Capabilities {
+        interrupt: Some(daimon_core::contract::InterruptSupport::EndWorker),
+        ..caps()
+    };
+    let mut s = Sim::with(config(), Store::memory().unwrap(), end_caps);
+    let sid = s.conversation("c1", "alpha");
+    s.say("c1", "work");
+    s.start(&sid);
+    let t = s.t();
+    s.core.stop(t, &c("c1"), &human()).unwrap();
+    s.drain();
+    let next = s.say("c1", "and then");
+    let refused = |s: &mut Sim, why: &str| {
+        let t = s.t();
+        let told = s.obs().deliveries.len();
+        let refused = s.core.resume(t, &c("c1")).unwrap_err().to_string();
+        assert!(refused.contains(why), "{refused}");
+        assert_eq!(s.obs().deliveries.len(), told);
+        // An entry that cannot answer tells it, once for each time it is asked.
+        let t = s.t();
+        s.core.resume_or_tell(t, &c("c1")).unwrap();
+        let last = s.obs().deliveries.into_iter().skip(told);
+        let last: Vec<_> = last.map(|d| d.text).collect();
+        assert!(
+            last.len() == 1 && last[0].starts_with("Not resumed: "),
+            "{last:?}"
+        );
+        assert!(last[0].contains(why), "{last:?}");
+        assert_eq!(stop_state(s, "c1").as_deref(), Some("stopping"));
+        s.drain();
+    };
+    refused(&mut s, "the alpha worker was told to end and it has not");
+    // The host tried, and could not see all of it end.
+    let t = s.t();
+    s.core.on_adapter_unended(t, &sid, 4242);
+    refused(&mut s, "worker process 4242 (alpha)");
+    s.advance(5_000);
+    refused(&mut s, "worker process 4242 (alpha)");
+    let late = |s: &Sim| {
+        let told = s.obs().deliveries.into_iter().map(|d| d.text);
+        told.filter(|t| t.starts_with("Not stopped yet: worker process 4242"))
+            .count()
+    };
+    assert_eq!((late(&s), stopped_notices(&s)), (1, 0));
+    s.exit(&sid);
+    assert_eq!((late(&s), stopped_notices(&s)), (1, 1));
+    let t = s.t();
+    s.core.resume(t, &c("c1")).unwrap();
+    s.drain();
+    s.boot(&sid);
+    s.serve(&sid, "done");
+    assert_eq!(s.outcome_of(&next), "settled");
+    assert_eq!(stop_state(&s, "c1"), None);
+}
+
+/// A worker that ended by itself, and left something that may still run: a
+/// stop waits for that too, and nothing is given to the worker meanwhile.
+#[test]
+fn a_stop_waits_for_what_a_lost_worker_left() {
+    let mut s = Sim::new();
+    let sid = s.conversation("c1", "alpha");
+    let t = s.t();
+    s.core.on_adapter_unended(t, &sid, 4242);
+    s.say("c1", "work");
+    assert!(
+        s.take_prepare(&sid).is_none(),
+        "given to a worker that is gone"
+    );
+    let t = s.t();
+    s.core.stop(t, &c("c1"), &human()).unwrap();
+    s.drain();
+    assert_eq!(stop_state(&s, "c1").as_deref(), Some("stopping"));
+    s.exit(&sid);
+    assert_eq!(stop_state(&s, "c1").as_deref(), Some("stopped"));
+}
+
 /// Review M2-r2 point 1: when the core ends a worker (an adapter without
 /// native interrupt, or the grace passed), the stop is confirmed only after
 /// the end of that worker is observed, once, also across a store reopen

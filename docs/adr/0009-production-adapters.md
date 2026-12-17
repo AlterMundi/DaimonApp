@@ -5,7 +5,7 @@ Status: accepted (M3, 2026-12-11)
 ## Context
 
 M3 puts the harnesses in use behind the contract (core-spec §5, A.3, A.4):
-Claude (one adapter with modes, including the console's stop hook), Codex,
+Claude (one adapter with two profiles), Codex,
 and the ACP family the M0 inventory names (Antigravity, Goose, Qwen, Muse and
 MiniMax, only on ITACA). Each must pass the conformance suite for its declared
 profile, the M3 gate of §2.1 on its route, and hold its size budget (A.5).
@@ -17,7 +17,8 @@ cannot act out.
 1. **One kit, thin adapters.** `adapters/kit` (`daimon-adapter-kit`) runs the
    contract once: two-phase submit (nothing reaches the harness before
    `commit`), steers acknowledged by the harness's own echo, interrupts, the
-   adapter's journal of each native session (late evidence after a restart),
+   adapter's journal of each native session (late evidence after a restart, on
+   the disk before the harness gets what it names),
    the controller tools as an MCP helper, and the stop hook. Each adapter is a
    `Backend` that translates its native protocol into normalized events.
    The adapters depend only on `daimon-core` and the kit
@@ -29,8 +30,7 @@ cannot act out.
    brake on repetition stays in the adapter and never completes the goal:
    after two equal continuation answers in a row with no tool run (the count
    of continuations is the core's, #1636) it stops asking for that revision and reports `continuation_braked`; the
-   core records the brake on the revision and keeps the goal. Claude's Stop hook is that point: a control callback in SDK mode,
-   a command hook through the bridge socket in console mode. Codex and the
+   core records the brake on the revision and keeps the goal. Claude's Stop hook is that point, a control callback. Codex and the
    ACP agents declare no native goal. Codex declares one: the core's goal is
    mirrored into the thread's native goal held `paused`, so Codex's own
    goal runner never starts a turn; the thread going idle after a turn is
@@ -62,12 +62,9 @@ cannot act out.
    comes when none is left. Both take the account of each turn from the
    owner's pool of seats where one is configured: the old engine's own broker
    decides (`pool.rs`), so there is one set of rules and one state, and the
-   core knows no accounts (#1628). `console` runs the interactive console in its own tmux
-   server, which outlives a worker: input is pasted, the transcript is
-   followed, hooks reach the adapter through the bridge socket, start-up
-   confirmations (folder trust, bypass mode) are accepted, and someone typing
-   into the console is reported as an attributed original
-   (`external_writer`). It is a transition only (#1628).
+   core knows no accounts (#1628). The profile `console` (Claude Code in tmux) was removed: the Agent SDK is
+   the one way for Claude (#1628) and no conversation of the new core used it.
+   It is last in commit `1ad13562` (#1722).
 4. **Codex behind the contract** (goal handling in point 2): one `codex app-server` per session over
    standard I/O; `thread/start` or `thread/resume`, `turn/start`,
    `turn/steer` (held until the native turn id is known, declined once the
@@ -117,7 +114,7 @@ cannot act out.
    Muse's durable log shows the provider's 429 and no model step or tool of that
    turn.
 6. **Native fixture harnesses** (`tests/native_fixtures`) stand in for the
-   harnesses in CI: a fake Claude Code (stream-JSON and the console in tmux),
+   harnesses in CI: a fake Claude Code (stream-JSON),
    a fake Codex app-server, a fake ACP agent and a fake `muse serve`. Each acts
    out the directives in its own native protocol, so the suite checks the real
    adapter's translation. The `agent-sdk` route runs on a stand-in of the SDK and, in
@@ -132,8 +129,8 @@ cannot act out.
    its custody checks; an adapter only writes it in its harness's format. A
    profile whose harness may also start servers of its own refuses the list
    (Antigravity and Muse: refuse to start where they would find any; Muse is
-   also asked what it runs; Claude without a console has a switch that leaves
-   its own out, its console takes no list)
+   also asked what it runs; Claude has a switch that leaves
+   its own out)
    ([core-rewrite-entry](../core-rewrite-entry.md)).
 9. **The worker that holds a session's lock owns its live turn, also when the
    core restarts** (#1633, `adapters/kit/src/driver/owner.rs`). It is the one
@@ -161,27 +158,13 @@ cannot act out.
    ends the supervisor and all below it. The bridge proves a Stop, or ends
    Claude, within 3 s, before the worker's own 4 s.
 
-   **A console is never taken over** (#1667). Its tmux server outlives a worker
-   that is killed. A new worker ends that console, sees its whole process tree
-   gone, and starts another on the same native session before it accepts
-   anything. So no native turn, ours or a person's, runs when the first prompt
-   is given. What the old console recorded since the last point where nothing
-   ran and all was told (the journal keeps it) is read once:
-
-   - The turn of ours it had is uncertain, also where the record shows an
-     answer: told once, nothing is sent again.
-   - An entry is ours only if it is the prompt that was given, byte for byte.
-     Any other is a person's. For this a prompt for a console has no tabs (four
-     spaces) and no carriage returns, which an input field may change.
-   - What a person typed goes to the journal and then to the core, under the
-     record's own id, at every open; the core keeps each id once. A label says
-     when the restart cut it. The journal drops an old one only after it was
-     told. Entries that the console wrote for itself are told apart by their
-     marks and form, not by their words.
-
-   Beside a live worker, a request that comes while a person's own turn runs is
-   refused as busy, and the core sends it again. Where a prompt still got into
-   such a turn, no answer can be told to be its own, and it is uncertain.
+   What may have been given is no proof of a native session: the journal's
+   `given` only stops a replay. The seed, and the standing identity where only a
+   prompt can bring it, are owed until the harness answered a turn: they are in
+   each prompt until then, because twice is harmless and never is not. A journal
+   that is damaged is an error, not a new one, and stays as it is. Claude resumes its session where the harness
+   answered a turn of it or Claude Code has a record of it, and begins it
+   otherwise; one that took a turn and has no record is refused, not replaced.
 
    A service manager that kills the whole control group cuts the turn anyway:
    a unit of the new core needs `KillMode=process`, or a stop only when no turn

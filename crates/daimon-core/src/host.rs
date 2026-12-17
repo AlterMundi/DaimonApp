@@ -73,11 +73,27 @@ pub struct Host {
     /// Sessions whose worker did not start, or was ended after a failed core
     /// operation; the core is told as soon as an operation commits again.
     resync: Vec<SessionId>,
-    /// Workers killed whose exit was not yet observed; `true` when the
-    /// core waits for the observed end.
-    unreaped: Vec<(SessionId, Child, bool)>,
+    /// Workers killed whose end was not yet observed.
+    unreaped: Vec<Killed>,
     /// Fault injection: reaping attempts that fail.
     fail_waits: u32,
+}
+
+/// A worker killed and not yet seen to end.
+struct Killed {
+    session: SessionId,
+    /// With its input still open: closed, it could leave what it started.
+    worker: Worker,
+    /// The core waits for the observed end.
+    report: bool,
+}
+
+/// Ends a worker with all below it and reaps it. True only when that was seen;
+/// otherwise its process is left to find the rest by.
+fn ended(child: &mut Child, within: Duration) -> bool {
+    // It is not reaped, so its number is its own.
+    ProcessId::of(child.id()).is_ok_and(|p| p.is_none_or(|p| p.terminate(within)))
+        && matches!(child.try_wait(), Ok(Some(_)))
 }
 
 /// A cloneable handle to the host thread.
@@ -271,19 +287,20 @@ impl Host {
         let Some(mut w) = self.workers.remove(session) else {
             return false;
         };
-        let _ = ProcessId::of(w.child.id()).is_some_and(|p| p.terminate(END));
-        let _ = w.child.kill();
+        let ended = ended(&mut w.child, END);
         if self.fail_waits > 0 {
             self.fail_waits -= 1;
-            self.unreaped.push((session.clone(), w.child, report));
-            return false;
+        } else if ended {
+            return true;
         }
-        if w.child.wait().is_ok() {
-            true
-        } else {
-            self.unreaped.push((session.clone(), w.child, report));
-            false
-        }
+        let (now, process) = (self.now(), w.child.id());
+        self.core.on_adapter_unended(now, session, process);
+        self.unreaped.push(Killed {
+            session: session.clone(),
+            worker: w,
+            report,
+        });
+        false
     }
 
     /// Tells the core a worker's end was observed. If the core cannot
@@ -311,19 +328,17 @@ impl Host {
     /// Retries reaping killed workers; reports each observed end once.
     fn reap(&mut self) {
         let mut observed = Vec::new();
-        for (session, mut child, report) in std::mem::take(&mut self.unreaped) {
+        for mut killed in std::mem::take(&mut self.unreaped) {
             let reaped = if self.fail_waits > 0 {
                 self.fail_waits -= 1;
                 false
             } else {
-                matches!(child.try_wait(), Ok(Some(_)))
+                ended(&mut killed.worker.child, Duration::ZERO)
             };
-            if reaped {
-                if report {
-                    observed.push(session);
-                }
-            } else {
-                self.unreaped.push((session, child, report));
+            if !reaped {
+                self.unreaped.push(killed);
+            } else if killed.report {
+                observed.push(killed.session);
             }
         }
         for session in observed {
@@ -483,9 +498,9 @@ impl Host {
         for s in sessions {
             self.end(&s);
         }
-        for (_, mut child, _) in std::mem::take(&mut self.unreaped) {
-            let _ = child.kill();
-            let _ = child.wait();
+        for mut killed in std::mem::take(&mut self.unreaped) {
+            // One that cannot be killed would keep this process for ever.
+            let _ = ended(&mut killed.worker.child, END);
         }
     }
 }

@@ -7,12 +7,12 @@ mod common;
 use std::collections::BTreeMap;
 
 use common::{Sim, c, caps, config, human};
-use daimon_core::Store;
 use daimon_core::contract::{AdapterEvent, IdentityCheck, Request, SteerAck};
 use daimon_core::ids::TurnId;
 use daimon_core::model::{
     AttemptState, EvidenceKind, InterruptCause, RefusalReason, ResultPart, TurnResult,
 };
+use daimon_core::{CoreError, Store};
 use proptest::prelude::*;
 
 #[derive(Debug, Clone)]
@@ -194,13 +194,21 @@ proptest! {
                 }
                 Op::Resume => {
                     let t = s.t();
-                    s.core.resume(t, &c("c1")).unwrap();
+                    let stopping = s.obs().conversations[0].stop_state.as_deref() == Some("stopping");
+                    let resumed = s.core.resume(t, &c("c1"));
+                    prop_assert!(match &resumed {
+                        Ok(()) => !stopping,
+                        Err(e) => stopping && matches!(e, CoreError::StillStopping(..)),
+                    }, "{resumed:?}, stopping: {stopping}");
                     s.drain();
                 }
             }
             check(&s, &mut results)?;
         }
-        // Whatever happened, the conversation goes on by itself.
+        // Whatever happened, the conversation goes on by itself: the next
+        // worker confirms a stop.
+        s.exit(&sid);
+        s.boot(&sid);
         let t = s.t();
         s.core.resume(t, &c("c1")).unwrap();
         s.drain();
