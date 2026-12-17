@@ -5534,7 +5534,6 @@ mod tests {
                 "Gamma",
                 "A distinct canonical task",
                 &serde_json::json!({"sources":[]}),
-                2,
                 &closed,
             )
             .unwrap();

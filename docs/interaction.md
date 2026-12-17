@@ -2004,9 +2004,8 @@ select a topic by name. Use `#tID` for duplicate names, multiword titles and
 titles reserved by another route. Discovery does not change client grant
 scope or expiry. Changing the receiving configuration changes its binding bytes;
 existing companion credentials require the supported explicit owner
-reauthorization before they can use that binding. The shared limit is 127 local targets plus the entry,
-within the existing 128-session reader; an oversized profile is
-rejected rather than silently omitting candidates. Native tool restoration for
+reauthorization before they can use that binding. The number of local targets has
+no limit. Native tool restoration for
 existing work threads follows the same existing enrolled-session lifecycle.
 
 ## Creating a distinct work session
@@ -2176,9 +2175,7 @@ and retains the original instruction, then uses the same independent worker
 delivery and return path. Enrolled created destinations appear in observer
 inventory, explicit selectors and status without modifying the static config,
 and remain available across restarts. Creation cannot change an existing input's
-selected target plan or grant access to another human's sessions. Configured and
-created contexts share the existing 127-local-target bound; pending uncertain creation
-intents reserve capacity. A new topic or native acceptance is not proof of
+selected target plan or grant access to another human's sessions. A new topic or native acceptance is not proof of
 incorporation or task completion.
 
 ## Worker capacity and retained contexts

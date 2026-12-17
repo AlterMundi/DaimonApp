@@ -204,8 +204,7 @@ about 42,000 originals, about 210,000 counted writes (under the default
 `--max-writes` of 500,000), a journal of roughly 0.6 to 1.2 GB (under the default
 `--max-state-mb` of 1536 together with the binaries), logs capped at
 `2 x log-max-bytes x (log-backups + 1)` (40 MB by default) and zero model calls.
-Every non-Codex fault topic is an Interaction target and the Gateway accepts
-at most 127 targets, so the fault pool is capped at 123 topics (122 with the
+Every non-Codex fault topic is an Interaction target; the fault pool is capped at 123 topics (122 with the
 canary); use `--fault-every 2400` (109 faults) for 72 hours, or accept that
 faults stop once the pool is used (`fault pool exhausted`). The disk floor stops the run before the shared filesystem gets tight. Choose a state
 parent on a filesystem with a few GB free.
