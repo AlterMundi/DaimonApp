@@ -585,21 +585,45 @@ class Console:
         console's private state. False when the draft is still there."""
         screen = self.screen()
         stale = composer_draft(screen)
-        if not stale or live_working(screen) or blocking_dialog(screen):
+        if not stale:
             return True
+
+        def unsafe(panel):
+            return live_working(panel) or blocking_dialog(panel) or self.attached_clients() != 0
+
+        def still_same(panel):
+            sections = re.split(r"(?m)^─{16,}\s*$", panel)
+            return (len(sections) >= 3 and sections[-2].lstrip().startswith("❯")
+                    and composer_draft(panel) == stale)
+
+        if unsafe(screen) or not still_same(screen):
+            return False
         self.key("Escape")
         time.sleep(.3)
-        self.key("Escape")
+        screen = self.screen()
+        if unsafe(screen):
+            return False
+        if still_same(screen):
+            self.key("Escape")
         deadline = time.monotonic() + timeout
+        fallback_at = deadline - timeout / 2
+        tried_cancel = False
         while time.monotonic() < deadline:
             time.sleep(.1)
             screen = self.screen()
-            if "❯" in screen and not composer_draft(screen):
+            if unsafe(screen):
+                return False
+            if empty_composer(screen):
                 fd = os.open(self.state / CLEARED_DRAFTS,
                              os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600)
                 with os.fdopen(fd, "a") as out:
                     out.write(json.dumps({"at": int(time.time()), "draft": stale[:2000]}) + "\n")
                 return True
+            if composer_draft(screen) and not still_same(screen):
+                return False
+            if not tried_cancel and time.monotonic() >= fallback_at and still_same(screen):
+                tried_cancel = True
+                self.key("C-c")
         return False
 
     def paste(self, text):

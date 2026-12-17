@@ -824,12 +824,21 @@ pub(super) fn recover_on(
                         .as_ref()
                         .is_some_and(|binding| binding.harness == crate::execution::Harness::Claude)
                     {
+                        let rejected = super::routed_portable::claude_rejected_before_work("p");
                         let previous: Option<String> = conn
                             .query_row(
-                                "SELECT t.native_thread_id FROM turns t
+                                &format!("SELECT t.native_thread_id FROM turns t
                              JOIN sessions s ON s.id=t.session_id
                              JOIN conversation_entry_generations g ON g.session_id=t.session_id
                              WHERE t.id=(SELECT MAX(p.id) FROM turns p WHERE p.session_id=?1 AND p.native_thread_id IS NOT NULL
+                               AND NOT (p.status='failed' AND p.execution_harness='claude' AND {rejected}
+                                 AND EXISTS(SELECT 1 FROM turns previous
+                                   WHERE previous.id<p.id AND previous.status='completed'
+                                     AND previous.session_id=p.session_id AND previous.from_user_id=p.from_user_id
+                                     AND previous.execution_harness='claude'
+                                     AND previous.execution_generation=p.execution_generation
+                                     AND previous.execution_native_scope=p.execution_native_scope
+                                     AND previous.native_thread_id=p.native_thread_id))
                                AND NOT EXISTS(SELECT 1 FROM bot_state WHERE key='claude_console_unreleased:'||p.id
                                   AND value=json_quote(p.resident_attempt)))
                                AND t.from_user_id=?2 AND t.execution_harness='claude'
@@ -878,7 +887,7 @@ pub(super) fn recover_on(
                                       AND json_extract(i.doc,'$.native_claude_collector_abort_boundary.turn')=t.id)
                                    OR (i.phase='uncertain'
                                       AND json_extract(i.doc,'$.native_claude_quota_resume_observed.native')=t.native_thread_id
-                                      AND json_extract(i.doc,'$.native_claude_quota_resume_observed.turn')=t.id)))",
+                                      AND json_extract(i.doc,'$.native_claude_quota_resume_observed.turn')=t.id)))"),
                                 params![instruction.target_session, human],
                                 |row| row.get(0),
                             )

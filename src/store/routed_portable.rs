@@ -51,6 +51,28 @@ impl std::fmt::Display for ClaudeGoalResumeUnavailable {
 
 impl std::error::Error for ClaudeGoalResumeUnavailable {}
 
+pub(super) fn claude_rejected_before_work(turn: &str) -> String {
+    format!(
+        "EXISTS(
+        SELECT 1 FROM interaction_instructions root
+        JOIN bot_state binding ON binding.key='execution_root:'||{turn}.id
+          AND binding.value=json_quote(root.id)
+        JOIN interaction_sources source ON source.id=root.input_id
+        WHERE root.phase='rejected' AND root.session_id={turn}.session_id
+          AND json_extract(root.doc,'$.local_turn')={turn}.id
+          AND json_extract(root.doc,'$.native_thread')={turn}.native_thread_id
+          AND json_extract(root.doc,'$.native_turn') IS NULL
+          AND coalesce(json_extract(root.doc,'$.native_input_accepted'),0)=0
+          AND coalesce(json_extract(root.doc,'$.native_claude_resume_fenced'),0)=0
+          AND json_type(root.doc,'$.subscription_limit') IS NULL
+          AND NOT EXISTS(SELECT 1 FROM native_input_receipts n WHERE n.update_id=source.update_id)
+          AND NOT EXISTS(SELECT 1 FROM interaction_instructions steer
+                         WHERE steer.session_id=root.session_id AND steer.id<>root.id
+                           AND json_extract(steer.doc,'$.local_turn')={turn}.id)
+    )"
+    )
+}
+
 pub(super) fn telegram_original_epoch(
     conn: &Connection,
     source: &SourceInput,
@@ -2724,9 +2746,10 @@ impl Store {
         // The worker has already been selected for this authenticated body.
         // A manifest-only update preserves local history for the same incarnation.
         // The worker and Gateway still require the exact effective scope before exposure.
-        let mut entries = conn.prepare(
+        let rejected = claude_rejected_before_work("ranked");
+        let mut entries = conn.prepare(&format!(
             "WITH prior AS (
-                SELECT p.id,p.status,p.native_thread_id,p.execution_native_scope AS scope
+                SELECT p.id,p.session_id,p.status,p.native_thread_id,p.execution_native_scope AS scope
                 FROM turns p JOIN turns t ON t.id=?1 AND t.session_id=p.session_id
                 WHERE p.id<t.id AND p.id>?4 AND p.execution_harness='claude'
                   AND p.execution_generation=t.execution_generation
@@ -2813,7 +2836,12 @@ impl Store {
                                     )
                               )))
                ))
-               AND (status='completed' OR (status='failed' AND (?3 OR EXISTS(
+               AND (status='completed' OR (status='failed' AND (?3 OR ({rejected}
+                     AND EXISTS(SELECT 1 FROM prior previous
+                                WHERE previous.id<ranked.id AND previous.status='completed'
+                                  AND previous.native_thread_id=ranked.native_thread_id
+                                  AND previous.scope=ranked.scope)
+               ) OR EXISTS(
                    SELECT 1 FROM interaction_instructions i
                     WHERE json_extract(i.doc,'$.local_turn')=ranked.id
                       AND ((i.phase='cancelled'
@@ -2833,7 +2861,7 @@ impl Store {
                ))))
                AND scope IS NOT NULL
              ORDER BY id DESC LIMIT 8",
-        )?;
+        ))?;
         let rows = entries.query_map(
             params![
                 local,
@@ -7712,9 +7740,36 @@ mod tests {
                 |row| row.get(0),
             )?;
             assert_eq!(result_count, 1);
+            let refused = admit(50)?;
+            let conn = store.conn.lock().unwrap();
+            let refused_turn: i64 = conn.query_row(
+                "INSERT INTO turns(session_id,from_user_id,prompt,status,started_at,native_thread_id,
+                    execution_harness,execution_native_scope,execution_generation,execution_body)
+                 SELECT session_id,from_user_id,'Unsubmitted draft','failed',started_at,native_thread_id,
+                    execution_harness,execution_native_scope,execution_generation,execution_body
+                   FROM turns WHERE id=?1 RETURNING id",
+                [local], |row| row.get(0),
+            )?;
+            conn.execute(
+                "UPDATE interaction_instructions SET phase='rejected',doc=json_set(doc,
+                     '$.phase','rejected','$.local_turn',?2,'$.native_thread',?3) WHERE id=?1",
+                params![refused.id, refused_turn, native],
+            )?;
+            conn.execute(
+                "INSERT INTO bot_state(key,value) VALUES(?1,json_quote(?2))",
+                params![format!("execution_root:{refused_turn}"), refused.id],
+            )?;
+            drop(conn);
             assert!(store.interaction_recover_telegram_owner(&blocked.id, 100)?);
             let ready = store.interaction_instruction(&blocked.id, 100)?.unwrap();
             assert_eq!(ready.recovered_claude_session.as_deref(), Some(native));
+            assert_eq!(
+                store
+                    .interaction_instruction(&refused.id, 100)?
+                    .unwrap()
+                    .phase,
+                Phase::Rejected
+            );
             let correction = admit(47)?;
             let conn = store.conn.lock().unwrap();
             conn.execute(
@@ -8919,6 +8974,50 @@ mod tests {
             .unwrap();
         assert_eq!(scopes.len(), 1);
         assert_eq!(scopes[0].session_id, native);
+        let (refused, _) = record("failed", &scope, Some(&native));
+        instruction("refused", refused, "rejected");
+        {
+            let conn = store.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO bot_state(key,value) VALUES(?1,json_quote('refused'))",
+                [format!("execution_root:{refused}")],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE interaction_instructions SET doc=json_set(doc,'$.native_thread',?1)
+                 WHERE id='refused'",
+                [&native],
+            )
+            .unwrap();
+        }
+        let (resume, _) = record("running", "", None);
+        let scopes = store
+            .routed_claude_continuations(resume, &body, false)
+            .unwrap();
+        assert_eq!(scopes.len(), 1);
+        assert_eq!(scopes[0].session_id, native);
+        {
+            let conn = store.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE interaction_instructions SET phase='uncertain' WHERE id='refused'",
+                [],
+            )
+            .unwrap();
+        }
+        assert!(
+            store
+                .routed_claude_continuations(resume, &body, false)
+                .unwrap()
+                .is_empty()
+        );
+        {
+            let conn = store.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE interaction_instructions SET phase='rejected' WHERE id='refused'",
+                [],
+            )
+            .unwrap();
+        }
         // A failed turn with no settled original at all still fences its
         // scope as before (only an exact boundary reopens it).
         record("failed", &scope, None);
