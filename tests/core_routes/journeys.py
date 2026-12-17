@@ -570,6 +570,27 @@ def j16_wakes(route):
             e.close()
 
 
+def j16_goes_on(route):
+    """A goal that waits for background work by asking again and again pauses,
+    and goes on by itself when that work ends (#1636): whether its turns run a
+    tool (twenty quick ones) or none (five, the same answer each time)."""
+    for how, limit in ((',repeat_continuations', 5), (',tool_steps', 21)):
+        e = entry(route)
+        try:
+            e.bot.send(*TOPIC, f'Go [fixture:goal=Wait for it{how},background=12000]')
+
+            def state(obs):
+                return (next(c['loop_paused'] for c in obs['conversations'] if c['id'] == 'topic'),
+                        sum(t['continuation'] for t in obs['turns']))
+
+            e.wait('the pause', lambda o: state(o)[0], timeout=12)
+            assert state(e.observe())[1] == limit, state(e.observe())
+            e.wait('the goal goes on', lambda o: state(o)[1] > limit, timeout=20)
+            assert shown(e, TOPIC, 'Background report'), 'the report was held'
+        finally:
+            e.close()
+
+
 # ---- J18: after a person's message, words before work (#1687) ---------------
 REFUSES = ('claude-sdk', 'claude-agent-sdk', 'codex')
 STEERS = ('claude-sdk', 'claude-agent-sdk', 'codex', 'acp-muse')
@@ -669,6 +690,7 @@ def main():
     for r in ('claude-sdk', 'claude-agent-sdk'):
         if r in SELECTED:
             cases.append((f'J16 {r}: a background report goes to a certain request or is kept', lambda r=r: j16_wakes(r)))
+            cases.append((f'J16 {r}: a paused goal goes on when its background work ends', lambda r=r: j16_goes_on(r)))
     for r in ('claude-sdk', 'claude-agent-sdk', 'codex'):
         if r in SELECTED:
             cases.append((f'J4 {r}: audiences kept apart, an empty result answers nobody', lambda r=r: j4_audiences(r)))

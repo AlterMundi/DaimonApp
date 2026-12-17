@@ -77,19 +77,6 @@ pub struct Journal {
     pub workspace: String,
     /// Turns, oldest first (bounded).
     pub turns: Vec<JTurn>,
-    /// The goal revision the repeats count for.
-    #[serde(default)]
-    pub counted_revision: u64,
-    /// The last continuation's answer (normalized; it may be empty), if one
-    /// ran since the last input or work.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_answer: Option<String>,
-    /// How many continuations in a row repeated it.
-    #[serde(default)]
-    pub repeats: u32,
-    /// The goal revision the brake stopped, if any.
-    #[serde(default)]
-    pub braked: Option<u64>,
     /// Test faults already used (once per original).
     pub faults: Vec<String>,
     /// A turn was running when the last adapter left.

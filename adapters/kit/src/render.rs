@@ -95,8 +95,3 @@ pub fn prompt(turn: &[TurnInput], seed: Option<&str>, identity: Option<&str>) ->
 pub fn continuation(objective: &str) -> String {
     format!("Continue working on the goal: {objective}")
 }
-
-/// Text normalized for matching an echo of a prompt.
-pub fn norm(s: &str) -> String {
-    s.split_whitespace().collect::<Vec<_>>().join(" ")
-}

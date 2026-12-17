@@ -1193,6 +1193,8 @@ pub struct Automatic {
     pub own_goal: u32,
     /// Continuations in a row reported to have run no tool.
     pub idle: u32,
+    /// Continuations in a row, each granted soon after the one before.
+    pub quick: u32,
     /// Continuations and turns answering a return that consulted again.
     pub consult_rounds: u32,
     /// Texts the native session wrote outside any turn (#1680).
@@ -1217,6 +1219,10 @@ pub struct LoopPause {
     pub reason: String,
     /// When.
     pub at: Timestamp,
+    /// It did nothing in its last turns, so background work of its own that
+    /// ends also lifts the pause.
+    #[serde(default)]
+    pub stalled: bool,
 }
 
 /// Verification state of an identity binding (F11).

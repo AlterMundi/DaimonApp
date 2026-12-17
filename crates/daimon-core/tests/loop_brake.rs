@@ -12,8 +12,8 @@ use daimon_core::contract::{
 };
 use daimon_core::ids::{RequestId, SessionId, TurnId};
 use daimon_core::model::{
-    Author, ConsultScope, ConsultationState, DeliveryKind, GoalStatus, Phase, ResultPart, Surface,
-    TurnResult, Visibility,
+    Author, ConsultScope, ConsultationState, DeliveryKind, GoalStatus, Phase, ResultPart, Spend,
+    Surface, TurnResult, Visibility,
 };
 use daimon_core::{CoreConfig, Store};
 
@@ -115,9 +115,16 @@ fn continue_times(s: &mut Sim, sid: &SessionId, n: u32) {
     }
 }
 
-/// Continues the goal `n` times with an adapter that says whether a tool ran.
+/// Continues the goal `n` times with an adapter that says whether a tool ran,
+/// at the pace of real work.
 fn work_times(s: &mut Sim, sid: &SessionId, n: u32, ran_tool: Option<bool>) {
+    paced(s, sid, n, ran_tool, 20_000);
+}
+
+/// The same, each continuation `ms` after the one before ended.
+fn paced(s: &mut Sim, sid: &SessionId, n: u32, ran_tool: Option<bool>, ms: u64) {
     for i in 0..n {
+        s.advance(ms);
         let turn = ask(s, sid).unwrap_or_else(|r| panic!("continuation {i} refused: {r:?}"));
         s.event(
             sid,
@@ -224,27 +231,6 @@ fn a_human_message_or_an_external_event_lifts_the_pause() {
         s.serve(&sid, "ok");
     }
     continue_times(&mut s, &sid, LIMIT);
-}
-
-/// The adapter's own verdict (a repeated answer) is the same pause: a new
-/// revision by the session does not lift it, a human message does.
-#[test]
-fn the_adapters_brake_is_lifted_by_a_human_message() {
-    let mut s = sim(caps());
-    let sid = with_goal(&mut s);
-    let goal_revision = s.obs().goals[0].revision;
-    s.event(
-        &sid,
-        AdapterEvent::ContinuationBraked {
-            goal_revision,
-            reason: "same answer twice".into(),
-        },
-    );
-    assert_eq!(paused(&s).as_deref(), Some("same answer twice"));
-    assert_eq!(ask(&mut s, &sid), Err(ContinuationRefusal::Braked));
-    s.say("c1", "go on");
-    s.serve(&sid, "ok");
-    continue_times(&mut s, &sid, 1);
 }
 
 /// The human resumes a braked goal, as a decision on the goal itself.
@@ -441,14 +427,10 @@ fn a_repeated_return_is_not_steered_while_paused() {
     s.say("c1", "ask c2 again");
     let (turn, _) = s.start(&sid);
     consult(&mut s, &sid, &turn);
-    let goal_revision = s.obs().goals[0].revision;
-    s.event(
-        &sid,
-        AdapterEvent::ContinuationBraked {
-            goal_revision,
-            reason: "same answer twice".into(),
-        },
-    );
+    for i in 0..=LIMIT {
+        background_ends(&mut s, &sid, &format!("job {i}"));
+    }
+    assert!(paused(&s).is_some());
     s.serve(&beta, "the build is red");
     assert!(
         s.take_request(&sid, |r| matches!(r, Request::Steer { .. }))
@@ -934,6 +916,109 @@ fn an_idle_goal_is_paused_after_five() {
         s.serve(&sid, "ok");
         work_times(&mut s, &sid, 5, Some(false));
     }
+}
+
+/// Continuations that each run one useless tool and end in two seconds (our
+/// loops of 2026-12-03, 12-08 and 12-09: 81 to 1,413 in a row) are no work:
+/// paused after twenty, told once, whether the adapter names the tool or not.
+#[test]
+fn quick_continuations_are_paused_also_when_each_runs_a_tool() {
+    for ran_tool in [Some(true), None] {
+        let mut s = Sim::new();
+        let sid = with_goal(&mut s);
+        paced(&mut s, &sid, 21, ran_tool, 2_000);
+        assert_eq!(paused(&s), None);
+        assert_eq!(ask(&mut s, &sid), Err(ContinuationRefusal::Braked));
+        let reason = paused(&s).unwrap();
+        assert!(
+            reason.starts_with("20 automatic turns in a row"),
+            "{reason}"
+        );
+        assert_eq!(ask(&mut s, &sid), Err(ContinuationRefusal::Braked));
+        assert_eq!(notices(&s), 1, "told once");
+        assert_eq!(s.obs().goals[0].status, GoalStatus::Active);
+        s.say("c1", "go on");
+        s.serve(&sid, "ok");
+        paced(&mut s, &sid, 21, ran_tool, 2_000);
+    }
+}
+
+/// A turn that waits (a build, a subagent) ends the streak, however quick
+/// the ones around it are, and so does a wait between two turns.
+#[test]
+fn quick_continuations_around_a_wait_are_not_a_loop() {
+    let mut s = Sim::new();
+    let sid = with_goal(&mut s);
+    for _ in 0..5 {
+        paced(&mut s, &sid, 20, Some(true), 2_000);
+        let turn = ask(&mut s, &sid).unwrap();
+        for _ in 0..120 {
+            s.event(
+                &sid,
+                AdapterEvent::Work {
+                    turn: turn.clone(),
+                    spend: Spend::default(),
+                },
+            );
+            s.advance(5_000);
+        }
+        s.complete(&sid, &turn, "the build is done");
+    }
+    paced(&mut s, &sid, 20, Some(true), 2_000);
+    paced(&mut s, &sid, 1, Some(true), 600_000);
+    paced(&mut s, &sid, 20, Some(true), 2_000);
+    assert_eq!(paused(&s), None);
+}
+
+/// The native session writes on its own, woken by work it left behind.
+fn background_ends(s: &mut Sim, sid: &SessionId, id: &str) {
+    s.event(
+        sid,
+        AdapterEvent::LateText {
+            id: id.into(),
+            turn: None,
+            text: format!("{id} is done"),
+        },
+    );
+}
+
+/// The goal waits for a subagent by asking again and again: it is paused,
+/// and goes on by itself, with no human, when the subagent ends. The report
+/// is read, not held by the pause; sent again, it is not a second result.
+#[test]
+fn background_work_that_ends_lifts_a_stalled_pause() {
+    for (ran_tool, n, again) in [(Some(true), 21, 20), (Some(false), 5, 5)] {
+        let mut s = Sim::new();
+        let sid = with_goal(&mut s);
+        paced(&mut s, &sid, n, ran_tool, 2_000);
+        assert_eq!(ask(&mut s, &sid), Err(ContinuationRefusal::Braked));
+        assert!(paused(&s).is_some());
+        background_ends(&mut s, &sid, "the subagent");
+        assert_eq!(paused(&s), None);
+        assert!(s.obs().goals[0].braked.is_none());
+        paced(&mut s, &sid, again - 1, ran_tool, 2_000);
+        background_ends(&mut s, &sid, "the subagent");
+        paced(&mut s, &sid, 1, ran_tool, 2_000);
+        assert_eq!(ask(&mut s, &sid), Err(ContinuationRefusal::Braked));
+        assert_eq!(notices(&s), 2, "told once for each pause");
+    }
+}
+
+/// A goal that leaves new work in the background each time feeds itself: it
+/// meets the backstop, which that work does not lift.
+#[test]
+fn background_work_does_not_lift_a_backstop() {
+    let mut s = Sim::new();
+    let sid = with_goal(&mut s);
+    for i in 0..50 {
+        work_times(&mut s, &sid, 1, Some(false));
+        background_ends(&mut s, &sid, &format!("job {i}"));
+    }
+    assert_eq!(ask(&mut s, &sid), Err(ContinuationRefusal::Braked));
+    assert!(paused(&s).unwrap().starts_with("50 automatic turns"));
+    background_ends(&mut s, &sid, "one more");
+    assert_eq!(ask(&mut s, &sid), Err(ContinuationRefusal::Braked));
+    assert_eq!(notices(&s), 1);
 }
 
 /// An adapter that does not say whether a tool ran is unknown, not idle: it

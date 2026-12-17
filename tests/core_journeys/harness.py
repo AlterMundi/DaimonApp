@@ -13,6 +13,7 @@ only, through engine-neutral observations:
 
 Everything is synthetic, local and isolated; no model and no network.
 """
+import ctypes
 import email
 import email.policy
 import glob
@@ -28,6 +29,15 @@ import threading
 import time
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+LIBC = ctypes.CDLL(None)
+
+
+def child(args, **kwargs):
+    """A process of the journey that ends with it, however the journey ends (a
+    failed start, a timeout, SIGKILL). Call it from the main thread."""
+    return subprocess.Popen(args, preexec_fn=lambda: LIBC.prctl(1, signal.SIGKILL), **kwargs)  # PR_SET_PDEATHSIG
+
 
 WAIT_SCALE = float(os.environ.get('CORE_JOURNEY_WAIT_SCALE', '1'))
 # M4: run the journeys with every entry point resolving the owner from the

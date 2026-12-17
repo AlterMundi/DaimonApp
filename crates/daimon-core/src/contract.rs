@@ -183,8 +183,8 @@ pub enum ContinuationRefusal {
     Held,
     /// A turn is already running.
     Busy,
-    /// The loop brake, the adapter's or the core's, paused the conversation
-    /// until a human message or a new external result (1.2, #1636).
+    /// The loop brake paused the conversation until a human message or a new
+    /// external result (1.2, #1636).
     Braked,
 }
 
@@ -593,14 +593,6 @@ pub enum AdapterEvent {
         request: RequestId,
         /// Goal revision the harness holds.
         goal_revision: u64,
-    },
-    /// The adapter's brake: it will not ask to continue this goal revision
-    /// (repetition or spend without progress). The goal is not completed (1.2).
-    ContinuationBraked {
-        /// The revision braked.
-        goal_revision: u64,
-        /// Why.
-        reason: String,
     },
     /// Input someone wrote directly into the native session. With an id it may
     /// be sent again after a reopen, for a core that may have missed it (1.9).

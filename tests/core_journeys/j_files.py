@@ -26,7 +26,7 @@ import time
 import urllib.error
 import urllib.request
 
-from harness import WAIT_SCALE, FakeBot, binaries, run
+from harness import WAIT_SCALE, FakeBot, binaries, child, run
 
 TEST_ENTRY, ADAPTER = binaries()
 BIN = pathlib.Path(TEST_ENTRY).resolve().parent
@@ -61,7 +61,7 @@ class Rig:
         (self.root / 'secret').write_text(self.secret + '\n')
         (self.root / 'secret').chmod(0o600)
         self.relay_log = self.root / 'relay.log'
-        self.procs.append(subprocess.Popen(
+        self.procs.append(child(
             [sys.executable, '-B', str(RELAY), '--token-file', str(self.root / 'token'), '--chat', str(CHAT),
              '--thread', str(THREAD), '--journal', str(self.root / 'flag.sqlite'), '--human', '100',
              '--secret-file', str(self.root / 'secret'), '--log', str(self.relay_log), '--api', self.bot.api.rsplit('/bot', 1)[0]]))
@@ -97,8 +97,8 @@ class Rig:
         ready = self.root / 'ready.json'
         ready.unlink(missing_ok=True)
         with open(self.root / 'entry.log', 'ab') as log:
-            self.entry = subprocess.Popen([str(BIN / 'daimon-entry'), str(self.root / 'entry.json')], stdout=log, stderr=log,
-                                          env={**os.environ, 'PATH': f'{self.root}/bin:{os.environ["PATH"]}'})
+            self.entry = child([str(BIN / 'daimon-entry'), str(self.root / 'entry.json')], stdout=log, stderr=log,
+                               env={**os.environ, 'PATH': f'{self.root}/bin:{os.environ["PATH"]}'})
         self.procs.append(self.entry)
         wait('the entry', lambda: ready.exists() and ready.read_text().strip())
         self.status = 'http://' + json.loads(ready.read_text())['status']

@@ -500,28 +500,6 @@ impl Core {
         Ok(())
     }
 
-    /// The adapter braked a goal revision: the conversation pauses with the
-    /// adapter's reason.
-    pub(crate) fn on_continuation_braked(
-        &mut self,
-        sid: &SessionId,
-        goal_revision: u64,
-        reason: &str,
-    ) {
-        let Some(conv) = self.state.sessions.get(sid).map(|s| s.conversation.clone()) else {
-            return;
-        };
-        // A newer revision is not braked by an older verdict.
-        if self
-            .state
-            .goals
-            .get(&conv)
-            .is_some_and(|g| g.revision == goal_revision)
-        {
-            self.pause_loop(&conv, reason);
-        }
-    }
-
     pub(crate) fn on_continuation_request(
         &mut self,
         sid: &SessionId,
