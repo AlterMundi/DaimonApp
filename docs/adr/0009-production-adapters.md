@@ -67,8 +67,7 @@ cannot act out.
    followed, hooks reach the adapter through the bridge socket, start-up
    confirmations (folder trust, bypass mode) are accepted, and someone typing
    into the console is reported as an attributed original
-   (`external_writer`). A console outlives a worker that crashed: its turn is
-   awaited (`recover-wait-ms`) and then reported by the next worker.
+   (`external_writer`). It is a transition only (#1628).
 4. **Codex behind the contract** (goal handling in point 2): one `codex app-server` per session over
    standard I/O; `thread/start` or `thread/resume`, `turn/start`,
    `turn/steer` (held until the native turn id is known, declined once the
@@ -161,28 +160,25 @@ cannot act out.
    ends the supervisor and all below it. The bridge proves a Stop, or ends
    Claude, within 3 s, before the worker's own 4 s.
 
-   **A console is the exception: its tmux server outlives a worker that is
-   killed** (#1667). The next worker follows the turn the console still runs, as
-   its owner: it answers its tools and stop hooks, tells the core it works, and
-   passes a Stop on. If the core leaves meanwhile it keeps the turn. Once the
-   console has shown anything, its end will arrive too, so only the core's
-   deadline bounds the turn; a console that shows nothing for 2 min
-   (`recover-wait-ms`) may have ended while nobody listened, so it is started
-   again and the turn is uncertain, unless a tool still runs. The calls of the
-   turn get the core's replies while it is followed. A console whose owner
-   changed the standing identity meanwhile is started again in the same native
-   session once nothing runs in it.
+   **A console is never taken over** (#1667). Its tmux server outlives a worker
+   that is killed. A new worker ends that console, sees its whole process tree
+   gone, and starts another on the same native session before it accepts
+   anything. So no native turn, ours or a person's, runs when the first prompt
+   is given. What the old console recorded since the last point where nothing
+   ran and all was told (the journal keeps it) is read once:
 
-   **The journal names the native turn the console works on**, ours or one that
-   a person typed there, in every write, until its end is proven or the console
-   is started again. While one is open no prompt is given to the console: the
-   session opens, or the turn is prepared, after that end, and a Stop takes the
-   waiting prompt back. Where a prompt of ours still got into a person's turn,
-   no answer can be told to be its own, and it is uncertain. The journal also
-   keeps the last point of the transcript where nothing ran and all was told:
-   the next worker reads from there, so it knows the tools that run, an end that
-   nobody heard, and which prompts are the core's own; what a person typed is
-   reported, once.
+   - The turn of ours it was given has its own outcome only if exactly its
+     prompt was the first one after that point, the only one of ours, and was
+     answered before any other. Anything else is uncertain: told once, nothing
+     is sent again.
+   - What a person typed goes to the journal and then to the core, under the
+     record's own id, at every open; the core keeps each id once. A label says
+     when the restart cut it. Entries that the console wrote for itself are told
+     apart by their marks, not by their words.
+
+   Beside a live worker, a request that comes while a person's own turn runs is
+   refused as busy, and the core sends it again. Where a prompt still got into
+   such a turn, no answer can be told to be its own, and it is uncertain.
 
    A service manager that kills the whole control group cuts the turn anyway:
    a unit of the new core needs `KillMode=process`, or a stop only when no turn

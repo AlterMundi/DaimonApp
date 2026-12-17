@@ -583,8 +583,12 @@ pub enum AdapterEvent {
         /// Why.
         reason: String,
     },
-    /// Input someone wrote directly into the native session.
+    /// Input someone wrote directly into the native session. With an id it may
+    /// be sent again after a reopen, for a core that may have missed it (1.9).
     ExternalOriginal {
+        /// Its id, unique and stable: the core keeps each one once.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
         /// Attribution.
         label: String,
         /// Text.
