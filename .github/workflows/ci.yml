@@ -270,6 +270,7 @@ jobs:
           python3 -B adapters/claude/account-switch-rehearsal-test.py
           python3 -B adapters/claude/console-forwarder-test.py
           python3 -B adapters/claude/human-waiting-test.py
+          python3 -B adapters/claude/loop-guard-alerts-test.py
           python3 -B adapters/claude/goal-read-test.py
           python3 -B adapters/claude/console-background-test.py
           python3 -B adapters/claude/pool-call-test.py

@@ -114,6 +114,42 @@ about its own console, and a Codex-served general is not told yet; the Alerts
 incident of the turn-failure guard and its daimon report remain the record
 there.
 
+## Stalled topics with pending work
+
+A turn-failure episode needs failures close together. A Claude console that the
+loop guard paused, or that simply takes no turn, can instead sit for hours
+while Gateway keeps retaining what was sent to it (the DMK topic,
+2026-12-13: paused at 01:12 UTC, requests piling up for a day, failures hours
+apart). The loop-guard drain (`adapters/claude/loop-guard-alerts.py`, the
+`dm-loop-guard-alerts` timer) therefore also evaluates every console each run:
+
+- pending work is what Gateway's store (opened read-only) still holds for the
+  console's session: instructions in `queued`, `submitting`, `steering` or
+  `retained_unsent` (except one already carried into a later turn as late
+  context), retained conversation inputs, and originals held by a Stop. Only
+  items newer than the topic's last completed turn count (a Gateway turn or the
+  console's own `Stop` hook event).
+- the topic is stalled when no turn runs (no `turn-active`, no running Gateway
+  turn) and the oldest pending item is older than `--stalled-minutes`
+  (default 30). The incident is `error`, `worker_stalled`, phase
+  `topic_stalled`, in the producer's receiving scope, with a summary such as
+  "DMK (Claude console 4) stopped by the loop guard with 9 pending requests
+  since 2026-12-13 03:58 UTC", the last failure reason when a turn failed since
+  then, and the concrete step: resume the console (loop guard) or process the
+  queue (idle).
+- `operation_id` is `topic-stalled-<session>`; `incident_id` adds the oldest
+  item's time, because the service never reopens a resolved incident. A new
+  revision follows only a change of count, oldest item, mode or failure, at most
+  every ten minutes. It resolves when the topic completes a turn after its
+  oldest item or nothing is pending; a later stall is a new incident.
+
+`worker_stalled` is a daimon-handled code, so below `critical` the human gets
+no Telegram notice: the incident enters the Sessions Operations disclosure and
+the daimon report, which the heartbeat's `incidents` Reports source brings to
+the general conversation (the Integradora). Nothing is resumed, replayed or
+written in Gateway. `--dry-run` prints what would be published without
+publishing, writing state, draining the spool or probing the decider.
+
 ## Messages during a running turn
 
 A turn can run for hours: an encargo another topic sent, a return, a goal
