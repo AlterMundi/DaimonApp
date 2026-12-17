@@ -55,7 +55,6 @@ most 8 files and 4 MiB together, or one larger file. What a harness gets:
 | Harness | Declares | A picture | Any other declared file |
 |---|---|---|---|
 | Claude, `sdk` and `agent-sdk` | `image/*`, `audio/*` | Image block of the user message (PNG, JPEG, GIF, WebP, up to 4 MiB a message), and its path | Its path |
-| Claude, `console` | The same | Its path: a console takes text only | Its path |
 | Codex | `image/*` | `localImage` of `turn/start` and `turn/steer` (the same four types), and its path | Its path |
 | Antigravity, Muse | PNG, JPEG | In the prompt, up to 4 MiB | None is declared |
 
@@ -420,7 +419,6 @@ use, as in the old engine. The MCP servers of a plugin do not start
 **The other profiles take no list.** A profile whose harness is not proven to
 start only the listed servers refuses to start with one, even an empty one:
 
-- Claude's `console`, where a person at the terminal can change its servers.
 - `qwen` and `minimax`, which the rewrite does not keep.
 - `goose`, which is pending for the next stage (#1632, do not start before
   Nicolás launches it); it needs the same proof with its real program.
@@ -482,7 +480,7 @@ or today's quota refusal with its reset.
   The account behind it stays inside the broker's process.
 
 If the pool cannot be read, the turn is refused as unavailable and tried again:
-Claude never starts on a default login. `console` refuses the options. Claude
+Claude never starts on a default login. Claude
 now starts with the first turn and not when the session opens, so a Claude that
 cannot start shows as a refused turn.
 

@@ -767,17 +767,6 @@ def through_the_core(p):
         e.close()
 
 
-def console_refuses(p):
-    argv = [program(p.target, 'claude-console'), '--profile', 'console', '--state-dir', str(p.root / 'state'),
-            *[a.replace('{state_dir}', str(p.root / 'state')) for a in adapter_args('claude-console')],
-            *[x for o in p.options() for x in ('--option', o)]]
-    (p.root / 'ws').mkdir()
-    ask = {'op': 'open', 'session': 's~1', 'conversation': 'c', 'workspace': str(p.root / 'ws'), 'identity': 'k@body',
-           'native_session': None, 'seed': None, 'config': {'routes': [], 'placeholders': []}, 'recovering': []}
-    r = subprocess.run(argv, input=json.dumps(ask) + '\n', capture_output=True, text=True, env={}, timeout=30)
-    assert 'open_failed' in r.stdout and 'no account pool' in r.stdout, r.stdout
-
-
 CHECKS = [
     ('a turn refused before work runs once on another seat', moves),
     ('the Claude of a moved turn does not outlive its worker', worker_dies),
@@ -811,7 +800,6 @@ CHECKS = [
     ('without the pool there is no seat', pool_gone),
     ('both engines share one round robin', both_engines),
     ('the person hears once and the message waits', through_the_core),
-    ('the console takes no pool', console_refuses),
 ]
 
 

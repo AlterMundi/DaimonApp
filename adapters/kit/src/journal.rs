@@ -76,21 +76,6 @@ pub struct JLate {
     pub text: String,
 }
 
-/// What a person typed in the harness (its record has it), kept so that a core
-/// that missed it gets it at the next open.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct JTyped {
-    /// The record's own name for it, the same for every worker that reads it.
-    pub id: String,
-    /// Text.
-    pub text: String,
-    /// The harness was ended before it answered.
-    pub cut: bool,
-    /// It was written to a core that was there.
-    #[serde(default)]
-    pub told: bool,
-}
-
 /// The journal.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Journal {
@@ -119,16 +104,6 @@ pub struct Journal {
     pub faults: Vec<String>,
     /// A turn was running when the last adapter left.
     pub busy: Option<TurnId>,
-    /// The last point of the native record where nothing ran and all before it
-    /// was told (see `Backend::rest`): the next worker reads from there.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub rest: Option<String>,
-    /// The prompts given to the harness since, byte for byte.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub given: Vec<String>,
-    /// What people typed in the harness, oldest first (those told are bounded).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub typed: Vec<JTyped>,
     /// Texts written outside any turn, oldest first (bounded).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub late: Vec<JLate>,
@@ -205,31 +180,6 @@ impl Journal {
         self.late.push(l);
         let cut = self.late.len().saturating_sub(KEEP_LATE);
         self.late.drain(..cut);
-    }
-
-    /// Adds what a person typed, once.
-    pub fn push_typed(&mut self, t: JTyped) {
-        if self.typed.iter().all(|known| known.id != t.id) {
-            self.typed.push(t);
-        }
-        let mut cut = self.typed.len().saturating_sub(KEEP_LATE);
-        self.typed.retain(|t| {
-            let drop = t.told && cut > 0;
-            cut -= usize::from(drop);
-            !drop
-        });
-    }
-
-    /// Tells what people typed, again at each open (the core keeps each once).
-    /// Whether some of it was told for the first time.
-    pub fn tell_typed(&mut self, tell: fn(&JTyped) -> bool) -> bool {
-        let mut first = false;
-        for t in &mut self.typed {
-            if tell(t) {
-                first |= !std::mem::replace(&mut t.told, true);
-            }
-        }
-        first
     }
 
     /// Evidence for one turn.
