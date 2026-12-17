@@ -30,6 +30,7 @@ function cliArgs(o) {
   if (o.canUseTool) a.push('--permission-prompt-tool=stdio');
   if (o.mcpServers) a.push(`--mcp-config=${JSON.stringify({ mcpServers: o.mcpServers })}`);
   if (o.strictMcpConfig) a.push('--strict-mcp-config');
+  if (o.disallowedTools) a.push(`--disallowedTools=${o.disallowedTools.join(',')}`);
   if (o.permissionMode) a.push(`--permission-mode=${o.permissionMode}`);
   for (const [k, v] of Object.entries(o.extraArgs ?? {})) a.push(v === null ? `--${k}` : `--${k}=${v}`);
   return a;

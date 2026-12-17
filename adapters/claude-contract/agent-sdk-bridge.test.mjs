@@ -23,7 +23,7 @@ test('a new session in standard mode, with the identity appended', () => {
   const mcp = join(dir, 'mcp.json');
   writeFileSync(mcp, JSON.stringify({ mcpServers: { daimon: { type: 'stdio', command: '/bin/mcp', args: [] } } }));
   const o = sdkOptions(parse([...base, '--session-id', 's-1', '--strict-mcp-config', '--mcp-config', mcp,
-    '--permission-mode', 'bypassPermissions', '--append-system-prompt', 'I am Rewrite',
+    '--disallowedTools', 'Artifact,ArtifactData', '--permission-mode', 'bypassPermissions', '--append-system-prompt', 'I am Rewrite',
     '--model', 'claude-opus-5-5', '--effort', 'medium']), ctx);
   assert.equal(o.sessionId, 's-1');
   assert.equal(o.resume, undefined);
@@ -32,6 +32,7 @@ test('a new session in standard mode, with the identity appended', () => {
   assert.deepEqual(o.tools, { type: 'preset', preset: 'claude_code' });
   assert.deepEqual(Object.keys(o.mcpServers), ['daimon']);
   assert.equal(o.strictMcpConfig, true);
+  assert.deepEqual(o.disallowedTools, ['Artifact', 'ArtifactData']);
   assert.equal(o.permissionMode, 'bypassPermissions');
   assert.equal(o.allowDangerouslySkipPermissions, true);
   assert.equal(o.model, 'claude-opus-5-5');

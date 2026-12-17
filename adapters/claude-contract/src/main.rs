@@ -99,6 +99,10 @@ pub fn mcp_config(kit: &Kit, req: &OpenReq, native: &str) -> Result<String, Stri
     Ok(path.display().to_string())
 }
 
+/// Claude Code's tools that publish on claude.ai: a daimon publishes from its
+/// own home, as in the old engine (#1616).
+const PUBLICATION_TOOLS: &str = "Artifact,ArtifactData,ArtifactComments,ArtifactCheck";
+
 /// The arguments shared by both modes.
 pub fn common_args(
     kit: &Kit,
@@ -112,6 +116,8 @@ pub fn common_args(
         "--strict-mcp-config".into(),
         "--mcp-config".into(),
         mcp_config(kit, req, native)?,
+        "--disallowedTools".into(),
+        PUBLICATION_TOOLS.into(),
         "--permission-mode".into(),
         kit.args
             .option("permission-mode")

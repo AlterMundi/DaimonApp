@@ -172,6 +172,7 @@ K67 A package written down before a prompt, because the ledger could not be read
 K69 A model family is the model of the registry at each start of a turn, also in
     a session that is open; one that the registry does not have is refused, and
     nothing is submitted (#1613).
+K70 Claude has none of the tools that publish on claude.ai (#1616).
 
 usage: kit_checks.py TARGET_DIR
 """
@@ -2767,6 +2768,24 @@ def k69():
             shutil.rmtree(root, ignore_errors=True)
 
 
+def k70():
+    for route in ('claude-sdk', 'claude-agent-sdk'):
+        root = pathlib.Path(tempfile.mkdtemp(prefix='kit-k70-'))
+        state, ws = root / 'state', root / 'ws'
+        ws.mkdir()
+        w = Worker(route, str(state), route)
+        try:
+            w.send(open_req(str(ws)))
+            assert w.wait('opened', 30), f'{route}: not opened'
+            runs(w, 't1')
+            argv = ' '.join(json.loads((state / 'claude-argv.json').read_text())).replace('=', ' ')
+            assert '--disallowedTools Artifact,ArtifactData,ArtifactComments,ArtifactCheck' in argv, f'{route}: {argv}'
+        finally:
+            w.close()
+            subprocess.run(['pkill', '-f', str(root)], check=False)
+            shutil.rmtree(root, ignore_errors=True)
+
+
 def main():
     only, failed = os.environ.get('KIT_CHECK', ''), []
     for name, fn in [('K1 a second worker waits for the owner before taking its hooks', k1),
@@ -2846,7 +2865,8 @@ def main():
                      ('K65 Claude is shown the pictures of a message', k65),
                      ('K66 Codex is shown the pictures of a message', k66),
                      ('K67 a Muse package of before a prompt is not for who asks next', k67),
-                     ('K69 a model family is the registry\'s model at each turn', k69)]:
+                     ('K69 a model family is the registry\'s model at each turn', k69),
+                     ('K70 Claude cannot publish on claude.ai', k70)]:
         if not name.startswith(only):
             continue
         try:
