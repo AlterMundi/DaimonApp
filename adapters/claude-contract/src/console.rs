@@ -242,16 +242,10 @@ impl Console {
         let launch = launch_command(&script);
         // Whatever becomes of this worker and the next: without an owner the
         // console ends with its term. Its guard starts with it, as one.
-        let end = [
-            self.tmux.as_str(),
-            "-S",
-            &self.socket.display().to_string(),
-            "kill-server",
-        ];
-        let guard = kit.guard(&end).ok_or("the console has no owner")?;
-        let guard: Vec<String> = guard.iter().map(|a| quote(a)).collect();
-        // tmux expands what begins with # in it.
-        let guard = format!("exec {}", guard.join(" ")).replace('#', "##");
+        let guard = kit.guard().ok_or("the console has no owner")?;
+        let guard = guard.map(|a| quote(&a)).join(" ");
+        // tmux expands what begins with # in it: last, its own number.
+        let guard = format!("exec {} #{{pid}}", guard.replace('#', "##"));
         if !self.tmux(&[
             "new-session",
             "-d",
