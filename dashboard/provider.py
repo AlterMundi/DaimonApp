@@ -280,9 +280,7 @@ class Provider:
         with closing(readonly(self.receiver['db_path'])) as db:
             rows = db.execute('''SELECT s.id,s.chat_id,s.thread_id,s.session_title,s.codex_thread_id,
                 s.busy,s.updated_at FROM sessions s JOIN users u ON u.tg_user_id=s.creator_user_id
-                WHERE s.creator_user_id=? AND u.allowed=1 ORDER BY s.id LIMIT 129''', (self.human,)).fetchall()
-            if len(rows) > 128:
-                raise ProviderUnavailable('Session scope exceeds qualified bound')
+                WHERE s.creator_user_id=? AND u.allowed=1 ORDER BY s.id''', (self.human,)).fetchall()
             return [dict(row) for row in rows]
 
     def presentation(self, command):
@@ -385,7 +383,7 @@ class Provider:
         except ProviderUnavailable:
             selected=None  # Older readers retain the metadata-only workspace.
         if selected is not None:
-            if selected.get('schema')!='daimon.session-destinations/v1' or not isinstance(selected.get('items'),list) or len(selected['items'])>128:
+            if selected.get('schema')!='daimon.session-destinations/v1' or not isinstance(selected.get('items'),list):
                 raise ProviderUnavailable('Session destination receipt unavailable')
             for item in selected['items']:
                 if not isinstance(item,dict) or not isinstance(item.get('audio_key'),str):raise ProviderUnavailable('Invalid session destination')
@@ -415,7 +413,7 @@ class Provider:
         with closing(readonly(self.receiver['db_path'])) as db:
             inventory=read_topic_inventory(db,Path(directory)/'topics.json') if directory else topic_activity_inventory(db,{})
             owned=[v for v in inventory['items'] if v['human']==self.human]
-            if len(owned)>128 or inventory['truncated']:
+            if inventory['truncated']:
                 raise ProviderUnavailable('Session inventory exceeds qualified bound')
             quota=observed_codex_weekly(db,directory)
             def runtime_view(runtime):

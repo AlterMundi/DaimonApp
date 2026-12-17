@@ -502,7 +502,7 @@ impl Store {
         let conn = self.conn.lock().expect("store mutex poisoned");
         let (session, native) = super::presentation::entry_on(&conn, human, entry)?;
         let binding = super::presentation::entry_binding(&conn, human, entry, session)?;
-        let mut q = conn.prepare("SELECT s.id,s.model,s.reasoning_effort FROM sessions s JOIN users u ON u.tg_user_id=s.creator_user_id WHERE s.creator_user_id=?1 AND u.allowed=1 ORDER BY s.id LIMIT 129")?;
+        let mut q = conn.prepare("SELECT s.id,s.model,s.reasoning_effort FROM sessions s JOIN users u ON u.tg_user_id=s.creator_user_id WHERE s.creator_user_id=?1 AND u.allowed=1 ORDER BY s.id")?;
         let ids = q
             .query_map([human], |r| {
                 Ok((
@@ -512,9 +512,6 @@ impl Store {
                 ))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        if ids.len() > 128 {
-            bail!("Session workspace exceeds qualified bound");
-        }
         let mut items = Vec::new();
         let mut entry_runtime = Value::Null;
         for (id, model, effort) in ids {

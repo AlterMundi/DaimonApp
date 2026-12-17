@@ -88,7 +88,7 @@ impl Store {
             )?;
         }
         let targets = {
-            let mut q=tx.prepare("SELECT chat_id,thread_id,codex_thread_id,busy FROM sessions WHERE creator_user_id=? ORDER BY id LIMIT 129")?;
+            let mut q=tx.prepare("SELECT chat_id,thread_id,codex_thread_id,busy FROM sessions WHERE creator_user_id=? ORDER BY id")?;
             q.query_map([human], |r| {
                 Ok(StopTarget {
                     key: SessionKey::new(r.get(0)?, Some(r.get(1)?)),
@@ -107,8 +107,8 @@ impl Store {
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?
         };
-        if targets.is_empty() || targets.len() > 128 {
-            anyhow::bail!("Stop requires between one and 128 owned sessions");
+        if targets.is_empty() {
+            anyhow::bail!("Stop requires an owned session");
         }
         let op = StopOperation {
             id: Uuid::now_v7().to_string(),
@@ -453,6 +453,27 @@ mod tests {
         assert_eq!(store.stop_read(100, &op.id).unwrap().phase, "unconfirmed");
         assert!(store.stop_fenced(owned).unwrap());
         assert_eq!(store.stop_begin(100, "human-request").unwrap().0.id, op.id);
+    }
+    /// A human's Stop and their list of conversations cover all of them,
+    /// however many there are.
+    #[test]
+    fn stop_and_the_list_cover_more_than_128_conversations() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::open(&tmp.path().join("many.sqlite"), &[100], &defaults()).unwrap();
+        for topic in 1..=200 {
+            let key = SessionKey::new(100, Some(topic));
+            store.ensure_session(key, 100, &defaults()).unwrap();
+            store
+                .set_session_codex_thread(key, &format!("native-{topic}"))
+                .unwrap();
+        }
+        let entry = SessionKey::new(100, Some(1));
+        let list = store.conversation_workspace_destinations(100, entry);
+        let list = list.unwrap();
+        assert_eq!(list["items"].as_array().unwrap().len(), 199);
+        let (op, _) = store.stop_begin(100, "all").unwrap();
+        assert_eq!(op.targets.len(), 200);
+        assert!(store.stop_fenced(SessionKey::new(100, Some(200))).unwrap());
     }
     #[test]
     fn retired_admission_and_explicit_restart_request_survive_reboot_once() {
