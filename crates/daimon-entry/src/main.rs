@@ -404,24 +404,6 @@ fn seed_text(config: &Config) -> Result<Option<String>, String> {
         .transpose()
 }
 
-/// The canonical path of the flag store (its directory's, when the file does
-/// not exist yet).
-fn canonical(path: &std::path::Path) -> Result<std::path::PathBuf, String> {
-    if let Ok(p) = std::fs::canonicalize(path) {
-        return Ok(p);
-    }
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(std::path::Path::new("."));
-    let name = path
-        .file_name()
-        .ok_or_else(|| format!("flag store {} has no file name", path.display()))?;
-    std::fs::canonicalize(parent)
-        .map(|p| p.join(name))
-        .map_err(|e| format!("flag store {}: {e}", path.display()))
-}
-
 /// The exclusive lock of one conversation key's writer.
 fn writer_lock(
     flag_store: &std::path::Path,
@@ -429,7 +411,8 @@ fn writer_lock(
 ) -> Result<std::fs::File, String> {
     // The store's one name: two configured paths to the same file (a
     // symlink, a relative path) take the same lock.
-    let flag_store = canonical(flag_store)?;
+    let flag_store = std::fs::canonicalize(flag_store)
+        .map_err(|e| format!("flag store {}: {e}", flag_store.display()))?;
     let name = format!(
         "{}.writer-{}.lock",
         flag_store.display(),
@@ -467,12 +450,13 @@ fn run(config: Config) -> Result<(), String> {
         .map(|file| Arc::new(identity::Identity::new(file, &config.dir)));
     let text = standing.as_ref().map(|i| i.read()).transpose()?;
     let key = ConversationKey::new(&config.conversation.id);
-    // One writer per conversation key, before anything else: a second entry
-    // for the same key (whatever its directory) refuses to start. The lock
-    // lives beside the flag store both engines share and is held for the
-    // life of this process (released by the kernel when it ends).
-    let _writer = writer_lock(&config.flag_store, &key)?;
+    // Opening makes the store when there is none, so it has a path to lock.
     let mut store = FlagStore::open(&config.flag_store).map_err(|e| e.to_string())?;
+    // One writer per conversation key, before anything is read or written
+    // there: a second entry for the same key (whatever its directory) refuses
+    // to start. The lock lives beside the flag store both engines share and is
+    // held for the life of this process (released by the kernel when it ends).
+    let _writer = writer_lock(&config.flag_store, &key)?;
     // One writer: the flag must name this core the owner before it serves.
     let owner = store.owner(&key).map_err(|e| e.to_string())?;
     if owner.engine != Engine::New {
