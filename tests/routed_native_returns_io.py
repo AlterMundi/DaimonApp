@@ -6,6 +6,7 @@ import json
 import hashlib
 from pathlib import Path
 import sys
+import time
 from conversation_routing_io import CanonicalRouting
 from workflow_native_returns_io import Returning
 
@@ -84,8 +85,22 @@ class RoutedReturning(Returning):
             'tool': 'interaction_controller', 'arguments': output['after_offer']}})
 
 
-def setup(binary, enabled):
-    j = RoutedReturning(binary)
+class Held(RoutedReturning):
+    """The replies to the internal returns wait until the test gives them."""
+    def __init__(self, binary):
+        self.held = []
+        super().__init__(binary)
+
+    def handle_extra_rpc(self, message, send):
+        if message.get('method') == 'turn/start' and 'toolOutput' in message['params']:
+            self.internal_packets.append(message['params'])
+            self.held.append((message['id'], send))
+            return True
+        return self.read_rollout(message, send) or super().handle_extra_rpc(message, send)
+
+
+def setup(binary, enabled, kind=RoutedReturning):
+    j = kind(binary)
     try:
         j.start()
         for topic in (7, 8, 1):
@@ -166,6 +181,48 @@ def qualify(binary, recovery=False):
         j.close()
 
 
+def qualify_late_refusal(binary, first):
+    """Two returns are written as the human's turn ends: one starts its own turn,
+    the other is refused. The refusal is recorded, so the final of the first is
+    recovered; neither is sent again."""
+    j = setup(binary, True, Held)
+    try:
+        j.answer_worker(7, 'Ordinary Alpha result.')
+        j.answer_worker(8, 'Ordinary Beta result.')
+        j.wait(lambda: len(j.held) == 2)
+
+        def receipts():
+            rows = j.row('SELECT native_return FROM interaction_deliveries WHERE native_return IS NOT NULL')
+            return [json.loads(doc)['returns'][0] for doc, in rows]
+        assert [r['phase'] for r in receipts()] == ['submitting'] * 2 and len({r['local'] for r in receipts()}) == 1, receipts()
+        detached = 'detached-return-turn'
+        rows = [{'type': 'session_meta', 'payload': {'id': j.web_thread}},
+                {'type': 'event_msg', 'payload': {'type': 'task_started', 'turn_id': detached}},
+                {'type': 'response_item', 'payload': {'type': 'message', 'id': 'recovered-final', 'role': 'assistant',
+                    'phase': 'final_answer', 'content': [{'type': 'output_text', 'text': 'Recovered final of the return.'}]}},
+                {'type': 'event_msg', 'payload': {'type': 'task_complete', 'turn_id': detached}}]
+        j.rollout = j.root / 'owned-return.jsonl'
+        j.rollout.write_text(''.join(json.dumps(row) + '\n' for row in rows))
+        j.broadcast(j.web_thread, 'item/completed', {'turnId': j.web_turn, 'item': {
+            'id': 'human-final', 'type': 'agentMessage', 'phase': 'final_answer', 'text': 'Answer to the human.'}})
+        j.broadcast(j.web_thread, 'turn/completed', {'turn': {'id': j.web_turn, 'status': 'completed'}})
+        replies = [{'result': {'turn': {'id': detached}}}, {'error': {'code': -32600, 'message': 'Synthetic refusal'}}]
+        if first == 'refused':
+            replies.reverse()
+        for (ident, send), reply in zip(j.held, replies):
+            time.sleep(.3)
+            send({'id': ident, **reply})
+        j.wait(lambda: sorted(r['phase'] for r in receipts()) == ['accepted_reconciled', 'rejected'], seconds=60)
+        assert all(r['attempts'] == 1 for r in receipts()), receipts()
+        items = [i['preview'] for i in j.read('presentation', 'list', '0', '0')['result']['items']]
+        assert items.count('Answer to the human.') == items.count('Recovered final of the return.') == 1, items
+        j.idle()
+        assert len(j.internal_packets) == 2
+        print('PASS one of two returns refused as the turn ends, reply first: ' + first)
+    finally:
+        j.close()
+
+
 def qualify_disabled(binary):
     j = setup(binary, False)
     try:
@@ -191,4 +248,6 @@ if __name__ == '__main__':
     executable = str(Path(sys.argv[1]).resolve())
     qualify(executable)
     qualify(executable, recovery=True)
+    for first in ('accepted', 'refused'):
+        qualify_late_refusal(executable, first)
     qualify_disabled(executable)

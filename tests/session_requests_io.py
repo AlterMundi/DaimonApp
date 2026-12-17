@@ -11,7 +11,9 @@ import sqlite3
 import sys
 import threading
 import time
+import uuid
 from routing_io import Routing
+from voice_io import Voice
 
 
 def steer_text(params):
@@ -26,9 +28,10 @@ def provenance_of(text):
 class Sessions(Routing):
     continuity_round_trip = True  # M1: J4 ends with a continuity round trip (core-spec §2.1).
     def __init__(self,binary,*,control=False):
-        self.outputs={};self.calls=0
+        self.outputs={};self.tool_calls=0
         # A selected native steer receipt can be withheld to keep it outstanding.
         self.defer_steer=None;self.deferred_steer=None;self.steer_deferred=threading.Event()
+        self.on_interrupt=None
         super().__init__(binary)
         self.audience_checks=control
         if not control:return
@@ -79,6 +82,7 @@ class Sessions(Routing):
             self.packets.setdefault(m['params']['threadId'],[]).append(m['params'])
             self.deferred_steer=(m,send);self.steer_deferred.set()
             return True
+        if self.on_interrupt and m.get('method')=='turn/interrupt':self.on_interrupt()
         return super().handle_extra_rpc(m,send)
 
     def steers(self,thread):
@@ -87,7 +91,7 @@ class Sessions(Routing):
                     if r.get('method')=='turn/steer' and r['params']['threadId']==thread]
 
     def tool(self,topic,operation,arguments):
-        self.calls+=1;ident=f'local-call-{self.calls}'
+        self.tool_calls+=1;ident=f'local-call-{self.tool_calls}'
         thread=self.row('SELECT codex_thread_id FROM sessions WHERE thread_id=?',(topic,))[0][0]
         turn=self.runs[thread]
         send=next(send for selected,send in list(self.clients.values()) if selected==thread)
@@ -251,6 +255,318 @@ def attributed_steers_yield_to_human(binary):
         assert not j.has('First scoped answer.',1) and not j.has('Second scoped answer.',1)
         print('PASS two attributed requests steer one running turn after a later human input, each with its own returned result')
     finally:j.close()
+
+
+def steer_as_the_turn_ends(binary, author, reply):
+    """An input is written into a turn that ends before its reply (found by the
+    entry journey of #1694: the answer of another session was lost)."""
+    marker = 'Input at the end of the turn.'
+    j = Sessions(binary, control=True)
+    try:
+        j.prepare()
+        j.admit('#Alpha Work and ask Beta for a detail.', topic=1)
+        j.wait(lambda: j.instructions(7) and j.instructions(7)[0][1] == 'accepted')
+        thread = 'native-topic-7'
+        first = j.instructions(7)[0][0]
+        if author == 'session':
+            j.request()
+            j.wait(lambda: j.instructions(8) and j.instructions(8)[0][1] == 'accepted')
+        j.defer_steer = marker
+        if author == 'session':
+            j.answer(8, marker)
+        else:
+            j.admit('#Alpha ' + marker, topic=1)
+        j.wait(j.steer_deferred.is_set)
+        m, send = j.deferred_steer
+        turn = j.runs[thread]
+        j.answer(7, 'Alpha ends its turn.', covered=[first])
+        # Other work starts on the same thread: it is not this turn's.
+        j.broadcast(thread, 'turn/started', {'turn': {'id': 'other', 'status': 'inProgress'}})
+        time.sleep(.5)
+        answer = {'accepted': {'result': {'turnId': turn}},
+                  'refused': {'error': {'code': -32600, 'message': 'no active turn to steer'}}}.get(reply)
+        if answer:
+            try:
+                send({'id': m['id'], **answer})
+            except OSError:
+                raise AssertionError(f'{reply}: Gateway closed the connection before the reply') from None
+
+        def starts():
+            return [r for r in list(j.rpc) if r.get('method') == 'turn/start'
+                    and r['params']['threadId'] == thread and marker in steer_text(r['params'])]
+
+        def told():
+            return sum('acceptance is unconfirmed' in message['text'] for message, _ in list(j.messages))
+        local = json.loads(j.instructions(7)[0][2])['local_turn']
+        j.wait(lambda: j.row('SELECT status FROM turns WHERE id=?', (local,)) == [('completed',)], seconds=5)
+        j.broadcast(thread, 'item/completed', {'turnId': 'other', 'item': {
+            'id': 'other', 'type': 'agentMessage', 'phase': 'final_answer', 'text': 'Text of other work.'}})
+        j.broadcast(thread, 'turn/completed', {'turn': {'id': 'other', 'status': 'completed'}})
+        kept = reply != 'accepted'
+        j.wait(lambda: j.instructions(7)[1][1] == ('uncertain' if kept else 'accepted'))
+        j.wait(lambda: told() == kept)
+        time.sleep(1)
+        # Accepted: part of the turn. Otherwise kept and told once, never sent again by itself.
+        assert (len(starts()), told()) == (0, kept), (starts(), j.messages)
+        j.wait(lambda: j.has('Alpha ends its turn.' if kept else 'Alpha', 1))
+        j.idle()
+        assert not j.has('Text of other work.', 1), j.messages
+        print(f'PASS an input of a {author} written as the turn ends, reply {reply}')
+    finally:
+        j.close()
+
+
+class Stopped(Sessions):
+    def starts(self, text):
+        return sum(r.get('method') == 'turn/start' and text in steer_text(r['params']) for r in list(self.rpc))
+
+    def told(self):
+        """Inputs kept without an answer of the app-server: a message on Telegram,
+        or the state DaimonApp shows with what was written there."""
+        shown, = self.row("SELECT count(*) FROM conversation_inputs WHERE phase='uncertain'")[0]
+        return shown + sum('acceptance is unconfirmed' in m['text'] or 'acceptance is being checked' in m['text']
+                           for m, _ in list(self.messages))
+
+
+class Stops(Stopped, Voice):
+    """Every surface where the human can stop Alpha (topic 7)."""
+    slow_notice = 0  # Seconds until Telegram confirms that a message is kept.
+
+    def __init__(self, *args, **kwargs):
+        self.notice_held = threading.Event()
+        super().__init__(*args, **kwargs)
+
+    def before_send_message_reply(self, payload):
+        if 'acceptance is being checked' in payload['text']:
+            self.notice_held.set()
+            time.sleep(self.slow_notice)
+        return super().before_send_message_reply(payload)
+
+    def give(self, stop):
+        if stop == 'voice':
+            self.voice('#Alpha stop')
+        elif stop == 'DaimonApp':
+            binding = self.read('presentation', 'list', '0', '0')['result']['binding']
+            self.read('input', 'submit', json.dumps({'id': str(uuid.uuid4()), 'binding': binding, 'text': '#Alpha stop'}))
+        elif stop == 'owner socket':
+            local = json.loads(self.instructions(7)[0][2])['local_turn']
+            assert self.read('topics', 'interrupt-turn', '7', str(local))['result']['interruption_requested']
+        else:
+            self.admit(stop, topic=1 if stop.startswith('#') else 7)
+
+    def open_steers(self, *markers):
+        """Written to Alpha's turn, not answered yet."""
+        steers = []
+        for marker in markers:
+            self.steer_deferred.clear()
+            self.defer_steer = marker
+            self.admit('#Alpha ' + marker, topic=1)
+            self.wait(self.steer_deferred.is_set)
+            steers.append(self.deferred_steer)
+
+        def refuse_them():
+            for steer in reversed(steers):
+                refuse(steer)
+            time.sleep(.3)
+        return refuse_them
+
+
+def stop_settles_open_steers(binary, stop, refused):
+    """What was written to the turn before the human's Stop is kept and told, and
+    does not start another turn. What comes after it, also while the stopped
+    turn has not ended, starts the next one."""
+    markers = ('First open input.', 'Second open input.')
+    fresh = 'Fresh work after the Stop.'
+    j = Stops(binary, control=True)
+    try:
+        j.prepare()
+        j.admit('#Alpha Work for a while.', topic=1)
+        j.wait(lambda: j.instructions(7) and j.instructions(7)[0][1] == 'accepted')
+        refuse = j.open_steers(*markers)
+
+        def turn_held():
+            j.admit('#Alpha ' + fresh, topic=1)
+            j.wait(lambda: len(j.instructions(7)) == 4)
+            time.sleep(.3)
+            refuse()
+        if refused == 'before the turn ends':
+            j.on_interrupt = turn_held
+        j.give(stop)
+        j.wait(lambda: any(r.get('method') == 'turn/interrupt' for r in list(j.rpc)))
+        if refused == 'after the turn ended':
+            time.sleep(.5)
+            refuse()
+        j.wait(lambda: [row[1] for row in j.instructions(7)][1:3] == ['uncertain', 'uncertain'])
+        j.wait(lambda: j.told() == 2)
+        if refused == 'after the turn ended':
+            j.idle()
+            time.sleep(1)
+            assert not any(j.starts(marker) for marker in markers), j.rpc
+            j.admit('#Alpha ' + fresh, topic=1)
+        j.wait(lambda: len(j.instructions(7)) == 4 and j.instructions(7)[3][1] == 'accepted')
+        assert j.starts(fresh) == 1 and not any(fresh in text for text in j.steers('native-topic-7')), j.rpc
+        j.answer(7, 'Fresh work is done.', covered=[j.instructions(7)[3][0]])
+        j.wait(lambda: j.has('Fresh work is done.', 1))
+        assert not any(j.starts(marker) for marker in markers) and j.told() == 2, j.rpc
+        print(f'PASS {stop!r} settles the open steers, refused {refused}')
+    finally:
+        j.close()
+
+
+def stop_closes_the_turn_of_the_general(binary, surface):
+    """The same two sides for what is written to the general itself."""
+    before, fresh = 'Input before the Stop.', 'Input after the Stop.'
+    j = Stopped(binary, control=True)
+
+    def write(text):
+        if surface == 'Telegram':
+            return j.admit(text, topic=1)
+        binding = j.read('presentation', 'list', '0', '0')['result']['binding']
+        j.read('input', 'submit', json.dumps({'id': str(uuid.uuid4()), 'binding': binding, 'text': text}))
+    try:
+        j.prepare()
+        j.allow_native_launch = True
+        j.admit('Work for a while.', topic=1)
+        j.wait(lambda: j.runs)
+        thread, = j.runs
+        j.steer_deferred.clear()
+        j.defer_steer = before
+        write(before)
+        j.wait(j.steer_deferred.is_set)
+        m, send = j.deferred_steer
+
+        def turn_held():
+            write(fresh)
+            time.sleep(.5)
+            send({'id': m['id'], 'error': {'code': -32600, 'message': 'no active turn to steer'}})
+            time.sleep(1)
+        j.on_interrupt = turn_held
+        local, = j.row("SELECT id FROM turns WHERE status='running'")[0]
+        assert j.read('topics', 'interrupt-turn', '1', str(local))['result']['interruption_requested']
+        j.wait(lambda: j.starts(fresh) == 1 and j.told() == 1)
+        j.answer(1, 'The fresh work is done.', thread=thread)
+        j.idle()
+        assert not j.starts(before) and j.starts(fresh) == 1 and j.told() == 1, j.rpc
+        assert not any(fresh in text for text in j.steers(thread)), j.rpc
+        print(f'PASS a Stop closes the turn of the general to what comes from {surface} after it')
+    finally:
+        j.close()
+
+
+def refuse(steer, code=-32600):
+    m, send = steer
+    try:
+        send({'id': m['id'], 'error': {'code': code, 'message': 'no active turn to steer'}})
+    except OSError:
+        pass  # Gateway does not wait for it any more.
+
+
+def stop_behind_an_open_steer(binary, stop, routed, early=None):
+    """A message to the turn and then the Stop, both in its own topic: the Stop
+    waits there until the message has an outcome and its notice is sent. The
+    turn ends and the message is refused, `routed` with one from the general
+    topic, or the message gets the `early` error before that and only the other is
+    refused: none of them starts another turn after the Stop."""
+    markers, fresh = ['Open input of this topic.'], 'Fresh work after the Stop.'
+    j = Stops(binary, control=True)
+    try:
+        j.prepare()
+        j.allow_native_launch = True
+        j.admit('#Alpha Work for a while.', topic=1)
+        j.wait(lambda: j.instructions(7) and j.instructions(7)[0][1] == 'accepted')
+        steers = []
+        if routed:
+            markers.append('Open input of the general.')
+            j.open_steers(markers[1])
+            steers.append(j.deferred_steer)
+            j.steer_deferred.clear()
+        j.defer_steer = markers[0]
+        j.admit(markers[0], topic=7)
+        j.wait(j.steer_deferred.is_set)
+        direct = j.deferred_steer
+        if not early:
+            steers.insert(0 if routed == 'refused after it' else len(steers), direct)
+        j.slow_notice = 1
+        update = j.admit(stop, topic=7)
+        j.wait(lambda: j.row('SELECT status FROM incoming_updates WHERE update_id=?', (update,)) == [('received',)])
+        if early:
+            refuse(direct, early)
+            j.wait(j.notice_held.is_set)
+        j.answer(7, 'The work is done.', covered=[j.instructions(7)[0][0]])
+        for steer in steers:
+            time.sleep(.3)
+            refuse(steer)
+        j.wait(lambda: j.row('SELECT status FROM incoming_updates WHERE update_id=?', (update,)) == [('handled',)])
+        j.wait(lambda: j.told() == len(markers))
+        j.idle()
+        j.admit(fresh, topic=7)
+        j.wait(lambda: j.starts(fresh))
+        j.answer(7, 'Fresh work is done.')
+        j.wait(lambda: j.has('Fresh work is done.', 7))
+        assert ([j.starts(m) for m in markers], j.told(), j.starts(fresh)) == ([0] * len(markers), len(markers), 1), j.rpc
+        print(f'PASS {stop!r} behind an open steer of its topic, one from the general: {routed}, early error: {early}')
+    finally:
+        j.close()
+
+
+def stop_between_the_replies(binary):
+    """The turn ended and one of its steers was refused; the Stop comes while
+    the reply to the other is still awaited. Neither runs after it."""
+    markers, fresh = ('First open input.', 'Second open input.'), 'Fresh work after the Stop.'
+    j = Stops(binary, control=True)
+    try:
+        j.prepare()
+        j.admit('#Alpha Work for a while.', topic=1)
+        j.wait(lambda: j.instructions(7) and j.instructions(7)[0][1] == 'accepted')
+        steers = []
+        for marker in markers:
+            j.open_steers(marker)
+            steers.append(j.deferred_steer)
+        j.answer(7, 'The work is done.', covered=[j.instructions(7)[0][0]])
+        refuse(steers[0])
+        time.sleep(.2)
+        j.give('owner socket')
+        refuse(steers[1])
+        j.wait(lambda: [row[1] for row in j.instructions(7)][1:] == ['uncertain', 'uncertain'])
+        j.wait(lambda: j.told() == 2)
+        j.idle()
+        j.admit('#Alpha ' + fresh, topic=1)
+        j.wait(lambda: j.starts(fresh) == 1)
+        j.answer(7, 'Fresh work is done.', covered=[j.instructions(7)[3][0]])
+        j.wait(lambda: j.has('Fresh work is done.', 1))
+        assert not any(j.starts(marker) for marker in markers) and j.told() == 2 and j.starts(fresh) == 1, j.rpc
+        print('PASS a Stop between the replies to two open steers')
+    finally:
+        j.close()
+
+
+def late_stop_leaves_the_next_execution(binary):
+    """A spoken Stop is transcribed when its execution has ended: it does not
+    stop the next one, whose refused steer still runs again."""
+    marker = 'Input for the next execution.'
+    j = Stops(binary, control=True)
+    try:
+        j.prepare()
+        j.admit('#Alpha First work.', topic=1)
+        j.wait(lambda: j.instructions(7) and j.instructions(7)[0][1] == 'accepted')
+        gate = j.root / 'transcribe'
+        update, _, clip = j.voice('#Alpha stop', gate=gate)
+        j.wait(lambda: clip in j.calls())
+        j.answer(7, 'First work is done.')
+        j.wait(lambda: j.row('SELECT busy FROM sessions WHERE thread_id=7') == [(0,)])
+        j.admit('#Alpha Next work.', topic=1)
+        j.wait(lambda: len(j.instructions(7)) == 2 and j.instructions(7)[1][1] == 'accepted')
+        refuse = j.open_steers(marker)
+        gate.touch()
+        j.wait(lambda: j.row('SELECT status FROM incoming_updates WHERE update_id=?', (update,)) == [('handled',)])
+        refuse()
+        j.answer(7, 'Next work is done.', covered=[j.instructions(7)[1][0]])
+        j.wait(lambda: j.instructions(7)[2][1] == 'accepted')
+        assert j.starts(marker) == 1 and j.told() == 0, j.rpc
+        assert not any(r.get('method') == 'turn/interrupt' for r in list(j.rpc))
+        print('PASS a late spoken Stop leaves the steers of the next execution')
+    finally:
+        j.close()
 
 
 def scheduled_local_hold(binary, seconds):
@@ -911,6 +1227,21 @@ if __name__=='__main__':
     codex_session_goal(binary)
     live_return(binary)
     attributed_steers_yield_to_human(binary)
+    for author, reply in (('session', 'refused'), ('session', 'accepted'), ('session', 'absent'),
+                          ('human', 'refused'), ('human', 'absent')):
+        steer_as_the_turn_ends(binary, author, reply)
+    for stop in ('/stop', '/interrupt', 'stop', '#Alpha stop', 'voice', 'DaimonApp', 'owner socket'):
+        for refused in ('before the turn ends', 'after the turn ended'):
+            stop_settles_open_steers(binary, stop, refused)
+    late_stop_leaves_the_next_execution(binary)
+    for surface in ('Telegram', 'DaimonApp'):
+        stop_closes_the_turn_of_the_general(binary, surface)
+    for stop in ('/stop', '/interrupt'):
+        for routed in (None, 'refused before it', 'refused after it'):
+            stop_behind_an_open_steer(binary, stop, routed)
+        for early in (-32000, -32603):
+            stop_behind_an_open_steer(binary, stop, 'refused after it', early)
+    stop_between_the_replies(binary)
     scheduled_local_hold(binary, int(os.environ.get("SESSION_HOLD_TEST_SECONDS", "8")))
     expired_dependency_returns_to_caller_after_restart(binary)
     dependent_hold_and_cancellation(binary)

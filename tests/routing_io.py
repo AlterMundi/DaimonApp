@@ -88,12 +88,12 @@ topic_id=8
         if self.routed and self.block_binding and m.get('method') == 'thread/resume':
             self.binding_held.set()
             self.release_binding.wait(timeout=30)
-        if self.routed and self.allow_native_launch and m.get('method') == 'turn/steer' and m['params'].get('clientUserMessageId','').startswith('telegram:'):
+        if self.routed and self.allow_native_launch and m.get('method') == 'turn/steer' and m['params'].get('clientUserMessageId','').startswith(('telegram:', 'conversation:')):
             p = m['params']
             self.packets.setdefault(p['threadId'], []).append(p)
             send({'id':m['id'],'result':{'turnId':self.runs[p['threadId']]}})
             return True
-        if self.routed and self.allow_native_launch and m.get('method') == 'turn/start' and m['params'].get('clientUserMessageId','').startswith('telegram:'):
+        if self.routed and self.allow_native_launch and m.get('method') == 'turn/start' and m['params'].get('clientUserMessageId','').startswith(('telegram:', 'conversation:')):
             p = m['params']
             thread = p['threadId']
             turn = 'legacy-'+str(len(self.runs)+1)
