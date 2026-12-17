@@ -124,8 +124,6 @@ struct Acp {
     /// The messages of the agent's own turns, each with the tool its turn is of.
     own_messages: HashMap<String, Option<String>>,
     images: Vec<Value>,
-    /// The text of the prompt in hand, for another account.
-    text: String,
     /// The owner's accounts (Antigravity), and why none served last.
     accounts: Option<Accounts>,
     refusal: Option<Refusal>,
@@ -335,6 +333,7 @@ impl Acp {
 
     fn start(&mut self, kit: &mut Kit, cwd: &Path, identity: Option<&str>) -> Result<(), String> {
         self.check_own_servers(kit, cwd)?;
+        self.on_its_plan()?;
         let mut extra = Vec::new();
         if self.antigravity && kit.args.servers.is_some() {
             extra.push("--include-default-customizations=false".to_string());
@@ -429,23 +428,14 @@ impl Acp {
         }
     }
 
-    /// The account refused the prompt before any activity: the session goes on
-    /// on another one, which is to get it. Or the end of the turn.
-    fn change_account(&mut self, kit: &mut Kit) -> Result<(), End> {
-        self.choose_account(kit).map_err(|_| match self.refusal {
-            Some((RefusalReason::Quota, reset)) => End::Quota {
-                reset,
-                worked: false,
-            },
-            _ => End::Unavailable,
-        })?;
-        self.wake(kit).map_err(|e| {
-            eprintln!("the turn could not change its account: {e}");
-            End::Unavailable
-        })
+    /// Read again at the last moment, as its settings can change at any time:
+    /// before the agent starts, and before it gets a prompt.
+    fn on_its_plan(&self) -> Result<(), String> {
+        self.accounts.as_ref().map_or(Ok(()), Accounts::on_its_plan)
     }
 
     fn send_prompt(&mut self, text: &str) -> Result<(), String> {
+        self.on_its_plan()?;
         let id = self.next("p");
         self.prompt = Some(id.clone());
         self.message.clear();
@@ -723,6 +713,10 @@ impl Backend for Acp {
         self.wake(kit)
     }
 
+    fn elsewhere(&mut self, kit: &mut Kit) -> Result<bool, String> {
+        self.revive(kit).map(|()| true)
+    }
+
     fn refusal(&self) -> (RefusalReason, Option<u64>) {
         self.refusal.unwrap_or((RefusalReason::Unavailable, None))
     }
@@ -740,13 +734,10 @@ impl Backend for Acp {
         Ok(())
     }
 
+    /// It goes out with the next `tick`, once the agent is in no turn of its own.
     fn submit(&mut self, _kit: &mut Kit, text: &str) -> Result<(), String> {
-        self.text = text.into();
-        if self.outside.is_some() {
-            self.held = Some(text.to_string());
-            return Ok(());
-        }
-        self.send_prompt(text)
+        self.held = Some(text.to_string());
+        Ok(())
     }
 
     fn interrupt(&mut self, _kit: &mut Kit) {
@@ -804,7 +795,7 @@ impl Backend for Acp {
             let worked = self.started;
             self.reached(&mut out);
             if let Some(e) = v.get("error") {
-                let mut end = if self.antigravity {
+                let end = if self.antigravity {
                     let some = self.accounts.is_some();
                     antigravity::refusal(e, worked, &kit.native_args(), &self.model, some)
                 } else {
@@ -813,15 +804,11 @@ impl Backend for Acp {
                     quota(e).unwrap_or(End::Unavailable)
                 };
                 if let (End::Quota { reset, .. }, Some(accounts)) = (&end, &mut self.accounts) {
-                    accounts.refused(*reset);
+                    accounts.refused(&self.model, *reset);
                     if !worked {
-                        match self.change_account(kit) {
-                            Ok(()) => {
-                                out.push(Native::Again(self.text.clone()));
-                                return out;
-                            }
-                            Err(other) => end = other,
-                        }
+                        self.prompt = None;
+                        out.push(Native::Refused(end));
+                        return out;
                     }
                 }
                 self.cut_message(&mut out);
@@ -892,8 +879,9 @@ impl Backend for Acp {
             out.push(Native::NeverRan);
         } else if self.outside.is_none()
             && let Some(text) = self.held.take()
-            && self.send_prompt(&text).is_err()
+            && let Err(e) = self.send_prompt(&text)
         {
+            eprintln!("the prompt was not given: {e}");
             out.push(Native::Ended(End::Unavailable));
         }
         out

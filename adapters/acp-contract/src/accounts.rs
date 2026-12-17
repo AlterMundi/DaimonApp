@@ -4,6 +4,7 @@
 //! the HOME of `agy` follows the account. Their conversation stores are one and
 //! the same (links in each HOME), so every account loads the same session.
 
+use std::collections::HashMap;
 use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -25,8 +26,11 @@ pub(crate) type Refusal = (RefusalReason, Option<u64>);
 struct Account {
     name: String,
     home: String,
-    /// Its quota (None: it could not be read), and until when that holds.
-    known: Option<(u64, Option<Quota>)>,
+    /// What `agy usage` said of all its models (None: it could not be read), and
+    /// until when that holds.
+    usage: Option<(u64, Option<Value>)>,
+    /// The models it refused, until when it is left alone and its reset.
+    refused: HashMap<String, (u64, Option<u64>)>,
 }
 
 pub(crate) struct Accounts {
@@ -68,17 +72,21 @@ fn on_its_plan(home: &str) -> Result<(), &'static str> {
 
 impl Account {
     fn quota(&mut self, args: &Args, model: &str) -> Option<Quota> {
-        if let Some((until, quota)) = self.known
-            && until > after(Duration::ZERO)
-        {
-            return quota;
+        let now = after(Duration::ZERO);
+        if let Some((_, reset)) = self.refused.get(model).filter(|(until, _)| *until > now) {
+            return Some(Quota {
+                left: false,
+                reset: *reset,
+            });
         }
         if model.is_empty() {
             return None;
         }
-        let quota = usage(&args.at_home(&self.home)).and_then(|u| quota_of(&u, model));
-        self.known = Some((after(READ), quota));
-        quota
+        if self.usage.as_ref().is_none_or(|(until, _)| *until <= now) {
+            self.usage = Some((after(READ), usage(&args.at_home(&self.home))));
+        }
+        let (_, usage) = self.usage.as_ref()?;
+        quota_of(usage.as_ref()?, model)
     }
 }
 
@@ -98,7 +106,8 @@ impl Accounts {
             list.push(Account {
                 name: name.into(),
                 home: home.into(),
-                known: None,
+                usage: None,
+                refused: HashMap::new(),
             });
         }
         if list.is_empty() {
@@ -163,9 +172,16 @@ impl Accounts {
         (self.list[i].home.clone(), moved)
     }
 
-    /// The account in use refused a prompt for quota.
-    pub(crate) fn refused(&mut self, reset: Option<u64>) {
+    /// The account in use refused a prompt of this model for quota.
+    pub(crate) fn refused(&mut self, model: &str, reset: Option<u64>) {
         let until = reset.map_or(after(REFUSED), |at| at.max(after(READ)));
-        self.list[self.now].known = Some((until, Some(Quota { left: false, reset })));
+        let refused = &mut self.list[self.now].refused;
+        refused.insert(model.into(), (until, reset));
+    }
+
+    /// Whether the one in use still cannot be charged.
+    pub(crate) fn on_its_plan(&self) -> Result<(), String> {
+        let a = &self.list[self.now];
+        on_its_plan(&a.home).map_err(|why| format!("Antigravity account {} is out: {why}", a.name))
     }
 }

@@ -21,9 +21,18 @@ from directives import parse
 VALUES = {'model': ['gemini-4-neon', 'gemini-4-carbon'], 'thought_level': ['medium', 'low', 'high']}
 
 
+def held(what):
+    """Waits while the test holds this step of the account (a file in HOME)."""
+    hold = pathlib.Path(os.environ.get('HOME', '/nowhere')) / f'hold-{what}'
+    while hold.exists():
+        hold.with_name(f'at-{what}').touch()
+        time.sleep(0.02)
+
+
 def usage():
     """`agy usage --json`: what the account's HOME or the state directory
     holds, or an error."""
+    held('usage')
     path = pathlib.Path(os.environ.get('HOME', '/nowhere')) / 'usage.json'
     if path.parent.is_dir():
         with open(path.parent / 'usage.log', 'a') as log:
@@ -72,6 +81,7 @@ class Agy(Agent):
         self.asks_early(method)
         self.native.record['early'] = self.early
         self.native.save()
+        held('load')
         return self.options()
 
     def other(self, msg, method, params):

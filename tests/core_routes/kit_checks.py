@@ -91,7 +91,9 @@ K85 With the owner's accounts Antigravity runs a turn on the first one with quot
     next in the same session; after activity nothing runs again and the next
     turn changes. With none left it is refused with the earliest reset. Work in
     the background is not cut. An account that could go on with bought credits or
-    an API key never runs. Only the agent's HOME changes (#1691).
+    an API key never runs, also when that changes while it is being taken.
+    What is known of an account is of one model. Only the agent's HOME changes
+    (#1691).
 K30 The images of a message reach Antigravity; one that is not at hand refuses
     the turn before work (#1629).
 K31 With an owner's list Antigravity gets the servers of it, and permission for
@@ -213,6 +215,7 @@ K84 Through the production entry: such a file arrives in the topic after its
 
 usage: kit_checks.py TARGET_DIR
 """
+import contextlib
 import hashlib
 import json
 import os
@@ -1840,10 +1843,26 @@ class Accounts(Agy):
     def settings(self, name, **values):
         (self.home(name) / '.gemini' / 'antigravity-cli' / 'settings.json').write_text(json.dumps(values))
 
-    def usage(self, name, left, reset=None):
+    def usage(self, name, left, reset=None, **others):
         at = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(reset or time.time() + 3600))
         (self.home(name) / 'usage.json').write_text(json.dumps({'status': 'SUCCESS', 'command': {'name': 'usage', 'data': {'groups': [
-            {'description': 'Models within this group: Gemini 4 Neon', 'buckets': [{'remaining_fraction': left, 'reset_time': at}]}]}}}))
+            {'description': f'Models within this group: Gemini 4 {model}', 'buckets': [{'remaining_fraction': some, 'reset_time': at}]}
+            for model, some in {'Neon': left, **others}.items()]}}}))
+
+    @contextlib.contextmanager
+    def held(self, name, what):
+        """While the account is at this step (`usage`, `load`) and waits."""
+        hold = self.home(name) / f'hold-{what}'
+        hold.touch()
+        yield lambda: self.until(f'{name} at {what}', (self.home(name) / f'at-{what}').exists)
+        self.watch(0.3)  # what was sent meanwhile has arrived
+        hold.unlink()
+
+    def until(self, what, fn):
+        end = time.time() + 10
+        while not fn():
+            assert time.time() < end, f'not {what}: {self.seen}'
+            time.sleep(0.02)
 
     def limit(self, name, **error):
         (self.home(name) / 'limit').write_text(json.dumps(error or {'code': -32000, 'message': 'You have exhausted your quota on this model.'}))
@@ -1925,6 +1944,51 @@ def k85_stopped():
         a.watch(0.5)
         os.kill(int(agent), signal.SIGCONT)
         assert a.outcome('t2')['result'] == 'interrupted' and a.ran() == ['one', 'one'], (a.ran(), a.seen)
+    for what in ('usage', 'load'):
+        with Accounts(('one', 'two')) as a:
+            a.open()
+            a.run('t1', 'First')
+            a.limit('one')
+            with a.held('two', what) as there:
+                a.submit('t2', 'Second')
+                there()
+                a.w.send({'op': 'interrupt', 'turn': 't2'})
+            assert a.outcome('t2')['result'] == 'interrupted' and a.ran() == ['one', 'one'], (what, a.ran(), a.seen)
+            # The session goes on, and knows nothing of that prompt.
+            assert a.answers('t3') and a.ran() == ['one', 'one', 'two'], (what, a.ran())
+            assert 'Second' not in json.dumps(a.record()['history']), (what, a.record()['history'])
+
+
+def k85_evidence():
+    """Only the known refusal is one: a text that quotes it, or another error,
+    proves nothing, and nothing runs again."""
+    for said in ('Internal error reading log with RESOURCE_EXHAUSTED in it', 'Internal error: line 429', 'Internal error: 503 lines'):
+        with Accounts(('one', 'two')) as a:
+            a.open()
+            assert a.run('t1', f'A [fixture:refuse={said}]') == {'result': 'uncertain'}, (said, a.seen)
+            assert a.ran() == ['one'], (said, a.ran())
+
+
+def k85_model():
+    """What is known of an account is of one model: another one has its own quota."""
+    with Accounts(('one', 'two')) as a:
+        registry = a.root / 'registry.toml'
+
+        def family(model):
+            registry.write_text(f'schema = "daimon.model-registry/v1"\n[families."google:kit"]\nmodel = "gemini-4-{model}"\n')
+        family('neon')
+        a.extra[-1] = 'model=google:kit'
+        a.extra += ['--option', f'model-registry={registry}']
+        a.usage('one', 0, Carbon=0.75)
+        a.usage('two', 0.5, Carbon=0.75)
+        a.open()
+        a.run('t1', 'Work [fixture:quota_after_work]')
+        assert a.ran() == ['two'] and a.run('t2', 'More')['reason'] == 'quota', (a.ran(), a.seen)
+        family('carbon')
+        assert a.answers('t3') and a.ran() == ['two', 'one'], (a.ran(), a.seen)
+        assert a.record()['prompts'][-1]['config']['model'] == 'gemini-4-carbon', a.record()['prompts'][-1]
+        family('neon')
+        assert a.run('t4', 'More')['reason'] == 'quota' and len(a.ran()) == 2, (a.ran(), a.seen)
 
 
 def k85_paid():
@@ -1943,6 +2007,41 @@ def k85_paid():
         shared.write_text('{"userSettings": {"useAiCredits": true}}')
         a.open()
         assert a.answers('t1') and a.ran() == ['two'], a.ran()
+
+    # Its settings change while it is being taken: they are read again after
+    # each wait, before the agent starts and before it gets the prompt.
+    def credits(a, name):
+        a.settings(name, useG1Credits=True)
+
+    def key(a, name):
+        a.settings(name, useG1Credits=False, modelProvider='gemini')
+
+    def shared(a, name):
+        (a.home(name) / '.gemini' / 'config').mkdir()
+        (a.home(name) / '.gemini' / 'config' / 'config.json').write_text('{"userSettings": {"useAiCredits": true}}')
+
+    def gone(a, name):
+        (a.home(name) / '.gemini' / 'antigravity-cli' / 'settings.json').unlink()
+    out = {'result': 'refused_before_work', 'reason': 'unavailable', 'reset': None}
+    for what, change in [('usage', c) for c in (credits, key, shared, gone)] + [('load', credits)]:
+        with Accounts(('one', 'two')) as a:
+            a.open()
+            a.run('t1', 'First')
+            a.limit('one')
+            with a.held('two', what) as there:
+                a.submit('t2', 'Second')
+                there()
+                change(a, 'two')
+            assert a.outcome('t2') == out and a.ran() == ['one', 'one'], (what, change.__name__, a.ran(), a.seen)
+            assert len(a.record()['opened']) == (1 if what == 'usage' else 2), (what, change.__name__, a.record()['opened'])
+    with Accounts(('one', 'two')) as a:
+        a.open()
+        a.w.send(turn('t1', 'First')[0])
+        assert a.w.wait('prepared', 10), 'not prepared'
+        credits(a, 'one')
+        a.w.send(turn('t1', 'First')[1])
+        assert a.outcome('t1') == out and 'prompts' not in a.record(), a.seen
+        assert a.answers('t2') and a.ran() == ['two'], (a.ran(), a.seen)
 
 
 def k30():
@@ -3418,6 +3517,8 @@ def main():
                      ('K85 an account that refuses a turn hands it to the next one, once', k85),
                      ('K85 work in the background keeps its account', k85_stays),
                      ('K85 a stopped turn goes to no other account', k85_stopped),
+                     ('K85 only the known refusal hands a turn on', k85_evidence),
+                     ('K85 another model has its own quota', k85_model),
                      ('K85 an account that could be charged never runs', k85_paid),
                      ('K30 images reach Antigravity', k30),
                      ('K40 Muse has its identity at system rank and runs on the subscription only', k40),

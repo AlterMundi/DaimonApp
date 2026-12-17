@@ -63,14 +63,14 @@ fn only_the_exact_refusal_is_a_quota_and_only_an_idle_agent_a_proven_one() {
         refusal(&error(&long), false, &a, "", false),
         End::Failed(_)
     ));
-    assert_eq!(
-        refusal(&error("Server overloaded"), false, &a, "", false),
-        End::Busy
-    );
-    assert!(matches!(
-        refusal(&error("Server overloaded"), true, &a, "", false),
-        End::Failed(_)
-    ));
+    let busy = json!({ "code": 529, "message": "Server overloaded" });
+    assert_eq!(refusal(&busy, false, &a, "", false), End::Busy);
+    for (error, worked) in [(busy, true), (error("Server overloaded (529)"), false)] {
+        assert!(matches!(
+            refusal(&error, worked, &a, "", false),
+            End::Failed(_)
+        ));
+    }
 }
 
 #[test]
@@ -247,7 +247,6 @@ fn only_with_accounts_a_429_is_a_refusal() {
     let a = Args::default();
     for error in [
         json!({ "code": 429, "message": "Too many requests" }),
-        json!({ "code": -32603, "message": "RESOURCE_EXHAUSTED" }),
         json!({ "message": "x", "data": { "status": 429 } }),
     ] {
         assert!(matches!(

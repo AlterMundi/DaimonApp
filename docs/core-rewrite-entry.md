@@ -513,9 +513,11 @@ everything else keep the `HOME` of the adapter's configuration (`--env`).
   `agy usage --json` (no model; kept for a minute). One whose quota cannot be
   read serves only if no other shows any. A change ends `agy` and loads the
   session again.
-- **A refusal before any activity** (the quota sentence, or a 429): the same
-  prompt runs on the next account, and the core sees one turn. The account is
-  left alone until its reset, or ten minutes if it names none.
+- **A refusal before any activity** (the quota sentence itself, or an error with
+  the status 429; not a text that quotes one): the same prompt runs on the next
+  account, and the core sees one turn. The account is left alone for that model
+  until its reset, or ten minutes if it names none.
+- **A Stop while the account changes** ends the turn: no account gets the prompt.
 - **After any activity** nothing runs again (`quota_after_work`). The next turn
   changes.
 - **None left:** the turn is refused with the earliest reset that is known.
@@ -526,7 +528,10 @@ everything else keep the `HOME` of the adapter's configuration (`--env`).
   `.gemini/antigravity-cli/settings.json` says `"useG1Credits": false` and names no
   `modelProvider` (an API key), and its `.gemini/config/config.json` does not turn
   credits on. Otherwise it is out, with the reason in the log, and with no other
-  account nothing opens. These names were read in the program of 1.5.32.
+  account nothing opens. The settings are read before each turn, and again
+  right before `agy` starts and right before it gets a prompt: the turn is
+  refused if they changed or cannot be read. These names were read in the
+  program of 1.5.32.
   `GEMINI_*` and `GOOGLE_*` variables and the like never reach `agy`, and
   `--gemini-dir`, `ANTIGRAVITY_GEMINI_DIR` and `--settings` are refused. What an
   organization allows past its plan is set by its administrator and is not seen

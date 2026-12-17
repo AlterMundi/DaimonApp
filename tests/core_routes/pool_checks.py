@@ -6,6 +6,7 @@ seats made here; Claude is the native fixture. No account, no network.
 
 usage: pool_checks.py TARGET_DIR [claude-agent-sdk|claude-sdk]...
 """
+import contextlib
 import hashlib
 import json
 import os
@@ -30,6 +31,15 @@ CLAUDE = '''#!/bin/sh
 read -r who < "$CLAUDE_CONFIG_DIR/account" || exit 1
 echo '{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty","email":"'"$who"'","subscriptionType":"team"}'
 '''
+# The broker, which answers nobody while the test holds it.
+HELD = f'''import pathlib, time
+here = pathlib.Path(__file__).parent
+while (here / 'hold').exists():
+    (here / 'at').touch()
+    time.sleep(0.02)
+__file__ = {BROKER!r}
+exec(compile(open(__file__).read(), __file__, 'exec'))
+'''
 
 
 class Pool:
@@ -50,6 +60,7 @@ class Pool:
             'binary': str(binary), 'stateDirectory': str(self.root / 'pool' / 'state'), 'failover': True,
             'accounts': [{'slot': s, 'email': self.email(s), 'configurationDirectory': str(self.seat(s))} for s in seats]}))
         self.file.chmod(0o600)
+        (self.root / 'broker.py').write_text(HELD)
 
     @staticmethod
     def email(slot):
@@ -59,7 +70,17 @@ class Pool:
         return self.root / 'pool' / slot
 
     def options(self):
-        return [f'account-pool={self.file}', f'account-pool-broker={BROKER}']
+        return [f'account-pool={self.file}', f'account-pool-broker={self.root / "broker.py"}']
+
+    @contextlib.contextmanager
+    def held(self):
+        """While the broker is asked for a seat and does not answer."""
+        hold, at = self.root / 'hold', self.root / 'at'
+        at.unlink(missing_ok=True)
+        hold.touch()
+        yield lambda: until('the broker was not asked', at.exists, 20)
+        time.sleep(0.3)  # what was sent meanwhile has arrived
+        hold.unlink()
 
     def worker(self, native=None, options=None, env=(), extra=()):
         options = self.options() if options is None else options
@@ -713,6 +734,52 @@ def goal_without_the_pool(p):
     assert p.pin(native) == origin
 
 
+def stopped(p):
+    """A Stop while a refused turn gets another seat, or its Claude starts
+    there: the prompt goes to nobody. The next turn runs there."""
+    for wait in ('broker', 'start'):
+        w = p.worker()
+        native = w.opened()
+        texts(w.run('t1', 'First'))
+        origin = p.pin(native)
+        p.limit(origin, 5)
+        before = (w.state / 'claude.pid').read_text()
+        stop = {'op': 'interrupt', 'turn': 't2'}
+        if wait == 'broker':
+            w.send(*turn('t2', f'Second {wait} [fixture:slow=1500]'))
+            until('the prompt did not arrive', lambda: times(w, f'Second {wait}'))
+            with p.held() as there:  # it is asked again once the seat refuses
+                there()
+                w.send(stop)
+        else:
+            for s in {'s1', 's2', 's3'} - {origin}:
+                (p.seat(s) / 'slow-start').write_text('2')
+            w.send(*turn('t2', f'Second {wait}'))
+            until('the turn did not move', lambda: (w.state / 'claude.pid').read_text() not in ('', before), 20)
+            w.send(stop)
+        out = w.wait('outcome', 20, turn='t2')
+        assert out and out['result']['result'] == 'interrupted', (wait, out)
+        texts(w.run('t3', f'Third {wait}'))
+        assert times(w, f'Second {wait}') == 1, (wait, w.history())  # on the seat that refused it
+        assert p.pin(native) != origin and times(w, f'Third {wait}') == 1, (wait, w.history())
+        w.close()
+        (p.seat(origin) / 'limit.json').unlink()
+
+
+def goal_stopped(p):
+    """A Stop while the pool says whether the seat may go on: Claude does not."""
+    w, native, origin, _ = asked_to_continue(p)
+    ask = next(e for e in w.seen if e.get('event') == 'continuation_request')
+    with p.held() as there:
+        w.send({'op': 'continuation', 'request': ask['request'], 'decision': {'decision': 'continue', 'turn': 'tc'}})
+        there()
+        w.send({'op': 'interrupt', 'turn': 'tc'})
+    out = w.wait('outcome', 20, turn='tc')
+    assert out and out['result']['result'] == 'interrupted', out
+    texts(w.run('t3', 'Third'))
+    assert not times(w, 'Write the report') and times(w, 'Third') == 1, w.history()
+
+
 def unregistered(p):
     """The Claude of a moved turn gets nothing before the next worker could
     find it: where the lock cannot name it, it is ended."""
@@ -796,6 +863,8 @@ CHECKS = [
     ('a goal leaves a seat that is out', goal_on_a_seat_that_is_out),
     ('a goal leaves a seat on paid use', goal_after_paid_use),
     ('a goal waits for the pool', goal_without_the_pool),
+    ('a stopped turn goes to no other seat', stopped),
+    ('a goal that is stopped while the pool is asked does not go on', goal_stopped),
     ('a Claude that cannot be registered gets no input', unregistered),
     ('without the pool there is no seat', pool_gone),
     ('both engines share one round robin', both_engines),

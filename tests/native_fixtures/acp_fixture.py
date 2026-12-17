@@ -148,7 +148,7 @@ class Agent:
         if d.get('refuse') and self.native.once('refuse', text):
             return self.fail(msg, d['refuse'])
         if d.get('busy_once') and self.native.once('busy', text):
-            return self.fail(msg, 'Server overloaded, try again later (529)')
+            return self.fail(msg, 'Server overloaded, try again later (529)', 529)
         self.session['history'].append(['user', text])
         self.save()
         soak_mark(self.state, d, 'committed')

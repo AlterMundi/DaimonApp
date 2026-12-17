@@ -8,7 +8,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use daimon_adapter_kit::{End, Kit, Native, OpenReq, Picture, Proc, SteerAnswer, bridge};
 use daimon_core::ids::{AttemptId, ConversationId};
-use daimon_core::model::{RefusalReason, Spend};
+use daimon_core::model::Spend;
 use serde_json::{Value, json};
 
 use crate::pool::{Pool, Refusal, Session};
@@ -67,14 +67,14 @@ pub struct Sdk {
     pub refusal: Option<Refusal>,
     /// The native session took a turn: its history must exist.
     started: bool,
-    /// The turn's prompt while nothing came of it: a seat that refuses it for
-    /// quota has done nothing, and another one may run it.
-    unserved: Option<String>,
+    /// Nothing came of the turn's prompt: a seat that refuses it for quota has
+    /// done nothing, and another one may run it.
+    unserved: bool,
     /// That prompt reached Claude.
     reached: bool,
     /// A continuation that its seat could not take: it goes to another one
     /// once Claude's turn is over.
-    moving: Option<String>,
+    moving: bool,
     /// Work Claude keeps in the background; it ends with its process.
     background: bool,
     /// Claude is in a turn, ours or one its background work woke.
@@ -256,59 +256,24 @@ impl Sdk {
 
     /// The model answers: the turn's prompt is served.
     fn works(&mut self) {
-        self.unserved = None;
+        self.unserved = false;
         self.working = true;
     }
 
-    /// The seat refused the turn for quota: Claude starts on another one, in
-    /// the same native session. Returns the prompt to run there, or the turn's
-    /// end when it cannot.
-    fn refused(&mut self, kit: &mut Kit) -> Result<String, End> {
-        let limit = self.limit_reset.filter(|_| self.limited);
-        let prompt = self.unserved.take();
-        let prompt = prompt.filter(|_| self.reached && self.idle());
-        let Some(pool) = self.pool.as_mut() else {
-            return Err(quota(limit));
-        };
-        let Some(prompt) = prompt else {
-            // The next turn takes a seat: it need not wait for this one's.
-            pool.record();
-            return Err(quota(None));
-        };
-        if self.seated(kit)? {
-            Ok(prompt)
-        } else {
-            Err(quota(limit)) // nothing told the pool that it is out
-        }
+    /// Claude runs on another seat, in the same native session, for a prompt
+    /// that the one before refused. False when nothing told the pool that this
+    /// one is out. A continuation goes where the session has a seat now.
+    pub fn elsewhere(&mut self, kit: &mut Kit) -> Result<bool, String> {
+        let moving = std::mem::take(&mut self.moving);
+        let moved = self.sit(kit)?;
+        self.revive_here(kit)?;
+        Ok(moved || moving)
     }
 
-    /// Claude runs on the session's seat, for a prompt that nothing came of
-    /// yet; says whether the seat is another one.
-    fn seated(&mut self, kit: &mut Kit) -> Result<bool, End> {
-        let moved = self.sit(kit).map_err(|_| match self.refusal {
-            Some((RefusalReason::Quota, reset)) => quota(reset),
-            _ => End::Unavailable,
-        })?;
-        self.revive_here(kit).map_err(|e| {
-            eprintln!("the turn could not move: {e}");
-            End::Unavailable
-        })?;
-        Ok(moved)
-    }
-
-    /// Claude's turn is over: the continuation it was not given runs where
-    /// the session has a seat now.
-    fn go_on(&mut self, kit: &mut Kit, prompt: String) -> Vec<Native> {
+    /// Claude's turn is over, and the continuation it was not given is due.
+    fn go_on(&mut self) -> Vec<Native> {
         (self.working, self.limited) = (false, false);
-        let end = if std::mem::take(&mut self.interrupting) {
-            End::Interrupted
-        } else {
-            match self.seated(kit) {
-                Ok(_) => return vec![Native::Again(prompt)],
-                Err(end) => end,
-            }
-        };
-        vec![Native::Ended(end)]
+        vec![Native::Refused(quota(None))]
     }
 
     pub fn revive(&mut self, kit: &mut Kit) -> Result<(), String> {
@@ -367,7 +332,7 @@ impl Sdk {
             self.past.pop_front();
         }
         self.prompt = self.write(text)?;
-        self.unserved = Some(text.into());
+        self.unserved = true;
         self.reached = false;
         Ok(())
     }
@@ -381,12 +346,12 @@ impl Sdk {
             // In Claude's queue no Stop could take it back.
             return Err("Claude does not cancel queued messages".into());
         }
-        if self.moving.is_some() {
+        if self.moving {
             return Err("the turn goes to another seat".into());
         }
         let id = self.write(text)?;
         self.steers.push((id, attempt.clone()));
-        self.unserved = None; // the prompt alone is no longer the turn
+        self.unserved = false; // the prompt alone is no longer the turn
         Ok(())
     }
 
@@ -445,19 +410,18 @@ impl Sdk {
         }
     }
 
-    pub fn answer_stop(&mut self, kit: &mut Kit, token: &str, mut prompt: Option<&str>) {
-        // Its seat may be out since the turn began: Claude then ends its turn.
-        if let Some(p) = prompt
-            && self.pool.is_some()
-            && self.sit(kit) != Ok(false)
-        {
-            self.moving = Some(p.into());
-            prompt = None;
-        }
-        if let Some(p) = prompt {
+    /// Its seat may be out since the turn began: Claude then ends its turn, and
+    /// the continuation goes to another one.
+    pub fn may_continue(&mut self, kit: &mut Kit) {
+        self.moving = self.pool.is_some() && self.sit(kit) != Ok(false);
+    }
+
+    pub fn answer_stop(&mut self, token: &str, prompt: Option<&str>) {
+        self.moving &= prompt.is_some();
+        let prompt = prompt.filter(|_| !self.moving);
+        if prompt.is_some() {
             self.last.clear(); // the continuation answers for itself
-            self.unserved = Some(p.into());
-            self.reached = true;
+            (self.unserved, self.reached) = (true, true);
         }
         let r = prompt.map_or(json!({}), |p| json!({ "decision": "block", "reason": p }));
         self.respond(&json!(token), &r);
@@ -468,7 +432,7 @@ impl Sdk {
         self.respond(&json!(token), &r);
     }
 
-    pub fn translate(&mut self, kit: &mut Kit, generation: u64, v: &Value) -> Vec<Native> {
+    pub fn translate(&mut self, generation: u64, v: &Value) -> Vec<Native> {
         if self
             .proc
             .as_ref()
@@ -534,7 +498,7 @@ impl Sdk {
             // A subagent works: its frames say nothing else about this
             // turn's answer or end. A message's end is not the turn's.
             "user" | "assistant" | "stream_event" if !v["parent_tool_use_id"].is_null() => {
-                self.unserved = None;
+                self.unserved = false;
                 out.push(Native::Busy);
             }
             "user" => {
@@ -618,8 +582,8 @@ impl Sdk {
                 if !ids.is_empty() && ids.iter().all(|i| self.past.iter().any(|p| p == i)) {
                     return out; // the late result of an earlier turn
                 }
-                if let Some(prompt) = self.moving.take() {
-                    return self.go_on(kit, prompt);
+                if std::mem::take(&mut self.moving) {
+                    return self.go_on();
                 }
                 out.extend(ids.into_iter().filter_map(|id| self.settled(id, true)));
                 let end = if v["terminal_reason"] == "hook_stopped" && !self.interrupting {
@@ -629,14 +593,14 @@ impl Sdk {
                 } else if self.interrupting {
                     End::Interrupted
                 } else if self.limited || v["api_error_status"] == 429 {
-                    match self.refused(kit) {
-                        Ok(prompt) => {
-                            self.limited = false;
-                            out.push(Native::Again(prompt));
-                            return out;
-                        }
-                        Err(end) => end,
+                    let limit = self.limit_reset.filter(|_| self.limited);
+                    if self.pool.is_some() && self.unserved && self.reached && self.idle() {
+                        self.limited = false;
+                        out.push(Native::Refused(quota(limit)));
+                        return out;
                     }
+                    // The next turn takes a seat: it need not wait for this one's.
+                    quota(limit.filter(|_| self.pool.is_none()))
                 } else if v["api_error_status"] == 529 || v["api_error_status"] == 503 {
                     End::Busy
                 } else {
@@ -644,7 +608,7 @@ impl Sdk {
                 };
                 self.interrupting = false;
                 self.limited = false;
-                self.unserved = None;
+                self.unserved = false;
                 if let Some(pool) = self.pool.as_mut() {
                     pool.record();
                 }
@@ -693,19 +657,17 @@ impl Sdk {
         let keeps = !self.steers.is_empty() || kept.any(|id| *id == self.prompt);
         if answer["terminated"] == true || keeps {
             // Nothing more goes to this process: the next turn starts another.
-            (self.proc, self.moving) = (None, None);
+            (self.proc, self.moving) = (None, false);
             out.push(Native::Ended(End::Interrupted));
         }
         out
     }
 
-    pub fn exited(&mut self, kit: &mut Kit, generation: u64) -> Vec<Native> {
+    pub fn exited(&mut self, generation: u64) -> Vec<Native> {
         let ours = self.proc.as_ref().map(|p| p.generation == generation);
-        if ours != Some(false)
-            && let Some(prompt) = self.moving.take()
-        {
+        if ours != Some(false) && std::mem::take(&mut self.moving) {
             self.proc = None;
-            return self.go_on(kit, prompt);
+            return self.go_on();
         }
         if ours == Some(true) {
             self.proc = None;

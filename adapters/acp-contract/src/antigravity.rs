@@ -31,7 +31,8 @@ const MAX_IMAGE_BYTES: u64 = 4 * 1024 * 1024;
 
 /// How a `session/prompt` error ends its turn. `worked`: the agent had shown
 /// any activity for it. Only a proven refusal may be sent again by itself.
-/// With `accounts`, a 429 is one too: another account may take the prompt.
+/// With `accounts`, a 429 is one too: another account may take the prompt. Its
+/// words prove nothing where they only contain those of a refusal.
 pub(crate) fn refusal(
     error: &Value,
     worked: bool,
@@ -40,10 +41,8 @@ pub(crate) fn refusal(
     accounts: bool,
 ) -> End {
     let message = error["message"].as_str().unwrap_or_default();
-    let limited = error["code"] == 429
-        || error["data"]["status"] == 429
-        || message.contains("RESOURCE_EXHAUSTED");
-    if message.len() <= MAX_QUOTA_MESSAGE && (is_quota(message) || (accounts && limited)) {
+    let status = |code: u64| error["code"] == code || error["data"]["status"] == code;
+    if message.len() <= MAX_QUOTA_MESSAGE && (is_quota(message) || (accounts && status(429))) {
         let reset = instant(message);
         return End::Quota {
             reset: if worked {
@@ -54,10 +53,10 @@ pub(crate) fn refusal(
             worked,
         };
     }
-    match super::quota(error) {
-        Some(End::Busy) if !worked => End::Busy,
-        _ => End::Failed(format!("session/prompt: {error}")),
+    if !worked && (status(503) || status(529)) {
+        return End::Busy;
     }
+    End::Failed(format!("session/prompt: {error}"))
 }
 
 /// The refusal itself, with at most its reset behind it: not a text that
