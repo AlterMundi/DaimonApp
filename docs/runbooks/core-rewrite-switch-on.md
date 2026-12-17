@@ -37,11 +37,12 @@ C=$(git -C $W rev-parse --short=8 HEAD)
 (cd $W && CARGO_TARGET_DIR=/srv/development/debian/build/rewrite-entry-target \
   cargo build --locked --release -p daimon-entry -p daimon-adapter-claude -p daimon-engine-flag)
 PKG=/srv/development/debian/releases/daimon-core/rewrite-$C
-mkdir -p $PKG/bin $PKG/scripts $PKG/seed
+mkdir -p $PKG/bin $PKG/scripts $PKG/seed $PKG/adapters/claude-contract
 cp /srv/development/debian/build/rewrite-entry-target/release/{daimon-entry,daimon-claude-adapter,daimon-engine-flag} $PKG/bin/
 cp $W/scripts/m5/telegram_relay.py $PKG/scripts/
 cp $W/docs/rewrite-seed.md $PKG/seed/
-(cd $PKG && sha256sum bin/* scripts/* seed/* > release.sha256)
+cp $W/adapters/claude-contract/agent-sdk-bridge.mjs $PKG/adapters/claude-contract/
+(cd $PKG && sha256sum bin/* scripts/* seed/* adapters/*/* > release.sha256)
 ```
 
 ## 2. Create the topic (the human's original is required)
@@ -98,12 +99,19 @@ To stay on one fixed seat instead, leave the two `account-pool` options out and
 add `"--env", "CLAUDE_CONFIG_DIR=<the seat's config directory>"`.
 
 ```sh
+SDK=/path/to/node_modules/@anthropic-ai/claude-agent-sdk/sdk.mjs   # the version in tests/native_fixtures/agent-sdk/package-lock.json
+BRIDGE=$PKG/adapters/claude-contract/agent-sdk-bridge.mjs
+CLAUDE=$(ls -d ~/.local/share/claude/versions/* | sort -V | tail -1)
+test -f "$SDK" && test -f "$BRIDGE" && test -x "$CLAUDE" && echo ok
 mkdir -p $ST && install -d -m 700 $ST/door
 cat > $ST/entry.json <<EOF
 {
   "dir": "$ST/core",
-  "adapter": {"program": "$PKG/bin/daimon-claude-adapter", "profile": "sdk", "args": [
-    "--native", "$(ls -d ~/.local/share/claude/versions/* | sort -V | tail -1)",
+  "adapter": {"program": "$PKG/bin/daimon-claude-adapter", "profile": "agent-sdk", "args": [
+    "--native", "$(command -v node)", "--native-arg", "$BRIDGE",
+    "--version-arg", "$BRIDGE", "--version-arg", "--version",
+    "--version-arg", "--claude-executable", "--version-arg", "$CLAUDE",
+    "--option", "agent-sdk=$SDK", "--option", "claude=$CLAUDE",
     "--option", "model=opus", "--option", "effort=medium",
     "--option", "account-pool=$POOL", "--option", "account-pool-broker=$BROKER",
     "--env", "HOME=$HOME",

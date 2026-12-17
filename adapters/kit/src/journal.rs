@@ -2,6 +2,8 @@
 //! the harness acknowledged and how each turn ended. It survives the worker
 //! and is the evidence reported when the core reopens the session.
 
+use std::fs::File;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use daimon_core::contract::{RecoveredTurn, SteerAck};
@@ -41,8 +43,6 @@ const fn yes() -> bool {
 pub struct JTurn {
     /// Turn.
     pub turn: TurnId,
-    /// The native turn id, where the harness has one.
-    pub native: Option<String>,
     /// Attempts.
     pub attempts: Vec<JAttempt>,
     /// The outcome, once known.
@@ -55,6 +55,13 @@ pub struct JTurn {
     /// The harness stopped the completed outcome early (#1637).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stopped_early: Option<EarlyStop>,
+}
+
+impl JTurn {
+    fn taken(&self) -> bool {
+        let mut attempts = self.attempts.iter();
+        attempts.any(|a| a.ack == Some(SteerAck::Incorporated))
+    }
 }
 
 /// A text the native session wrote outside any turn (#1680), kept so that a
@@ -91,18 +98,10 @@ pub struct Journal {
     pub native: String,
     /// Workspace.
     pub workspace: String,
-    /// Continuity seed not yet written into the session.
-    pub seed_pending: Option<String>,
-    /// The standing identity was written into the session (prompt channel).
-    pub identity_sent: bool,
     /// Native transcript, where the harness keeps one.
     pub transcript: Option<String>,
     /// Turns, oldest first (bounded).
     pub turns: Vec<JTurn>,
-    /// No longer counted (the core does, #1636); written so that an earlier
-    /// version still reads the journal.
-    #[serde(default)]
-    pub continuations: u32,
     /// The goal revision the repeats count for.
     #[serde(default)]
     pub counted_revision: u64,
@@ -157,17 +156,26 @@ impl Journal {
         state_dir.join(format!("adapter-{}.json", safe(native)))
     }
 
-    /// Loads a journal, if any.
-    pub fn load(path: &Path) -> Option<Self> {
-        serde_json::from_slice(&std::fs::read(path).ok()?).ok()
+    /// Loads a journal, if any. One that cannot be read, or not understood, is
+    /// not one that is not there: it is an error, and stays as it is.
+    pub fn load(path: &Path) -> std::io::Result<Option<Self>> {
+        match std::fs::read(path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            body => Ok(Some(serde_json::from_slice(&body?)?)),
+        }
     }
 
-    /// Writes the journal atomically.
+    /// Writes the journal atomically, and returns once it is on the disk: it
+    /// is the evidence of what the harness may have been given.
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
         let tmp = path.with_extension("tmp");
         let body = serde_json::to_vec_pretty(self).map_err(std::io::Error::other)?;
-        std::fs::write(&tmp, body)?;
-        std::fs::rename(&tmp, path)
+        let mut file = File::create(&tmp)?;
+        file.write_all(&body)?;
+        file.sync_data()?;
+        std::fs::rename(&tmp, path)?;
+        path.parent()
+            .map_or(Ok(()), |dir| File::open(dir)?.sync_all())
     }
 
     /// The turn's record.
@@ -175,12 +183,20 @@ impl Journal {
         self.turns.iter_mut().find(|t| &t.turn == id)
     }
 
-    /// Adds a turn.
+    /// The harness showed that it took a turn of this session. What may have
+    /// been given to it shows nothing.
+    pub fn taken(&self) -> bool {
+        self.turns.iter().any(JTurn::taken)
+    }
+
+    /// Adds a turn. The oldest goes, unless it is the only one that the
+    /// harness showed that it took.
     pub fn push(&mut self, t: JTurn) {
         self.turns.push(t);
-        if self.turns.len() > KEEP_TURNS {
-            let cut = self.turns.len() - KEEP_TURNS;
-            self.turns.drain(..cut);
+        while self.turns.len() > KEEP_TURNS {
+            let (first, rest) = (&self.turns[0], &self.turns[1..]);
+            let only = first.taken() && !rest.iter().any(JTurn::taken);
+            self.turns.remove(usize::from(only));
         }
     }
 

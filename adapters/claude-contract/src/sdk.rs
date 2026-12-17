@@ -66,7 +66,7 @@ pub struct Sdk {
     /// The owner's account pool, and why it last gave no seat.
     pool: Option<Pool>,
     pub refusal: Option<Refusal>,
-    /// The native session had turns when this worker opened it.
+    /// The native session took a turn: its history must exist.
     started: bool,
     /// The turn's prompt while nothing came of it: a seat that refuses it for
     /// quota has done nothing, and another one may run it.
@@ -92,7 +92,7 @@ const MAX_PICTURE_BYTES: u64 = 4 * 1024 * 1024;
 const PAST: usize = 256;
 
 impl Sdk {
-    fn start(&mut self, kit: &mut Kit, workspace: &PathBuf, resume: bool) -> Result<(), String> {
+    fn start(&mut self, kit: &mut Kit, workspace: &PathBuf) -> Result<(), String> {
         self.proc = None; // nothing of the process before it is left
         self.cancels = None;
         (self.background, self.working) = (false, false);
@@ -145,12 +145,11 @@ impl Sdk {
         if !bridged {
             extra.extend(["--setting-sources".into(), String::new()]);
         }
-        let at = extra
-            .iter()
-            .position(|a| a == "--session-id" || a == "--resume");
-        if let Some(i) = at {
-            extra[i] = if resume { "--resume" } else { "--session-id" }.into();
+        let record = transcript::find(&kit.args.env, &self.native)?;
+        if self.started || record.is_some() {
+            transcript::resume(&mut extra);
         }
+        self.transcript = record.or(self.transcript.take());
         // The bridge runs Claude as its child: its end takes Claude with it.
         let mut p = if bridged {
             kit.spawn_tree(&extra, workspace)?
@@ -205,17 +204,17 @@ impl Sdk {
             .or_else(|| req.fresh.clone())
             .unwrap_or_else(crate::new_id);
         self.native.clone_from(&native);
-        self.args = crate::common_args(kit, req, &native, req.started)?;
+        self.args = crate::common_args(kit, req, &native);
+        self.started = req.started;
         self.mcp = Some((req.mcp.clone(), req.conversation.clone()));
         self.pool = Pool::configured(&mut kit.args, &native)?;
         if self.pool.is_some() {
             // Claude starts with the turn that needs it: a session opens
             // also while no seat has quota.
             self.workspace = PathBuf::from(&req.workspace);
-            self.started = req.started;
             return Ok(native);
         }
-        self.start(kit, &PathBuf::from(&req.workspace), req.started)?;
+        self.start(kit, &PathBuf::from(&req.workspace))?;
         Ok(native)
     }
 
@@ -325,7 +324,7 @@ impl Sdk {
             return Ok(());
         }
         let ws = self.workspace.clone();
-        self.start(kit, &ws, self.transcript.is_some())
+        self.start(kit, &ws)
     }
 
     /// Reads the pictures that go with a message, while they fit.
@@ -400,6 +399,7 @@ impl Sdk {
     /// The message with this identity reached the model (`ran`) or is proven
     /// never to have run. Each counts once.
     fn settled(&mut self, id: &str, ran: bool) -> Option<Native> {
+        self.started |= ran;
         if id == self.prompt {
             self.reached |= ran;
             return Some(if ran {
@@ -740,7 +740,6 @@ impl Sdk {
             .transcript
             .as_deref()
             .and_then(|t| transcript::relocate(t, workspace));
-        let resume = moved.is_some();
         if let Some(t) = moved {
             self.transcript = Some(t);
         }
@@ -749,7 +748,7 @@ impl Sdk {
             .options
             .push(("start-timeout-ms".into(), "1500".into()));
         let saved = std::mem::replace(&mut kit.args, quick);
-        let r = self.start(kit, &target, resume);
+        let r = self.start(kit, &target);
         kit.args = saved;
         match r {
             Ok(()) => Ok(()),
@@ -761,7 +760,7 @@ impl Sdk {
                 {
                     self.transcript = Some(t);
                 }
-                let _ = self.start(kit, &old, resume);
+                let _ = self.start(kit, &old);
                 // Started but never confirmed: unsettled, not proven failed.
                 Err(if e == "unconfirmed" {
                     "silent".into()

@@ -19,6 +19,9 @@ use crate::transcript;
 pub struct Console {
     tmux: String,
     socket: PathBuf,
+    native: String,
+    /// The native session took a turn: its transcript must exist.
+    started: bool,
     workspace: PathBuf,
     args: Vec<String>,
     pub transcript: Option<String>,
@@ -207,17 +210,14 @@ impl Console {
         &mut self,
         kit: &mut Kit,
         workspace: &PathBuf,
-        resume: bool,
         timeout_ms: u64,
     ) -> Result<(), String> {
         let program = kit.args.native.clone().ok_or("no --native program")?;
         let mut argv: Vec<String> = kit.args.native_args.clone();
         argv.extend(self.args.iter().cloned());
-        if let Some(i) = argv
-            .iter()
-            .position(|a| a == "--session-id" || a == "--resume")
-        {
-            argv[i] = if resume { "--resume" } else { "--session-id" }.into();
+        let record = transcript::find(&kit.args.env, &self.native)?;
+        if self.started || record.is_some() {
+            transcript::resume(&mut argv);
         }
         let env: Vec<String> = kit
             .args
@@ -355,23 +355,16 @@ impl Console {
             daimon_adapter_kit::journal::safe(&native)
         ));
         std::fs::write(&path, settings.to_string()).map_err(|e| e.to_string())?;
-        self.args = crate::common_args(kit, req, &native, req.started)?;
+        self.args = crate::common_args(kit, req, &native);
+        self.native.clone_from(&native);
+        self.started |= req.started;
         crate::mcp_config(kit, &req.mcp, &req.conversation, &native)?;
         self.args.push("--settings".into());
         self.args.push(path.display().to_string());
         self.workspace = PathBuf::from(&req.workspace);
         let ws = self.workspace.clone();
-        let resume = self.recorded() || (self.transcript.is_none() && req.started);
-        self.launch(kit, &ws, resume, Self::timeout(kit))?;
+        self.launch(kit, &ws, Self::timeout(kit))?;
         Ok(native)
-    }
-
-    /// The session has a record: Claude Code resumes no other. One whose first
-    /// prompt never reached it has none.
-    fn recorded(&self) -> bool {
-        self.transcript
-            .as_deref()
-            .is_some_and(|t| std::path::Path::new(t).exists())
     }
 
     pub fn revive(&mut self, kit: &mut Kit) -> Result<(), String> {
@@ -379,8 +372,7 @@ impl Console {
             return Ok(());
         }
         let ws = self.workspace.clone();
-        let resume = self.recorded();
-        self.launch(kit, &ws, resume, Self::timeout(kit))
+        self.launch(kit, &ws, Self::timeout(kit))
     }
 
     /// The console's screen now (None when tmux cannot show it).
@@ -487,7 +479,9 @@ impl Console {
             return Vec::new();
         };
         let mut out = Vec::new();
-        for e in transcript::read_new(&path, &mut self.offset) {
+        let entries = transcript::read_new(&path, &mut self.offset);
+        self.started |= self.offset > 0;
+        for e in entries {
             let text = transcript::text(&e["message"]["content"]);
             if let Some(text) = transcript::typed(&e) {
                 self.since_prompt.clear();
@@ -650,11 +644,10 @@ impl Console {
             .transcript
             .as_deref()
             .and_then(|t| transcript::relocate(t, workspace));
-        let resume = moved.is_some();
         if let Some(t) = moved {
             self.transcript = Some(t);
         }
-        match self.launch(kit, &target, resume, 1_500) {
+        match self.launch(kit, &target, 1_500) {
             Ok(()) => Ok(()),
             Err(e) => {
                 if let Some(t) = self
@@ -664,7 +657,7 @@ impl Console {
                 {
                     self.transcript = Some(t);
                 }
-                let _ = self.launch(kit, &old, resume, Self::timeout(kit));
+                let _ = self.launch(kit, &old, Self::timeout(kit));
                 Err(if e == "unconfirmed" {
                     "silent".into()
                 } else {
@@ -675,22 +668,14 @@ impl Console {
     }
 
     /// The console's own tmux server.
-    fn server(&self) -> Option<ProcessId> {
-        Command::new(&self.tmux)
-            .arg("-S")
-            .arg(&self.socket)
-            .args(["display-message", "-p", "#{pid}"])
-            .env_clear()
-            .output()
-            .ok()
-            .and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse().ok())
-            .and_then(ProcessId::of)
+    fn server(&self) -> std::io::Result<Option<ProcessId>> {
+        ProcessId::listening(&self.socket)
     }
 
     /// Closes the console in order. tmux answers before its server is gone,
     /// and a console started meanwhile would meet the one that is ending.
     fn close(&self) {
-        let server = self.server();
+        let server = self.server().ok().flatten();
         self.tmux(&["kill-server"]);
         let deadline = std::time::Instant::now() + Duration::from_secs(2);
         while server.as_ref().is_some_and(ProcessId::runs) && std::time::Instant::now() < deadline {
@@ -700,16 +685,13 @@ impl Console {
 
     /// Ends the console and everything it runs; true once it is seen gone.
     fn end(&self) -> bool {
-        !self.alive()
-            || self
-                .server()
-                .is_some_and(|p| p.terminate(Duration::from_secs(2)))
+        self.server()
+            .is_ok_and(|p| p.is_none_or(|p| p.terminate(Duration::from_secs(2))))
     }
 
     pub fn kill(&mut self, _kit: &mut Kit) {
-        if !self.end() {
-            self.tmux(&["kill-server"]);
-        }
+        // One that does not end stays, for the next worker to end.
+        let _ = self.end();
     }
 }
 

@@ -81,6 +81,9 @@ class Harness:
         if self.o['resume'] and not self.transcript.exists():
             print(f'No conversation found with session ID: {self.session}', file=sys.stderr)
             sys.exit(1)
+        if not self.o['resume'] and self.transcript.exists():
+            print(f'Error: Session ID {self.session} is already in use.', file=sys.stderr)
+            sys.exit(1)
         self.native = Native(state, self.session, self.cwd)
         self.native.record['identity'] = self.o['identity']
         self.native.save()

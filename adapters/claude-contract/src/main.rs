@@ -131,15 +131,10 @@ pub fn approved(servers: &[Server]) -> Vec<String> {
     servers.iter().map(|s| format!("mcp__{}", s.name)).collect()
 }
 
-/// The arguments shared by both modes.
-pub fn common_args(
-    kit: &Kit,
-    req: &OpenReq,
-    native: &str,
-    resume: bool,
-) -> Result<Vec<String>, String> {
+/// The arguments shared by both modes, for a new session.
+pub fn common_args(kit: &Kit, req: &OpenReq, native: &str) -> Vec<String> {
     let mut a = vec![
-        if resume { "--resume" } else { "--session-id" }.to_string(),
+        "--session-id".to_string(),
         native.to_string(),
         "--strict-mcp-config".into(),
         "--mcp-config".into(),
@@ -164,7 +159,7 @@ pub fn common_args(
         a.push("--effort".into());
         a.push(e.into());
     }
-    Ok(a)
+    a
 }
 
 enum Mode {

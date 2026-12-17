@@ -47,7 +47,13 @@ fn up(s: &mut Sim, sid: &SessionId) -> (Option<String>, Vec<TurnId>) {
 fn open_failed(s: &mut Sim, sid: &SessionId) {
     up(s, sid);
     let reason = "the account is closed".to_string();
-    s.event(sid, AdapterEvent::OpenFailed { reason });
+    s.event(
+        sid,
+        AdapterEvent::OpenFailed {
+            reason,
+            ended: false,
+        },
+    );
 }
 
 /// The core ended the session's worker, and hears that it did.

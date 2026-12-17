@@ -8,7 +8,7 @@ use common::{Sim, c, caps, config, human};
 use daimon_core::contract::{
     AdapterEvent, CONTRACT_VERSION, Descriptor, IdentityCheck, RecoveredTurn, Request,
 };
-use daimon_core::ids::{OriginalId, SessionId, TurnId};
+use daimon_core::ids::{HarnessName, OriginalId, SessionId, TurnId};
 use daimon_core::model::{InterruptCause, Spend, TurnResult};
 
 /// A core that starts again with a turn of the one before under way.
@@ -104,12 +104,84 @@ fn a_stop_reaches_a_worker_that_already_waits() {
     assert_eq!(stop_state(&s).as_deref(), Some("stopping"));
     // The session does not open, and the worker knows the writer is gone.
     let reason = "no such session".to_string();
-    s.event(&sid, AdapterEvent::OpenFailed { reason });
+    s.event(
+        &sid,
+        AdapterEvent::OpenFailed {
+            reason,
+            ended: false,
+        },
+    );
     assert_eq!(stop_state(&s).as_deref(), Some("stopping"));
     let ended = TurnResult::interrupted(InterruptCause::WorkerEnded);
     s.outcome(&sid, &turn, ended);
     assert_eq!(stop_state(&s).as_deref(), Some("stopped"));
     assert_eq!(s.outcome_of(&original), "interrupted");
+}
+
+/// A stop is confirmed when nothing of it can run, not when the session opens:
+/// the worker that cannot open it says whether what ran before has ended.
+#[test]
+fn a_session_that_never_opens_again_can_be_left_after_a_stop() {
+    for steered in [false, true] {
+        let mut s = Sim::new();
+        let sid = s.conversation("c1", "x");
+        let lost = s.say("c1", "Work");
+        let (turn, _) = s.start(&sid);
+        let steer = steered.then(|| s.say("c1", "And this"));
+        s.outcome(&sid, &turn, TurnResult::Uncertain);
+        s.exit(&sid);
+        let fails = |s: &mut Sim, ended| {
+            up(s, &sid);
+            let reason = "journal: damaged".to_string();
+            s.event(&sid, AdapterEvent::OpenFailed { reason, ended });
+        };
+        stop(&mut s);
+        // It is not known yet that all the lost worker started has ended.
+        fails(&mut s, false);
+        assert_eq!(stop_state(&s).as_deref(), Some("stopping"));
+        let t = s.t();
+        let resumed = s.core.resume(t, &c("c1")).map(|()| SessionId::new(""));
+        let t = s.t();
+        let other = s
+            .core
+            .select_harness(t, &c("c1"), HarnessName::new("beta"), human(), None);
+        for refused in [resumed, other] {
+            let why = refused.unwrap_err().to_string();
+            assert!(
+                why.contains("the x worker that ran the last turn was lost"),
+                "{why}"
+            );
+        }
+        s.exit(&sid);
+        fails(&mut s, true);
+        assert_eq!(stop_state(&s).as_deref(), Some("stopped"));
+        let fresh = s.say("c1", "And now?");
+        let t = s.t();
+        s.core
+            .select_harness(t, &c("c1"), HarnessName::new("beta"), human(), None)
+            .unwrap();
+        let t = s.t();
+        s.core.resume(t, &c("c1")).unwrap();
+        s.drain();
+        let next = s.obs().conversations[0].session.clone().unwrap();
+        s.boot(&next);
+        for _ in 0..2 {
+            if s.outcome_of(&fresh) != "settled" {
+                s.serve(&next, "served");
+            }
+        }
+        assert_eq!(s.outcome_of(&fresh), "settled");
+        assert_eq!(s.outcome_of(&lost), "uncertain");
+        let told = s.obs().deliveries.into_iter().map(|d| d.text);
+        let told: Vec<_> = told.collect();
+        let of = |what: &str| told.iter().filter(|t| t.contains(what)).count();
+        let cut = 1 + usize::from(steer.is_some_and(|id| s.outcome_of(&id) == "uncertain"));
+        assert_eq!(
+            (of("cannot confirm"), of("Stopped. Nothing")),
+            (cut, 1),
+            "{told:?}"
+        );
+    }
 }
 
 #[test]

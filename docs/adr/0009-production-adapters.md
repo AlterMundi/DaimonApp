@@ -17,7 +17,8 @@ cannot act out.
 1. **One kit, thin adapters.** `adapters/kit` (`daimon-adapter-kit`) runs the
    contract once: two-phase submit (nothing reaches the harness before
    `commit`), steers acknowledged by the harness's own echo, interrupts, the
-   adapter's journal of each native session (late evidence after a restart),
+   adapter's journal of each native session (late evidence after a restart, on
+   the disk before the harness gets what it names),
    the controller tools as an MCP helper, and the stop hook. Each adapter is a
    `Backend` that translates its native protocol into normalized events.
    The adapters depend only on `daimon-core` and the kit
@@ -160,6 +161,14 @@ cannot act out.
    as its worker keeps the turn, and what ends an owner, or the harness it left,
    ends the supervisor and all below it. The bridge proves a Stop, or ends
    Claude, within 3 s, before the worker's own 4 s.
+
+   What may have been given is no proof of a native session: the journal's
+   `given` only stops a replay. The seed, and the standing identity where only a
+   prompt can bring it, are owed until the harness answered a turn: they are in
+   each prompt until then, because twice is harmless and never is not. A journal
+   that is damaged is an error, not a new one, and stays as it is. Claude resumes its session where the harness
+   answered a turn of it or Claude Code has a record of it, and begins it
+   otherwise; one that took a turn and has no record is refused, not replaced.
 
    **A console is never taken over** (#1667). Its tmux server outlives a worker
    that is killed. A new worker ends that console, sees its whole process tree
