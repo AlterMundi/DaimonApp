@@ -16,7 +16,8 @@ I1-I2. the Integradora's session request to #Rewrite is refused by the old
    engine before admission (the refusal is the tool's answer); a human route
    into #Rewrite from another surface is cancelled before it is journaled.
 I3. #Rewrite's consultation of the Integradora is refused before it opens
-   (the entry asks no other conversation yet).
+   (the entry asks no other conversation yet), with coordination off and on,
+   in a new store and in one an earlier entry let ask.
 2. /status is answered as unavailable and never stops #Rewrite.
 3. a second entry for the same key refuses to start; another topic owned by
    the new engine keeps its items untaken.
@@ -438,6 +439,38 @@ def stop_with_return_pending(x):
     report('4 stop and resume with a return pending', counts)
 
 
+def consult_refused(x):
+    """I3. #Rewrite's consultation of the Integradora is refused by the core
+    before it opens, its answer says so and nothing is asked: in a new store,
+    and in one where an earlier entry saved that it could ask."""
+    def attempt():
+        def told():
+            return sum('refused' in m['text'].lower() for m in x.posts(''))
+        before = told()
+        x.say(f'consult attempt {time.time_ns()} [fixture:consult={x.alpha}]')
+        wait('#Rewrite answered the consultation attempt', lambda: told() > before, 30)
+        time.sleep(1)
+        with sqlite3.connect(x.store) as db:
+            asked = db.execute('SELECT count(*) FROM obligations WHERE requester=?', (x.rewrite,)).fetchone()[0]
+        return {'consultations': len(x.observe()['consultations']), 'obligations': asked,
+                'journal_items_for_integradora': len(cli(x.store, 'journal', x.alpha))}
+    counts = {'new_store': attempt()}
+    x.kill()
+    with sqlite3.connect(x.root / 'entry' / 'core.sqlite') as db:
+        [(kind, body)] = [(k, json.loads(b)) for k, b in db.execute('SELECT kind, body FROM docs WHERE id=?', (x.rewrite,))
+                          if 'reachable' in json.loads(b)]
+        assert body['reachable'] == [], body
+        db.execute('UPDATE docs SET body=? WHERE kind=? AND id=?', (json.dumps(dict(body, reachable=[x.alpha])), kind, x.rewrite))
+        copy = dict(body, id=x.alpha, owner='old-engine', harness=None, session=None, revision=0)
+        db.execute('INSERT INTO docs(kind, id, body) VALUES(?, ?, ?)', (kind, x.alpha, json.dumps(copy)))
+    x.start()
+    assert any(c['id'] == x.alpha for c in x.observe()['conversations']), 'no copy of the Integradora'
+    counts['upgraded_store'] = attempt()
+    nothing = {'consultations': 0, 'obligations': 0, 'journal_items_for_integradora': 0}
+    assert counts == {'new_store': nothing, 'upgraded_store': nothing}, counts
+    report('I3 #Rewrite consultation of the old side refused before it opens', dict(counts, cross_engine=x.config['cross_engine']))
+
+
 def isolated_start(x):
     """Cross-engine coordination off (the isolated start): every request
     across engines is refused before it is accepted, visibly; commands keep
@@ -466,18 +499,6 @@ def isolated_start(x):
                         'rewrite_originals_from_routes': 0, 'routed_instruction_phase': 'cancelled',
                         'telegram_posts_of_routed': 0}, counts_i
     report('I1-I2 requests and routes into #Rewrite refused before admission', counts_i)
-    # I3. #Rewrite's consultation of the Integradora is refused by the core
-    # before it opens (no reachable copy): its answer says so; nothing is
-    # journaled for the Integradora.
-    q = f'consult attempt {time.time_ns()}'
-    x.say(f'{q} [fixture:consult={x.alpha}]')
-    post = wait('#Rewrite answered the consultation attempt', lambda: x.posts(q) or x.posts('refused'), 30)
-    time.sleep(1)
-    counts_c = {'journal_items_for_integradora': len(cli(x.store, 'journal', x.alpha)),
-                'consultations_open': sum(c['state'] == 'open' for c in x.observe()['consultations']),
-                'answer_says_refused': any('refused' in m['text'].lower() for m in x.posts(''))}
-    assert counts_c == {'journal_items_for_integradora': 0, 'consultations_open': 0, 'answer_says_refused': True}, (counts_c, post)
-    report('I3 #Rewrite consultation of the old side refused before it opens', counts_c)
 
     # 2. /status and other commands, including /stop with a subcommand and a
     # leading space, are answered as unavailable; never a stop. /STOP stops.
@@ -839,6 +860,7 @@ def main():
         x.close()
     x = Rig(cross_engine=False)
     try:
+        consult_refused(x)
         isolated_start(x)
     except BaseException:
         print(x.tail())
@@ -848,6 +870,7 @@ def main():
     # Coordination on (requirement 3).
     x = Rig(cross_engine=True)
     try:
+        consult_refused(x)
         exchange(x)
         lost_receipt(x)
         quoted_obligation(x)

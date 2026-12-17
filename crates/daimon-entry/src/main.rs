@@ -378,6 +378,9 @@ fn bind_home(
         Ok(()) | Err(CoreError::ConversationExists(_)) => {}
         Err(e) => return Err(e),
     }
+    // It asks no other conversation until #1728 gives a route: an earlier
+    // entry may have saved some it could, and nobody would take the question.
+    core.set_reachable(now, &home, Vec::new())?;
     let unbound = core
         .observe()
         .conversations

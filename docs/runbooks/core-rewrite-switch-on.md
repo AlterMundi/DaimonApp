@@ -199,6 +199,12 @@ The entry refuses a field it does not know. Before the first start with a
 package that has #1721, remove `remote` from `entry.json`. An earlier package
 starts without it too.
 
+From that start a new consultation is refused, whatever the store allowed
+before. One that was already open (only with `cross_engine` on) is not closed:
+at its deadline (`consultation_deadline_ms`) the conversation is told that it
+expired without an answer. An answer the old engine still gives comes before
+that as the result of a session request.
+
 ## 5. Verify the requirements
 
 **1. One writer, one entry.**
