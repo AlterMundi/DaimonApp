@@ -219,9 +219,18 @@ impl World {
                 self.s.drain();
             }
             Step::Resume if self.stopped => {
-                self.stopped = false;
                 let t = self.s.t();
-                self.s.core.resume(t, &c("c1")).unwrap();
+                let resumed = self.s.core.resume(t, &c("c1"));
+                // Exactly when it was said to have stopped.
+                let said = self.notices("Stopped. Nothing") == 1;
+                if said != resumed.is_ok() {
+                    let wrong = format!("resumed: {resumed:?}, told to have stopped: {said}");
+                    self.wrong.get_or_insert(wrong);
+                }
+                if resumed.is_err() {
+                    return false; // Nothing changed.
+                }
+                self.stopped = false;
                 self.s.drain();
             }
             Step::SayB if self.said.len() == 1 => {

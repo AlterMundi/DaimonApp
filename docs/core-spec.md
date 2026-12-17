@@ -767,12 +767,20 @@ stop stays `uncertain`, and its one notice says both. A human's Stop and a hold
 keep their own words.
 *"Stopped" follows an observed end, never a request*: it is said once no turn is
 live, no attempt is unanswered, no worker was told to end and is still there, and
-a new one opened after a turn that was lost (`uncertain`), because it opens only
-when what ran before is gone. A worker ended with all it had started only when
+after a turn that was lost (`uncertain`) a new one opened, or said that what ran
+before is gone. A worker ended with all it had started only when
 everything below it was seen and has ended: what cannot be looked at is unknown,
 not gone. Until then its own process stays, stopped, to find the rest by, and it
 is tried again. If a worker's end takes longer than
-`interrupt_grace_ms`, the human is told once that it has not stopped yet.
+`interrupt_grace_ms`, the human is told once that it has not stopped yet, and
+which process is waited for. *A stop is one state until then*: a resume before
+"Stopped" is refused with the same reason and changes nothing. An entry that
+answers returns it as an error; one that cannot (a chat, the journal) tells it in
+the conversation. A change of harness is refused the same way. *That nothing runs
+is one fact, that the session opens is another*: a worker that has the session to
+itself, and ended what the last one ran, says so also when it cannot open it
+(`open_failed` with `ended`, 1.10). Then the stop is confirmed, and the
+conversation can be resumed or given another harness.
 *An accepted original always has an owner* (#1667, #1665). A turn that its
 worker does not get ready in `prepare_deadline_ms` (3 minutes) is proven unsent:
 the worker is ended and the originals are `retained_unsent`, with the usual

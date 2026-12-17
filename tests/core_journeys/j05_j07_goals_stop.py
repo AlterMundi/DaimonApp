@@ -157,13 +157,18 @@ def stop_with_late_prepared():
 
 def stop_confirmed_late():
     """Review M2-2: an adapter slow to confirm the interrupt; the human sees
-    "Stopping" at once and "Stopped" only after the confirmation."""
+    "Stopping" at once and "Stopped" only after the confirmation. A resume
+    before that is refused, and says so wherever it was asked."""
     e = Entry(ENTRY, ADAPTER)
     try:
-        u1, _ = e.bot.send(*TOPIC, 'Long work [fixture:hold,slow_interrupt=1500]')
+        u1, _ = e.bot.send(*TOPIC, 'Long work [fixture:hold,slow_interrupt=3000]')
         e.wait('running', lambda o: any(t['state'] == 'running' for t in o['turns']))
         e.bot.send(*TOPIC, '/stop')
         e.wait('stopping visible', lambda o: any(m['text'].startswith('Stopping') for m in e.bot.messages(*TOPIC)))
+        refused = e.control('topic', 'resume')
+        assert 'still stopping: the current turn was asked to stop' in refused.get('error', ''), refused
+        e.bot.send(*TOPIC, '/resume')
+        e.wait('the refusal visible', lambda o: any(m['text'].startswith('Not resumed: the current turn') for m in e.bot.messages(*TOPIC)))
         obs = e.observe()
         assert stop_state(obs, 'topic') == 'stopping'
         assert not any(m['text'].startswith('Stopped') for m in e.bot.messages(*TOPIC)), 'stopped before confirmation'
@@ -173,6 +178,10 @@ def stop_confirmed_late():
         e.wait('stopped visible', lambda o: any(m['text'].startswith('Stopped') for m in e.bot.messages(*TOPIC)))
         texts = [m['text'] for m in e.bot.messages(*TOPIC)]
         assert next(i for i, t in enumerate(texts) if t.startswith('Stopping')) < next(i for i, t in enumerate(texts) if t.startswith('Stopped'))
+        assert sum(t.startswith('Not resumed') for t in texts) == 1, texts
+        assert e.control('topic', 'resume').get('ok'), 'not resumed once it stopped'
+        u3, _ = e.bot.send(*TOPIC, 'And now')
+        e.wait_outcome(lambda o: e.telegram_original(o, u3), 'settled')
     finally:
         e.close()
 

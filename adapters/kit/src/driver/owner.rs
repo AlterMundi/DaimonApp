@@ -277,10 +277,10 @@ impl<B: Backend> Driver<B> {
         5
     }
 
-    /// A stop for a turn of a session that did not open: the lock is held,
-    /// so no writer is left, and nothing else will report that turn.
+    /// A stop for a turn of a session that did not open: no writer is left,
+    /// and nothing else will report that turn.
     pub(super) fn settle_unopened(&mut self, turn: TurnId) {
-        if self.lock.is_none() || !self.unsettled.contains(&turn) {
+        if !self.alone || !self.unsettled.contains(&turn) {
             return;
         }
         self.unsettled.retain(|t| t != &turn);

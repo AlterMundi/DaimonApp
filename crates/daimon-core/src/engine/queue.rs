@@ -195,15 +195,40 @@ impl Core {
 
     /// What a conversation asked of its harness may still run: a live turn, a
     /// steer that nobody answered, a worker that was told to end and has not,
-    /// or a turn that one left behind.
+    /// or a turn that one left behind. The session need not open again for that:
+    /// the worker that finds nothing left of the one before says so.
     pub(crate) fn may_run(&self, id: &ConversationId) -> bool {
         let conv = self.state.conversations.get(id);
         self.live_turn_of(id).is_some()
             || conv.and_then(|c| c.session.as_ref()).is_some_and(|sid| {
                 self.left.contains(sid)
-                    || self.links.get(sid).is_some_and(|l| l.ending.is_some())
-                    || !self.open_attempts(sid).is_empty()
+                    || self.links.get(sid).is_some_and(|l| l.leaving().is_some())
+                    || (!self.link(sid).alone && !self.open_attempts(sid).is_empty())
             })
+    }
+
+    /// What [`Core::may_run`] waits for, in words for a person.
+    pub(crate) fn waits_for(&self, id: &ConversationId) -> String {
+        let conv = self.state.conversations.get(id);
+        let sid = conv.and_then(|c| c.session.as_ref());
+        let harness = conv.and_then(|c| c.harness.as_ref());
+        let harness = harness.map_or("harness", |h| h.as_str());
+        let link = sid.and_then(|s| self.links.get(s));
+        if let Some((process, _)) = link.and_then(|l| l.unended) {
+            format!(
+                "worker process {process} ({harness}) was told to end, and it is not proven that it and all it started have ended"
+            )
+        } else if link.is_some_and(|l| l.ending.is_some()) {
+            format!("the {harness} worker was told to end and it has not")
+        } else if sid.is_some_and(|s| self.left.contains(s)) {
+            format!(
+                "the {harness} worker that ran the last turn was lost, and the next one has not yet seen all it started end"
+            )
+        } else if self.live_turn_of(id).is_some() {
+            "the current turn was asked to stop and it has not ended".into()
+        } else {
+            "the last turn has not said whether it took a message".into()
+        }
     }
 
     /// A requested stop is confirmed once nothing of the conversation can
@@ -253,9 +278,10 @@ impl Core {
             return;
         }
         // A worker that is being ended takes nothing more: what it ran may go
-        // on until it is gone. So may a steer that has no answer yet.
+        // on until it is gone, also where nobody asked for a stop (a deadline).
+        // So may a steer that has no answer yet.
         let link = self.link(&sid);
-        let busy = link.ending.is_some() || link.steers_due.is_some();
+        let busy = link.leaving().is_some() || link.steers_due.is_some();
         if session.state != SessionState::Open || !link.opened || busy {
             return;
         }

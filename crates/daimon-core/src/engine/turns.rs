@@ -48,6 +48,15 @@ impl Core {
         })
     }
 
+    /// The host tried to end a session's worker, and did not see that this
+    /// process and all it started have ended. [`Core::on_adapter_exit`] says
+    /// when it did.
+    pub fn on_adapter_unended(&mut self, now: Timestamp, session: &SessionId, process: u32) {
+        if let Some(link) = self.links.get_mut(session) {
+            link.unended = Some((process, now));
+        }
+    }
+
     #[allow(clippy::too_many_lines)]
     fn adapter_event(&mut self, sid: &SessionId, event: AdapterEvent) {
         let Some(session) = self.state.sessions.get(sid).cloned() else {
@@ -107,7 +116,11 @@ impl Core {
                 }
                 self.sync_goal(sid);
             }
-            AdapterEvent::OpenFailed { reason } => {
+            AdapterEvent::OpenFailed { reason, ended } => {
+                if ended {
+                    self.left.remove(sid);
+                    self.links.entry(sid.clone()).or_default().alone = true;
+                }
                 self.did_not_open(sid, &reason);
                 self.fence(sid, FenceReason::OpenFailed { reason });
             }
@@ -697,7 +710,7 @@ impl Core {
             }
         }
         let link = self.link(&turn.session);
-        if !link.opened || link.ending.is_some() {
+        if !link.opened || link.leaving().is_some() {
             return;
         }
         if *result == TurnResult::Uncertain {
@@ -1792,14 +1805,15 @@ impl Core {
             .filter_map(|c| Some((c.id.clone(), c.session.clone()?)))
             .collect();
         for (id, sid) in stopping {
-            let late =
-                |l: &super::Link| !l.end_told && l.ending.is_some_and(|at| at.plus(grace) <= now);
+            let late = |l: &super::Link| {
+                !l.end_told && l.leaving().is_some_and(|at| at.plus(grace) <= now)
+            };
             if self.links.get(&sid).is_some_and(late) {
-                let told = self.notice_home(
-                    &id,
-                    Vec::new(),
-                    "Not stopped yet: the harness was told to end and it has not, so something may still run here. I tell you when it has ended.".into(),
+                let why = self.waits_for(&id);
+                let text = format!(
+                    "Not stopped yet: {why}, so something may still run here. I tell you when it has ended; until then it cannot be resumed."
                 );
+                let told = self.notice_home(&id, Vec::new(), text);
                 self.links.entry(sid).or_default().end_told = told;
             }
         }

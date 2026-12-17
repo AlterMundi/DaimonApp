@@ -26,7 +26,10 @@ pub struct ContractVersion {
 }
 
 /// The contract version this core implements.
-pub const CONTRACT_VERSION: ContractVersion = ContractVersion { major: 1, minor: 9 };
+pub const CONTRACT_VERSION: ContractVersion = ContractVersion {
+    major: 1,
+    minor: 10,
+};
 
 impl ContractVersion {
     /// True when an adapter declaring `self` can serve this core.
@@ -452,6 +455,10 @@ pub enum AdapterEvent {
     OpenFailed {
         /// Why.
         reason: String,
+        /// All that an earlier worker of the session ran has ended (1.10): the
+        /// session is this one's, though it cannot open. Absent: not known.
+        #[serde(default)]
+        ended: bool,
     },
     /// The turn is prepared; nothing has reached the model.
     Prepared {

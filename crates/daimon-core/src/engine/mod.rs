@@ -284,11 +284,23 @@ pub(crate) struct Link {
     /// When the core asked the host to end this worker, whose end it has not
     /// observed yet.
     pub ending: Option<Timestamp>,
+    /// It did not open, and says that all an earlier one ran has ended.
+    pub alone: bool,
+    /// Its process, once the host tried to end it and could not see that it
+    /// and all it started have ended, and since when.
+    pub unended: Option<(u32, Timestamp)>,
     /// The human who waits for that end was told that it takes long.
     pub end_told: bool,
     /// Its turn is over and a steer of it has no answer yet: how long that is
     /// waited for.
     pub steers_due: Option<Timestamp>,
+}
+
+impl Link {
+    /// Since when its worker is to end, if its end was not observed yet.
+    pub(crate) fn leaving(&self) -> Option<Timestamp> {
+        self.ending.or(self.unended.map(|(_, at)| at))
+    }
 }
 
 /// A session that does not open (#1665).

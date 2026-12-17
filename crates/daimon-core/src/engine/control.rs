@@ -100,8 +100,8 @@ impl Core {
                     return Ok(sid.clone());
                 }
             }
-            let stopping = conv.stop.as_ref().is_some_and(|s| s.confirmed_at.is_none());
-            if core.live_turn_of(conversation).is_some() || stopping {
+            core.still_stopping(&conv)?;
+            if core.live_turn_of(conversation).is_some() {
                 return Err(CoreError::Busy(conversation.clone()));
             }
             let previous = conv.session.clone().and_then(|s| core.state.sessions.get(&s).cloned());
@@ -238,8 +238,19 @@ impl Core {
         })
     }
 
+    /// Refuses what would go on beside something that was stopped and may run.
+    fn still_stopping(&self, conv: &Conversation) -> Result<(), CoreError> {
+        let unconfirmed = conv.stop.as_ref().is_some_and(|s| s.confirmed_at.is_none());
+        if unconfirmed && self.may_run(&conv.id) {
+            let why = self.waits_for(&conv.id);
+            return Err(CoreError::StillStopping(conv.id.clone(), why));
+        }
+        Ok(())
+    }
+
     /// The human resumes a stopped conversation. The goal stays paused until
-    /// the human resumes it too.
+    /// the human resumes it too. Refused until the stop is confirmed: what was
+    /// stopped may still run.
     pub fn resume(
         &mut self,
         now: Timestamp,
@@ -247,6 +258,7 @@ impl Core {
     ) -> Result<(), CoreError> {
         self.run(now, |core| {
             let mut conv = core.conversation(conversation)?;
+            core.still_stopping(&conv)?;
             if conv.stop.take().is_some() {
                 conv.automatic = crate::model::Automatic::default();
                 core.put_conversation(conv);
@@ -256,6 +268,27 @@ impl Core {
                 });
             }
             Ok(())
+        })
+    }
+
+    /// For an entry that has no answer to give the human who asked: tells a
+    /// resume that was refused ([`Core::resume`]) in the conversation.
+    pub fn resume_or_tell(
+        &mut self,
+        now: Timestamp,
+        conversation: &ConversationId,
+    ) -> Result<(), CoreError> {
+        self.run(now, |core| match core.resume(now, conversation) {
+            Err(CoreError::StillStopping(id, why)) => {
+                let text =
+                    format!("Not resumed: {why}. I tell you when it has stopped; resume it then.");
+                if core.notice_home(&id, Vec::new(), text) {
+                    Ok(())
+                } else {
+                    Err(CoreError::StillStopping(id, why))
+                }
+            }
+            result => result,
         })
     }
 
@@ -425,7 +458,7 @@ impl Core {
             .ok_or(ContinuationRefusal::Held)?;
         if conv.stop.is_some()
             || session.state != SessionState::Open
-            || self.link(sid).ending.is_some()
+            || self.link(sid).leaving().is_some()
             || conv.session.as_ref() != Some(sid)
             || self.held(&conv.id, sid)
         {

@@ -293,6 +293,8 @@ impl Host {
         } else if ended {
             return true;
         }
+        let (now, process) = (self.now(), w.child.id());
+        self.core.on_adapter_unended(now, session, process);
         self.unreaped.push(Killed {
             session: session.clone(),
             worker: w,

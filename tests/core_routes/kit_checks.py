@@ -190,13 +190,17 @@ K67 A package goes to the turn whose tool gave its job, and to no other, whateve
     told once with its place, also after a worker died.
 K70 If the power goes once the harness has a prompt or a steer, the journal that
     the disk still has says that it may have been given.
-K77 A worker dies after its journal says that the prompt may have been given and
-    before it gives it, in a new session and in a used one, on every route: the
-    turn is told once as open, is never given again, and later ones are served.
+K77 A worker dies after its journal says that the prompt may have been given,
+    before it gives it or right after, in a new session and in a used one, on
+    every route: the turn is told once as open, is never given again, and later
+    ones are served. The seed, and the standing identity where a prompt brings
+    it, are in each prompt until the harness took one, and in none after that.
     Claude resumes a session it has a record of, and one whose record was lost
     is refused, not replaced.
 K78 What a dead worker's harness left running, 18 side by side or 12 deep, has
     ended before the next worker opens, which itself may open few files.
+K79 A damaged journal is no new one: the session does not open, and says why, and
+    the file is not touched. Whole again, the session goes on.
 K76 The owner's list is read again at each native start: a server or a tool
     taken back is gone, and without a list that can be read nothing of it is
     given. A server too long for a command line is left out, the rest start.
@@ -2815,11 +2819,21 @@ def k70():
                 shutil.rmtree(root, ignore_errors=True)
 
 
-def gap(route, state, ws, native, tid, text):
+SEED, WHO = 'Before this we split the work in two.', 'I am Kay, who keeps the garden.'
+
+
+def context_req(ws, native):
+    """An open request of a session that has something to be told first."""
+    config = {'routes': [], 'placeholders': [], 'standing_identity': WHO}
+    return {**open_req(ws, native), 'seed': SEED, 'config': config}
+
+
+def gap(route, state, ws, native, tid, text, dies='die-at-save=3'):
     """A worker that dies once its journal says that it may have given the
-    prompt, and before it gives it."""
-    w = Worker(route, str(state), 'h', ['--option', 'die-at-save=3'])
-    w.send(open_req(str(ws), native))
+    prompt: before it gives it, or (`die-before-save=4`) once it gave it and
+    before the journal has the harness's answer."""
+    w = Worker(route, str(state), 'h', ['--option', dies])
+    w.send(context_req(str(ws), native))
     native = w.wait('opened', 30)['native_session']
     for request in turn(tid, text):
         w.send(request)
@@ -2833,10 +2847,11 @@ def gap(route, state, ws, native, tid, text):
 def k77():
     """What may have been given says nothing of the native session: the turn is
     told once and never given again, and later ones are served. A session that
-    had turns and lost them is not replaced."""
+    had turns and lost them is not replaced. What a new session is told first
+    is in each prompt until the harness took one, and in none after that."""
     for route in ROUTES:
         claude = route.startswith('claude')
-        for case in ('fresh', 'used', *(('recorded', 'lost') if claude else ())):
+        for case in ('fresh', 'given', 'used', *(('recorded', 'lost') if claude else ())):
             root = pathlib.Path(tempfile.mkdtemp(prefix='kit-k77-'))
             state, ws, workers, native = root / 'state', root / 'ws', [], None
             ws.mkdir()
@@ -2844,22 +2859,34 @@ def k77():
             def worker(recovering=()):
                 w = Worker(route, str(state), 'h', ['--option', 'start-timeout-ms=8000'])
                 workers.append(w)
-                w.send({**open_req(str(ws), native), 'recovering': list(recovering)})
+                w.send({**context_req(str(ws), native), 'recovering': list(recovering)})
                 seen = []
                 got = w.wait('opened', 20, seen)
                 return w, got, seen
 
-            def seen():
-                return [p.name for p in state.rglob('*') if p.is_file() and not p.name.startswith('adapter-')
-                        and 'In the gap' in p.read_text(errors='replace')]
+            def seen(words='In the gap'):
+                """What the harness keeps that has these words."""
+                return [(p.name, line) for p in sorted(state.rglob('*'))
+                        if p.is_file() and not p.name.startswith('adapter-')
+                        for line in p.read_text(errors='replace').splitlines() if words in line]
+
+            def told_first(text):
+                """The prompt with this text says what was before it, and who
+                the harness is where nothing else does."""
+                lines = [line for _, line in seen(text)]
+                assert lines, f'{route}, {case}: {text} is nowhere'
+                in_prompt = route in ('acp-qwen', 'acp-goose', 'acp-minimax')
+                return (any(SEED in line for line in lines), any(WHO in line for line in lines) or not in_prompt)
             try:
                 if case in ('used', 'lost'):
                     w, got, _ = worker()
                     native = got['native_session']
                     runs(w, 't0')
                     w.close()
-                native = gap(route, state, ws, native, 't1', 'In the gap')
-                assert not seen(), f'{route}, {case}: {seen()}'
+                dies = 'die-before-save=4' if case == 'given' else 'die-at-save=3'
+                native = gap(route, state, ws, native, 't1', 'In the gap', dies)
+                once = seen()
+                assert bool(once) == (case == 'given'), f'{route}, {case}: {once}'
                 records = list(state.glob(f'projects/*/{native}.jsonl'))
                 if case == 'recorded':  # it was given, and nothing came back of it
                     entry = {'type': 'user', 'uuid': 'u1', 'message': {'role': 'user', 'content': 'Got it'}}
@@ -2874,17 +2901,60 @@ def k77():
                     continue
                 assert got and got['native_session'] == native, f'{route}, {case}: {told}'
                 assert [(r['given'], r['outcome']) for r in got['recovered']] == [(['a-t1'], None)], f'{route}, {case}: {got}'
-                runs(w, 't2')
+                taken = case == 'used' or case == 'given' and dict(got['recovered'][0]['attempts']).get('a-t1') == 'incorporated'
+                runs(w, 't2', 'Second')
+                first = told_first('In the gap' if taken and case == 'given' else 'Hello' if case == 'used' else 'Second')
+                assert first == (True, True), f'{route}, {case}: not told what was before: {first}'
                 w.close()
                 w, got, told = worker()
                 assert got and not got['recovered'], f'{route}, {case}: told again: {told}'
-                runs(w, 't3')
-                assert not seen(), f'{route}, {case}: given again: {seen()}'
+                before = len(seen(SEED))
+                runs(w, 't3', 'Third')
+                assert len(seen(SEED)) == before, f'{route}, {case}: still told what was before'
+                assert len(seen()) == len(once), f'{route}, {case}: given again: {seen()}'
             finally:
                 for w in workers:
                     w.close()
                 subprocess.run(['pkill', '-f', str(root)], check=False)
                 shutil.rmtree(root, ignore_errors=True)
+
+
+def k79():
+    """A journal that is damaged is not a new one: the session is refused, with
+    the reason, and the file stays as it is."""
+    for route in ('claude-sdk', 'claude-console', 'codex', 'acp-qwen', 'acp-muse'):
+        root = pathlib.Path(tempfile.mkdtemp(prefix='kit-k79-'))
+        state, ws, workers = root / 'state', root / 'ws', []
+        ws.mkdir()
+
+        def opens(native=None):
+            w = Worker(route, str(state), 'h')
+            workers.append(w)
+            w.send(open_req(str(ws), native))
+            seen = []
+            return w, w.wait('opened', 20 if native is None else 5, seen), seen
+        try:
+            w, got, _ = opens()
+            native = got['native_session']
+            runs(w, 't1')
+            w.close()
+            journal = next(state.glob('adapter-*.json'))
+            whole = journal.read_bytes()
+            for damaged in (whole[:len(whole) // 2], b''):
+                journal.write_bytes(damaged)
+                w, got, told = opens(native)
+                assert not got and told[-1]['event'] == 'open_failed' and told[-1]['reason'].startswith('journal: '), f'{route}: {told}'
+                w.close()
+                assert journal.read_bytes() == damaged, f'{route}: the evidence was replaced'
+            journal.write_bytes(whole)
+            w, got, told = opens(native)
+            assert got and got['native_session'] == native, f'{route}: {told}'
+            runs(w, 't2')
+        finally:
+            for w in workers:
+                w.close()
+            subprocess.run(['pkill', '-f', str(root)], check=False)
+            shutil.rmtree(root, ignore_errors=True)
 
 
 def k78():
@@ -2895,12 +2965,13 @@ def k78():
         state, ws, workers = root / 'state', root / 'ws', []
         ws.mkdir()
         sleeper, native = root / 'sleeper', root / 'native'
-        sleeper.symlink_to('/usr/bin/sleep')
+        os.mkfifo(root / 'never')  # a shell that waits is one process everywhere; `sleep` may not run by another name
+        sleeper.write_text(f'read never < {root}/never\n')
         native.write_text(f"""#!/bin/sh
 if [ "$1" = level ]; then
-  for i in $(seq {wide}); do {sleeper} 600 & done
+  for i in $(seq {wide}); do sh {sleeper} & done
   [ "$2" -gt 1 ] && "$0" level $(($2 - 1)) &
-  exec {sleeper} 600
+  exec sh {sleeper}
 fi
 [ "$1" = {route} ] && "$0" level {deep} </dev/null >/dev/null 2>&1 &
 {FIXTURE} "$@"
@@ -2910,16 +2981,16 @@ fi
 
         def sleepers():
             lines = [p.read_bytes() for p in pathlib.Path('/proc').glob('[0-9]*/cmdline') if p.parent.exists()]
-            return sum(line.startswith(str(sleeper).encode()) for line in lines)
+            return sum(line == f'sh\0{sleeper}\0'.encode() for line in lines)
         try:
             a = Worker(route, str(state), 'h', ['--native', str(native)])
             workers.append(a)
             a.send(open_req(str(ws)))
             session = a.wait('opened', 30)['native_session']
             runs(a, 't1')
-            end = time.time() + 10
-            while sleepers() < (wide + 1) * deep:
-                assert time.time() < end, 'no tree'
+            end = time.time() + 60
+            while (there := sleepers()) < (wide + 1) * deep:
+                assert time.time() < end, f'{route}, {wide} wide, {deep} deep: only {there} processes of the tree started'
                 time.sleep(0.05)
             a.p.kill()
             a.p.wait()
@@ -3479,6 +3550,7 @@ def main():
                      ('K70 what may have been given is on the disk before it is given', k70),
                      ('K77 what may have been given is no proof of a native session', k77),
                      ('K78 nothing a dead worker left runs when the next one opens', k78),
+                     ('K79 a damaged journal is kept and refused', k79),
                      ("K72 Claude runs the owner's MCP servers and no other", k72),
                      ("K73 the owner's MCP servers go with Claude to another seat", k73),
                      ("K74 Claude loads the owner's plugins and not the seat's", k74),

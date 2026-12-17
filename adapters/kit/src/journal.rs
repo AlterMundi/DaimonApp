@@ -57,6 +57,13 @@ pub struct JTurn {
     pub stopped_early: Option<EarlyStop>,
 }
 
+impl JTurn {
+    fn taken(&self) -> bool {
+        let mut attempts = self.attempts.iter();
+        attempts.any(|a| a.ack == Some(SteerAck::Incorporated))
+    }
+}
+
 /// A text the native session wrote outside any turn (#1680), kept so that a
 /// core that missed it gets it at the next open.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -91,10 +98,6 @@ pub struct Journal {
     pub native: String,
     /// Workspace.
     pub workspace: String,
-    /// Continuity seed not yet written into the session.
-    pub seed_pending: Option<String>,
-    /// The standing identity was written into the session (prompt channel).
-    pub identity_sent: bool,
     /// Native transcript, where the harness keeps one.
     pub transcript: Option<String>,
     /// Turns, oldest first (bounded).
@@ -153,12 +156,12 @@ impl Journal {
         state_dir.join(format!("adapter-{}.json", safe(native)))
     }
 
-    /// Loads a journal, if any. One that cannot be read is not one that is
-    /// not there.
+    /// Loads a journal, if any. One that cannot be read, or not understood, is
+    /// not one that is not there: it is an error, and stays as it is.
     pub fn load(path: &Path) -> std::io::Result<Option<Self>> {
         match std::fs::read(path) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            body => Ok(serde_json::from_slice(&body?).ok()),
+            body => Ok(Some(serde_json::from_slice(&body?)?)),
         }
     }
 
@@ -183,16 +186,17 @@ impl Journal {
     /// The harness showed that it took a turn of this session. What may have
     /// been given to it shows nothing.
     pub fn taken(&self) -> bool {
-        let mut attempts = self.turns.iter().flat_map(|t| &t.attempts);
-        attempts.any(|a| a.ack == Some(SteerAck::Incorporated))
+        self.turns.iter().any(JTurn::taken)
     }
 
-    /// Adds a turn.
+    /// Adds a turn. The oldest goes, unless it is the only one that the
+    /// harness showed that it took.
     pub fn push(&mut self, t: JTurn) {
         self.turns.push(t);
-        if self.turns.len() > KEEP_TURNS {
-            let cut = self.turns.len() - KEEP_TURNS;
-            self.turns.drain(..cut);
+        while self.turns.len() > KEEP_TURNS {
+            let (first, rest) = (&self.turns[0], &self.turns[1..]);
+            let only = first.taken() && !rest.iter().any(JTurn::taken);
+            self.turns.remove(usize::from(only));
         }
     }
 

@@ -3,13 +3,13 @@
 //! in a file of its own.
 
 use std::fs::{File, Permissions};
-use std::os::unix::fs::{PermissionsExt as _, symlink};
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 use std::process::Command;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use daimon_conformance::{AdapterSpec, Ctx, HUMAN, descriptor, sibling_executable};
-use daimon_core::ids::{ConversationId, HumanId, Timestamp};
+use daimon_core::ids::{ConversationId, HarnessName, HumanId, Timestamp};
 use daimon_core::model::Author;
 
 /// A worker that has a tree below it once it gets a turn to hold: DEEP levels,
@@ -17,9 +17,9 @@ use daimon_core::model::Author;
 const WORKER: &str = r#"#!/bin/sh
 dir=$(dirname "$0")
 if [ "$1" = level ]; then
-  for i in $(seq "$2"); do "$dir/sleeper" 600 & done
+  for i in $(seq "$2"); do sh "$dir/sleeper" & done
   [ "$3" -gt 1 ] && "$0" level "$2" $(($3 - 1)) &
-  exec "$dir/sleeper" 600
+  exec sh "$dir/sleeper"
 fi
 while IFS= read -r line; do
   case $line in *fixture:hold*) "$0" level WIDE DEEP </dev/null >/dev/null 2>&1 & esac
@@ -29,11 +29,11 @@ done | ADAPTER "$@"
 
 /// How many of them run.
 fn sleepers(dir: &Path) -> usize {
-    let name = dir.join("sleeper").display().to_string();
+    let name = format!("sh\0{}\0", dir.join("sleeper").display());
     let processes = std::fs::read_dir("/proc").expect("proc").flatten();
     processes
         .filter_map(|p| std::fs::read_to_string(p.path().join("cmdline")).ok())
-        .filter(|line| line.starts_with(&name))
+        .filter(|line| *line == name)
         .count()
 }
 
@@ -76,7 +76,13 @@ fn a_tree_is_stopped_only_when_all_of_it_ended() {
             .replace("DEEP", &deep.to_string());
         std::fs::write(&program, text).expect("script");
         std::fs::set_permissions(&program, Permissions::from_mode(0o755)).expect("mode");
-        symlink("/usr/bin/sleep", dir.path().join("sleeper")).expect("link");
+        // A shell that waits is one process everywhere; `sleep` may not run by
+        // another name (where one program is all the tools).
+        let never = dir.path().join("never");
+        let made = Command::new("mkfifo").arg(&never).status();
+        assert!(made.is_ok_and(|s| s.success()));
+        let sleeper = format!("read never < {}\n", never.display());
+        std::fs::write(dir.path().join("sleeper"), sleeper).expect("sleeper");
         let spec = AdapterSpec {
             program,
             args: Vec::new(),
@@ -92,7 +98,16 @@ fn a_tree_is_stopped_only_when_all_of_it_ended() {
         })
         .expect("running");
         let all = (wide + 1) * deep;
-        while sleepers(dir.path()) < all {
+        let began = Instant::now();
+        loop {
+            let there = sleepers(dir.path());
+            if there >= all {
+                break;
+            }
+            assert!(
+                began.elapsed() < Duration::from_secs(60),
+                "{case}: only {there} of the tree started"
+            );
             x.idle(20).expect("idle");
         }
         let told = |x: &mut Ctx, what: &str| {
@@ -111,10 +126,42 @@ fn a_tree_is_stopped_only_when_all_of_it_ended() {
         let fresh = x.say("c1", "And this").expect("say");
         if free == 0 {
             x.idle(1_000).expect("idle");
-            held.truncate(held.len() - 2);
             assert_eq!(told(&mut x, "Stopped"), 0, "{case}: not seen to have ended");
-            assert_eq!(sleepers(dir.path()), all, "{case}: a partial end");
             assert_eq!(starts(&mut x), began, "{case}: replaced meanwhile");
+            // Nothing is resumed meanwhile, and the human can see why.
+            let refused = x.core().resume(Timestamp::now(), &c1);
+            let why = refused.expect_err("resumed too early").to_string();
+            assert!(why.contains("worker process "), "{case}: {why}");
+            let other = HarnessName::new("another");
+            let moved = x
+                .core()
+                .select_harness(Timestamp::now(), &c1, other, human(), None);
+            let why = moved.expect_err("moved too early").to_string();
+            assert!(why.contains("worker process "), "{case}: {why}");
+            let entry = x.core().resume_or_tell(Timestamp::now(), &c1);
+            entry.expect("told");
+            x.apply();
+            x.wait("told", Duration::from_secs(10), |o| {
+                let mut told = o.deliveries.iter();
+                told.any(|d| d.text.starts_with("Not stopped yet"))
+            })
+            .expect("told");
+            x.idle(500).expect("idle");
+            for what in [
+                "Not resumed: worker process ",
+                "Not stopped yet: worker process ",
+            ] {
+                assert_eq!(told(&mut x, what), 1, "{case}: {what}");
+            }
+            let all_of_them = x.obs().conversations;
+            let state = all_of_them.iter().find(|c| c.id == c1);
+            let state = state.and_then(|c| c.stop_state.clone());
+            assert_eq!(state.as_deref(), Some("stopping"), "{case}");
+            assert_eq!(x.exposures(&fresh), 0, "{case}: served beside it");
+        }
+        if free == 0 {
+            held.truncate(held.len() - 2);
+            assert_eq!(sleepers(dir.path()), all, "{case}: a partial end");
         }
         for _ in 0..500 {
             if told(&mut x, "Stopped") > 0 {
