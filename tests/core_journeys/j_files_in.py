@@ -144,7 +144,7 @@ def picture():
         wait('the next answer', lambda: x.texts('And this?'))
         assert x.originals()[1]['attachments'][0]['name'] == 'plan.png', x.originals()
         assert x.bot.downloads == ['p1', 'd1'], x.bot.downloads
-        assert not list((x.root / 'entry' / 'media').iterdir()), 'a receipt is left'
+        wait('no receipt left', lambda: not list((x.root / 'entry' / 'media').iterdir()))
         log = x.relay_log.read_text()
         assert 'downloadFile' in log and 'TEST' not in log and 'p1' not in log, log
 
