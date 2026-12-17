@@ -2050,7 +2050,7 @@ def k48():
     done when that turn is over, or the process is."""
     def waiting(a, how):
         a.open()
-        a.run('t1', f'Again [fixture:background=200,wake_slow=6000,wake_stop={how},wake_text=TOO_LATE]')
+        a.run('t1', f'Again [fixture:background=200,wake_slow=20000,wake_stop={how},wake_text=TOO_LATE]')
         time.sleep(0.5)
         a.submit('t2', 'Never mind')
         time.sleep(0.3)
