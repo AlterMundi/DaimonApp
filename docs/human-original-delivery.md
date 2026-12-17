@@ -67,12 +67,16 @@ A Claude console cannot always confirm a paste. One that failed before Enter was
 not submitted: an original is retained, and a correction is delivered after the
 turn. After Enter only the native transcript tells. The turn goes on and watches
 it: an original or a correction that appears is accepted and answered as any
-other. A correction that does not appear within 15 s of Claude's last answer is
-uncertain by itself. The turn completes with its answers, the session stays
-free, and the human is told once, with the text, because nothing sends it again.
-A Stop received meanwhile decides instead, and such a correction stays
-uncertain. Once Claude finished, the turn pastes no new correction: Gateway
-delivers it as the next turn. A worker that dies in a turn with corrections
+other. Steering stays open. A correction that does not appear within 15 s of
+the later of Claude's last answer and the last write is uncertain by itself.
+The turn completes with its answers, the session stays free, and the human is
+told once, with the text, because nothing sends it again. A Stop received
+meanwhile decides instead, and such a correction stays uncertain. If Claude
+answers it after the turn closed, the console forwarder never posts a marked
+reply block as topic text: it offers the block as that correction's reply
+(`steer=`), which Gateway publishes once by the correction's route or leaves
+unresolved when it cannot establish the owner, and posts only the text after
+it. A worker that dies in a turn with corrections
 leaves them unresolved; the terminated-writer proof below still frees the
 session.
 

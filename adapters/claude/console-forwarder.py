@@ -652,6 +652,30 @@ def wait_posting_first_words(seconds, state, chat, thread, gateway, config, step
 TURN_ROWS = "turn-rows"
 
 
+MARKED_OPEN = re.compile(r"\[Gateway reply ([^\]\n]+)\]\n")
+MARKER = re.compile(r"^\[Gateway (end )?reply [^\]\n]+\]", re.M)
+
+
+def marked_split(text):
+    """([(steer, reply)], rest): the closed marked replies `text` opens with,
+    and what follows them for the topic. A marked reply belongs to its
+    correction, never to the topic; rest is None when a marker still stands
+    in it, because then whose text it is cannot be told."""
+    blocks = []
+    while opening := MARKED_OPEN.match(text):
+        closing = f"[Gateway end reply {opening.group(1)}]"
+        lines = text[opening.end():].splitlines(keepends=True)
+        end = next((index for index, line in enumerate(lines) if line.strip() == closing), None)
+        if end is None:
+            break
+        blocks.append((opening.group(1), "".join(lines[:end]).strip()))
+        text = "".join(lines[end + 1:]).strip()
+    if MARKER.search(text):
+        return blocks, None
+    visible = re.sub(r"<daimon-result>.*?</daimon-result>", "", text, flags=re.S).strip()
+    return blocks, text if visible else ""
+
+
 def forward_floor(state):
     try:
         return int((Path(state) / "forward-from").read_text())
@@ -730,6 +754,23 @@ def step(state, chat, thread, gateway, config, pool_file, cursor, path, send=pos
                 return True
             elif verdict is None and owned:
                 text = None  # A closed turn's answer, delivered by the turn.
+        if text:
+            # On every path a marked block goes only as its correction's reply,
+            # by Gateway's per-correction delivery (deduplicated by the steer).
+            blocks, text = marked_split(text)
+            for sid, answer in blocks:
+                got = receipt(send(gateway, config, chat, thread, row["uuid"], answer,
+                                   f"steer={sid},session={path.stem}")) if answer else "empty"
+                if got == "running":
+                    # The turn's worker can still deliver it: look again later.
+                    cursor.update(offset=start, pending=None, done=0)
+                    save_state(cursor_file, cursor)
+                    return True
+                if got is None:
+                    cursor.update(offset=start, pending=row["uuid"], done=0)
+                    save_state(cursor_file, cursor)
+                    return False
+                # "none": Gateway cannot establish its owner. It stays unresolved.
         notice = False
         if text is None and not owned and not running:
             # A goal continuation the human-waiting guard ended outside a Gateway turn.

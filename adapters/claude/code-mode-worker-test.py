@@ -4311,6 +4311,14 @@ def paste(packet):
     if len(pasted) > 2:  # A later correction: Enter pressed, nothing shows it.
         console.paste_reached_enter = True
         return False
+    if mode == "goal chain" and not first:
+        # A goal set earlier goes on after the answer (unmet goal Stop chain).
+        answer("First answer.")
+        append(dict(type="user", isMeta=True, message={"content": "Stop hook feedback: go on"}))
+        append(dict(type="attachment", attachment={"type": "goal_status", "met": False, "condition": "Earlier goal"}))
+        append(dict(type="system", subtype="stop_hook_summary", preventedContinuation=False))
+        console.paste_reached_enter = True
+        return False
     if first and mode.startswith("original"):
         console.paste_reached_enter = True
         if mode == "original late":
@@ -4339,7 +4347,7 @@ written = [text for text in pasted if text != "Escape"]
 assert len(set(written)) == len(written), "a paste was repeated"
 """
 
-    def turn(self, mode, later=()):
+    def turn(self, mode, later=(), after=None):
         """(correction, frames after the decision, interim replies) of one turn.
         `later` holds (seconds after the correction, frame) to send then;
         self.closed is the time from the last of them to the outcome."""
@@ -4368,6 +4376,8 @@ assert len(set(written)) == len(written), "a paste was repeated"
                 finally:
                     if child.poll() is None:
                         child.kill()
+            if after:
+                after(Path(root), native, steer)
             interim = Path(root) / "interim-replies"
             texts = interim.read_text() if interim.exists() else ""
         return steer, frames, texts
@@ -4406,6 +4416,43 @@ assert len(set(written)) == len(written), "a paste was repeated"
         self.assertEqual([frame["type"] for frame in frames], ["outcome"])
         self.assertEqual((frames[0]["outcome"]["phase"], frames[0]["outcome"]["reason"]),
                          ("uncertain", "console_native_acceptance_unconfirmed"))
+
+    def continued_reply(self, mode):
+        """What the forwarder offers when Claude answers the correction after
+        its turn closed: (correction replies, topic texts)."""
+        spec = importlib.util.spec_from_file_location("forwarder", CONSOLE.with_name("console-forwarder.py"))
+        forwarder = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(forwarder)
+        offered = {"replies": [], "topic": []}
+
+        def gateway(gw, config, chat, thread, source, text, meta=""):
+            offered["replies" if "steer=" in meta else "topic"].append((meta.split(",")[0], text))
+            return True, {"receipt": "none" if "steer=" in meta else "new"}
+
+        def after(state, native, steer):
+            transcript = state / "transcript.jsonl"
+            cursor = forwarder.load_state(state / "forwarder-cursor", transcript)
+            last = json.loads(transcript.read_text().splitlines()[-1])["uuid"]
+            rows = [dict(type="user", message={"content": f"[Gateway original {steer}]\nFixture correction"}),
+                    dict(type="assistant", message={"stop_reason": "end_turn", "content": [{"type": "text", "text":
+                         f"[Gateway reply {steer}]\nFor the caller.\n[Gateway end reply {steer}]\n\nFor you."}]})]
+            with transcript.open("a") as out:
+                for row in rows:
+                    row.update(sessionId=native, isSidechain=False, uuid=str(uuid4()), parentUuid=last)
+                    last = row["uuid"]
+                    out.write(json.dumps(row) + "\n")
+            offered["step"] = forwarder.step(state, "100", "7", "gw", "cfg", None, cursor, transcript, send=gateway)
+
+        steer, frames, _ = self.turn(mode, after=after)
+        self.assertEqual(frames[-1]["outcome"]["phase"], "completed")
+        return steer, offered
+
+    def test_a_reply_after_either_exit_keeps_its_audience(self):
+        for mode in ("goal chain", "never"):  # The goal's Stop chain, or the window's end.
+            steer, offered = self.continued_reply(mode)
+            self.assertEqual(offered["replies"], [(f"steer={steer}", "For the caller.")], mode)
+            self.assertNotIn("For the caller.", "".join(text for _, text in offered["topic"]), mode)
+            self.assertIn("For you.", [text for _, text in offered["topic"]], mode)
 
     def test_a_stop_decides_the_exit_while_a_correction_is_unconfirmed(self):
         # The Stop comes just before the bound for the correction's arrival.

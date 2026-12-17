@@ -309,6 +309,73 @@ class Forwarder(unittest.TestCase):
 
 
 
+class Receipts(Gateway):
+    """Fake owner control with receipts: a correction's reply (steer=) gets
+    `steer`, or the next of `plan`; topic text is published."""
+
+    def __init__(self, steer="new", plan=()):
+        super().__init__(plan)
+        self.steer, self.replies = steer, []
+
+    def __call__(self, gateway, config, chat, thread, source, text, meta=""):
+        if "steer=" not in meta:
+            return super().__call__(gateway, config, chat, thread, source, text, meta), {"receipt": "new"}
+        self.replies.append((meta, text))
+        outcome = self.plan.pop(0) if self.plan else self.steer
+        return (False, {}) if outcome == "lost_ack" else (True, {"receipt": outcome})
+
+
+class MarkedReplies(Forwarder):
+    """A marked reply block is never topic text, on any path: only its
+    correction's own delivery publishes it, and only the rest is the topic's."""
+    block = "[Gateway reply {sid}]\nFor the caller.\n[Gateway end reply {sid}]"
+
+    def offered(self, text, gateway):
+        sid = str(uuid.uuid4())
+        row = reply(text.format(sid=sid))
+        self.append(row)
+        return sid, row, self.step(gateway)
+
+    def test_a_marked_only_reply_whose_owner_gateway_cannot_establish_stays_unresolved(self):
+        gateway = Receipts(steer="none")
+        sid, _, done = self.offered(self.block, gateway)
+        self.assertTrue(done)
+        self.assertEqual(gateway.replies, [(f"steer={sid},session=native", "For the caller.")])
+        self.assertEqual(gateway.published, {})
+
+    def test_only_the_human_rest_of_a_mixed_reply_is_topic_text(self):
+        gateway = Receipts()
+        sid, row, done = self.offered(self.block + "\n\nFor you.", gateway)
+        self.assertTrue(done)
+        self.assertEqual(gateway.replies, [(f"steer={sid},session=native", "For the caller.")])
+        self.assertEqual(gateway.published, {row["uuid"]: "For you."})
+
+    def test_text_with_a_marker_left_in_it_is_not_topic_text(self):
+        gateway = Receipts()
+        _, _, done = self.offered("Hello.\n" + self.block, gateway)
+        self.assertTrue(done)
+        self.assertEqual((gateway.replies, gateway.published), ([], {}))
+
+    def test_a_reply_its_turn_can_still_deliver_waits(self):
+        gateway = Receipts(steer="running")
+        _, _, done = self.offered(self.block + "\n\nFor you.", gateway)
+        self.assertTrue(done)
+        self.assertEqual((gateway.published, self.saved()["offset"]), ({}, 0))
+
+    def test_a_restarted_forwarder_offers_the_block_again_and_publishes_the_rest_once(self):
+        gateway = Receipts(plan=["lost_ack"])
+        sid, row, done = self.offered(self.block + "\n\nFor you.", gateway)
+        self.assertFalse(done)
+        self.assertEqual(gateway.published, {})
+        self.cursor = forwarder.load_state(self.state / "forwarder-cursor", self.transcript)
+        gateway.steer = "same"
+        self.assertTrue(self.step(gateway))
+        self.assertEqual([text for _, text in gateway.replies], ["For the caller."] * 2)
+        self.assertEqual(gateway.published, {row["uuid"]: "For you."})
+        self.assertTrue(self.step(gateway))
+        self.assertEqual(len(gateway.replies), 2)
+
+
 class FirstWords(unittest.TestCase):
     """The first words of a turn a paired human opened (#1687): found in the
     transcript, posted once, and done only with Gateway's receipt."""
