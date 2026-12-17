@@ -112,7 +112,6 @@ written right after the topic is created and before any human message
 | A Telegram update without `x_control` (a caption "/resume", any command-looking text) | An ordinary message. State changes only on an operation the old engine recognized; there is no fallback parse (switch-on requires a Gateway with this PR) |
 | Instruction routed by a human from another surface (DaimonApp, another topic) | Cancelled by the old engine before it is journaled (`routing::dispatch`), in both modes; the entry refuses one that still arrives. The new engine has no path to answer at that origin, and answering anywhere else is the wrong destination |
 | Session request of an old-engine conversation (`obligation`, `from`) | With a door (below) it does not come through the journal. Without one, coordination off: refused by the old engine before admission (the tool's answer says so); one that still arrives gets a refusal event. On: an original attributed to that conversation, answered internally |
-| Consultation return (`consultation`) | On: closes the consultation once, keeping the consulted side's answer as authored (`answer`, #1575) when the old engine supplies it, none otherwise. Off: refused |
 
 ## Cross-engine coordination is a switch
 
@@ -122,16 +121,15 @@ written right after the topic is created and before any human message
 - the old engine refuses a `session_request` to a topic another engine owns
   and that has no local door before admitting it, with the reason in the tool's answer; and cancels a
   routed instruction to such a topic before it is journaled;
-- the entry keeps no reachable copy of old-engine conversations, so the
-  core refuses #Rewrite's `consult` before it opens (the harness sees the
-  refusal); `remote` is ignored;
 - a consultation that still reaches the old engine is answered with a
   refusal event, never handed to a turn (checked before the ownership check
   and the direct admission; the retained row goes `retained` → `answered`
   in one write), also while a Stop holds the topic's other returns (#1580).
   It holds none of the conversation's later returns.
 
-On, the exchange both ways below is live. SabioAstra's item 5 of the #1582
+On, #Rewrite takes the requests that arrive in the journal. In both modes the
+core refuses #Rewrite's own `consult` before it opens (the harness sees the
+refusal): what it needs to ask another conversation is #1728. SabioAstra's item 5 of the #1582
 review must be done before it is switched on in production:
 
 - **done:** the durable obligation → instruction → turn link in the old
@@ -190,7 +188,7 @@ human's messages.
 
 Limits: a request the sender's Stop withdraws after the door took it still
 runs in #Rewrite, and its result is suppressed; goals are refused through the
-door; #Rewrite's consultations of the old side still need `cross_engine`. The
+door; #Rewrite asks no other conversation yet (#1728). The
 door goes away when both conversations live in the new core.
 
 ## The owner's standing identity (#1605)
@@ -524,14 +522,16 @@ items wait (order kept).
   the obligation and journals the instruction (existing M4 code). The entry
   emits one ledger event per logical answer, classified by the shared rule;
   the old engine delivers it to the requester (existing code).
-- **New asks old** (#Rewrite consults the Integradora): the old-engine
-  conversations #Rewrite may consult are listed in `remote`; the entry keeps
-  a retired copy of each in its core, so the core's `consult` controller op
-  accepts them. Each open consultation becomes an obligation
-  (`consult:<key>:<consultation>`, author `{"kind": "consultation"}`) and one
-  journal item for the old engine with dedup `obligation:<id>`.
-  **Old-engine addition (this PR, ~90 lines):** the old engine already
-  retains such an item and hands it to a turn of the target conversation; the
+- **Results of earlier requests.** A request #Rewrite made through the old
+  engine before it moved is answered by an event whose requester is
+  #Rewrite. The entry receives it once, as an original by `session_result from
+  <key>`.
+- **New asks another** is not offered. The entry had a half of it, never
+  switched on, which #1721 removed; the door that does it for every harness
+  and every moved topic is #1728, needed before a topic that asks others is
+  moved. The old engine's half is still there:
+  **Old-engine addition (#1582, ~90 lines):** the old engine already
+  retains an item with dedup `obligation:<id>` and hands it to a turn of the target conversation; the
   turn's prompt names the obligation, and once that turn has ended its
   final answer (or "ended without an answer") is emitted as one ledger event
   (`answer_flag_obligations` in `src/app/telegram_ingress.rs`). The row is
@@ -552,7 +552,7 @@ items wait (order kept).
   ledger event), so it needs no link. A return submitted but never recorded
   as a turn stays unanswered until the consultation's deadline: no loss, no
   duplicate. The entry
-  delivers the event: the consultation closes once and its return is a turn
+  delivers the event: its return is a turn
   of #Rewrite; the receipt is the return original. A redelivery after a lost
   receipt finds the same return. A stop withdraws the obligation first; a
   later answer is receipted `suppressed:request withdrawn` and never read,
@@ -563,8 +563,8 @@ items wait (order kept).
 `tests/core_journeys/j_rewrite_entry.py` (CI, with the release build of the
 old engine): the door (rows D1-D6: once across retries and each side down,
 forgeries, Stop and the human first, a private request, a Stop still in the
-journal), the exchange both ways with counts, a lost ledger receipt, a
-later turn that quotes the consultation never being its answer (row 2b), a lost
+journal), the exchange with counts, a lost ledger receipt, a
+later turn that quotes a request never being its answer (row 2b), a lost
 journal ack across a restart (same native session, seed given once, next
 message a literal human original), Stop/Resume with a return pending.
 Results in the receipt `rewrite-entry-20261213.md`.

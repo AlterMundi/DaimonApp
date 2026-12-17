@@ -13,9 +13,7 @@
 //!   relay that holds the token;
 //! - takes session requests from old-engine conversations at a local door
 //!   (or, with `cross_engine`, from the journal), executes them and returns
-//!   their results as ledger events, and sends its own consultations of
-//!   old-engine conversations as ledger obligations (the old engine answers
-//!   them as events);
+//!   their results as ledger events; it asks no other conversation yet;
 //! - refuses to start unless the flag names it the owner: one writer.
 //!
 //! There is no handover, no way back and no direct ingress: moving a
@@ -54,9 +52,6 @@ use serde_json::json;
 
 /// The owner name of the conversation this entry serves.
 pub(crate) const LOCAL: &str = "daimon-entry";
-/// The owner name of the copies of old-engine conversations it may consult:
-/// retired here at once, never served.
-pub(crate) const REMOTE: &str = "old-engine";
 
 /// The entry's configuration.
 #[derive(Debug, Clone, Deserialize)]
@@ -68,9 +63,6 @@ pub(crate) struct Config {
     pub adapter: AdapterFile,
     /// The conversation this entry serves.
     pub conversation: Home,
-    /// Old-engine conversations it may consult (`CHAT:THREAD` and a name).
-    #[serde(default)]
-    pub remote: Vec<Remote>,
     /// The engine flag store shared with the old engine.
     pub flag_store: PathBuf,
     /// The loopback Bot API relay base (`http://127.0.0.1:PORT/bot`).
@@ -106,10 +98,8 @@ pub(crate) struct Config {
     /// answered with that.
     #[serde(default)]
     pub voice: Option<media::Voice>,
-    /// Requests across engines (the obligation ledger both ways). Off (the
-    /// default, the isolated start): consultations of old-engine
-    /// conversations are refused before they open and session requests from
-    /// them are refused with a visible answer; `remote` is ignored.
+    /// Whether a session request that an old-engine conversation left in the
+    /// journal runs here. Off (the default): it is refused.
     #[serde(default)]
     pub cross_engine: bool,
     /// The local door (#1694): the owner-only socket where the old engine
@@ -170,8 +160,9 @@ pub(crate) struct AdapterFile {
 pub(crate) struct Home {
     /// `CHAT:THREAD`, the key the flag and the old engine use.
     pub id: String,
-    /// Its title, given to the conversations it asks.
-    pub name: String,
+    /// Its title, for the conversations it will ask (#1728). Not read yet.
+    #[expect(dead_code)]
+    name: String,
     /// The harness name the adapter serves.
     pub harness: String,
     /// The continuity seed of its first native session (read once, when the
@@ -186,14 +177,6 @@ impl Home {
         let (c, t) = self.id.split_once(':')?;
         Some((c.parse().ok()?, t.parse().ok()?))
     }
-}
-
-/// An old-engine conversation this one may consult.
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct Remote {
-    /// `CHAT:THREAD`.
-    pub id: String,
 }
 
 /// Core tunables (milliseconds).
@@ -354,64 +337,26 @@ fn core_config(config: &Config) -> CoreConfig {
     }
 }
 
-/// Creates the served conversation (seeded, once) and the retired copies of
-/// the old-engine conversations it may consult.
+/// The served conversation, created once with its seed.
 fn prepare(core: &mut Core, config: &Config, seed: Option<String>) -> Result<(), CoreError> {
-    let now = Timestamp::now();
-    let embodiment = Embodiment {
-        being: config.being.clone(),
-        embodiment: config.embodiment.clone(),
-    };
-    let home = ConversationId::new(&config.conversation.id);
     let workspace = config.dir.join("workspace");
     let _ = std::fs::create_dir_all(&workspace);
     bind_home(
         core,
         config,
         seed,
-        now,
+        Timestamp::now(),
         NewConversation {
-            id: home.clone(),
+            id: ConversationId::new(&config.conversation.id),
             owner: LOCAL.into(),
             participants: vec![HumanId::new(&config.human)],
             workspace: workspace.display().to_string(),
-            embodiment: embodiment.clone(),
+            embodiment: Embodiment {
+                being: config.being.clone(),
+                embodiment: config.embodiment.clone(),
+            },
             arbiter: false,
         },
-    )?;
-    let remote: &[Remote] = if config.cross_engine {
-        &config.remote
-    } else {
-        &[]
-    };
-    for r in remote {
-        let id = ConversationId::new(&r.id);
-        match core.create_conversation(
-            now,
-            NewConversation {
-                id: id.clone(),
-                owner: REMOTE.into(),
-                participants: vec![HumanId::new(&config.human)],
-                workspace: workspace.display().to_string(),
-                embodiment: embodiment.clone(),
-                arbiter: false,
-            },
-        ) {
-            Ok(()) | Err(CoreError::ConversationExists(_)) => {}
-            Err(e) => return Err(e),
-        }
-        let dormant = core
-            .holds_of(&id)
-            .iter()
-            .any(|h| h.owner == daimon_core::engine::DORMANT_HOLD);
-        if !dormant {
-            core.retire_conversation(now, &id, REMOTE)?;
-        }
-    }
-    core.set_reachable(
-        now,
-        &home,
-        remote.iter().map(|r| ConversationId::new(&r.id)).collect(),
     )
 }
 

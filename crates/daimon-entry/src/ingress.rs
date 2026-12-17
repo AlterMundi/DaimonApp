@@ -13,7 +13,7 @@ use std::time::Duration;
 use daimon_core::CoreError;
 use daimon_core::engine::Incoming;
 use daimon_core::host::HostHandle;
-use daimon_core::ids::{ConsultationId, ConversationId, HumanId};
+use daimon_core::ids::{ConversationId, HumanId};
 use daimon_core::model::{Audience, Author, InputKind, ReturnAddress, Surface};
 use daimon_engine_flag::{
     ConversationKey, Engine, EntryPoint, FlagError, FlagStore, IngressKind, JournalEntry,
@@ -47,10 +47,6 @@ pub(crate) enum Item {
         /// The obligation.
         obligation: String,
     },
-    /// A consultation's return carried from the old engine: its id, the
-    /// return text and the consulted side's answer as authored, when the
-    /// old engine supplied it.
-    ConsultationReturn(String, String, Option<String>),
     /// Nothing to do (logged with its reason).
     Refused(String),
 }
@@ -220,10 +216,6 @@ fn apply(handle: &HostHandle, config: &Config, flag: &Flag, e: &JournalEntry, wh
                 .map(|_| ())
             })
         }
-        Item::ConsultationReturn(cid, text, answer) => call(handle, move |core, now| {
-            core.receive_consultation_return(now, &ConsultationId::new(cid), text, answer)
-                .map(|_| ())
-        }),
         Item::Refused(why) => {
             eprintln!("daimon-entry: journal item {} refused: {why}", e.seq);
             return true;
@@ -350,12 +342,6 @@ pub(crate) fn item(config: &Config, e: &JournalEntry) -> Item {
 /// A return or routed instruction for the conversation.
 fn returned(config: &Config, p: &Value) -> Item {
     let text = p["text"].as_str().unwrap_or_default();
-    if let Some(cid) = p["consultation"].as_str() {
-        if !config.cross_engine {
-            return Item::Refused("a consultation return while coordination is off".into());
-        }
-        return Item::ConsultationReturn(cid.into(), text.into(), authored(p));
-    }
     if text.trim().is_empty() {
         return Item::Refused("a return with no text".into());
     }
@@ -394,12 +380,6 @@ fn returned(config: &Config, p: &Value) -> Item {
             "a routed instruction {dedup}: no answer path to its origin"
         )),
     }
-}
-
-/// The consulted side's answer as authored (#1575), when the payload carries
-/// one; `None` otherwise (never derived from the return text).
-pub(crate) fn authored(p: &Value) -> Option<String> {
-    p["answer"].as_str().map(str::to_string)
 }
 
 /// Whether an update is a person's picture or sound of an album.
@@ -892,26 +872,5 @@ mod tests {
         assert!(!settled(1, None));
         assert!(settled(1, Some(Ok(()))));
         assert!(settled(1, Some(Err(CoreError::Rejected("no".into())))));
-    }
-
-    /// #1575: the consulted side's answer as authored travels when the old
-    /// engine supplies it, and is never derived from the return text.
-    #[test]
-    fn the_authored_answer_is_carried_only_when_supplied() {
-        assert_eq!(
-            authored(&json!({"text": "rendered", "answer": "as written"})).as_deref(),
-            Some("as written")
-        );
-        assert_eq!(authored(&json!({"text": "rendered"})), None);
-        let mut c = config();
-        c.cross_engine = true;
-        let p = json!({"consultation": "k1", "text": "rendered", "answer": "as written"});
-        assert_eq!(
-            item(
-                &c,
-                &entry(EntryPoint::SessionRequest, IngressKind::Return, p)
-            ),
-            Item::ConsultationReturn("k1".into(), "rendered".into(), Some("as written".into()))
-        );
     }
 }

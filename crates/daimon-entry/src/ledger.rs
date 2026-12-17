@@ -6,25 +6,22 @@
 //!   harness gives it (all its parts) is one event under a stable id, with
 //!   the disposition of the rule both engines share; the old engine
 //!   delivers it to the requester.
-//! - **Requester.** A consultation this conversation opens to an old-engine
-//!   conversation becomes an obligation (requester: this conversation,
-//!   executor: the old one, id `consult:<conversation>:<consultation>`) and
-//!   one journal item for the old engine, which answers it with an event.
-//!   The event closes the consultation here once; a redelivery finds the
-//!   same return. A stop withdraws the requests first: a later answer is
-//!   suppressed.
+//! - **Requester.** The answer to a request this conversation made through
+//!   the old engine arrives as an event and is received here once; a
+//!   redelivery finds the same return. A stop withdraws the requests first:
+//!   a later answer is suppressed. This entry asks no other conversation yet
+//!   (docs/core-rewrite-entry.md, "Requests across engines").
 
 use std::sync::{Arc, OnceLock};
 
 use daimon_core::engine::Incoming;
 use daimon_core::host::HostHandle;
-use daimon_core::ids::{ConsultationId, ConversationId};
-use daimon_core::model::{Audience, Author, ConsultationState, InputKind, ReturnAddress, Surface};
+use daimon_core::ids::ConversationId;
+use daimon_core::model::{Audience, Author, InputKind, ReturnAddress, Surface};
 use daimon_core::observe::{LogicalAnswer, Observation};
 use daimon_core::{Core, CoreError};
 use daimon_engine_flag::{
-    ConversationKey, Engine, EntryPoint, EventKind, FlagError, IngressKind, Obligation,
-    ObligationEvent,
+    ConversationKey, Engine, EventKind, FlagError, Obligation, ObligationEvent,
 };
 use serde_json::{Value, json};
 
@@ -54,18 +51,13 @@ pub(crate) fn withdraw_requested_by(conv: &str) -> Result<(), CoreError> {
 
 /// One pass of the ledger's work. The whole history is read only once the
 /// core's outbox went on from `read`, where the last pass that wrote all it
-/// had to left it. Without cross-engine coordination
-/// (`cross_engine: false`, the isolated start) nothing is forwarded: this
-/// conversation's consultations of old-engine conversations are refused by
-/// the core before they open (no reachable copy), and requests from them are
-/// refused at ingress (`refuse_request`).
+/// had to left it.
 pub(crate) fn pass(handle: &HostHandle, config: &Config, flag: &Flag, read: &mut Option<u64>) {
     let after = *read;
-    if let Some((at, view)) = call(handle, move |core, _| news(core, after)).flatten() {
-        let emitted = emit_answers(&view, flag);
-        if (!config.cross_engine || forward(&view, config, flag)) && emitted {
-            *read = Some(at);
-        }
+    if let Some((at, view)) = call(handle, move |core, _| news(core, after)).flatten()
+        && emit_answers(&view, flag)
+    {
+        *read = Some(at);
     }
     deliver(handle, config, flag);
 }
@@ -74,19 +66,6 @@ pub(crate) fn pass(handle: &HostHandle, config: &Config, flag: &Flag, read: &mut
 fn news(core: &Core, after: Option<u64>) -> Option<(u64, Observation)> {
     let (_, at) = core.store().outbox_bounds().ok()?;
     (after != Some(at)).then(|| (at, core.observe()))
-}
-
-/// Whether a write needs no other try. Another content under the same id
-/// stays another.
-fn written<T>(what: &str, r: Option<Result<T, FlagError>>) -> bool {
-    match r {
-        Some(Ok(_)) => true,
-        Some(Err(e)) => {
-            eprintln!("daimon-entry: {what} not written: {e}");
-            matches!(e, FlagError::ObligationConflict(_))
-        }
-        None => false,
-    }
 }
 
 /// The text a requester receives when this conversation does not take
@@ -220,7 +199,15 @@ fn emit_answers(view: &Observation, flag: &Flag) -> bool {
                 s.register_obligation(&o, now())?;
                 s.emit(obligation, &event, kind, &body, Engine::New, now())
             });
-            all &= written(&format!("event {event}"), r);
+            all &= match r {
+                Some(Ok(_)) => true,
+                Some(Err(e)) => {
+                    eprintln!("daimon-entry: event {event} not emitted: {e}");
+                    // Another content under the same id stays another.
+                    matches!(e, FlagError::ObligationConflict(_))
+                }
+                None => false,
+            };
         }
     }
     all
@@ -276,121 +263,42 @@ fn apply_event(handle: &HostHandle, flag: &Flag, e: &ObligationEvent) -> Applied
         None => return Applied::Pending("engine flag store poisoned".into()),
     };
     let text = e.body["text"].as_str().unwrap_or_default().to_string();
-    // The consulted side's answer as authored (#1575), when the old engine
-    // supplied it; never derived from the return text.
-    let answer = crate::ingress::authored(&e.body);
-    let r = if let Some(cid) = e.obligation.author["consultation"].as_str() {
-        let cid = ConsultationId::new(cid);
-        call(handle, move |core, now| {
-            let state = core
-                .observe()
-                .consultations
-                .into_iter()
-                .find(|c| c.id == cid)
-                .map(|c| c.state);
-            match state {
-                // Applied by an earlier delivery whose receipt was lost.
-                Some(ConsultationState::Returned { original }) => Ok(original.0),
-                _ if withdrawn => Ok("suppressed:request withdrawn".into()),
-                Some(ConsultationState::Expired { .. }) => {
-                    Ok("suppressed:consultation expired".into())
-                }
-                Some(ConsultationState::Open) => core
-                    .receive_consultation_return(now, &cid, text, answer)
-                    .map(|o| o.map_or_else(|| "suppressed:consultation closed".into(), |o| o.0)),
-                None => Ok("suppressed:unknown consultation".into()),
-            }
-        })
-    } else {
-        // Another conversation's result for a request this one made through
-        // the old engine before it moved: a return original, once.
-        let dedup = Some(format!("event:{}", e.event_id));
-        let incoming = Incoming {
-            conversation: ConversationId::new(e.obligation.requester.as_str()),
-            author: Author::Module {
-                name: format!("session_result from {}", e.obligation.executor),
-            },
+    let dedup = Some(format!("event:{}", e.event_id));
+    let requester = e.obligation.requester.as_str();
+    let incoming = Incoming {
+        conversation: ConversationId::new(requester),
+        author: Author::Module {
+            name: format!("session_result from {}", e.obligation.executor),
+        },
+        surface: Surface::Internal,
+        kind: InputKind::Text,
+        text,
+        attachments: Vec::new(),
+        return_address: ReturnAddress {
             surface: Surface::Internal,
-            kind: InputKind::Text,
-            text,
-            attachments: Vec::new(),
-            return_address: ReturnAddress {
-                surface: Surface::Internal,
-                conversation: e.obligation.requester.as_str().into(),
-                message: None,
-            },
-            audience: Audience::Everyone,
-            dedup: dedup.clone(),
-            envelope: None,
-        };
-        call(handle, move |core, now| {
-            if let Some(o) = core
-                .observe()
-                .originals
-                .into_iter()
-                .find(|o| o.dedup == dedup)
-            {
-                return Ok(o.id.0);
-            }
-            if withdrawn {
-                return Ok("suppressed:request withdrawn".into());
-            }
-            core.receive(now, incoming).map(|r| r.original.0)
-        })
+            conversation: requester.into(),
+            message: None,
+        },
+        audience: Audience::Everyone,
+        dedup: dedup.clone(),
+        envelope: None,
     };
+    let r = call(handle, move |core, now| {
+        // Received by an earlier delivery whose receipt was lost.
+        let originals = core.observe().originals;
+        if let Some(o) = originals.into_iter().find(|o| o.dedup == dedup) {
+            return Ok(o.id.0);
+        }
+        if withdrawn {
+            return Ok("suppressed:request withdrawn".into());
+        }
+        core.receive(now, incoming).map(|r| r.original.0)
+    });
     match r {
         Some(Ok(receipt)) => Applied::Receipt(receipt),
         Some(Err(err)) => Applied::Pending(err.to_string()),
         None => Applied::Pending("host gone".into()),
     }
-}
-
-/// Requester: this conversation's open consultations of old-engine
-/// conversations, each an obligation and one journal item for the old
-/// engine (both idempotent by their ids). False when one is still to be
-/// written.
-fn forward(view: &Observation, config: &Config, flag: &Flag) -> bool {
-    let home = &config.conversation.id;
-    let remote = |to: &ConversationId| config.remote.iter().any(|r| r.id == to.as_str());
-    let mut all = true;
-    for c in &view.consultations {
-        if c.from.as_str() != home || c.state != ConsultationState::Open || !remote(&c.to) {
-            continue;
-        }
-        let cid = c.id.as_str();
-        let id = format!("consult:{home}:{cid}");
-        let o = Obligation {
-            id: id.clone(),
-            requester: ConversationKey::new(home),
-            executor: ConversationKey::new(c.to.as_str()),
-            instruction: c.request.0.clone(),
-            author: json!({"kind": "consultation", "consultation": cid, "from": home}),
-            state: "open".into(),
-            epoch: String::new(),
-        };
-        let payload = json!({
-            "text": c.question, "obligation": id, "consultation": cid,
-            "from": home, "from_name": config.conversation.name,
-        });
-        let r = flag.with(|s| {
-            if s.obligation(&id)?.is_some_and(|o| o.state != "open") {
-                return Ok(());
-            }
-            s.register_obligation(&o, now())?;
-            s.admit(
-                &o.executor,
-                Engine::New,
-                EntryPoint::SessionRequest,
-                IngressKind::Return,
-                &format!("obligation:{id}"),
-                &payload,
-                now(),
-            )
-            .map(|_| ())
-        });
-        all &= written(&format!("consultation {cid}"), r);
-    }
-    all
 }
 
 #[cfg(test)]

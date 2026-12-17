@@ -17,10 +17,6 @@ grep -A3 '^\[engine_flag\]' $R/gateway.toml             # a store is configured
 FLAG=$(sed -nE 's/^store *= *"(.*)"/\1/p' $R/gateway.toml | head -1)
 ```
 
-- The serving Gateway must include this PR's old-engine change
-  (`answer_flag_obligations`), or #Rewrite cannot get answers from old
-  topics it consults (requirement 3). Without it, deploy a release from
-  master after the merge (the usual `daimon_deploy.py gateway tag/build/deploy`).
 - The Gateway's `[engine_flag]` already names a store (today the M5 store).
   No `topics` entry is needed for #Rewrite: an owner record engages the flag
   for its key. `cross_engine` stays absent or `false` (isolated start): the
@@ -118,7 +114,6 @@ cat > $ST/entry.json <<EOF
     "--env", "HOME=$HOME",
     "--env", "PATH=$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin", "--env", "LANG=C.UTF-8"]},
   "conversation": {"id": "$KEY", "name": "Rewrite", "harness": "claude", "seed_file": "$PKG/seed/rewrite-seed.md"},
-  "remote": [],
   "cross_engine": false,
   "door": "$ST/door/door.sock",
   "flag_store": "$FLAG",
@@ -197,6 +192,12 @@ between, requests to #Rewrite are refused as before.
 The seed is read only when the conversation is created in the entry's store,
 i.e. on the first start. A second entry for the same key refuses to start
 (writer lock beside the flag store).
+
+### 4c. An `entry.json` from before #1721
+
+The entry refuses a field it does not know. Before the first start with a
+package that has #1721, remove `remote` from `entry.json`. An earlier package
+starts without it too.
 
 ## 5. Verify the requirements
 
