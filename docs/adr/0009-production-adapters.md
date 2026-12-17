@@ -26,7 +26,9 @@ cannot act out.
    write and that answer, the end of the worker leaves it uncertain: told once,
    never sent again. For Claude (2.1.346) that can be most of a turn: it
    takes a steer in, and replays it, with the next tool result or once the turn
-   is over. Codex and Muse answer the request itself.
+   is over. Codex and Muse answer the request itself. A steer that comes before
+   the harness took the prompt waits in the kit, which the journal does not
+   say: a worker that ends then never gave it, and it waits its turn again.
    The adapters depend only on `daimon-core` and the kit
    (`scripts/core_boundaries.py`).
 2. **Before every native continuation the adapter asks the core.** At the end
@@ -73,9 +75,8 @@ cannot act out.
    It is last in commit `1ad13562` (#1722).
 4. **Codex behind the contract** (goal handling in point 2): one `codex app-server` per session over
    standard I/O; `thread/start` or `thread/resume`, `turn/start`,
-   `turn/steer` (held until the native turn id is known, declined once the
-   turn ended; its answer, matched by attempt, is what credits it, never the
-   echoed text), `turn/interrupt`,
+   `turn/steer` (declined once the turn ended; its answer, matched by
+   attempt, is what credits it), `turn/interrupt`,
    the MCP helper in the thread configuration.
 5. **One ACP adapter for the family**: the profile names the agent, the
    command is configuration. ACP has no instruction channel, so the standing

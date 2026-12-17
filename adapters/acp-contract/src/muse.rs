@@ -138,8 +138,6 @@ struct Ours {
     stop: bool,
     /// Taken back from the queue, while Muse still runs another turn.
     withdrawn: bool,
-    /// Steers that wait for its start.
-    held: Vec<(AttemptId, String)>,
 }
 
 enum Pending {
@@ -426,12 +424,6 @@ impl Muse {
         }
         let msg = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
         self.proc.as_mut().is_some_and(|p| p.send(&msg))
-    }
-
-    fn steer_now(&mut self, attempt: &AttemptId, turn: &str, text: &str) -> bool {
-        let params = json!({ "commandId": command(), "sessionId": self.session,
-                             "expectedTurnId": turn, "input": [text_input(text)] });
-        self.send("turn/steer", &params, Some(Pending::Steer(attempt.clone())))
     }
 
     /// Stops what Muse runs, and takes our prompt back where it still waits.
@@ -773,14 +765,8 @@ impl Muse {
         for id in self.settled.drain(..) {
             self.work.remove(&id);
         }
-        let (stop, held) = (ours.stop, std::mem::take(&mut ours.held));
+        let stop = ours.stop;
         out.push(Native::Echoed);
-        for (attempt, text) in held {
-            if !self.steer_now(&attempt, &turn, &text) {
-                let answer = SteerAnswer::Declined;
-                out.push(Native::SteerAck { attempt, answer });
-            }
-        }
         if stop {
             self.stop();
         }
@@ -797,13 +783,9 @@ impl Muse {
         }
     }
 
-    /// Our turn is over, or never was: no steer waits for it any more.
+    /// Our turn is over, or never was.
     fn close(&mut self, end: Native, out: &mut Vec<Native>) {
-        let held = self.ours.take().map(|o| o.held).unwrap_or_default();
-        out.extend(held.into_iter().map(|(attempt, _)| Native::SteerAck {
-            attempt,
-            answer: SteerAnswer::Declined,
-        }));
+        self.ours = None;
         out.push(end);
     }
 
@@ -1040,7 +1022,6 @@ impl Backend for Muse {
             started: false,
             stop: false,
             withdrawn: false,
-            held: Vec::new(),
         });
         let params = json!({ "commandId": command, "sessionId": self.session, "input": input });
         if self.send("turn/start", &params, Some(Pending::Start(command))) {
@@ -1051,13 +1032,10 @@ impl Backend for Muse {
     }
 
     fn steer(&mut self, _kit: &mut Kit, attempt: &AttemptId, text: &str) -> Result<(), String> {
-        let ours = self.ours.as_mut().ok_or("the native turn already ended")?;
-        if !ours.started {
-            ours.held.push((attempt.clone(), text.to_string()));
-            return Ok(());
-        }
-        let turn = ours.turn.clone();
-        if self.steer_now(attempt, &turn, text) {
+        let ours = self.ours.as_ref().ok_or("the native turn already ended")?;
+        let params = json!({ "commandId": command(), "sessionId": self.session,
+                             "expectedTurnId": ours.turn, "input": [text_input(text)] });
+        if self.send("turn/steer", &params, Some(Pending::Steer(attempt.clone()))) {
             Ok(())
         } else {
             Err("Muse does not read".into())

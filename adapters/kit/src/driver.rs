@@ -531,6 +531,9 @@ pub(crate) struct Active {
     echoed: bool,
     accepted: bool,
     steers: Vec<TurnInput>,
+    /// Steers that came before the prompt reached the model. The journal does
+    /// not name them: if this worker ends first, they were never sent.
+    waiting: Vec<TurnInput>,
     /// The native turn completed while steers were unanswered.
     ended: bool,
     /// Its stop hook, which came before those answers.
@@ -560,6 +563,7 @@ impl Active {
             echoed: continuation,
             accepted: continuation,
             steers: Vec::new(),
+            waiting: Vec::new(),
             ended: false,
             stop: None,
             parts: Vec::new(),
@@ -818,6 +822,14 @@ fn refuse(turn: TurnId, reason: RefusalReason, reset: Option<u64>) {
     });
 }
 
+/// A steer that was never written.
+fn decline(attempt: AttemptId) {
+    Kit::emit(&AdapterEvent::Steered {
+        attempt,
+        ack: SteerAck::Declined,
+    });
+}
+
 fn emit_late(late: &JLate) {
     Kit::emit(&AdapterEvent::LateText {
         id: late.id.clone(),
@@ -980,6 +992,9 @@ impl<B: Backend> Driver<B> {
             let _ = waiting.send(core_away());
         }
         self.sign_at = Instant::now();
+        if let Some(a) = self.turn.as_mut() {
+            a.waiting.clear();
+        }
         if let Some(a) = self.turn.as_mut().filter(|a| a.ended) {
             // Only the answers to its steers were missing.
             a.steers.clear();
@@ -1381,12 +1396,11 @@ impl<B: Backend> Driver<B> {
     }
 
     fn steer(&mut self, turn: &TurnId, mut input: TurnInput) {
-        let decline = |attempt| {
-            Kit::emit(&AdapterEvent::Steered {
-                attempt,
-                ack: SteerAck::Declined,
-            });
-        };
+        let running = self.turn.as_mut().filter(|a| &a.id == turn && !a.stopped);
+        if let Some(a) = running.filter(|a| a.committed && !a.echoed && self.caps.steer) {
+            a.waiting.push(input);
+            return;
+        }
         // A steer is text: a file it cannot name waits for a turn, which takes it.
         let pictures = self.name_files(std::slice::from_mut(&mut input));
         let text = render::steer(&input);
@@ -1395,7 +1409,7 @@ impl<B: Backend> Driver<B> {
             && self
                 .turn
                 .as_ref()
-                .is_some_and(|a| &a.id == turn && a.committed)
+                .is_some_and(|a| &a.id == turn && a.echoed && !a.stopped)
             && pictures.is_ok_and(|p| self.b.show(&text, p, true).is_ok());
         if !ok {
             decline(input.attempt);
@@ -1492,6 +1506,12 @@ impl<B: Backend> Driver<B> {
         }
         for e in events {
             self.native(e);
+        }
+        if let Some(a) = self.turn.as_mut().filter(|a| a.echoed) {
+            let turn = a.id.clone();
+            for input in std::mem::take(&mut a.waiting) {
+                self.steer(&turn, input);
+            }
         }
     }
 
@@ -1722,6 +1742,9 @@ impl<B: Backend> Driver<B> {
                 }
             }
             Native::Again(prompt) => {
+                if let Some(a) = self.turn.as_mut() {
+                    a.echoed = false; // the new process has not read it
+                }
                 let known = self.record_natives().map_err(|e| format!("lock: {e}"));
                 if let Err(e) = known.and_then(|()| self.b.submit(&mut self.kit, &prompt)) {
                     eprintln!("the turn's new harness is ended: {e}");
@@ -1908,6 +1931,9 @@ impl<B: Backend> Driver<B> {
         };
         let texts = self.read(texts);
         let Some(a) = self.turn.take() else { return };
+        for input in a.waiting {
+            decline(input.attempt);
+        }
         if let TurnResult::Completed { parts, .. }
         | TurnResult::Interrupted {
             cause: InterruptCause::Requested,

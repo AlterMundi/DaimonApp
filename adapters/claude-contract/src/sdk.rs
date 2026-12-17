@@ -59,10 +59,9 @@ pub struct Sdk {
     /// and that message's id: what its end is compared with.
     last: Vec<String>,
     last_id: Value,
-    /// Whether Claude cancels queued messages when it is interrupted. It
-    /// says so as its first turn starts; steers wait here until then.
-    cancels: Option<bool>,
-    waiting: Vec<(AttemptId, String)>,
+    /// Claude cancels queued messages when it is interrupted: it says so as
+    /// its first turn starts, before it replays the prompt.
+    cancels: bool,
     /// The owner's account pool, and why it last gave no seat.
     pool: Option<Pool>,
     pub refusal: Option<Refusal>,
@@ -94,7 +93,7 @@ const PAST: usize = 256;
 impl Sdk {
     fn start(&mut self, kit: &mut Kit, workspace: &PathBuf) -> Result<(), String> {
         self.proc = None; // nothing of the process before it is left
-        self.cancels = None;
+        self.cancels = false;
         (self.background, self.working) = (false, false);
         let mut extra = vec![
             "-p".into(),
@@ -309,9 +308,7 @@ impl Sdk {
                 Err(end) => end,
             }
         };
-        let mut out = self.release(false);
-        out.push(Native::Ended(end));
-        out
+        vec![Native::Ended(end)]
     }
 
     pub fn revive(&mut self, kit: &mut Kit) -> Result<(), String> {
@@ -380,34 +377,17 @@ impl Sdk {
             // It would run after the Stop, as a turn of its own.
             return Err("the turn is being stopped".into());
         }
-        let cancels = self.cancels.filter(|_| self.moving.is_none());
-        match cancels {
-            Some(true) => {}
+        if !self.cancels {
             // In Claude's queue no Stop could take it back.
-            Some(false) => return Err("Claude does not cancel queued messages".into()),
-            None => {
-                self.waiting.push((attempt.clone(), text.into()));
-                return Ok(());
-            }
+            return Err("Claude does not cancel queued messages".into());
+        }
+        if self.moving.is_some() {
+            return Err("the turn goes to another seat".into());
         }
         let id = self.write(text)?;
         self.steers.push((id, attempt.clone()));
         self.unserved = None; // the prompt alone is no longer the turn
         Ok(())
-    }
-
-    /// The steers that waited are written, or else they were never sent.
-    fn release(&mut self, write: bool) -> Vec<Native> {
-        let waiting = std::mem::take(&mut self.waiting);
-        let unsent = waiting
-            .into_iter()
-            .filter(|(attempt, text)| !write || self.steer(attempt, text).is_err());
-        unsent
-            .map(|(attempt, _)| Native::SteerAck {
-                attempt,
-                answer: SteerAnswer::Declined,
-            })
-            .collect()
     }
 
     /// The message with this identity reached the model (`ran`) or is proven
@@ -543,8 +523,7 @@ impl Sdk {
             "system" if v["subtype"] == "init" => {
                 let can = v["capabilities"].as_array();
                 let can = can.is_some_and(|c| c.iter().any(|x| x == "interrupt_cancel_queued_v1"));
-                self.cancels = Some(can);
-                out.extend(self.release(can));
+                self.cancels = can;
             }
             "system" if v["subtype"] == "task_notification" => {
                 out.push(Native::Woken(v["tool_use_id"].as_str().map(Into::into)));
@@ -643,7 +622,6 @@ impl Sdk {
                     return self.go_on(kit, prompt);
                 }
                 out.extend(ids.into_iter().filter_map(|id| self.settled(id, true)));
-                out.extend(self.release(false));
                 let end = if v["terminal_reason"] == "hook_stopped" && !self.interrupting {
                     transcript::hook_stopped()
                 } else if v["is_error"] != true && v["subtype"] == "success" {
@@ -709,8 +687,8 @@ impl Sdk {
         let mut ids: Vec<&str> = cancelled.filter_map(Value::as_str).collect();
         // The steers first: the prompt's end closes the turn.
         ids.sort_by_key(|i| *i == self.prompt);
-        let mut out = self.release(false);
-        out.extend(ids.iter().filter_map(|id| self.settled(id, false)));
+        let ended = ids.iter().filter_map(|id| self.settled(id, false));
+        let mut out: Vec<Native> = ended.collect();
         let mut kept = answer["still_queued"].as_array().into_iter().flatten();
         let keeps = !self.steers.is_empty() || kept.any(|id| *id == self.prompt);
         if answer["terminated"] == true || keeps {
@@ -731,9 +709,7 @@ impl Sdk {
         }
         if ours == Some(true) {
             self.proc = None;
-            let mut out = self.release(false);
-            out.push(Native::Gone);
-            return out;
+            return vec![Native::Gone];
         }
         Vec::new()
     }

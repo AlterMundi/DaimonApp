@@ -51,7 +51,6 @@ struct Codex {
     draft: String,
     worked: bool,
     error: Option<Value>,
-    held: Vec<(AttemptId, String)>,
     open_req: Option<OpenParams>,
     /// The last `turn/start` has no native turn id yet.
     starting: bool,
@@ -145,24 +144,6 @@ impl Codex {
         let pictures = self.pictures.get(text).into_iter().flatten();
         input.extend(pictures.map(|p| json!({ "type": "localImage", "path": p.path })));
         input.into()
-    }
-
-    fn flush_held(&mut self, out: &mut Vec<Native>) {
-        for (attempt, text) in std::mem::take(&mut self.held) {
-            if self.steer_now(&attempt, &text).is_err() {
-                out.push(Native::SteerAck {
-                    attempt,
-                    answer: SteerAnswer::Declined,
-                });
-            }
-        }
-    }
-
-    fn steer_now(&mut self, attempt: &AttemptId, text: &str) -> Result<(), String> {
-        let turn = self.turn.clone().unwrap_or_default();
-        let params =
-            json!({ "threadId": self.thread, "expectedTurnId": turn, "input": self.input(text) });
-        self.send("turn/steer", &params, Some(Pending::Steer(attempt.clone())))
     }
 
     fn reopen_req(&self) -> OpenReq {
@@ -480,7 +461,6 @@ impl Backend for Codex {
         self.worked = false;
         self.error = None;
         self.turn = None;
-        self.held.clear();
         self.asked_tools.clear();
         self.starting = true;
         let mut params = json!({ "threadId": self.thread, "input": self.input(text) });
@@ -493,15 +473,10 @@ impl Backend for Codex {
     }
 
     fn steer(&mut self, _kit: &mut Kit, attempt: &AttemptId, text: &str) -> Result<(), String> {
-        if self.turn.is_none() && !self.starting {
-            return Err("the native turn already ended".into());
-        }
-        if self.turn.is_none() {
-            // The native turn id is not known yet: the steer waits for it.
-            self.held.push((attempt.clone(), text.to_string()));
-            return Ok(());
-        }
-        self.steer_now(attempt, text)
+        let turn = self.turn.clone().ok_or("no native turn runs")?;
+        let params =
+            json!({ "threadId": self.thread, "expectedTurnId": turn, "input": self.input(text) });
+        self.send("turn/steer", &params, Some(Pending::Steer(attempt.clone())))
     }
 
     fn interrupt(&mut self, _kit: &mut Kit) {
@@ -548,7 +523,6 @@ impl Backend for Codex {
                         // Not known yet from `turn/started`, nor over.
                         self.starting = false;
                         self.turn = Some(t.to_string());
-                        self.flush_held(&mut out);
                     }
                 }
                 Some(Pending::Steer(attempt)) => out.push(Native::SteerAck {
@@ -605,7 +579,6 @@ impl Backend for Codex {
                 if self.starting || self.turn.as_deref() == Some(t.as_str()) {
                     self.starting = false;
                     self.turn = Some(t);
-                    self.flush_held(&mut out);
                 } else {
                     // Nobody here started it: a native goal continuation the
                     // core did not grant. Stop it and hold the goal again.
@@ -731,12 +704,6 @@ impl Backend for Codex {
                 self.after_turn = end == End::Completed;
                 self.turn = None;
                 self.starting = false;
-                for (attempt, _) in self.held.drain(..) {
-                    out.push(Native::SteerAck {
-                        attempt,
-                        answer: SteerAnswer::Declined,
-                    });
-                }
                 out.push(Native::Ended(end));
                 self.at_rest(&mut out);
             }

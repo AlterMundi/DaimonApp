@@ -293,6 +293,24 @@ def lost_answer(w):
         again.close()
 
 
+def unwritten(w):
+    """A steer that came before Claude took the prompt waits in the adapter: a
+    worker that dies then never gave it."""
+    native = w.opened()
+    claude = pid_of(w, 'claude.pid')
+    os.kill(claude, signal.SIGSTOP)
+    w.send(*turn('t1', 'Work'), steer('t1', 'a-s', 'a correction'))
+    assert w.wait('prepared', 10) and not w.wait('steered', 1), w.seen
+    w.p.kill()
+    w.p.wait()
+    again = Worker(sys.argv[1], w.route, native=native, root=w.root, recovering=['t1'])
+    try:
+        told = again.wait('opened', 30)['recovered'][0]
+        assert told['attempts'] == [] and told['given'] == ['a-t1'], told
+    finally:
+        again.close()
+
+
 def steer_runs_next(w):
     """A steer Claude reads after the turn's last word runs next, with a
     result of its own: both answers are the turn's."""
@@ -504,6 +522,7 @@ CHECKS = [
     ('2 of two equal steers the received one is confirmed', twins, BOTH, {}),
     ('2 a received steer equal to its prompt is confirmed once', received_twin, BOTH, {}),
     ('2 a steer taken in whose replay is lost is not confirmed', lost_answer, BOTH, {}),
+    ('2 a steer that waited for the prompt was never given', unwritten, BOTH, {}),
     ('2 a steer that runs next ends with the turn', steer_runs_next, BOTH, {}),
     ('3 a subagent neither speaks nor ends the turn', nested, BOTH, {}),
     ('3 the answer in the result only, once', result_only, BOTH, {}),
