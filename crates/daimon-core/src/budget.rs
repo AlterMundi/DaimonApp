@@ -30,6 +30,63 @@ pub enum Permit {
     NotBefore(Timestamp),
 }
 
+/// A private chat shows a draft for 30 s after its last update, or until the
+/// bot sends it a message.
+const DRAFT_MS: u64 = 31_000;
+
+#[derive(Debug, Clone)]
+struct Draft {
+    topic: i64,
+    until: Timestamp,
+    /// A message for another topic waits for it.
+    yielding: bool,
+}
+
+/// The draft each private chat may be showing (#1601). Clients show the bot's
+/// next message where that draft is, whatever topic the message is for: so a
+/// message for another topic waits for it, and it is not renewed meanwhile.
+#[derive(Debug, Clone, Default)]
+pub struct LiveDrafts(BTreeMap<i64, Draft>);
+
+impl LiveDrafts {
+    fn live(&mut self, now: Timestamp, chat: i64) -> Option<&mut Draft> {
+        self.0.get_mut(&chat).filter(|d| d.until > now)
+    }
+
+    /// Until when a draft for this topic may not be shown, if it may not now.
+    pub fn refused(&mut self, now: Timestamp, chat: i64, topic: i64) -> Option<Timestamp> {
+        let live = self.live(now, chat)?;
+        (live.topic != topic || live.yielding).then_some(live.until)
+    }
+
+    /// A draft for this topic is sent.
+    pub fn shown(&mut self, now: Timestamp, chat: i64, topic: i64) {
+        let until = now.plus(DRAFT_MS);
+        let yielding = false;
+        self.0.insert(
+            chat,
+            Draft {
+                topic,
+                until,
+                yielding,
+            },
+        );
+    }
+
+    /// Until when a message for this topic waits, if another topic shows a
+    /// draft now.
+    pub fn wait(&mut self, now: Timestamp, chat: i64, topic: i64) -> Option<Timestamp> {
+        let live = self.live(now, chat).filter(|d| d.topic != topic)?;
+        live.yielding = true;
+        Some(live.until)
+    }
+
+    /// A message was sent to the chat: it shows no draft.
+    pub fn ended(&mut self, chat: i64) {
+        self.0.remove(&chat);
+    }
+}
+
 /// A sliding-window write budget for one account.
 #[derive(Debug, Clone)]
 pub struct SurfaceBudget {
