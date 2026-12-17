@@ -137,6 +137,25 @@ pub(crate) struct AdapterFile {
     /// The owner's plugin directories for the harness (`--plugin-dir`).
     #[serde(default)]
     plugins: Vec<PathBuf>,
+    /// The one account Goose runs on (#1632).
+    #[serde(default)]
+    provider: Option<Provider>,
+}
+
+/// An account of a model provider, by reference. The adapter starts with
+/// exactly this one or not at all.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Provider {
+    /// `deepseek`, or `local` for a server on this machine.
+    name: String,
+    host: String,
+    model: String,
+    /// The private file that holds the key.
+    key_file: PathBuf,
+    /// The owner accepts that each turn is paid for.
+    #[serde(default)]
+    pay_per_use: bool,
 }
 
 /// The conversation this entry serves.
@@ -210,15 +229,33 @@ impl Launcher for EntryLauncher {
         for directory in &self.adapter.plugins {
             cmd.arg("--plugin-dir").arg(directory);
         }
+        if let Some(p) = &self.adapter.provider {
+            let paid = if p.pay_per_use { "allowed" } else { "refused" };
+            let key = p.key_file.display().to_string();
+            for (name, value) in [
+                ("provider", p.name.as_str()),
+                ("host", &p.host),
+                ("model", &p.model),
+                ("key-file", &key),
+                ("pay-per-use", paid),
+            ] {
+                cmd.arg("--option").arg(format!("{name}={value}"));
+            }
+        }
         Some(cmd)
     }
 }
 
 impl EntryLauncher {
-    /// With an owner's MCP list or plugins, the adapter checks its configuration
-    /// before anything starts: a malformed one refuses the start.
+    /// With an owner's MCP list, plugins or account, the adapter checks its
+    /// configuration before anything starts: a malformed one refuses the start.
     fn check(&self, harness: &str) -> Result<(), String> {
-        if self.adapter.mcp_servers.is_none() && self.adapter.plugins.is_empty() {
+        let a = &self.adapter;
+        let goose = a.profile == "goose";
+        if a.provider.is_some() && !goose {
+            return Err("adapter.provider is only for the goose profile".into());
+        }
+        if a.mcp_servers.is_none() && a.plugins.is_empty() && !goose {
             return Ok(());
         }
         let out = self

@@ -242,9 +242,10 @@ pub trait Backend {
     fn takes_plugins(&self, _profile: &str) -> bool {
         false
     }
-    /// The standing identity goes into the first prompt (no instruction channel).
-    fn identity_in_prompt(&self) -> bool {
-        false
+    /// What else must hold of the configuration. The reason refuses the start,
+    /// also with `--check-config`.
+    fn check(&self, _args: &Args) -> Result<(), String> {
+        Ok(())
     }
     /// Chooses the id of a new native session before it opens, for
     /// harnesses that take the id from the client (the bridge socket is
@@ -461,16 +462,32 @@ impl Kit {
     /// Starts the native program with `extra` arguments after the
     /// configured ones, in `cwd`, with exactly the configured environment.
     pub fn spawn(&mut self, extra: &[String], cwd: &Path) -> Result<crate::Proc, String> {
-        self.start(extra, cwd, false)
+        self.start(&[], extra, cwd, false)
+    }
+
+    /// The same, with `env` over the configured environment.
+    pub fn spawn_with(
+        &mut self,
+        env: &[(String, String)],
+        extra: &[String],
+        cwd: &Path,
+    ) -> Result<crate::Proc, String> {
+        self.start(env, extra, cwd, false)
     }
 
     /// The same, for a program that runs the harness as its own child: the
     /// end of one takes the other, and its tools, with it.
     pub fn spawn_tree(&mut self, extra: &[String], cwd: &Path) -> Result<crate::Proc, String> {
-        self.start(extra, cwd, true)
+        self.start(&[], extra, cwd, true)
     }
 
-    fn start(&mut self, extra: &[String], cwd: &Path, tree: bool) -> Result<crate::Proc, String> {
+    fn start(
+        &mut self,
+        env: &[(String, String)],
+        extra: &[String],
+        cwd: &Path,
+        tree: bool,
+    ) -> Result<crate::Proc, String> {
         let program = self.args.native.clone().ok_or("no --native program")?;
         let mut argv = self.args.native_args.clone();
         argv.extend_from_slice(extra);
@@ -478,7 +495,7 @@ impl Kit {
         crate::Proc::spawn(
             &program,
             &argv,
-            &self.args.env,
+            &[&self.args.env, env].concat(),
             cwd,
             &self.args.state_dir.join("native-stderr.log"),
             self.tx.clone(),
@@ -828,8 +845,14 @@ pub fn main_with<B: Backend>(backend: B) -> i32 {
             eprintln!("profile {} takes no plugins", args.profile);
             2
         }
-        Ok(Mode::Adapter(args)) if args.check => 0,
-        Ok(Mode::Adapter(args)) => run(backend, args),
+        Ok(Mode::Adapter(args)) => match backend.check(&args) {
+            Ok(()) if args.check => 0,
+            Ok(()) => run(backend, args),
+            Err(e) => {
+                eprintln!("{e}");
+                2
+            }
+        },
         Err(e) => {
             eprintln!("{e}");
             2
@@ -1730,9 +1753,6 @@ impl<B: Backend> Driver<B> {
         a.committed = true;
         let prompt = a.prompt.clone();
         self.journal.seed_pending = None;
-        if self.b.identity_in_prompt() {
-            self.journal.identity_sent = true;
-        }
         self.journal.busy = Some(turn.clone());
         let anchor = self.b.anchor(&mut self.kit);
         let anchor_id = anchor.and_then(|_| self.b.anchor_id(&mut self.kit));
@@ -1762,9 +1782,7 @@ impl<B: Backend> Driver<B> {
         self.b.revive(&mut self.kit)?;
         self.b.attach(&mut self.kit, inputs)?;
         let seed = self.journal.seed_pending.as_deref();
-        let identity =
-            (self.b.identity_in_prompt() && !self.journal.identity_sent).then(|| self.standing());
-        let prompt = render::prompt(inputs, seed, identity.as_deref());
+        let prompt = render::prompt(inputs, seed);
         self.b.show(&prompt, pictures, false)?;
         Ok(prompt)
     }

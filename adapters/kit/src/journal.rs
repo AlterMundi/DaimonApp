@@ -79,7 +79,8 @@ pub struct Journal {
     pub workspace: String,
     /// Continuity seed not yet written into the session.
     pub seed_pending: Option<String>,
-    /// The standing identity was written into the session (prompt channel).
+    /// No adapter writes the identity into a prompt any more (#1632); kept so
+    /// that an earlier version still reads the journal.
     pub identity_sent: bool,
     /// Native transcript, where the harness keeps one.
     pub transcript: Option<String>,

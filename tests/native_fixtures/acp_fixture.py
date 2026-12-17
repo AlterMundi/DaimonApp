@@ -1,7 +1,7 @@
 """Fake ACP v1 agent (JSON-RPC lines on standard input and output) for the
 conformance suite: initialize, session/new, session/load (with its history
-replay), session/prompt with session/update notifications, session/cancel
-and the MiniMax Code steer extension (mcode/session/steer). Sessions
+replay), session/prompt with session/update notifications and session/cancel;
+each agent adds its own (agy_fixture.py, goose_fixture.py). Sessions
 persist in the state directory. No model and no network."""
 import json
 import os
@@ -16,7 +16,8 @@ from directives import Native, compose, controller, first_work, parse, soak_mark
 
 
 class Agent:
-    QUOTA = 'Quota exceeded: your token plan limit was reached (429)'
+    QUOTA = 'Quota exceeded'
+    BUSY = 'Server overloaded, try again later (529)'
 
     def __init__(self, state, argv):
         self.state = pathlib.Path(state)
@@ -110,8 +111,6 @@ class Agent:
                 text = ''.join(b.get('text', '') for b in p.get('prompt', []))
                 self.prompt(msg, text)
                 self.prompted(p, parse(text))
-            elif m == 'mcode/session/steer':
-                self.fail(msg, 'Invalid params: Steering requires an admitted, active ACP prompt Turn for this Session.', -32602)
             else:
                 self.other(msg, m, p)
 
@@ -129,6 +128,12 @@ class Agent:
     def other(self, msg, method, params):
         self.fail(msg, f'unknown method {method}', -32601)
 
+    def steer_text(self, ev):
+        """The words of a request that steers the open prompt, if it is one."""
+
+    def steered(self, ev):
+        """The steer joins the open prompt."""
+
     def at_work(self, d):
         """In a turn, before its wait."""
 
@@ -144,9 +149,10 @@ class Agent:
             end = time.monotonic() + 0.3
             while time.monotonic() < end:
                 ev = self.get(0.02)
-                if isinstance(ev, dict) and ev.get('method') == 'mcode/session/steer':
-                    self.native.received('steer', ev['params']['text'])
-                    self.ok(ev, {'accepted': True})
+                s = self.steer_text(ev)
+                if s:
+                    self.native.received('steer', s)
+                    self.steered(ev)
                     return True
                 if ev is not None:
                     self.deferred.append(ev)
@@ -165,7 +171,7 @@ class Agent:
         if d.get('refuse') and self.native.once('refuse', text):
             return self.fail(msg, d['refuse'])
         if d.get('busy_once') and self.native.once('busy', text):
-            return self.fail(msg, 'Server overloaded, try again later (529)')
+            return self.fail(msg, self.BUSY)
         self.session['history'].append(['user', text])
         self.save()
         soak_mark(self.state, d, 'committed')
@@ -207,16 +213,16 @@ class Agent:
                 continue
             if ev.get('method') == 'session/cancel':
                 return self.ok(msg, {'stopReason': 'cancelled'})
-            if ev.get('method') == 'mcode/session/steer' and d.get('steer_drop'):
+            s = self.steer_text(ev)
+            if s and d.get('steer_drop'):
                 continue  # lost: no record, no answer
-            if ev.get('method') == 'mcode/session/steer':
-                s = ev['params']['text']
+            if s:
                 steered.append(s)
                 self.native.received('steer', s)
                 self.session['history'].append(['user', s])
                 self.save()
                 if not d.get('steer_silent'):
-                    self.ok(ev, {'accepted': True})
+                    self.steered(ev)
                 self.first_work(parse(s), s)
                 continue
             self.deferred.append(ev)

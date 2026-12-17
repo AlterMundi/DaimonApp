@@ -1,16 +1,17 @@
 //! # ACP-family adapter of the Daimon core contract (core-spec A.3, M3)
 //!
 //! One adapter for the harnesses that speak the Agent Client Protocol v1
-//! over standard input and output: Qwen Code (`qwen --acp`), Goose
-//! (`goose acp`), Antigravity (`agy acp`) and `MiniMax Code` (`mcode
+//! over standard input and output: Goose (`goose acp`) and Antigravity (`agy
 //! acp`). The profile names the agent; the command is the
 //! adapter's configuration (`--native`, `--native-arg`). `session/new` or
 //! `session/load` opens, `session/prompt` submits after the core's commit,
 //! `session/cancel` interrupts, and the controller tools are a per-session
-//! MCP server. ACP has no instruction channel, so the standing identity
-//! leads the first prompt of each native session; Antigravity takes it at the
-//! rank of the system prompt. Only `MiniMax Code` steers (its
-//! `mcode/session/steer` extension); no ACP agent has a native goal.
+//! MCP server. ACP has no instruction channel; both take the standing identity
+//! at the rank of the system prompt by an extension of their own. Only Goose
+//! steers (its `session/steer` extension); no ACP agent has a native goal.
+//!
+//! Goose (`goose`, #1632) runs on the one account its options name, and with
+//! the selected MCP servers as its only tools.
 //!
 //! Antigravity alone (`antigravity`, #1629) also wakes by itself between
 //! prompts. What it does then is a turn of its own: a prompt committed
@@ -25,6 +26,7 @@
 #![forbid(unsafe_code)]
 
 mod antigravity;
+mod goose;
 mod muse;
 
 use std::collections::{HashMap, HashSet};
@@ -32,7 +34,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use daimon_adapter_kit::{
-    Backend, End, Journal, Kit, Msg, Native, Offer, OpenReq, Proc, Server, SteerAnswer, Transport,
+    Args, Backend, End, Journal, Kit, Msg, Native, Offer, OpenReq, Proc, Server, Transport,
 };
 use daimon_core::contract::{Capabilities, InterruptSupport, TurnInput};
 use daimon_core::ids::{AttemptId, ConversationId};
@@ -42,7 +44,7 @@ use serde_json::{Value, json};
 use antigravity::Asker;
 
 const START: Duration = Duration::from_secs(60);
-const AGENTS: [&str; 4] = ["qwen", "goose", "antigravity", "minimax"];
+const AGENTS: [&str; 2] = ["goose", "antigravity"];
 /// The protocol has no end for a turn the agent starts itself. It is over once
 /// nothing runs and nothing came for this long: after a message, and after a
 /// tool or a thought, which the model still has to follow up.
@@ -104,6 +106,12 @@ struct Left {
 #[derive(Default)]
 struct Acp {
     antigravity: bool,
+    /// Goose's account, read again at each start.
+    provider: Option<goose::Provider>,
+    steers: goose::Steers,
+    /// The error that Goose wrote in the open prompt.
+    fault: Option<String>,
+    identity: String,
     conversation: String,
     /// The `_meta` that carries the standing identity.
     meta: Value,
@@ -129,7 +137,6 @@ struct Acp {
     workspace: PathBuf,
     mcp: Vec<String>,
     can_load: bool,
-    steer_method: Option<&'static str>,
     prompt: Option<(String, String)>,
     pending_steer: HashMap<String, AttemptId>,
     seq: u64,
@@ -138,36 +145,6 @@ struct Acp {
     started: bool,
     history: Vec<String>,
     user_count: u64,
-}
-
-fn quota(error: &Value) -> Option<End> {
-    let e = error.to_string().to_lowercase();
-    if [
-        "quota",
-        "rate limit",
-        "rate_limit",
-        "429",
-        "usage limit",
-        "token plan",
-        "insufficient balance",
-        "billing",
-        "credit",
-    ]
-    .iter()
-    .any(|k| e.contains(k))
-    {
-        Some(End::Quota {
-            reset: None,
-            worked: false,
-        })
-    } else if ["overload", "busy", "503", "529"]
-        .iter()
-        .any(|k| e.contains(k))
-    {
-        Some(End::Busy)
-    } else {
-        None
-    }
 }
 
 impl Acp {
@@ -265,6 +242,39 @@ impl Acp {
         granted
     }
 
+    /// The servers the session has, as Goose keeps them: name and key.
+    fn stored(&mut self, kit: &mut Kit) -> Result<Vec<(String, String)>, Value> {
+        let params = json!({ "sessionId": self.session });
+        let method = format!("{}extensions/list", goose::METHODS);
+        let list = self.call(kit, &method, &params, START)?;
+        goose::servers(&list).map_err(|e| json!({ "message": e }))
+    }
+
+    /// Goose keeps the servers of a session. Those of this offer become all it
+    /// has, with the standing identity, before any prompt.
+    fn settle(&mut self, kit: &mut Kit, offer: &Offer, state: &Value) -> Result<(), String> {
+        let said = |e: Value| format!("goose: {e}");
+        let offered = |name: &str| offer.servers.iter().any(|s| s.name == name);
+        for (_, key) in self
+            .stored(kit)
+            .map_err(said)?
+            .iter()
+            .filter(|(n, _)| !offered(n))
+        {
+            let params = json!({ "sessionId": self.session, "extensionKey": key });
+            let method = format!("{}extensions/remove", goose::METHODS);
+            self.call(kit, &method, &params, START).map_err(said)?;
+        }
+        let has = self.stored(kit).map_err(said)?;
+        if has.len() != offer.servers.len() || !has.iter().all(|(n, _)| offered(n)) {
+            return Err("goose does not have exactly the selected MCP servers".into());
+        }
+        let params = json!({ "sessionId": self.session, "mode": "append", "key": "daimon", "text": self.identity });
+        let method = format!("{}system-prompt/set", goose::METHODS);
+        self.call(kit, &method, &params, START).map_err(said)?;
+        goose::Provider::selected(state)
+    }
+
     /// The parameters of a `session/new` or `session/load`, and the MCP
     /// servers in them.
     fn session_params(&self, kit: &Kit, cwd: &str) -> (Value, Offer) {
@@ -291,15 +301,15 @@ impl Acp {
 
     /// The agent runs the session with these servers; `state` is its answer.
     fn serving(&mut self, kit: &mut Kit, offer: &Offer, state: Value) -> Result<(), String> {
+        if self.provider.is_some() {
+            self.settle(kit, offer, &state)?;
+        }
         kit.mcp_applied(offer);
         self.grants = match kit.args.servers {
             Some(_) => Grants::Listed(offer.servers.clone()),
             None => Grants::All,
         };
-        if self.antigravity {
-            self.configure(kit, state)?;
-        }
-        Ok(())
+        self.configure(kit, state)
     }
 
     /// Selects the model and the effort of the adapter's configuration, and
@@ -341,12 +351,20 @@ impl Acp {
     }
 
     fn start(&mut self, kit: &mut Kit, cwd: &Path, identity: Option<&str>) -> Result<(), String> {
-        self.check_own_servers(kit, cwd)?;
-        let mut extra = Vec::new();
-        if self.antigravity && kit.args.servers.is_some() {
-            extra.push("--include-default-customizations=false".to_string());
+        self.check_alone(kit, cwd)?;
+        let (mut extra, mut env) = (Vec::new(), Vec::new());
+        if self.antigravity {
+            if kit.args.servers.is_some() {
+                extra.push("--include-default-customizations=false".to_string());
+            }
+        } else {
+            let provider = goose::Provider::of(&kit.args)?;
+            env = provider.environment(&goose::home(&kit.args.state_dir)?);
+            self.provider = Some(provider);
+            self.steers = goose::Steers::default();
+            self.pending_steer.clear();
         }
-        let p = kit.spawn(&extra, cwd)?;
+        let p = kit.spawn_with(&env, &extra, cwd)?;
         self.grants = Grants::Nothing;
         self.proc = Some(p);
         let init = self
@@ -359,14 +377,23 @@ impl Acp {
         self.http = init["agentCapabilities"]["mcpCapabilities"]["http"] == true;
         if self.antigravity {
             antigravity::supported(&init)?;
+        } else if init["agentCapabilities"]["_meta"]["goose"]["nativeSkills"]["enabled"] != false {
+            return Err("goose did not turn its own skills off".into());
         }
-        if let Some(text) = identity.filter(|_| self.antigravity) {
-            self.meta = antigravity::identity(&init, text)?;
+        if let Some(text) = identity {
+            if self.antigravity {
+                self.meta = antigravity::identity(&init, text)?;
+            }
+            self.identity = text.into();
         }
         Ok(())
     }
 
-    fn check_own_servers(&self, kit: &Kit, cwd: &Path) -> Result<(), String> {
+    /// The agent would find nothing of its own there.
+    fn check_alone(&self, kit: &Kit, cwd: &Path) -> Result<(), String> {
+        if !self.antigravity {
+            return goose::alone(cwd);
+        }
         let own = self.antigravity && kit.args.servers.is_some();
         match own
             .then(|| antigravity::own_servers(&kit.args, cwd))
@@ -381,9 +408,20 @@ impl Acp {
     }
 
     fn load(&mut self, kit: &mut Kit, cwd: &str, timeout: Duration) -> Result<(), Value> {
+        let stored = match self.provider {
+            Some(_) => self.stored(kit)?,
+            None => Vec::new(),
+        };
         self.history.clear();
         let (mut params, offer) = self.session_params(kit, cwd);
         params["sessionId"] = json!(self.session);
+        if let Some(servers) = params["mcpServers"].as_array_mut() {
+            // Goose starts what a session had before unless it is replaced.
+            let gone = stored
+                .iter()
+                .filter(|(n, _)| !offer.servers.iter().any(|s| s.name == *n));
+            servers.extend(gone.map(|(n, _)| goose::stub(n)));
+        }
         let r = self.call(kit, "session/load", &params, timeout);
         self.user_count = self.history.len() as u64;
         self.serving(kit, &offer, r?)
@@ -407,6 +445,7 @@ impl Acp {
         self.message_id = None;
         self.started = false;
         self.turn_ran_tool = false;
+        self.fault = None;
         let mut blocks = vec![json!({ "type": "text", "text": text })];
         blocks.append(&mut self.images);
         let v = json!({ "jsonrpc": "2.0", "id": id, "method": "session/prompt",
@@ -606,7 +645,7 @@ impl Backend for Acp {
     fn capabilities(&self, profile: &str) -> Option<Capabilities> {
         AGENTS.contains(&profile).then(|| Capabilities {
             resume: true,
-            steer: profile == "minimax",
+            steer: profile == "goose",
             interrupt: Some(InterruptSupport::Native),
             acceptance_receipt: true,
             work_receipt: true,
@@ -621,18 +660,21 @@ impl Backend for Acp {
     }
 
     /// Antigravity keeps that promise by not starting where it would find
-    /// servers of its own.
+    /// servers of its own; Goose is told all it may have, and asked.
     fn takes_mcp_servers(&self, profile: &str) -> bool {
-        profile == "antigravity"
+        AGENTS.contains(&profile)
     }
 
-    fn identity_in_prompt(&self) -> bool {
-        !self.antigravity
+    fn check(&self, args: &Args) -> Result<(), String> {
+        if args.profile == "goose" {
+            goose::check(args)
+        } else {
+            Ok(())
+        }
     }
 
     fn open(&mut self, kit: &mut Kit, req: &OpenReq) -> Result<String, String> {
         self.antigravity = kit.args.profile == "antigravity";
-        self.steer_method = (kit.args.profile == "minimax").then_some("mcode/session/steer");
         self.conversation.clone_from(&req.conversation.0);
         self.workspace = PathBuf::from(&req.workspace);
         self.mcp.clone_from(&req.mcp);
@@ -646,7 +688,16 @@ impl Backend for Acp {
             self.reload(kit, &req.workspace)
                 .map_err(|e| format!("session/load: {e}"))?;
         } else {
-            let (params, offer) = self.session_params(kit, &req.workspace);
+            let (mut params, offer) = self.session_params(kit, &req.workspace);
+            if !self.antigravity {
+                // This alone makes them the only ones.
+                let servers = params["mcpServers"].as_array().into_iter().flatten();
+                let all: Vec<Value> = servers
+                    .map(|s| json!({ "type": "mcp", "server": s }))
+                    .collect();
+                params["_meta"] = json!({ "enabledExtensions": all });
+                params["mcpServers"] = json!([]);
+            }
             let r = self
                 .call(kit, "session/new", &params, START)
                 .map_err(|e| format!("session/new: {e}"))?;
@@ -706,14 +757,12 @@ impl Backend for Acp {
         attempt: &AttemptId,
         text: &str,
     ) -> Result<(), String> {
-        let Some(method) = self.steer_method else {
-            return Err("no steer".into());
-        };
-        self.user_count += 1;
+        let run = self.steers.run().ok_or("no run to steer")?.to_string();
         let id = self.next("s");
         self.pending_steer.insert(id.clone(), attempt.clone());
-        let v = json!({ "jsonrpc": "2.0", "id": id, "method": method,
-                        "params": { "sessionId": self.session, "text": text, "clientRequestId": id } });
+        let v = json!({ "jsonrpc": "2.0", "id": id, "method": format!("{}steer", goose::METHODS),
+                        "params": { "sessionId": self.session, "expectedRunId": run,
+                                    "prompt": [{ "type": "text", "text": text }] } });
         if self.send(&v) {
             Ok(())
         } else {
@@ -751,6 +800,17 @@ impl Backend for Acp {
         }
         if v["method"] == "session/update" {
             let u = &v["params"]["update"];
+            if self.provider.is_some() {
+                if self.steers.update(u, &mut out) {
+                    // A steer it took is now in its history.
+                    self.user_count += u64::from(u["sessionUpdate"] == "user_message_chunk");
+                    return out;
+                }
+                if let Some(fault) = goose::fault(u) {
+                    self.fault = Some(fault);
+                    return out;
+                }
+            }
             if self.prompt.is_none() {
                 // Only Antigravity is known to send nothing old here.
                 if self.antigravity {
@@ -778,28 +838,20 @@ impl Backend for Acp {
         }
         let id = v["id"].as_str().unwrap_or_default().to_string();
         if let Some(attempt) = self.pending_steer.remove(&id) {
-            out.push(Native::SteerAck {
-                attempt,
-                answer: if v.get("error").is_none() {
-                    SteerAnswer::Joined
-                } else {
-                    SteerAnswer::Declined
-                },
-            });
+            self.steers.answered(attempt, &v, &mut out);
             return out;
         }
         if self.prompt.as_ref().is_some_and(|(p, _)| *p == id) {
             let worked = self.started;
             self.reached(&mut out);
+            self.steers.over(&mut out);
+            let fault = self.fault.take();
             if let Some(e) = v.get("error") {
                 self.cut_message(&mut out);
                 self.prompt_over(self.turn_ran_tool);
-                out.push(Native::Ended(if self.antigravity {
-                    antigravity::refusal(e, worked, &kit.args, &self.model)
-                } else {
-                    // Refused: the kit reports it before work only when no text or
-                    // tool came first, uncertain otherwise.
-                    quota(e).unwrap_or(End::Unavailable)
+                out.push(Native::Ended(match &self.provider {
+                    Some(by) => goose::refusal(e, fault.as_deref(), worked, by),
+                    None => antigravity::refusal(e, worked, &kit.args, &self.model),
                 }));
                 return out;
             }
@@ -884,7 +936,7 @@ impl Backend for Acp {
             // Its text would be lost among the replayed history.
             return Err("the agent is at work on its own; try again when it is done".into());
         }
-        self.check_own_servers(kit, Path::new(workspace))?;
+        self.check_alone(kit, Path::new(workspace))?;
         match self.load(kit, workspace, Duration::from_millis(1_500)) {
             Ok(()) => {
                 self.workspace = PathBuf::from(workspace);
@@ -941,20 +993,16 @@ fn main() {
 mod tests {
     use daimon_adapter_kit::Backend as _;
 
-    /// Steer is declared only where the agent has a native steer with its
-    /// own receipt (`MiniMax` Code's `mcode/session/steer`, acknowledged by
-    /// its answer). No profile emulates it by interrupting and submitting
-    /// again (cross-check a6): that could repeat work already exposed.
+    /// Steer is declared only where the agent has a native steer that says
+    /// when the model got it (Goose's). No profile emulates it by interrupting
+    /// and submitting again (cross-check a6): that could repeat work already
+    /// exposed.
     #[test]
     fn steer_only_where_the_agent_steers_natively() {
         let acp = super::Acp::default();
         for profile in super::AGENTS {
             let caps = acp.capabilities(profile);
-            assert_eq!(
-                caps.map(|c| c.steer),
-                Some(profile == "minimax"),
-                "{profile}"
-            );
+            assert_eq!(caps.map(|c| c.steer), Some(profile == "goose"), "{profile}");
         }
     }
 }

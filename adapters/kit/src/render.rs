@@ -51,17 +51,10 @@ pub fn steer(i: &TurnInput) -> String {
     inputs(std::slice::from_ref(i)).concat()
 }
 
-/// A submitted turn: the continuity seed of a new native session (once),
-/// the standing identity where the harness has no instruction channel, and
+/// A submitted turn: the continuity seed of a new native session (once) and
 /// the inputs.
-pub fn prompt(turn: &[TurnInput], seed: Option<&str>, identity: Option<&str>) -> String {
+pub fn prompt(turn: &[TurnInput], seed: Option<&str>) -> String {
     let mut out = String::new();
-    if let Some(identity) = identity {
-        let _ = write!(
-            out,
-            "[Standing identity]\n{identity}\n[end of standing identity]\n\n"
-        );
-    }
     if let Some(seed) = seed {
         let _ = write!(
             out,

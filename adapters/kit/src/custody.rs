@@ -98,7 +98,7 @@ pub(crate) fn private_bytes(path: &Path, limit: u64) -> Result<Vec<u8>, String> 
 }
 
 /// The value a secret's file holds.
-pub(crate) fn secret(path: &Path) -> Result<String, String> {
+pub fn secret(path: &Path) -> Result<String, String> {
     String::from_utf8(private_bytes(path, 64 * 1024)?)
         .map(|v| v.trim().to_string())
         .map_err(|_| "the file is not text".into())

@@ -43,10 +43,12 @@ pub(crate) fn refusal(error: &Value, worked: bool, args: &Args, model: &str) -> 
             worked,
         };
     }
-    match super::quota(error) {
-        Some(End::Busy) if !worked => End::Busy,
-        _ => End::Failed(format!("session/prompt: {error}")),
+    let words = error.to_string().to_lowercase();
+    let busy = ["overload", "busy", "503", "529"];
+    if !worked && busy.iter().any(|b| words.contains(b)) {
+        return End::Busy;
     }
+    End::Failed(format!("session/prompt: {error}"))
 }
 
 /// The refusal itself, with at most its reset behind it: not a text that

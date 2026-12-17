@@ -7,7 +7,7 @@ own translation. No model, no network.
 usage: native_fixture.py FACE STATE_DIR [native arguments...]
        native_fixture.py version STATE_DIR
        native_fixture.py usage --json    (Antigravity's, state in DAIMON_FIXTURE_STATE)
-FACE: claude-sdk | claude-console | codex | acp | agy | muse
+FACE: claude-sdk | claude-console | codex | goose | agy | muse
 """
 import pathlib
 import resource
@@ -36,9 +36,9 @@ def main():
     elif face == 'codex':
         from codex_fixture import AppServer
         AppServer(state, rest).run()
-    elif face == 'acp':
-        from acp_fixture import Agent
-        Agent(state, rest).run()
+    elif face == 'goose':
+        from goose_fixture import Goose
+        Goose(state, rest).run()
     elif face == 'agy':
         from agy_fixture import Agy
         Agy(state, rest).run()

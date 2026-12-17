@@ -9,6 +9,7 @@ import os
 import pathlib
 import shutil
 import sys
+import tempfile
 
 HERE = pathlib.Path(__file__).resolve().parent
 FIXTURE = str(HERE.parent / 'native_fixtures' / 'native_fixture.py')
@@ -27,16 +28,26 @@ ROUTES = {
     'claude-agent-sdk': ('daimon-claude-adapter', 'agent-sdk', 'claude-sdk'),
     'claude-console': ('daimon-claude-adapter', 'console', 'claude-console'),
     'codex': ('daimon-codex-adapter', 'app-server', 'codex'),
-    'acp-qwen': ('daimon-acp-adapter', 'qwen', 'acp'),
-    'acp-goose': ('daimon-acp-adapter', 'goose', 'acp'),
+    'acp-goose': ('daimon-acp-adapter', 'goose', 'goose'),
     'acp-antigravity': ('daimon-acp-adapter', 'antigravity', 'agy'),
     'acp-muse': ('daimon-acp-adapter', 'muse', 'muse'),
-    'acp-minimax': ('daimon-acp-adapter', 'minimax', 'acp'),
 }
 
 # Options per route: a surviving console's running turn is awaited no
 # longer than the journeys' turn deadline before the console is restarted.
 OPTIONS = {'claude-console': ['recover-wait-ms=2000']}
+KEY = None
+
+
+def account():
+    """The options of Goose's account: a local one that nothing calls, with a
+    private file for its key, which goes with this process."""
+    global KEY
+    if not KEY:
+        KEY = tempfile.NamedTemporaryFile('w', prefix='fixture-key-')
+        KEY.write('fixture-key')
+        KEY.flush()
+    return ['provider=local', 'host=http://127.0.0.1:9', 'model=fixture', f'key-file={KEY.name}']
 
 
 def adapter_args(route, test_faults=True):
@@ -56,7 +67,7 @@ def adapter_args(route, test_faults=True):
                 '--version-arg', 'version', '--version-arg', '{state_dir}']
     if face == 'agy':
         args += ['--env', 'DAIMON_FIXTURE_STATE={state_dir}']
-    for o in OPTIONS.get(route, []):
+    for o in OPTIONS.get(route, []) + (account() if face == 'goose' else []):
         args += ['--option', o]
     if test_faults:
         args.append('--test-faults')
