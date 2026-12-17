@@ -125,7 +125,7 @@
     if(toolbarHost)toolbarHost.insertBefore(toolbar,toolbarHost.firstChild);
     shell.dataset.railDocked=String(docked);
     timeline.before(shell);content.append(timeline,view);
-    let binding,epoch=0,inventory=new Map(),rows=new Map(),pin,expanded,technical=false,allowed=false,loading=false,complete=false,restoreChecked=false;
+    let binding,epoch=0,inventory=new Map(),rows=new Map(),pin,expanded,technical=false,allowed=false,loading=false,complete=false,restoreChecked=false,scopeSaved=false;
     let statusFailureAt, statusFailureTimer;
     const reviewed=new Map(), visibleResults=new Map();
     const reviewKey='interaction.reviewed-session-results.v1';
@@ -297,10 +297,12 @@
       renderSelection();syncAudio();
     }
     function resetBinding(next){
-      clearStatusFailure();epoch++;loading=false;binding=next;stream?.reset();loadReviewed();restoreChecked=false;showAll=false;
+      clearStatusFailure();epoch++;loading=false;binding=next;stream?.reset();loadReviewed();restoreChecked=false;
       // A saved selection holds the input until the sessions are read, or until
-      // the person picks another destination.
-      const previous=saved(),held=id=>id?{id,title:'Saved session'}:undefined;pin=held(previous?.id);expanded=held(previous?.view);syncScope();inventory.clear();rows.clear();list.replaceChildren();leave();
+      // the person picks another destination. It is read only here: after that
+      // the choices of this view count, whatever the storage says.
+      const previous=saved(),held=id=>id?{id,title:'Saved session'}:undefined;pin=held(previous?.id);expanded=held(previous?.view);
+      scopeSaved=typeof previous?.all==='boolean';showAll=previous?.all===true;syncScope();inventory.clear();rows.clear();list.replaceChildren();leave();
       allowed=false;complete=false;shell.hidden=false;toolbar.hidden=hosted||!selected();status.textContent='';retryStatus.hidden=true;onReady(false);onTarget();
     }
     let refreshFlight;
@@ -329,9 +331,9 @@
             status.textContent='Your selected session changed. Select it again before sending; the current destination has not been replaced.';
         }
         if(!restoreChecked){
-          restoreChecked=true;const previous=saved();showAll=typeof previous?.all==='boolean'?previous.all:value.default_filter==='all';syncScope();
-          if(previous?.id){const row=inventory.get(previous.id);pin=row?.destination&&!row.is_entry?{id:row.id,title:row.title,destination:copy(row.destination)}:{id:previous.id,title:'Unavailable saved session'};}
-          const viewId=previous?.view,viewRow=inventory.get(viewId);
+          restoreChecked=true;if(!scopeSaved)showAll=value.default_filter==='all';syncScope();
+          if(pin){const row=inventory.get(pin.id);pin=row?.destination&&!row.is_entry?{id:row.id,title:row.title,destination:copy(row.destination)}:{id:pin.id,title:'Unavailable saved session'};}
+          const viewId=expanded?.id,viewRow=inventory.get(viewId);
           if(canOpen(viewRow))open(viewRow,{restore:true});
           else if(viewId)expanded={id:viewId,title:'Unavailable saved session'};
           if((pin&&!pin.destination)||(expanded&&!expanded.is_entry&&!expanded.destination&&!expanded.readOnly))status.textContent='Your saved session is unavailable. Select a destination before sending.';

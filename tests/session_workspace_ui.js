@@ -302,6 +302,17 @@ if(require.main===module)(async()=>{
   released.byLabel('Back to the conversation').click();released.byLabel('Send to the conversation').click();
   assert.equal(released.control.canSend(),true,'The person can always return the input to the conversation');
   released.failWorkspace(false);await released.control.refresh('binding');assert.equal(released.control.capture(),undefined);
+  // The choice of this view stays, also when it cannot be stored or another tab stores its own.
+  for(const spoil of [view=>{view.storage.set=()=>{throw Error('full');};},view=>{const value=JSON.parse(storage.get('interaction.followed-session.v1'));other=JSON.stringify({...value,id:inventory.find(row=>row.destination?.source==='session:8').id});}]){
+    for(const release of [true,false]){
+      var other;const view=boot({storage:new Map(storage)});view.setSessions(inventory);view.failWorkspace(true);await view.control.refresh('binding');
+      other=undefined;spoil(view);
+      if(release)view.byLabel('Send to the conversation').click();
+      if(other)view.storage.set('interaction.followed-session.v1',other);
+      view.failWorkspace(false);await view.control.refresh('binding');await tick();
+      assert.equal(view.control.canSend(),true);assert.equal(view.control.capture()?.reference.source,release?undefined:'session:7');
+    }
+  }
   const foreign=boot({storage});await foreign.control.refresh('different-binding');assert.equal(foreign.control.capture(),undefined,'Another binding cannot adopt the saved target');
   const allProfile=boot({defaultFilter:'all'});allProfile.setSessions(inventory);await allProfile.control.refresh('binding');assert.equal(allProfile.rows().length,3,'Explicit receiving profile can select all registered sessions');
   const f=boot();await f.control.refresh('binding');
