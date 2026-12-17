@@ -244,10 +244,8 @@ pub(crate) fn undrained(view: &Observation, flag: &Flag) -> Result<Vec<String>, 
                 events.iter().any(|e| e.event_id == sent)
             })
         });
-        let ended = matches!(
-            o.phase,
-            Phase::Answered | Phase::Interrupted | Phase::Resolved { .. }
-        );
+        // Nothing more comes of it by itself, so nothing is waited for.
+        let ended = o.phase.is_terminal() || matches!(o.phase, Phase::Unanswered { .. });
         if !ended || !returned {
             left.push(id.to_string());
         }
@@ -566,6 +564,30 @@ mod tests {
         let withdrawn = other.with(|s| s.withdraw(&o.requester, Some("r1"), 2));
         assert!(matches!(withdrawn, Some(Ok(_))));
         assert!(undrained(&s.obs(), &other).is_ok_and(|l| l.is_empty()));
+    }
+
+    /// One whose work was cut gets no answer by itself: it holds no start.
+    #[test]
+    fn a_lost_request_of_the_earlier_form_holds_no_start() {
+        let mut s = sim::Sim::new();
+        let sid = s.conversation("100:8", "h");
+        let flag = flag();
+        let o = Obligation {
+            id: "r1".into(),
+            requester: ConversationKey::new("100:7"),
+            executor: ConversationKey::new("100:8"),
+            instruction: "i1".into(),
+            author: json!({"kind": "session_request"}),
+            state: "open".into(),
+            epoch: String::new(),
+        };
+        let registered = flag.with(|s| s.register_obligation(&o, 1));
+        assert!(matches!(registered, Some(Ok(()))));
+        s.session_request("100:8", "what do you know?");
+        let (turn, _) = s.start(&sid);
+        assert!(undrained(&s.obs(), &flag).is_ok_and(|l| l == ["r1"]));
+        s.outcome(&sid, &turn, daimon_core::model::TurnResult::Uncertain);
+        assert!(undrained(&s.obs(), &flag).is_ok_and(|l| l.is_empty()));
     }
 
     #[test]

@@ -4,8 +4,19 @@
 use std::io::{Read, Seek, SeekFrom};
 use std::os::unix::fs::{FileExt as _, MetadataExt as _};
 
-use daimon_adapter_kit::Journal;
+use daimon_adapter_kit::{End, Journal};
+use daimon_core::model::EarlyStop;
 use serde_json::Value;
+
+/// A tool's hook ended the turn (`continue: false`, as a loop guard does):
+/// no Stop hook and no last word follow, and the session can go on (#1665).
+pub fn hook_stopped() -> End {
+    End::Incomplete(EarlyStop {
+        reason: "hook_stopped".into(),
+        can_continue: true,
+        ..EarlyStop::default()
+    })
+}
 
 /// The text of a message's content (a string or text blocks).
 pub fn text(content: &Value) -> String {
@@ -19,6 +30,42 @@ pub fn text(content: &Value) -> String {
             .join(""),
         _ => String::new(),
     }
+}
+
+/// Whether this content is what Claude writes where a turn was interrupted: a
+/// list of one text block. The same words typed by a person are a plain string.
+pub fn interrupted(content: &Value) -> bool {
+    let Some([block]) = content.as_array().map(Vec::as_slice) else {
+        return false;
+    };
+    matches!(
+        block["text"].as_str(),
+        Some("[Request interrupted by user]" | "[Request interrupted by user for tool use]")
+    )
+}
+
+/// The prompt of an entry that someone submitted, by the entry's own marks and
+/// never by its words: what the console wrote for itself (the summary of a
+/// compaction, a hook's reason) is marked so, and a prompt that joined a
+/// running turn is an attachment.
+pub fn typed(e: &Value) -> Option<String> {
+    let attached = &e["attachment"];
+    let (marks, content) = match e["type"].as_str()? {
+        "user" => (e, &e["message"]["content"]),
+        "attachment"
+            if attached["type"] == "queued_command"
+                && attached["commandMode"] != "task-notification" =>
+        {
+            (attached, &attached["prompt"])
+        }
+        _ => return None,
+    };
+    let its_own = ["isMeta", "isCompactSummary", "isSidechain"]
+        .iter()
+        .any(|mark| marks[*mark] == true);
+    let text = text(content);
+    let its_own = its_own || content[0]["type"] == "tool_result" || interrupted(content);
+    (!its_own && !text.trim().is_empty()).then_some(text)
 }
 
 /// The ids of a message's tool calls (`tool_use`, `id`) or of the calls its
@@ -131,6 +178,11 @@ impl Cursor {
             return None;
         }
         Some(format!("v3:{}:{:016x}", self.offset, self.prefix))
+    }
+
+    /// The end of the last complete line counted, in bytes.
+    pub fn offset(&self) -> u64 {
+        self.offset
     }
 
     /// The same count as [`lines`] (a last line without its newline
@@ -250,24 +302,32 @@ pub fn history_with_anchors(
         })
         .filter(|(_, t)| !t.trim().is_empty())
         .collect();
-    let place = |r: &String| -> Option<u64> {
-        let mut parts = r.split(':');
-        if parts.next() != Some("v3") {
-            return None;
-        }
-        let len: usize = parts.next()?.parse().ok()?;
-        let hash = u64::from_str_radix(parts.next()?, 16).ok()?;
-        if parts.next().is_some() || len > body.len() {
-            return None;
-        }
-        let prefix = &body[..len];
-        if len > 0 && prefix.last() != Some(&b'\n') {
-            return None;
-        }
-        (fnv_more(FNV_BASIS, prefix) == hash)
-            .then(|| prefix.iter().fold(0, |n, b| n + u64::from(*b == b'\n')))
-    };
+    let place =
+        |r: &String| prefix(&body, r).map(|p| p.iter().fold(0, |n, b| n + u64::from(*b == b'\n')));
     (history, refs.iter().map(place).collect())
+}
+
+/// The part of a transcript that an anchor reference stands after, if the
+/// transcript still begins with exactly that.
+fn prefix<'a>(body: &'a [u8], reference: &str) -> Option<&'a [u8]> {
+    let mut parts = reference.split(':');
+    if parts.next() != Some("v3") {
+        return None;
+    }
+    let len: usize = parts.next()?.parse().ok()?;
+    let hash = u64::from_str_radix(parts.next()?, 16).ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    let prefix = body.get(..len)?;
+    let whole_lines = prefix.last().is_none_or(|b| *b == b'\n');
+    (whole_lines && fnv_more(FNV_BASIS, prefix) == hash).then_some(prefix)
+}
+
+/// Where in this transcript an anchor reference stands, in bytes.
+pub fn offset(path: &str, reference: &str) -> Option<u64> {
+    let body = std::fs::read(path).ok()?;
+    prefix(&body, reference).map(|p| p.len() as u64)
 }
 
 /// Moves a transcript into the project directory of another workspace
@@ -346,6 +406,41 @@ mod tests {
         assert!(std::fs::remove_dir(&path).is_ok());
         assert_eq!(c.lines(p), Some(0));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// What somebody submitted is told by the marks of its entry, not by its
+    /// words (review of #1710, r3).
+    #[test]
+    fn what_the_console_wrote_for_itself_is_known_by_its_marks() {
+        use serde_json::json;
+        let words = "This session is being continued from a previous conversation";
+        let user = |marks: serde_json::Value| {
+            let mut e = json!({ "type": "user", "message": { "content": words } });
+            if let (Some(e), Some(marks)) = (e.as_object_mut(), marks.as_object()) {
+                e.extend(marks.clone());
+            }
+            super::typed(&e)
+        };
+        assert_eq!(user(json!({})).as_deref(), Some(words));
+        for mark in ["isMeta", "isCompactSummary", "isSidechain"] {
+            assert_eq!(user(json!({ mark: true })), None);
+        }
+        let joined = |mode: &str| {
+            super::typed(&json!({ "type": "attachment", "attachment":
+                { "type": "queued_command", "commandMode": mode, "prompt": words } }))
+        };
+        assert_eq!(joined("prompt").as_deref(), Some(words));
+        assert_eq!(joined("task-notification"), None);
+        for words in [
+            "[Request interrupted by user]",
+            "[Request interrupted by user for tool use]",
+        ] {
+            let typed = |content: serde_json::Value| {
+                super::typed(&json!({ "type": "user", "message": { "content": content } }))
+            };
+            assert_eq!(typed(json!(words)).as_deref(), Some(words));
+            assert_eq!(typed(json!([{ "type": "text", "text": words }])), None);
+        }
     }
 
     fn entry(kind: &str, uuid: &str, text: &str) -> String {

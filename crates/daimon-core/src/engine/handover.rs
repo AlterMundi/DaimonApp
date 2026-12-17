@@ -334,6 +334,7 @@ impl Core {
                 .get(&conv)
                 .and_then(|c| c.session.clone())
             {
+                core.failures.remove(&sid);
                 if core.links.remove(&sid).is_some() {
                     core.effect(super::Effect::End {
                         session: sid,
@@ -962,6 +963,7 @@ impl Core {
                     restart: false,
                 });
                 core.links.remove(&sid);
+                core.failures.remove(&sid);
             }
             Ok(())
         })

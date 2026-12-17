@@ -43,7 +43,7 @@ item is not merged; a step that keeps all of them may delete anything else.
 | C1 | **Each daimon stays itself** | Identity, keys, signed bindings, Tribe membership, standing identity per body, its memory (DMK) untouched |
 | C2 | **Each conversation stays the same place** | Same id from the human's side (Telegram topic, web, Matrix), its full history readable, its workspace, its paired human, its checkpoint |
 | C3 | **The native thread of thought continues** | The current native session resumes; when it cannot (harness change, incompatible store), the new session starts from a continuity seed and the old one is archived read-only, never deleted |
-| C4 | **No human word is lost silently or answered twice** | Every received original keeps its receipts; an `uncertain` one reaches the human with a resolve action, never replayed automatically |
+| C4 | **No human word is lost silently or answered twice** | Every received original keeps its receipts; an `uncertain` one is told to the human, never replayed automatically, and holds nothing back: nobody has to settle it |
 | C5 | **Work in flight is carried, not dropped** | At cutover a conversation is at rest, or its running turn finishes first; queued and retained originals move with it; goals keep objective, status and authorship |
 | C6 | **Beings can still reach each other** | Who can address whom (Tribe, mailbox, A2A, session requests) is the same set, or wider only by an explicit human decision |
 | C7 | **What was published stays reachable** | Home artifacts, publications and their links keep resolving |
@@ -158,7 +158,7 @@ text formats.
 | Id | Journey | Protects | Classes | Implemented today by (all in CI) |
 |---|---|---|---|---|
 | J1 | Every original is kept and answered once, and its complete reply becomes visible; the native result and the delivery of each part to each destination are observed separately, and a lost acknowledgement of the last published part leaves that delivery uncertain, not the turn (M1 adds the case, with a restart) | C4 | — | `scripts/parity_soak.py --smoke --strict` invariants (`lost_original`, `unsafe_replay`, `partial_marked_complete`, `no_visible_status_or_reply`, `reply_without_native_terminal`); `tests/ingress_io.py`, `tests/original_delivery_io.py`, `tests/late_originals_io.py` |
-| J2 | Under each fault, J1 holds and the topic serves again | C4, C5 | F1 | Parity soak faults `worker_crash`, `gateway_restart`, `telegram_restart`, `acp_reconnect`, `quota_refusal`, `expired_permits`, `deploy_rollback` |
+| J2 | Under each fault, J1 holds and the topic serves again by itself, also after its worker is killed in a tool or while it thinks | C4, C5 | F1 | Parity soak faults `worker_crash`, `gateway_restart`, `telegram_restart`, `acp_reconnect`, `quota_refusal`, `expired_permits`, `deploy_rollback` |
 | J3 | A human message sent during a running turn reaches that turn, whatever its kind (text, reply quoting the turn, voice transcript, file); a steer whose acknowledgement is lost is neither duplicated nor dropped after a restart (M1 adds the case) | C4 | F5, F13 | `tests/media_steer_io.py`, `tests/conversation_live_response_http_io.py`, `tests/ingress_io.py` |
 | J4 | An answer reaches the original it was promised to, on that original's surface, after a handoff, a continuation, a consultation or a late packet; one owner answers it exactly once; a result covering originals with different audiences shows each audience only its authorized part; an arbiter stays limited to one answer. Run Claude → Codex and Codex → Claude, including a return after the initial turn closed (M1 adds the cases; M3 runs them on the real adapters) | C2, C4 | F14 | `tests/session_requests_io.py`, `tests/routed_native_returns_io.py`, `tests/workflow_native_returns_io.py`, `tests/handoff_direct_work_io.py`, `tests/late_originals_io.py` |
 | J5 | Goals keep their objective, status and authorship, and the session controls its goal inside and outside a turn; with J7, one sequence: hook ready to continue, a human correction arrives, the human pauses, a stale continuation arrives late, Gateway restarts. Outcome: the pause holds, zero later continuations, one answer to the correction (M1 adds the sequence) | C5, C8 | F6 | `tests/goal_controls_io.py`, `goal_activation_io.py`, `goal_delegation_io.py`, `goal_recovery_io.py`, `goal_inspection_io.py`, `goal_objective_repair_io.py`, `warm_controller_io.py` |
@@ -646,11 +646,13 @@ completed goal ends its chains; a later hop is refused `chain_revoked`. A
 goal the conversation set for itself carries no human authority. *Queue*: per
 conversation, human originals first; phases
 `queued → submitting → accepted → answered`,
-`retained_unsent` (retried by the core delivery loop) or `uncertain` (fences
-that session, shown to the human with a resolve action). Every attempt to
+`retained_unsent` (retried by the core delivery loop) or `uncertain` (told to
+the human, never sent again by itself; it holds the session only while the
+worker that ran it lives, see below). Every attempt to
 hand an original to the harness, by `submit` or by `steer`, has a stable
 attempt id and ends in one of: *not sent* (proven), *incorporated*
-(acknowledged), or *exposed, unconfirmed*; a late acknowledgement adds
+(acknowledged), or *unknown* (it may have run and nobody can say); until then
+it is *exposed, unconfirmed*. A late acknowledgement adds
 evidence to the same attempt and never opens a new one. *Turn*: one adapter
 execution; at most one per session. A human original that arrives while a turn
 runs is offered through `steer` when declared, whatever its kind (text,
@@ -736,6 +738,38 @@ for its audience, that says why and that it can be continued; a
 consultation or a session request returns the same. One that never confirms the
 stop stays `uncertain`, and its one notice says both. A human's Stop and a hold
 keep their own words.
+*An accepted original always has an owner* (#1667, #1665). A turn that its
+worker does not get ready in `prepare_deadline_ms` (3 minutes) is proven unsent:
+the worker is ended and the originals are `retained_unsent`, with the usual
+notice and retry. That bound ends at `commit`; afterwards only the silence above
+counts. *What is left `uncertain` holds nobody*: its native turn may still run in
+the worker that lost it, so the core ends that worker and its processes, and
+nothing is served until a new one opened. That open is the end of the hold, for
+every author and for a goal continuation, also where a stop at the deadline was
+never confirmed, because an adapter opens only after it ended, or waited for the
+end of, what an earlier worker left (a console that outlives its worker is ended).
+The original stays recorded as `uncertain`; its notice, told once, says that the
+work was cut, that nothing is repeated and that the conversation goes on. The
+next turn's input carries one line that says so to the model, which then checks
+before it repeats an effect. *An attempt, prompt or steer, that no worker answered
+stays open when its turn ends, whatever the result* and whatever was told about
+its original before. The worker gets `interrupt_grace_ms` to answer (none after an
+`uncertain` result) and serves nothing meanwhile; then the next one is asked for
+that turn in `open` (`recovering`). Declined, or not among the attempts that may
+have reached the harness (`given`, 1.9), it is proven unsent and waits again;
+incorporated, it shares its turn's result; only if neither worker can say is it
+uncertain, and told. `tests/interleavings.rs` checks every order of these events
+up to a depth. An entry may let a human settle it or send it again
+(the test entry's `/resolve`); nothing waits for that, nor for an original in
+`reconciliation` or `unanswered`, nor for an uncertain delivery. An original
+that no human wrote (a request, a question, a module's) is told at the
+conversation's home, or at the first human message where there was none; a goal
+continuation left `uncertain` is told at the home.
+A session that does not open (`open_failed`, a worker that ends before it opens,
+an adapter that does not start) is tried again with a new worker after
+`retry_backoff_ms`, doubled each time up to `retry_backoff_max_ms`, and at once
+when a human writes. From the second failure in a row its human is told, once
+until it opens.
 *Late text* (#1680): what a native session writes outside any turn, after an
 interrupt or woken by its own background work, is published as its own text
 (`late_text {id, turn?, text}`), once per id, where the request that started the
@@ -789,8 +823,8 @@ first consumer.
 version; capabilities: `resume`, `steer`, `interrupt`, `external_writer`
 (another writer can type into the native session, as a human in the Claude
 console's terminal; the adapter reports such input as an attributed original
-after the fact, and the core treats the session as possibly written between
-turns),
+after the fact, kept once per id (1.9), and the core treats the session as
+possibly written between turns),
 `native_goal: {set, clear, pause?}`,
 `attachments` (kinds), `acceptance_receipt`, `work_receipt`,
 `identity_readback`, `quota_probe`, `controller_tools`. Gateway routes on
@@ -803,7 +837,7 @@ or the adapter's configuration, never from the harness's ambient environment
 
 | Operation | Required | Meaning |
 |---|---|---|
-| `open(conversation, workspace, identity, seed?)` | yes | Create or resume the native session in that workspace; standing-identity readback (or attestation where no readback exists) is a precondition, once per session revision and not per turn; a module (Matrix) is never a per-turn precondition, and only a body with no verified binding yet waits for its first check (F11); return `native_session` |
+| `open(conversation, workspace, identity, seed?)` | yes | Create or resume the native session in that workspace; standing-identity readback (or attestation where no readback exists) is a precondition, once per session revision and not per turn; from 1.9 the configuration may carry the owner's `standing_identity` text, given to the harness while the adapter attests the name (#1605); a module (Matrix) is never a per-turn precondition, and only a body with no verified binding yet waits for its first check (F11); return `native_session` |
 | `submit(turn, originals[])` | yes | Each original names its author and, from 1.8, its `place`: equal names mean the same destination and readers. Two-phase: adapter sends `prepare`, Gateway records exposure, replies `commit`; only then the prompt goes to the model |
 | `steer(attempt, original)` | if `steer` | Deliver into the running turn under a stable attempt id; answer `declined` (proven not sent; it stays queued), `incorporated`, or nothing (exposed, unconfirmed: never re-queued automatically, reconciled like `uncertain`) |
 | `interrupt(turn)` | yes, natively or by a proven equivalent | Stop that turn at the next safe boundary; never affects other sessions. An adapter without native interrupt proves another effective way to stop **that** turn (for example ending its worker and writing `interrupted`) in its conformance profile before it serves any conversation that promises C8 |

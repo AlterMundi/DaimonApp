@@ -107,11 +107,13 @@ impl Core {
             if let Some(mut old) = previous.clone() {
                 old.state = SessionState::Archived;
                 core.put_session(old.clone());
+                core.close_attempts(&old.id);
                 core.effect(Effect::End {
                     session: old.id.clone(),
                     restart: false,
                 });
                 core.links.remove(&old.id);
+                core.failures.remove(&old.id);
             }
             conv.revision += 1;
             let sid = SessionId::new(format!("{}~{}", conv.id, conv.revision));
@@ -422,6 +424,7 @@ impl Core {
             .ok_or(ContinuationRefusal::Held)?;
         if conv.stop.is_some()
             || session.state != SessionState::Open
+            || self.link(sid).ending
             || conv.session.as_ref() != Some(sid)
             || self.held(&conv.id, sid)
         {
@@ -1148,9 +1151,9 @@ impl Core {
 
     // ---- resolve actions ------------------------------------------------
 
-    /// The human resolves an uncertain original. `send_again` queues it
-    /// again by the human's explicit decision; nothing is ever replayed
-    /// automatically.
+    /// A human settles an uncertain original, where the entry offers it: no
+    /// conversation waits for it. `send_again` queues it again by the human's
+    /// explicit decision; nothing is ever replayed automatically.
     pub fn resolve(
         &mut self,
         now: Timestamp,
@@ -1171,14 +1174,6 @@ impl Core {
                 Phase::Resolved { action }
             };
             core.force_phase(original, phase);
-            let session = core
-                .state
-                .conversations
-                .get(&o.conversation)
-                .and_then(|c| c.session.clone());
-            if let Some(sid) = session {
-                core.refresh_fence(&sid);
-            }
             Ok(())
         })
     }
@@ -1220,6 +1215,34 @@ impl Core {
             core.notice(None, address, Vec::new(), text);
             Ok(())
         })
+    }
+
+    /// The same, about a state that changes: `state` is written with the
+    /// notice, as the last one told of `topic` ([`Core::told_state`]).
+    pub fn notify_state(
+        &mut self,
+        now: Timestamp,
+        address: crate::model::ReturnAddress,
+        text: String,
+        (topic, state): (&str, &str),
+    ) -> Result<(), CoreError> {
+        self.run(now, |core| {
+            core.notice(None, address, Vec::new(), text);
+            core.meta_writes
+                .push((format!("told:{topic}"), state.to_string()));
+            Ok(())
+        })
+    }
+
+    /// The state of `topic` that was told last, if any was.
+    pub fn told_state(&self, topic: &str) -> Result<Option<String>, CoreError> {
+        self.store.meta(&format!("told:{topic}"))
+    }
+
+    /// The owner's standing identity as it is now: a session takes it when
+    /// its next worker opens it. One that is open is not disturbed (#1605).
+    pub fn set_standing_identity(&mut self, text: String) {
+        self.config.adapter.standing_identity = Some(text);
     }
 
     /// Deliveries a surface should publish, oldest first. A late text of a
@@ -1332,10 +1355,23 @@ impl Core {
         })
     }
 
-    pub(crate) fn external_original(&mut self, sid: &SessionId, label: String, text: String) {
+    pub(crate) fn external_original(
+        &mut self,
+        sid: &SessionId,
+        id: Option<String>,
+        label: String,
+        text: String,
+    ) {
         let Some(mut s) = self.state.sessions.get(sid).cloned() else {
             return;
         };
+        let dedup = id.map(|id| format!("external:{id}"));
+        if dedup.as_ref().is_some_and(|key| {
+            let key = (s.conversation.clone(), key.clone());
+            self.state.dedup.contains_key(&key)
+        }) {
+            return;
+        }
         s.external_writes = true;
         let conversation = s.conversation.clone();
         self.put_session(s);
@@ -1371,7 +1407,7 @@ impl Core {
             phase: Phase::Answered,
             attempts: Vec::new(),
             declined_by: Vec::new(),
-            dedup: None,
+            dedup,
             envelope: None,
         });
         self.emit(EventKind::OriginalReceived {

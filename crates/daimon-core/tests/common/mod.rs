@@ -102,7 +102,8 @@ impl Sim {
             caps: BTreeMap::new(),
             default_caps: caps,
             version: "v1".into(),
-            seq: 1_000,
+            // Never the keys of an earlier run: time moves faster than them.
+            seq: u32::try_from(now).unwrap(),
         };
         sim.drain();
         sim

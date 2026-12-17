@@ -314,6 +314,18 @@ def final_after_text(w):
         assert got == want, f'{extra}: {got}'
 
 
+def hook_stop(w):
+    """A tool's hook ends the turn (a loop guard, #1665): the core is told that
+    it stopped early, and the same session goes on."""
+    w.opened()
+    w.send(*turn('t1', 'Try it [fixture:hook_stop]'))
+    out = w.wait('outcome', 10, turn='t1')
+    assert out and texts(out['result']) == ['I try once more'], out
+    assert out.get('stopped_early') == {'reason': 'hook_stopped', 'can_continue': True}, out
+    got = texts(w.run('t2', 'Go on'))
+    assert 'remember 1 earlier' in got[0], got
+
+
 def late_result(w):
     """A goal's turn ends at its Stop hook. Its late result belongs to it,
     not to the next turn."""
@@ -470,6 +482,7 @@ CHECKS = [
     ('3 a subagent neither speaks nor ends the turn', nested, BOTH, {}),
     ('3 the answer in the result only, once', result_only, BOTH, {}),
     ('3 the final answer after an intermediate text, once', final_after_text, BOTH, {}),
+    ('3 a turn that a tool hook ends stopped early', hook_stop, BOTH, {}),
     ('3 a late result stays with its turn', late_result, BOTH, {}),
     ('3 a continuation owns its answer', continuation, BOTH, {}),
     ('4 a refused initialize does not open', init_refused, BOTH, {'workspace': 'ws#refuse'}),

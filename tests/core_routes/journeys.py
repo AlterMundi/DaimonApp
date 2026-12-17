@@ -10,11 +10,16 @@ usage: journeys.py TARGET_DIR [route...]
 import json
 import os
 import pathlib
+import shutil
+import signal
+import subprocess
 import sys
+import tempfile
 import time
+import urllib.request
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / 'core_journeys'))
-from harness import GENERAL, OTHER, TOPIC, Entry, answers, check_j1_invariants  # noqa: E402
+from harness import GENERAL, OTHER, TOPIC, WAIT_SCALE, Entry, FakeBot, answers, check_j1_invariants  # noqa: E402
 from routes import ROUTES, entry_adapter  # noqa: E402
 
 TARGET = sys.argv[1]
@@ -331,6 +336,101 @@ def j13(route):
         e.close()
 
 
+# ---- J2 on the production entry: a killed worker never stops its topic -------
+class Production:
+    """The production entry with a route's adapter. It has no action to settle
+    anything: what is lost has to let the conversation go on by itself."""
+
+    def __init__(self, route):
+        self.root = pathlib.Path(tempfile.mkdtemp(prefix='core-production-'))
+        self.store, self.key, self.n, self.bot = str(self.root / 'flag.sqlite'), '-1001:8', 0, FakeBot()
+        self.flag('assign', self.key, 'new')
+        ready = self.root / 'ready.json'
+        (self.root / 'entry.json').write_text(json.dumps({
+            'dir': str(self.root / 'entry'), 'adapter': entry_adapter(TARGET, route),
+            'conversation': {'id': self.key, 'name': 'Killed', 'harness': route},
+            'flag_store': self.store, 'telegram': self.bot.api, 'telegram_pacing_ms': 0,
+            'status': '127.0.0.1:0', 'ready_file': str(ready),
+            'human': '100', 'being': 'test-being', 'embodiment': 'test-body'}))
+        self.log = open(self.root / 'entry.log', 'ab')
+        self.proc = subprocess.Popen([str(pathlib.Path(TARGET) / 'daimon-entry'), str(self.root / 'entry.json')],
+                                     stdout=self.log, stderr=self.log)
+        self.wait('the entry', lambda: ready.exists() and ready.read_text().strip())
+        self.status = 'http://' + json.loads(ready.read_text())['status']
+
+    def flag(self, *args):
+        subprocess.run([str(pathlib.Path(TARGET) / 'daimon-engine-flag'), self.store, *args], check=True,
+                       capture_output=True, timeout=20)
+
+    def say(self, text):
+        self.n += 1
+        self.flag('admit', self.key, 'old', 'telegram', 'human', f'tg:{self.n}', json.dumps({
+            'update_id': self.n, 'message': {'message_id': self.n, 'chat': {'id': -1001}, 'message_thread_id': 8,
+                                             'from': {'id': 100}, 'text': text}}))
+        return f'tg:{self.n}'
+
+    def outcome(self, dedup):
+        with urllib.request.urlopen(self.status + '/v1/observe', timeout=10) as r:
+            return next((o['outcome'] for o in json.loads(r.read())['originals'] if o['dedup'] == dedup), None)
+
+    def kill_worker(self, unread=None):
+        """`unread` is said while the worker does not read, and dies with it."""
+        mine = subprocess.run(['pgrep', '-f', f'^[^ ]*/daimon-[a-z]*-adapter .*{self.root}'], capture_output=True, text=True).stdout
+        # Not the helpers it started: a worker is the entry's own child.
+        workers = [p for p in map(int, mine.split())
+                   if pathlib.Path(f'/proc/{p}/stat').read_text().rsplit(')', 1)[1].split()[1] == str(self.proc.pid)]
+        assert len(workers) == 1, workers
+        if unread:
+            os.kill(workers[0], signal.SIGSTOP)
+            said = self.say(unread)
+            self.wait('it on its way', lambda: self.outcome(said) in ('in_flight', 'queued'))
+        os.kill(workers[0], signal.SIGKILL)
+        return unread and said
+
+    def native_records(self):
+        return [json.loads(p.read_text()) for p in (self.root / 'entry' / 'adapter').glob('native-*.json')]
+
+    def wait(self, what, pred, timeout=40):
+        end = time.time() + timeout * WAIT_SCALE
+        while time.time() < end:
+            if got := pred():
+                return got
+            time.sleep(0.05)
+        self.log.flush()
+        raise AssertionError(f'timed out waiting for {what}: {[m.get("text") for m in self.bot.sent]}\n'
+                             + (self.root / 'entry.log').read_text()[-3000:])
+
+    def close(self):
+        self.proc.kill()
+        self.proc.wait(10)
+        subprocess.run(['pkill', '-f', str(self.root)], check=False)
+        self.bot.close()
+        self.log.close()
+        shutil.rmtree(self.root, ignore_errors=True)
+
+
+def j2_killed(route):
+    e = Production(route)
+    try:
+        for what, how in (('In a tool', 'work_first=speak,tool_ms=6000'), ('Thinking', 'slow=6000')):
+            lost = e.say(f'{what} [fixture:{how}]')
+            e.wait('the turn at work', lambda: received(e, what) and (
+                'slow' in how or any(f'Understood: {what}' in m['text'] for m in e.bot.sent)))
+            time.sleep(0.5)
+            following = e.kill_worker(unread=f'After: {what}' if what == 'Thinking' else None) or e.say(f'After: {what}')
+            e.wait('the next message served', lambda: e.outcome(following) == 'settled')
+            # It is settled in the core before it is sent.
+            e.wait('its answer shown', lambda: any(f'After: {what}' in m['text'] for m in list(e.bot.sent)))
+            assert (received(e, what), received(e, f'After: {what}')) == (2, 1), 'sent again'
+            told = sum('cannot confirm' in m['text'] for m in e.bot.sent)
+            assert (e.outcome(lost), told) == ('uncertain', 1), (e.outcome(lost), told)
+            with e.bot.lock:
+                assert not any('esolve' in m['text'] for m in e.bot.sent), e.bot.sent
+                e.bot.sent.clear()
+    finally:
+        e.close()
+
+
 # ---- J14: a record that never settles does not exhaust a shared budget -----
 def j14(route):
     e = entry(route)
@@ -340,7 +440,11 @@ def j14(route):
         for i in range(3):
             v, _ = e.bot.send(*OTHER, f'Meanwhile {i}')
             tg_settled(e, v)
+        # Its own topic goes on too; a human may still send it again.
+        v, _ = e.bot.send(*TOPIC, 'Here as well')
+        tg_settled(e, v)
         o = e.telegram_original(e.observe(), u)
+        assert o['outcome'] == 'uncertain', o['outcome']
         e.resolve(original=o['id'], action='send_again')
         tg_settled(e, u)
     finally:
@@ -646,7 +750,8 @@ def main():
             cases.append((f'J4 {r}: audiences kept apart, an empty result answers nobody', lambda r=r: j4_audiences(r)))
     for r in SELECTED:
         target = 'codex' if r != 'codex' else 'claude-sdk'
-        cases += [(f'J6 {r}', lambda r=r: j6(r)),
+        cases += [(f'J2 {r}: the production entry goes on after its worker is killed', lambda r=r: j2_killed(r)),
+                  (f'J6 {r}', lambda r=r: j6(r)),
                   (f'J8 {r} (relocate, then -> {target})', lambda r=r, t=target: j8(r, t)),
                   (f'J9 {r}', lambda r=r: j9(r)), (f'J10 {r}', lambda r=r: j10(r)),
                   (f'J11 {r}', lambda r=r: j11(r)), (f'J12 {r}', lambda r=r: j12(r)),

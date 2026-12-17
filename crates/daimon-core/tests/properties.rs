@@ -199,6 +199,24 @@ proptest! {
             }
             check(&s, &mut results)?;
         }
+        // Whatever happened, the conversation goes on by itself.
+        let t = s.t();
+        s.core.resume(t, &c("c1")).unwrap();
+        s.drain();
+        let serve = |s: &mut Sim| {
+            s.sent.clear();
+            s.exit(&sid);
+            s.boot(&sid);
+            s.advance(2_000);
+            if let Some((turn, _)) = s.take_prepare(&sid) {
+                s.event(&sid, AdapterEvent::Prepared { turn: turn.clone() });
+                s.outcome(&sid, &turn, result(0));
+            }
+        };
+        (0..6).for_each(|_| serve(&mut s));
+        let last = s.say("c1", "still there?");
+        serve(&mut s);
+        prop_assert_eq!(s.outcome_of(&last), "settled");
         // No original is ever lost.
         let o = s.obs();
         for id in &received {

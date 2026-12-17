@@ -14,8 +14,8 @@ use crate::ids::{AttemptId, ConsultationId, DeliveryId, OriginalId, SessionId, T
 use crate::model::{
     AttemptState, AttemptVia, Audience, Author, ConsultationState, Delivery, DeliveryKind,
     DeliveryState, EarlyStop, Evidence, EvidenceKind, FenceReason, InputKind, InterruptCause,
-    InterruptReason, ObligationState, Original, Phase, Receipts, ResultPart, ReturnAddress,
-    SessionState, Spend, Surface, Turn, TurnResult, TurnState,
+    InterruptReason, ObligationState, Original, Phase, Receipts, RefusalReason, ResultPart,
+    ReturnAddress, SessionState, Spend, Surface, Turn, TurnResult, TurnState,
 };
 
 /// What a return appends to the consulted answer: the human's corrections
@@ -93,16 +93,21 @@ impl Core {
                     session: sid.clone(),
                     state: "open".into(),
                 });
+                self.failures.remove(sid);
+                // Before the session serves: what this worker reports as lost
+                // ran in an earlier one, and ends nothing here.
+                self.apply_recovered(sid, recovered);
+                self.close_attempts(sid);
                 if let Some(link) = self.links.get_mut(sid) {
                     link.opened = true;
                 }
-                self.apply_recovered(sid, recovered);
                 if let Some(workspace) = relocating {
                     self.send(sid, Request::Relocate { workspace });
                 }
                 self.sync_goal(sid);
             }
             AdapterEvent::OpenFailed { reason } => {
+                self.did_not_open(sid, &reason);
                 self.fence(sid, FenceReason::OpenFailed { reason });
             }
             AdapterEvent::Prepared { turn } => self.on_prepared(sid, &turn),
@@ -189,8 +194,8 @@ impl Core {
                 goal_revision,
                 reason,
             } => self.on_continuation_braked(sid, goal_revision, &reason),
-            AdapterEvent::ExternalOriginal { label, text } => {
-                self.external_original(sid, label, text);
+            AdapterEvent::ExternalOriginal { id, label, text } => {
+                self.external_original(sid, id, label, text);
             }
         }
     }
@@ -276,6 +281,7 @@ impl Core {
                 reason: FenceReason::IdentityMismatch { .. }
                     | FenceReason::HarnessMismatch { .. }
                     | FenceReason::OpenFailed { .. }
+                    | FenceReason::Uncertain { .. }
             }
         ) {
             s.state = SessionState::Opening;
@@ -420,6 +426,12 @@ impl Core {
         let state = a.state;
         let oid = a.original.clone();
         self.put_attempt(a);
+        if !turn.is_live()
+            && !self.has_open(&turn.id)
+            && let Some(link) = self.links.get_mut(sid)
+        {
+            link.steers_due = None;
+        }
         let Some(mut o) = self.state.originals.get(&oid).cloned() else {
             return;
         };
@@ -432,7 +444,6 @@ impl Core {
             {
                 self.force_phase(&oid, Phase::Queued);
             }
-            self.refresh_fence(&turn.session);
             return;
         }
         // Incorporated.
@@ -457,10 +468,12 @@ impl Core {
                     self.force_phase(&oid, Phase::Accepted);
                     self.answer_late(&turn.id, &oid, &parts);
                 }
-                TurnResult::Interrupted { .. } => self.force_phase(&oid, Phase::Interrupted),
-                TurnResult::RefusedBeforeWork { .. } | TurnResult::Uncertain => {}
+                TurnResult::Interrupted { .. } if asked_to_stop(&turn) => {
+                    self.force_phase(&oid, Phase::Interrupted);
+                }
+                // What its turn told was not told for this one.
+                _ => self.mark_uncertain(&oid, &turn),
             }
-            self.refresh_fence(&turn.session);
         } else if via == AttemptVia::Steer || o.phase == Phase::Submitting {
             self.set_phase(&oid, Phase::Accepted);
         }
@@ -506,9 +519,12 @@ impl Core {
                 })
                 .count()
         });
-        let doublings = u32::try_from(refusals.saturating_sub(1))
-            .unwrap_or(u32::MAX)
-            .min(32);
+        self.backoff(u32::try_from(refusals).unwrap_or(u32::MAX))
+    }
+
+    /// The wait after so many failures in a row.
+    fn backoff(&self, failures: u32) -> u64 {
+        let doublings = failures.saturating_sub(1).min(32);
         let base = self.config.retry_backoff_ms;
         base.saturating_mul(1u64 << doublings)
             .min(self.config.retry_backoff_max_ms.max(base))
@@ -546,7 +562,6 @@ impl Core {
         });
         let mut exposed = Vec::new();
         let mut not_sent = Vec::new();
-        let mut unacknowledged_steers = Vec::new();
         for mut a in self.attempts_of(tid) {
             match (a.state, a.via) {
                 (AttemptState::Pending, _) => {
@@ -573,23 +588,20 @@ impl Core {
                         });
                         not_sent.push(a.original.clone());
                     }
-                    TurnResult::Interrupted { .. } | TurnResult::Uncertain => {
+                    TurnResult::Interrupted { .. } => {
+                        a.state = AttemptState::Unknown;
                         a.evidence.push(Evidence {
                             at: self.now,
                             kind: EvidenceKind::NoAcknowledgement,
                         });
                         exposed.push(a.original.clone());
                     }
+                    // Asked for, as a steer is.
+                    TurnResult::Uncertain => {}
                 },
-                (AttemptState::ExposedUnconfirmed, AttemptVia::Steer) => {
-                    a.evidence.push(Evidence {
-                        at: self.now,
-                        kind: EvidenceKind::NoAcknowledgement,
-                    });
-                    unacknowledged_steers.push(a.original.clone());
-                }
                 (AttemptState::Incorporated, _) => exposed.push(a.original.clone()),
-                (AttemptState::NotSent, _) => {}
+                (AttemptState::ExposedUnconfirmed, AttemptVia::Steer)
+                | (AttemptState::NotSent | AttemptState::Unknown, _) => {}
             }
             self.put_attempt(a);
         }
@@ -599,6 +611,10 @@ impl Core {
                 self.answer(&turn, &parts);
             }
             TurnResult::RefusedBeforeWork { reason, reset } => {
+                // Taken by the harness, whatever the refusal says.
+                for oid in &exposed {
+                    self.mark_uncertain(oid, &turn);
+                }
                 let reset = *reset;
                 let mut told = Vec::new();
                 for oid in &not_sent {
@@ -657,10 +673,13 @@ impl Core {
                     self.deliver_last_draft(&turn, &exposed);
                 }
                 for oid in &exposed {
-                    self.mark_uncertain(&turn.session, oid, past_deadline.as_ref());
+                    self.mark_uncertain(oid, &turn);
                 }
                 for oid in &not_sent {
                     self.force_phase(oid, Phase::Queued);
+                }
+                if turn.originals.is_empty() {
+                    self.tell_lost_step(&turn.conversation);
                 }
             }
         }
@@ -677,8 +696,60 @@ impl Core {
                 }
             }
         }
-        for oid in &unacknowledged_steers {
-            self.mark_uncertain(&turn.session, oid, None);
+        let link = self.link(&turn.session);
+        if !link.opened || link.ending {
+            return;
+        }
+        if *result == TurnResult::Uncertain {
+            // A native turn may still run in the worker that lost it: it is
+            // ended, and nothing else is served until a new one opened.
+            self.end_worker(&turn.session);
+        } else if self.has_open(tid) {
+            // The answer to a steer may cross the end of its turn.
+            let due = self.now.plus(self.config.interrupt_grace_ms);
+            self.links.entry(turn.session).or_default().steers_due = Some(due);
+        }
+    }
+
+    fn has_open(&self, turn: &TurnId) -> bool {
+        let mut of_it = self.attempts_of(turn).into_iter();
+        of_it.any(|a| a.state == AttemptState::ExposedUnconfirmed)
+    }
+
+    /// What a session's workers were sent in turns that are over and nobody
+    /// answered. The worker that opens next is asked about it.
+    pub(crate) fn open_attempts(&self, sid: &SessionId) -> Vec<crate::model::Attempt> {
+        let over = |id: &TurnId| {
+            let turn = self.state.turns.get(id);
+            turn.is_some_and(|t| &t.session == sid && !t.is_live())
+        };
+        let waits = |a: &crate::model::Attempt| {
+            let original = self.state.originals.get(&a.original);
+            original
+                .is_some_and(|o| o.phase == Phase::Submitting && o.attempts.last() == Some(&a.id))
+        };
+        self.state
+            .attempts
+            .values()
+            .filter(|a| a.state == AttemptState::ExposedUnconfirmed && over(&a.turn) && waits(a))
+            .cloned()
+            .collect()
+    }
+
+    /// Nobody is left to ask: what is still unanswered may have run, and is
+    /// told.
+    pub(crate) fn close_attempts(&mut self, sid: &SessionId) {
+        for mut a in self.open_attempts(sid) {
+            a.state = AttemptState::Unknown;
+            a.evidence.push(Evidence {
+                at: self.now,
+                kind: EvidenceKind::NoAcknowledgement,
+            });
+            let (oid, turn) = (a.original.clone(), a.turn.clone());
+            self.put_attempt(a);
+            if let Some(turn) = self.state.turns.get(&turn).cloned() {
+                self.mark_uncertain(&oid, &turn);
+            }
         }
     }
 
@@ -693,36 +764,117 @@ impl Core {
         }
     }
 
-    /// An exposed original with no outcome: uncertain, fences its session,
-    /// shown to the human with a resolve action. `past`: its turn was asked
-    /// to stop at its deadline and never confirmed it.
-    fn mark_uncertain(&mut self, sid: &SessionId, oid: &OriginalId, past: Option<&EarlyStop>) {
-        if !self.set_phase(oid, Phase::Uncertain { since: self.now }) {
+    /// An original that may have run in `turn`, with no outcome: uncertain,
+    /// told once and never sent again by itself.
+    fn mark_uncertain(&mut self, oid: &OriginalId, turn: &Turn) {
+        let since = self.now;
+        if !self.set_phase(oid, Phase::Uncertain { since, told: true }) {
             return;
         }
-        self.fence(
-            sid,
-            FenceReason::Uncertain {
-                original: oid.clone(),
-            },
-        );
-        if let Ok(o) = self.original(oid) {
-            if o.author.is_human() {
-                let why = past.map_or_else(String::new, |p| {
-                    format!("Stopped: {}, and it did not confirm the stop. ", p.reason)
-                });
-                self.notice(
-                    Some(&o.conversation),
-                    ReturnAddress {
-                        message: o.return_address.message.clone(),
-                        ..o.return_address.clone()
-                    },
-                    vec![oid.clone()],
-                    format!(
-                        "{why}I cannot confirm whether this message was answered. Resolve {oid}: settled, send again or dismiss."
-                    ),
-                );
+        let Ok(mut o) = self.original(oid) else {
+            return;
+        };
+        if !o.author.is_human() {
+            if !self.tell_uncertain_item(&o) {
+                o.phase = Phase::Uncertain { since, told: false };
+                self.put_original(o);
             }
+            return;
+        }
+        let unconfirmed = matches!(
+            &turn.state,
+            TurnState::Finished { result, .. } if *result == TurnResult::Uncertain
+        );
+        let past = self.past_deadline(turn).filter(|_| unconfirmed);
+        let why = past.map_or_else(String::new, |p| {
+            format!("Stopped: {}, and it did not confirm the stop. ", p.reason)
+        });
+        self.notice(
+            Some(&o.conversation),
+            o.return_address.clone(),
+            vec![o.id.clone()],
+            format!(
+                "{why}The work on this message was cut, and I cannot confirm how far it got. I do not repeat it by myself, and the conversation goes on. Send it again if it is still needed."
+            ),
+        );
+    }
+
+    /// An item no human wrote here (a request, a question, a module's) is told
+    /// where its conversation is read (#1667). False: nowhere yet.
+    fn tell_uncertain_item(&mut self, o: &Original) -> bool {
+        self.notice_home(
+            &o.conversation,
+            vec![o.id.clone()],
+            "The work on an item that no person wrote here was cut, and I cannot confirm how far it got. I do not repeat it by myself, and the conversation goes on.".into(),
+        )
+    }
+
+    fn tell_lost_step(&mut self, conversation: &crate::ids::ConversationId) {
+        self.notice_home(
+            conversation,
+            Vec::new(),
+            "A step of the goal was cut, and I cannot confirm how far it got. I do not repeat it by myself, and the conversation goes on; the goal goes on after your next message.".into(),
+        );
+    }
+
+    /// A human wrote: what had no address to be told at is told now, and a
+    /// session that did not open is tried at once.
+    pub(crate) fn human_waits(&mut self, message: &OriginalId) {
+        let Some(sid) = self
+            .original(message)
+            .ok()
+            .filter(|o| o.author.is_human())
+            .and_then(|o| {
+                self.state
+                    .conversations
+                    .get(&o.conversation)?
+                    .session
+                    .clone()
+            })
+        else {
+            return;
+        };
+        let now = self.now;
+        if let Some(at) = self
+            .failures
+            .get_mut(&sid)
+            .and_then(|f| f.retry_at.as_mut())
+        {
+            *at = now;
+        }
+        // Where a person wrote before, it was told when it happened.
+        let Ok(written) = self.original(message) else {
+            return;
+        };
+        let of_this = |o: &&Original| o.conversation == written.conversation;
+        let mut people = self.state.originals.values().filter(of_this);
+        if people.any(|o| o.author.is_human() && o.id != written.id) {
+            return;
+        }
+        let untold: Vec<Original> = self
+            .state
+            .originals
+            .values()
+            .filter(of_this)
+            .filter(|o| matches!(o.phase, Phase::Uncertain { told: false, .. }))
+            .cloned()
+            .collect();
+        for mut o in untold {
+            let now_told = self.tell_uncertain_item(&o);
+            if let Phase::Uncertain { told, .. } = &mut o.phase {
+                *told = now_told;
+            }
+            self.put_original(o);
+        }
+        let lost_step = |t: &Turn| {
+            let uncertain = matches!(
+                &t.state,
+                TurnState::Finished { result, .. } if *result == TurnResult::Uncertain
+            );
+            t.conversation == written.conversation && t.originals.is_empty() && uncertain
+        };
+        if self.state.turns.values().any(lost_step) {
+            self.tell_lost_step(&written.conversation);
         }
     }
 
@@ -1150,8 +1302,7 @@ impl Core {
                 o.return_address.clone(),
                 vec![o.id.clone()],
                 format!(
-                    "{why} message stays open. Resolve {}: settled, send again or dismiss.",
-                    o.id
+                    "{why} message has no answer. The conversation goes on: ask again if you still need it."
                 ),
             );
         }
@@ -1262,6 +1413,16 @@ impl Core {
     fn apply_recovered(&mut self, sid: &SessionId, recovered: Vec<RecoveredTurn>) {
         let mut by_turn: BTreeMap<TurnId, RecoveredTurn> =
             recovered.into_iter().map(|r| (r.turn.clone(), r)).collect();
+        // What the last worker died without reading never reached its harness:
+        // it is proven unsent and waits again.
+        for r in by_turn.values_mut() {
+            let Some(given) = &r.given else { continue };
+            for a in self.attempts_of(&r.turn) {
+                if a.state == AttemptState::ExposedUnconfirmed && !given.contains(&a.id) {
+                    r.attempts.push((a.id, SteerAck::Declined));
+                }
+            }
+        }
         let waiting: Vec<Turn> = self
             .state
             .turns
@@ -1317,6 +1478,57 @@ impl Core {
         }
     }
 
+    /// The session did not open, once more. It is tried again with a new
+    /// worker, later each time, and its human is told once, from the second
+    /// time on (#1665).
+    fn did_not_open(&mut self, sid: &SessionId, reason: &str) {
+        let mut f = self.failures.remove(sid).unwrap_or_default();
+        f.count += 1;
+        let wait = self.backoff(f.count);
+        f.retry_at = Some(self.now.plus(wait));
+        let reason: String = reason.chars().take(200).collect();
+        if f.count > 1
+            && !f.told
+            && let Some(s) = self.state.sessions.get(sid).cloned()
+        {
+            f.told = self.notice_home(
+                &s.conversation,
+                Vec::new(),
+                format!("The session of this conversation does not open: {reason}. Nothing is lost: what you write waits, and I keep trying, at once when you write."),
+            );
+        }
+        self.failures.insert(sid.clone(), f);
+    }
+
+    /// Tries again the sessions that did not open and are due.
+    fn retry_opens(&mut self) {
+        let now = self.now;
+        let due: Vec<SessionId> = self
+            .failures
+            .iter_mut()
+            .filter_map(|(sid, f)| f.retry_at.take_if(|at| *at <= now).map(|_| sid.clone()))
+            .collect();
+        for sid in due {
+            if self.links.contains_key(&sid) {
+                self.end_worker(&sid);
+            } else {
+                self.start_worker(&sid);
+            }
+        }
+    }
+
+    fn start_worker(&mut self, sid: &SessionId) {
+        if let Some(s) = self.state.sessions.get(sid)
+            && s.state != SessionState::Archived
+        {
+            let harness = s.harness.clone();
+            self.effect(Effect::Start {
+                session: sid.clone(),
+                harness,
+            });
+        }
+    }
+
     /// The worker of a session is gone. `restart`: start another.
     pub(crate) fn worker_gone(&mut self, sid: &SessionId, restart: bool) {
         let link = self.links.remove(sid).unwrap_or_default();
@@ -1326,6 +1538,14 @@ impl Core {
         let resumable = link.caps().resume;
         if let Some(t) = self.live_turn(sid) {
             match (&t.state, t.interrupt_requested) {
+                // It did not get ready in time (`on_tick`).
+                (TurnState::Preparing, None) if t.deadline <= self.now => self.finish(
+                    &t.id,
+                    TurnResult::RefusedBeforeWork {
+                        reason: RefusalReason::Unavailable,
+                        reset: None,
+                    },
+                ),
                 (TurnState::Preparing, _) => self.finish_withdrawn(&t),
                 // Another worker may own it: only an open session, or its
                 // outcome, says how it ended.
@@ -1345,11 +1565,19 @@ impl Core {
                 _ => self.finish(&t.id, TurnResult::Uncertain),
             }
         }
-        if restart && session.state != SessionState::Archived {
-            self.effect(Effect::Start {
-                session: sid.clone(),
-                harness: session.harness.clone(),
-            });
+        if !restart || session.state == SessionState::Archived {
+            return;
+        }
+        let waits = |core: &Self| core.failures.get(sid).is_some_and(|f| f.retry_at.is_some());
+        if !link.opened && !link.ending && !waits(self) {
+            self.did_not_open(sid, "its worker ended before it opened");
+            // Once may be chance: another starts at once.
+            if let Some(f) = self.failures.get_mut(sid).filter(|f| f.count == 1) {
+                f.retry_at = None;
+            }
+        }
+        if !waits(self) {
+            self.start_worker(sid);
         }
     }
 
@@ -1468,16 +1696,23 @@ impl Core {
             self.put_consultation(c);
             self.emit(EventKind::ConsultationClosed { consultation: cid });
         }
-        let live: Vec<Turn> = self
-            .live_turns()
-            .filter(|t| {
-                matches!(t.state, TurnState::Running | TurnState::Recovering)
-                    || (t.state == TurnState::Preparing && t.interrupt_requested.is_some())
-            })
-            .cloned()
+        self.retry_opens();
+        let unanswered: Vec<SessionId> = self
+            .links
+            .iter_mut()
+            .filter_map(|(sid, l)| l.steers_due.take_if(|at| *at <= now).map(|_| sid.clone()))
             .collect();
+        for sid in unanswered {
+            self.end_worker(&sid);
+        }
+        let live: Vec<Turn> = self.live_turns().cloned().collect();
         for t in live {
             match t.interrupt_requested {
+                // Not ready in time: proven unsent once its worker ended.
+                None if t.state == TurnState::Preparing && t.deadline <= now => {
+                    self.end_worker(&t.session);
+                }
+                None if t.state == TurnState::Preparing => {}
                 None if t.deadline <= now => self.request_interrupt(&t, InterruptReason::Deadline),
                 // The worker that waits for a turn's owner bounds that itself;
                 // ending it would leave the owner alone with the turn.
@@ -1534,6 +1769,14 @@ impl Core {
             restart: true,
         });
     }
+}
+
+/// A human or a hold stopped it: they know.
+fn asked_to_stop(turn: &Turn) -> bool {
+    matches!(
+        turn.interrupt_requested,
+        Some((_, InterruptReason::Human | InterruptReason::Hold))
+    )
 }
 
 /// A text as a surface publishes it: without the worker's declaration, in

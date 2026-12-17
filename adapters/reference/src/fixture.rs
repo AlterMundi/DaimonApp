@@ -384,7 +384,7 @@ impl Fixture {
                 identity,
                 native_session,
                 seed,
-                config,
+                *config,
                 &recovering,
             ),
             Request::Prepare { turn, inputs } => self.prepare(turn, inputs),
@@ -543,6 +543,7 @@ impl Fixture {
                     attempts: t.attempts.clone(),
                     outcome: t.outcome.clone(),
                     stopped_early: None,
+                    given: None,
                 });
                 t.unreported = false;
             }
@@ -554,6 +555,7 @@ impl Fixture {
                     attempts: Vec::new(),
                     outcome: None,
                     stopped_early: None,
+                    given: None,
                 });
             }
         }
@@ -1080,6 +1082,7 @@ impl Fixture {
         }
         if let Some(text) = external {
             Self::emit(&AdapterEvent::ExternalOriginal {
+                id: None,
                 label: "console".into(),
                 text,
             });

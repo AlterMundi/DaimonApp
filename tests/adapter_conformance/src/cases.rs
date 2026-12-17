@@ -306,42 +306,29 @@ fn uncertain_on_missing_outcome(a: &AdapterSpec, p: &str, c: &Capabilities) -> O
     let mut x = ctx(a, p, c)?;
     let id = x.say("c1", "Will lose its outcome [fixture:lost_outcome_once]")?;
     x.wait_outcome(&id, "uncertain")?;
-    let o = x.obs();
-    let conv = o
-        .conversations
-        .iter()
-        .find(|c| c.id.as_str() == "c1")
-        .ok_or("c1")?;
     ensure!(
-        conv.session_state.starts_with("fenced:Uncertain"),
-        "session {}",
-        conv.session_state
+        x.obs()
+            .deliveries
+            .iter()
+            .any(|d| d.kind == DeliveryKind::Notice && d.covers.contains(&id)),
+        "no notice"
     );
-    ensure!(
-        o.deliveries.iter().any(|d| d.kind == DeliveryKind::Notice
-            && d.covers.contains(&id)
-            && d.text.contains("Resolve")),
-        "no resolve notice"
-    );
-    // Never replayed automatically, and the fence holds other work back.
+    // Nobody has to settle it: the next message is served by a new worker,
+    // and the lost one is never replayed automatically.
     let other = x.say("c1", "Second message")?;
-    x.idle(800)?;
+    x.wait_outcome(&other, "settled")?;
     ensure!(
         x.exposures(&id) == 1,
         "replayed: exposed {} times",
         x.exposures(&id)
     );
-    ensure!(
-        x.original(&other).outcome == "queued",
-        "served while fenced"
-    );
-    // The human decides to send it again.
+    ensure!(x.original(&id).outcome == "uncertain", "relabeled");
+    // A human may still decide to send it again.
     x.core()
         .resolve(Timestamp::now(), &id, ResolveAction::SendAgain)
         .map_err(|e| e.to_string())?;
     x.apply();
     x.wait_outcome(&id, "settled")?;
-    x.wait_outcome(&other, "settled")?;
     ensure!(
         x.original(&id).answers == 1,
         "answers {}",
@@ -354,17 +341,13 @@ fn uncertain_after_crash(a: &AdapterSpec, p: &str, c: &Capabilities) -> Outcome 
     let mut x = ctx(a, p, c)?;
     let id = x.say(
         "c1",
-        "Crash after accepting [fixture:crash_after_accept_once]",
+        "Crash after accepting [fixture:crash_after_accept_once,work_first=speak,tool_ms=1500]",
     )?;
     x.wait_outcome(&id, "uncertain")?;
-    x.idle(500)?;
-    ensure!(x.exposures(&id) == 1, "replayed after crash");
-    x.core()
-        .resolve(Timestamp::now(), &id, ResolveAction::Settled)
-        .map_err(|e| e.to_string())?;
-    x.apply();
-    let next = x.say("c1", "After resolve")?;
+    let next = x.say("c1", "After the crash")?;
     x.wait_outcome(&next, "settled")?;
+    ensure!(x.exposures(&id) == 1, "replayed after crash");
+    ensure!(x.original(&id).outcome == "uncertain", "relabeled");
     Ok(())
 }
 

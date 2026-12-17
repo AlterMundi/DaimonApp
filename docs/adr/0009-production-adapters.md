@@ -67,8 +67,7 @@ cannot act out.
    followed, hooks reach the adapter through the bridge socket, start-up
    confirmations (folder trust, bypass mode) are accepted, and someone typing
    into the console is reported as an attributed original
-   (`external_writer`). A console outlives a worker that crashed: its turn is
-   awaited (`recover-wait-ms`) and then reported by the next worker.
+   (`external_writer`). It is a transition only (#1628).
 4. **Codex behind the contract** (goal handling in point 2): one `codex app-server` per session over
    standard I/O; `thread/start` or `thread/resume`, `turn/start`,
    `turn/steer` (held until the native turn id is known, declined once the
@@ -160,6 +159,28 @@ cannot act out.
    as its worker keeps the turn, and what ends an owner, or the harness it left,
    ends the supervisor and all below it. The bridge proves a Stop, or ends
    Claude, within 3 s, before the worker's own 4 s.
+
+   **A console is never taken over** (#1667). Its tmux server outlives a worker
+   that is killed. A new worker ends that console, sees its whole process tree
+   gone, and starts another on the same native session before it accepts
+   anything. So no native turn, ours or a person's, runs when the first prompt
+   is given. What the old console recorded since the last point where nothing
+   ran and all was told (the journal keeps it) is read once:
+
+   - The turn of ours it had is uncertain, also where the record shows an
+     answer: told once, nothing is sent again.
+   - An entry is ours only if it is the prompt that was given, byte for byte.
+     Any other is a person's. For this a prompt for a console has no tabs (four
+     spaces) and no carriage returns, which an input field may change.
+   - What a person typed goes to the journal and then to the core, under the
+     record's own id, at every open; the core keeps each id once. A label says
+     when the restart cut it. The journal drops an old one only after it was
+     told. Entries that the console wrote for itself are told apart by their
+     marks and form, not by their words.
+
+   Beside a live worker, a request that comes while a person's own turn runs is
+   refused as busy, and the core sends it again. Where a prompt still got into
+   such a turn, no answer can be told to be its own, and it is uncertain.
 
    A service manager that kills the whole control group cuts the turn anyway:
    a unit of the new core needs `KillMode=process`, or a stop only when no turn

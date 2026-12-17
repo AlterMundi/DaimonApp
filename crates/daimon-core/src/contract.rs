@@ -26,7 +26,7 @@ pub struct ContractVersion {
 }
 
 /// The contract version this core implements.
-pub const CONTRACT_VERSION: ContractVersion = ContractVersion { major: 1, minor: 8 };
+pub const CONTRACT_VERSION: ContractVersion = ContractVersion { major: 1, minor: 9 };
 
 impl ContractVersion {
     /// True when an adapter declaring `self` can serve this core.
@@ -117,6 +117,11 @@ pub struct AdapterConfig {
     /// Placeholders the adapter's helper processes need (for example a seat
     /// proxy placeholder).
     pub placeholders: Vec<(String, String)>,
+    /// The owner's standing identity (1.9, #1605), for the harness at the
+    /// highest rank it has. The adapter attests the name in `open`, never
+    /// this text. Absent: the name is all there is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub standing_identity: Option<String>,
 }
 
 /// One original as handed to the harness.
@@ -299,6 +304,10 @@ pub struct RecoveredTurn {
     /// As in [`AdapterEvent::Outcome`] (1.5).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stopped_early: Option<EarlyStop>,
+    /// The attempts that may have reached the harness (1.9): any other was lost
+    /// with the worker before that. None where the adapter cannot tell.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub given: Option<Vec<AttemptId>>,
 }
 
 /// Quota state reported by `probe`.
@@ -349,7 +358,7 @@ pub enum Request {
         /// Continuity seed for a new native session.
         seed: Option<String>,
         /// Explicit configuration (F16).
-        config: AdapterConfig,
+        config: Box<AdapterConfig>,
         /// Turns the core is waiting to recover.
         recovering: Vec<TurnId>,
     },
@@ -578,8 +587,12 @@ pub enum AdapterEvent {
         /// Why.
         reason: String,
     },
-    /// Input someone wrote directly into the native session.
+    /// Input someone wrote directly into the native session. With an id it may
+    /// be sent again after a reopen, for a core that may have missed it (1.9).
     ExternalOriginal {
+        /// Its id, unique and stable: the core keeps each one once.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
         /// Attribution.
         label: String,
         /// Text.

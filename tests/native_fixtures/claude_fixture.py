@@ -17,7 +17,7 @@ import threading
 import time
 import uuid
 
-from directives import Native, compose, controller, first_work, parse, soak_mark, strip, working
+from directives import Mcp, Native, compose, controller, first_work, parse, soak_mark, strip, working
 
 CONT = 'Continue working on the goal: '
 
@@ -159,7 +159,7 @@ class Harness:
             self.native.record['finish_after'] = int(d['finish_after'])
         earlier = len(self.native.record['history'])
         self.native.received('continuation' if continuation else 'submit', text)
-        self.entry('user', text)
+        self.entry('user', text, **({'isMeta': True} if continuation else {}))
         if self.seat_out(False) or (d.get('quota_once') and self.native.once('quota', text)):
             self.accepted(text)
             time.sleep(float(d.get('slow') or 0) / 1000.0)
@@ -196,6 +196,8 @@ class Harness:
         if not d.get('reply_empty'):
             self.draft(working(d))
         self.first_work(d, text)
+        if d.get('hook_stop'):
+            return self.hook_stopped()
         if d.get('long_tool'):
             self.tool('long', started=True)
         if d.get('background'):
@@ -214,7 +216,7 @@ class Harness:
             if self.is_interrupt(ev) and d.get('deaf'):
                 continue
             if self.is_interrupt(ev):
-                self.entry('user', '[Request interrupted by user]')
+                self.entry('user', [{'type': 'text', 'text': '[Request interrupted by user]'}])
                 return self.interrupted()
             s = self.is_steer(ev)
             if s is not None and (d.get('steer_drop') or d.pop('steer_drop_first', None)):
@@ -265,6 +267,23 @@ class Harness:
         first_work(self.native, d, text, lambda t: self.answer_part(t, last=False), start,
                    lambda tool: self.tool(tool, False))
 
+    def hook_stopped(self):
+        """A tool's hook answered `continue: false`, as a loop guard does: the
+        turn ends after the calls of that message, with no Stop hook and no
+        last word. The record may come before the result of a call beside it."""
+        self.answer_part('I try once more', last=False)
+        calls = [f'hook-{uuid.uuid4()}' for _ in range(2)]
+        for tool in calls:
+            self.tool(tool, started=True)
+        self.tool(calls[0], started=False)
+        with self.transcript.open('a') as f:
+            f.write(json.dumps({'type': 'attachment', 'sessionId': self.session, 'attachment': {
+                'type': 'hook_stopped_continuation', 'hookEvent': 'PostToolUse', 'hookName': 'PostToolUse:Bash',
+                'message': 'the same error again', 'toolUseID': calls[0]}}) + '\n')
+        time.sleep(0.6)
+        (self.state / 'hook-stopped').write_text('1')
+        self.tool(calls[1], started=False)
+
     def ask_hook(self, event, payload):
         raise NotImplementedError
 
@@ -303,7 +322,7 @@ class Harness:
                     self.deferred.append(ev)
         reason = self.stop_hook(continuation is not None)
         if reason:
-            self.entry('user', 'Stop hook feedback:\n' + reason)
+            self.entry('user', 'Stop hook feedback:\n' + reason, isMeta=True)
             objective = reason[len(CONT):] if reason.startswith(CONT) else reason
             return self.turn(reason, continuation=objective)
         self.finished()
@@ -514,6 +533,10 @@ class Sdk(Harness):
 
     def tool(self, tool, started, message=None, refused=None):
         self.emit(super().tool(tool, started, message, refused))
+
+    def hook_stopped(self):
+        super().hook_stopped()
+        self.result(subtype='success', is_error=False, terminal_reason='hook_stopped', result='')
 
     def ask_hook(self, event, payload):
         return self.call_hook(event, payload)
