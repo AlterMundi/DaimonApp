@@ -653,7 +653,10 @@ hand an original to the harness, by `submit` or by `steer`, has a stable
 attempt id and ends in one of: *not sent* (proven), *incorporated*
 (acknowledged), or *unknown* (it may have run and nobody can say); until then
 it is *exposed, unconfirmed*. A late acknowledgement adds
-evidence to the same attempt and never opens a new one. *Turn*: one adapter
+evidence to the same attempt and never opens a new one. An original has one
+attempt that can still answer it, its last: sending it again retires every
+earlier one for good, and a late acknowledgement of those is kept on the attempt
+and changes nothing else. *Turn*: one adapter
 execution; at most one per session. A human original that arrives while a turn
 runs is offered through `steer` when declared, whatever its kind (text,
 quoted reply, voice transcript, file); only the turn's own outcome closes it

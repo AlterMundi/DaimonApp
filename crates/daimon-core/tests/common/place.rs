@@ -94,6 +94,15 @@ pub fn done(text: &str, files: Vec<TurnFile>) -> TurnResult {
     }
 }
 
+/// A text for one person only: nobody asked in private.
+pub fn private(text: &str) -> TurnResult {
+    let id = HumanId::new("100");
+    TurnResult::completed(vec![ResultPart {
+        text: text.into(),
+        audience: Some(Audience::Human { id }),
+    }])
+}
+
 impl Place {
     pub fn ws(&self) -> PathBuf {
         self.dir.path().join("ws")
