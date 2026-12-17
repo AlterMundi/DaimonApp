@@ -204,7 +204,8 @@ impl<B: Backend> Driver<B> {
     /// Asks the harness to stop the running turn, if any, and bounds the wait
     /// for it and for the journal.
     pub(super) fn stop_turn(&mut self) {
-        if self.turn.is_some() {
+        if let Some(a) = self.turn.as_mut() {
+            a.stopped = true;
             self.b.interrupt(&mut self.kit);
         }
         self.stop_by

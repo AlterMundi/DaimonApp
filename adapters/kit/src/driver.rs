@@ -1,6 +1,7 @@
 //! The contract loop shared by every production adapter.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
@@ -20,7 +21,7 @@ use daimon_core::model::{
 use serde_json::{Value, json};
 
 use crate::args::{self, Args, Mode};
-use crate::files::Picture;
+use crate::files::{Picture, names_in};
 use crate::journal::{JAttempt, JLate, JTurn, Journal};
 use crate::words::{Asked, Words};
 use crate::{bridge, launch, mcp, render};
@@ -635,6 +636,8 @@ pub(crate) struct Active {
     parts: Vec<String>,
     /// With what is told of each where the turn does not complete.
     files: Vec<(String, TurnFile)>,
+    /// It was asked to stop: it sends no file any more.
+    stopped: bool,
     draft: String,
     worked: bool,
     spend: Spend,
@@ -659,6 +662,7 @@ impl Active {
             stop: None,
             parts: Vec::new(),
             files: Vec::new(),
+            stopped: false,
             draft: String::new(),
             worked: false,
             spend: Spend {
@@ -1446,10 +1450,12 @@ impl<B: Backend> Driver<B> {
         });
     }
 
-    /// What the harness is told it is: its owner's words, or else its name.
+    /// What the harness is told it is, its owner's words or else its name, and
+    /// how it sends a file.
     fn standing(&self) -> String {
         let text = self.config.standing_identity.as_ref();
-        text.unwrap_or(&self.identity).clone()
+        let text = text.unwrap_or(&self.identity);
+        format!("{}\n\n{}", text.trim_end(), crate::files::RULE)
     }
 
     /// Late evidence for the turns the core is recovering, from the journal
@@ -1771,18 +1777,65 @@ impl<B: Backend> Driver<B> {
     }
 
     /// Text outside any turn: it goes to the journal, then to the core.
-    fn late(&mut self, turn: Option<TurnId>, text: String) {
-        if text.trim().is_empty() {
-            return;
+    fn late(&mut self, turn: Option<TurnId>, text: &str) {
+        if let Some(late) = self.keep_late(turn, text) {
+            self.save();
+            emit_late(&late);
+        }
+    }
+
+    /// Puts it in the journal, which is still to be saved. It sends no file:
+    /// those it names are told.
+    fn keep_late(&mut self, turn: Option<TurnId>, text: &str) -> Option<JLate> {
+        let (mut text, named) = names_in(text);
+        for named in named {
+            let _ = write!(text, "\n{}", self.place(&named).2);
         }
         let late = JLate {
             id: self.kit.next_id("late"),
             turn,
-            text,
+            text: text.trim_start_matches('\n').into(),
         };
-        self.journal.push_late(late.clone());
-        self.save();
-        emit_late(&late);
+        (!late.text.trim().is_empty()).then(|| {
+            self.journal.push_late(late.clone());
+            late
+        })
+    }
+
+    /// A file that a text names: its path, its name and what is told of it
+    /// where it is not sent.
+    fn place(&self, named: &str) -> (PathBuf, String, String) {
+        let at = Path::new(&self.journal.workspace);
+        // A workspace below a link has another name for the harness.
+        let real = at.canonicalize().unwrap_or_default();
+        let named = Path::new(named);
+        let path = at.join(named.strip_prefix(real).unwrap_or(named));
+        let name = path.file_name().unwrap_or(named.as_os_str());
+        let name = name.to_string_lossy().into_owned();
+        let found = self.workspace.as_ref().map(|w| w.open(&path));
+        let told = match found {
+            Some(Err(why)) => format!("[Not sent. {name}: {why}. {}]", path.display()),
+            _ => crate::files::ready(&name, &path),
+        };
+        (path, name, told)
+    }
+
+    /// The texts that a turn publishes, as the harness gave them: declares the
+    /// files they name and takes those lines out. Nothing else names a file.
+    fn read(&mut self, mut texts: Vec<ResultPart>) -> Vec<ResultPart> {
+        let mut seen = HashSet::new();
+        for part in &mut texts {
+            let (text, named) = names_in(&part.text);
+            part.text = text;
+            for named in named {
+                let (path, name, told) = self.place(&named);
+                if seen.insert(path.clone()) {
+                    self.declare(&path, &name, None, told);
+                }
+            }
+        }
+        texts.retain(|part| !part.text.trim().is_empty());
+        texts
     }
 
     /// A file goes out with its turn. One made outside any turn is told, as
@@ -1790,8 +1843,12 @@ impl<B: Backend> Driver<B> {
     fn made(&mut self, path: &Path, name: &str, digest: Option<String>) {
         let ready = crate::files::ready(name, path);
         if !self.in_turn() {
-            return self.late(self.origin(), ready);
+            return self.late(self.origin(), &ready);
         }
+        self.declare(path, name, digest, ready);
+    }
+
+    fn declare(&mut self, path: &Path, name: &str, digest: Option<String>, told: String) {
         let outputs = self.config.outputs.as_ref().map(Path::new);
         let outputs = self
             .output_root
@@ -1801,14 +1858,14 @@ impl<B: Backend> Driver<B> {
         if let Some(a) = self.turn.as_mut() {
             let n = a.files.len();
             let file = crate::files::declare(workspace, outputs, n, path, name, digest);
-            a.files.push((ready, file));
+            a.files.push((told, file));
         }
     }
 
     /// What the native session did outside any turn is over.
     fn outside_over(&mut self) {
         let draft = std::mem::take(&mut self.outside_draft);
-        self.late(self.origin(), draft);
+        self.late(self.origin(), &draft);
         self.outside = false;
     }
 
@@ -1823,11 +1880,11 @@ impl<B: Backend> Driver<B> {
                 self.seen();
                 self.outside = true;
                 self.outside_draft.clear();
-                self.late(self.origin(), text);
+                self.late(self.origin(), &text);
             }
             Native::Elsewhere { tool, text } => {
                 let turn = tool.and_then(|t| self.started_by.get(&t).cloned());
-                self.late(turn, text);
+                self.late(turn, &text);
             }
             Native::File { path, name, digest } => self.made(&path, &name, digest),
             Native::ToolStart(id) => {
@@ -1892,7 +1949,7 @@ impl<B: Backend> Driver<B> {
                         a.draft.clone_from(&text);
                         a.parts.push(text.clone());
                     }
-                    self.said(text);
+                    self.said(&text);
                 }
             }
             Native::Aside(text) => {
@@ -1902,7 +1959,7 @@ impl<B: Backend> Driver<B> {
                     if let Some(a) = self.turn.as_mut() {
                         a.draft.clone_from(&text);
                     }
-                    self.said(text);
+                    self.said(&text);
                 }
             }
             Native::ToolAsk { token, step } => {
@@ -1974,10 +2031,11 @@ impl<B: Backend> Driver<B> {
     }
 
     /// A message of the turn is complete: the core may deliver it now.
-    fn said(&mut self, text: String) {
+    fn said(&mut self, text: &str) {
         let Some(a) = self.turn.as_mut() else { return };
         a.progress_pending = false;
         let number = a.words.said();
+        let (text, _) = names_in(text);
         Kit::emit(&AdapterEvent::Message {
             turn: a.id.clone(),
             number,
@@ -2053,10 +2111,11 @@ impl<B: Backend> Driver<B> {
         }
         a.progress_pending = false;
         a.progress_at = Some(Instant::now());
-        Kit::emit(&AdapterEvent::Progress {
-            turn: a.id.clone(),
-            text: a.draft.clone(),
-        });
+        let text = crate::files::draft(&a.draft);
+        if !text.trim().is_empty() {
+            let turn = a.id.clone();
+            Kit::emit(&AdapterEvent::Progress { turn, text });
+        }
     }
 
     fn completed(&self) -> TurnResult {
@@ -2069,9 +2128,7 @@ impl<B: Backend> Driver<B> {
             parts.extend(a.map(|a| a.draft.as_str()).filter(|d| !d.trim().is_empty()));
         }
         TurnResult::Completed {
-            files: a.map_or_else(Vec::new, |a| {
-                a.files.iter().map(|(_, f)| f.clone()).collect()
-            }),
+            files: Vec::new(),
             parts: result_parts(parts.into_iter()),
         }
     }
@@ -2112,7 +2169,7 @@ impl<B: Backend> Driver<B> {
             }
             End::Interrupted => TurnResult::Interrupted {
                 cause: InterruptCause::Requested,
-                parts: a.written(),
+                parts: Vec::new(), // what it had written: `end_turn`
             },
             End::Quota { worked: w, .. } if *w || worked => {
                 TurnResult::interrupted(InterruptCause::QuotaAfterWork {
@@ -2138,8 +2195,34 @@ impl<B: Backend> Driver<B> {
         self.end_turn(result);
     }
 
-    fn end_turn(&mut self, result: TurnResult) {
+    fn end_turn(&mut self, mut result: TurnResult) {
+        let texts = match (&mut result, &self.turn) {
+            (TurnResult::Completed { parts, .. }, _) => std::mem::take(parts),
+            (_, Some(a)) => a.written(),
+            _ => return,
+        };
+        let texts = self.read(texts);
         let Some(a) = self.turn.take() else { return };
+        if let TurnResult::Completed { parts, .. }
+        | TurnResult::Interrupted {
+            cause: InterruptCause::Requested,
+            parts,
+        } = &mut result
+        {
+            *parts = texts;
+        }
+        // Only a completed turn that nobody stopped carries files; the others'
+        // are told, and the journal has that with the outcome.
+        let mut told = Vec::new();
+        if let TurnResult::Completed { files, .. } = &mut result
+            && !a.stopped
+        {
+            files.extend(a.files.into_iter().map(|(_, f)| f));
+        } else {
+            for (text, _) in a.files {
+                told.extend(self.keep_late(Some(a.id.clone()), &text));
+            }
+        }
         self.stop_by = None;
         self.closing = self.closing.map(|_| Instant::now());
         self.result_due = a.echoed;
@@ -2176,8 +2259,6 @@ impl<B: Backend> Driver<B> {
         }
         self.journal.busy = None;
         self.save();
-        // Only a completed turn carries files; the others' are told.
-        let completed = matches!(result, TurnResult::Completed { .. });
         if !silent {
             Kit::emit(&AdapterEvent::Outcome {
                 turn: a.id.clone(),
@@ -2186,9 +2267,7 @@ impl<B: Backend> Driver<B> {
                 stopped_early,
             });
         }
-        for (ready, _) in a.files.into_iter().filter(|_| !completed) {
-            self.late(Some(a.id.clone()), ready);
-        }
+        told.iter().for_each(emit_late);
     }
 
     /// The stop hook: the native turn is ending. The outcome is written,
