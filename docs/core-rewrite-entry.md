@@ -389,8 +389,8 @@ start.
 
 A plugin may hold skills, commands, agents and plain files. One that has hooks
 or anything else that runs on its own (monitors, language servers, an unknown
-part or manifest field) is left out: the old engine gives Claude no such plugin
-either. The hooks a skill names in its own header run while the skill is in
+part or manifest field) is left out: the plugin the old engine gives Claude has
+none. The hooks a skill names in its own header run while the skill is in
 use, as in the old engine. The MCP servers of a plugin do not start
 (`--strict-mcp-config`).
 
