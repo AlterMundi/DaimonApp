@@ -14,6 +14,7 @@
 mod brake;
 mod control;
 mod deadline;
+mod files;
 mod handover;
 mod queue;
 mod turns;
@@ -27,6 +28,7 @@ use serde::{Deserialize, Serialize};
 use crate::contract::{AdapterConfig, Capabilities, Descriptor, ProbeResult, Request};
 use crate::error::CoreError;
 use crate::events::{CoreEvent, EventKind};
+use crate::files::Root;
 use crate::ids::{
     AttemptId, ConsultationId, ConversationId, DeliveryId, HarnessName, HoldId, OriginalId,
     SessionId, Timestamp, TurnId,
@@ -131,6 +133,8 @@ impl Default for CoreConfig {
 /// What the core asks of the adapter workers. Carried out by the host after
 /// the operation that produced it has committed.
 #[derive(Debug, Clone, PartialEq, Eq)]
+// A handful at a time, each moved once: a box would save nothing.
+#[allow(clippy::large_enum_variant)]
 pub enum Effect {
     /// Start the worker of a session (or start it again after it went away).
     Start {
@@ -328,6 +332,11 @@ pub struct Core {
     depth: u32,
     /// Meta values written with the operation's commit.
     meta_writes: Vec<(String, String)>,
+    /// Files kept (or dropped, `None`) with it, by digest.
+    pub(crate) file_writes: BTreeMap<String, Option<Vec<u8>>>,
+    /// The directories files are read from, held (not stored).
+    pub(crate) output_root: Option<Root>,
+    pub(crate) workspaces: BTreeMap<String, Root>,
     /// Calls of [`Core::observe`] (the full view), for the benchmark.
     pub(crate) observe_calls: std::cell::Cell<u64>,
     /// The operation changed state in memory only ([`Core::put_turn_volatile`]).
@@ -457,6 +466,8 @@ impl Core {
     /// turns wait for their adapter's recovered evidence.
     pub fn open(store: Store, config: CoreConfig, now: Timestamp) -> Result<Self, CoreError> {
         let state = State::load(&store)?;
+        let outputs = config.adapter.outputs.as_ref();
+        let output_root = outputs.and_then(|dir| Root::made(dir.as_ref()).ok());
         let mut core = Self {
             state,
             store,
@@ -472,6 +483,9 @@ impl Core {
             ticks: 0,
             depth: 0,
             meta_writes: Vec::new(),
+            file_writes: BTreeMap::new(),
+            output_root,
+            workspaces: BTreeMap::new(),
             observe_calls: std::cell::Cell::new(0),
             volatile: false,
             wake: std::sync::Arc::default(),
@@ -565,6 +579,7 @@ impl Core {
         });
         if outcome.is_err() {
             self.meta_writes.clear();
+            self.file_writes.clear();
             // One recovery for a failed operation and a failed commit: no
             // effect of this operation reaches an adapter, the worker links
             // are as they were, the handover evidence and yield requests are
@@ -618,6 +633,7 @@ impl Core {
         if self.dirty.is_empty() && self.events.is_empty() && self.meta_writes.is_empty() {
             return Ok(());
         }
+        self.drop_files()?;
         let mut docs = Vec::with_capacity(self.dirty.len());
         for (kind, id) in &self.dirty {
             docs.push(DocWrite {
@@ -632,8 +648,10 @@ impl Core {
                 .iter()
                 .map(|(k, v)| (k.as_str(), v.clone())),
         );
-        self.store.commit(&docs, &meta, &self.events)?;
+        self.store
+            .commit(&docs, &self.file_writes, &meta, &self.events)?;
         self.meta_writes.clear();
+        self.file_writes.clear();
         self.dirty.clear();
         self.events.clear();
         Ok(())

@@ -530,6 +530,11 @@ pub struct Turn {
     /// Its completed result stops before the answer's end (#1637).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stopped_early: Option<EarlyStop>,
+    /// For each file its result declares, in order, why the core does not send
+    /// it; `None`: it was read and accepted (#1555). Decided once, with the
+    /// outcome.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub refused: Vec<Option<String>>,
 }
 
 impl Turn {
@@ -543,7 +548,7 @@ impl Turn {
 
     /// True when it completed with no part at all.
     pub(crate) fn wrote_nothing(&self) -> bool {
-        matches!(&self.state, TurnState::Finished { result: TurnResult::Completed { parts }, .. } if parts.is_empty())
+        matches!(&self.state, TurnState::Finished { result: TurnResult::Completed { parts, .. }, .. } if parts.is_empty())
     }
 }
 
@@ -597,6 +602,9 @@ pub enum TurnResult {
     Completed {
         /// The answer, in parts.
         parts: Vec<ResultPart>,
+        /// The files it made for whoever asked (contract 1.9).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        files: Vec<TurnFile>,
     },
     /// The harness refused before any work.
     RefusedBeforeWork {
@@ -618,6 +626,14 @@ pub enum TurnResult {
 }
 
 impl TurnResult {
+    /// Completed with these parts and no file.
+    pub fn completed(parts: Vec<ResultPart>) -> Self {
+        TurnResult::Completed {
+            parts,
+            files: Vec::new(),
+        }
+    }
+
     /// Stopped for this cause, with nothing written that is known.
     pub fn interrupted(cause: InterruptCause) -> Self {
         TurnResult::Interrupted {
@@ -687,6 +703,27 @@ pub struct ResultPart {
     pub audience: Option<Audience>,
 }
 
+/// A file a turn made (contract 1.9, #1555). The digest binds the content:
+/// the core sends exactly these bytes or none.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct TurnFile {
+    /// Where the core reads it, absolute: inside the conversation's workspace
+    /// or the output directory of `open`, and not through a link.
+    pub path: String,
+    /// The name the person sees.
+    pub name: String,
+    /// Media type.
+    pub media_type: String,
+    /// Size in bytes.
+    pub bytes: u64,
+    /// `sha256:` and the digest in lower-case hexadecimal.
+    pub digest: String,
+    /// Only originals with this audience get it, as with a part. Absent: the
+    /// one audience of the turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audience: Option<Audience>,
+}
+
 /// What a delivery carries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -697,6 +734,8 @@ pub enum DeliveryKind {
     Progress,
     /// A core notice (quota, uncertain, stop).
     Notice,
+    /// A file of the answer (#1555); `text` is its name.
+    File,
 }
 
 /// Where a delivery stands. A partially published answer is a delivery
@@ -756,6 +795,9 @@ pub struct Delivery {
     pub kind: DeliveryKind,
     /// Text.
     pub text: String,
+    /// The file it sends; its bytes are `Core::file` of the digest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<TurnFile>,
     /// State.
     pub state: DeliveryState,
     /// When it was created.

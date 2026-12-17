@@ -354,6 +354,15 @@ class Muse:
         if not d.get('reply_empty'):
             self.note('item/delta', True, itemId=draft, field='text', delta=working(d))
         self.first_work(turn, d, text)
+        if late := self.session.pop('late_model', None):
+            self.give(*late)
+        for tool in ('model', 'accepted', 'check'):
+            if d.get(tool):
+                self.give(*self.ask(turn, tool, d[tool]))
+        if d.get('late_model'):  # it goes on in the background until the next turn
+            late = self.ask(turn, 'model', d['late_model'])
+            self.item(turn, 'toolCall', 'updated', itemId=late[1], backgroundStatus={'state': 'backgrounded'})
+            self.session['late_model'] = late
         if d.get('background'):
             tool = {'itemId': 'bg-' + uuid.uuid4().hex[:8]}
             self.tool(turn, tool['itemId'])
@@ -412,6 +421,43 @@ class Muse:
         if d.get('background'):
             self.wake = (time.monotonic() + float(d['background']) / 1000.0, d)
 
+    def ask(self, turn, how, job):
+        """A call of a generation tool starts: a new job ('accepted': its files do
+        not arrive), or a 'check' that fetches the files of one."""
+        item = {'itemId': 'job-' + uuid.uuid4().hex[:8],
+                'tool': 'mcp__muse_3d__' + ('check_3d_job' if how == 'check' else 'generate_3d_model')}
+        self.log('tool_batch.submitted')
+        self.item(turn, 'toolCall', 'started', **item)
+        return turn, item['itemId'], item['tool'], how, job
+
+    def give(self, turn, at, tool, how, job):
+        """The call ends, with the result Muse 1.4.29 shows of the tools' server
+        (adapters/muse/generation-mcp.mjs)."""
+        self.model(job, how != 'accepted')
+        text = f'Generation accepted: job {job}. The download did not finish.'
+        if how != 'accepted':
+            text = f'3D model downloaded ({"download" if how == "check" else "generate"}, job {job}, variant pro).\nPackage directory: /x/'
+        self.item(turn, 'toolCall', itemId=at, tool=tool, visibleOutput=text + '\n\nElapsed: 1 s. Muse Code session: s.')
+
+    def model(self, job, saved=True):
+        """A 3D job is written down with the package that it saved, as the
+        generation tools' server does (adapters/muse/models.mjs)."""
+        root = pathlib.Path(self.session['workspaceRoot'])
+        folder = root / 'generated_models' / job
+        if not saved:
+            with open(root / '.muse-3d-jobs.jsonl', 'a') as ledger:
+                ledger.write(json.dumps({'schema': 'daimon-gateway.muse-3d-job/v1', 'jobId': job, 'saved': None}) + '\n')
+            return
+        folder.mkdir(parents=True, exist_ok=True)
+        def made(name, **more):
+            (folder / name).write_text(f'{name} of {job}')
+            return {'path': str(folder / name), 'sha256': hashlib.sha256((folder / name).read_bytes()).hexdigest(), **more}
+        receipt = {'schema': 'daimon-gateway.muse-3d-job/v1', 'jobId': job, 'conceptImage': made('concept.png')['path'],
+                   'saved': {'directory': str(folder), 'primary': made('model.glb'), 'preview': made('preview.png')['path'],
+                             'companions': [made('skin.bin', kind='texture')]}}
+        with open(root / '.muse-3d-jobs.jsonl', 'a') as ledger:
+            ledger.write(json.dumps({'schema': receipt['schema'], 'jobId': job}) + '\n' + json.dumps(receipt) + '\n')
+
     def put_away(self):
         for turn, tool, _ in self.session.pop('left', []):
             self.item(turn, 'toolCall', backgroundStatus={'state': 'backgrounded'}, **tool)
@@ -449,6 +495,8 @@ class Muse:
         else:
             self.item(turn, 'toolCall', itemId=tool)
         self.step(turn)
+        if d.get('wake_model'):
+            self.give(*self.ask(turn, 'model', d['wake_model']))
         self.say(turn, d.get('wake_text') or 'Background report')
         self.end(turn, 'completed')
         if d.get('fire'):

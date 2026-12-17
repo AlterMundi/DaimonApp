@@ -34,6 +34,7 @@ use crate::antigravity::{Asker, IMAGES, images};
 
 mod lean;
 mod log;
+mod models;
 mod own;
 
 const START: Duration = Duration::from_secs(30);
@@ -94,6 +95,10 @@ pub(crate) struct Muse {
     unsent: bool,
     images: Vec<Value>,
     image_note: String,
+    /// The ledger of generation jobs of the workspace.
+    ledger: models::Ledger,
+    /// What is told of the ledger of a workspace that was left.
+    left: Vec<Native>,
     /// The continuity block of a lean resume, until a prompt with it runs.
     seed: Option<String>,
 }
@@ -731,6 +736,7 @@ impl Muse {
                 Native::Woken(None)
             });
         } else if is_tool(item) {
+            self.ledger.hear(item);
             out.push(Native::Work(Spend::default()));
             if method == "item/started" {
                 // Muse asks nobody before a tool.
@@ -805,8 +811,24 @@ impl Muse {
         out.push(end);
     }
 
+    /// The files of the packages this turn's tools gave. Any other that was not
+    /// told yet is told with its place only.
+    fn made(&mut self) -> Vec<Native> {
+        let told = self.ledger.gained().into_iter().map(|(made, of_it)| {
+            let (path, name, digest) = (made.path, made.name, made.digest);
+            if of_it {
+                Native::File { path, name, digest }
+            } else {
+                let text = daimon_adapter_kit::files::ready(&name, &path);
+                Native::Elsewhere { tool: None, text }
+            }
+        });
+        told.collect()
+    }
+
     fn turn_completed(&mut self, kit: &Kit, p: &Value, out: &mut Vec<Native>) {
         self.cut(out);
+        out.extend(self.made());
         self.running = None;
         for work in self.work.values_mut() {
             work.background = true;
@@ -976,6 +998,8 @@ impl Backend for Muse {
             (self.before, self.unused) = (now.before, now.unused);
             self.resume(kit, &now.session)?;
         }
+        self.ledger = models::Ledger::of(&self.workspace, &kit.args.state_dir);
+        self.left = self.made();
         Ok(self.named.clone())
     }
 
@@ -1139,10 +1163,12 @@ impl Backend for Muse {
 
     fn tick(&mut self, _kit: &mut Kit) -> Vec<Native> {
         let unsent = std::mem::take(&mut self.unsent);
-        unsent
-            .then_some(Native::Ended(End::Unavailable))
-            .into_iter()
-            .collect()
+        let mut out = std::mem::take(&mut self.left);
+        if out.is_empty() {
+            self.ledger.save();
+        }
+        out.extend(unsent.then_some(Native::Ended(End::Unavailable)));
+        out
     }
 
     fn relocate(&mut self, kit: &mut Kit, workspace: &str) -> Result<(), String> {
@@ -1157,7 +1183,13 @@ impl Backend for Muse {
         // not, the next turn resumes it where it was.
         let session = self.session.clone();
         self.launch(kit, &to, Some(&session), RELOCATE)?;
+        let left = self.made();
+        self.left.extend(left);
+        self.ledger.save();
         self.workspace = to;
+        self.ledger = models::Ledger::of(&self.workspace, &kit.args.state_dir);
+        let there = self.made();
+        self.left.extend(there);
         Ok(())
     }
 
@@ -1239,6 +1271,7 @@ impl Muse {
         self.pending.clear();
         self.work.clear();
         self.settled.clear();
+        self.ledger.forget();
     }
 }
 

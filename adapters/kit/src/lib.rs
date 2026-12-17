@@ -20,6 +20,7 @@ pub mod bridge;
 pub mod child;
 pub mod custody;
 pub mod driver;
+pub mod files;
 pub mod journal;
 pub mod launch;
 pub mod mcp;

@@ -55,6 +55,7 @@ fn parts(texts: &[&str]) -> Vec<ResultPart> {
 fn completed(texts: &[&str]) -> TurnResult {
     TurnResult::Completed {
         parts: parts(texts),
+        files: Vec::new(),
     }
 }
 
@@ -280,6 +281,7 @@ fn a_message_whose_audience_only_the_end_tells_is_held() {
                     audience: None,
                 },
             ],
+            files: Vec::new(),
         },
     );
     assert_eq!(seen(&mut s), ["Told privately."]);

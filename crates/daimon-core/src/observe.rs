@@ -158,7 +158,7 @@ impl Observation {
             .iter()
             .filter(|t| t.stopped_early.is_some())
             .find(|t| match (left.map(|o| &o.phase), &t.result) {
-                (Some(Phase::Unanswered { turn }), Some(TurnResult::Completed { parts })) => {
+                (Some(Phase::Unanswered { turn }), Some(TurnResult::Completed { parts, .. })) => {
                     &t.id == turn && parts.is_empty()
                 }
                 (Some(Phase::Interrupted), Some(TurnResult::Interrupted { .. })) => {
