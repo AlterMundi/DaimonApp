@@ -107,6 +107,7 @@ impl Core {
             if let Some(mut old) = previous.clone() {
                 old.state = SessionState::Archived;
                 core.put_session(old.clone());
+                core.close_attempts(&old.id);
                 core.effect(Effect::End {
                     session: old.id.clone(),
                     restart: false,

@@ -251,6 +251,9 @@ pub enum Phase {
     Uncertain {
         /// When it became uncertain.
         since: Timestamp,
+        /// False: it had nowhere to be told yet.
+        #[serde(default = "told")]
+        told: bool,
     },
     /// Work happened but could not finish (quota after acceptance); kept with
     /// its spend for reconciliation, never re-entered as a first attempt.
@@ -271,6 +274,10 @@ pub enum Phase {
         /// The action taken.
         action: ResolveAction,
     },
+}
+
+const fn told() -> bool {
+    true
 }
 
 impl Phase {
@@ -408,8 +415,11 @@ pub enum AttemptState {
     NotSent,
     /// Acknowledged by the harness.
     Incorporated,
-    /// Exposed to the harness without an acknowledgement.
+    /// Sent to a worker and unanswered: while the worker lives it may still
+    /// answer, and then the next one is asked what became of it.
     ExposedUnconfirmed,
+    /// It may have reached the harness, and nobody can say any more.
+    Unknown,
 }
 
 /// One piece of evidence about an attempt. A late acknowledgement adds

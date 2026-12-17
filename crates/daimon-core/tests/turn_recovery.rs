@@ -415,7 +415,7 @@ fn a_steer_whose_answer_never_comes_is_told_once() {
         let (turn, _) = s.start(&sid);
         let steer = s.say("c1", "And this");
         s.complete(&sid, &turn, "Done");
-        assert_eq!(s.outcome_of(&steer), "uncertain");
+        assert_eq!(s.outcome_of(&steer), "in_flight");
         assert!(notices(&s).is_empty(), "told before it is known");
         match how {
             "exit" => s.exit(&sid),
@@ -515,6 +515,59 @@ fn what_a_dying_worker_never_read_waits_again() {
     }
 }
 
+/// Review of #1710, round 5: neither an older notice about a message nor the
+/// end of its turn, whatever it was, says what became of a steer.
+#[test]
+fn only_the_next_worker_says_what_became_of_a_steer() {
+    for busy in [true, false] {
+        let mut s = Sim::new();
+        let sid = s.conversation("c1", "x");
+        let (steer, turn);
+        if busy {
+            steer = s.say("c1", "And this");
+            let (refused, _) = s.take_prepare(&sid).unwrap();
+            let reason = daimon_core::model::RefusalReason::Busy;
+            let result = TurnResult::RefusedBeforeWork {
+                reason,
+                reset: None,
+            };
+            s.outcome(&sid, &refused, result);
+            s.say("c1", "Work");
+            turn = s.start(&sid).0;
+            s.advance(600);
+            s.complete(&sid, &turn, "Done");
+        } else {
+            s.say("c1", "Work");
+            turn = s.start(&sid).0;
+            steer = s.say("c1", "And this");
+            s.outcome(&sid, &turn, TurnResult::Uncertain);
+        }
+        assert_eq!(notices(&s).len(), 1);
+        s.exit(&sid);
+        let (_, recovering) = up(&mut s, &sid);
+        assert_eq!(recovering, std::slice::from_ref(&turn), "busy: {busy}");
+        s.event(
+            &sid,
+            AdapterEvent::Opened {
+                native_session: format!("native-{sid}"),
+                identity: IdentityCheck::Attestation {
+                    identity: "b@e".into(),
+                },
+                recovered: vec![RecoveredTurn {
+                    turn,
+                    attempts: Vec::new(),
+                    outcome: None,
+                    stopped_early: None,
+                    given: Some(Vec::new()),
+                }],
+            },
+        );
+        s.serve(&sid, "Yes");
+        assert_eq!(s.outcome_of(&steer), "settled", "busy: {busy}");
+        assert_eq!(notices(&s).len(), 1);
+    }
+}
+
 /// A steer nobody acknowledged may run as a native turn of its own.
 #[test]
 fn a_lost_steer_holds_only_until_a_new_worker_opened() {
@@ -524,7 +577,6 @@ fn a_lost_steer_holds_only_until_a_new_worker_opened() {
     let (turn, _) = s.start(&sid);
     let steer = s.say("c1", "And this");
     s.complete(&sid, &turn, "Done");
-    assert_eq!(s.outcome_of(&steer), "uncertain");
     let next = s.say("c1", "Are you there?");
     s.advance(1_100);
     assert!(s.take_prepare(&sid).is_none(), "ran beside the native turn");
