@@ -55,7 +55,6 @@ most 8 files and 4 MiB together, or one larger file. What a harness gets:
 | Harness | Declares | A picture | Any other declared file |
 |---|---|---|---|
 | Claude, `sdk` and `agent-sdk` | `image/*`, `audio/*` | Image block of the user message (PNG, JPEG, GIF, WebP, up to 4 MiB a message), and its path | Its path |
-| Claude, `console` | The same | Its path: a console takes text only | Its path |
 | Codex | `image/*` | `localImage` of `turn/start` and `turn/steer` (the same four types), and its path | Its path |
 | Antigravity, Muse | PNG, JPEG | In the prompt, up to 4 MiB | None is declared |
 
@@ -420,7 +419,6 @@ use, as in the old engine. The MCP servers of a plugin do not start
 **The other profiles take no list.** A profile whose harness is not proven to
 start only the listed servers refuses to start with one, even an empty one:
 
-- Claude's `console`, where a person at the terminal can change its servers.
 - `qwen` and `minimax`, which the rewrite does not keep.
 - `goose`, which is pending for the next stage (#1632, do not start before
   Nicolás launches it); it needs the same proof with its real program.
@@ -482,9 +480,39 @@ or today's quota refusal with its reset.
   The account behind it stays inside the broker's process.
 
 If the pool cannot be read, the turn is refused as unavailable and tried again:
-Claude never starts on a default login. `console` refuses the options. Claude
+Claude never starts on a default login. Claude
 now starts with the first turn and not when the session opens, so a Claude that
 cannot start shows as a refused turn.
+
+## Processes that can outlive their starter (#1635)
+
+The unit runs with `KillMode=process`, so a restart ends the entry only.
+
+| Process | When the worker or the entry ends in order | When its parent is killed |
+|---|---|---|
+| Adapter worker | Its input closes: it finishes its turn, at most 30 min of silence, and leaves | The same |
+| Harness, with its supervisor and bridge | Its worker ends it | Its input closes and it ends; one that does not is ended by the next worker, or by the entry |
+| The owner's MCP servers | Their helper ends them when the harness closes it | The same |
+| `ffmpeg`, the transcriber | The entry ends their group | Their input closes: the group ends at once |
+| Seat broker, usage and version probes | Bounded by the adapter | End by themselves |
+| Relay | A unit of its own | The same |
+
+The worker that holds a session's lock writes in `DIR/adapter/adapter-NAME.owner`
+which processes it started (number, start time and boot), for which session and
+conversation, before it gives them work (`daimon_core::lease`). At its start and
+every 10 min (`lease_check_ms`) the entry looks at the records whose lock
+nobody holds, and ends the processes there, which no worker can follow. A
+process that is not the one written down is not touched. `GET /v1/health` lists
+in `processes` what is alive: conversation, number and worker.
+
+A record that is there and cannot be read names somebody unknown. The session
+does not open and says which file it is, the entry ends nothing of it, and
+`processes` has it as `unknown`; the file stays as it is. Once the host has
+started again it blocks nothing, as no process it named is alive. Before that,
+whoever has seen that none of them runs may remove the file.
+
+What a turn starts on purpose to outlive it is for `scripts/process_lease.py`
+([process leases](process-leases.md)).
 
 ## Telegram writes
 

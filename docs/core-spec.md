@@ -378,10 +378,12 @@ supported way to do the step.
    one-writer rule before import. A previous body is not assumed gone because
    a lease expired: while it can still write, the new body does not take the
    conversation (J9).
-2. **A human typing into a Claude console** is a second writer; the adapter
-   reports it as an attributed original (capability `external_writer`). It is
-   seen only after the fact, so a move requires the adapter's evidence that the
-   writer yielded (R2).
+2. **A second writer of a native session** (capability `external_writer`) is
+   reported as an attributed original. It is seen only after the fact, so a
+   move requires the adapter's evidence that the writer yielded (R2). No
+   production adapter declares it: the Claude profile `console` did, and was
+   removed because the Agent SDK is the one way for Claude (#1628); it is last
+   in commit `1ad13562` (#1722).
 3. **Native sessions the new adapter cannot resume:** seed plus archive; the
    live proof checks that the daimon still knows what it was doing.
 4. **Multi-human conversations:** if M0 finds any, the conversation record
@@ -790,7 +792,7 @@ the worker that lost it, so the core ends that worker and its processes, and
 nothing is served until a new one opened. That open is the end of the hold, for
 every author and for a goal continuation, also where a stop at the deadline was
 never confirmed, because an adapter opens only after it ended, or waited for the
-end of, what an earlier worker left (a console that outlives its worker is ended).
+end of, what an earlier worker left.
 The original stays recorded as `uncertain`; its notice, told once, says that the
 work was cut, that nothing is repeated and that the conversation goes on. The
 next turn's input carries one line that says so to the model, which then checks
@@ -864,8 +866,7 @@ first consumer.
 
 **Descriptor** (returned at adapter start, versioned): harness name and
 version; capabilities: `resume`, `steer`, `interrupt`, `external_writer`
-(another writer can type into the native session, as a human in the Claude
-console's terminal; the adapter reports such input as an attributed original
+(another writer can type into the native session; the adapter reports such input as an attributed original
 after the fact, kept once per id (1.9), and the core treats the session as
 possibly written between turns),
 `native_goal: {set, clear, pause?}`,

@@ -35,7 +35,7 @@ PARTS = [
     # copied into each (§7.2); its budget was raised in M3 (docs/core-m3-gate.md,
     # "Sizes"), and the four parts together stay under three adapters' budgets.
     ('adapter kit (shared by the production adapters)', ['adapters/kit/src'], 2_000, 'adapter'),
-    ('adapter: claude (sdk and console modes)', ['adapters/claude-contract/src'], 1_500, 'adapter'),
+    ('adapter: claude', ['adapters/claude-contract/src'], 1_500, 'adapter'),
     ('adapter: codex', ['adapters/codex-contract/src'], 1_500, 'adapter'),
     ('adapter: acp family (qwen, goose, antigravity, muse, minimax)', ['adapters/acp-contract/src'], 1_500, 'adapter'),
     ('production adapters together (kit, claude, codex, acp)',
