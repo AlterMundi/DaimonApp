@@ -28,14 +28,14 @@ fn only_the_exact_refusal_is_a_quota_and_only_an_idle_agent_a_proven_one() {
     let error = |m: &str| json!({ "code": -32000, "message": m });
     let refused = format!("{QUOTA_REFUSAL} Resets at {SOON}.");
     assert_eq!(
-        refusal(&error(&refused), false, &a, ""),
+        refusal(&error(&refused), false, &a, "", false),
         End::Quota {
             reset: future(SOON),
             worked: false
         }
     );
     assert_eq!(
-        refusal(&error(QUOTA_REFUSAL), true, &a, ""),
+        refusal(&error(QUOTA_REFUSAL), true, &a, "", false),
         End::Quota {
             reset: None,
             worked: true
@@ -51,21 +51,24 @@ fn only_the_exact_refusal_is_a_quota_and_only_an_idle_agent_a_proven_one() {
         "Internal error",
     ] {
         assert!(
-            matches!(refusal(&error(unproven), false, &a, ""), End::Failed(_)),
+            matches!(
+                refusal(&error(unproven), false, &a, "", false),
+                End::Failed(_)
+            ),
             "{unproven}"
         );
     }
     let long = format!("{QUOTA_REFUSAL}{}", "x".repeat(MAX_QUOTA_MESSAGE));
     assert!(matches!(
-        refusal(&error(&long), false, &a, ""),
+        refusal(&error(&long), false, &a, "", false),
         End::Failed(_)
     ));
     assert_eq!(
-        refusal(&error("Server overloaded"), false, &a, ""),
+        refusal(&error("Server overloaded"), false, &a, "", false),
         End::Busy
     );
     assert!(matches!(
-        refusal(&error("Server overloaded"), true, &a, ""),
+        refusal(&error("Server overloaded"), true, &a, "", false),
         End::Failed(_)
     ));
 }
@@ -219,6 +222,47 @@ fn the_reset_is_the_latest_of_the_empty_buckets_of_the_models_group() {
     let mut failed = usage(json!([both]));
     failed["status"] = json!("ERROR");
     assert_eq!(reset_of(&failed, "gemini-4-neon"), None);
+}
+
+#[test]
+fn an_account_with_an_empty_or_disabled_bucket_has_no_quota() {
+    let of = |buckets: Value| {
+        let group = json!({ "description": "Models: Gemini 4 Neon", "buckets": buckets });
+        let usage = json!({ "status": "SUCCESS", "command": { "name": "usage", "data": { "groups": [group] } } });
+        quota_of(&usage, "gemini-4-neon")
+    };
+    let some = json!({ "remaining_fraction": 0.5, "reset_time": SOON });
+    let none = json!({ "remaining_fraction": 0, "reset_time": LATER });
+    let off = json!({ "disabled": true, "remaining_fraction": 0.7 });
+    let quota = |left, reset| Some(Quota { left, reset });
+    assert_eq!(of(json!([some])), quota(true, None));
+    assert_eq!(of(json!([some, none, off])), quota(false, future(LATER)));
+    assert_eq!(of(json!([some, off])), quota(false, None));
+    assert_eq!(of(json!([])), None);
+    assert_eq!(of(json!([{ "reset_time": SOON }])), None);
+}
+
+#[test]
+fn only_with_accounts_a_429_is_a_refusal() {
+    let a = Args::default();
+    for error in [
+        json!({ "code": 429, "message": "Too many requests" }),
+        json!({ "code": -32603, "message": "RESOURCE_EXHAUSTED" }),
+        json!({ "message": "x", "data": { "status": 429 } }),
+    ] {
+        assert!(matches!(
+            refusal(&error, false, &a, "", true),
+            End::Quota { worked: false, .. }
+        ));
+        assert!(matches!(
+            refusal(&error, true, &a, "", true),
+            End::Quota { worked: true, .. }
+        ));
+        assert!(matches!(
+            refusal(&error, false, &a, "", false),
+            End::Failed(_)
+        ));
+    }
 }
 
 #[test]

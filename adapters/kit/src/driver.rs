@@ -340,6 +340,9 @@ pub struct Kit {
     pub version: String,
     /// The latest turn answers a person.
     pub from_person: bool,
+    /// The HOME of the harness alone, where it is not the configuration's: an
+    /// account's. What else the kit starts stays on that one.
+    pub native_home: Option<String>,
     /// The model of the configuration: one, or a family of them.
     wanted_model: Option<String>,
 }
@@ -355,6 +358,14 @@ impl Kit {
         self.args.options.retain(|(k, _)| k != "model");
         self.args.options.push(("model".into(), model));
         Ok(())
+    }
+
+    /// The configuration as the harness gets it.
+    pub fn native_args(&self) -> Args {
+        match &self.native_home {
+            Some(home) => self.args.at_home(home),
+            None => self.args.clone(),
+        }
     }
 
     /// A sender for helper threads and native readers.
@@ -385,14 +396,15 @@ impl Kit {
     }
 
     fn start(&mut self, extra: &[String], cwd: &Path, tree: bool) -> Result<crate::Proc, String> {
-        let program = self.args.native.clone().ok_or("no --native program")?;
-        let mut argv = self.args.native_args.clone();
+        let given = self.native_args();
+        let program = given.native.ok_or("no --native program")?;
+        let mut argv = given.native_args;
         argv.extend_from_slice(extra);
         self.generation += 1;
         crate::Proc::spawn(
             &program,
             &argv,
-            &self.args.env,
+            &given.env,
             cwd,
             &self.args.state_dir.join("native-stderr.log"),
             self.tx.clone(),
@@ -718,6 +730,7 @@ fn run<B: Backend>(b: B, args: Args) -> i32 {
     let (tx, rx) = mpsc::channel();
     let mut kit = Kit {
         wanted_model: args.option("model").map(String::from),
+        native_home: None,
         args,
         tx: tx.clone(),
         rx,
@@ -1737,6 +1750,10 @@ impl<B: Backend> Driver<B> {
                 if !of_a_turn {
                     self.woken.clear();
                 }
+            }
+            // Stopped meanwhile: no other process runs it.
+            Native::Again(_) if self.turn.as_ref().is_some_and(|a| a.stopped) => {
+                self.native(Native::Ended(End::Interrupted));
             }
             Native::Again(prompt) => {
                 if let Some(a) = self.turn.as_mut() {

@@ -7,6 +7,7 @@ when the work of it in the background is over (`awaits`); a daemon
 (`background`) stays, and wakes it when no prompt is open."""
 import base64
 import hashlib
+import json
 import os
 import pathlib
 import sys
@@ -21,8 +22,14 @@ VALUES = {'model': ['gemini-4-neon', 'gemini-4-carbon'], 'thought_level': ['medi
 
 
 def usage():
-    """`agy usage --json`: what the state directory holds, or an error."""
-    path = pathlib.Path(os.environ['DAIMON_FIXTURE_STATE']) / 'usage.json'
+    """`agy usage --json`: what the account's HOME or the state directory
+    holds, or an error."""
+    path = pathlib.Path(os.environ.get('HOME', '/nowhere')) / 'usage.json'
+    if path.parent.is_dir():
+        with open(path.parent / 'usage.log', 'a') as log:
+            log.write('read\n')
+    if not path.exists():
+        path = pathlib.Path(os.environ['DAIMON_FIXTURE_STATE']) / 'usage.json'
     if not path.exists():
         sys.exit('not signed in')
     print(path.read_text())
@@ -78,9 +85,14 @@ class Agy(Agent):
     def prompt(self, msg, text):
         blocks = msg['params']['prompt']
         self.native.record.setdefault('prompts', []).append(
-            {'config': self.config, 'joined': self.awake,
+            {'config': self.config, 'joined': self.awake, 'home': os.environ.get('HOME'),
+             'paid': sorted(k for k in os.environ if 'API_KEY' in k),
              'images': [[b['mimeType'], hashlib.sha256(base64.b64decode(b['data'])).hexdigest()]
                         for b in blocks if b['type'] == 'image']})
+        limit = pathlib.Path(os.environ.get('HOME', '/nowhere')) / 'limit'
+        if limit.exists():  # what the provider says of this account
+            self.native.save()
+            return self.emit({'id': msg['id'], 'error': json.loads(limit.read_text())})
         if parse(text).get('asked_quota') and self.native.once('asked_quota', text):
             self.native.received('submit', text)
             self.permission('run_command', {'CommandLine': 'true'})

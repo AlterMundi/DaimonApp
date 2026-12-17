@@ -102,7 +102,8 @@ cannot act out.
    not opened.
    Nothing is granted before the session is set up. Only its exact quota
    sentence, before any activity or grant, is a refusal that may be sent
-   again.
+   again; with several accounts of the owner (#1691) a 429 is one too, and the
+   next account takes the prompt, by the kit's path for Claude's seats.
    Muse (#1631) is in the same adapter but not over ACP: `muse acp` has no steer, no system rank, no account and no reset, so it
    runs as `muse serve` (MSP v1), one process for the life of the session where
    the old engine starts one per turn. Its own turns have an id and an end, and a
