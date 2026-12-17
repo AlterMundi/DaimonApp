@@ -15,7 +15,7 @@ import uuid
 
 KEYS = {'steer_late', 'steer_order', 'start_reply_late', 'reply', 'slow', 'hold', 'parts', 'private', 'quota_once', 'busy_once', 'quota_after_work',
         'crash_before_commit_once', 'crash_after_accept_once', 'lost_outcome_once', 'consult', 'arbiter',
-        'consulted_slow', 'goal', 'goal_clear', 'hook_delay', 'external', 'env_probe', 'steer_silent', 'soak', 'native_goal_active', 'steer_drop', 'reply_empty', 'repeat_continuations', 'finish_after', 'tool_steps', 'stop_reason',
+        'consulted_slow', 'goal', 'goal_clear', 'hook_delay', 'env_probe', 'steer_silent', 'soak', 'native_goal_active', 'steer_drop', 'reply_empty', 'repeat_continuations', 'finish_after', 'tool_steps', 'stop_reason',
         # Claude's stream-JSON face only (tests/core_routes/claude_checks.py)
         'nested', 'result_only', 'final', 'late_result', 'ask_tool', 'tool_sleep', 'steer_drop_first', 'eof_exit', 'says_first', 'queue_steers',
         # #1680: a tool runs, silent, for the turn's whole wait; work left in
@@ -29,9 +29,6 @@ KEYS = {'steer_late', 'steer_order', 'start_reply_late', 'reply', 'slow', 'hold'
         # run a command, and approval.json keeps the answer.
         'deaf', 'approval',
         'long_tool', 'background', 'wake_slow', 'end_first', 'wake', 'wake_anon', 'wake_text',
-        # With stop_first, the console's stop hook runs before the transcript
-        # holds the last message.
-        'stop_first',
         # #1687: how the model starts to work (see `first_work`), in a turn
         # or after the steer that carries it.
         # work_after is how long it thinks before that.

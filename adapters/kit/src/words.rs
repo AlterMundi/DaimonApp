@@ -79,14 +79,8 @@ impl<B: Backend> Driver<B> {
     /// Answers the tool calls held.
     pub(crate) fn answer_tools(&mut self) {
         for a in std::mem::take(&mut self.asked) {
-            let lag: Duration = self.b.words_lag();
             let refuse = match self.owed() {
                 None => false,
-                // The words may still be on their way by another channel.
-                Some(_) if a.at.elapsed() < lag => {
-                    self.asked.push(a);
-                    continue;
-                }
                 Some(w) => {
                     let same = w.refused_at.is_some_and(|at| a.at <= at)
                         || (w.refused > 0 && a.step.is_some() && w.step == a.step);

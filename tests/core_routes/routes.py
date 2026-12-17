@@ -25,7 +25,6 @@ ROUTES = {
     # The Agent SDK profile (#1628): Node runs the bridge, the Agent SDK
     # stand-in runs the same fixture face as the Claude executable.
     'claude-agent-sdk': ('daimon-claude-adapter', 'agent-sdk', 'claude-sdk'),
-    'claude-console': ('daimon-claude-adapter', 'console', 'claude-console'),
     'codex': ('daimon-codex-adapter', 'app-server', 'codex'),
     'acp-qwen': ('daimon-acp-adapter', 'qwen', 'acp'),
     'acp-goose': ('daimon-acp-adapter', 'goose', 'acp'),
