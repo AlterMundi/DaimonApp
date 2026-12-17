@@ -1602,7 +1602,6 @@ impl<B: Backend> Driver<B> {
         a.inputs = inputs;
         self.journal.push(JTurn {
             turn: turn.clone(),
-            native: None,
             attempts: a
                 .inputs
                 .iter()
@@ -2352,7 +2351,6 @@ impl<B: Backend> Driver<B> {
             ContinuationDecision::Continue { turn } => {
                 self.journal.push(JTurn {
                     turn: turn.clone(),
-                    native: None,
                     attempts: Vec::new(),
                     outcome: None,
                     given: true,

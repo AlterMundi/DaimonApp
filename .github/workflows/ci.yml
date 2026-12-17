@@ -955,7 +955,9 @@ jobs:
       - name: M3 parity soak on every route, smoke (M3 gate)
         run: python3 -B tests/core_routes/soak.py target/debug --smoke --report m3-soak-smoke.json
       - name: Size budgets (A.5, informative)
-        run: python3 -B scripts/size_budget.py | tee -a "$GITHUB_STEP_SUMMARY"
+        run: |
+          python3 -B scripts/test_size_budget.py
+          python3 -B scripts/size_budget.py | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Save core Rust build cache
         if: steps.rust-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9

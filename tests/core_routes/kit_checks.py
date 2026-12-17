@@ -151,6 +151,8 @@ K58 No request gets the answer of another turn, whatever dies when and whoever
 K59 What the core sent to a worker that died before it read it never reached the
     harness: the next worker says which attempts may have, so the core serves the
     others instead of telling them as cut.
+K60 If the power goes once the harness has a prompt or a steer, the journal that
+    the disk still has says that it may have been given.
 
 usage: kit_checks.py TARGET_DIR
 """
@@ -180,10 +182,10 @@ TARGET = sys.argv[1]
 
 
 class Worker:
-    def __init__(self, route, state, harness, extra=(), stderr=subprocess.DEVNULL, before=None):
+    def __init__(self, route, state, harness, extra=(), stderr=subprocess.DEVNULL, before=None, env=None):
         self.p = subprocess.Popen([program(TARGET, route), '--harness', harness, '--profile', ROUTES[route][1],
                                    '--state-dir', state, *adapter_args(route), *extra],
-                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stderr, text=True, env={},
+                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stderr, text=True, env=env or {},
                                   preexec_fn=before)
         self.q = queue.Queue()
         threading.Thread(target=self.read, daemon=True).start()
@@ -2469,6 +2471,64 @@ def k59():
                 shutil.rmtree(root, ignore_errors=True)
 
 
+def k60():
+    """The power goes once a prompt or a steer is with the harness: what is
+    left on the disk says that it may have been given."""
+    for route in ('claude-agent-sdk', 'claude-console', 'codex'):
+        for last in ('commit',) if route == 'claude-console' else ('commit', 'steer'):  # it takes no steer
+            root = pathlib.Path(tempfile.mkdtemp(prefix='kit-k60-'))
+            state, ws, workers = root / 'state', root / 'ws', []
+            ws.mkdir()
+            try:
+                shim = root / 'power_loss.so'
+                subprocess.run(['cc', '-shared', '-fPIC', '-o', shim, pathlib.Path(__file__).with_name('power_loss.c'),
+                                '-ldl'], check=True)
+                w = Worker(route, str(state), 'h', env={'LD_PRELOAD': str(shim)})
+                workers.append(w)
+                w.send(open_req(str(ws)))
+                native = w.wait('opened', 30)['native_session']
+                prepare, commit = turn('t1', 'Work [fixture:slow=6000]')
+
+                def written():
+                    """The kernel wrote all of it by itself meanwhile."""
+                    for p in state.glob('*.lost'):
+                        p.unlink()
+                w.send(prepare)
+                assert w.wait('prepared', 10)
+                if last == 'commit':
+                    written()
+                w.send(commit)
+                assert w.wait('accepted', 20), f'{route}: not started'
+                want = ['a-t1']
+                journal = next(state.glob('adapter-*.json'))
+                if last == 'steer':
+                    written()
+                    w.send(steer('t1', 'a-t2', 'And this'))
+                    want.append('a-t2')
+                    end = time.time() + 10
+                    while 'a-t2' not in journal.read_text():
+                        assert time.time() < end, f'{route}: not steered'
+                        time.sleep(0.01)
+                    time.sleep(0.3)
+                w.p.send_signal(signal.SIGSTOP)
+                w.p.kill()
+                w.p.wait()
+                subprocess.run(['pkill', '-KILL', '-f', str(state)], check=False)
+                for p in state.glob('*.lost'):
+                    p.rename(p.with_suffix(''))
+                w = Worker(route, str(state), 'h')
+                workers.append(w)
+                w.send({**open_req(str(ws), native), 'recovering': ['t1']})
+                got = w.wait('opened', 40)
+                given = [r['given'] for r in got['recovered']]
+                assert given == [want], f'{route}, {last}: {given}'
+            finally:
+                for w in workers:
+                    w.close()
+                subprocess.run(['pkill', '-f', str(root)], check=False)
+                shutil.rmtree(root, ignore_errors=True)
+
+
 def k54():
     words = 'I am Kit.\nI keep "quotes" and $(signs) as they are.'
     for route in ('codex', 'claude-sdk', 'claude-console', 'acp-qwen'):
@@ -2639,7 +2699,8 @@ def main():
                      ('K58 what a person typed while no worker lived answers no request', k58_away),
                      ('K58 a request beside the turn of a person is refused as busy', k58_beside),
                      ('K58 no answer is another turn\'s wherever the worker dies', k58_anywhere),
-                     ('K59 what a dying worker never read is known as never given', k59)]:
+                     ('K59 what a dying worker never read is known as never given', k59),
+                     ('K60 what may have been given is on the disk before it is given', k60)]:
         if not name.startswith(only):
             continue
         try:

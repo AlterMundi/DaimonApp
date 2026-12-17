@@ -17,7 +17,8 @@ cannot act out.
 1. **One kit, thin adapters.** `adapters/kit` (`daimon-adapter-kit`) runs the
    contract once: two-phase submit (nothing reaches the harness before
    `commit`), steers acknowledged by the harness's own echo, interrupts, the
-   adapter's journal of each native session (late evidence after a restart),
+   adapter's journal of each native session (late evidence after a restart, on
+   the disk before the harness gets what it names),
    the controller tools as an MCP helper, and the stop hook. Each adapter is a
    `Backend` that translates its native protocol into normalized events.
    The adapters depend only on `daimon-core` and the kit

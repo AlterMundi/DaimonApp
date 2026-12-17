@@ -145,6 +145,12 @@ impl ProcessId {
     /// had already left it (its parent ended before) is not found.
     #[must_use]
     pub fn terminate(&self, within: Duration) -> bool {
+        self.end(within).is_empty()
+    }
+
+    /// The same: those that still run.
+    #[must_use]
+    pub fn end(&self, within: Duration) -> Vec<Self> {
         let deadline = Instant::now() + within;
         let mut tree: Vec<(Self, OwnedFd)> = Vec::new();
         let mut found: Vec<_> = self
@@ -162,16 +168,21 @@ impl ProcessId {
                 break;
             }
         }
+        tree.extend(found);
         for (_, fd) in &tree {
             let _ = pidfd_send_signal(fd, Signal::KILL);
         }
-        while self.runs() || tree.iter().any(|(p, _)| p.runs()) {
-            if Instant::now() > deadline {
-                return false;
+        let mut left: Vec<Self> = tree.into_iter().map(|(p, _)| p).collect();
+        if left.is_empty() {
+            left.push(self.clone());
+        }
+        loop {
+            left.retain(Self::runs);
+            if left.is_empty() || Instant::now() > deadline {
+                return left;
             }
             std::thread::sleep(Duration::from_millis(5));
         }
-        true
     }
 }
 

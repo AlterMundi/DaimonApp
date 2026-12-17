@@ -2,13 +2,15 @@
 //! core, a worker that dies and the one after it (review of #1710). Whatever
 //! happened, each message is in the end served once, or told once where it may
 //! have run; none is forgotten, none runs twice, and the next one is served.
+//! A person may stop it meanwhile: "Stopped" is said once, and only when
+//! nothing runs any more; that a worker does not end is told.
 
 mod common;
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt::Write as _;
 
-use common::{Sim, caps, config};
+use common::{Sim, c, caps, config, human};
 use daimon_core::Store;
 use daimon_core::contract::{
     AdapterEvent, CONTRACT_VERSION, Descriptor, IdentityCheck, RecoveredTurn, Request, SteerAck,
@@ -45,10 +47,16 @@ enum Step {
     BootCannotSay,
     /// The core dies, and its worker with it.
     CoreRestart,
+    /// Time passes, also while a worker that is told to end does not.
     Wait,
+    /// A person stops the conversation, and resumes it.
+    Stop,
+    Resume,
+    /// The worker reads that its turn must stop, and it does.
+    Interrupted,
 }
 
-const STEPS: [Step; 17] = [
+const STEPS: [Step; 20] = [
     Step::SayB,
     Step::Prepare,
     Step::Busy,
@@ -66,6 +74,9 @@ const STEPS: [Step; 17] = [
     Step::BootCannotSay,
     Step::CoreRestart,
     Step::Wait,
+    Step::Stop,
+    Step::Resume,
+    Step::Interrupted,
 ];
 
 struct Run {
@@ -91,8 +102,17 @@ struct World {
     outcomes: BTreeMap<TurnId, TurnResult>,
     /// What ran, or runs, in the harness.
     ran: BTreeSet<AttemptId>,
-    cannot_say: bool,
+    /// What a worker was asked about and could not say.
+    unsaid: BTreeSet<AttemptId>,
     waits: u8,
+    /// A person stopped it, at some time and now.
+    asked: bool,
+    stopped: bool,
+    /// A turn that nobody follows may go on in the harness.
+    loose: bool,
+    /// How long a worker that was told to end has not.
+    unended: u64,
+    wrong: Option<String>,
 }
 
 fn done() -> TurnResult {
@@ -125,18 +145,23 @@ impl World {
             acks: BTreeMap::new(),
             outcomes: BTreeMap::new(),
             ran: BTreeSet::new(),
-            cannot_say: false,
+            unsaid: BTreeSet::new(),
             waits: 0,
+            asked: false,
+            stopped: false,
+            loose: false,
+            unended: 0,
+            wrong: None,
         }
     }
 
     /// What the worker reads next, if it is that: it reads in order.
     fn take(&mut self, what: fn(&Request) -> bool) -> Option<Request> {
         self.s.sent.retain(|(_, r)| {
-            use Request::{Commit, Open, Prepare, Steer};
+            use Request::{Commit, Interrupt, Open, Prepare, Steer};
             matches!(
                 r,
-                Open { .. } | Prepare { .. } | Commit { .. } | Steer { .. }
+                Open { .. } | Prepare { .. } | Commit { .. } | Steer { .. } | Interrupt { .. }
             )
         });
         let next = self.s.sent.first().is_some_and(|(_, r)| what(r));
@@ -148,15 +173,59 @@ impl World {
         self.s.event(&sid, event);
     }
 
+    fn notices(&self, start: &str) -> usize {
+        let told = self.s.obs().deliveries;
+        told.iter().filter(|d| d.text.starts_with(start)).count()
+    }
+
     /// Does the step, where it can happen now.
     fn step(&mut self, step: Step) -> bool {
+        let before = self.asked.then(|| self.notices("Stopped. Nothing"));
+        if !self.does(step) {
+            return false;
+        }
+        if !self.asked {
+            return true;
+        }
+        let committed = self.run.as_ref().is_some_and(|r| r.committed);
+        let ending = self.up && !self.s.ended.is_empty();
+        let runs = committed || self.loose || ending || !self.steers.is_empty();
+        if runs && self.notices("Stopped. Nothing") > before.unwrap_or(0) {
+            self.wrong
+                .get_or_insert("said to be stopped while it may run".into());
+        }
+        let unconfirmed = self.s.obs().conversations[0].stop_state.as_deref() == Some("stopping");
+        // The core waits 1 s for that.
+        if unconfirmed && self.unended > 1_000 && self.notices("Not stopped yet") != 1 {
+            self.wrong
+                .get_or_insert("nobody was told that it does not end".into());
+        }
+        true
+    }
+
+    fn does(&mut self, step: Step) -> bool {
         match step {
+            Step::Stop if !self.asked => {
+                (self.asked, self.stopped, self.unended) = (true, true, 0);
+                let t = self.s.t();
+                self.s.core.stop(t, &c("c1"), &human()).unwrap();
+                self.s.drain();
+            }
+            Step::Resume if self.stopped => {
+                self.stopped = false;
+                let t = self.s.t();
+                self.s.core.resume(t, &c("c1")).unwrap();
+                self.s.drain();
+            }
             Step::SayB if self.said.len() == 1 => {
                 let b = self.s.say("c1", "B");
                 self.said.push(b);
             }
             Step::Wait if self.waits < 3 => {
                 self.waits += 1;
+                // Asked to end before this.
+                let ending = self.up && !self.s.ended.is_empty();
+                self.unended += if ending { 600 } else { 0 };
                 self.s.advance(600);
             }
             Step::CoreRestart => {
@@ -165,6 +234,7 @@ impl World {
                 // The store has one owner: the old core goes first.
                 self.s = Sim::new();
                 self.s = Sim::reopen(&path, config(), caps(), now);
+                self.loose |= self.run.is_some() || !self.steers.is_empty();
                 self.gone();
             }
             Step::BootKnows | Step::BootCannotSay if !self.up => {
@@ -178,6 +248,7 @@ impl World {
 
     fn gone(&mut self) {
         self.up = false;
+        self.unended = 0;
         self.run = None;
         self.steers.clear();
     }
@@ -285,10 +356,26 @@ impl World {
                     _ => done(),
                 };
                 self.outcomes.insert(run.turn.clone(), result.clone());
+                self.loose |= step == Step::Uncertain;
                 if step == Step::ExitDone {
                     self.exit();
                 } else {
                     self.outcome(run.turn, result);
+                }
+            }
+            Step::Interrupted => {
+                let Some(Request::Interrupt { turn }) =
+                    self.take(|r| matches!(r, Request::Interrupt { .. }))
+                else {
+                    return false;
+                };
+                let Some(run) = self.run.take_if(|r| r.turn == turn) else {
+                    return true; // Over, or another's.
+                };
+                if run.committed {
+                    let result = TurnResult::interrupted(InterruptCause::Requested);
+                    self.outcomes.insert(turn.clone(), result.clone());
+                    self.outcome(turn, result);
                 }
             }
             Step::Exit => self.exit(),
@@ -308,6 +395,10 @@ impl World {
     }
 
     fn exit(&mut self) {
+        // One that is told to end goes with all it runs; one that dies by
+        // itself may leave a turn behind.
+        let left = self.loose || self.run.is_some() || !self.steers.is_empty();
+        self.loose = left && self.s.ended.is_empty();
         self.gone();
         self.s.sent.clear();
         self.s.ended.clear();
@@ -330,8 +421,14 @@ impl World {
         else {
             return false;
         };
-        self.cannot_say |= !knows;
+        if !knows {
+            let of = |id: &TurnId| recovering.contains(id);
+            let asked = self.s.obs().originals.into_iter().flat_map(|o| o.attempts);
+            self.unsaid
+                .extend(asked.filter(|a| of(&a.turn)).map(|a| a.id));
+        }
         self.up = true;
+        self.loose = false;
         let of = |turn: TurnId| {
             let given = self.given.get(&turn).cloned().filter(|_| knows);
             let acks = given.iter().flatten();
@@ -374,6 +471,7 @@ impl World {
                 Step::Took,
                 Step::ReadSteer,
                 Step::Took,
+                Step::Interrupted,
                 Step::Done,
             ] {
                 // A steer read before this and not answered never is.
@@ -388,6 +486,16 @@ impl World {
 
     fn check(&mut self) -> Result<(), String> {
         self.settle();
+        if self.stopped {
+            if self.notices("Stopped. Nothing") != 1 {
+                return Err("the stop was never confirmed".into());
+            }
+            self.step(Step::Resume);
+            self.settle();
+        }
+        if let Some(wrong) = self.wrong.take() {
+            return Err(wrong);
+        }
         let c = self.s.say("c1", "C");
         self.said.push(c);
         self.settle();
@@ -409,12 +517,15 @@ impl World {
             };
             let runs = v.attempts.iter().filter(|a| self.ran.contains(&a.id));
             let runs = runs.count();
+            let unsaid = v.attempts.iter().any(|a| self.unsaid.contains(&a.id));
             let cut = |text: &str| text.contains("cannot confirm");
             let cuts = seen.iter().filter(|(text, c)| cut(text) && c.contains(id));
             let cuts = cuts.count();
             let fine = match v.outcome.as_str() {
                 "settled" => v.answers == 1 && cuts == 0,
-                "uncertain" => v.answers == 0 && cuts == 1 && (runs == 1 || self.cannot_say),
+                "uncertain" => v.answers == 0 && cuts == 1 && (runs == 1 || unsaid),
+                // A person asked for it, and knows.
+                "interrupted" => v.answers == 0 && cuts == 0 && self.asked,
                 "reconciliation" => {
                     cuts == 0
                         && seen
@@ -424,7 +535,8 @@ impl World {
                 _ => false,
             };
             let last = *name != "C" || v.outcome == "settled";
-            if !fine || !last || runs > 1 || (runs == 0 && v.outcome != "uncertain") {
+            let unrun = runs == 0 && !unsaid && v.outcome != "interrupted";
+            if !fine || !last || runs > 1 || unrun {
                 return Err(format!(
                     "{name} is {}, ran {runs} times, {} answers, told as cut {cuts} times",
                     v.outcome, v.answers
@@ -470,9 +582,16 @@ impl World {
         let run = self.run.as_ref().map(|r| (r.committed, r.accepted));
         let steers: Vec<usize> = self.steers.iter().map(|a| name(&a.0)).collect();
         let open = o.conversations[0].session_state == "open";
-        let (up, waits, cannot) = (self.up, self.waits, self.cannot_say);
-        let ended = self.s.ended.len();
-        let _ = write!(k, "{run:?}{steers:?}{open}{up}{waits}{cannot}{ended}");
+        let (up, waits, ended) = (self.up, self.waits, self.s.ended.len());
+        let unsaid: Vec<usize> = self.unsaid.iter().map(|a| name(&a.0)).collect();
+        let stop = (
+            self.asked,
+            self.stopped,
+            &o.conversations[0].stop_state,
+            self.loose,
+        );
+        let _ = write!(k, "{run:?}{steers:?}{open}{up}{waits}{unsaid:?}{ended}");
+        let _ = write!(k, "{stop:?}{}{:?}", self.unended, self.wrong);
         k
     }
 }
@@ -486,10 +605,10 @@ fn played(path: &[Step], stored: bool) -> World {
 }
 
 /// What can follow this run, with the state each step leads to.
-fn followed(path: &[Step]) -> Vec<(String, Vec<Step>)> {
+fn followed(path: &[Step], steps: &[Step]) -> Vec<(String, Vec<Step>)> {
     let mut out = Vec::new();
     let mut w = None;
-    for step in STEPS {
+    for &step in steps {
         let restart = step == Step::CoreRestart;
         if restart && path.contains(&step) {
             continue;
@@ -509,7 +628,8 @@ fn followed(path: &[Step]) -> Vec<(String, Vec<Step>)> {
 }
 
 /// `of` every path, on some threads, in order.
-fn each<T: Send>(paths: &[Vec<Step>], of: fn(&[Step]) -> Vec<T>) -> Vec<T> {
+fn each<T: Send>(paths: &[Vec<Step>], of: impl Fn(&[Step]) -> Vec<T> + Sync) -> Vec<T> {
+    let of = &of;
     let share = paths.len().div_ceil(8).max(1);
     std::thread::scope(|scope| {
         let threads: Vec<_> = paths
@@ -528,12 +648,22 @@ fn wrong(path: &[Step]) -> Vec<(String, Vec<Step>)> {
 
 #[test]
 fn every_order_ends_with_each_message_served_or_told_once() {
-    let depth = std::env::var("INTERLEAVINGS_DEPTH").map_or(7, |d| d.parse().unwrap());
+    walk(&[], &STEPS[..17], 7);
+}
+
+/// From a turn that runs, with a person who stops the conversation.
+#[test]
+fn every_order_with_a_stop_says_stopped_once_and_when_it_is() {
+    walk(&[Step::Prepare, Step::Commit], &STEPS, 5);
+}
+
+fn walk(from: &[Step], steps: &[Step], depth: usize) {
+    let depth = std::env::var("INTERLEAVINGS_DEPTH").map_or(depth, |d| d.parse().unwrap());
     let mut seen = HashSet::new();
-    let mut level: Vec<Vec<Step>> = vec![Vec::new()];
+    let mut level: Vec<Vec<Step>> = vec![from.to_vec()];
     let mut errors = Vec::new();
     for _ in 0..depth {
-        level = each(&level, followed)
+        level = each(&level, |path| followed(path, steps))
             .into_iter()
             .filter_map(|(key, path)| seen.insert(key).then_some(path))
             .collect();

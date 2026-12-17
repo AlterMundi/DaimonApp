@@ -100,7 +100,8 @@ impl Core {
                     return Ok(sid.clone());
                 }
             }
-            if core.live_turn_of(conversation).is_some() {
+            let stopping = conv.stop.as_ref().is_some_and(|s| s.confirmed_at.is_none());
+            if core.live_turn_of(conversation).is_some() || stopping {
                 return Err(CoreError::Busy(conversation.clone()));
             }
             let previous = conv.session.clone().and_then(|s| core.state.sessions.get(&s).cloned());
@@ -226,7 +227,7 @@ impl Core {
                 .get(conversation)
                 .and_then(|c| c.stop.as_ref())
                 .is_some_and(|s| s.confirmed_at.is_none());
-            if unconfirmed && core.live_turn_of(conversation).is_some() {
+            if unconfirmed && core.may_run(conversation) {
                 core.notice_home(
                     conversation,
                     Vec::new(),
@@ -424,7 +425,7 @@ impl Core {
             .ok_or(ContinuationRefusal::Held)?;
         if conv.stop.is_some()
             || session.state != SessionState::Open
-            || self.link(sid).ending
+            || self.link(sid).ending.is_some()
             || conv.session.as_ref() != Some(sid)
             || self.held(&conv.id, sid)
         {

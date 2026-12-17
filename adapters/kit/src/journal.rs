@@ -2,6 +2,8 @@
 //! the harness acknowledged and how each turn ended. It survives the worker
 //! and is the evidence reported when the core reopens the session.
 
+use std::fs::File;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use daimon_core::contract::{RecoveredTurn, SteerAck};
@@ -41,8 +43,6 @@ const fn yes() -> bool {
 pub struct JTurn {
     /// Turn.
     pub turn: TurnId,
-    /// The native turn id, where the harness has one.
-    pub native: Option<String>,
     /// Attempts.
     pub attempts: Vec<JAttempt>,
     /// The outcome, once known.
@@ -99,10 +99,6 @@ pub struct Journal {
     pub transcript: Option<String>,
     /// Turns, oldest first (bounded).
     pub turns: Vec<JTurn>,
-    /// No longer counted (the core does, #1636); written so that an earlier
-    /// version still reads the journal.
-    #[serde(default)]
-    pub continuations: u32,
     /// The goal revision the repeats count for.
     #[serde(default)]
     pub counted_revision: u64,
@@ -162,12 +158,17 @@ impl Journal {
         serde_json::from_slice(&std::fs::read(path).ok()?).ok()
     }
 
-    /// Writes the journal atomically.
+    /// Writes the journal atomically, and returns once it is on the disk: it
+    /// is the evidence of what the harness may have been given.
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
         let tmp = path.with_extension("tmp");
         let body = serde_json::to_vec_pretty(self).map_err(std::io::Error::other)?;
-        std::fs::write(&tmp, body)?;
-        std::fs::rename(&tmp, path)
+        let mut file = File::create(&tmp)?;
+        file.write_all(&body)?;
+        file.sync_data()?;
+        std::fs::rename(&tmp, path)?;
+        path.parent()
+            .map_or(Ok(()), |dir| File::open(dir)?.sync_all())
     }
 
     /// The turn's record.
