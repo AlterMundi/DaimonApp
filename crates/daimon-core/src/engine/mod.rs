@@ -91,6 +91,12 @@ pub struct CoreConfig {
     pub human_goal_limit: u32,
     /// Continuations in a row that ran no tool before it pauses.
     pub idle_limit: u32,
+    /// Continuations in a row, each granted less than `quick_ms` after the
+    /// one before, before it pauses: such turns do no work, whatever tool
+    /// they run.
+    pub quick_limit: u32,
+    /// See `quick_limit`.
+    pub quick_ms: u64,
     /// Outbox bound by age.
     pub outbox_max_age_ms: u64,
     /// Outbox bound by rows.
@@ -121,6 +127,8 @@ impl Default for CoreConfig {
             consult_chain_limit: 5,
             human_goal_limit: 500,
             idle_limit: 5,
+            quick_limit: 20,
+            quick_ms: 20_000,
             outbox_max_age_ms: 7 * 24 * 3600 * 1000,
             outbox_max_rows: 100_000,
             progress_keep: 8,

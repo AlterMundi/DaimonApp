@@ -12,8 +12,8 @@ use daimon_core::contract::{
 };
 use daimon_core::ids::{RequestId, SessionId, TurnId};
 use daimon_core::model::{
-    Author, ConsultScope, ConsultationState, DeliveryKind, GoalStatus, Phase, ResultPart, Surface,
-    TurnResult, Visibility,
+    Author, ConsultScope, ConsultationState, DeliveryKind, GoalStatus, Phase, ResultPart, Spend,
+    Surface, TurnResult, Visibility,
 };
 use daimon_core::{CoreConfig, Store};
 
@@ -115,9 +115,16 @@ fn continue_times(s: &mut Sim, sid: &SessionId, n: u32) {
     }
 }
 
-/// Continues the goal `n` times with an adapter that says whether a tool ran.
+/// Continues the goal `n` times with an adapter that says whether a tool ran,
+/// at the pace of real work.
 fn work_times(s: &mut Sim, sid: &SessionId, n: u32, ran_tool: Option<bool>) {
+    paced(s, sid, n, ran_tool, 20_000);
+}
+
+/// The same, each continuation `ms` after the one before ended.
+fn paced(s: &mut Sim, sid: &SessionId, n: u32, ran_tool: Option<bool>, ms: u64) {
     for i in 0..n {
+        s.advance(ms);
         let turn = ask(s, sid).unwrap_or_else(|r| panic!("continuation {i} refused: {r:?}"));
         s.event(
             sid,
@@ -934,6 +941,58 @@ fn an_idle_goal_is_paused_after_five() {
         s.serve(&sid, "ok");
         work_times(&mut s, &sid, 5, Some(false));
     }
+}
+
+/// Continuations that each run one useless tool and end in two seconds (our
+/// loops of 2026-12-03, 12-08 and 12-09: 81 to 1,413 in a row) are no work:
+/// paused after twenty, told once, whether the adapter names the tool or not.
+#[test]
+fn quick_continuations_are_paused_also_when_each_runs_a_tool() {
+    for ran_tool in [Some(true), None] {
+        let mut s = Sim::new();
+        let sid = with_goal(&mut s);
+        paced(&mut s, &sid, 21, ran_tool, 2_000);
+        assert_eq!(paused(&s), None);
+        assert_eq!(ask(&mut s, &sid), Err(ContinuationRefusal::Braked));
+        let reason = paused(&s).unwrap();
+        assert!(
+            reason.starts_with("20 automatic turns in a row"),
+            "{reason}"
+        );
+        assert_eq!(ask(&mut s, &sid), Err(ContinuationRefusal::Braked));
+        assert_eq!(notices(&s), 1, "told once");
+        assert_eq!(s.obs().goals[0].status, GoalStatus::Active);
+        s.say("c1", "go on");
+        s.serve(&sid, "ok");
+        paced(&mut s, &sid, 21, ran_tool, 2_000);
+    }
+}
+
+/// A turn that waits (a build, a subagent) ends the streak, however quick
+/// the ones around it are, and so does a wait between two turns.
+#[test]
+fn quick_continuations_around_a_wait_are_not_a_loop() {
+    let mut s = Sim::new();
+    let sid = with_goal(&mut s);
+    for _ in 0..5 {
+        paced(&mut s, &sid, 20, Some(true), 2_000);
+        let turn = ask(&mut s, &sid).unwrap();
+        for _ in 0..120 {
+            s.event(
+                &sid,
+                AdapterEvent::Work {
+                    turn: turn.clone(),
+                    spend: Spend::default(),
+                },
+            );
+            s.advance(5_000);
+        }
+        s.complete(&sid, &turn, "the build is done");
+    }
+    paced(&mut s, &sid, 20, Some(true), 2_000);
+    paced(&mut s, &sid, 1, Some(true), 600_000);
+    paced(&mut s, &sid, 20, Some(true), 2_000);
+    assert_eq!(paused(&s), None);
 }
 
 /// An adapter that does not say whether a tool ran is unknown, not idle: it

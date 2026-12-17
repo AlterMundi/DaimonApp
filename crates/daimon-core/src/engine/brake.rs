@@ -1,10 +1,11 @@
 //! The loop brake (#1636): no conversation runs on by itself without end,
 //! whatever its harness. The core counts, per conversation, only the turns
-//! nobody outside asked for; time is never counted, so a wait that runs no
-//! turn is never cut. A continuation that ran no tool is idle, and a few in a
-//! row pause the conversation; one that works meets only a backstop, far away
-//! for a goal a human set. The pause has its reason stored and shown, and
-//! nothing queued is dropped.
+//! nobody outside asked for; a long time is never held against it, so a wait
+//! is never cut. A continuation that ran no tool is idle, and a few in a row
+//! pause the conversation; so do many in a row that each took only seconds,
+//! whatever they ran. One that works meets only a backstop, far away for a
+//! goal a human set. The pause has its reason stored and shown, and nothing
+//! queued is dropped.
 
 use super::Core;
 use crate::events::EventKind;
@@ -95,6 +96,11 @@ impl Core {
             .get(conversation)
             .is_some_and(|g| g.updated_by.is_human());
         if let Some(mut c) = self.state.conversations.get(conversation).cloned() {
+            c.automatic.quick = if self.is_quick(&c) {
+                c.automatic.quick + 1
+            } else {
+                0
+            };
             c.automatic.continuations += 1;
             c.automatic.own_goal += u32::from(!human);
             c.automatic.turn = Some(turn.clone());
@@ -190,6 +196,14 @@ impl Core {
         conv.automatic.consult_rounds >= self.config.automatic_limit
     }
 
+    /// The last continuation was granted a moment ago: it did not wait, and
+    /// nothing waited after it.
+    fn is_quick(&self, conv: &Conversation) -> bool {
+        let last = conv.automatic.turn.as_ref();
+        last.and_then(|turn| self.state.turns.get(turn))
+            .is_some_and(|turn| self.now.0.saturating_sub(turn.started_at.0) < self.config.quick_ms)
+    }
+
     /// The bound the conversation reached, as the reason of its pause.
     fn spent(&self, conv: &Conversation) -> Option<String> {
         let (a, config) = (&conv.automatic, &self.config);
@@ -197,6 +211,13 @@ impl Core {
             return Some(format!(
                 "{} continuations in a row ran no tool",
                 config.idle_limit
+            ));
+        }
+        if a.quick >= config.quick_limit && self.is_quick(conv) {
+            return Some(format!(
+                "{} automatic turns in a row, each less than {} seconds after the one before",
+                config.quick_limit,
+                config.quick_ms / 1000
             ));
         }
         let limit = if a.own_goal >= config.automatic_limit
