@@ -459,6 +459,9 @@ impl Core {
                 TurnResult::Completed { parts } => {
                     let parts = parts.clone();
                     self.force_phase(&oid, Phase::Accepted);
+                    if let Phase::Uncertain { since } = o.phase {
+                        self.drop_uncertain_notice(&oid, since);
+                    }
                     self.answer_late(&turn.id, &oid, &parts);
                 }
                 TurnResult::Interrupted { .. } => self.force_phase(&oid, Phase::Interrupted),
@@ -1084,6 +1087,30 @@ impl Core {
                 d.covers.push(oid.clone());
                 self.put_delivery(d);
             }
+            // Every part may have been published before.
+            self.publication_receipt(oid);
+        }
+    }
+
+    /// The notice that an original was uncertain, where it was not sent yet
+    /// and is no longer true.
+    fn drop_uncertain_notice(&mut self, oid: &OriginalId, since: Timestamp) {
+        let covering = self.state.idx.covering.get(oid).into_iter().flatten();
+        let stale: Vec<DeliveryId> = covering
+            .filter_map(|id| self.state.deliveries.get(id))
+            .filter(|d| {
+                d.kind == DeliveryKind::Notice
+                    && d.state == DeliveryState::Pending
+                    && d.created_at >= since
+            })
+            .map(|d| d.id.clone())
+            .collect();
+        for id in stale {
+            self.forget("delivery", &id.0);
+            self.emit(EventKind::Delivery {
+                delivery: id,
+                state: "dropped".into(),
+            });
         }
     }
 
