@@ -108,10 +108,7 @@ pub enum SteerAnswer {
 /// Normalized native events.
 #[derive(Debug, Clone)]
 pub enum Native {
-    /// A prompt reached the model (an echo or a prompt hook), by its text.
-    Prompted(String),
-    /// The committed prompt reached the model, named by the harness itself
-    /// (not matched by its text).
+    /// The committed prompt reached the model.
     Echoed,
     /// The committed prompt is proven never to have run: a Stop took it back.
     NeverRan,
@@ -276,25 +273,10 @@ pub trait Backend {
     }
     /// Writes a committed prompt.
     fn submit(&mut self, kit: &mut Kit, text: &str) -> Result<(), String>;
-    /// Writes a steer; `Err` means proven not sent.
-    fn steer(&mut self, _kit: &mut Kit, _text: &str) -> Result<(), String> {
+    /// Writes a steer; `Err` means proven not sent. The harness's answer
+    /// names its attempt ([`Native::SteerAck`]).
+    fn steer(&mut self, _kit: &mut Kit, _attempt: &AttemptId, _text: &str) -> Result<(), String> {
         Err("no steer".into())
-    }
-    /// Writes a steer under its attempt, for backends whose answers name it
-    /// (see [`Backend::answers_steers`]).
-    fn steer_attempt(
-        &mut self,
-        kit: &mut Kit,
-        _attempt: &AttemptId,
-        text: &str,
-    ) -> Result<(), String> {
-        self.steer(kit, text)
-    }
-    /// The harness answers each steer ([`Native::SteerAck`]): an echo of a
-    /// user message then never credits one. Otherwise the echo of its text
-    /// is the only answer.
-    fn answers_steers(&self) -> bool {
-        false
     }
     /// True when the harness reports each turn's result after its stop
     /// hook: the turn then ends there, unless the hook must decide a goal's
@@ -327,53 +309,10 @@ pub trait Backend {
     fn answer_tool(&mut self, _kit: &mut Kit, _token: &str, _refuse: Option<&str>) {}
     /// Moves the session to another workspace; `Ok` once it serves there.
     fn relocate(&mut self, kit: &mut Kit, workspace: &str) -> Result<(), String>;
-    /// The native history's current position (a transcript line, a count of
-    /// user messages): evidence for an attempt must come after it. None when
-    /// the history cannot be read now.
-    fn anchor(&mut self, _kit: &mut Kit) -> Option<u64> {
-        Some(0)
-    }
-    /// An identifiable native entry the last [`Backend::anchor`] stands
-    /// after (Claude Code: the last entry's uuid), where the history has
-    /// one. Recovery then places the anchor by this entry, not by the
-    /// number it recorded, so a history rewritten in between cannot move an
-    /// earlier entry after it.
-    fn anchor_id(&mut self, _kit: &mut Kit) -> Option<String> {
-        None
-    }
-    /// True when anchors are placed only by their reference
-    /// ([`Backend::anchor_id`]): an attempt recorded without one (an old
-    /// journal, a boundary that could not be identified) has no known
-    /// position and stays unconfirmed.
-    fn anchors_by_reference(&self) -> bool {
-        false
-    }
-    /// The native history and the position now of each anchor reference
-    /// (same scale; None when it cannot be verified), from one read.
-    fn history_with_anchors(
-        &mut self,
-        kit: &mut Kit,
-        journal: &Journal,
-        refs: &[String],
-    ) -> (Vec<(u64, String)>, Vec<Option<u64>>) {
-        (
-            self.history(kit, journal),
-            refs.iter().map(|_| None).collect(),
-        )
-    }
-    /// The prompts the native history shows as received, with their
-    /// positions (same scale as [`Backend::anchor`]).
-    fn history(&mut self, _kit: &mut Kit, _journal: &Journal) -> Vec<(u64, String)> {
-        Vec::new()
-    }
     /// Ends the native process (orderly).
     fn shutdown(&mut self, kit: &mut Kit);
     /// Kills the native session (a crash of the whole worker).
     fn kill(&mut self, kit: &mut Kit);
-    /// The native transcript, once known.
-    fn transcript(&self) -> Option<String> {
-        None
-    }
     /// Mirrors the core's goal into the harness (`goal_sync`).
     /// Mirrors the core goal natively. True when it is in effect now; false
     /// when the harness must confirm it first ([`Native::GoalSync`]).
@@ -566,48 +505,11 @@ impl Kit {
         }
     }
 
-    /// The harness version, asked of the executable once per executable
-    /// and configuration (cross-check a6): a worker start reuses the answer
-    /// while the executable file (device, inode, size, modification time),
-    /// its version arguments (and the files they name) and its environment
-    /// are the same. The key holds a hash of the environment, never its
-    /// values. Measured on ITACA: `claude --version` 10 ms, `codex
-    /// --version` 30 ms, so the gain is that much per worker start.
-    fn run_version(&self) -> String {
+    /// The harness version, as its executable says it.
+    fn ask_version(&self) -> String {
         let Some(program) = &self.args.native else {
             return "unknown".into();
         };
-        let cache = self.args.state_dir.join("version-cache.json");
-        let key = version_key(program, &self.args.version_args, &self.args.env);
-        let mut known: std::collections::BTreeMap<String, String> = std::fs::read(&cache)
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default();
-        if let Some(v) = key.as_ref().and_then(|k| known.get(k)) {
-            return v.clone();
-        }
-        let version = self.ask_version(program);
-        if let Some(k) = key.filter(|_| version != "unknown") {
-            known.insert(k, version.clone());
-            // Bounded: only the latest few executables are remembered.
-            while known.len() > 16 {
-                let Some(first) = known.keys().next().cloned() else {
-                    break;
-                };
-                known.remove(&first);
-            }
-            let tmp = cache.with_extension("tmp");
-            if serde_json::to_vec(&known)
-                .ok()
-                .is_some_and(|b| std::fs::write(&tmp, b).is_ok())
-            {
-                let _ = std::fs::rename(&tmp, &cache);
-            }
-        }
-        version
-    }
-
-    fn ask_version(&self, program: &str) -> String {
         Command::new(program)
             .args(&self.args.version_args)
             .env_clear()
@@ -626,9 +528,13 @@ pub(crate) struct Active {
     inputs: Vec<TurnInput>,
     prompt: String,
     committed: bool,
+    /// The harness took the prompt, which was committed before.
     echoed: bool,
     accepted: bool,
     steers: Vec<TurnInput>,
+    /// Steers that came before the prompt reached the model. The journal does
+    /// not name them: if this worker ends first, they were never sent.
+    waiting: Vec<TurnInput>,
     /// The native turn completed while steers were unanswered.
     ended: bool,
     /// Its stop hook, which came before those answers.
@@ -658,6 +564,7 @@ impl Active {
             echoed: continuation,
             accepted: continuation,
             steers: Vec::new(),
+            waiting: Vec::new(),
             ended: false,
             stop: None,
             parts: Vec::new(),
@@ -821,7 +728,7 @@ fn run<B: Backend>(b: B, args: Args) -> i32 {
         version: String::new(),
         from_person: false,
     };
-    kit.version = kit.run_version();
+    kit.version = kit.ask_version();
     Kit::emit(&AdapterEvent::Descriptor {
         descriptor: Descriptor {
             contract: CONTRACT_VERSION,
@@ -898,82 +805,6 @@ fn run<B: Backend>(b: B, args: Args) -> i32 {
     d.run()
 }
 
-/// Credits unacknowledged attempts from the native history. An entry counts
-/// only after the attempt's anchor (an unknown anchor never counts). A steer
-/// needs an entry with exactly its text, and is credited only when the
-/// entries after its anchor are enough for every attempt that could claim
-/// them: identical attempts sent later, attempts with an unknown anchor, and
-/// earlier identical attempts with no entry before this anchor (confirmed or
-/// not). Anything ambiguous stays unconfirmed, for reconciliation. A
-/// submitted prompt carries all of its turn's inputs; it is used once for
-/// that turn.
-pub fn credit(
-    history: &[(u64, String)],
-    used: &mut [bool],
-    claims: &[(String, Option<u64>, AttemptId)],
-    attempts: &mut [JAttempt],
-) {
-    let mut turn_prompt = None;
-    for a in attempts.iter_mut().filter(|a| a.ack.is_none()) {
-        let Some(k) = a.anchor else { continue };
-        let want = render::norm(&a.text);
-        let same = |t: &str| render::norm(t) == want;
-        if a.steer {
-            let after: Vec<usize> = history
-                .iter()
-                .enumerate()
-                .filter(|(_, (pos, t))| *pos >= k && same(t))
-                .map(|(i, _)| i)
-                .collect();
-            let others = claims
-                .iter()
-                .filter(|(t, _, id)| *id != a.attempt && *t == want);
-            let later = others
-                .clone()
-                .filter(|(_, an, _)| an.is_none_or(|x| x >= k))
-                .count();
-            // An earlier identical attempt is accounted for only by its own
-            // entry: one after its own anchor and before this one's, each
-            // entry serving one attempt (oldest first). The rest may own an
-            // entry after this anchor.
-            let mut earlier: Vec<u64> = others
-                .filter_map(|(_, an, _)| *an)
-                .filter(|x| *x < k)
-                .collect();
-            earlier.sort_unstable();
-            let mut taken = vec![false; history.len()];
-            let mut unaccounted = 0;
-            for b in earlier {
-                let own = history
-                    .iter()
-                    .enumerate()
-                    .position(|(i, (pos, t))| !taken[i] && *pos >= b && *pos < k && same(t));
-                match own {
-                    Some(i) => taken[i] = true,
-                    None => unaccounted += 1,
-                }
-            }
-            let claimants = 1 + later + unaccounted;
-            let free = after.iter().find(|&&i| !used[i]);
-            if after.len() >= claimants
-                && let Some(&i) = free
-            {
-                used[i] = true;
-                a.ack = Some(SteerAck::Incorporated);
-            }
-            continue;
-        }
-        let hit = history.iter().enumerate().position(|(i, (pos, text))| {
-            *pos >= k && (turn_prompt == Some(i) || !used[i]) && render::norm(text).contains(&want)
-        });
-        if let Some(i) = hit {
-            used[i] = true;
-            turn_prompt = Some(i);
-            a.ack = Some(SteerAck::Incorporated);
-        }
-    }
-}
-
 /// The answer to a controller call nobody will answer.
 fn core_away() -> Value {
     json!({ "ok": false, "text": "the core is restarting and did not answer: it may or may not have done this; check, or ask again later" })
@@ -992,52 +823,20 @@ fn refuse(turn: TurnId, reason: RefusalReason, reset: Option<u64>) {
     });
 }
 
+/// A steer that was never written.
+fn decline(attempt: AttemptId) {
+    Kit::emit(&AdapterEvent::Steered {
+        attempt,
+        ack: SteerAck::Declined,
+    });
+}
+
 fn emit_late(late: &JLate) {
     Kit::emit(&AdapterEvent::LateText {
         id: late.id.clone(),
         turn: late.turn.clone(),
         text: late.text.clone(),
     });
-}
-
-/// The version cache's key for an executable and its configuration: None
-/// when the executable cannot be identified (then the version is asked).
-fn version_key(program: &str, args: &[String], env: &[(String, String)]) -> Option<String> {
-    use std::hash::{Hash as _, Hasher as _};
-    use std::os::unix::fs::MetadataExt as _;
-    let path = if program.contains('/') {
-        PathBuf::from(program)
-    } else {
-        let search = env
-            .iter()
-            .find(|(k, _)| k == "PATH")
-            .map(|(_, v)| v.as_str())?;
-        std::env::split_paths(search)
-            .map(|d| d.join(program))
-            .find(|p| p.is_file())?
-    };
-    let path = std::fs::canonicalize(path).ok()?;
-    let m = std::fs::metadata(&path).ok()?;
-    let mut h = std::hash::DefaultHasher::new();
-    args.hash(&mut h);
-    env.hash(&mut h);
-    // A path the version command is given is part of its configuration:
-    // its identity is in the key too (a changed file asks again).
-    for a in args {
-        if let Ok(am) = std::fs::metadata(a) {
-            (am.dev(), am.ino(), am.len(), am.mtime(), am.mtime_nsec()).hash(&mut h);
-        }
-    }
-    Some(format!(
-        "{}|{}:{}:{}:{}.{}|{:016x}",
-        path.display(),
-        m.dev(),
-        m.ino(),
-        m.len(),
-        m.mtime(),
-        m.mtime_nsec(),
-        h.finish()
-    ))
 }
 
 fn directive(inputs: &[TurnInput], name: &str) -> Option<String> {
@@ -1158,9 +957,6 @@ impl<B: Backend> Driver<B> {
     /// Persists the journal; false when it could not be written. It is then
     /// tried again (`over`), and a worker whose core is gone stays for it.
     fn save(&mut self) -> bool {
-        if let Some(t) = self.b.transcript() {
-            self.journal.transcript = Some(t);
-        }
         let recorded = self.record_natives();
         let Some(p) = &self.jpath else { return true };
         self.die_at("die-before-save", self.saves + 1);
@@ -1197,6 +993,9 @@ impl<B: Backend> Driver<B> {
             let _ = waiting.send(core_away());
         }
         self.sign_at = Instant::now();
+        if let Some(a) = self.turn.as_mut() {
+            a.waiting.clear();
+        }
         if let Some(a) = self.turn.as_mut().filter(|a| a.ended) {
             // Only the answers to its steers were missing.
             a.steers.clear();
@@ -1458,53 +1257,12 @@ impl<B: Backend> Driver<B> {
         format!("{}\n\n{}", text.trim_end(), crate::files::RULE)
     }
 
-    /// Late evidence for the turns the core is recovering, from the journal
-    /// and the native history.
+    /// What the journal shows of the turns the core is recovering.
     fn recover(&mut self, recovering: &[TurnId]) -> Vec<RecoveredTurn> {
-        let journal = self.journal.clone();
-        // The history and every anchor reference from one read: anchors
-        // with a reference are placed by it (unknown if it cannot be
-        // verified); the recorded numbers are kept as they were.
-        let refs: Vec<String> = self
-            .journal
-            .turns
-            .iter()
-            .flat_map(|t| &t.attempts)
-            .filter_map(|a| a.anchor_id.clone())
-            .collect();
-        let (history, placed) = self.b.history_with_anchors(&mut self.kit, &journal, &refs);
-        let by_reference = self.b.anchors_by_reference();
-        let resolved: HashMap<String, Option<u64>> = refs.into_iter().zip(placed).collect();
-        let anchor_of = |a: &JAttempt| match &a.anchor_id {
-            Some(r) => resolved.get(r).copied().flatten(),
-            None if by_reference => None,
-            None => a.anchor,
-        };
-        let mut used = vec![false; history.len()];
-        let claims: Vec<(String, Option<u64>, AttemptId)> = self
-            .journal
-            .turns
-            .iter()
-            .flat_map(|t| {
-                // A prompt of one input is a native entry with that text too.
-                let single = t.attempts.iter().filter(|a| !a.steer).count() == 1;
-                t.attempts.iter().filter(move |a| a.steer || single)
-            })
-            .filter(|a| a.ack != Some(SteerAck::Declined))
-            .map(|a| (render::norm(&a.text), anchor_of(a), a.attempt.clone()))
-            .collect();
         let mut out = Vec::new();
         for t in &mut self.journal.turns {
             if !(recovering.contains(&t.turn) || t.unreported) {
                 continue;
-            }
-            let recorded: Vec<Option<u64>> = t.attempts.iter().map(|a| a.anchor).collect();
-            for a in &mut t.attempts {
-                a.anchor = anchor_of(a);
-            }
-            credit(&history, &mut used, &claims, &mut t.attempts);
-            for (a, at) in t.attempts.iter_mut().zip(recorded) {
-                a.anchor = at;
             }
             t.unreported = false;
             out.push(Journal::evidence(t));
@@ -1571,8 +1329,6 @@ impl<B: Backend> Driver<B> {
                     text,
                     steer: false,
                     ack: None,
-                    anchor: None,
-                    anchor_id: None,
                 })
                 .collect(),
             outcome: None,
@@ -1597,14 +1353,8 @@ impl<B: Backend> Driver<B> {
         a.committed = true;
         let prompt = a.prompt.clone();
         self.journal.busy = Some(turn.clone());
-        let anchor = self.b.anchor(&mut self.kit);
-        let anchor_id = anchor.and_then(|_| self.b.anchor_id(&mut self.kit));
         if let Some(t) = self.journal.turn(turn) {
             t.given = true;
-            t.attempts.iter_mut().for_each(|a| {
-                a.anchor = anchor;
-                a.anchor_id.clone_from(&anchor_id);
-            });
         }
         if !self.save() {
             // The journal could not record the exposure: the prompt is not sent.
@@ -1647,12 +1397,11 @@ impl<B: Backend> Driver<B> {
     }
 
     fn steer(&mut self, turn: &TurnId, mut input: TurnInput) {
-        let decline = |attempt| {
-            Kit::emit(&AdapterEvent::Steered {
-                attempt,
-                ack: SteerAck::Declined,
-            });
-        };
+        let running = self.turn.as_mut().filter(|a| &a.id == turn && !a.stopped);
+        if let Some(a) = running.filter(|a| a.committed && !a.echoed && self.caps.steer) {
+            a.waiting.push(input);
+            return;
+        }
         // A steer is text: a file it cannot name waits for a turn, which takes it.
         let pictures = self.name_files(std::slice::from_mut(&mut input));
         let text = render::steer(&input);
@@ -1661,23 +1410,19 @@ impl<B: Backend> Driver<B> {
             && self
                 .turn
                 .as_ref()
-                .is_some_and(|a| &a.id == turn && a.committed)
+                .is_some_and(|a| &a.id == turn && a.echoed && !a.stopped)
             && pictures.is_ok_and(|p| self.b.show(&text, p, true).is_ok());
         if !ok {
             decline(input.attempt);
             return;
         }
         self.new_input();
-        let anchor = self.b.anchor(&mut self.kit);
-        let anchor_id = anchor.and_then(|_| self.b.anchor_id(&mut self.kit));
         if let Some(t) = self.journal.turn(turn) {
             t.attempts.push(JAttempt {
                 attempt: input.attempt.clone(),
                 text: text.clone(),
                 steer: true,
                 ack: None,
-                anchor,
-                anchor_id,
             });
         }
         if !self.save() {
@@ -1685,7 +1430,7 @@ impl<B: Backend> Driver<B> {
             decline(input.attempt);
             return;
         }
-        let sent = self.b.steer_attempt(&mut self.kit, &input.attempt, &text);
+        let sent = self.b.steer(&mut self.kit, &input.attempt, &text);
         if sent.is_ok() {
             if let Some(a) = self.turn.as_mut() {
                 a.steers.push(input);
@@ -1763,10 +1508,16 @@ impl<B: Backend> Driver<B> {
         for e in events {
             self.native(e);
         }
+        if let Some(a) = self.turn.as_mut().filter(|a| a.echoed) {
+            let turn = a.id.clone();
+            for input in std::mem::take(&mut a.waiting) {
+                self.steer(&turn, input);
+            }
+        }
     }
 
     pub(crate) fn in_turn(&self) -> bool {
-        self.turn.as_ref().is_some_and(|a| a.committed && a.echoed)
+        self.turn.as_ref().is_some_and(|a| a.echoed)
     }
 
     /// The one turn whose background work runs outside any turn, if known.
@@ -1908,7 +1659,6 @@ impl<B: Backend> Driver<B> {
                 let turn = tool.and_then(|t| self.started_by.get(&t).cloned());
                 self.woken.push(turn);
             }
-            Native::Prompted(text) => self.prompted(&text),
             Native::SteerAck { attempt, answer } => self.steer_answered(&attempt, answer),
             Native::Echoed => {
                 if let Some(a) = self.turn.as_mut().filter(|a| a.committed) {
@@ -1921,7 +1671,7 @@ impl<B: Backend> Driver<B> {
                 }
             }
             Native::DraftsOver => {
-                if let Some(a) = self.turn.as_mut().filter(|a| a.committed && a.echoed) {
+                if let Some(a) = self.turn.as_mut().filter(|a| a.echoed) {
                     a.draft.clear();
                 } else {
                     self.outside_draft.clear();
@@ -1930,9 +1680,7 @@ impl<B: Backend> Driver<B> {
             Native::Text(draft) => {
                 self.seen();
                 // An empty chunk is no evidence that the model started.
-                if !draft.trim().is_empty()
-                    && self.turn.as_ref().is_some_and(|a| a.committed && a.echoed)
-                {
+                if !draft.trim().is_empty() {
                     self.accept();
                     if let Some(a) = self.turn.as_mut() {
                         a.draft = draft;
@@ -1943,14 +1691,12 @@ impl<B: Backend> Driver<B> {
             }
             Native::Part(text) => {
                 self.seen();
-                if self.turn.as_ref().is_some_and(|a| a.committed && a.echoed) {
-                    self.accept();
-                    if let Some(a) = self.turn.as_mut() {
-                        a.draft.clone_from(&text);
-                        a.parts.push(text.clone());
-                    }
-                    self.said(&text);
+                self.accept();
+                if let Some(a) = self.turn.as_mut() {
+                    a.draft.clone_from(&text);
+                    a.parts.push(text.clone());
                 }
+                self.said(&text);
             }
             Native::Aside(text) => {
                 self.seen();
@@ -1972,7 +1718,7 @@ impl<B: Backend> Driver<B> {
             }
             Native::Unrefused => self.unrefused(),
             Native::Work(spend) => {
-                if self.turn.as_ref().is_some_and(|a| a.committed && a.echoed) {
+                if self.in_turn() {
                     self.accept();
                     if let Some(a) = self.turn.as_mut() {
                         a.worked = true;
@@ -1993,6 +1739,9 @@ impl<B: Backend> Driver<B> {
                 }
             }
             Native::Again(prompt) => {
+                if let Some(a) = self.turn.as_mut() {
+                    a.echoed = false; // the new process has not read it
+                }
                 let known = self.record_natives().map_err(|e| format!("lock: {e}"));
                 if let Err(e) = known.and_then(|()| self.b.submit(&mut self.kit, &prompt)) {
                     eprintln!("the turn's new harness is ended: {e}");
@@ -2078,30 +1827,6 @@ impl<B: Backend> Driver<B> {
         }
     }
 
-    /// A prompt of ours reached the model, submitted or steered.
-    fn prompted(&mut self, text: &str) {
-        let key = render::norm(text);
-        if let Some(a) = self.turn.as_mut()
-            && a.committed
-            && !a.echoed
-            && render::norm(&a.prompt) == key
-        {
-            a.echoed = true;
-            return;
-        }
-        let steered = self.turn.as_ref().and_then(|a| {
-            a.steers
-                .iter()
-                .find(|s| render::norm(&render::steer(s)) == key)
-                .map(|s| s.attempt.clone())
-        });
-        if let Some(attempt) = steered
-            && !self.b.answers_steers()
-        {
-            self.steer_answered(&attempt, SteerAnswer::Queued);
-        }
-    }
-
     fn flush_progress(&mut self, force: bool) {
         let Some(a) = self.turn.as_mut().filter(|a| a.progress_pending) else {
             return;
@@ -2136,7 +1861,7 @@ impl<B: Backend> Driver<B> {
     fn ended(&mut self, end: &End) {
         if let End::Incomplete(stopped) = end {
             // It completed; the core is told why it is short (#1637).
-            if let Some(a) = self.turn.as_mut().filter(|a| a.committed && a.echoed) {
+            if let Some(a) = self.turn.as_mut().filter(|a| a.echoed) {
                 a.stopped_early = Some(stopped.clone());
             }
             return self.ended(&End::Completed);
@@ -2203,6 +1928,9 @@ impl<B: Backend> Driver<B> {
         };
         let texts = self.read(texts);
         let Some(a) = self.turn.take() else { return };
+        for input in a.waiting {
+            decline(input.attempt);
+        }
         if let TurnResult::Completed { parts, .. }
         | TurnResult::Interrupted {
             cause: InterruptCause::Requested,
@@ -2273,23 +2001,16 @@ impl<B: Backend> Driver<B> {
     /// The stop hook: the native turn is ending. The outcome is written,
     /// then the core is asked before any native continuation (J5/J7).
     fn stop_hook(&mut self, token: String) {
-        // Queued steers run next in this native session: let it stop.
-        // Where the harness answers steers, the hook waits for the answers.
+        // Queued steers run next in this native session: let it stop. After
+        // the turn's end the hook waits for their answers.
         if let Some(a) = self.turn.as_mut().filter(|a| !a.steers.is_empty()) {
-            if a.ended && self.b.answers_steers() {
+            if a.ended {
                 a.stop = Some(token);
             } else {
                 self.b.answer_stop(&mut self.kit, &token, None);
             }
             return;
         }
-        // A turn whose prompt has not reached the model yet is the next one;
-        // the hook belongs to the turn that already ended. The core is still
-        // asked (it refuses while that turn is pending).
-        let next_queued = self
-            .turn
-            .as_ref()
-            .is_some_and(|a| !a.committed || !a.echoed);
         // An unconfirmed native goal state grants no continuation.
         let asks = self.closing.is_none()
             && self.caps.native_goal.is_some()
@@ -2302,7 +2023,10 @@ impl<B: Backend> Driver<B> {
             .as_ref()
             .filter(|_| self.kit.args.test_faults && self.b.result_follows_stop())
             .and_then(|a| hook_delay(&a.inputs));
-        if self.turn.is_some() && !next_queued && (asks || !self.b.result_follows_stop()) {
+        // A turn whose prompt has not reached the model yet is the next one;
+        // the hook belongs to the turn that already ended. The core is still
+        // asked (it refuses while that turn is pending).
+        if self.in_turn() && (asks || !self.b.result_follows_stop()) {
             self.accept();
             let r = self.completed();
             self.end_turn(r);

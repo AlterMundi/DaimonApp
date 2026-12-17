@@ -29,9 +29,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use daimon_adapter_kit::{
-    Backend, End, Journal, Kit, Msg, Native, Offer, OpenReq, Proc, Server, Transport,
-};
+use daimon_adapter_kit::{Backend, End, Kit, Msg, Native, Offer, OpenReq, Proc, Server, Transport};
 use daimon_core::contract::{Capabilities, InterruptSupport, TurnInput};
 use daimon_core::ids::ConversationId;
 use daimon_core::model::{EarlyStop, Spend};
@@ -129,13 +127,11 @@ struct Acp {
     workspace: PathBuf,
     mcp: Vec<String>,
     can_load: bool,
-    prompt: Option<(String, String)>,
+    prompt: Option<String>,
     seq: u64,
     message: String,
     message_id: Option<String>,
     started: bool,
-    history: Vec<String>,
-    user_count: u64,
 }
 
 fn quota(error: &Value) -> Option<End> {
@@ -202,17 +198,7 @@ impl Acp {
                             .get("error")
                             .map_or_else(|| Ok(value["result"].clone()), |e| Err(e.clone()));
                     }
-                    if value["method"] == "session/update" {
-                        let u = &value["params"]["update"];
-                        if u["sessionUpdate"] == "user_message_chunk" {
-                            self.history.push(
-                                u["content"]["text"]
-                                    .as_str()
-                                    .unwrap_or_default()
-                                    .to_string(),
-                            );
-                        }
-                    } else if value.get("id").is_some() && value.get("method").is_some() {
+                    if value.get("id").is_some() && value.get("method").is_some() {
                         self.answer_request(&value);
                     }
                 }
@@ -381,11 +367,9 @@ impl Acp {
     }
 
     fn load(&mut self, kit: &mut Kit, cwd: &str, timeout: Duration) -> Result<(), Value> {
-        self.history.clear();
         let (mut params, offer) = self.session_params(kit, cwd);
         params["sessionId"] = json!(self.session);
         let r = self.call(kit, "session/load", &params, timeout);
-        self.user_count = self.history.len() as u64;
         self.serving(kit, &offer, r?)
             .map_err(|e| json!({ "message": e }))
     }
@@ -400,9 +384,8 @@ impl Acp {
     }
 
     fn send_prompt(&mut self, text: &str) -> Result<(), String> {
-        self.user_count += 1;
         let id = self.next("p");
-        self.prompt = Some((id.clone(), text.to_string()));
+        self.prompt = Some(id.clone());
         self.message.clear();
         self.message_id = None;
         self.started = false;
@@ -544,8 +527,8 @@ impl Acp {
 
     /// The agent works on our prompt: it reached the model.
     fn reached(&mut self, out: &mut Vec<Native>) {
-        if let Some((_, prompt)) = self.prompt.as_ref().filter(|_| !self.started) {
-            out.push(Native::Prompted(prompt.clone()));
+        if self.prompt.is_some() && !self.started {
+            out.push(Native::Echoed);
             self.started = true;
         }
     }
@@ -746,16 +729,11 @@ impl Backend for Acp {
             ) {
                 self.reached(&mut out);
             }
-            if kind == "user_message_chunk" {
-                out.push(Native::Prompted(
-                    u["content"]["text"].as_str().unwrap_or_default().into(),
-                ));
-            }
             self.activity(u, &mut out);
             return out;
         }
         let id = v["id"].as_str().unwrap_or_default().to_string();
-        if self.prompt.as_ref().is_some_and(|(p, _)| *p == id) {
+        if self.prompt.as_ref() == Some(&id) {
             let worked = self.started;
             self.reached(&mut out);
             if let Some(e) = v.get("error") {
@@ -866,19 +844,6 @@ impl Backend for Acp {
             }
             Err(e) => Err(e.to_string()),
         }
-    }
-
-    fn history(&mut self, _kit: &mut Kit, _journal: &Journal) -> Vec<(u64, String)> {
-        // The replay of the latest session/load, in order.
-        self.history
-            .iter()
-            .enumerate()
-            .map(|(n, h)| (n as u64, h.clone()))
-            .collect()
-    }
-
-    fn anchor(&mut self, _kit: &mut Kit) -> Option<u64> {
-        Some(self.user_count)
     }
 
     fn shutdown(&mut self, _kit: &mut Kit) {

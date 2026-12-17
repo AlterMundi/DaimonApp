@@ -16,21 +16,13 @@ use serde::{Deserialize, Serialize};
 pub struct JAttempt {
     /// Attempt.
     pub attempt: AttemptId,
-    /// The text written (for matching echoes and native history).
+    /// The text written. Nothing reads it but an earlier version of the
+    /// adapter, which takes a journal without it for a damaged one.
     pub text: String,
     /// Steered (true) or submitted.
     pub steer: bool,
     /// The harness's answer, once known.
     pub ack: Option<SteerAck>,
-    /// The native history's position when it was written: evidence for it
-    /// must come after this point. None: the position was unknown (history
-    /// unreadable), so no native entry can be attributed to it.
-    #[serde(default)]
-    pub anchor: Option<u64>,
-    /// The identifiable native entry the anchor stands after, where the
-    /// history has one (see `Backend::anchor_id`).
-    #[serde(default)]
-    pub anchor_id: Option<String>,
 }
 
 /// For a turn written before `JTurn::given`.
@@ -83,8 +75,6 @@ pub struct Journal {
     pub native: String,
     /// Workspace.
     pub workspace: String,
-    /// Native transcript, where the harness keeps one.
-    pub transcript: Option<String>,
     /// Turns, oldest first (bounded).
     pub turns: Vec<JTurn>,
     /// The goal revision the repeats count for.

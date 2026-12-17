@@ -22,6 +22,10 @@ PARTS = [
     # a stop or an R3 import writes before changing a second store (item 6),
     # the ordered log of first admission and withdrawal (item 5) and the
     # transactional schema migration (item 9); deleted with M6.
+    # Over it since the checks of the local door (#1694, 75 lines in
+    # obligation.rs): a request is taken only as the old engine wrote it here.
+    # To meet it, they or the withdrawal intents (112) would have to go: a
+    # request nobody can check, or a Stop in one store only after a crash.
     ('engine flag (crates/daimon-engine-flag)', ['crates/daimon-engine-flag/src'], 1_650, 'core'),
     ('engine flag tests', ['crates/daimon-engine-flag/tests'], None, 'test'),
     # M4: the translation between the engines' bundles (R2/R3); it maps
@@ -29,21 +33,42 @@ PARTS = [
     # by 100 for the topic's durable stop both ways, a return's producer and
     # phase, and the check of each Telegram original's envelope (crosscheck
     # 7a, 7c, 7f), net of the parsers it now takes from the lock file.
+    # Over it by a line or two for each field the core's records gained, and
+    # by the reason a turn stopped early (#1637, 21 lines), which goes back as
+    # text. To meet it that reason would be lost on the way back.
     ('continuity bridge (crates/daimon-continuity-bridge)', ['crates/daimon-continuity-bridge/src'], 1_600, 'core'),
     ('adapter: reference', ['adapters/reference/src'], 1_500, 'adapter'),
     # The kit is shared by the three production adapters instead of being
     # copied into each (§7.2); its budget was raised in M3 (docs/core-m3-gate.md,
-    # "Sizes"), and the four parts together stay under three adapters' budgets.
+    # "Sizes"). The driver and its journal alone are about 1,960 lines: the
+    # contract loop, the two-phase submit, steers, recovery, the brakes and
+    # background work, which every adapter needs. Since M3 the kit also has
+    # what the old engine gives each harness: the owner's MCP servers and
+    # plugins with their checks and their start (#1630, about 1,150 lines),
+    # child processes with an owner and a term (#1635, 470), files both ways
+    # (190), words before work (#1687, 120). To meet 2,000 all of those would
+    # have to go, or be written again in each adapter.
     ('adapter kit (shared by the production adapters)', ['adapters/kit/src'], 2_000, 'adapter'),
     ('adapter: claude', ['adapters/claude-contract/src'], 1_500, 'adapter'),
     ('adapter: codex', ['adapters/codex-contract/src'], 1_500, 'adapter'),
+    # Muse is not ACP: it speaks its own protocol (#1631) and is about 1,480
+    # of these lines, an adapter's budget by itself; Goose and Antigravity
+    # with what they share are about 1,050. To meet 1,500 together, Muse would
+    # have to go back to `muse acp`, which has no receipt for a steer, no
+    # images and no reset of a quota.
     ('adapter: acp family (goose, antigravity, muse)', ['adapters/acp-contract/src'], 1_500, 'adapter'),
+    # Three adapters' budgets. Over it by what the kit and Muse are over
+    # theirs; Claude and Codex are within. The same parts would have to go.
     ('production adapters together (kit, claude, codex, acp)',
      ['adapters/kit/src', 'adapters/claude-contract/src', 'adapters/codex-contract/src', 'adapters/acp-contract/src'], 4_500, 'adapter'),
     ('module: attention (heartbeat, alerts, inbox, mailbox)', ['modules/attention/src'], 3_000, 'module'),
     ('modules together', ['modules'], 30_000, 'modules'),
     # The production entry (docs/core-rewrite-entry.md): flag-journal ingress,
     # Telegram replies through the relay, the obligation ledger both ways.
+    # Over it by the pictures and the voice of a message (#1554, media.rs, 560
+    # lines) and the local door (#1694, door.rs, 170); without both it is
+    # within. The door and the ledger go with the old engine (M6). To meet it
+    # before, a person's pictures and voice would not reach the being.
     ('production entry', ['crates/daimon-entry/src'], 1_500, 'entry'),
     ('test entry (test-only)', ['crates/daimon-test-entry/src'], None, 'test'),
     ('core tests', ['crates/daimon-core/tests'], None, 'test'),

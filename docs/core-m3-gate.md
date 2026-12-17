@@ -243,6 +243,8 @@ refusal at prepare.
    attempt stays uncertain. New suite case
    `lost_steer_ack_identical_text_needs_its_own_evidence` (two identical
    steers, native evidence of one: one incorporated, one uncertain).
+   *Since #1721 nothing is credited from the native history: see ADR 0009,
+   point 1.*
 3. **Audiences and empty results.** Fixed. Contract 1.2 adds the capability
    `part_audiences`; production adapters do not declare it (their harnesses
    carry no audience marks), so the core never puts originals of different

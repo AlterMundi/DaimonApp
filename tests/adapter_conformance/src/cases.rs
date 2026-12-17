@@ -642,19 +642,39 @@ fn lost_steer_ack(a: &AdapterSpec, p: &str, c: &Capabilities) -> Outcome {
     x.idle(200)?;
     x.restart()?;
     x.wait_outcome(&first, "settled")?;
-    x.wait_outcome(&steer, "settled")?;
+    x.wait("steer known", Duration::from_secs(10), |o| {
+        let of = o.originals.iter().find(|v| v.id == steer);
+        of.is_some_and(|v| v.attempts[0].state != AttemptState::ExposedUnconfirmed)
+    })?;
     let o = x.original(&steer);
     ensure!(
         o.attempts.len() == 1,
         "steer duplicated: {} attempts",
         o.attempts.len()
     );
-    ensure!(
-        o.attempts[0].state == AttemptState::Incorporated,
-        "{:?}",
-        o.attempts[0].state
+    let told = x.obs().deliveries;
+    let told = told
+        .iter()
+        .filter(|d| d.kind == DeliveryKind::Notice && d.covers.contains(&steer));
+    let found = (
+        o.attempts[0].state,
+        o.outcome.as_str(),
+        o.answers,
+        told.count(),
     );
-    ensure!(o.answers == 1, "answers {}", o.answers);
+    // Only an answer that names the attempt proves it: an adapter whose own
+    // record has none leaves the steer uncertain, and it is told.
+    ensure!(
+        found == (AttemptState::Incorporated, "settled", 1, 0)
+            || found == (AttemptState::Unknown, "uncertain", 0, 1),
+        "{found:?}"
+    );
+    let told = x.obs().deliveries;
+    let mut told = told.iter().filter(|d| d.kind == DeliveryKind::Notice);
+    ensure!(
+        told.all(|d| d.text.contains("Correction while running")),
+        "not told with its text"
+    );
     Ok(())
 }
 

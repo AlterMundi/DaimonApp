@@ -16,11 +16,19 @@ cannot act out.
 
 1. **One kit, thin adapters.** `adapters/kit` (`daimon-adapter-kit`) runs the
    contract once: two-phase submit (nothing reaches the harness before
-   `commit`), steers acknowledged by the harness's own echo, interrupts, the
+   `commit`), steers acknowledged by the harness's own answer, interrupts, the
    adapter's journal of each native session (late evidence after a restart, on
    the disk before the harness gets what it names),
    the controller tools as an MCP helper, and the stop hook. Each adapter is a
    `Backend` that translates its native protocol into normalized events.
+   Only an answer that names the attempt proves that a steer was received, never
+   an equal text in an echo or in the harness's history (#1721). Between the
+   write and that answer, the end of the worker leaves it uncertain: told once,
+   never sent again. For Claude (2.1.346) that can be most of a turn: it
+   takes a steer in, and replays it, with the next tool result or once the turn
+   is over. Codex and Muse answer the request itself. A steer that comes before
+   the harness took the prompt waits in the kit, which the journal does not
+   say: a worker that ends then never gave it, and it waits its turn again.
    The adapters depend only on `daimon-core` and the kit
    (`scripts/core_boundaries.py`).
 2. **Before every native continuation the adapter asks the core.** At the end
@@ -67,10 +75,9 @@ cannot act out.
    It is last in commit `1ad13562` (#1722).
 4. **Codex behind the contract** (goal handling in point 2): one `codex app-server` per session over
    standard I/O; `thread/start` or `thread/resume`, `turn/start`,
-   `turn/steer` (held until the native turn id is known, declined once the
-   turn ended; its answer, matched by attempt, is what credits it, never the
-   echoed text), `turn/interrupt`,
-   `thread/read` for evidence, the MCP helper in the thread configuration.
+   `turn/steer` (declined once the turn ended; its answer, matched by
+   attempt, is what credits it), `turn/interrupt`,
+   the MCP helper in the thread configuration.
 5. **One ACP adapter for the family**: the profile names the agent, the
    command is configuration. ACP has no instruction channel, so the standing
    identity leads the first prompt of each native session. None

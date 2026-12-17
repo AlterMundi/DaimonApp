@@ -622,6 +622,12 @@ impl Core {
         match result {
             TurnResult::Completed { parts, files } => {
                 self.answer(&turn, parts, files);
+                for oid in &not_sent {
+                    let waits = self.original(oid);
+                    if waits.is_ok_and(|o| o.phase == Phase::Submitting) {
+                        self.force_phase(oid, Phase::Queued);
+                    }
+                }
             }
             TurnResult::RefusedBeforeWork { reason, reset } => {
                 // Taken by the harness, whatever the refusal says.
@@ -693,19 +699,6 @@ impl Core {
                 }
                 if turn.originals.is_empty() {
                     self.tell_lost_step(&turn.conversation);
-                }
-            }
-        }
-        if !matches!(
-            result,
-            TurnResult::RefusedBeforeWork { .. } | TurnResult::Uncertain
-        ) {
-            for oid in &not_sent {
-                if self
-                    .original(oid)
-                    .is_ok_and(|o| o.phase == Phase::Submitting)
-                {
-                    self.force_phase(oid, Phase::Queued);
                 }
             }
         }
@@ -802,14 +795,22 @@ impl Core {
         let why = past.map_or_else(String::new, |p| {
             format!("Stopped: {}, and it did not confirm the stop. ", p.reason)
         });
-        self.notice(
-            Some(&o.conversation),
-            o.return_address.clone(),
-            vec![o.id.clone()],
-            format!(
-                "{why}The work on this message was cut, and I cannot confirm how far it got. I do not repeat it by myself, and the conversation goes on. Send it again if it is still needed."
-            ),
+        let last = o.attempts.last().and_then(|a| self.state.attempts.get(a));
+        // Others were written after it: which one is meant is not plain.
+        let which = last
+            .filter(|a| a.via == AttemptVia::Steer)
+            .map_or_else(String::new, |_| format!("\n\n{}", o.text));
+        let text = format!(
+            "{why}The work on this message was cut, and I cannot confirm how far it got. I do not repeat it by myself, and the conversation goes on. Send it again if it is still needed.{which}"
         );
+        for piece in surface_texts(o.return_address.surface, &text) {
+            self.notice(
+                Some(&o.conversation),
+                o.return_address.clone(),
+                vec![o.id.clone()],
+                piece,
+            );
+        }
     }
 
     /// An item no human wrote here (a request, a question, a module's) is told
@@ -1512,15 +1513,7 @@ impl Core {
                     let current = self.state.turns.get(&t.id).cloned().unwrap_or(t.clone());
                     self.finish_withdrawn(&current);
                 }
-                None => match t.interrupt_requested {
-                    Some((_, InterruptReason::Human)) => {
-                        self.finish(&t.id, TurnResult::interrupted(InterruptCause::WorkerEnded));
-                    }
-                    Some((_, InterruptReason::Hold)) => {
-                        self.finish(&t.id, TurnResult::interrupted(InterruptCause::Hold));
-                    }
-                    _ => self.finish(&t.id, TurnResult::Uncertain),
-                },
+                None => self.finish(&t.id, cut(&t)),
             }
         }
         // Late acknowledgements for turns already finished.
@@ -1603,19 +1596,14 @@ impl Core {
                 // Another worker may own it: only an open session, or its
                 // outcome, says how it ended.
                 (TurnState::Recovering, _) => {}
-                // This worker ended by itself: what it ran may not have. The
-                // next one sees to that before it opens.
-                (TurnState::Running, Some(_)) if resumable && link.ending.is_none() => {
+                // A worker that was ended is seen to: what a person or a hold
+                // stopped is over. Otherwise the next one says what became of it.
+                (TurnState::Running, _)
+                    if resumable && (link.ending.is_none() || !asked_to_stop(&t)) =>
+                {
                     self.recovering(t);
                 }
-                (_, Some((_, InterruptReason::Human))) => {
-                    self.finish(&t.id, TurnResult::interrupted(InterruptCause::WorkerEnded));
-                }
-                (_, Some((_, InterruptReason::Hold))) => {
-                    self.finish(&t.id, TurnResult::interrupted(InterruptCause::Hold));
-                }
-                (TurnState::Running, _) if resumable => self.recovering(t),
-                _ => self.finish(&t.id, TurnResult::Uncertain),
+                _ => self.finish(&t.id, cut(&t)),
             }
         }
         if !restart || session.state == SessionState::Archived {
@@ -1861,6 +1849,15 @@ impl Core {
             session: sid.clone(),
             restart: true,
         });
+    }
+}
+
+/// The result of a turn whose worker is gone, where nothing says it.
+fn cut(turn: &Turn) -> TurnResult {
+    match turn.interrupt_requested {
+        Some((_, InterruptReason::Human)) => TurnResult::interrupted(InterruptCause::WorkerEnded),
+        Some((_, InterruptReason::Hold)) => TurnResult::interrupted(InterruptCause::Hold),
+        _ => TurnResult::Uncertain,
     }
 }
 
