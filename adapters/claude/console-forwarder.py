@@ -660,8 +660,6 @@ def wait_posting_first_words(seconds, state, chat, thread, gateway, config, step
 TURN_ROWS = "turn-rows"
 
 
-MARKED_OPEN = re.compile(r"\[Gateway reply ([^\]\n]+)\]\n")
-MARKER = re.compile(r"\[Gateway (?:end )?reply\b")
 # Gateway's bound for one correction's reply (stopping.rs, console-output).
 CORRECTION_REPLY_BYTES = 65536
 UNRESOLVED = "unresolved-replies.jsonl"
@@ -670,56 +668,63 @@ UNRESOLVED = "unresolved-replies.jsonl"
 Reading = collections.namedtuple("Reading", "replies held text updates narration")
 
 
+REPLY_OPEN = re.compile(r"\[Gateway reply ([^\]\n]+)\]")
+ANY_MARKER = re.compile(r"\[Gateway (?:end )?(?:reply|update)\b")
+
+
 def classify(text):
     """The one reading of the visible text of an assistant message, before
     anything of it is published (by step() or as first words).
 
-    It reads the message's top-level blocks together, in order. A closed
-    marked reply belongs to its correction, never to the topic: `replies`
-    holds those Gateway can deliver as their correction's reply ((steer,
-    reply): a UUID, a reply that is not empty and within Gateway's bound). A
-    closed `[Gateway update]` block is for the topic, in either order with the
-    replies. `held` stays unresolved: a reply block Gateway could never take
-    (placeholder id, empty, oversize, a marker nested in it), and, when a
-    marker stands anywhere else (indented, unclosed, nested in an update), all
-    that is left for the topic, since whose text it is cannot be told. What is
-    safe for the topic: `text` (the message without its reply blocks, empty
-    when nothing visible remains), its `updates` and the `narration` around
-    them."""
-    replies, held, kept = [], [], []
-    lines = text.strip().splitlines()
-    index = 0
-    while index < len(lines):
-        if lines[index].strip() == UPDATE_OPEN:
-            # A whole update is one top-level block: what it holds stays in it.
-            end = next((at for at in range(index + 1, len(lines)) if lines[at].strip() == UPDATE_CLOSE), None)
-            if end is not None:
-                kept += lines[index:end + 1]
-                index = end + 1
+    One forward scan, outside a block, in an update or in a reply to one
+    correction. The message is deliverable only when every block opens and
+    closes alone on its line at column 0, no marker stands inside a block or
+    anywhere else, every reply can be delivered (a UUID, not empty, within
+    Gateway's bound) and the scan ends outside. Then `replies` ((steer,
+    reply)) go to their corrections, and `text` (the message without its
+    replies, empty when nothing visible remains), its `updates` and the
+    `narration` around them are for the topic. Otherwise the whole message is
+    `held`: whose text any part of it is cannot be told."""
+    replies, kept, body, inside = [], [], [], None
+    for line in text.strip().splitlines():
+        line = line.rstrip()
+        if inside is None:
+            opening = REPLY_OPEN.fullmatch(line)
+            if opening:
+                inside, body = opening.group(1), []
                 continue
-        opening = MARKED_OPEN.fullmatch(lines[index] + "\n")
-        closing = opening and f"[Gateway end reply {opening.group(1)}]"
-        end = next((at for at in range(index + 1, len(lines)) if lines[at].strip() == closing), None)
-        if end is None:
-            kept.append(lines[index])
-            index += 1
-            continue
-        sid, reply = opening.group(1), "\n".join(lines[index + 1:end]).strip()
-        try:
-            valid = str(uuid.UUID(sid)) == sid.lower()
-        except ValueError:
-            valid = False
-        if valid and reply and not MARKER.search(reply) and len(reply.encode()) <= CORRECTION_REPLY_BYTES:
-            replies.append((sid, reply))
+            if line == UPDATE_OPEN:
+                inside = UPDATE_OPEN
+            elif ANY_MARKER.search(line):
+                break
+            kept.append(line)
+        elif inside == UPDATE_OPEN:
+            if line == UPDATE_CLOSE:
+                inside = None
+            elif ANY_MARKER.search(line):
+                break
+            kept.append(line)
+        elif line == f"[Gateway end reply {inside}]":
+            reply = "\n".join(body).strip()
+            try:
+                valid = str(uuid.UUID(inside)) == inside.lower()
+            except ValueError:
+                valid = False
+            if not (valid and reply and len(reply.encode()) <= CORRECTION_REPLY_BYTES):
+                break
+            replies.append((inside, reply))
+            inside = None
+        elif ANY_MARKER.search(line):
+            break
         else:
-            held.append(reply or lines[index])
-        index = end + 1
-    text = re.sub(r"\n{3,}", "\n\n", "\n".join(kept)).strip()
-    if MARKER.search(text):
-        return Reading(replies, held + [text], "", [], "")
-    updates, narration = update_blocks(text)
-    visible = re.sub(r"<daimon-result>.*?</daimon-result>", "", text, flags=re.S).strip()
-    return Reading(replies, held, text if visible else "", updates, narration)
+            body.append(line)
+    else:
+        if inside is None:
+            text = re.sub(r"\n{3,}", "\n\n", "\n".join(kept)).strip()
+            updates, narration = update_blocks(text)
+            visible = re.sub(r"<daimon-result>.*?</daimon-result>", "", text, flags=re.S).strip()
+            return Reading(replies, [], text if visible else "", updates, narration)
+    return Reading([], [text], "", [], "")
 
 
 def hold_unresolved(state, source, held):

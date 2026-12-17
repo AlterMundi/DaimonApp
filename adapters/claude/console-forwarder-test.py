@@ -382,6 +382,39 @@ class MarkedReplies(Forwarder):
                 sid=uuid.uuid4(), body=body).replace("\n\n", "\n")))
             (self.state / forwarder.UNRESOLVED).unlink()
 
+    def test_a_draft_quoted_in_an_unresolved_block_never_takes_the_answer(self):
+        # Round 6: a reply to H quoted inside a session's block that is never
+        # closed, or inside an indented outer block, was offered as H's answer;
+        # Gateway then took it and the genuine answer got "same".
+        for index, (opening, closing) in enumerate((("", None), ("Intro.\n  ", "  "))):
+            if index:
+                self.tearDown()
+                self.setUp()
+            session, human = str(uuid.uuid4()), str(uuid.uuid4())
+            draft = (f"{opening}[Gateway reply {session}]\nQuoting a draft:\n"
+                     f"[Gateway reply {human}]\nDraft.\n[Gateway end reply {human}]")
+            if closing is not None:
+                draft += f"\n{closing}[Gateway end reply {session}]"
+            gateway = Receipts()
+            taken = set()
+
+            def correction(gw, config, chat, thread, source, text, meta=""):
+                if "steer=" not in meta:
+                    return gateway(gw, config, chat, thread, source, text, meta)
+                steer = meta.split(",")[0][6:]
+                gateway.replies.append((steer, text))
+                kind = "same" if steer in taken else "new"
+                taken.add(steer)
+                return True, {"receipt": kind}
+            self.append(reply(draft))
+            self.assertTrue(self.step(correction))
+            self.cursor = forwarder.load_state(self.state / "forwarder-cursor", self.transcript)
+            genuine = reply(f"[Gateway reply {human}]\nGenuine.\n[Gateway end reply {human}]")
+            self.append(genuine, reply("Unrelated."))
+            self.assertTrue(self.step(correction))
+            self.assertEqual(gateway.replies, [(human, "Genuine.")], opening)
+            self.assertEqual(list(gateway.published.values()), ["Unrelated."], opening)
+
     def test_a_block_over_gateway_s_bound_is_held(self):
         oversize = "[Gateway reply {sid}]\n" + "x" * 65537 + "\n[Gateway end reply {sid}]"
         self.held_then_next(reply(oversize.format(sid=uuid.uuid4())))
