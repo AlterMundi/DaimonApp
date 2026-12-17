@@ -1209,9 +1209,9 @@ class OwedReplies(unittest.TestCase):
             self.append({"type": "assistant", "isSidechain": False,
                          "message": {"id": "msg_silent", "stop_reason": "tool_use", "content": [block]}})
         refused = self.pre(tool_use_id="toolu_second")["hookSpecificOutput"]["permissionDecisionReason"]
-        self.assertIn("held no visible text", refused)
-        self.assertIn("in the same message as the tool call", refused)
-        self.assertIn("message with no tool call", refused)
+        self.assertIn("No visible text of your refused message was recorded", refused)
+        self.assertNotIn("in the same message as the tool call", refused)  # It can be lost again (#1662).
+        self.assertIn("in a message with no tool call, and end the turn there", refused)
         self.assertNotIn("drops", refused)
         self.assertIn("Stop is never held", refused)
         # The answer in a message without tool calls is recorded and counts.
