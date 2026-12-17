@@ -129,7 +129,12 @@ fn check(directory: &Path) -> Result<Passed, String> {
         if !root.join(&name).join("SKILL.md").is_file() {
             continue;
         }
-        match held(&root, &root.join(&name), &mut HashSet::new()) {
+        // The owner may put a skill in the catalog as a link to where it is
+        // kept: what it holds must then stay in there.
+        let linked = std::fs::symlink_metadata(root.join(&name)).is_ok_and(|m| m.is_symlink());
+        let kept = linked.then(|| std::fs::canonicalize(root.join(&name)).ok());
+        let within = kept.flatten().unwrap_or_else(|| root.clone());
+        match held(&within, &root.join(&name), &mut HashSet::new()) {
             Ok(()) => skills.push(name),
             Err(reason) => left_out.push(json!({ "name": name, "reason": reason })),
         }

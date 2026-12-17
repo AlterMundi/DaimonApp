@@ -165,7 +165,7 @@ K68 The owner's servers go with the session to another seat of the pool, and
     the servers of neither seat start.
 K69 The owner's plugins reach Claude, a catalog of skills as the old engine's
     plugin, on every seat of the pool: their skills are there, no MCP server of
-    theirs starts. A plugin with hooks, and a skill whose link leads out, are
+    theirs starts. A plugin with hooks, and a skill with a link that leads out, are
     left out with the reason. The plugins of the seats never load, with the
     owner's or without. Other profiles, and a relative path, refuse to start.
 K70 The production entry reports the owner's plugins in its health.
@@ -761,7 +761,13 @@ def owner_plugins(root):
     catalog = root / 'given' / 'skills'
     put(catalog / 'alpha' / 'SKILL.md', 'Alpha')
     put(root / 'outside' / 'SKILL.md', 'Outside')
-    (catalog / 'beta').symlink_to(root / 'outside')
+    put(catalog / 'beta' / 'SKILL.md', 'Beta')
+    (catalog / 'beta' / 'more').symlink_to(root / 'outside')
+    put(root / 'kept' / 'SKILL.md', 'Gamma')  # in the catalog as a link to where it is kept
+    (catalog / 'gamma').symlink_to(root / 'kept')
+    put(root / 'kept2' / 'SKILL.md', 'Delta')
+    (root / 'kept2' / 'more').symlink_to(root / 'outside')
+    (catalog / 'delta').symlink_to(root / 'kept2')
     plugins.append(catalog)
     for p in plugins:
         p.chmod(0o700)
@@ -772,8 +778,9 @@ def check_plugins(report):
     own, hooked, catalog = report['plugins']
     assert own['state'] == catalog['state'] == 'configured' and own['name'] == 'own', report
     assert hooked['state'] == 'left_out' and 'hooks' in hooked['reason'], report
-    left, = catalog['skills_left_out']
-    assert catalog['name'] == 'compaii-shared' and left['name'] == 'beta' and 'leads out' in left['reason'], report
+    left = catalog['skills_left_out']
+    assert catalog['name'] == 'compaii-shared' and [s['name'] for s in left] == ['beta', 'delta'], report
+    assert all('leads out' in s['reason'] for s in left), report
 
 
 def k69():
@@ -791,7 +798,7 @@ def k69():
                 def used(what):
                     got = json.loads((w.state / 'plugins-used.json').read_text())
                     (w.state / 'plugins-used.json').unlink()
-                    expected = {'own': {'one': 'One of own'}, 'compaii-shared': {'alpha': 'Alpha'}} if given else {}
+                    expected = {'own': {'one': 'One of own'}, 'compaii-shared': {'alpha': 'Alpha', 'gamma': 'Gamma'}} if given else {}
                     assert got == expected, f'{route}, {what}: Claude loaded {got}'
                     assert not mark.exists(), f'{route}, {what}: a plugin ran {mark.read_text().split()}'
                     assert (w.state / 'plugins.json').exists() == given

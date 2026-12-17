@@ -381,7 +381,8 @@ skills, and Claude gets it as the old engine gives it: as the plugin
 so it follows the catalog. At each start of Claude the directory must be the
 user's own and writable by nobody else, and so must everything below it (the
 user's own group may write there, as in the old engine), and no link may lead
-out of it. A plugin that does not pass is left out, and of a catalog only the
+out of it. A skill of a catalog may itself be a link to where it is kept: then
+the same holds for that directory. A plugin that does not pass is left out, and of a catalog only the
 skill that does not; the conversation goes on, and `plugins` in
 `GET /v1/health` gives the state and the reason (`plugins.json` in the state
 directory). A relative path, or a profile that takes no plugins, refuses the
