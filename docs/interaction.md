@@ -220,10 +220,9 @@ If a retired Claude console collector lost its final outcome, the local
 owner can run `input recover-claude-console INSTRUCTION` for the exact
 uncertain original. Gateway verifies the retired broker's journal, signed
 body, logical generation, original marker and the native reply's linked
-terminal records. The corrections Gateway wrote to that turn take part: the
-answer is the one after the last correction the transcript shows, those the
-transcript shows become accepted, and the others stay uncertain. It stores the
-result through ordinary publication and return writers. Recovery does not start Claude or resubmit the original. A repeat
+terminal records. It adopts only a committed original with no brokered
+corrections and stores the result through ordinary publication and return
+writers. Recovery does not start Claude or resubmit the original. A repeat
 reads the same settlement. Recover subsequent definitively unsent Telegram
 originals with `input recover-retained-telegram INSTRUCTION`; that operation
 pins the just-reconciled native session and respects the ingress epoch.

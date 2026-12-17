@@ -70,6 +70,11 @@ it: an original or a correction that appears is accepted and answered as any
 other. A correction that does not appear within 15 s of Claude's last answer is
 uncertain by itself. The turn completes with its answers, the session stays
 free, and the human is told once, with the text, because nothing sends it again.
+A Stop received meanwhile decides instead, and such a correction stays
+uncertain. Once Claude finished, the turn pastes no new correction: Gateway
+delivers it as the next turn. A worker that dies in a turn with corrections
+leaves them unresolved; the terminated-writer proof below still frees the
+session.
 
 With a proof, Gateway records the existing boundary marker and releases only the
 resume fence. The older original stays uncertain and is **never replayed**. The

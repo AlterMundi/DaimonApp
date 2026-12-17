@@ -19,9 +19,6 @@ pub(crate) struct ConsoleTerminalReceipt {
     pub answer_id: Uuid,
     pub terminal_id: Uuid,
     pub text: String,
-    /// The turn's corrections that Claude took before this answer.
-    #[serde(default)]
-    pub corrections: Vec<Uuid>,
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -4221,15 +4218,10 @@ impl Store {
         receipt: &ConsoleTerminalReceipt,
         projection_entry: SessionKey,
     ) -> Result<Vec<Delivery>> {
-        let mut outcome =
-            json!({"phase":"completed","sessionId":receipt.session_id,"text":receipt.text});
-        if !receipt.corrections.is_empty() {
-            outcome["steerResults"] = json!([{"ids":receipt.corrections,"text":null}]);
-        }
         self.finish_routed_portable_inner(
             input,
             local,
-            &outcome,
+            &json!({"phase":"completed","sessionId":receipt.session_id,"text":receipt.text}),
             Some(projection_entry),
             None,
             Some((attempt, receipt)),
@@ -4846,8 +4838,11 @@ impl Store {
                    AND t.execution_harness='claude' AND t.status='failed' AND s.busy=0
                    AND NOT EXISTS(SELECT 1 FROM turns newer
                      WHERE newer.session_id=s.id AND newer.id>t.id
-                     AND (newer.native_thread_id IS NOT NULL OR newer.status='running')))",
-                params![local, input.human_id, attempt.to_string(), native],
+                     AND (newer.native_thread_id IS NOT NULL OR newer.status='running'))
+                   AND NOT EXISTS(SELECT 1 FROM interaction_instructions correction
+                     WHERE correction.session_id=s.id AND correction.id<>?5
+                     AND json_extract(correction.doc,'$.local_turn')=t.id))",
+                params![local, input.human_id, attempt.to_string(), native, current.id],
                 |row| row.get(0),
             )?;
             if current.phase == Phase::Accepted {
@@ -4997,7 +4992,6 @@ impl Store {
                             .context("Claude steer input missing")?;
                         anyhow::ensure!(
                             (steered.phase == Phase::Steering
-                                || (recovery.is_some() && steered.phase == Phase::Uncertain)
                                 || (steered.phase == Phase::Accepted
                                     && steered.native_turn.as_deref()
                                         == Some(result_anchor.as_str())))
@@ -7742,18 +7736,7 @@ mod tests {
                 None,
             )?;
             assert!(!store.interaction_recover_telegram_owner(&blocked.id, 100)?);
-            // Claude took the first correction; nothing shows the second one.
-            let (taken, missed) = (admit(61)?, admit(62)?);
-            for steer in [&taken, &missed] {
-                store.conn.lock().unwrap().execute(
-                    "UPDATE interaction_instructions SET phase='uncertain',
-                       doc=json_set(doc,'$.phase','uncertain','$.local_turn',?2,'$.native_thread',?3)
-                     WHERE id=?1",
-                    params![steer.id, local, native],
-                )?;
-            }
             let receipt = ConsoleTerminalReceipt {
-                corrections: vec![Uuid::parse_str(&taken.id)?],
                 input_id: Uuid::parse_str(&first.id)?,
                 session_id: Uuid::parse_str(native)?,
                 root_id: Uuid::new_v4(),
@@ -7784,13 +7767,6 @@ mod tests {
                 |row| row.get(0),
             )?;
             assert_eq!(result_count, 1);
-            let phase = |id| {
-                store
-                    .interaction_instruction(id, 100)
-                    .map(|i| i.unwrap().phase)
-            };
-            assert_eq!(phase(&taken.id)?, Phase::Accepted);
-            assert_eq!(phase(&missed.id)?, Phase::Uncertain);
             let refused = admit(50)?;
             let conn = store.conn.lock().unwrap();
             let refused_turn: i64 = conn.query_row(
@@ -7897,7 +7873,6 @@ mod tests {
             )?;
             drop(conn);
             let late_reply = ConsoleTerminalReceipt {
-                corrections: Vec::new(),
                 input_id: Uuid::parse_str(&late.id)?,
                 session_id: Uuid::parse_str(native)?,
                 root_id: Uuid::new_v4(),

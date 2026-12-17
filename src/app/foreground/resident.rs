@@ -18,7 +18,7 @@ pub(super) fn verify_console_receipt_boundary(
     attempt: uuid::Uuid,
     input_id: &str,
     native: &str,
-) -> Result<(bool, Vec<String>)> {
+) -> Result<bool> {
     use rusqlite::{Connection, OpenFlags};
     let path = config
         .state_root
@@ -34,11 +34,11 @@ pub(super) fn verify_console_receipt_boundary(
     };
     let input = read_frames(
         "SELECT CAST(frame AS BLOB) FROM input
-        WHERE status='written' AND length(frame)<=?1 ORDER BY seq LIMIT 129",
+        WHERE status='written' AND length(frame)<=?1 ORDER BY seq LIMIT 33",
     )?;
     let output = read_frames(
         "SELECT CAST(frame AS BLOB) FROM output
-        WHERE length(frame)<=?1 ORDER BY seq LIMIT 129",
+        WHERE length(frame)<=?1 ORDER BY seq LIMIT 33",
     )?;
     let complete_journal: bool = db.query_row(
         "SELECT (SELECT count(*) FROM input)=?1
@@ -49,28 +49,26 @@ pub(super) fn verify_console_receipt_boundary(
     )?;
     ensure!(complete_journal, "Incomplete console collector journal");
     let closed: String = db.query_row("SELECT status FROM terminal", [], |row| row.get(0))?;
-    let corrections =
-        console_terminal_frames(&input, &output, input_id, &attempt.to_string(), native)
-            .filter(|_| matches!(closed.as_str(), "exited" | "explicit_abort"))
-            .context("Terminal recovery requires one committed original and a retired collector")?;
-    Ok((closed == "explicit_abort", corrections))
+    ensure!(
+        matches!(closed.as_str(), "exited" | "explicit_abort")
+            && console_terminal_frames(&input, &output, input_id, &attempt.to_string(), native),
+        "Terminal recovery requires one committed original and a retired collector"
+    );
+    Ok(closed == "explicit_abort")
 }
 
-/// The corrections Gateway wrote to a retired collector of this original, or
-/// None when its journal holds anything else (a Stop among others). Which of
-/// them reached Claude, only the native transcript tells.
 fn console_terminal_frames(
     input: &[Value],
     output: &[Value],
     original: &str,
     attempt: &str,
     native: &str,
-) -> Option<Vec<String>> {
-    let ([start, decision, writes @ ..], [prepared, events @ ..]) = (input, output) else {
-        return None;
+) -> bool {
+    let ([start, decision, replies @ ..], [prepared, events @ ..]) = (input, output) else {
+        return false;
     };
-    if input.len() > 128
-        || output.len() > 128
+    if input.len() > 32
+        || output.len() > 32
         || input.iter().chain(output).any(|frame| {
             frame["schema"] != "daimon-gateway.claude-turn/v2"
                 || frame["inputId"] != original
@@ -82,16 +80,7 @@ fn console_terminal_frames(
         || prepared["type"] != "prepare_submission"
         || prepared["nativeSessionId"] != native
     {
-        return None;
-    }
-    let mut corrections = Vec::new();
-    let mut replies = Vec::new();
-    for frame in writes {
-        match frame["type"].as_str() {
-            Some("controller_reply") => replies.push(frame["callId"].as_u64()?),
-            Some("steer") => corrections.push(frame["id"].as_str()?.to_owned()),
-            _ => return None,
-        }
+        return false;
     }
     let mut calls = Vec::new();
     let mut ready = false;
@@ -103,27 +92,28 @@ fn console_terminal_frames(
                 accepted = true;
             }
             Some("controller_call") if frame["nativeSessionId"] == native => {
-                let id = frame["callId"].as_u64().filter(|id| *id > 0)?;
+                let Some(id) = frame["callId"].as_u64().filter(|id| *id > 0) else {
+                    return false;
+                };
                 if calls.last().is_some_and(|previous| *previous >= id) {
-                    return None;
+                    return false;
                 }
                 calls.push(id);
             }
-            Some("steer_accepted" | "steer_reply" | "steer_tool_decision") => {}
             Some("outcome")
                 if index + 1 == events.len()
                     && frame["outcome"]["phase"] == "uncertain"
                     && frame["outcome"]["sessionId"] == native
                     && frame["outcome"]["steerSubmitted"]
                         .as_array()
-                        .is_some_and(|ids| {
-                            ids.iter()
-                                .all(|id| corrections.iter().any(|sent| id == sent))
-                        }) => {}
-            _ => return None,
+                        .is_some_and(Vec::is_empty) => {}
+            _ => return false,
         }
     }
-    (replies == calls).then_some(corrections)
+    replies.len() == calls.len()
+        && replies.iter().zip(calls).all(|(reply, call)| {
+            reply["type"] == "controller_reply" && reply["callId"].as_u64() == Some(call)
+        })
 }
 
 /// Recover a single correction absorbed by a console command after its collector closed.
@@ -1763,12 +1753,16 @@ mod unreleased_console_tests {
                 json!({"nativeSessionId":"native","callId":1}),
             ),
         ];
-        let corrections = |input: &[Value], output: &[Value]| {
-            console_terminal_frames(input, output, "original", "attempt", "native")
-        };
-        let none = Some(Vec::<String>::new());
-        assert_eq!(corrections(&input, &output), none);
-        assert_eq!(corrections(&input[..2], &output[..1]), none);
+        assert!(console_terminal_frames(
+            &input, &output, "original", "attempt", "native"
+        ));
+        assert!(console_terminal_frames(
+            &input[..2],
+            &output[..1],
+            "original",
+            "attempt",
+            "native"
+        ));
         let mut retired = vec![
             output[0].clone(),
             frame(
@@ -1776,29 +1770,36 @@ mod unreleased_console_tests {
                 json!({"outcome":{"phase":"uncertain","sessionId":"native","steerSubmitted":[]}}),
             ),
         ];
-        assert_eq!(corrections(&input[..2], &retired), none);
-        // Only a correction Gateway wrote can be one the collector submitted.
-        retired[1]["outcome"]["steerSubmitted"] = json!(["first"]);
-        assert_eq!(corrections(&input[..2], &retired), None);
-        let steered = [
+        assert!(console_terminal_frames(
             &input[..2],
-            &[
-                frame("steer", json!({"id":"first"})),
-                frame("steer", json!({"id":"second"})),
-            ],
-        ]
-        .concat();
-        assert_eq!(
-            corrections(&steered, &retired),
-            Some(vec!["first".to_owned(), "second".to_owned()])
-        );
-        let stopped = [&steered[..], &[frame("interrupt", json!({}))]].concat();
-        assert_eq!(corrections(&stopped, &retired), None);
-        assert_eq!(corrections(&input[..2], &output), None);
+            &retired,
+            "original",
+            "attempt",
+            "native"
+        ));
+        retired[1]["outcome"]["steerSubmitted"] = json!(["some-correction"]);
+        assert!(!console_terminal_frames(
+            &input[..2],
+            &retired,
+            "original",
+            "attempt",
+            "native"
+        ));
+        assert!(!console_terminal_frames(
+            &input[..2],
+            &output,
+            "original",
+            "attempt",
+            "native"
+        ));
         input[2]["callId"] = json!(2);
-        assert_eq!(corrections(&input, &output), None);
-        input[2] = frame("steer", json!({"id":"first"}));
-        assert_eq!(corrections(&input, &output), None, "an unanswered call");
+        assert!(!console_terminal_frames(
+            &input, &output, "original", "attempt", "native"
+        ));
+        input[2] = frame("steer", json!({"callId":1}));
+        assert!(!console_terminal_frames(
+            &input, &output, "original", "attempt", "native"
+        ));
     }
 
     #[test]

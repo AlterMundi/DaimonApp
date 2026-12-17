@@ -1352,26 +1352,18 @@ def quota_continuation_packet(packet, transcript):
     return f"{packet}\n\n[Gateway resume context]\n{context}"
 
 
-def retained_terminal_receipt(path, native, input_id, *, correction=False, published=(), corrections=()):
+def retained_terminal_receipt(path, native, input_id, *, correction=False, published=()):
     """Read a finished original from the pinned console's native transcript.
 
-    `corrections` are the ones its turn pasted: the answer is the one after the
-    last of them that Claude took, and the receipt names those it took.
     `published` holds the replies the console forwarder publishes as their
     own messages; such a reply is never also recovered as a turn's answer.
     """
     root = answer = summary = terminal = met = snapshot = None
     parents = {}
-    taken = []
     for row in retained_transcript_rows(path, native):
         if row.get("uuid") and row.get("parentUuid"):
             parents[row["uuid"]] = row["parentUuid"]
         prompt = prompt_of(row)
-        arrived = {sid for sid, _ in goal_guard.gateway_packets(prompt or "")}.intersection(corrections)
-        if root is not None and arrived:
-            taken += [sid for sid in corrections if sid in arrived and sid not in taken]
-            answer = summary = terminal = met = snapshot = None
-            continue
         if goal_guard.names_original(prompt, input_id):
             if correction and row.get("type") == "attachment":
                 continue  # The separate user row proves native incorporation.
@@ -1418,14 +1410,10 @@ def retained_terminal_receipt(path, native, input_id, *, correction=False, publi
     if answer["uuid"] in published:
         raise ValueError("Native answer was published as its own message")
     text = text_of(answer).strip()
-    blocks, rest = split_marked_replies(text, taken)
-    if blocks:
-        text = rest or "\n\n".join(reply for _, reply in blocks)
     if len(text.encode()) > 65000:
         raise ValueError("Native answer exceeds the retained result bound")
     return {"inputId": input_id, "sessionId": native, "rootId": root["uuid"],
-            "answerId": answer["uuid"], "terminalId": terminal["uuid"], "text": text,
-            **({"corrections": taken} if corrections else {})}
+            "answerId": answer["uuid"], "terminalId": terminal["uuid"], "text": text}
 
 
 
@@ -3912,7 +3900,7 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
                 return outcome({"phase": "uncertain", "sessionId": native,
                                 "reason": "console_original_write_unconfirmed"})
             written = False
-        pasted_at = time.monotonic()
+        pasted_at = written_at = time.monotonic()
         # An original whose write is not confirmed can still appear in the
         # transcript. Until it does, no correction is pasted: that would clear
         # its draft from the composer.
@@ -3972,6 +3960,7 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
                         except (OSError, subprocess.SubprocessError):
                             pasted = False
                         if pasted or console.paste_reached_enter:
+                            written_at = time.monotonic()
                             pending_steers[steer_packet] = sid
                             submitted_steers.append(sid)
                         if not pasted:
@@ -4246,8 +4235,11 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
                 return outcome({"phase": "completed", "sessionId": native,
                                 **full_reply(last_text, start)})
             unanswered = set(submitted_steers) - published_steers.union(answered_steers)
-            if (transcript_finished_at is not None and unanswered
-                    and now - transcript_finished_at >= CORRECTION_ARRIVAL_SECONDS and idle_now(console)):
+            # A received Stop decides the exit: its branch below.
+            # Each write has its own window, from Claude's answer or the write.
+            if (transcript_finished_at is not None and unanswered and not interrupted
+                    and now - max(transcript_finished_at, written_at) >= CORRECTION_ARRIVAL_SECONDS
+                    and idle_now(console)):
                 if (root_seen and last_text and not unanswered & accepted_steers
                         and (not goal_condition or goal_verified)):
                     # The turn is complete without them: Gateway reads from the
@@ -4319,9 +4311,7 @@ if __name__ == "__main__":
             profile, _ = load_profile(sys.argv[2])
             request = cmw.frame(5)
             known = {"inputId", "sessionId", "workspace"}
-            corrections = request.pop("corrections", []) if sys.argv[1] == "--terminal-receipt" else []
             if set(request) != known or not all(cmw.canonical_uuid(request.get(key)) for key in ("inputId", "sessionId")) \
-                    or not isinstance(corrections, list) or not all(map(cmw.canonical_uuid, corrections)) \
                     or request.get("workspace") != profile["workspace"]:
                 raise ValueError("Terminal receipt does not match the selected console")
             cfg = selected_config(profile, request["sessionId"])
@@ -4333,7 +4323,7 @@ if __name__ == "__main__":
                              if publish}
                 print(json.dumps(retained_terminal_receipt(path, request["sessionId"], request["inputId"],
                                                            correction=sys.argv[1] == "--correction-receipt",
-                                                           published=published, corrections=corrections)))
+                                                           published=published)))
         elif sys.argv[1] == "--unanswered-receipt":
             profile, _ = load_profile(sys.argv[2])
             request = cmw.frame(5)

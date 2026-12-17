@@ -4308,6 +4308,9 @@ pasted = []
 def paste(packet):
     pasted.append(packet)
     first = len(pasted) == 1
+    if len(pasted) > 2:  # A later correction: Enter pressed, nothing shows it.
+        console.paste_reached_enter = True
+        return False
     if first and mode.startswith("original"):
         console.paste_reached_enter = True
         if mode == "original late":
@@ -4326,19 +4329,23 @@ def paste(packet):
     return False
 
 console = SimpleNamespace(state=state, owned_server=lambda: True, running_session=lambda: native,
-                          screen=lambda: "", paste=paste, server_alive=lambda: True, working=lambda: False)
+                          screen=lambda: "", paste=paste, server_alive=lambda: True, working=lambda: False,
+                          key=lambda name: pasted.append(name))
 start = worker.cmw.frame(3)
 coordinates = {key: start[key] for key in ("schema", "inputId", "sessionId")}
 worker.run_turn({"workspace": str(state)}, "fixture-scope", "", {}, start, coordinates,
                 lambda value: worker.cmw.send(coordinates, "outcome", outcome=value), console, False, None)
-assert len(pasted) <= 2, "a paste was repeated"
+written = [text for text in pasted if text != "Escape"]
+assert len(set(written)) == len(written), "a paste was repeated"
 """
 
-    def turn(self, mode):
-        """(correction, frames after the decision, interim replies) of one turn."""
+    def turn(self, mode, later=()):
+        """(correction, frames after the decision, interim replies) of one turn.
+        `later` holds (seconds after the correction, frame) to send then;
+        self.closed is the time from the last of them to the outcome."""
         native, steer = str(uuid4()), str(uuid4())
         coords = dict(schema=SCHEMA, inputId=str(uuid4()), sessionId=str(uuid4()))
-        frames = []
+        frames, sent = [], time.monotonic()
         with TemporaryDirectory(prefix="claude-console-unconfirmed-") as root:
             child = subprocess.Popen(["/usr/bin/python3", "-B", "-c", self.HARNESS, str(CONSOLE), root, native, mode],
                                      stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0)
@@ -4348,11 +4355,15 @@ assert len(pasted) <= 2, "a paste was repeated"
                                      text="Fixture original", humanOriginal=True))
                     self.assertEqual(read(child)["type"], "prepare_submission")
                     send(child, dict(**coords, type="submission_decision", committed=True, observeAcceptance=True,
-                                     steering=True, liveCorrectionReplies=True))
+                                     steering=True, liveCorrectionReplies=True, targetedInterrupt=True))
                     while not frames or frames[-1]["type"] != "outcome":
                         frames.append(read(child))
                         if frames[-1]["type"] == "steer_ready" and not mode.startswith("original"):
                             send(child, dict(**coords, type="steer", id=steer, text="Fixture correction"))
+                            sent = time.monotonic()
+                            for seconds, frame in later:
+                                threading.Timer(seconds, send, (child, {**coords, **frame})).start()
+                    self.closed = time.monotonic() - sent - max((s for s, _ in later), default=0)
                     self.assertEqual(child.wait(timeout=5), 0)
                 finally:
                     if child.poll() is None:
@@ -4396,40 +4407,22 @@ assert len(pasted) <= 2, "a paste was repeated"
         self.assertEqual((frames[0]["outcome"]["phase"], frames[0]["outcome"]["reason"]),
                          ("uncertain", "console_native_acceptance_unconfirmed"))
 
-    def test_the_retained_receipt_accounts_for_the_turn_s_corrections(self):
-        console = load_console()
-        native, original, taken, missed = [str(uuid4()) for _ in range(4)]
-        rows, last = [], None
+    def test_a_stop_decides_the_exit_while_a_correction_is_unconfirmed(self):
+        # The Stop comes just before the bound for the correction's arrival.
+        # It decides the exit, and Escape cannot account for the correction.
+        steer, frames, _ = self.turn("never", [(3, {"type": "interrupt"})])
+        outcome = frames[-1]["outcome"]
+        self.assertEqual((outcome["phase"], outcome.get("reason"), outcome["steerSubmitted"]),
+                         ("uncertain", "console_interrupted_with_corrections", [steer]), outcome)
 
-        def add(**row):
-            nonlocal last
-            rows.append(dict(sessionId=native, uuid=str(uuid4()), parentUuid=last, **row))
-            last = rows[-1]["uuid"]
-
-        def exchange(sid, text):
-            add(type="user", message={"content": f"[Gateway original {sid}]\nFixture."})
-            add(type="assistant", message={"content": text, "stop_reason": "end_turn"})
-            add(type="system", subtype="stop_hook_summary", preventedContinuation=False)
-            add(type="system", subtype="turn_duration")
-
-        exchange(original, "First answer.")
-        with TemporaryDirectory(prefix="claude-console-receipt-") as root:
-            path = Path(root) / "native.jsonl"
-
-            def receipt(*corrections):
-                path.write_text("".join(json.dumps(row) + "\n" for row in rows))
-                path.chmod(0o600)
-                found = console.retained_terminal_receipt(path, native, original, corrections=corrections)
-                return found["text"], found.get("corrections")
-
-            self.assertEqual(receipt(taken, missed), ("First answer.", []))
-            add(type="user", message={"content": f"[Gateway original {taken}]\nFixture."})
-            with self.assertRaises(ValueError):
-                receipt(taken, missed)  # Claude took the correction and still works.
-            rows.pop()
-            last = rows[-1]["uuid"]
-            exchange(taken, f"[Gateway reply {taken}]\nSecond answer.\n[Gateway end reply {taken}]")
-            self.assertEqual(receipt(taken, missed), ("Second answer.", [taken]))
+    def test_a_correction_written_late_gets_its_own_window(self):
+        # Written 2.5 s into the 4 s window of the first correction.
+        late = str(uuid4())
+        steer, frames, _ = self.turn("never", [(3, {"type": "steer", "id": late, "text": "Fixture late"})])
+        outcome = frames[-1]["outcome"]
+        self.assertEqual((outcome["phase"], outcome["text"], outcome["steerSubmitted"]),
+                         ("completed", "First answer.", [steer, late]))
+        self.assertGreaterEqual(self.closed, 3.5)
 
 
 class ConsoleWorkspaceSettle(unittest.TestCase):
