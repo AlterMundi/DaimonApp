@@ -208,7 +208,11 @@ told, so a notice that could not be written is tried again. `GET /v1/health` say
 `standing_identity`; `ok` stays true. Only where no revision was ever valid does
 the entry refuse to start, with the reason.
 
-A session takes a new revision when its next worker opens it. A harness that gets
+A session takes a new revision when its next worker opens it, also a resumed one.
+Codex keeps the developer instructions a thread began with, so the adapter gives
+a resumed thread the text as a context of its turns, which Codex adds only when it
+changed. The earlier text stays before the new one in the history of Codex and of
+Antigravity (its system prompt gets the new text after the old). A harness that gets
 its identity in the first prompt (Goose) takes it in its next
 native session. There is no Alerts producer in the new core yet, so the incident
 is the notice and the health field; `--identity-check` and `--identity-write` of
@@ -348,7 +352,9 @@ An adapter that learns of a file declares it by giving the kit
 
 Every harness sends a file by naming it in its answer, on a line of its own:
 `<daimon-file>PATH</daimon-file>`, absolute or from the workspace. Its standing
-text says so (`RULE` in `adapters/kit/src/files.rs`). Only the turn's own words
+text says so (`RULE` in `adapters/kit/src/files.rs`), and a resumed session gets the
+standing text of today: Claude would go on with the one it recorded first, so the
+bridge asks it not to record one. Only the turn's own words
 make a file the turn's: when it ends, the kit reads the names from the very
 texts it publishes as the answer, takes those lines out and declares the files
 with the completed outcome, a private copy of each where the core gave a
