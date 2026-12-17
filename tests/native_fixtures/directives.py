@@ -59,9 +59,10 @@ KEYS = {'steer_late', 'steer_order', 'start_reply_late', 'reply', 'slow', 'hold'
         # draft does too (early=bare ends with the name, early=line with its
         # newline, else another begins), as a complete message with `message`
         # (Codex, Claude, Muse); with `quoted` it only shows how that is written.
+        # tail=TEXT is the last line of that answer.
         # aside=A names it in a text that is not in the answer: commentary
         # (Codex, Muse), a draft that is given up (Claude), a thought (ACP).
-        'sends', 'early', 'quoted', 'message', 'aside'}
+        'sends', 'early', 'quoted', 'message', 'tail', 'aside'}
 
 
 def parse(text):
@@ -266,7 +267,9 @@ def aside(d):
 
 def compose(prompt, d, *told, **more):
     parts = answer_parts(prompt, d, *told, **more)
-    return ['\n'.join([*parts[-1:], naming(d)])] if d.get('sends') and len(parts) < 2 else parts
+    if d.get('sends') and len(parts) < 2:
+        return ['\n'.join([*parts[-1:], naming(d), *([d['tail']] if d.get('tail') else [])])]
+    return parts
 
 
 def answer_parts(prompt, d, consulted, steered, hook, earlier, continuation=None, memory=()):

@@ -118,8 +118,7 @@ const OPEN: &str = "<daimon-file>";
 const CLOSE: &str = "</daimon-file>";
 
 /// A text without the lines that name a file to send, and those names. One in
-/// a code block, in a quote or after anything else on its line is text. A last
-/// line that only begins to name one (a draft, a text that was cut) is left out.
+/// a code block, in a quote or after anything else on its line is text.
 pub(crate) fn names_in(text: &str) -> (String, Vec<String>) {
     let (mut rest, mut names, mut block) = (String::new(), Vec::new(), None);
     for line in text.split_inclusive('\n') {
@@ -143,14 +142,19 @@ pub(crate) fn names_in(text: &str) -> (String, Vec<String>) {
     if !names.is_empty() {
         rest.truncate(rest.trim_end().len());
     }
-    // Only now: before the whole names are out, the last line may be one.
+    (rest, names)
+}
+
+/// A draft as it is shown while it is being written: without the names, and
+/// only then without a last line that may still become one.
+pub(crate) fn draft(text: &str) -> String {
+    let (mut rest, _) = names_in(text);
     let at = rest.rfind('\n').map_or(0, |at| at + 1);
     let last = &rest[at..];
-    let begun = last.starts_with(OPEN) && !last.contains(CLOSE);
-    if block.is_none() && !last.is_empty() && (begun || OPEN.starts_with(last)) {
+    if !last.is_empty() && (OPEN.starts_with(last) || last.starts_with(OPEN)) {
         rest.truncate(at);
     }
-    (rest, names)
+    rest
 }
 
 /// The mark that opens or closes a code block, and what follows it.
@@ -259,42 +263,30 @@ mod tests {
             format!("```text\n{a}\n```"),
             format!("~~~~\n~~~\n{a}\n````\n{a}"),
             tag(" "),
+            format!("{OPEN}a.glb"),
+            "Is a\n<".into(),
         ] {
             assert_eq!(names_in(&text), (text.clone(), vec![]));
         }
         let closed = format!("```\n{a}\n```\n```x```\n{b}");
         assert_eq!(names_in(&closed).1, ["b c.txt"]);
 
-        let half = [
+        for half in [
             "<",
             "<daimon-f",
             "<daimon-file>a.g",
             "<daimon-file>a</daimon-fi",
-        ];
-        for half in half {
-            assert_eq!(
-                names_in(&format!("Here:\n{half}")),
-                ("Here:\n".into(), vec![])
-            );
-            let after = format!("Here:\n{a}\n{b}\n{half}");
-            assert_eq!(names_in(&after), ("Here:\n".into(), names_in(&text).1));
-        }
-        for end in ["", "\n"] {
-            assert_eq!(
-                names_in(&format!("Here:\n{a}\nand\n{b}{end}")),
-                names_in(&text)
-            );
-        }
-        for whole in [
-            "Here",
-            "Here:\n",
-            "a <",
-            "<b",
-            "",
-            "```\n<daimon-file>a</daimon-file>",
         ] {
-            assert_eq!(names_in(whole), (whole.into(), vec![]));
+            assert_eq!(draft(&format!("Here:\n{half}")), "Here:\n");
+            let cut = format!("Here:\n{a}\nand\n{b}\n{half}");
+            assert_eq!(draft(&cut), "Here:\nand\n");
+            let kept = (format!("Here:\nand\n{half}"), names_in(&text).1);
+            assert_eq!(names_in(&cut), kept);
         }
+        for whole in ["Here", "Here:\n", "a <", "<b", ""] {
+            assert_eq!(draft(whole), whole);
+        }
+        assert_eq!(draft(text.trim_end()), "Here:\nand");
     }
 
     #[test]

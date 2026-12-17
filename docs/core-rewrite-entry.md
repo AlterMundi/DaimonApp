@@ -364,7 +364,8 @@ nothing; commentary that is all a turn said is its answer. One that is missing
 or outside the workspace is declared as it was named, and the core tells why it
 is not sent. The line counts only at the start of a line and outside code
 blocks, so a quote or an example stays text. No message or draft shows the
-line. A turn that was asked to stop sends no file, however it ends, and neither
+line. One that is not whole is text and stays, except at the end of a draft that
+is still being written. A turn that was asked to stop sends no file, however it ends, and neither
 does text outside any turn: each file they name is told once with its place.
 The `<daimon-result>` declaration cannot carry this: it is one valid block with
 its requests, read alike by both engines. Qwen and MiniMax read their standing

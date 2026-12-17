@@ -2688,7 +2688,9 @@ def k81(route):
         def sent(result):
             """Name and content of each; a missing one has no digest."""
             shown = json.dumps([answer(result), a.seen]).replace('<daimon-file>PATH</daimon-file>', '')  # in an echoed prompt
-            assert '<daimon-f' not in shown, shown
+            assert '</daimon-file>' not in shown, shown
+            drafts = [e['text'] for e in a.seen if e.get('event') == 'progress']
+            assert not [t for t in drafts if '\n<daimon-f' in t], drafts
             files = result.get('files', [])
             for f in files:
                 assert not f.get('audience'), f'the kit guessed who it is for: {f}'
@@ -2712,6 +2714,10 @@ def k81(route):
         assert sent(a.run('t5', 'Missing [fixture:sends=c.txt?]')) == [('c.txt', 'text/plain', False)]
         got = a.run('t6', 'Only it [fixture:sends=b.txt,reply_empty]')
         assert sent(got) == [txt] and answer(got) == [], got
+        for tid, tail in (('e1', '<'), ('e2', '<daimon-file>a.glb')):  # not whole, so it is text
+            got = a.run(tid, f'End [fixture:sends=b.txt,tail={tail}]')
+            said = [e['text'] for e in a.seen if e.get('event') == 'message' and e['turn'] == tid]
+            assert sent(got) == [txt] and all(t.endswith(f'\n{tail}') for t in [answer(got)[-1], *said[-1:]]), (got, said)
         got = a.run('t7', 'How [fixture:sends=b.txt,quoted]')
         assert not got.get('files') and '```\n<daimon-file>b.txt</daimon-file>\n```' in answer(got)[-1], got
         assert a.late() == [], a.late()
@@ -2743,6 +2749,10 @@ def k81(route):
                 subprocess.run(['pkill', '-KILL', '-f', rf'^(\S*/)?(python|node)\S* .*{a.state}'], check=True)
             got = a.outcome(tid)
             assert sent(got) == [] and (stop or got['result'] != 'completed'), (how, got)
+            cut = how.startswith('hold') and '=' not in how
+            said = [e['text'] for e in a.seen if e.get('event') == 'message'] if 'message' in how else []
+            for text in [*said, *([''.join(answer(got))] if stop else [])]:  # an uncertain turn has no text
+                assert text.endswith('\n<daimon-fi') == cut, (how, text)
             a.watch(0.4)
             assert a.late() == [(tid, f'[{n} is ready in the workspace: {a.ws}/{n}]') for n in (one, two)], (stop, how, a.late())
         assert sent(a.run('t8', 'And now?')) == []

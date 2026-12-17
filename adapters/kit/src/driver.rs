@@ -2111,7 +2111,7 @@ impl<B: Backend> Driver<B> {
         }
         a.progress_pending = false;
         a.progress_at = Some(Instant::now());
-        let (text, _) = names_in(&a.draft);
+        let text = crate::files::draft(&a.draft);
         if !text.trim().is_empty() {
             let turn = a.id.clone();
             Kit::emit(&AdapterEvent::Progress { turn, text });
