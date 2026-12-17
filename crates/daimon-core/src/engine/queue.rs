@@ -274,10 +274,9 @@ impl Core {
             .filter(|t| t.session == session.id && t.state == TurnState::Recovering)
             .map(|t| t.id.clone())
             .collect();
-        // Also the answers to steers that crossed the end of their turn.
-        for (turn, _) in self.unanswered_steers(&session.id) {
-            if !recovering.contains(&turn) {
-                recovering.push(turn);
+        for a in self.open_attempts(&session.id) {
+            if !recovering.contains(&a.turn) {
+                recovering.push(a.turn);
             }
         }
         let stopping: Vec<TurnId> = self

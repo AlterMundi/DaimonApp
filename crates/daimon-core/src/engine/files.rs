@@ -17,8 +17,8 @@ use crate::error::CoreError;
 use crate::files::{MAX_FILE_BYTES, Root, digest, read, root};
 use crate::ids::{OriginalId, TurnId};
 use crate::model::{
-    AttemptState, Audience, Delivery, DeliveryKind, DeliveryState, Original, Phase, ResultPart,
-    ReturnAddress, Surface, Turn, TurnFile, TurnResult, TurnState,
+    Attempt, AttemptState, Audience, Delivery, DeliveryKind, DeliveryState, Original, Phase,
+    ResultPart, ReturnAddress, Surface, Turn, TurnFile, TurnResult, TurnState,
 };
 
 /// The most files one turn sends, as the old engine, and their size together.
@@ -305,7 +305,7 @@ impl Core {
             .state
             .attempts
             .values()
-            .filter(|a| a.state == AttemptState::ExposedUnconfirmed)
+            .filter(|a| unconfirmed(a))
             .filter_map(|a| {
                 let turn = self.state.turns.get(&a.turn)?;
                 Some((self.state.originals.get(&a.original)?, turn))
@@ -363,10 +363,10 @@ impl Core {
                         | DeliveryState::Uncertain { .. }
                 )
         };
-        let waits = |a: &crate::model::Attempt| {
+        let waits = |a: &Attempt| {
             let turn = self.state.turns.get(&a.turn);
             let original = self.state.originals.get(&a.original);
-            a.state == AttemptState::ExposedUnconfirmed
+            unconfirmed(a)
                 && turn.zip(original).is_some_and(|(t, o)| {
                     Self::taken(t).any(|f| f.digest == digest) && self.answers_late(t, o)
                 })
@@ -398,6 +398,14 @@ impl Core {
     pub(crate) fn sendable(&self, d: &Delivery) -> bool {
         d.file.as_ref().is_none_or(|f| self.kept(&f.digest))
     }
+}
+
+/// Nobody said yet what became of it. A worker still may, also once it was told.
+fn unconfirmed(a: &Attempt) -> bool {
+    matches!(
+        a.state,
+        AttemptState::ExposedUnconfirmed | AttemptState::Unknown
+    )
 }
 
 fn megabytes(bytes: u64) -> String {

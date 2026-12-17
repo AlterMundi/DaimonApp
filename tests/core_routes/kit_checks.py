@@ -142,7 +142,7 @@ K55 A tool's hook ends the console's turn (a loop guard): no Stop hook and no
 K57 What a person typed in a console while no worker lived, or before the core
     was told, is told by its name in the record, the same each time, and whether
     the restart cut it, also words that Claude Code writes itself and more than
-    the journal keeps once told. A new console has its owner's identity as it is
+    the journal keeps once told, or when nobody read what it wrote. A new console has its owner's identity as it is
     now.
 K58 No request gets the answer of another turn, whatever dies when and whoever
     types what: after a prompt that never reached the console, a person's text
@@ -2211,6 +2211,50 @@ def k57_many():
         assert d.told() == [*notes, 'One more'] and len(d.journal()['typed']) == 64
 
 
+def k57_unheard():
+    """The core is gone when the worker writes what was typed: it is told to
+    the next one, and is no acknowledged history before that."""
+    def deaf(d, heard):
+        """A worker whose output nobody reads after the event `heard`."""
+        p = subprocess.Popen([program(TARGET, 'claude-console'), '--harness', 'h', '--profile', ROUTES['claude-console'][1],
+                              '--state-dir', str(d.state), *adapter_args('claude-console')],
+                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, env={})
+        assert json.loads(p.stdout.readline())['event'] == 'descriptor'
+        p.stdin.write(json.dumps(open_req(str(d.ws), d.native)) + '\n')
+        p.stdin.flush()
+        while heard == 'opened' and json.loads(p.stdout.readline())['event'] != heard:
+            pass
+        p.stdout.close()
+        return p
+
+    with Desk() as d:
+        d.worker()
+        d.ask('t1', 'First')
+        d.kill()
+        notes = [f'Note {i}' for i in range(65)]
+        d.note(*notes)
+        p = deaf(d, 'descriptor')
+        p.stdin.close()
+        p.wait(40)
+        assert [t['told'] for t in d.journal()['typed']] == [False] * 65
+        d.note('One more')
+        d.worker()
+        d.ask('t2', 'Go on')
+        assert d.told() == [*notes, 'One more'], {*notes, 'One more'} - set(d.told())
+
+    with Desk() as d:
+        d.worker()
+        d.ask('t1', 'First')
+        d.kill()
+        p = deaf(d, 'opened')
+        d.type('Live')
+        d.until(lambda: d.journal()['typed'])
+        time.sleep(0.5)
+        p.kill()
+        p.wait()
+        assert [(t['text'], t['told']) for t in d.journal()['typed']] == [('Live', False)]
+
+
 def k57_gap():
     """The worker dies when what was typed is in its journal and not told."""
     with Desk() as d:
@@ -2838,6 +2882,7 @@ def main():
                      ('K57 what a person typed is told also when the worker dies before it tells', k57_gap),
                      ('K57 words of Claude Code that a person typed are told, and no request of ours is', k57_words),
                      ('K57 nothing typed is dropped before it is told', k57_many),
+                     ('K57 what was written to nobody is not told', k57_unheard),
                      ('K58 a prompt lost with its worker keeps no later answer back', k58_lost),
                      ('K58 a prompt that a person quotes is not answered by that', k58_quoted),
                      ('K58 two workers die over turns of ours and of a person', k58_twice),

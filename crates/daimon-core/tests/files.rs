@@ -558,6 +558,10 @@ fn a_resolved_steer_keeps_no_file() {
     let (steer, attempt) = p.steer();
     p.s.outcome(&sid, &turn, done("", vec![f.clone()]));
     p.publish(&p.one());
+    let path = p.dir.path().join("core.sqlite");
+    p.s = Sim::reopen(&path, settings(p.dir.path()), caps(), p.s.now);
+    p.s.boot(&sid);
+    assert!(p.kept(&f).is_some());
     let t = p.s.t();
     p.s.core
         .resolve(t, &steer, ResolveAction::Dismissed)

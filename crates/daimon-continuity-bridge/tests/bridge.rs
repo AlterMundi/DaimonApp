@@ -1229,9 +1229,15 @@ fn a_module_return_keeps_producer_phase_id_and_receipts_both_ways() {
     r["id"] = json!("o-n5");
     r["author"] = json!({"kind": "module", "name": "alerts"});
     r["dedup"] = json!("attention:alert:k1");
-    r["phase"] = json!({"phase": "uncertain", "since": 7});
+    // It had nowhere to be told yet, and that is still so after both moves.
+    r["phase"] = json!({"phase": "uncertain", "since": 7, "told": false});
     r["receipts"] = json!({"reception": 5, "incorporation": 6, "publication": null});
     originals.insert("o-n5".into(), r.clone());
+    let mut told = r.clone();
+    told["id"] = json!("o-n6");
+    told["dedup"] = json!("attention:alert:k2");
+    told["phase"]["told"] = json!(true);
+    originals.insert("o-n6".into(), told.clone());
     let back = core_to_old(&rebuilt(&bundle), &base, "@20").unwrap();
     let returns = rows_of(&back.bundle, "engine_flag_returns");
     let row = returns
@@ -1247,6 +1253,7 @@ fn a_module_return_keeps_producer_phase_id_and_receipts_both_ways() {
     for field in ["author", "phase", "receipts", "dedup", "obligation"] {
         assert_eq!(o[field], r[field], "{field}");
     }
+    assert_eq!(again.docs["original"]["o-n6"]["phase"], told["phase"]);
     // The retained one keeps its own producer and phase too.
     let kept = &again.docs["original"]["o-ret-ret-9"];
     assert_eq!(kept["phase"]["phase"], "queued");
@@ -1288,8 +1295,7 @@ fn a_module_return_keeps_producer_phase_id_and_receipts_both_ways() {
             }
         }
         stamp(&mut m);
-        old_to_core(&m, &target())
-            .map(|o| o.docs["original"]["o-ret-ret-9"]["phase"]["phase"].clone())
+        old_to_core(&m, &target()).map(|o| o.docs["original"]["o-ret-ret-9"]["phase"].clone())
     };
     for (left, phase) in [
         ("retained", "queued"),
@@ -1301,7 +1307,11 @@ fn a_module_return_keeps_producer_phase_id_and_receipts_both_ways() {
         ("routed", "answered"),
         ("refused", "retained_unsent"),
     ] {
-        assert_eq!(at(left).unwrap(), phase, "{left}");
+        let got = at(left).unwrap();
+        assert_eq!(got["phase"], phase, "{left}");
+        // What only the old engine knew of may have been told to nobody.
+        let told = (phase == "uncertain").then_some(false);
+        assert_eq!(got["told"].as_bool(), told, "{left}");
     }
     assert!(matches!(
         at("invented"),
