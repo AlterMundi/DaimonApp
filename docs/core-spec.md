@@ -768,8 +768,8 @@ counts. *What is left `uncertain` holds nobody*: its native turn may still run i
 the worker that lost it, so the core ends that worker and its processes, and
 nothing is served until a new one opened. That open is the end of the hold, for
 every author and for a goal continuation, also where a stop at the deadline was
-never confirmed, because an adapter opens only after it ended, or followed to its
-end, what an earlier worker left (a console that outlives its worker included).
+never confirmed, because an adapter opens only after it ended, or waited for the
+end of, what an earlier worker left (a console that outlives its worker is ended).
 The original stays recorded as `uncertain`; its notice, told once, says that the
 work was cut, that nothing is repeated and that the conversation goes on. The
 next turn's input carries one line that says so to the model, which then checks
@@ -837,8 +837,8 @@ first consumer.
 version; capabilities: `resume`, `steer`, `interrupt`, `external_writer`
 (another writer can type into the native session, as a human in the Claude
 console's terminal; the adapter reports such input as an attributed original
-after the fact, and the core treats the session as possibly written between
-turns),
+after the fact, kept once per id (1.9), and the core treats the session as
+possibly written between turns),
 `native_goal: {set, clear, pause?}`,
 `attachments` (kinds), `acceptance_receipt`, `work_receipt`,
 `identity_readback`, `quota_probe`, `controller_tools`. Gateway routes on

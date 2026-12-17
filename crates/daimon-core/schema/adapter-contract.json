@@ -554,11 +554,18 @@
           "type": "object"
         },
         {
-          "description": "Input someone wrote directly into the native session.",
+          "description": "Input someone wrote directly into the native session. With an id it may\nbe sent again after a reopen, for a core that may have missed it (1.9).",
           "properties": {
             "event": {
               "const": "external_original",
               "type": "string"
+            },
+            "id": {
+              "description": "Its id, unique and stable: the core keeps each one once.",
+              "type": [
+                "string",
+                "null"
+              ]
             },
             "label": {
               "description": "Attribution.",

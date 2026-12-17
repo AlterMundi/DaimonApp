@@ -523,3 +523,32 @@ fn a_turn_that_fails_never_hides_the_session_to_resume() {
     s.exit(&sid);
     assert_eq!(up(&mut s, &sid), Some(format!("native-{sid}")));
 }
+
+/// What a person typed in a console is sent again at every open, by its name in
+/// the console's record: the conversation has it once.
+#[test]
+fn what_a_person_typed_in_the_session_is_kept_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("core.sqlite");
+    let mut s = Sim::with(config(), Store::open(&path).unwrap(), caps());
+    let sid = s.conversation("c1", "alpha");
+    let typed = |s: &mut Sim, id: &str| {
+        s.event(
+            &sid,
+            AdapterEvent::ExternalOriginal {
+                id: Some(id.into()),
+                label: "console".into(),
+                text: "the same words".into(),
+            },
+        );
+        s.obs().originals.len()
+    };
+    assert_eq!(typed(&mut s, "row-1"), 1);
+    assert_eq!(typed(&mut s, "row-1"), 1);
+    assert_eq!(typed(&mut s, "row-2"), 2);
+    let now = s.now + 10;
+    drop(s);
+    let mut s = Sim::reopen(&path, config(), caps(), now);
+    s.boot(&sid);
+    assert_eq!(typed(&mut s, "row-1"), 2);
+}
