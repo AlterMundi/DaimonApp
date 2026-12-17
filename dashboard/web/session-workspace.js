@@ -297,8 +297,11 @@
       renderSelection();syncAudio();
     }
     function resetBinding(next){
-      clearStatusFailure();epoch++;loading=false;binding=next;stream?.reset();loadReviewed();pin=undefined;expanded=undefined;restoreChecked=false;showAll=false;syncScope();inventory.clear();rows.clear();list.replaceChildren();leave();
-      allowed=false;complete=false;shell.hidden=false;toolbar.hidden=true;status.textContent='';retryStatus.hidden=true;onReady(false);onTarget();
+      clearStatusFailure();epoch++;loading=false;binding=next;stream?.reset();loadReviewed();restoreChecked=false;showAll=false;
+      // A saved selection holds the input until the sessions are read, or until
+      // the person picks another destination.
+      const previous=saved(),held=id=>id?{id,title:'Saved session'}:undefined;pin=held(previous?.id);expanded=held(previous?.view);syncScope();inventory.clear();rows.clear();list.replaceChildren();leave();
+      allowed=false;complete=false;shell.hidden=false;toolbar.hidden=hosted||!selected();status.textContent='';retryStatus.hidden=true;onReady(false);onTarget();
     }
     let refreshFlight;
     function refresh(nextBinding){
@@ -312,11 +315,11 @@
       loading=true;const owned=epoch;
       try{
         const value=await api('interaction/sessions');if(owned!==epoch)return;
-        if(value.schema!=='daimon.session-workspace/v1'||!Array.isArray(value.sessions)||value.sessions.length>128)throw Error('Session workspace unavailable');
+        if(value.schema!=='daimon.session-workspace/v1'||!Array.isArray(value.sessions))throw Error('Session workspace unavailable');
         clearStatusFailure();observedAt=Number.isFinite(value.observed_at)&&value.observed_at>0?value.observed_at:Date.now()/1000;
         inventory=new Map(value.sessions.map(row=>[row.id,row.is_entry?{...row,title:typeof daimonName==='string'&&daimonName.trim()?daimonName.trim():'Daimon'}:row]));complete=value.truncated!==true;allowed=true;shell.hidden=false;toolbar.hidden=hosted;status.textContent='';retryStatus.hidden=true;if(docked&&!railFolded&&rail.hidden)setRail(true);
         // Never silently redirect a selected target after grant/binding loss.
-        for(const selection of [pin,expanded].filter(value=>value&&!value.is_entry)){
+        if(restoreChecked)for(const selection of [pin,expanded].filter(value=>value&&!value.is_entry)){
           const row=inventory.get(selection.id);
           if(selection.readOnly){
             if(row?.view_available!==true)status.textContent='The selected session is unavailable.';
