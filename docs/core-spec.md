@@ -688,8 +688,12 @@ told in one notice with the reason; a message that only had refused files for an
 answer is left unanswered, not answered. Another conversation or session gets the
 names only. A delivery nobody confirmed stays `uncertain`, is told once and is
 sent again only by a person's decision; the bytes go when the last delivery that
-needs them is published or dismissed and no steer waits to know whether it was
-of that turn (at most until the session's next turn), and they are not part of a handover.
+needs them is published or dismissed and no steer may still be answered by that
+turn. That question ends with the session's next turn: the steer is told so in
+the same commit and left unanswered, and a later acknowledgement of it is
+evidence only. The bytes are not part of a handover. The core and the adapter
+hold the workspace and the output directory from when the session opens, and
+follow no link below them, nor one that takes their place later.
 *Delivery*: one per destination and per published part, with its own receipt;
 a partially published answer is a delivery state (that delivery stays uncertain), not a result, and it never
 stops the conversation from admitting originals or the human from stopping

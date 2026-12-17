@@ -11,8 +11,8 @@ use daimon_core::engine::NewConversation;
 use daimon_core::files::{MAX_FILE_BYTES, digest};
 use daimon_core::ids::{AttemptId, HarnessName, HumanId, OriginalId, SessionId, TurnId};
 use daimon_core::model::{
-    Audience, Delivery, DeliveryKind, DeliveryState, Embodiment, InputKind, ResolveAction,
-    ResultPart, Surface, TurnFile, TurnResult,
+    Audience, Delivery, DeliveryKind, DeliveryState, Embodiment, HoldScope, InputKind,
+    ObligationState, ResolveAction, ResultPart, Surface, TurnFile, TurnResult,
 };
 use daimon_core::{CoreConfig, Store};
 
@@ -485,7 +485,7 @@ fn a_steer_nobody_settles_keeps_no_file_for_ever() {
     let f = file_at(&p.ws().join("m.glb"), b"a model");
     p.s.say("a", "make it");
     let (turn, _) = p.s.start(&sid);
-    p.steer();
+    let (steer, attempt) = p.steer();
     p.s.outcome(&sid, &turn, done("", vec![f.clone()]));
     p.publish(&p.one());
     assert!(p.kept(&f).is_some());
@@ -496,6 +496,56 @@ fn a_steer_nobody_settles_keeps_no_file_for_ever() {
     p.s.say("a", "go on");
     p.s.start(&sid);
     assert_eq!(p.kept(&f), None);
+    // Its only answer went: it was told, and a later receipt changes nothing.
+    let told = |p: &Place| {
+        let all = p.notices();
+        all.iter()
+            .filter(|n| n.contains("not kept any more"))
+            .count()
+    };
+    assert_eq!((p.s.outcome_of(&steer), told(&p)), ("unanswered".into(), 1));
+    p.acknowledge(&attempt, SteerAck::Incorporated);
+    assert_eq!((p.s.outcome_of(&steer), told(&p)), ("unanswered".into(), 1));
+    let o = p.s.original(&steer);
+    assert_eq!(o.obligation.unwrap().state, ObligationState::Released);
+    assert!(p.files_to(Surface::Web).is_empty());
+}
+
+#[test]
+fn a_steer_sent_again_is_answered_by_the_turn_that_still_can() {
+    for next in [false, true] {
+        let mut p = place();
+        let sid = p.sid.clone();
+        let f = file_at(&p.ws().join("m.glb"), b"a model");
+        p.s.say("a", "make it");
+        let (turn, _) = p.s.start(&sid);
+        let (steer, attempt) = p.steer();
+        p.s.outcome(&sid, &turn, done("", vec![f.clone()]));
+        p.publish(&p.one());
+        let path = p.dir.path().join("core.sqlite");
+        p.s = Sim::reopen(&path, settings(p.dir.path()), caps(), p.s.now);
+        p.s.boot(&sid);
+        let t = p.s.t();
+        let scope = HoldScope::Conversation { id: c("a") };
+        let hold =
+            p.s.core
+                .place_hold(t, &scope, "test".into(), "wait".into(), 60_000, false)
+                .unwrap();
+        p.s.core
+            .resolve(t, &steer, ResolveAction::SendAgain)
+            .unwrap();
+        assert!(p.kept(&f).is_some());
+        if next {
+            p.s.core.release_hold(t, &hold).unwrap();
+            p.s.drain();
+            p.s.start(&sid);
+            assert_eq!(p.kept(&f), None);
+        }
+        p.acknowledge(&attempt, SteerAck::Incorporated);
+        assert_eq!(p.files_to(Surface::Web).len(), usize::from(!next));
+        let settled = p.s.outcome_of(&steer) == "settled";
+        assert_eq!(settled, !next, "{:?}", p.notices());
+    }
 }
 
 #[test]
@@ -505,7 +555,7 @@ fn a_resolved_steer_keeps_no_file() {
     let f = file_at(&p.ws().join("m.glb"), b"a model");
     p.s.say("a", "make it");
     let (turn, _) = p.s.start(&sid);
-    let (steer, _) = p.steer();
+    let (steer, attempt) = p.steer();
     p.s.outcome(&sid, &turn, done("", vec![f.clone()]));
     p.publish(&p.one());
     let t = p.s.t();
@@ -513,6 +563,9 @@ fn a_resolved_steer_keeps_no_file() {
         .resolve(t, &steer, ResolveAction::Dismissed)
         .unwrap();
     assert_eq!(p.kept(&f), None);
+    p.acknowledge(&attempt, SteerAck::Incorporated);
+    assert_eq!(p.s.outcome_of(&steer), "resolved");
+    assert!(p.files_to(Surface::Web).is_empty());
 }
 
 #[test]
@@ -525,6 +578,59 @@ fn an_output_directory_that_is_a_link_is_refused() {
     p.run(done("Done", vec![f]));
     assert!(p.all(DeliveryKind::File).is_empty());
     assert_eq!(p.notices(), ["[Not sent. 0: there is a link in its path.]"]);
+}
+
+#[test]
+fn a_link_above_the_outputs_never_leads_to_another_store() {
+    use std::os::unix::fs::symlink;
+    for linked_at_start in [false, true] {
+        let mut p = place();
+        let outputs = p.dir.path().join("outputs");
+        let second = p.dir.path().join("second");
+        let mut f = file_at(&second.join(&p.sid.0).join("0"), b"of another store");
+        std::fs::remove_dir(&outputs).unwrap();
+        symlink(&second, &outputs).unwrap();
+        if linked_at_start {
+            let path = p.dir.path().join("core.sqlite");
+            p.s = Sim::reopen(&path, settings(p.dir.path()), caps(), p.s.now);
+            p.s.boot(&p.sid.clone());
+        }
+        f.path = outputs.join(&p.sid.0).join("0").display().to_string();
+        p.run(done("Done", vec![f]));
+        assert!(p.all(DeliveryKind::File).is_empty());
+        assert!(
+            p.notices()[0].starts_with("[Not sent. 0: "),
+            "{:?}",
+            p.notices()
+        );
+    }
+}
+
+#[test]
+fn a_directory_above_the_workspace_may_be_a_link_but_not_become_one() {
+    use std::os::unix::fs::symlink;
+    let mut p = place();
+    let (home, real) = (p.dir.path().join("home"), p.dir.path().join("real"));
+    for dir in ["real", "other"] {
+        file_at(&p.dir.path().join(dir).join("ws/m.glb"), dir.as_bytes());
+    }
+    symlink(&real, &home).unwrap();
+    let t = p.s.t();
+    let workspace = home.join("ws").display().to_string();
+    p.s.core.relocate(t, &c("a"), workspace.clone()).unwrap();
+    p.s.event(&p.sid.clone(), AdapterEvent::Relocated { workspace });
+    let declared = |body: &[u8]| TurnFile {
+        path: home.join("ws/m.glb").display().to_string(),
+        bytes: body.len() as u64,
+        digest: digest(body),
+        ..file_at(&real.join("ws/m.glb"), b"real")
+    };
+    p.run(done("Done", vec![declared(b"real")]));
+    assert_eq!(p.all(DeliveryKind::File).len(), 1, "{:?}", p.notices());
+    std::fs::remove_file(&home).unwrap();
+    symlink(p.dir.path().join("other"), &home).unwrap();
+    p.run(done("Done", vec![declared(b"other")]));
+    assert_eq!(p.all(DeliveryKind::File).len(), 1, "another directory's");
 }
 
 #[test]

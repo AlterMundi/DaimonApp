@@ -444,6 +444,16 @@ impl Core {
             o.receipts.incorporation = Some(self.now);
         }
         self.put_original(o.clone());
+        let over = matches!(
+            &turn.state,
+            TurnState::Finished {
+                result: TurnResult::Completed { .. },
+                ..
+            }
+        );
+        if over && !self.answers_late(&turn, &o) {
+            return; // It was closed: this is evidence only.
+        }
         if !turn.originals.contains(&oid) {
             let mut t = turn.clone();
             t.originals.push(oid.clone());
@@ -698,7 +708,7 @@ impl Core {
         }
     }
 
-    fn release_obligation(&mut self, oid: &OriginalId) {
+    pub(crate) fn release_obligation(&mut self, oid: &OriginalId) {
         if let Ok(mut o) = self.original(oid) {
             if let Some(ob) = o.obligation.as_mut() {
                 if ob.state == ObligationState::Open {

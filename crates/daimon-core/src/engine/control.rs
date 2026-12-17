@@ -1017,6 +1017,7 @@ impl Core {
         self.put_session(s);
         if let Some(mut c) = self.state.conversations.get(&conversation).cloned() {
             c.workspace.clone_from(&workspace);
+            let _ = self.hold_workspace(&workspace, true);
             self.put_conversation(c);
         }
         self.emit(EventKind::Relocated {

@@ -11,6 +11,7 @@ use daimon_core::contract::{
     ControllerOp, ControllerReply, Descriptor, GoalView, IdentityCheck, ProbeResult, RecoveredTurn,
     Request, SteerAck, TurnInput,
 };
+use daimon_core::files::Root;
 use daimon_core::ids::{AttemptId, ConversationId, RequestId, SessionId, TurnId};
 use daimon_core::model::{
     ConsultScope, EarlyStop, GoalStatus, InterruptCause, RefusalReason, ResultPart, Spend,
@@ -730,6 +731,9 @@ pub(crate) struct Driver<B: Backend> {
     unsettled: Vec<TurnId>,
     identity: String,
     config: AdapterConfig,
+    /// The directories of the turn's files, held since the session opened.
+    workspace: Option<Root>,
+    output_root: Option<Root>,
     goal: GoalView,
     rev_seen: u64,
     active_seen: bool,
@@ -876,6 +880,8 @@ fn run<B: Backend>(b: B, args: Args) -> i32 {
         unsettled: Vec::new(),
         identity: String::new(),
         config: AdapterConfig::default(),
+        workspace: None,
+        output_root: None,
         goal: GoalView {
             objective: String::new(),
             revision: 0,
@@ -1273,6 +1279,7 @@ impl<B: Backend> Driver<B> {
             Request::Relocate { workspace } => match self.b.relocate(&mut self.kit, &workspace) {
                 Ok(()) => {
                     self.journal.workspace.clone_from(&workspace);
+                    self.workspace = Root::of(Path::new(&workspace)).ok();
                     self.save();
                     Kit::emit(&AdapterEvent::Relocated { workspace });
                 }
@@ -1382,6 +1389,9 @@ impl<B: Backend> Driver<B> {
             // The suite's seam for a worker serving as another identity.
             self.identity = other.trim().to_string();
         }
+        self.workspace = Root::of(Path::new(&req.workspace)).ok();
+        let outputs = config.outputs.as_ref().and_then(|o| Path::new(o).parent());
+        self.output_root = outputs.and_then(|dir| Root::made(dir).ok());
         self.config = config;
         req.identity = self.standing();
         let native = match self.b.open(&mut self.kit, &req) {
@@ -1902,11 +1912,15 @@ impl<B: Backend> Driver<B> {
         if !self.in_turn() {
             return self.late(self.origin(), ready);
         }
-        let outputs = self.config.outputs.as_ref().map(PathBuf::from);
-        let workspace = PathBuf::from(&self.journal.workspace);
+        let outputs = self.config.outputs.as_ref().map(Path::new);
+        let outputs = self
+            .output_root
+            .as_ref()
+            .zip(outputs.and_then(Path::file_name));
+        let workspace = self.workspace.as_ref();
         if let Some(a) = self.turn.as_mut() {
             let n = a.files.len();
-            let file = crate::files::declare(&workspace, outputs.as_deref(), n, path, name, digest);
+            let file = crate::files::declare(workspace, outputs, n, path, name, digest);
             a.files.push((ready, file));
         }
     }

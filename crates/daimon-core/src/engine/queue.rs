@@ -278,6 +278,8 @@ impl Core {
             .filter(|t| recovering.contains(&t.id) && t.interrupt_requested.is_some())
             .map(|t| t.id.clone())
             .collect();
+        // One that cannot be read now is tried again for the first file.
+        let _ = self.hold_workspace(&conv.workspace, true);
         self.send(
             &session.id,
             Request::Open {

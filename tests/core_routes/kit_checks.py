@@ -2398,6 +2398,32 @@ def k67():
         assert [f['name'] for f in got['files']] == [n for n, _, _ in package('table')], got
         assert told('last') == 4 and len(a.late()) == 12, a.late()
 
+    for job, emptied in (('table', ''), ('a-longer-name', ''), ('table', 'x\n' * 1000)):
+        with Muse() as a:  # emptied between two turns, then as long as it was, or longer
+            a.open()
+            assert len(a.run('t1', 'A chair [fixture:model=chair]')['files']) == 4
+            (a.ws / '.muse-3d-jobs.jsonl').write_text(emptied)
+            got = a.run('t2', f'And this [fixture:model={job}]', author='human:2')
+            assert [f['name'] for f in got.get('files', [])] == [n for n, _, _ in package(job)] and not a.late(), (got, a.late())
+
+    with Muse() as a:  # its length is not known when the session opens
+        (a.ws / '.muse-3d-jobs.jsonl').symlink_to(a.root / 'nowhere')
+        a.open()
+        (a.ws / '.muse-3d-jobs.jsonl').unlink()
+        got = a.run('t1', 'A chair [fixture:model=chair]')
+        assert len(got.get('files', [])) == 4 and not a.late(), (got, a.late())
+
+    with Muse() as a:  # emptied while a turn runs: it is told, for nobody
+        a.open()
+        ledger = a.ws / '.muse-3d-jobs.jsonl'
+        assert len(a.run('t1', 'A chair [fixture:model=chair]')['files']) == 4
+        was = ledger.read_text()
+        a.submit('t2', 'Wait [fixture:slow=1500]')
+        time.sleep(0.5)
+        ledger.write_text(was.replace('chair', 'table'))
+        got = a.outcome('t2')
+        assert 'files' not in got and sum('/table/' in t for _, t in a.late()) == 4, (got, a.late())
+
 
 def main():
     only, failed = os.environ.get('KIT_CHECK', ''), []

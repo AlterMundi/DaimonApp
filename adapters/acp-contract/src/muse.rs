@@ -95,10 +95,8 @@ pub(crate) struct Muse {
     unsent: bool,
     images: Vec<Value>,
     image_note: String,
-    /// How much of the ledger of generation jobs was read, and where the part
-    /// of the turn in hand begins, if that is known.
-    ledger: u64,
-    made_from: Option<u64>,
+    /// The ledger of generation jobs of the workspace.
+    ledger: models::Ledger,
     /// What is told of the ledger of a workspace that was left.
     left: Vec<Native>,
     /// The continuity block of a lean resume, until a prompt with it runs.
@@ -812,20 +810,14 @@ impl Muse {
         out.push(end);
     }
 
-    fn begin_ledger(&mut self) {
-        self.made_from = models::length(&self.workspace);
-        self.ledger = self.made_from.unwrap_or(u64::MAX);
-    }
-
     /// The files of the ledger that were not told yet. The turn in hand has
     /// those written down since it was asked for; one from before, and any
     /// while another asker has work here, is told with its place only.
     fn made(&mut self) -> Vec<Native> {
-        let (doubt, from) = (self.doubt(), self.made_from);
-        let all = models::since(&self.workspace, &mut self.ledger);
-        let told = all.into_iter().map(|made| {
+        let doubt = self.doubt();
+        let told = self.ledger.gained().into_iter().map(|(made, of_it)| {
             let (path, name, digest) = (made.path, made.name, made.digest);
-            if doubt || from.is_none_or(|from| made.at < from) {
+            if doubt || !of_it {
                 let text = daimon_adapter_kit::files::ready(&name, &path);
                 Native::Elsewhere { tool: None, text }
             } else {
@@ -837,9 +829,7 @@ impl Muse {
 
     fn turn_completed(&mut self, kit: &Kit, p: &Value, out: &mut Vec<Native>) {
         self.cut(out);
-        let next = models::length(&self.workspace);
         out.extend(self.made());
-        self.made_from = next;
         self.running = None;
         for work in self.work.values_mut() {
             work.background = true;
@@ -997,7 +987,7 @@ impl Backend for Muse {
         }
         lean::threshold(&kit.args)?;
         self.workspace = PathBuf::from(&req.workspace);
-        self.begin_ledger();
+        self.ledger = models::Ledger::of(&self.workspace);
         self.conversation.clone_from(&req.conversation.0);
         self.identity.clone_from(&req.identity);
         self.mcp.clone_from(&req.mcp);
@@ -1056,7 +1046,7 @@ impl Backend for Muse {
         input.append(&mut self.images);
         // A turn of Muse's own that runs still has what is written down now.
         if self.running.is_none() {
-            self.made_from = models::length(&self.workspace);
+            self.ledger.begin();
         }
         self.ours = Some(Ours {
             turn: command.clone(),
@@ -1194,11 +1184,11 @@ impl Backend for Muse {
         // not, the next turn resumes it where it was.
         let session = self.session.clone();
         self.launch(kit, &to, Some(&session), RELOCATE)?;
-        self.made_from = None;
+        self.ledger.end();
         let left = self.made();
         self.left.extend(left);
         self.workspace = to;
-        self.begin_ledger();
+        self.ledger = models::Ledger::of(&self.workspace);
         Ok(())
     }
 
