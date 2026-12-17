@@ -191,12 +191,11 @@ K67 A package goes to the turn whose tool gave its job, and to no other, whateve
 K76 The owner's list is read again at each native start: a server or a tool
     taken back is gone, and without a list that can be read nothing of it is
     given. A server too long for a command line is left out, the rest start.
-K68 A console whose worker is gone ends with its term, by its guard: that very
-    server, whatever became of its directory, its socket and who has that path
-    now. While its worker lives nobody ends it, whatever its record. An owner
-    whose record cannot be read is not taken for nobody: the session does not
-    open and the record stays, until a boot has ended what it named. A harness
-    that cannot be written down gets no work (#1635).
+K68 A console goes on when its worker leaves, and the next worker ends it, also
+    without its socket. An owner whose record cannot be read is not taken for
+    nobody: the session does not open and the record stays, until a boot has
+    ended what it named. A harness that cannot be written down gets no work
+    (#1635).
 
 usage: kit_checks.py TARGET_DIR
 """
@@ -2446,6 +2445,27 @@ def k57():
         assert set(d.typed()) == before, 'another name for the same'
 
 
+def k57_reaped():
+    """The entry comes back and ends the console before the next worker opens:
+    what was typed there is told all the same."""
+    with Desk() as d:
+        d.worker()
+        d.ask('t1', 'First')
+        d.w.close()
+        d.type('Typed with nobody there', ends=True)
+        d.type('And this is cut [fixture:slow=20000]')
+        console = d.consoles()
+        # An entry over the same state, whose own conversation is another.
+        (d.root / 'entry').mkdir()
+        (d.root / 'entry' / 'adapter').symlink_to(d.state)
+        entry_health(d.root, entry_config(d.root, []), 'mcp_servers')
+        assert console and not left(console), 'the entry left it'
+        d.worker()
+        assert d.ask('t2', 'Second [fixture:reply=SECOND]') == ['SECOND']
+        told = [(e['text'][:15], e['label']) for e in d.typed().values()]
+        assert told == [('Typed with nobo', 'console'), ('And this is cut', 'console, cut by a restart')], told
+
+
 def k57_words():
     """Words that Claude Code writes itself are a person's when typed."""
     words = ['[Request interrupted by user]', '[Request interrupted by user for tool use]']
@@ -3211,83 +3231,18 @@ def k67():
 
 
 def k68():
-    """What becomes of a console whose worker is gone."""
-    def console(state):
-        return subprocess.run(['pgrep', '-f', f'native_fixture.py claude-console {state}|^tmux .*{state}|--lease {state}'],
-                              capture_output=True, text=True).stdout.split()
-
-    def started(root, *extra):
-        state, ws = str(root / 'state'), root / 'ws'
-        ws.mkdir()
-        (root / 'state').mkdir()
-        (root / 'state' / 'stays').touch()
-        w = Worker('claude-console', state, 'h', [*extra, '--option', 'lease-ms=3000'])
-        w.send(open_req(str(ws)))
-        native = w.wait('opened', 30)['native_session']
-        assert len(console(state)) == 3, console(state)
-        return w, native, state, ws
-
-    def gone(state, before, seconds):
-        end = time.time() + seconds
-        while set(console(state)) & set(before) and time.time() < end:
-            time.sleep(0.1)
-        return not set(console(state)) & set(before)
-
-    for case in ('its term ends', 'its state directory goes', 'its socket goes', 'another server has its socket',
-                 'the next worker comes', 'it ends by itself'):
-        root, b = pathlib.Path(tempfile.mkdtemp(prefix='kit-k68-')), None
-        try:
-            a, native, state, ws = started(root)
-            before = console(state)
-            [record] = (root / 'state').glob('adapter-*.owner')
-            kept = json.loads(record.read_text())['kept']
-            assert kept['purpose'] == 'console' and str(kept['process']['pid']) in before, kept
-            if case == 'it ends by itself':
-                subprocess.run(['pkill', '-KILL', '-f', f'native_fixture.py claude-console {state}'], check=True)
-                assert gone(state, before, 2), f'{case}: {console(state)}'
-                continue
-            if case == 'its term ends':
-                # What a live worker owns is nobody else's to end, whatever its record.
-                submit(a, 't1', 'Work [fixture:slow=9000]')
-                time.sleep(0.5)
-                record.unlink()
-                out = a.wait('outcome', 20)
-                assert out and out['result']['result'] == 'completed', f'its turn was cut: {out}'
-                assert record.exists(), 'its worker did not write it again'
-            time.sleep(5)
-            assert console(state) == before, 'it ended while its worker lives'
-            [socket] = re.findall(r'^\S*tmux -S (\S+) ', subprocess.run(
-                ['ps', '-o', 'args=', '-p', str(kept['process']['pid'])], capture_output=True, text=True).stdout)
-            a.p.kill()
-            a.p.wait()
-            time.sleep(1)
-            assert console(state) == before, 'it ended with its worker'
-            if case == 'its state directory goes':
-                shutil.rmtree(root / 'state')
-            elif case == 'its socket goes':
-                os.unlink(socket)
-            elif case == 'another server has its socket':
-                os.rename(socket, f'{socket}.old')
-                subprocess.run(['tmux', '-S', socket, 'new-session', '-d', 'sleep 300'], check=True)
-            elif case == 'the next worker comes':
-                os.unlink(socket)  # it is found all the same
-                b = Worker('claude-console', state, 'h', ['--option', 'lease-ms=3000'])
-                b.send(open_req(str(ws), native))
-                assert b.wait('opened', 20), 'not opened'
-                time.sleep(5)
-                now = console(state)
-                assert len(now) == 3 and not set(now) & set(before), f'{before} then {now}'
-                continue
-            assert gone(state, before, 6), f'{case}: {console(state)}'
-            if case == 'another server has its socket':
-                assert subprocess.run(['tmux', '-S', socket, 'has-session'], check=False).returncode == 0, 'it ended the other'
-                subprocess.run(['tmux', '-S', socket, 'kill-server'], check=True)
-        finally:
-            for w in (a, b):
-                if w:
-                    w.close()
-            subprocess.run(['pkill', '-KILL', '-f', str(root)], check=False)
-            shutil.rmtree(root, ignore_errors=True)
+    """A worker that leaves in order leaves its console to the person at it; the
+    next one finds it by the record, also without its socket."""
+    with Desk() as d:
+        d.worker()
+        d.ask('t1', 'First')
+        console = d.consoles()
+        d.w.close()
+        assert left(console) == [pid for pid, _ in console], 'it ended with its worker'
+        [socket] = {s for pid, _ in console for s in re.findall(r'-S (\S+)', pathlib.Path(f'/proc/{pid}/cmdline').read_text().replace('\0', ' '))}
+        os.unlink(socket)
+        d.worker()
+        assert d.ask('t2', 'Second [fixture:reply=SECOND]') == ['SECOND']
 
 
 def k68_unknown():
@@ -3401,6 +3356,7 @@ def main():
                      ('K55 a console turn that a tool hook ends stopped early', k55),
                      ('K57 what a person typed with no worker there is told, and what the restart cut', k57),
                      ('K57 what a person typed is told also when the worker dies before it tells', k57_gap),
+                     ('K57 what was typed is told though the entry ended the console', k57_reaped),
                      ('K57 words of Claude Code that a person typed are told, and no request of ours is', k57_words),
                      ('K57 nothing typed is dropped before it is told', k57_many),
                      ('K57 what was written to nobody is not told', k57_unheard),
@@ -3419,7 +3375,7 @@ def main():
                      ('K65 Claude is shown the pictures of a message', k65),
                      ('K66 Codex is shown the pictures of a message', k66),
                      ('K67 a Muse package goes to the turn whose tool gave it', k67),
-                     ('K68 a console without a worker ends with its term', k68),
+                     ('K68 a console goes on until the next worker', k68),
                      ('K68 a record that cannot be read gives no session away', k68_unknown),
                      ('K68 a harness that cannot be written down gets no work', k68_unwritten),
                      ("K72 Claude runs the owner's MCP servers and no other", k72),

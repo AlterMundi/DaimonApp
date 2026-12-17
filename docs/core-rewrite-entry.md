@@ -495,7 +495,7 @@ The unit runs with `KillMode=process`, so a restart ends the entry only.
 | Adapter worker | Its input closes: it finishes its turn, at most 30 min of silence, and leaves | The same |
 | Harness, with its supervisor and bridge | Its worker ends it | Its input closes and it ends; one that does not is ended by the next worker, or by the entry |
 | The owner's MCP servers | Their helper ends them when the harness closes it | The same |
-| Console (tmux) | Goes on, for who is attached to it; the next worker ends it and starts another (#1667) | The same, for its term only |
+| Console (tmux) | Goes on, for who is attached to it; the next worker, or the entry, ends it, and the worker starts another (#1667) | The same |
 | `ffmpeg`, the transcriber | The entry ends their group | Their input closes: the group ends at once |
 | Seat broker, usage and version probes | Bounded by the adapter | End by themselves |
 | Relay | A unit of its own | The same |
@@ -504,17 +504,13 @@ The worker that holds a session's lock writes in `DIR/adapter/adapter-NAME.owner
 which processes it started (number, start time and boot), for which session and
 conversation, before it gives them work (`daimon_core::lease`). At its start and
 every 10 min (`lease_check_ms`) the entry looks at the records whose lock
-nobody holds. It ends the harness processes there, which no worker can follow,
-and what was kept for a session that no conversation of this entry goes on in.
-A process that is not the one written down is not touched.
+nobody holds, and ends the processes there, which no worker can follow. A
+process that is not the one written down is not touched. `GET /v1/health` lists
+in `processes` what is alive: conversation, number and worker.
 
-A console has a term of 24 h (`--option lease-ms`). Its worker renews it, and the
-entry does while it serves the session, so one whose worker is gone stays until
-the next one comes. A guard started by the tmux server ends that server, its own
-parent, when the term is over and nobody holds the lock: also where the entry
-never comes back, or the directory, the record or the socket is gone.
-`GET /v1/health` lists in `processes` what is alive: conversation, purpose,
-number, worker and end of the term.
+A console is such a process. A person keeps it while the entry is down, and what
+they type there is told when the next worker opens. Limit: where no entry and no
+worker ever comes back, a console stays until the machine restarts.
 
 A record that is there and cannot be read names somebody unknown. The session
 does not open and says which file it is, the entry ends nothing of it, and

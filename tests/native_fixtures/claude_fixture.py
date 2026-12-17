@@ -750,8 +750,6 @@ class Console(Harness):
         threading.Thread(target=self.watch, daemon=True).start()
 
     def watch(self):
-        if (self.state / 'stays').exists():
-            return  # it does not see its directory go, as the real one
         while self.state.exists():
             time.sleep(0.5)
         os._exit(0)

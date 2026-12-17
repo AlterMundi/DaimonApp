@@ -18,11 +18,8 @@
 //!
 //! `ADAPTER --supervise PROGRAM [ARG]...` runs a harness that is a tree of
 //! processes and owns all of them ([`crate::child::supervise`]).
-//! `ADAPTER --lease LOCK MS PARENT` ends its parent, which has that number, once
-//! the owner of the session is gone for so long (`daimon_core::lease`).
 
 use std::path::PathBuf;
-use std::time::Duration;
 
 use crate::custody::secret;
 use crate::servers::Servers;
@@ -99,15 +96,6 @@ pub enum Mode {
     },
     /// The owner of a harness's processes: the program and its arguments.
     Supervise(Vec<String>),
-    /// The guard of a process that outlives its worker, which is its parent.
-    Lease {
-        /// The lock of the session.
-        lock: PathBuf,
-        /// The term.
-        term: Duration,
-        /// The number of the parent.
-        parent: u32,
-    },
 }
 
 fn pair(s: &str) -> Result<(String, String), String> {
@@ -120,16 +108,6 @@ fn pair(s: &str) -> Result<(String, String), String> {
 pub fn parse(argv: &[String]) -> Result<Mode, String> {
     if let Some(("--supervise", program)) = argv.split_first().map(|(a, p)| (a.as_str(), p)) {
         return Ok(Mode::Supervise(program.to_vec()));
-    }
-    if let [first, lock, term, parent] = argv
-        && first == "--lease"
-    {
-        let number = |_| "--lease LOCK MS PARENT";
-        return Ok(Mode::Lease {
-            lock: lock.into(),
-            term: Duration::from_millis(term.parse().map_err(number)?),
-            parent: parent.parse().map_err(number)?,
-        });
     }
     let mut it = argv.iter();
     let mut a = Args {

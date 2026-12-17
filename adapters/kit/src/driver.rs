@@ -13,7 +13,6 @@ use daimon_core::contract::{
 };
 use daimon_core::files::Root;
 use daimon_core::ids::{AttemptId, ConversationId, RequestId, SessionId, TurnId};
-use daimon_core::lease::Kept;
 use daimon_core::model::{
     ConsultScope, EarlyStop, GoalStatus, InterruptCause, RefusalReason, ResultPart, Spend,
     TurnFile, TurnResult, Visibility,
@@ -433,9 +432,6 @@ pub struct Kit {
     backlog: VecDeque<Msg>,
     /// Native processes started and not yet written down (`owner`).
     started: Vec<u32>,
-    /// What outlives the worker, and not yet written down; where that is.
-    kept: Option<Kept>,
-    lease: Option<PathBuf>,
     generation: u64,
     seq: u64,
     /// Harness version.
@@ -491,31 +487,9 @@ impl Kit {
         .map_err(|e| format!("cannot start {program} in {}: {e}", cwd.display()))
     }
 
-    /// How long what outlives the worker lives with no owner
-    /// (`--option lease-ms`).
-    pub(crate) fn term(&self) -> Duration {
-        self.args
-            .option("lease-ms")
-            .and_then(|v| v.parse().ok())
-            .map_or(daimon_core::lease::TERM, Duration::from_millis)
-    }
-
-    /// This process is to go on without the worker.
-    pub fn keep(&mut self, process: ProcessId, purpose: &str) {
-        self.kept = Some(Kept {
-            process,
-            purpose: purpose.into(),
-            term_ms: u64::try_from(self.term().as_millis()).unwrap_or(u64::MAX),
-        });
-    }
-
-    /// The command line that ends its parent once the term is over
-    /// (`daimon_core::lease`); the parent's number goes after it.
-    pub fn guard(&self) -> Option<[String; 4]> {
-        let exe = std::env::current_exe().ok()?.display().to_string();
-        let lease = self.lease.as_ref()?.display().to_string();
-        let term = self.term().as_millis().to_string();
-        Some([exe, "--lease".into(), lease, term])
+    /// This process is the session's too, started by something else.
+    pub fn owns(&mut self, process: &ProcessId) {
+        self.started.push(process.pid);
     }
 
     /// Emits a contract event.
@@ -789,8 +763,6 @@ pub(crate) struct Driver<B: Backend> {
     stop_by: Option<Instant>,
     /// The last sign of the turn, or of a core that waits for it.
     sign_at: Instant,
-    /// When the term of what outlives this worker began.
-    renewed: Instant,
     /// The prompts of ours that the record showed, of `Journal::given`.
     recorded: Vec<String>,
     /// Journals written (test faults only).
@@ -834,10 +806,6 @@ pub fn main_with<B: Backend>(backend: B) -> i32 {
         }) => launch::main(&command, &env, &secrets, &tools),
         Ok(Mode::Hook { socket, event }) => bridge::hook_main(&socket, &event),
         Ok(Mode::Supervise(program)) => crate::child::supervise(&program),
-        Ok(Mode::Lease { lock, term, parent }) => {
-            daimon_core::lease::guard(&lock, term, parent);
-            0
-        }
         Ok(Mode::Adapter(args))
             if args.servers.is_some() && !backend.takes_mcp_servers(&args.profile) =>
         {
@@ -875,8 +843,6 @@ fn run<B: Backend>(b: B, args: Args) -> i32 {
         rx,
         backlog: VecDeque::new(),
         started: Vec::new(),
-        kept: None,
-        lease: None,
         generation: 0,
         seq: 0,
         version: String::new(),
@@ -943,7 +909,6 @@ fn run<B: Backend>(b: B, args: Args) -> i32 {
         closing: None,
         stop_by: None,
         sign_at: Instant::now(),
-        renewed: Instant::now(),
         recorded: Vec::new(),
         saves: 0,
         unsaved: None,
@@ -1142,7 +1107,6 @@ impl<B: Backend> Driver<B> {
             if let Some(status) = self.over() {
                 return status;
             }
-            self.renew();
             match self.kit.recv(Duration::from_millis(100)) {
                 Some(Msg::Request(r)) => self.request(r),
                 Some(Msg::Closed) if self.closing.is_none() => self.on_closed(),

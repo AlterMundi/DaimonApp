@@ -135,10 +135,10 @@ fn adapter_state(config: &Config) -> PathBuf {
     config.dir.join("adapter")
 }
 
-/// Ends, now and then, what a worker left that no other will take over.
+/// Ends, now and then, what the workers left.
 fn reap(handle: &HostHandle, config: &Config) {
-    while let Some(served) = call(handle, |core, _| core.served_sessions(LOCAL)) {
-        daimon_core::lease::reap(&adapter_state(config), &served);
+    while call(handle, |_, _| ()).is_some() {
+        daimon_core::lease::reap(&adapter_state(config));
         std::thread::sleep(Duration::from_millis(config.lease_check_ms));
     }
 }

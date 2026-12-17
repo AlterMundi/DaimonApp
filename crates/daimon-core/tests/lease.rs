@@ -51,7 +51,7 @@ fn the_reaper_never_ends_what_a_takeover_just_started() {
     std::thread::scope(|s| {
         s.spawn(|| {
             while !over.load(Ordering::Relaxed) {
-                reap(&dir.0, &[]);
+                reap(&dir.0);
             }
         });
         let mut ended = true;
@@ -85,7 +85,7 @@ fn a_record_that_cannot_be_read_names_somebody_unknown() {
     for damaged in [&b""[..], b"{}", &whole[..whole.len() / 2]] {
         std::fs::write(dir.record(), damaged).unwrap();
         assert!(Lease::read(&dir.record()).is_err());
-        reap(&dir.0, &[]);
+        reap(&dir.0);
         assert!(alive(&dir.0)[0]["unknown"].is_string());
         assert_eq!(std::fs::read(dir.record()).unwrap(), damaged);
         assert!(child.try_wait().unwrap().is_none());

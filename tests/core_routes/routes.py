@@ -53,9 +53,6 @@ def adapter_args(route, test_faults=True):
         args += ['--env', 'DAIMON_FIXTURE_STATE={state_dir}']
     if test_faults:
         args.append('--test-faults')
-    if route == 'claude-console':
-        # One left by a test that was itself killed ends after ten minutes.
-        args += ['--option', 'lease-ms=600000']
     return args
 
 
