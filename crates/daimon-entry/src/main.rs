@@ -551,13 +551,6 @@ fn run(config: Config) -> Result<(), String> {
     let core_store = Store::open(&config.dir.join("core.sqlite")).map_err(|e| e.to_string())?;
     let mut core = Core::open(core_store, core_config(&config), Timestamp::now())
         .map_err(|e| e.to_string())?;
-    let left = ledger::undrained(&core.observe(), &flag)?;
-    if !left.is_empty() {
-        return Err(format!(
-            "session requests taken by an entry from before #1694 have not returned their answers: {}; let that entry finish them, or withdraw them, first (runbook 4b)",
-            left.join(", ")
-        ));
-    }
     if let Some(text) = text {
         core.set_standing_identity(text);
     }

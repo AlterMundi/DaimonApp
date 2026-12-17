@@ -188,11 +188,6 @@ It waits as any other input: for a Stop, for the loop brake (it does not lift
 a pause, and counts as one step of a consultation chain), and behind the
 human's messages.
 
-An entry from before #1694 kept these requests as a module's, and this one
-would not return their answers: it refuses to start while such a request has
-no answer in the ledger and is not withdrawn. Requests still in the journal
-need nothing; that form did not change.
-
 Limits: a request the sender's Stop withdraws after the door took it still
 runs in #Rewrite, and its result is suppressed; goals are refused through the
 door; #Rewrite's consultations of the old side still need `cross_engine`. The
