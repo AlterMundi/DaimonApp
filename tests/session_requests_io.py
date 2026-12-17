@@ -302,16 +302,13 @@ def steer_as_the_turn_ends(binary, author, reply):
         j.broadcast(thread, 'item/completed', {'turnId': 'other', 'item': {
             'id': 'other', 'type': 'agentMessage', 'phase': 'final_answer', 'text': 'Text of other work.'}})
         j.broadcast(thread, 'turn/completed', {'turn': {'id': 'other', 'status': 'completed'}})
-        phase = 'uncertain' if reply == 'absent' else 'accepted'
-        j.wait(lambda: j.instructions(7)[1][1] == phase)
-        if reply == 'absent':
-            j.wait(lambda: told() == 1)
+        kept = reply != 'accepted'
+        j.wait(lambda: j.instructions(7)[1][1] == ('uncertain' if kept else 'accepted'))
+        j.wait(lambda: told() == kept)
         time.sleep(1)
-        # Refused: not delivered, so it goes again. Unknown: never again by itself, and told.
-        assert (len(starts()), told()) == (int(reply == 'refused'), int(reply == 'absent')), (starts(), j.messages)
-        if reply == 'refused':
-            j.answer(7, 'Alpha read it.')
-        j.wait(lambda: j.has('Alpha ends its turn.' if reply == 'absent' else 'Alpha', 1))
+        # Accepted: part of the turn. Otherwise kept and told once, never sent again by itself.
+        assert (len(starts()), told()) == (0, kept), (starts(), j.messages)
+        j.wait(lambda: j.has('Alpha ends its turn.' if kept else 'Alpha', 1))
         j.idle()
         assert not j.has('Text of other work.', 1), j.messages
         print(f'PASS an input of a {author} written as the turn ends, reply {reply}')
@@ -335,8 +332,13 @@ class Stops(Stopped, Voice):
     """Every surface where the human can stop Alpha (topic 7)."""
     slow_notice = 0  # Seconds until Telegram confirms that a message is kept.
 
+    def __init__(self, *args, **kwargs):
+        self.notice_held = threading.Event()
+        super().__init__(*args, **kwargs)
+
     def before_send_message_reply(self, payload):
         if 'acceptance is being checked' in payload['text']:
+            self.notice_held.set()
             time.sleep(self.slow_notice)
         return super().before_send_message_reply(payload)
 
@@ -451,19 +453,20 @@ def stop_closes_the_turn_of_the_general(binary, surface):
         j.close()
 
 
-def refuse(steer):
+def refuse(steer, code=-32600):
     m, send = steer
     try:
-        send({'id': m['id'], 'error': {'code': -32600, 'message': 'no active turn to steer'}})
+        send({'id': m['id'], 'error': {'code': code, 'message': 'no active turn to steer'}})
     except OSError:
         pass  # Gateway does not wait for it any more.
 
 
-def stop_behind_an_open_steer(binary, stop, routed):
+def stop_behind_an_open_steer(binary, stop, routed, early=None):
     """A message to the turn and then the Stop, both in its own topic: the Stop
-    waits there until the message has an outcome. The turn ends and the message
-    is refused, `routed` with one from the general topic: none of them starts
-    another turn after the Stop."""
+    waits there until the message has an outcome and its notice is sent. The
+    turn ends and the message is refused, `routed` with one from the general
+    topic, or the message gets the `early` error before that and only the other is
+    refused: none of them starts another turn after the Stop."""
     markers, fresh = ['Open input of this topic.'], 'Fresh work after the Stop.'
     j = Stops(binary, control=True)
     try:
@@ -480,11 +483,16 @@ def stop_behind_an_open_steer(binary, stop, routed):
         j.defer_steer = markers[0]
         j.admit(markers[0], topic=7)
         j.wait(j.steer_deferred.is_set)
-        steers.insert(0 if routed == 'refused after it' else len(steers), j.deferred_steer)
+        direct = j.deferred_steer
+        if not early:
+            steers.insert(0 if routed == 'refused after it' else len(steers), direct)
         j.slow_notice = 1
         update = j.admit(stop, topic=7)
         j.wait(lambda: j.row('SELECT status FROM incoming_updates WHERE update_id=?', (update,)) == [('received',)])
-        j.answer(7, 'The work is done.')
+        if early:
+            refuse(direct, early)
+            j.wait(j.notice_held.is_set)
+        j.answer(7, 'The work is done.', covered=[j.instructions(7)[0][0]])
         for steer in steers:
             time.sleep(.3)
             refuse(steer)
@@ -496,7 +504,7 @@ def stop_behind_an_open_steer(binary, stop, routed):
         j.answer(7, 'Fresh work is done.')
         j.wait(lambda: j.has('Fresh work is done.', 7))
         assert ([j.starts(m) for m in markers], j.told(), j.starts(fresh)) == ([0] * len(markers), len(markers), 1), j.rpc
-        print(f'PASS {stop!r} behind an open steer of its topic', f'and one from the general, {routed}' if routed else '')
+        print(f'PASS {stop!r} behind an open steer of its topic, one from the general: {routed}, early error: {early}')
     finally:
         j.close()
 
@@ -533,8 +541,8 @@ def stop_between_the_replies(binary):
 
 
 def late_stop_leaves_the_next_execution(binary):
-    """A spoken Stop is transcribed when its execution has ended: a steer of the
-    next one keeps its retry."""
+    """A spoken Stop is transcribed when its execution has ended: it does not
+    stop the next one, whose refused steer still runs again."""
     marker = 'Input for the next execution.'
     j = Stops(binary, control=True)
     try:
@@ -551,8 +559,8 @@ def late_stop_leaves_the_next_execution(binary):
         refuse = j.open_steers(marker)
         gate.touch()
         j.wait(lambda: j.row('SELECT status FROM incoming_updates WHERE update_id=?', (update,)) == [('handled',)])
-        j.answer(7, 'Next work is done.', covered=[j.instructions(7)[1][0]])
         refuse()
+        j.answer(7, 'Next work is done.', covered=[j.instructions(7)[1][0]])
         j.wait(lambda: j.instructions(7)[2][1] == 'accepted')
         assert j.starts(marker) == 1 and j.told() == 0, j.rpc
         assert not any(r.get('method') == 'turn/interrupt' for r in list(j.rpc))
@@ -1231,6 +1239,8 @@ if __name__=='__main__':
     for stop in ('/stop', '/interrupt'):
         for routed in (None, 'refused before it', 'refused after it'):
             stop_behind_an_open_steer(binary, stop, routed)
+        for early in (-32000, -32603):
+            stop_behind_an_open_steer(binary, stop, 'refused after it', early)
     stop_between_the_replies(binary)
     scheduled_local_hold(binary, int(os.environ.get("SESSION_HOLD_TEST_SECONDS", "8")))
     expired_dependency_returns_to_caller_after_restart(binary)

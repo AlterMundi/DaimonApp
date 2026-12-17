@@ -3174,12 +3174,9 @@ where
 }
 
 /// The turn's end may come before the replies to the steers it wrote. Closing
-/// the connection first would lose them, and with them an input the app-server
-/// refused. Only those replies are read: every start, tool and output that
-/// comes meanwhile belongs to other work. A cancel ends the wait. The refusals
-/// are settled together at the end: the inputs run again unless the run was
-/// cancelled by then, or a direct message was open. That one holds the later
-/// ones of its topic, and a Stop may be among them.
+/// the connection first would leave an accepted input unconfirmed. Only those replies are read: every start, tool and output that
+/// comes meanwhile belongs to other work. A cancel ends the wait. A refusal does
+/// not let its input run again: a Stop may already be on its way.
 async fn drain_steer_replies<F, Fut>(
     process: &mut AppServerProcess,
     pending: &mut HashMap<u64, PendingSteer>,
@@ -3191,11 +3188,6 @@ where
     Fut: std::future::Future<Output = Result<CodexEventOutcome>>,
 {
     let deadline = Instant::now() + STEER_REPLY_WAIT;
-    let direct = pending.values().any(|steer| {
-        let id = steer.client_id.as_deref();
-        id.is_some_and(|id| id.starts_with("telegram:"))
-    });
-    let mut refused = vec![];
     while !pending.is_empty() {
         let message = tokio::select! {
             biased;
@@ -3208,16 +3200,8 @@ where
         if let RpcMessage::Response { id, result, error } = message
             && let Some(steer) = pending.remove(&id)
         {
-            if let Some(error) = error {
-                refused.push((steer, error));
-            } else {
-                answer_steer(steer, result.as_ref(), None, false, on_event).await?;
-            }
+            answer_steer(steer, result.as_ref(), error.as_ref(), true, on_event).await?;
         }
-    }
-    let stay = direct || cancel.is_cancelled();
-    for (steer, error) in refused {
-        answer_steer(steer, None, Some(&error), stay, on_event).await?;
     }
     Ok(())
 }
@@ -5920,9 +5904,9 @@ mod tests {
         }
     }
 
-    /// The turn ends right after a steer was written: its reply still comes, or
-    /// the wait for it is bounded. A cancelled run waits for nothing, and no
-    /// refusal of it lets the input run again. Nor does one of a direct message.
+    /// The turn ends right after a steer was written: that it was accepted is
+    /// still read, and the wait for it is bounded. A cancelled run waits for
+    /// nothing. No refusal lets the input run again.
     #[cfg(unix)]
     #[tokio::test]
     async fn a_steer_written_as_its_turn_ends_has_an_outcome() {
@@ -5936,8 +5920,7 @@ mod tests {
             (accepted, "interrupted", "cancelled before the reply"),
             (refused.clone(), "interrupted", "cancelled before the reply"),
             (None, "interrupted", "cancelled before the reply"),
-            (refused.clone(), "completed", "cancelled during the wait"),
-            (refused, "completed", "direct message"),
+            (refused, "completed", "cancelled during the wait"),
         ] {
             let root = tempfile::tempdir().unwrap();
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -6026,11 +6009,7 @@ mod tests {
                 images: vec![],
                 admission_check: None,
                 text: "One more thing".into(),
-                client_message_id: Some(if how == "direct message" {
-                    "telegram:100:100:1".into()
-                } else {
-                    "one-more".into()
-                }),
+                client_message_id: Some("one-more".into()),
                 goal: None,
                 response,
             });
@@ -6062,9 +6041,6 @@ mod tests {
             let expected = match &reply {
                 Some(reply) if reply.get("result").is_some() => {
                     matches!(&outcome, Ok(Some(turn)) if turn == "ending-turn")
-                }
-                Some(_) if how.is_empty() => {
-                    matches!(outcome, Err(CodexSteerError::Rejected(_)))
                 }
                 _ => matches!(outcome, Err(CodexSteerError::Undetermined(_))),
             };
