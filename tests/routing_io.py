@@ -352,12 +352,14 @@ def clarification(binary):
     try:
         j.prepare()
         j.stop()
-        j.config.write_text(j.config.read_text().replace('name="Beta"', 'name="Alpha"'))
+        # With hundreds of conversations the question is still one short message.
+        many = ''.join(f'[[interaction.targets]]\nname="t{n}"\ntopic_id={n}\n' for n in range(200000, 200300))
+        j.config.write_text(j.config.read_text().replace('name="Beta"', 'name="Alpha"') + many)
         j.start()
         original = j.admit('#Alpha Retain this original input', topic=1)
         j.wait(lambda: j.has('Which conversation?', 1))
         question = next(m for m,_ in reversed(j.messages) if 'Which conversation?' in m['text'])
-        assert not j.runs
+        assert len(question['text']) < 300 and not j.runs
         j.admit('#t8', topic=1, reply=question['message_id'])
         j.wait(lambda: len(j.instructions(8)) == 1 and j.instructions(8)[0][1] == 'accepted')
         assert not j.instructions(7)
@@ -371,9 +373,11 @@ def clarification(binary):
         j.admit('#missing Cancel this input', topic=1)
         j.wait(lambda: any('Which conversation?' in m['text'] for m,_ in j.messages[before:]))
         question = next(m for m,_ in reversed(j.messages) if 'Which conversation?' in m['text'])
+        assert len(question['text']) < 300
         j.admit('/cancel', topic=1, reply=question['message_id'])
         j.wait(lambda: j.has('Pending routing cancelled', 1))
         assert len(j.instructions(8)) == 1
+        j.command('/interaction status 300', '#t200299', topic=1)
         print('PASS duplicate names, stable clarification, immutable original return, resolved question replay refusal, cancellation')
     finally:
         j.release_question.set()

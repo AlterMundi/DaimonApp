@@ -1675,18 +1675,13 @@ pub(super) async fn handle(app: &App, message: &Message, human: i64, text: &str)
             text: body.to_owned(),
         };
         let id = app.shared.store.interaction_hold(&source, &inherited)?;
-        let choices = cfg
-            .targets
-            .iter()
-            .map(|t| format!("#{} (#t{})", t.name, t.topic_id))
-            .collect::<Vec<_>>()
-            .join(", ");
+        // One message at any size of the profile: the paged status has the list.
         ask_target(
             app.shared.clone(),
             id,
             human,
             origin,
-            format!("Which conversation? Reply with a selector: {choices}"),
+            "Which conversation? Reply to this message with its selector, like #t123. /interaction status lists the conversations with their selectors.".into(),
         );
         return Ok(true);
     }
