@@ -484,12 +484,17 @@ impl Kit {
 
     /// Emits a contract event.
     pub fn emit(event: &AdapterEvent) {
+        Self::emitted(event);
+    }
+
+    /// Emits a contract event. Whether it left: not where no core reads.
+    fn emitted(event: &AdapterEvent) -> bool {
         use std::io::Write as _;
-        if let Ok(line) = serde_json::to_string(event) {
-            let mut out = std::io::stdout().lock();
-            let _ = writeln!(out, "{line}");
-            let _ = out.flush();
-        }
+        let Ok(line) = serde_json::to_string(event) else {
+            return false;
+        };
+        let mut out = std::io::stdout().lock();
+        writeln!(out, "{line}").and_then(|()| out.flush()).is_ok()
     }
 
     fn recv(&mut self, timeout: Duration) -> Option<Msg> {
@@ -997,13 +1002,13 @@ fn refuse(turn: TurnId, reason: RefusalReason, reset: Option<u64>) {
     });
 }
 
-fn emit_typed(typed: &JTyped) {
+fn emit_typed(typed: &JTyped) -> bool {
     let cut = if typed.cut { ", cut by a restart" } else { "" };
-    Kit::emit(&AdapterEvent::ExternalOriginal {
+    Kit::emitted(&AdapterEvent::ExternalOriginal {
         id: Some(typed.id.clone()),
         label: format!("console{cut}"),
         text: typed.text.clone(),
-    });
+    })
 }
 
 fn emit_late(late: &JLate) {
@@ -2153,9 +2158,9 @@ impl<B: Backend> Driver<B> {
         };
         self.journal.push_typed(typed.clone());
         self.save();
-        emit_typed(&typed);
+        let told = emit_typed(&typed);
         if let Some(last) = self.journal.typed.last_mut() {
-            last.told = true;
+            last.told = told;
         }
     }
 

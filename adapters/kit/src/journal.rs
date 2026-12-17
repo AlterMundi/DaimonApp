@@ -79,7 +79,7 @@ pub struct JTyped {
     pub text: String,
     /// The harness was ended before it answered.
     pub cut: bool,
-    /// It was sent to a core.
+    /// It was written to a core that was there.
     #[serde(default)]
     pub told: bool,
 }
@@ -206,11 +206,12 @@ impl Journal {
 
     /// Tells what people typed, again at each open (the core keeps each once).
     /// Whether some of it was told for the first time.
-    pub fn tell_typed(&mut self, tell: fn(&JTyped)) -> bool {
+    pub fn tell_typed(&mut self, tell: fn(&JTyped) -> bool) -> bool {
         let mut first = false;
         for t in &mut self.typed {
-            tell(t);
-            first |= !std::mem::replace(&mut t.told, true);
+            if tell(t) {
+                first |= !std::mem::replace(&mut t.told, true);
+            }
         }
         first
     }

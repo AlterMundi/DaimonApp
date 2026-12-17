@@ -1145,6 +1145,9 @@ fn phase_of(outcome: &str, turn: &str) -> Result<(Phase, ObligationState), Bridg
         "uncertain" => (
             Phase::Uncertain {
                 since: Timestamp(0),
+                // The old store does not say. The core tells it only with the
+                // first human message there ever was in its conversation.
+                told: false,
             },
             ObligationState::Open,
         ),
