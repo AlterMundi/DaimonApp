@@ -573,8 +573,8 @@ def j16_wakes(route):
 def j16_goes_on(route):
     """A goal that waits for background work by asking again and again pauses,
     and goes on by itself when that work ends (#1636): whether its turns run a
-    tool (twenty quick ones) or none (five)."""
-    for how, limit in (('', 5), (',tool_steps', 21)):
+    tool (twenty quick ones) or none (five, the same answer each time)."""
+    for how, limit in ((',repeat_continuations', 5), (',tool_steps', 21)):
         e = entry(route)
         try:
             e.bot.send(*TOPIC, f'Go [fixture:goal=Wait for it{how},background=12000]')

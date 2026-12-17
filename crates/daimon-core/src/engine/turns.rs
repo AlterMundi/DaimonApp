@@ -204,10 +204,6 @@ impl Core {
                     link.writer_yield = Some((handover, evidence, now));
                 }
             }
-            AdapterEvent::ContinuationBraked {
-                goal_revision,
-                reason,
-            } => self.on_continuation_braked(sid, goal_revision, &reason),
             AdapterEvent::ExternalOriginal { id, label, text } => {
                 self.external_original(sid, id, label, text);
             }

@@ -549,7 +549,6 @@ pub(crate) struct Active {
     spend: Spend,
     progress_at: Option<Instant>,
     progress_pending: bool,
-    continuation: bool,
     stopped_early: Option<EarlyStop>,
     pub(crate) words: Words,
 }
@@ -578,7 +577,6 @@ impl Active {
             },
             progress_at: None,
             progress_pending: false,
-            continuation,
             stopped_early: None,
             words: Words::default(),
         }
@@ -1281,13 +1279,6 @@ impl<B: Backend> Driver<B> {
         out
     }
 
-    /// New input lifts the brake (#1636); the journal is saved with the turn.
-    fn new_input(&mut self) {
-        self.journal.repeats = 0;
-        self.journal.last_answer = None;
-        self.journal.braked = None;
-    }
-
     fn prepare(&mut self, turn: TurnId, mut inputs: Vec<TurnInput>) {
         if self.jpath.is_none() {
             // The session never opened: nothing is accepted here.
@@ -1311,7 +1302,6 @@ impl<B: Backend> Driver<B> {
                 return refuse(turn, reason, reset);
             }
         };
-        self.new_input();
         let mut a = Active::new(turn.clone(), false);
         a.prompt = prompt;
         if inputs.iter().any(render::from_person) {
@@ -1416,7 +1406,6 @@ impl<B: Backend> Driver<B> {
             decline(input.attempt);
             return;
         }
-        self.new_input();
         if let Some(t) = self.journal.turn(turn) {
             t.attempts.push(JAttempt {
                 attempt: input.attempt.clone(),
@@ -1963,28 +1952,6 @@ impl<B: Backend> Driver<B> {
             t.stopped_early.clone_from(&stopped_early);
             t.unreported = silent;
         }
-        if a.continuation
-            && let TurnResult::Completed { parts, .. } = &result
-        {
-            // Progress is a tool that ran or a different answer; the same
-            // answer twice with no tool is not.
-            let answer = render::norm(
-                &parts
-                    .iter()
-                    .map(|p| p.text.as_str())
-                    .collect::<Vec<_>>()
-                    .join(" "),
-            );
-            if a.worked {
-                self.journal.repeats = 0;
-                self.journal.last_answer = None;
-            } else if self.journal.last_answer.as_ref() == Some(&answer) {
-                self.journal.repeats += 1;
-            } else {
-                self.journal.repeats = 0;
-                self.journal.last_answer = Some(answer);
-            }
-        }
         self.journal.busy = None;
         self.save();
         if !silent {
@@ -2042,31 +2009,8 @@ impl<B: Backend> Driver<B> {
         self.ask_to_continue(token);
     }
 
-    /// Asks the core whether the native session continues its goal, unless
-    /// the brake holds.
+    /// Asks the core whether the native session continues its goal.
     fn ask_to_continue(&mut self, token: String) {
-        if self.journal.counted_revision != self.rev_seen {
-            self.journal.counted_revision = self.rev_seen;
-            self.new_input();
-        }
-        if self.journal.braked == Some(self.rev_seen) {
-            self.b.answer_stop(&mut self.kit, &token, None);
-            return;
-        }
-        if self.journal.repeats >= 1 {
-            // The adapter's brake (review B4, M3-1): repetition without
-            // progress, which only the adapter sees. The core bounds the rest
-            // (#1636). Stop asking; the goal keeps its status (only an
-            // explicit decision completes it) and the core records why.
-            self.journal.braked = Some(self.rev_seen);
-            self.save();
-            Kit::emit(&AdapterEvent::ContinuationBraked {
-                goal_revision: self.rev_seen,
-                reason: "two continuations in a row gave the same answer".to_string(),
-            });
-            self.b.answer_stop(&mut self.kit, &token, None);
-            return;
-        }
         let request = RequestId::new(self.kit.next_id("continue"));
         self.hook = Some((token, request.clone()));
         Kit::emit(&AdapterEvent::ContinuationRequest {

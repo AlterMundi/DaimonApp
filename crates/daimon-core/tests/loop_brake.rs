@@ -233,27 +233,6 @@ fn a_human_message_or_an_external_event_lifts_the_pause() {
     continue_times(&mut s, &sid, LIMIT);
 }
 
-/// The adapter's own verdict (a repeated answer) is the same pause: a new
-/// revision by the session does not lift it, a human message does.
-#[test]
-fn the_adapters_brake_is_lifted_by_a_human_message() {
-    let mut s = sim(caps());
-    let sid = with_goal(&mut s);
-    let goal_revision = s.obs().goals[0].revision;
-    s.event(
-        &sid,
-        AdapterEvent::ContinuationBraked {
-            goal_revision,
-            reason: "same answer twice".into(),
-        },
-    );
-    assert_eq!(paused(&s).as_deref(), Some("same answer twice"));
-    assert_eq!(ask(&mut s, &sid), Err(ContinuationRefusal::Braked));
-    s.say("c1", "go on");
-    s.serve(&sid, "ok");
-    continue_times(&mut s, &sid, 1);
-}
-
 /// The human resumes a braked goal, as a decision on the goal itself.
 #[test]
 fn resuming_the_goal_lifts_the_pause() {
@@ -448,14 +427,10 @@ fn a_repeated_return_is_not_steered_while_paused() {
     s.say("c1", "ask c2 again");
     let (turn, _) = s.start(&sid);
     consult(&mut s, &sid, &turn);
-    let goal_revision = s.obs().goals[0].revision;
-    s.event(
-        &sid,
-        AdapterEvent::ContinuationBraked {
-            goal_revision,
-            reason: "same answer twice".into(),
-        },
-    );
+    for i in 0..=LIMIT {
+        background_ends(&mut s, &sid, &format!("job {i}"));
+    }
+    assert!(paused(&s).is_some());
     s.serve(&beta, "the build is red");
     assert!(
         s.take_request(&sid, |r| matches!(r, Request::Steer { .. }))
@@ -1030,8 +1005,7 @@ fn background_work_that_ends_lifts_a_stalled_pause() {
 }
 
 /// A goal that leaves new work in the background each time feeds itself: it
-/// meets the backstop, which that work does not lift. Nor does it lift the
-/// adapter's own brake.
+/// meets the backstop, which that work does not lift.
 #[test]
 fn background_work_does_not_lift_a_backstop() {
     let mut s = Sim::new();
@@ -1045,19 +1019,6 @@ fn background_work_does_not_lift_a_backstop() {
     background_ends(&mut s, &sid, "one more");
     assert_eq!(ask(&mut s, &sid), Err(ContinuationRefusal::Braked));
     assert_eq!(notices(&s), 1);
-
-    let mut s = Sim::new();
-    let sid = with_goal(&mut s);
-    let goal_revision = s.obs().goals[0].revision;
-    s.event(
-        &sid,
-        AdapterEvent::ContinuationBraked {
-            goal_revision,
-            reason: "same answer twice".into(),
-        },
-    );
-    background_ends(&mut s, &sid, "a job");
-    assert_eq!(paused(&s).as_deref(), Some("same answer twice"));
 }
 
 /// An adapter that does not say whether a tool ran is unknown, not idle: it

@@ -234,6 +234,8 @@ refusal at prepare.
    session completes the goal; never braked) and
    `goal_brakes_on_repetition_and_stays_open` (two equal answers: braked on
    the current revision, goal still active, no further continuation).
+   *Since #1741 the adapters have no brake and the event is gone: the core
+   pauses the goal after five continuations with no tool run.*
 2. **Recovery could credit the wrong message.** Fixed. Backends return the
    native history as positions (Claude: transcript line; Codex: user item
    index from `thread/read`; ACP: replayed user message index) and the

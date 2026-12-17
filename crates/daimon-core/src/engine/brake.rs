@@ -285,12 +285,7 @@ impl Core {
 
     /// Records the pause and its reason, once, and shows it at the
     /// conversation's home. The goal keeps its status.
-    pub(crate) fn pause_loop(
-        &mut self,
-        conversation: &ConversationId,
-        reason: &str,
-        stalled: bool,
-    ) {
+    fn pause_loop(&mut self, conversation: &ConversationId, reason: &str, stalled: bool) {
         let Some(mut c) = self.state.conversations.get(conversation).cloned() else {
             return;
         };

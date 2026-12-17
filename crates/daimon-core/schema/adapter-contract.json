@@ -534,31 +534,6 @@
           "type": "object"
         },
         {
-          "description": "The adapter's brake: it will not ask to continue this goal revision\n(repetition or spend without progress). The goal is not completed (1.2).",
-          "properties": {
-            "event": {
-              "const": "continuation_braked",
-              "type": "string"
-            },
-            "goal_revision": {
-              "description": "The revision braked.",
-              "format": "uint64",
-              "minimum": 0,
-              "type": "integer"
-            },
-            "reason": {
-              "description": "Why.",
-              "type": "string"
-            }
-          },
-          "required": [
-            "event",
-            "goal_revision",
-            "reason"
-          ],
-          "type": "object"
-        },
-        {
           "description": "Input someone wrote directly into the native session. With an id it may\nbe sent again after a reopen, for a core that may have missed it (1.9).",
           "properties": {
             "event": {
@@ -856,7 +831,7 @@
         },
         {
           "const": "braked",
-          "description": "The loop brake, the adapter's or the core's, paused the conversation\nuntil a human message or a new external result (1.2, #1636).",
+          "description": "The loop brake paused the conversation until a human message or a new\nexternal result (1.2, #1636).",
           "type": "string"
         }
       ]

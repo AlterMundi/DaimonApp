@@ -148,12 +148,12 @@ pub fn all_cases() -> Vec<Case> {
             run: goal_continues,
         },
         Case {
-            name: "goal_brakes_on_repetition_and_stays_open",
+            name: "goal_pauses_on_repetition_and_stays_open",
             needs: native_goal,
             run: goal_brakes,
         },
         Case {
-            name: "goal_first_empty_continuation_is_not_a_repetition",
+            name: "goal_pauses_on_empty_continuations",
             needs: native_goal,
             run: goal_empty,
         },
@@ -996,9 +996,9 @@ fn goal_idle(a: &AdapterSpec, p: &str, c: &Capabilities) -> Outcome {
     Ok(())
 }
 
-/// The same answer twice without progress: the adapter's brake stops asking
-/// for this revision and says why; the goal stays as it was, not complete,
-/// and goes on after a human message.
+/// The same answer each time with no tool run is idle like any other: the
+/// goal is paused after five, stays as it was, not complete, and goes on after
+/// a human message.
 fn goal_brakes(a: &AdapterSpec, p: &str, c: &Capabilities) -> Outcome {
     let mut x = ctx(a, p, c)?;
     let id = x.say(
@@ -1028,10 +1028,7 @@ fn goal_brakes(a: &AdapterSpec, p: &str, c: &Capabilities) -> Outcome {
             .is_some_and(|b| b.revision == goal.revision),
         "the brake is not on the current revision"
     );
-    ensure!(
-        n == 2,
-        "{n} continuations before the brake (expected two equal answers)"
-    );
+    ensure!(n == 5, "{n} continuations before the pause (expected five)");
     ensure!(
         continuation_turns(&o, "c1") == n,
         "continued after the brake"
@@ -1048,8 +1045,7 @@ fn goal_brakes(a: &AdapterSpec, p: &str, c: &Capabilities) -> Outcome {
     Ok(())
 }
 
-/// A first continuation that says nothing repeats no answer: the brake on
-/// repetition needs the second one (#1636).
+/// Continuations that say nothing and run no tool are idle too (#1636).
 fn goal_empty(a: &AdapterSpec, p: &str, c: &Capabilities) -> Outcome {
     let mut x = ctx(a, p, c)?;
     let id = x.say("c1", "Hello")?;
@@ -1071,10 +1067,7 @@ fn goal_empty(a: &AdapterSpec, p: &str, c: &Capabilities) -> Outcome {
         o.goals.iter().any(|g| g.braked.is_some())
     })?;
     let n = continuation_turns(&x.obs(), "c1");
-    ensure!(
-        n == 2,
-        "{n} continuations before the brake (expected two empty answers)"
-    );
+    ensure!(n == 5, "{n} continuations before the pause (expected five)");
     Ok(())
 }
 

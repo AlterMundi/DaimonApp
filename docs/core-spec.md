@@ -261,7 +261,7 @@ supersede the first reading below. In summary:
 | G27 Integrator stream | **rebuild** as a consumer of the core event outbox; drop the table |
 | G28 Team board | **drop** |
 | G29 Merge | **drop** |
-| G30 Repetition guard in Gateway | **drop** from Gateway; repetition is braked in the adapter, the bound on automatic turns in the core (A.3, #1636) |
+| G30 Repetition guard in Gateway | **drop** from Gateway; the core bounds the turns that do no work and the automatic ones (A.3, #1636) |
 | G31 Failure supervision (failure storms, circuits, silence) | **rebuild** as an alert producer module fed by Result events |
 | G32 Artifacts and publications | **keep** as a module; audience becomes a per-audience projection |
 | G33 Instance lease (one writer per store) | **rebuild** as one writer per native session plus Hold |
@@ -732,7 +732,7 @@ background that ends is a new result, as a consultation's return is: the text
 the session writes when it is woken (`late_text`) starts both counts again and
 lifts a pause of these two, so the goal goes on with no human. It leaves the
 backstops as they are. Codex is not woken by such work and says nothing: there
-the pause stays, with its notice. The rest are backstops:
+the pause stays, with its notice; so it does where a woken session writes no text. The rest are backstops:
 `human_goal_limit` (500) continuations of a goal a human set, who leaves it
 working on purpose, and `automatic_limit` (50) continuations of goals the
 session set itself, or rounds of consultations. At any of them the
@@ -843,9 +843,7 @@ ran. It waits as a late text does. A late text answers nothing and starts no
 turn. While the conversation is stopped or paused by the brake it waits for the
 human, checked again when a surface takes it to send; a handover does not let it
 out, and is not at rest until it was published. With no outside input, `automatic_limit` of them pause the conversation. The adapter keeps them in its journal and sends
-them again at each open. The adapter,
-which sees the answers, may brake earlier on repetition with no tool run
-(`continuation_braked`): it is the same pause, lifted the same way.
+them again at each open.
 *Words before work* (#1687): after a human message the first thing the human
 sees is what was understood and what will be done, in every model and harness.
 A message the harness completes while its turn runs (`message {turn, number,

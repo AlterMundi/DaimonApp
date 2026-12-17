@@ -211,12 +211,6 @@ struct NativeRecord {
     tool_steps: bool,
     #[serde(default)]
     finish_after: Option<u32>,
-    #[serde(default)]
-    last_answer: Option<String>,
-    #[serde(default)]
-    repeats: u32,
-    #[serde(default)]
-    braked: Option<u64>,
 }
 
 struct Current {
@@ -569,20 +563,12 @@ impl Fixture {
         });
     }
 
-    /// New input lifts the brake (#1636).
-    fn new_input(&mut self) {
-        self.record.repeats = 0;
-        self.record.last_answer = None;
-        self.record.braked = None;
-    }
-
     fn prepare(&mut self, turn: TurnId, inputs: Vec<TurnInput>) {
         let text: String = inputs
             .iter()
             .map(|i| i.text.as_str())
             .collect::<Vec<_>>()
             .join("\n");
-        self.new_input();
         let directives = parse(&text);
         if directives.repeat_continuations {
             self.record.repeat = true;
@@ -854,9 +840,6 @@ impl Fixture {
         if c.directives.steer_drop {
             return; // the harness loses it: no record, no acknowledgement
         }
-        self.record.repeats = 0;
-        self.record.last_answer = None;
-        self.record.braked = None;
         let silent = c.directives.steer_silent || c.directives.steer_ack_late;
         if c.directives.steer_ack_late {
             c.late_acks.push(input.attempt.clone());
@@ -1075,16 +1058,6 @@ impl Fixture {
         let ran_tool = continuation && self.record.tool_steps;
         if continuation {
             self.record.continuations += 1;
-            let answer: String = parts.iter().map(|p| p.text.as_str()).collect();
-            if ran_tool {
-                self.record.repeats = 0;
-                self.record.last_answer = None;
-            } else if self.record.last_answer.as_ref() == Some(&answer) {
-                self.record.repeats += 1;
-            } else {
-                self.record.repeats = 0;
-                self.record.last_answer = Some(answer);
-            }
             if self
                 .record
                 .finish_after
@@ -1137,20 +1110,6 @@ impl Fixture {
             return;
         }
         let revision = self.goal.revision;
-        if self.record.braked == Some(revision) {
-            return;
-        }
-        if self.record.repeats >= 1 {
-            // The adapter's brake on repetition (B4, M3-1): it stops asking
-            // for this revision and says why; the goal is not completed.
-            self.record.braked = Some(revision);
-            self.persist();
-            Self::emit(&AdapterEvent::ContinuationBraked {
-                goal_revision: revision,
-                reason: "two continuations in a row gave the same answer".to_string(),
-            });
-            return;
-        }
         self.timers.push((
             Instant::now() + Duration::from_millis(delay.unwrap_or(20)),
             Timer::Hook(revision),
