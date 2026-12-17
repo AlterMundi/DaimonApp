@@ -879,7 +879,7 @@ jobs:
   # the path filter selects.
   core:
     runs-on: ubuntu-latest
-    timeout-minutes: 50
+    timeout-minutes: 40
     env:
       CARGO_INCREMENTAL: "0"
       # Journeys share a four-CPU runner; waits return as soon as their
@@ -940,20 +940,6 @@ jobs:
           python3 -B tests/core_routes/claude_checks.py target/debug claude-agent-sdk
           python3 -B tests/core_routes/conformance.py target/debug claude-agent-sdk
           python3 -B tests/core_routes/journeys.py target/debug claude-agent-sdk codex
-      - name: M3 journeys, J4 Claude and Codex both ways, J8-J15 per route (M3 gate)
-        run: python3 -B tests/core_routes/journeys.py target/debug
-      - name: The same M3 journeys with the engine flag set to the new engine on every entry point (M4 gate; J6, J8-J15 per route, console writer evidence)
-        env:
-          CORE_JOURNEY_ENGINE: new
-        run: python3 -B tests/core_routes/journeys.py target/debug
-      - name: Kit exclusivity and journal failure checks (M3 review M3-4)
-        run: python3 -B tests/core_routes/kit_checks.py target/debug
-      - name: M3 soak evaluator offline checks (evidence must belong to the affected original)
-        run: cd tests/core_routes && python3 -B soak_evaluator_test.py
-      - name: M3 soak evaluator negative control (disarmed faults must not count as contained)
-        run: python3 -B tests/core_routes/soak.py target/debug --negative-control --report m3-soak-negative-control.json
-      - name: M3 parity soak on every route, smoke (M3 gate)
-        run: python3 -B tests/core_routes/soak.py target/debug --smoke --report m3-soak-smoke.json
       - name: Size budgets (A.5, informative)
         run: |
           python3 -B scripts/test_size_budget.py
@@ -967,6 +953,62 @@ jobs:
             ~/.cargo/git
             target
           key: ${{ steps.rust-cache.outputs.cache-primary-key }}
+
+  # The long checks of the production adapter routes, side by side: in one job
+  # they outgrew its time limit. They build from the cache that `core` saves.
+  core-routes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [journeys-old, journeys-new, kit, soak]
+    env:
+      CARGO_INCREMENTAL: "0"
+      # Journeys share a four-CPU runner; waits return as soon as their
+      # condition holds, so this only lengthens a real failure.
+      CORE_JOURNEY_WAIT_SCALE: "4"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: dtolnay/rust-toolchain@7e38f4b43b4db5c8dd498af069a4f6196df1d067
+        with:
+          toolchain: 1.95.0
+          components: rustfmt, clippy
+      - name: Restore core Rust build cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-${{ runner.arch }}-core-rust195-v1-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml') }}-${{ hashFiles('crates/**/*.rs', 'adapters/reference/**/*.rs', 'adapters/kit/**/*.rs', 'adapters/*-contract/**/*.rs', 'modules/**/*.rs', 'tests/adapter_conformance/**/*.rs') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-core-rust195-v1-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml') }}-
+      - name: Build the adapters, the test entry, the suite, the engine flag and the bridge
+        run: cargo build --locked -p daimon-adapter-reference -p daimon-entry -p daimon-test-entry -p daimon-conformance -p daimon-adapter-claude -p daimon-adapter-codex -p daimon-adapter-acp -p daimon-engine-flag -p daimon-continuity-bridge
+      - name: tmux for the Claude console route's fixture
+        run: command -v tmux || (sudo apt-get update && sudo apt-get install -y tmux)
+      - name: M3 journeys, J4 Claude and Codex both ways, J8-J15 per route (M3 gate)
+        if: matrix.part == 'journeys-old'
+        run: python3 -B tests/core_routes/journeys.py target/debug
+      - name: The same M3 journeys with the engine flag set to the new engine on every entry point (M4 gate; J6, J8-J15 per route, console writer evidence)
+        if: matrix.part == 'journeys-new'
+        env:
+          CORE_JOURNEY_ENGINE: new
+        run: python3 -B tests/core_routes/journeys.py target/debug
+      - name: Kit exclusivity and journal failure checks (M3 review M3-4)
+        if: matrix.part == 'kit'
+        run: python3 -B tests/core_routes/kit_checks.py target/debug
+      - name: M3 soak evaluator offline checks (evidence must belong to the affected original)
+        if: matrix.part == 'soak'
+        run: cd tests/core_routes && python3 -B soak_evaluator_test.py
+      - name: M3 soak evaluator negative control (disarmed faults must not count as contained)
+        if: matrix.part == 'soak'
+        run: python3 -B tests/core_routes/soak.py target/debug --negative-control --report m3-soak-negative-control.json
+      - name: M3 parity soak on every route, smoke (M3 gate)
+        if: matrix.part == 'soak'
+        run: python3 -B tests/core_routes/soak.py target/debug --smoke --report m3-soak-smoke.json
+
   core-dependencies:
     runs-on: ubuntu-latest
     timeout-minutes: 10
