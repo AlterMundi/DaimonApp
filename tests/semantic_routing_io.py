@@ -56,6 +56,7 @@ class Semantic(Routing):
             elif ident=='forged':
                 assert value['success'] is False
                 assert self.row('SELECT count(*) FROM interaction_instructions')==self.before_forged
+                self.forged_refused=True
                 if not self.delay_selection:
                     self.call('dispatch','dispatch',self.selection())
             elif ident=='dispatch':
@@ -207,7 +208,7 @@ def delayed_original(binary):
     try:
         j.prepare()
         original=j.admit('NATURAL-ROUTE Use requirement 10 for Alpha and Beta.',topic=1)
-        j.wait(lambda:len(j.outputs)==3)
+        j.wait(lambda:hasattr(j,'forged_refused'))  # its count is taken before another input arrives
         correction=j.admit('#Alpha Change the requirement to 17.',topic=1)
         j.wait(lambda:len(j.instructions(7))==1 and j.instructions(7)[0][1]=='accepted')
         j.call('dispatch','dispatch',j.selection())

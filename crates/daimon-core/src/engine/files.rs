@@ -18,8 +18,8 @@ use crate::error::CoreError;
 use crate::files::{MAX_FILE_BYTES, Root, digest, read, root};
 use crate::ids::{ConversationId, OriginalId, TurnId};
 use crate::model::{
-    Attempt, AttemptState, Audience, Delivery, DeliveryKind, DeliveryState, Original, Phase,
-    ResultPart, ReturnAddress, SessionState, Surface, Turn, TurnFile, TurnResult, TurnState,
+    Attempt, Audience, Delivery, DeliveryKind, DeliveryState, Original, Phase, ResultPart,
+    ReturnAddress, SessionState, Surface, Turn, TurnFile, TurnResult, TurnState,
 };
 
 /// The most files one turn sends, as the old engine, and their size together.
@@ -323,48 +323,40 @@ impl Core {
         taken.filter_map(|(f, refused)| refused.is_none().then_some(f))
     }
 
-    /// Whether this attempt can still bring its message an answer: nobody said
-    /// yet what became of it, its turn has one, and the message has none. Nobody
-    /// has to settle that, so the files of a turn wait for it until the session's
-    /// next turn, or its end. Once that is past it stays past.
-    pub(crate) fn may_answer(&self, a: &Attempt) -> bool {
-        let turn = self.state.turns.get(&a.turn);
-        let Some((turn, o)) = turn.zip(self.state.originals.get(&a.original)) else {
-            return false;
-        };
-        let newer = |t: &Turn| t.session == turn.session && t.started_at > turn.started_at;
-        let replaced = || {
-            let session = self.state.sessions.get(&turn.session);
-            session.is_none_or(|s| s.state == SessionState::Archived)
-        };
-        matches!(
-            a.state,
-            AttemptState::ExposedUnconfirmed | AttemptState::Unknown
-        ) && !matches!(o.phase, Phase::Answered | Phase::Resolved { .. })
-            && (turn.is_live() || completed(turn))
-            && (Self::taken(turn).next().is_none()
-                || !replaced() && !self.state.turns.values().any(newer))
+    /// The one attempt that can still say what became of its message: the last,
+    /// while the message waits for that. Sending a message again retires every
+    /// earlier attempt for good: a late word of one is evidence, no more.
+    pub(crate) fn current(&self, a: &Attempt) -> bool {
+        let original = self.state.originals.get(&a.original);
+        original.is_some_and(|o| {
+            let waits = matches!(o.phase, Phase::Submitting | Phase::Uncertain { .. });
+            waits && o.attempts.last() == Some(&a.id)
+        })
     }
 
-    /// The messages that no attempt can answer any more, the last one because
-    /// the files of its turn go in this commit: each is told, and stays without
-    /// an answer.
+    /// Nobody has to settle a late answer, so the files of a turn wait for one
+    /// until the session's next turn, or its end.
+    fn expired(&self, turn: &Turn) -> bool {
+        let newer = |t: &Turn| t.session == turn.session && t.started_at > turn.started_at;
+        let session = self.state.sessions.get(&turn.session);
+        Self::taken(turn).next().is_some()
+            && (session.is_none_or(|s| s.state == SessionState::Archived)
+                || self.state.turns.values().any(newer))
+    }
+
+    /// The messages whose only answer goes with the files of its turn, in this
+    /// commit: each is told, and stays without an answer.
     fn close_late(&mut self) {
-        let attempts = |o: &Original| -> Vec<&Attempt> {
-            let all = o.attempts.iter();
-            all.filter_map(|a| self.state.attempts.get(a)).collect()
-        };
         let over = |o: &Original| {
-            let attempts = attempts(o);
-            let turn = self.state.turns.get(&attempts.last()?.turn)?;
-            let over = completed(turn) && !attempts.iter().any(|a| self.may_answer(a));
-            over.then(|| (o.clone(), turn.clone()))
+            let last = self.state.attempts.get(o.attempts.last()?)?;
+            let turn = self.state.turns.get(&last.turn)?;
+            let over = matches!(o.phase, Phase::Uncertain { .. }) && self.expired(turn);
+            over.then(|| (o.clone(), turn.id.clone()))
         };
-        let uncertain = self.state.originals.values();
-        let uncertain = uncertain.filter(|o| matches!(o.phase, Phase::Uncertain { .. }));
-        let over: Vec<(Original, Turn)> = uncertain.filter_map(over).collect();
+        let originals = self.state.originals.values();
+        let over: Vec<(Original, TurnId)> = originals.filter_map(over).collect();
         for (o, turn) in over {
-            self.force_phase(&o.id, Phase::Unanswered { turn: turn.id });
+            self.force_phase(&o.id, Phase::Unanswered { turn });
             self.release_obligation(&o.id);
             let text = "[It was never confirmed that this message was part of the work it was sent \
                         into, and the files of that work are not kept any more. The message stays \
@@ -415,7 +407,8 @@ impl Core {
         };
         let brings = |a: &Attempt| {
             let turn = self.state.turns.get(&a.turn);
-            turn.is_some_and(|t| Self::taken(t).any(|f| f.digest == digest)) && self.may_answer(a)
+            turn.is_some_and(|t| Self::taken(t).any(|f| f.digest == digest) && !self.expired(t))
+                && self.current(a)
         };
         self.state.deliveries.values().any(open) || self.state.attempts.values().any(brings)
     }
@@ -444,16 +437,6 @@ impl Core {
     pub(crate) fn sendable(&self, d: &Delivery) -> bool {
         d.file.as_ref().is_none_or(|f| self.kept(&f.digest))
     }
-}
-
-pub(crate) fn completed(turn: &Turn) -> bool {
-    matches!(
-        turn.state,
-        TurnState::Finished {
-            result: TurnResult::Completed { .. },
-            ..
-        }
-    )
 }
 
 fn megabytes(bytes: u64) -> String {
