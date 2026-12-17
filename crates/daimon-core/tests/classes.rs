@@ -524,6 +524,7 @@ fn f14_answer_from_the_originals() {
                     }),
                 },
             ],
+            files: Vec::new(),
         },
     );
     let (t2, inputs) = s.start(&sid);
@@ -550,6 +551,7 @@ fn f14_answer_from_the_originals() {
                     }),
                 },
             ],
+            files: Vec::new(),
         },
     );
     let o = s.obs();

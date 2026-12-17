@@ -61,6 +61,7 @@ fn result(kind: u8) -> TurnResult {
                 text: "ok".into(),
                 audience: None,
             }],
+            files: Vec::new(),
         },
         2 => TurnResult::RefusedBeforeWork {
             reason: RefusalReason::Busy,

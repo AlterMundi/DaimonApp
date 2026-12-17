@@ -184,7 +184,7 @@ impl Core {
             } else {
                 DeliveryKind::Answer
             };
-            self.deliver_parts(
+            let published = self.deliver_parts(
                 Some(&turn.id),
                 &covers,
                 &address,
@@ -192,6 +192,9 @@ impl Core {
                 kind,
                 &written(&audience),
             );
+            for oid in covers.iter().filter(|_| published) {
+                self.publication_receipt(oid);
+            }
         }
         for ((_, _, audience, _), (address, covers)) in notices {
             let wrote = !written(&audience).is_empty();

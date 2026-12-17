@@ -20,6 +20,7 @@ core (`crates/daimon-core`) for the conversations the engine flag names
 | Telegram and DaimonApp reach the same owner | The old engine stays the only Telegram poller and DaimonApp backend; every one of its entry points already resolves the owner from the flag (M4) and journals the conversation's items for `new` |
 | Ingress held while the entry is down, recovered there | The flag's ingress journal: claim, apply once under the transport's key, ack; reserved-and-unapplied items are applied again on start. A pass whose reserved items cannot be read is aborted before any fresh claim (and no ledger work runs), so a reserved Stop is never overtaken; an item the host did not answer stays pending (review r4) |
 | Reply to the surface it came from | The core's return address; Telegram replies go through the M5 loopback relay (`scripts/m5/telegram_relay.py`, token in a file, only this chat and thread). A long answer is written by the core as ordered, Unicode-safe parts within Telegram's 4,096 UTF-16-unit limit (`daimon_core::segment`), each a delivery with the answer's destination and coverage and its own receipt, before anything is posted; the covered original settles only once every part is published, and a part is never reposted after a restart or an ambiguous answer (review r4) |
+| Files a turn made (#1555) | Deliveries of the core after the text (A.3, *Files*): a PNG or JPEG up to 10 MB as `sendPhoto`, anything else, or a picture Telegram refuses with a 400, as `sendDocument`, through the same relay, which lets an upload only into its own chat and thread. A lost answer leaves the file `uncertain`: told, never sent again by itself. Journey `tests/core_journeys/j_files.py` |
 | Requests across engines | The obligation ledger (ADR 0008, r8-r12) in both directions (below) |
 | The harness | The Claude contract adapter (`adapters/claude-contract`, `sdk` profile), now also taking `--option effort=...` |
 | First-turn context | The core's continuity seed (`select_harness(.., seed)`): given to the first native session only. A start that finds the conversation created but with no harness (the process died between the two commits) binds it then, with the seed; a bound session is never selected or seeded again (review r4) |
@@ -273,9 +274,21 @@ turn. The 3D and image tools (#1555) are a server of the list:
           "--home", "/home/daimon", "--model", "muse-wonder-1.0-contributor", "--workspace", "."]}
 ```
 
-Muse starts its servers in the conversation's workspace, which `.` names. The
-files these tools make stay there: the contract has no way yet to deliver what
-a turn produced.
+Muse starts its servers in the conversation's workspace, which `.` names. Each
+package these tools save is written down in `.muse-3d-jobs.jsonl` there, by
+its job. A package goes out with the outcome of the turn whose
+`generate_3d_model` or `check_3d_job` gave it, as the result of the tool names
+the job: the model, its preview, the concept image and its companions (#1555).
+The job's receipt, which the old engine sends as a file too, stays in the
+ledger. Every other package that is new there is told once with its place in the
+workspace and not sent: of a turn that did not complete, of Muse's own turn, of
+a tool that ended after its turn, or saved while the adapter was down.
+`check_3d_job` sends it to who asks. The jobs already sent or told are kept in
+the state directory (`muse-jobs-*.json`, 1000 beside those the ledger still
+has); without that file, what the ledger has when the session opens is known. A
+crash just after a notice can repeat it.
+Any other adapter declares a file by giving
+the kit `Native::File {path, name, digest}` during the turn.
 The options of this profile: `attachments`, as for Antigravity (the images are
 also written to `telegram_images/` in the workspace, for the tools that take a
 path); `lean-resume-tokens` (1024 to 4000000), the old engine's

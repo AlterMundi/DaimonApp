@@ -1,0 +1,122 @@
+//! The files a turn made (#1555): a backend names them ([`crate::Native::File`])
+//! and they go out with the outcome. Each is copied at once to the directory
+//! the core gave for this session, so it is still there, unchanged, when the
+//! core takes the outcome, also after the core was away.
+
+use std::ffi::OsStr;
+use std::path::Path;
+
+use daimon_core::files::{MAX_FILE_BYTES, Root, digest, read};
+use daimon_core::model::TurnFile;
+
+/// What is told of a file that no turn can send.
+#[must_use]
+pub fn ready(name: &str, path: &Path) -> String {
+    format!("[{name} is ready in the workspace: {}]", path.display())
+}
+
+fn media_type(name: &str) -> &'static str {
+    let end = name.rsplit_once('.').map_or("", |(_, end)| end);
+    match end.to_ascii_lowercase().as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "svg" => "image/svg+xml",
+        "mp3" => "audio/mpeg",
+        "wav" => "audio/wav",
+        "ogg" => "audio/ogg",
+        "mp4" => "video/mp4",
+        "pdf" => "application/pdf",
+        "json" => "application/json",
+        "txt" | "md" => "text/plain",
+        "glb" => "model/gltf-binary",
+        "gltf" => "model/gltf+json",
+        "stl" => "model/stl",
+        "obj" => "model/obj",
+        _ => "application/octet-stream",
+    }
+}
+
+/// Declares the turn's file number `n`. One that cannot be read, or is not the
+/// content `expected`, is declared as it was named: the core refuses it and
+/// tells the person why.
+pub(crate) fn declare(
+    workspace: Option<&Root>,
+    outputs: Option<(&Root, &OsStr)>,
+    n: usize,
+    path: &Path,
+    name: &str,
+    expected: Option<String>,
+) -> TurnFile {
+    let mut f = TurnFile {
+        path: path.display().to_string(),
+        name: name.to_string(),
+        media_type: media_type(name).into(),
+        bytes: 0,
+        digest: expected.clone().unwrap_or_default(),
+        audience: None,
+    };
+    let Some((file, bytes)) = workspace.and_then(|w| w.open(path).ok()) else {
+        return f;
+    };
+    f.bytes = bytes;
+    if bytes > MAX_FILE_BYTES {
+        return f;
+    }
+    let Ok(body) = read(file, MAX_FILE_BYTES) else {
+        return f;
+    };
+    let now = digest(&body);
+    if expected.is_some_and(|e| e != now) {
+        return f;
+    }
+    (f.bytes, f.digest) = (body.len() as u64, now);
+    // The first of a turn takes the place of those of the turn before: the core
+    // starts no turn before it has the last outcome.
+    if let Some((root, session)) = outputs {
+        match root.keep(session, n, &body) {
+            Ok(copy) => f.path = copy.display().to_string(),
+            Err(e) => eprintln!("no copy of {name} is kept: {e}"),
+        }
+    }
+    f
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn a_copy_is_never_kept_through_a_link() {
+        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let at = |name: &str| dir.path().join(name);
+        let ok = |r: std::io::Result<()>| r.unwrap_or_else(|e| panic!("{e}"));
+        let session = OsStr::new("s~1");
+        let root = Root::made(&at("outputs")).unwrap_or_else(|e| panic!("{e}"));
+        for n in [0, 1, 0] {
+            assert!(root.keep(session, n, b"mine").is_ok());
+        }
+        assert_eq!(
+            std::fs::read_dir(at("outputs/s~1"))
+                .map(Iterator::count)
+                .ok(),
+            Some(1)
+        );
+
+        ok(std::fs::create_dir_all(at("second/s~1")));
+        ok(std::fs::write(at("second/s~1/0"), "theirs"));
+        ok(std::fs::rename(at("outputs"), at("away")));
+        ok(symlink(at("second"), at("outputs")));
+        assert!(root.keep(session, 0, b"mine").is_err());
+        assert!(Root::made(&at("outputs")).is_err());
+        ok(std::fs::remove_file(at("outputs")));
+        ok(std::fs::rename(at("away"), at("outputs")));
+        ok(std::fs::remove_dir_all(at("outputs/s~1")));
+        ok(symlink(at("second/s~1"), at("outputs/s~1")));
+        assert!(root.keep(session, 0, b"mine").is_err());
+        let theirs = std::fs::read_to_string(at("second/s~1/0"));
+        assert_eq!(theirs.ok().as_deref(), Some("theirs"));
+    }
+}

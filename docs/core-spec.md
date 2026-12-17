@@ -653,7 +653,10 @@ hand an original to the harness, by `submit` or by `steer`, has a stable
 attempt id and ends in one of: *not sent* (proven), *incorporated*
 (acknowledged), or *unknown* (it may have run and nobody can say); until then
 it is *exposed, unconfirmed*. A late acknowledgement adds
-evidence to the same attempt and never opens a new one. *Turn*: one adapter
+evidence to the same attempt and never opens a new one. An original has one
+attempt that can still answer it, its last: sending it again retires every
+earlier one for good, and a late acknowledgement of those is kept on the attempt
+and changes nothing else. *Turn*: one adapter
 execution; at most one per session. A human original that arrives while a turn
 runs is offered through `steer` when declared, whatever its kind (text,
 quoted reply, voice transcript, file); only the turn's own outcome closes it
@@ -672,6 +675,29 @@ returned text, and only a limit is said to have more: the continuation handle
 is the same conversation. Stopped with no text, a consultation or a session
 request returns the status, and a human original stays open with a notice that
 says why. A notice about an original is for that original's audience only. Any bound added later must reach the receiver the same way.
+*Files* (1.9, #1555): a completed result may name the files it made for whoever
+asked, each `{path, name, media_type, bytes, digest, audience?}`. The core
+reads each before it commits the outcome, only below the conversation's
+workspace or the session's output directory, one name at a time and through no
+link, not even where those directories are, and only if it has the declared size
+and digest; it keeps the bytes in its
+own store, in the outcome's commit, so nothing that happens to the workspace
+later matters. What it took and refused of each declaration is written in that
+same commit and stands for every destination, also a late one. An `audience` limits a file as it limits a part; without one it
+is for the turn's one audience. Each destination gets a file once per turn and
+digest, as a delivery of its own after the text, whose identity is written in
+that same commit: a repeated or recovered outcome makes no second one. A file is
+at most 50 MB, a turn sends at most 10 files and 100 MB, and what is refused is
+told in one notice with the reason; a message that only had refused files for an
+answer is left unanswered, not answered. Another conversation or session gets the
+names only. A delivery nobody confirmed stays `uncertain`, is told once and is
+sent again only by a person's decision; the bytes go when the last delivery that
+needs them is published or dismissed and no steer may still be answered by that
+turn. That question ends with the session's next turn: the steer is told so in
+the same commit and left unanswered, and a later acknowledgement of it is
+evidence only. The bytes are not part of a handover. The core and the adapter
+hold the workspace and the output directory from when the session opens, and
+follow no link below them, nor one that takes their place later.
 *Delivery*: one per destination and per published part, with its own receipt;
 a partially published answer is a delivery state (that delivery stays uncertain), not a result, and it never
 stops the conversation from admitting originals or the human from stopping
@@ -837,7 +863,7 @@ or the adapter's configuration, never from the harness's ambient environment
 
 | Operation | Required | Meaning |
 |---|---|---|
-| `open(conversation, workspace, identity, seed?)` | yes | Create or resume the native session in that workspace; standing-identity readback (or attestation where no readback exists) is a precondition, once per session revision and not per turn; from 1.9 the configuration may carry the owner's `standing_identity` text, given to the harness while the adapter attests the name (#1605); a module (Matrix) is never a per-turn precondition, and only a body with no verified binding yet waits for its first check (F11); return `native_session` |
+| `open(conversation, workspace, identity, seed?)` | yes | Create or resume the native session in that workspace; `config.outputs` (1.9) is a directory of this session alone for copies of the files its turns made; standing-identity readback (or attestation where no readback exists) is a precondition, once per session revision and not per turn; from 1.9 the configuration may carry the owner's `standing_identity` text, given to the harness while the adapter attests the name (#1605); a module (Matrix) is never a per-turn precondition, and only a body with no verified binding yet waits for its first check (F11); return `native_session` |
 | `submit(turn, originals[])` | yes | Each original names its author and, from 1.8, its `place`: equal names mean the same destination and readers. Two-phase: adapter sends `prepare`, Gateway records exposure, replies `commit`; only then the prompt goes to the model |
 | `steer(attempt, original)` | if `steer` | Deliver into the running turn under a stable attempt id; answer `declined` (proven not sent; it stays queued), `incorporated`, or nothing (exposed, unconfirmed: never re-queued automatically, reconciled like `uncertain`) |
 | `interrupt(turn)` | yes, natively or by a proven equivalent | Stop that turn at the next safe boundary; never affects other sessions. An adapter without native interrupt proves another effective way to stop **that** turn (for example ending its worker and writing `interrupted`) in its conformance profile before it serves any conversation that promises C8 |
@@ -848,7 +874,8 @@ or the adapter's configuration, never from the harness's ambient environment
 **Events, adapter → Gateway:** `accepted(original)`, `progress(text|draft)`,
 `work(spend)`, `controller_call(op, args)`, `outcome(result)`,
 `late_text(id, turn?, text)` (1.6), `message(turn, number, text)` and
-`silent(turn)` (1.7, optional). `outcome` is the only terminal
+`silent(turn)` (1.7, optional). A
+completed `outcome` may carry `files` (1.9, *Files* above). `outcome` is the only terminal
 event; a missing outcome after exposure is `uncertain`. Quota is an `outcome` of
 kind `refused_before_work` or a `probe` field; the adapter never chooses another
 provider.

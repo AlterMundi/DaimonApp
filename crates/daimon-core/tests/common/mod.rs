@@ -329,6 +329,7 @@ impl Sim {
                         })
                         .into_iter()
                         .collect(),
+                    files: Vec::new(),
                 },
                 ran_tool: None,
                 stopped_early: Some(EarlyStop {
@@ -404,6 +405,7 @@ impl Sim {
                     text: text.into(),
                     audience: None,
                 }],
+                files: Vec::new(),
             },
         );
     }

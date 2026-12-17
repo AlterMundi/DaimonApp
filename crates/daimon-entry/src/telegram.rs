@@ -7,18 +7,26 @@
 //! A long answer arrives here already split: the core writes it as ordered
 //! parts within Telegram's 4,096-unit limit, each a delivery with its own
 //! receipt (`daimon_core::segment`), so this loop posts one part per write
-//! and never a text over the limit.
+//! and never a text over the limit. A file of an answer (#1555) is a delivery
+//! of its own after the text, with the same receipts; the core keeps its bytes.
 
+use std::io::Write as _;
 use std::time::{Duration, Instant};
 
 use daimon_core::host::HostHandle;
-use daimon_core::model::Surface;
+use daimon_core::model::{Delivery, Surface, TurnFile};
 use serde_json::{Value, json};
 
 use crate::http::{self, Sent};
 use crate::{Config, call};
 
-/// What one `sendMessage` tells about the write.
+const TEXT_WAIT: Duration = Duration::from_secs(10);
+/// How long an upload may take, through the relay and to Telegram.
+const FILE_WAIT: Duration = Duration::from_secs(150);
+/// The largest picture Telegram takes as a photo; a larger one is a document.
+const MAX_PHOTO: u64 = 10_000_000;
+
+/// What one write tells about itself.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Outcome {
     /// Telegram took it (its message id, when given).
@@ -78,30 +86,19 @@ pub(crate) fn run(handle: &HostHandle, config: &Config) {
                 }
                 None => return,
             }
-            let (chat, thread) = d
-                .destination
-                .conversation
-                .split_once(':')
-                .unwrap_or(("0", "0"));
-            let mut body = json!({
-                "chat_id": chat.parse::<i64>().unwrap_or(0),
-                "message_thread_id": thread.parse::<i64>().unwrap_or(0),
-                "text": d.text,
-            });
-            if let Some(m) = d
-                .destination
-                .message
-                .as_ref()
-                .and_then(|m| m.parse::<i64>().ok())
-            {
-                body["reply_parameters"] =
-                    json!({ "message_id": m, "allow_sending_without_reply": true });
-            }
-            let sent = http::post(
-                &format!("{}/sendMessage", config.telegram),
-                &body.to_string(),
-                Duration::from_secs(10),
-            );
+            let sent = if let Some(file) = &d.file {
+                send_file(handle, config, &d, file)
+            } else {
+                let mut body = address(&d);
+                body["text"] = json!(d.text);
+                post(
+                    config,
+                    "sendMessage",
+                    "application/json",
+                    body.to_string().as_bytes(),
+                    TEXT_WAIT,
+                )
+            };
             last = Some(Instant::now());
             if let Sent::Answered { status: 429, body } = &sent {
                 let v: Value = serde_json::from_str(body).unwrap_or(Value::Null);
@@ -129,6 +126,67 @@ pub(crate) fn run(handle: &HostHandle, config: &Config) {
         };
         seen = wake.wait(seen, timeout);
     }
+}
+
+fn post(config: &Config, method: &str, kind: &str, body: &[u8], wait: Duration) -> Sent {
+    http::post(&format!("{}/{method}", config.telegram), kind, body, wait)
+}
+
+/// Where a delivery goes, as the Bot API names it.
+fn address(d: &Delivery) -> Value {
+    let to = &d.destination;
+    let (chat, thread) = to.conversation.split_once(':').unwrap_or(("0", "0"));
+    let mut body = json!({
+        "chat_id": chat.parse::<i64>().unwrap_or(0),
+        "message_thread_id": thread.parse::<i64>().unwrap_or(0),
+    });
+    if let Some(m) = to.message.as_ref().and_then(|m| m.parse::<i64>().ok()) {
+        body["reply_parameters"] = json!({ "message_id": m, "allow_sending_without_reply": true });
+    }
+    body
+}
+
+/// A picture goes as a photo. Telegram refuses some (their shape, or what it
+/// cannot decode) with a 400, which proves nothing was published: that one
+/// goes as a document.
+fn send_file(handle: &HostHandle, config: &Config, d: &Delivery, file: &TurnFile) -> Sent {
+    let digest = file.digest.clone();
+    let Some(Ok(Some(bytes))) = call(handle, move |core, _| core.file(&digest)) else {
+        eprintln!("daimon-entry: the bytes of {} are not here", d.id.0);
+        return Sent::Unacknowledged;
+    };
+    let upload = |method: &str, field: &str| {
+        let (kind, body) = form(&address(d), field, file, &bytes);
+        post(config, method, &kind, &body, FILE_WAIT)
+    };
+    let photo = matches!(file.media_type.as_str(), "image/png" | "image/jpeg");
+    if photo && file.bytes <= MAX_PHOTO {
+        let sent = upload("sendPhoto", "photo");
+        if !matches!(sent, Sent::Answered { status: 400, .. }) {
+            return sent;
+        }
+    }
+    upload("sendDocument", "document")
+}
+
+/// The form of one upload and its content type. The boundary names the file's
+/// own digest, which the file cannot contain.
+fn form(address: &Value, field: &str, file: &TurnFile, bytes: &[u8]) -> (String, Vec<u8>) {
+    let boundary = format!("daimon-{}", file.digest.trim_start_matches("sha256:"));
+    let mut body = Vec::new();
+    for (name, value) in address.as_object().into_iter().flatten() {
+        let name = format!("Content-Disposition: form-data; name=\"{name}\"");
+        let _ = write!(body, "--{boundary}\r\n{name}\r\n\r\n{value}\r\n");
+    }
+    let name = format!("name=\"{field}\"; filename=\"{}\"", file.name);
+    let kind = format!("Content-Type: {}", file.media_type);
+    let _ = write!(
+        body,
+        "--{boundary}\r\nContent-Disposition: form-data; {name}\r\n{kind}\r\n\r\n"
+    );
+    body.extend_from_slice(bytes);
+    let _ = write!(body, "\r\n--{boundary}--\r\n");
+    (format!("multipart/form-data; boundary={boundary}"), body)
 }
 
 #[cfg(test)]

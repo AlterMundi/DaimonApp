@@ -3,6 +3,13 @@
     "AdapterConfig": {
       "description": "Everything the adapter needs to reach its own services, given explicitly\n(never taken from the harness's ambient environment; F16).",
       "properties": {
+        "outputs": {
+          "description": "A directory of this session alone where the adapter keeps a copy of the\nfiles its turns made until the core has them (1.9, #1555). Absent: it\nnames them where they are, in the workspace.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "placeholders": {
           "description": "Placeholders the adapter's helper processes need (for example a seat\nproxy placeholder).",
           "items": {
@@ -1867,6 +1874,52 @@
       "minimum": 0,
       "type": "integer"
     },
+    "TurnFile": {
+      "description": "A file a turn made (contract 1.9, #1555). The digest binds the content:\nthe core sends exactly these bytes or none.",
+      "properties": {
+        "audience": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Audience"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Only originals with this audience get it, as with a part. Absent: the\none audience of the turn."
+        },
+        "bytes": {
+          "description": "Size in bytes.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "digest": {
+          "description": "`sha256:` and the digest in lower-case hexadecimal.",
+          "type": "string"
+        },
+        "media_type": {
+          "description": "Media type.",
+          "type": "string"
+        },
+        "name": {
+          "description": "The name the person sees.",
+          "type": "string"
+        },
+        "path": {
+          "description": "Where the core reads it, absolute: inside the conversation's workspace\nor the output directory of `open`, and not through a link.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "path",
+        "name",
+        "media_type",
+        "bytes",
+        "digest"
+      ],
+      "type": "object"
+    },
     "TurnId": {
       "description": "One adapter execution.",
       "type": "string"
@@ -1925,6 +1978,13 @@
         {
           "description": "The harness finished.",
           "properties": {
+            "files": {
+              "description": "The files it made for whoever asked (contract 1.9).",
+              "items": {
+                "$ref": "#/$defs/TurnFile"
+              },
+              "type": "array"
+            },
             "parts": {
               "description": "The answer, in parts.",
               "items": {

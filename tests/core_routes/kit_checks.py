@@ -151,6 +151,17 @@ K58 No request gets the answer of another turn, whatever dies when and whoever
 K59 What the core sent to a worker that died before it read it never reached the
     harness: the next worker says which attempts may have, so the core serves the
     others instead of telling them as cut.
+K60 The 3D package a Muse turn saved goes out with its outcome, each file as it
+    was and once, though the workspace is gone or another process recovers the
+    turn (#1555).
+K61 A package that no outcome can carry is told, with its place: one of Muse's
+    own turn, or of a turn that was stopped. One of this turn goes out with it
+    while another's work runs. One that changed is declared with the content it
+    was to have, so the core refuses it.
+K67 A package goes to the turn whose tool gave its job, and to no other, whatever
+    becomes of the ledger and whoever asks next: two people's jobs at once, one
+    fetched in a later turn, a ledger emptied, replaced or put back. Any other is
+    told once with its place, also after a worker died.
 
 usage: kit_checks.py TARGET_DIR
 """
@@ -1165,7 +1176,7 @@ class Agy:
         self.root = pathlib.Path(tempfile.mkdtemp(prefix='kit-agy-'))
         self.state, self.ws = self.root / 'state', self.root / 'ws'
         self.ws.mkdir()
-        self.seen, self.w = [], None
+        self.seen, self.w, self.outputs = [], None, None
 
     def __enter__(self):
         return self
@@ -1180,7 +1191,10 @@ class Agy:
             self.w.close()
         with open(self.root / 'stderr', 'a') as err:
             self.w = Worker(self.route, str(self.state), 'h', self.extra if extra is None else extra, err)
-        self.w.send({**open_req(str(self.ws), native), 'recovering': list(recovering)})
+        asked = {**open_req(str(self.ws), native), 'recovering': list(recovering)}
+        if self.outputs:
+            asked['config']['outputs'] = str(self.outputs)
+        self.w.send(asked)
         for request in then:
             self.w.send(request)
         got = []
@@ -2565,6 +2579,242 @@ def k55():
         shutil.rmtree(root, ignore_errors=True)
 
 
+def package(job):
+    """What the person gets of a job: name, type and content."""
+    return [(f'muse-3d-{job}.glb', 'model/gltf-binary', f'model.glb of {job}'),
+            (f'muse-3d-{job}-preview.png', 'image/png', f'preview.png of {job}'),
+            (f'muse-3d-{job}-concept.png', 'image/png', f'concept.png of {job}'),
+            (f'muse-3d-{job}-texture-skin.bin', 'application/octet-stream', f'skin.bin of {job}')]
+
+
+def k60():
+    with Muse() as a:
+        a.outputs = a.root / 'outputs' / 's~1'
+        native = a.open()['native_session']
+
+        def made(result):
+            files = result.get('files', [])
+            for f in files:
+                body = pathlib.Path(f['path'])
+                assert body.parent == a.outputs and stat.S_IMODE(body.stat().st_mode) == 0o600, f
+                assert f['digest'] == 'sha256:' + hashlib.sha256(body.read_bytes()).hexdigest(), f
+                assert f['bytes'] == body.stat().st_size, f
+            return [(f['name'], f['media_type'], pathlib.Path(f['path']).read_text()) for f in files]
+
+        got = a.run('t1', 'A chair [fixture:model=j1]')
+        shutil.rmtree(a.ws / 'generated_models')
+        assert answer(got) and made(got) == package('j1'), got
+        assert stat.S_IMODE(a.outputs.stat().st_mode) == 0o700
+        assert made(a.run('t2', 'Nothing more')) == [], 'sent again by the next turn'
+        got = a.open(native, recovering=['t1'])['recovered'][0]['outcome']
+        assert [f['name'] for f in got['files']] == [n for n, _, _ in package('j1')], got
+        assert made(a.run('t3', 'And now?')) == [], 'sent again after a restart'
+        assert made(a.run('t4', 'A table [fixture:model=j2]')) == package('j2')
+        assert a.late() == [], a.late()
+
+
+def k61():
+    def told(job, turn, a):
+        files = ['model.glb', 'preview.png', 'concept.png', 'skin.bin']
+        return [(turn, f'[{name} is ready in the workspace: {a.ws}/generated_models/{job}/{file}]')
+                for (name, _, _), file in zip(package(job), files)]
+
+    with Muse() as a:
+        a.open()
+        a.run('t1', 'A chair [fixture:background=200,wake_model=own,wake_text=Done]')
+        a.watch(1)
+        assert sorted(a.late()) == sorted([*told('own', 't1', a), ('t1', 'Done')]), a.late()
+        a.seen.clear()
+        a.submit('t2', 'A table [fixture:hold,model=stopped]')
+        time.sleep(0.6)
+        a.w.send({'op': 'interrupt', 'turn': 't2'})
+        assert a.outcome('t2')['result'] == 'interrupted', a.seen
+        a.watch(0.5)
+        assert a.late() == told('stopped', 't2', a), a.late()
+        a.seen.clear()
+        a.run('t3', 'Mine [fixture:background=600000]')
+        got = a.run('t4', 'Other request [fixture:model=whose]', author='human:2')
+        assert len(got['files']) == 4 and not [t for t in a.late() if 'is ready' in t[1]], (got, a.late())
+
+    with Muse() as a:
+        a.outputs = a.root / 'outputs' / 's~1'
+        a.open()
+        a.submit('t1', 'A chair [fixture:slow=1500,model=j1]')
+        model = a.ws / 'generated_models' / 'j1' / 'model.glb'
+        end = time.time() + 10
+        while not (a.ws / '.muse-3d-jobs.jsonl').exists() and time.time() < end:
+            time.sleep(0.02)
+        model.write_text('something else')
+        got = a.outcome('t1')['files']
+        was = 'sha256:' + hashlib.sha256(b'model.glb of j1').hexdigest()
+        assert (got[0]['path'], got[0]['digest']) == (str(model), was) and len(got) == 4, got
+
+
+def k67():
+    with Muse() as a:
+        a.open()
+        ledger = a.ws / '.muse-3d-jobs.jsonl'
+
+        def told(job):
+            return sum(f'/generated_models/{job}/' in t and 'is ready' in t for _, t in a.late())
+
+        a.submit('t1', 'A chair [fixture:slow=1500,model=chair]')
+        end = time.time() + 10
+        while not ledger.exists() and time.time() < end:
+            time.sleep(0.02)
+        time.sleep(0.2)  # its lines are whole
+        ledger.chmod(0)
+        assert 'files' not in a.outcome('t1')
+        ledger.chmod(0o600)
+        got = a.run('t2', 'Good morning', author='human:2')
+        assert 'files' not in got and told('chair') == 4, (got, a.late())
+
+        idle = ledger.read_text().replace('chair', 'idle')
+        with ledger.open('a') as f:
+            f.write(idle)
+        got = a.run('t3', 'Good evening', author='human:2')
+        assert 'files' not in got and told('idle') == 4, (got, a.late())
+
+        with ledger.open('a') as f:
+            f.write('{"schema": "other"}\n' * 120_000)  # over 2 MiB
+            f.write(idle.replace('idle', 'last'))
+        got = a.run('t4', 'A table [fixture:model=table]', author='human:2')
+        assert [f['name'] for f in got['files']] == [n for n, _, _ in package('table')], got
+        assert told('last') == 4 and len(a.late()) == 12, a.late()
+
+    for job, emptied in (('table', ''), ('a-longer-name', ''), ('table', 'x\n' * 1000)):
+        with Muse() as a:  # emptied between two turns, then as long as it was, or longer
+            a.open()
+            assert len(a.run('t1', 'A chair [fixture:model=chair]')['files']) == 4
+            (a.ws / '.muse-3d-jobs.jsonl').write_text(emptied)
+            got = a.run('t2', f'And this [fixture:model={job}]', author='human:2')
+            assert [f['name'] for f in got.get('files', [])] == [n for n, _, _ in package(job)] and not a.late(), (got, a.late())
+
+    with Muse() as a:  # its length is not known when the session opens
+        (a.ws / '.muse-3d-jobs.jsonl').symlink_to(a.root / 'nowhere')
+        a.open()
+        (a.ws / '.muse-3d-jobs.jsonl').unlink()
+        got = a.run('t1', 'A chair [fixture:model=chair]')
+        assert len(got.get('files', [])) == 4 and not a.late(), (got, a.late())
+
+    with Muse() as a:  # emptied while a turn runs: it is told, for nobody
+        a.open()
+        ledger = a.ws / '.muse-3d-jobs.jsonl'
+        assert len(a.run('t1', 'A chair [fixture:model=chair]')['files']) == 4
+        was = ledger.read_text()
+        a.submit('t2', 'Wait [fixture:slow=1500]')
+        time.sleep(0.5)
+        ledger.write_text(was.replace('chair', 'table'))
+        got = a.outcome('t2')
+        assert 'files' not in got and sum('/table/' in t for _, t in a.late()) == 4, (got, a.late())
+
+    def told(a):
+        texts = {e['id']: e['text'] for e in a.seen if e['event'] == 'late_text'}  # sent again until it is settled
+        jobs = [re.search('/generated_models/([^/]+)/', t) for t in texts.values()]
+        return sorted(m[1] for m in jobs if m)
+
+    def write(a, job, ledger):  # by nobody's turn
+        of = json.dumps({'schema': 'daimon-gateway.muse-3d-job/v1', 'jobId': job,
+                         'saved': {'primary': {'path': f'{a.ws}/generated_models/{job}/model.glb'}}})
+        with ledger.open('a') as f:
+            f.write(of + '\n')
+
+    # Another ledger comes in its place while a turn runs: nothing is of that
+    # turn, also where there was none when it began.
+    for case, back in (('one', os.rename), ('none', os.rename), ('none', shutil.copyfile)):
+        with Muse() as a:
+            a.open()
+            ledger, kept = a.ws / '.muse-3d-jobs.jsonl', a.ws / 'kept'
+            for tid, job in (('t1', 'chair'), ('t2', 'shelf')):
+                assert len(a.run(tid, f'Make it [fixture:model={job}]')['files']) == 4
+            ledger.rename(kept)
+            write(a, 'lost', kept)
+            a.run('t3', 'Good morning')
+            if case == 'one':
+                write(a, 'table', ledger)
+            a.submit('t4', 'Hello [fixture:slow=1500]', author='human:2')
+            time.sleep(0.5)
+            back(kept, ledger)
+            got = a.outcome('t4')
+            assert 'files' not in got and told(a) == ['lost'], (case, got, a.late())
+            got = a.run('t5', 'And this [fixture:model=lamp]', author='human:2')
+            assert len(got['files']) == 4 and told(a) == ['lost'], (case, got, a.late())
+
+    with Muse() as a:  # what a new ledger had before the prompt is told, once
+        a.open()
+        ledger = a.ws / '.muse-3d-jobs.jsonl'
+        assert len(a.run('t1', 'A chair [fixture:model=chair]')['files']) == 4
+        ledger.rename(a.ws / 'old')
+        write(a, 'shelf', ledger)
+        got = a.run('t2', 'A table [fixture:model=table]', author='human:2')
+        assert [f['name'] for f in got['files']] == [n for n, _, _ in package('table')], got
+        a.run('t3', 'Good evening')
+        assert told(a) == ['shelf'], a.late()
+
+    def files(result):
+        return sorted({f['name'].removeprefix('muse-3d-').partition('.')[0].partition('-')[0] for f in result.get('files', [])})
+
+    for back in (os.rename, shutil.copyfile):  # it was never told, and there is no ledger when the turn begins
+        with Muse() as a:
+            a.open()
+            ledger, kept = a.ws / '.muse-3d-jobs.jsonl', a.ws / 'kept'
+            a.submit('t1', 'A chair [fixture:slow=1500,model=chair]')
+            time.sleep(0.7)
+            ledger.chmod(0)
+            assert 'files' not in a.outcome('t1')
+            ledger.chmod(0o600)
+            ledger.rename(kept)
+            a.submit('t2', 'Hello [fixture:slow=1500]', author='human:2')
+            time.sleep(0.5)
+            back(kept, ledger)
+            got = a.outcome('t2')
+            a.run('t3', 'Good morning')
+            assert 'files' not in got and told(a) == ['chair'] * 4, (got, a.late())
+
+    with Muse() as a:  # emptied, and put back in place; also for the next worker
+        native = a.open()['native_session']
+        ledger = a.ws / '.muse-3d-jobs.jsonl'
+        for tid, job in (('t1', 'chair'), ('t2', 'shelf')):
+            assert files(a.run(tid, f'Make it [fixture:model={job}]')) == [job]
+        was = ledger.read_text()
+        ledger.write_text('')
+        a.run('t3', 'Good morning')
+        a.submit('t4', 'Hello [fixture:slow=1500]', author='human:2')
+        time.sleep(0.5)
+        ledger.write_text(was)
+        got = a.outcome('t4')
+        assert 'files' not in got and not a.late(), (got, a.late())
+        ledger.write_text('')
+        a.open(native)
+        a.run('t5', 'Good evening', author='human:2')
+        ledger.write_text(was)
+        got = a.run('t6', 'Good night', author='human:2')
+        assert 'files' not in got and not a.late(), (got, a.late())
+
+    with Muse() as a:  # the jobs of two people at once, and one fetched later
+        a.open()
+        assert files(a.run('t1', 'A chair [fixture:late_model=chair]')) == []
+        assert files(a.run('t2', 'A table [fixture:model=table]', author='human:2')) == ['table']
+        assert told(a) == ['chair'] * 4, a.late()
+        assert files(a.run('t3', 'A shelf [fixture:accepted=shelf]')) == []
+        assert files(a.run('t4', 'Is it there? [fixture:check=shelf]', author='human:2')) == ['shelf']
+        assert files(a.run('t5', 'And my chair? [fixture:check=chair]')) == ['chair']
+        assert told(a) == ['chair'] * 4, a.late()
+
+    with Muse() as a:  # the worker dies in the turn
+        native = a.open()['native_session']
+        a.submit('t1', 'A chair [fixture:hold,model=chair]')
+        time.sleep(0.7)
+        a.w.p.kill()
+        a.w.p.wait()
+        a.open(native, recovering=['t1'])
+        assert files(a.run('t2', 'Good morning', author='human:2')) == []
+        assert told(a) == ['chair'] * 4, a.late()
+        a.open(native)
+        assert files(a.run('t3', 'Go on [fixture:check=chair]')) == ['chair']
+        assert told(a) == ['chair'] * 4, a.late()
+
+
 def main():
     only, failed = os.environ.get('KIT_CHECK', ''), []
     for name, fn in [('K1 a second worker waits for the owner before taking its hooks', k1),
@@ -2639,7 +2889,10 @@ def main():
                      ('K58 what a person typed while no worker lived answers no request', k58_away),
                      ('K58 a request beside the turn of a person is refused as busy', k58_beside),
                      ('K58 no answer is another turn\'s wherever the worker dies', k58_anywhere),
-                     ('K59 what a dying worker never read is known as never given', k59)]:
+                     ('K59 what a dying worker never read is known as never given', k59),
+                     ('K60 the 3D package of a Muse turn goes out with its outcome', k60),
+                     ('K61 a Muse package no outcome can carry is told', k61),
+                     ('K67 a Muse package goes to the turn whose tool gave it', k67)]:
         if not name.startswith(only):
             continue
         try:
