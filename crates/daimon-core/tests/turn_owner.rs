@@ -60,6 +60,7 @@ fn opened(s: &mut Sim, sid: &SessionId, turn: &TurnId, outcome: Option<TurnResul
                 attempts: Vec::new(),
                 outcome,
                 stopped_early: None,
+                given: None,
             }],
         },
     );

@@ -32,11 +32,15 @@ pub fn text(content: &Value) -> String {
     }
 }
 
-/// What stands for the end of a turn that was interrupted.
-pub fn interrupted(text: &str) -> bool {
+/// Whether this content is what Claude writes where a turn was interrupted: a
+/// list of one text block. The same words typed by a person are a plain string.
+pub fn interrupted(content: &Value) -> bool {
+    let Some([block]) = content.as_array().map(Vec::as_slice) else {
+        return false;
+    };
     matches!(
-        text.trim(),
-        "[Request interrupted by user]" | "[Request interrupted by user for tool use]"
+        block["text"].as_str(),
+        Some("[Request interrupted by user]" | "[Request interrupted by user for tool use]")
     )
 }
 
@@ -60,8 +64,8 @@ pub fn typed(e: &Value) -> Option<String> {
         .iter()
         .any(|mark| marks[*mark] == true);
     let text = text(content);
-    let its_own = its_own || content[0]["type"] == "tool_result";
-    (!its_own && !text.trim().is_empty() && !interrupted(&text)).then_some(text)
+    let its_own = its_own || content[0]["type"] == "tool_result" || interrupted(content);
+    (!its_own && !text.trim().is_empty()).then_some(text)
 }
 
 /// The ids of a message's tool calls (`tool_use`, `id`) or of the calls its
@@ -427,6 +431,16 @@ mod tests {
         };
         assert_eq!(joined("prompt").as_deref(), Some(words));
         assert_eq!(joined("task-notification"), None);
+        for words in [
+            "[Request interrupted by user]",
+            "[Request interrupted by user for tool use]",
+        ] {
+            let typed = |content: serde_json::Value| {
+                super::typed(&json!({ "type": "user", "message": { "content": content } }))
+            };
+            assert_eq!(typed(json!(words)).as_deref(), Some(words));
+            assert_eq!(typed(json!([{ "type": "text", "text": words }])), None);
+        }
     }
 
     fn entry(kind: &str, uuid: &str, text: &str) -> String {

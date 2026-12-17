@@ -309,6 +309,10 @@ pub struct RecoveredTurn {
     /// As in [`AdapterEvent::Outcome`] (1.5).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stopped_early: Option<EarlyStop>,
+    /// The attempts that may have reached the harness (1.9): any other was lost
+    /// with the worker before that. None where the adapter cannot tell.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub given: Option<Vec<AttemptId>>,
 }
 
 /// Quota state reported by `probe`.

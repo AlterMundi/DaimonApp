@@ -131,9 +131,8 @@ K52 Without the subscription account no Muse session opens, starts or moves:
     what is left in one can run before any prompt (#1631).
 K53 A new worker never takes over the console of the last one: it ends it, with
     every process of it, and starts another on the same native session before it
-    accepts anything (#1667). The turn of ours it cut is uncertain. One that
-    ended while nobody listened has its own answer, if its prompt was the only
-    one.
+    accepts anything (#1667). The turn of ours it had is uncertain, also where
+    it ended while nobody listened.
 K54 The owner's standing identity reaches the harness whole, and the adapter
     attests the name. A revision that is not valid fences no session: the last
     valid one is served, with one notice, and one when it is valid (#1605).
@@ -142,11 +141,16 @@ K55 A tool's hook ends the console's turn (a loop guard): no Stop hook and no
     stopped early, and the same session goes on (#1665).
 K57 What a person typed in a console while no worker lived, or before the core
     was told, is told by its name in the record, the same each time, and whether
-    the restart cut it. A new console has its owner's identity as it is now.
+    the restart cut it, also words that Claude Code writes itself and more than
+    the journal keeps once told. A new console has its owner's identity as it is
+    now.
 K58 No request gets the answer of another turn, whatever dies when and whoever
     types what: after a prompt that never reached the console, a person's text
-    that quotes it, a turn of a person cut twice. A request beside a person's
+    that quotes it or differs in a blank, a turn of a person cut twice. A request beside a person's
     own turn is refused as busy.
+K59 What the core sent to a worker that died before it read it never reached the
+    harness: the next worker says which attempts may have, so the core serves the
+    others instead of telling them as cut.
 K60 The 3D package a Muse turn saved goes out with its outcome, each file as it
     was and once, though the workspace is gone or another process recovers the
     turn (#1555).
@@ -2078,6 +2082,15 @@ class Desk:
         if ends:
             self.until(lambda: self.record().count('"end_turn"') > done)
 
+    def note(self, *texts):
+        """Typed and answered with no worker there: written to the record, for
+        a console waits 20 s for its worker at each."""
+        with next(self.state.glob('projects/*/*.jsonl')).open('a') as f:
+            for text in texts:
+                for kind, said in (('user', text), ('assistant', [{'type': 'text', 'text': 'Noted'}])):
+                    f.write(json.dumps({'type': kind, 'uuid': f'{kind}-{text}', 'message': {
+                        'role': kind, 'content': said, 'stop_reason': 'end_turn' if kind == 'assistant' else None}}) + '\n')
+
     def journal(self):
         return json.loads(next(self.state.glob('adapter-*.json')).read_text())
 
@@ -2116,19 +2129,16 @@ def k53():
         assert 'I remember 2' in said[0] and 'reply=SECOND' in d.record() and 'SECOND"' not in d.record() and not ends(d.state), said
         assert not d.told() and not d.wait('outcome', 1), d.seen
 
-    # What ended while nobody listened has its own answer, if nothing else was asked.
-    for given, parts, early in (('slow=1500,reply=SECOND', ['SECOND'], None),
-                                ('hook_stop', ['I try once more'], {'reason': 'hook_stopped', 'can_continue': True})):
+    # How it ended while nobody listened is not read from the record.
+    for given, end in (('slow=1500,reply=SECOND', 'SECOND"'), ('hook_stop', 'hook_stopped_continuation')):
         with Desk() as d:
             d.worker()
             d.ask('t1', 'First')
             d.send('t2', f'Second [fixture:{given}]')
             d.until(lambda: 'Second' in d.record())
             d.kill()
-            time.sleep(3)
-            got = d.worker(recovering=['t2'])['t2']
-            assert got and [p['text'] for p in got['parts']] == parts, got
-            assert d.recovered[0].get('stopped_early') == early, d.recovered
+            d.until(lambda: end in d.record())
+            assert d.worker(recovering=['t2']) == {'t2': None}, 'it is not known how it ended'
             assert d.ask('t3', 'Third [fixture:reply=THIRD]') == ['THIRD'] and not d.told(), d.seen
 
     with Desk() as d:
@@ -2161,6 +2171,42 @@ def k57():
         d.worker()
         d.ask('t3', 'Third')
         assert set(d.typed()) == before, 'another name for the same'
+
+
+def k57_words():
+    """Words that Claude Code writes itself are a person's when typed."""
+    words = ['[Request interrupted by user]', '[Request interrupted by user for tool use]']
+    with Desk() as d:
+        d.worker()
+        # A request is known by its bytes, whatever blanks it has.
+        d.ask('t1', 'First:\n\tif a  ==  b: \n\n  go ')
+        assert not d.told(), d.told()
+        d.kill()
+        for text in words:
+            d.type(text, ends=True)
+        d.worker()
+        d.ask('t2', 'Second')
+        assert d.told() == words, d.told()
+
+
+def k57_many():
+    """More than the journal keeps of what is told, and none of it is told yet."""
+    with Desk() as d:
+        d.worker()
+        d.ask('t1', 'First')
+        d.kill()
+        notes = [f'Note {i}' for i in range(65)]
+        d.note(*notes)
+        assert d.worker('die-at-save=1') is None and not d.told(), d.seen
+        for tid in ('t2', 't3'):
+            d.worker()
+            d.ask(tid, 'Go on')
+            assert d.told() == notes, set(notes) - set(d.told())
+            d.kill()
+        d.note('One more')
+        d.worker()
+        d.ask('t4', 'Go on')
+        assert d.told() == [*notes, 'One more'] and len(d.journal()['typed']) == 64
 
 
 def k57_gap():
@@ -2196,19 +2242,22 @@ def k58_lost():
 
 
 def k58_quoted():
-    """The prompt never reached the console; a person quotes it there."""
-    with Desk() as d:
-        d.worker()
-        d.ask('t1', 'First')
-        d.kill()
-        d.worker('die-at-save=3')
-        d.send('t2', 'Yes')
-        assert not d.wait('outcome', 5) and d.journal()['busy'] == 't2' and 'Yes' not in d.record()
-        prompt = d.journal()['turns'][-1]['attempts'][0]['text']
-        note = f'Please explain this transcript: {prompt} [fixture:slow=1500,reply=PRIVATE_A]'
-        d.type(note, ends=True)
-        assert d.worker(recovering=['t2']) == {'t2': None}, 'the answer of somebody else'
-        assert d.ask('t3', 'Question B [fixture:reply=PUBLIC_B]') == ['PUBLIC_B'] and d.told() == [note], d.told()
+    """The prompt never reached the console; a person quotes it there, or types
+    the same with one blank less."""
+    for asked, quote in (('Yes', 'Please explain this transcript: {} [fixture:slow=1500,reply=PRIVATE_A]'),
+                         ('Explain "a  b" [fixture:reply=PRIVATE_A]', '{}')):
+        with Desk() as d:
+            d.worker()
+            d.ask('t1', 'First')
+            d.kill()
+            d.worker('die-at-save=3')
+            d.send('t2', asked)
+            assert not d.wait('outcome', 5) and d.journal()['busy'] == 't2' and asked not in d.record()
+            note = quote.format(d.journal()['given'][-1]).replace('  ', ' ')
+            d.type(note, ends=True)
+            got = d.worker(recovering=['t2'])
+            assert got == {'t2': None} and not d.recovered[0]['attempts'], d.recovered
+            assert d.ask('t3', 'Question B [fixture:reply=PUBLIC_B]') == ['PUBLIC_B'] and d.told() == [note], d.told()
 
 
 def k58_twice():
@@ -2227,8 +2276,7 @@ def k58_twice():
             d.type('A correction [fixture:slow=4500,reply=PRIVATE_A]')
             assert d.wait('external_original', 5)
             d.kill()
-            got = d.worker(recovering=['t2'])['t2']
-            assert 'PRIVATE_A' not in json.dumps(got), got
+            assert d.worker(recovering=['t2']) == {'t2': None}
             assert d.ask('t3', 'Third [fixture:reply=PUBLIC_B]') == ['PUBLIC_B']
             assert note in d.told() and len(d.told()) == 2, d.told()
 
@@ -2327,7 +2375,10 @@ def k58_anywhere():
                 got = d.wait('outcome', 25)
                 while got and got['result'].get('reason') == 'busy':  # a person was first
                     time.sleep(0.3)
-                    d.send(tid, text)
+                    try:
+                        d.send(tid, text)
+                    except OSError:
+                        pass  # it died meanwhile: there is no outcome
                     got = d.wait('outcome', 25)
                 if got:
                     assert got['turn'] == tid, got
@@ -2347,6 +2398,43 @@ def k58_anywhere():
         wrong = [f'death at write {at}: {r.exception()!r}' for at, r in runs.items() if r.exception()]
         assert not wrong, '; '.join(wrong)
         assert sum(r.result() for r in runs.values()) >= 20, 'it hardly died'
+
+
+def k59():
+    """A worker dies with the core's requests unread: the next one says that
+    they never reached the harness."""
+    for route in ('claude-sdk', 'claude-agent-sdk', 'claude-console', 'codex'):
+        for unread in ('steer', 'commit'):
+            root = pathlib.Path(tempfile.mkdtemp(prefix='kit-k59-'))
+            state, ws, workers = str(root / 'state'), root / 'ws', []
+            ws.mkdir()
+            try:
+                w = Worker(route, state, 'h')
+                workers.append(w)
+                w.send(open_req(str(ws)))
+                native = w.wait('opened', 30)['native_session']
+                prepare, commit = turn('t1', 'Work [fixture:slow=6000]')
+                w.send(prepare)
+                assert w.wait('prepared', 10)
+                if unread == 'steer':
+                    w.send(commit)
+                    assert w.wait('accepted', 20), f'{route}: not started'
+                w.p.send_signal(signal.SIGSTOP)
+                w.send(commit if unread == 'commit' else steer('t1', 'a-t2', 'And this'))
+                w.p.kill()
+                w.p.wait()
+                w = Worker(route, state, 'h')
+                workers.append(w)
+                w.send({**open_req(str(ws), native), 'recovering': ['t1']})
+                seen = []
+                got = w.wait('opened', 40, seen)
+                want = ['a-t1'] if unread == 'steer' else []
+                assert got and [r['given'] for r in got['recovered']] == [want], f'{route}, {unread}: {seen}'
+            finally:
+                for w in workers:
+                    w.close()
+                subprocess.run(['pkill', '-f', state], check=False)
+                shutil.rmtree(root, ignore_errors=True)
 
 
 def k54():
@@ -2682,12 +2770,15 @@ def main():
                      ('K55 a console turn that a tool hook ends stopped early', k55),
                      ('K57 what a person typed with no worker there is told, and what the restart cut', k57),
                      ('K57 what a person typed is told also when the worker dies before it tells', k57_gap),
+                     ('K57 words of Claude Code that a person typed are told, and no request of ours is', k57_words),
+                     ('K57 nothing typed is dropped before it is told', k57_many),
                      ('K58 a prompt lost with its worker keeps no later answer back', k58_lost),
                      ('K58 a prompt that a person quotes is not answered by that', k58_quoted),
                      ('K58 two workers die over turns of ours and of a person', k58_twice),
                      ('K58 what a person typed while no worker lived answers no request', k58_away),
                      ('K58 a request beside the turn of a person is refused as busy', k58_beside),
                      ('K58 no answer is another turn\'s wherever the worker dies', k58_anywhere),
+                     ('K59 what a dying worker never read is known as never given', k59),
                      ('K60 the 3D package of a Muse turn goes out with its outcome', k60),
                      ('K61 a Muse package no outcome can carry is told', k61),
                      ('K67 a Muse package of before a prompt is not for who asks next', k67)]:

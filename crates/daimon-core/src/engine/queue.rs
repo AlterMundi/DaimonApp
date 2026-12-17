@@ -217,9 +217,10 @@ impl Core {
             return;
         }
         // A worker that is being ended takes nothing more: what it ran may go
-        // on until it is gone.
+        // on until it is gone. So may a steer that has no answer yet.
         let link = self.link(&sid);
-        if session.state != SessionState::Open || !link.opened || link.ending {
+        let busy = link.ending || link.steers_due.is_some();
+        if session.state != SessionState::Open || !link.opened || busy {
             return;
         }
         if let Some(turn) = self.live_turn(&sid) {
@@ -268,11 +269,17 @@ impl Core {
                 }
             }
         }
-        let recovering: Vec<TurnId> = self
+        let mut recovering: Vec<TurnId> = self
             .live_turns()
             .filter(|t| t.session == session.id && t.state == TurnState::Recovering)
             .map(|t| t.id.clone())
             .collect();
+        // Also the answers to steers that crossed the end of their turn.
+        for (turn, _) in self.unanswered_steers(&session.id) {
+            if !recovering.contains(&turn) {
+                recovering.push(turn);
+            }
+        }
         let stopping: Vec<TurnId> = self
             .live_turns()
             .filter(|t| recovering.contains(&t.id) && t.interrupt_requested.is_some())
