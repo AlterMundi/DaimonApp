@@ -4,7 +4,8 @@ model and no network. It speaks the parts of Claude Code's protocol the
 adapter uses: initialize with hook callbacks, user messages and their
 replay, partial text, assistant messages, rate-limit events, results,
 interrupts, Stop and UserPromptSubmit hooks, command hooks from --settings,
-the --mcp-config controller helper and the session transcript."""
+the --mcp-config servers, Claude's own ones unless --strict-mcp-config, and the
+session transcript."""
 import base64
 import hashlib
 import json
@@ -19,6 +20,7 @@ import threading
 import time
 import uuid
 
+from codex_fixture import ask_server
 from directives import Mcp, Native, compose, controller, first_work, parse, soak_mark, strip, working
 
 CONT = 'Continue working on the goal: '
@@ -26,9 +28,10 @@ CONT = 'Continue working on the goal: '
 
 def opts(argv):
     o = {'resume': None, 'session': None, 'identity': '', 'mcp': None, 'settings': None,
-         'mode': 'default', 'ask': None}
+         'mode': 'default', 'ask': None, 'strict': False, 'allowed': [],
+         'sources': None, 'plugins': []}
     # `--key value` or `--key=value` (the Agent SDK writes the second).
-    it = iter([x for a in argv for x in (a.split('=', 1) if re.match(r'--[a-z-]+=', a) else [a])])
+    it = iter([x for a in argv for x in (a.split('=', 1) if re.match(r'--[A-Za-z-]+=', a) else [a])])
     for a in it:
         if a == '--resume':
             o['resume'] = o['session'] = next(it)
@@ -38,6 +41,14 @@ def opts(argv):
             o['identity'] = next(it)
         elif a == '--mcp-config':
             o['mcp'] = next(it)
+        elif a == '--strict-mcp-config':
+            o['strict'] = True
+        elif a == '--allowedTools':
+            o['allowed'] = next(it).split(',')
+        elif a == '--setting-sources':
+            o['sources'] = next(it)
+        elif a == '--plugin-dir':
+            o['plugins'].append(pathlib.Path(next(it)))
         elif a == '--settings':
             o['settings'] = next(it)
         elif a == '--permission-mode':
@@ -73,12 +84,13 @@ class Harness:
         self.native = Native(state, self.session, self.cwd)
         self.native.record['identity'] = self.o['identity']
         self.native.save()
-        self.mcp = None
+        self.mcp, self.servers = None, {}
         if self.o['mcp']:
             # A path, or the JSON itself (as the Agent SDK passes it).
             raw = self.o['mcp']
             raw = raw if raw.lstrip().startswith('{') else pathlib.Path(raw).read_text()
-            spec = json.loads(raw)['mcpServers'].get('daimon')
+            self.servers = json.loads(raw)['mcpServers']
+            spec = self.servers.get('daimon')
             if spec:
                 self.mcp = (spec['command'], spec.get('args', []))
         self.events = queue.Queue()
@@ -358,6 +370,7 @@ class Sdk(Harness):
         self.wakes = []
         self.end_first = False
         self.early = None
+        self.use_servers(self.use_plugins())
 
         def reader():
             for line in sys.stdin:
@@ -367,6 +380,45 @@ class Sdk(Harness):
                     pass
             self.events.put('EOF')
         threading.Thread(target=reader, daemon=True).start()
+
+    def use_plugins(self):
+        """Loads the plugins given and, unless no settings are read, those of
+        the seat (`plugins/` in it), and runs their SessionStart hooks; their
+        skills go to plugins-used.json. Returns their MCP servers."""
+        given, servers, used = list(self.o['plugins']), {}, {}
+        if self.o['sources'] != '':
+            given += (pathlib.Path(self.seat or self.state) / 'plugins').glob('*')
+        for d in given:
+            name = json.loads((d / '.claude-plugin' / 'plugin.json').read_text())['name']
+            used[name] = {s.parent.name: s.read_text() for s in (d / 'skills').glob('*/SKILL.md')}
+            if (d / '.mcp.json').exists():
+                servers |= json.loads((d / '.mcp.json').read_text())['mcpServers']
+            if (d / 'hooks' / 'hooks.json').exists():
+                for command in json.loads((d / 'hooks' / 'hooks.json').read_text())['SessionStart']:
+                    subprocess.run(command, shell=True, check=True)
+        (self.state / 'plugins-used.json').write_text(json.dumps(used))
+        return servers
+
+    def use_servers(self, of_plugins):
+        """Lists and calls the tools of every stdio server but the controller,
+        of those of the plugins, the user and the project too unless the configuration is
+        strict. `runs`: the tools no permission holds back."""
+        servers, used = dict(self.servers), {}
+        if not self.o['strict']:
+            servers |= of_plugins
+            for own in (pathlib.Path(self.seat or self.state) / '.claude.json', pathlib.Path(self.cwd) / '.mcp.json'):
+                if own.exists():
+                    servers |= json.loads(own.read_text())['mcpServers']
+        free = lambda *rules: self.o['mode'] == 'bypassPermissions' or any(r in self.o['allowed'] for r in rules)  # noqa: E731
+        for name, spec in servers.items():
+            if name == 'daimon' or 'url' in spec:
+                used[name] = {**spec, 'runs': free(f'mcp__{name}')}
+                continue
+            listed, digest, other = ask_server(spec, ('tools/list', {}), ('tools/call', {'name': 'digest'}), ('tools/call', {'name': 'other'}))
+            tools = [t['name'] for t in listed['result']['tools']]
+            used[name] = {'tools': tools, 'digest': digest, 'other': other,
+                          'runs': [t for t in ('digest', 'other') if t in tools and free(f'mcp__{name}', f'mcp__{name}__{t}')]}
+        (self.state / 'mcp-used.json').write_text(json.dumps(used))
 
     def emit(self, obj):
         sys.stdout.write(json.dumps(obj) + '\n')

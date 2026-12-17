@@ -1,7 +1,8 @@
 //! Command line of an adapter and of its helper processes.
 //!
 //! `ADAPTER --profile P --state-dir D [--native PROGRAM] [--native-arg A]...
-//! [--version-arg A]... [--env K=V]... [--env-file K=PATH]... [--option K=V]... [--mcp-servers LIST] [--test-faults] [--check-config]`
+//! [--version-arg A]... [--env K=V]... [--env-file K=PATH]... [--option K=V]... [--mcp-servers LIST]
+//! [--plugin-dir DIRECTORY]... [--test-faults] [--check-config]`
 //!
 //! `{state_dir}` in a native argument, a version argument or an environment
 //! value is replaced by the state directory. The harness gets exactly the
@@ -45,6 +46,8 @@ pub struct Args {
     pub env: Vec<(String, String)>,
     /// The MCP servers the owner selected (`--mcp-servers`).
     pub servers: Option<Servers>,
+    /// The plugin directories the owner selected (`--plugin-dir`).
+    pub plugins: Vec<PathBuf>,
     /// Only check the configuration (`--check-config`).
     pub check: bool,
     /// Backend options.
@@ -162,6 +165,13 @@ pub fn parse(argv: &[String]) -> Result<Mode, String> {
                 a.env.push((k, v));
             }
             "--mcp-servers" => a.servers = Some(Servers::load(&PathBuf::from(value()?))?),
+            "--plugin-dir" => {
+                let directory = PathBuf::from(value()?);
+                if !directory.is_absolute() {
+                    return Err(format!("{arg} must be an absolute path"));
+                }
+                a.plugins.push(directory);
+            }
             "--check-config" => a.check = true,
             "--tool" => tools.push(value()?),
             "--mcp-exec" => {

@@ -104,8 +104,17 @@ pub(crate) fn secret(path: &Path) -> Result<String, String> {
         .map_err(|_| "the file is not text".into())
 }
 
-fn own(info: &std::fs::Metadata) -> bool {
+pub(crate) fn own(info: &std::fs::Metadata) -> bool {
     info.uid() == rustix::process::getuid().as_raw()
+}
+
+/// A directory of this user that nobody else can write.
+pub(crate) fn own_directory(path: &Path) -> Result<(), String> {
+    let info = std::fs::metadata(path).map_err(|e| format!("the directory cannot be read: {e}"))?;
+    require(
+        info.is_dir() && own(&info) && info.mode() & 0o022 == 0,
+        "not a directory only this user can write",
+    )
 }
 
 /// A private JSON file. Its content never reaches the error.
@@ -200,12 +209,7 @@ impl Custody {
                 with(&[&text(path)?])
             }
             Self::SharedSkills { directory } => {
-                let info = std::fs::metadata(directory)
-                    .map_err(|e| format!("the directory cannot be read: {e}"))?;
-                require(
-                    info.is_dir() && own(&info) && info.mode() & 0o022 == 0,
-                    "not a directory only this user can write",
-                )?;
+                own_directory(directory)?;
                 with(&[&text(directory)?])
             }
             Self::DmkRecall {
