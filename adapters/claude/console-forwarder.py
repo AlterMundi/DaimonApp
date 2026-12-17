@@ -674,24 +674,37 @@ def classify(text):
     """The one reading of the visible text of an assistant message, before
     anything of it is published (by step() or as first words).
 
-    A marked reply belongs to its correction, never to the topic. `replies`
-    are the closed blocks opening the text that Gateway can deliver as their
-    correction's reply ((steer, reply): a UUID, a reply that is not empty and
-    within Gateway's bound). `held` stays unresolved: any other block
-    (placeholder id, empty, oversize, a marker nested in it), and the whole
-    rest when a marker stands anywhere in it, since whose text it is cannot
-    be told. What is left is safe for the topic: `text` (empty when nothing
-    visible remains), its `updates` blocks and the `narration` around them."""
-    replies, held = [], []
-    text = text.strip()
-    while opening := MARKED_OPEN.match(text):
-        closing = f"[Gateway end reply {opening.group(1)}]"
-        lines = text[opening.end():].splitlines(keepends=True)
-        end = next((index for index, line in enumerate(lines) if line.strip() == closing), None)
+    It reads the message's top-level blocks together, in order. A closed
+    marked reply belongs to its correction, never to the topic: `replies`
+    holds those Gateway can deliver as their correction's reply ((steer,
+    reply): a UUID, a reply that is not empty and within Gateway's bound). A
+    closed `[Gateway update]` block is for the topic, in either order with the
+    replies. `held` stays unresolved: a reply block Gateway could never take
+    (placeholder id, empty, oversize, a marker nested in it), and, when a
+    marker stands anywhere else (indented, unclosed, nested in an update), all
+    that is left for the topic, since whose text it is cannot be told. What is
+    safe for the topic: `text` (the message without its reply blocks, empty
+    when nothing visible remains), its `updates` and the `narration` around
+    them."""
+    replies, held, kept = [], [], []
+    lines = text.strip().splitlines()
+    index = 0
+    while index < len(lines):
+        if lines[index].strip() == UPDATE_OPEN:
+            # A whole update is one top-level block: what it holds stays in it.
+            end = next((at for at in range(index + 1, len(lines)) if lines[at].strip() == UPDATE_CLOSE), None)
+            if end is not None:
+                kept += lines[index:end + 1]
+                index = end + 1
+                continue
+        opening = MARKED_OPEN.fullmatch(lines[index] + "\n")
+        closing = opening and f"[Gateway end reply {opening.group(1)}]"
+        end = next((at for at in range(index + 1, len(lines)) if lines[at].strip() == closing), None)
         if end is None:
-            break
-        sid, reply = opening.group(1), "".join(lines[:end]).strip()
-        text = "".join(lines[end + 1:]).strip()
+            kept.append(lines[index])
+            index += 1
+            continue
+        sid, reply = opening.group(1), "\n".join(lines[index + 1:end]).strip()
         try:
             valid = str(uuid.UUID(sid)) == sid.lower()
         except ValueError:
@@ -699,7 +712,9 @@ def classify(text):
         if valid and reply and not MARKER.search(reply) and len(reply.encode()) <= CORRECTION_REPLY_BYTES:
             replies.append((sid, reply))
         else:
-            held.append(reply or opening.group(0))
+            held.append(reply or lines[index])
+        index = end + 1
+    text = re.sub(r"\n{3,}", "\n\n", "\n".join(kept)).strip()
     if MARKER.search(text):
         return Reading(replies, held + [text], "", [], "")
     updates, narration = update_blocks(text)

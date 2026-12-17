@@ -4472,6 +4472,68 @@ assert len(set(written)) == len(written), "a paste was repeated"
         self.assertGreaterEqual(self.closed, 3.5)
 
 
+class SiblingBlocks(unittest.TestCase):
+    """A progress update and a correction's reply in one tool call, in either
+    order: the worker, first words and the forwarder's pass together deliver
+    each once, also when no worker was alive to publish the reply."""
+
+    def deliveries(self, update_first, live):
+        worker = load_console()
+        spec = importlib.util.spec_from_file_location("forwarder", CONSOLE.with_name("console-forwarder.py"))
+        forwarder = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(forwarder)
+        turn, human, native = str(uuid4()), str(uuid4()), str(uuid4())
+        update = "[Gateway update]\nTests pass.\n[Gateway end update]"
+        marked = f"[Gateway reply {human}]\nDoing fine.\n[Gateway end reply {human}]"
+        body = f"{update}\n\n{marked}" if update_first else f"{marked}\n\n{update}"
+        published = {}  # (kind, key) -> text: what the human sees, by Gateway's deduplication.
+
+        def gateway(gw, config, chat, thread, source, text, meta=""):
+            steer = next((part[6:] for part in meta.split(",") if part.startswith("steer=")), None)
+            key = ("reply", steer) if steer else ("topic", source)
+            kind = "same" if key in published else "new"
+            published.setdefault(key, text)
+            return True, {"queued": True, "receipt": kind}
+
+        with TemporaryDirectory(prefix="claude-sibling-blocks-") as root:
+            state = Path(root)
+            transcript = state / f"{native}.jsonl"
+            transcript.write_text("")
+            cursor = forwarder.load_state(state / "forwarder-cursor", transcript)
+            (state / f"first-words-{turn}.json").write_text(json.dumps({
+                "turn": turn, "transcript": str(transcript), "offset": 0, "createdAt": 1000,
+                "answered": None, "audience": "human", "notice": None}))
+            (state / "turn-active").write_text(turn)
+            row = {"type": "assistant", "uuid": str(uuid4()), "isSidechain": False, "sessionId": native,
+                   "message": {"stop_reason": "tool_use", "content": [{"type": "text", "text": body}]}}
+            with transcript.open("a") as out:
+                for item in ({"type": "user", "uuid": str(uuid4()),
+                              "message": {"content": f"[Gateway original {turn}]\nArreglá el login."}},
+                             {"type": "attachment", "attachment": {"type": "queued_command",
+                                                                    "prompt": f"[Gateway original {human}]\n¿Cómo va?"}},
+                             row):
+                    out.write(json.dumps(item) + "\n")
+            if live:
+                with patch.object(worker.cmw, "send") as send:
+                    worker.marked_turn_text({}, row, body, True, {human}, set(), set(), set())
+                for call in send.call_args_list:
+                    if call.args[1] == "steer_reply":
+                        published.setdefault(("reply", call.kwargs["id"]), call.kwargs["text"])
+            for closed in (False, True):
+                if closed:
+                    (state / "turn-active").unlink()
+                    cursor = forwarder.load_state(state / "forwarder-cursor", transcript)
+                forwarder.first_words_step(state, "100", "7", "gw", "cfg", send=gateway, now=1001)
+                forwarder.step(state, "100", "7", "gw", "cfg", None, cursor, transcript, send=gateway)
+        return sorted(published.values())
+
+    def test_an_update_and_a_reply_each_reach_their_destination_once_in_either_order(self):
+        for update_first in (True, False):
+            for live in (True, False):
+                self.assertEqual(self.deliveries(update_first, live), ["Doing fine.", "Tests pass."],
+                                 (update_first, live))
+
+
 class ConsoleWorkspaceSettle(unittest.TestCase):
     """Owner settle of a committed topic workspace on a pooled console."""
 
