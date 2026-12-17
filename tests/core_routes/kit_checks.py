@@ -33,7 +33,7 @@ K9  One owner's list of MCP servers (#1630) reaches Codex: a listed server is
     A server gets none of the harness's environment, one that repeats its secret
     in its errors and diagnostics does not expose it, and a reference to a pipe
     nobody writes to holds no turn. Every profile but Codex's, Antigravity's
-    (K31), Muse's (K41) and Claude's without a console (K67) refuses to start with a list, even an empty one, the entry's check
+    (K31), Muse's (K41) and Claude's without a console (K72) refuses to start with a list, even an empty one, the entry's check
     included.
 K10 A malformed list, or one that takes the controller's name, refuses the
     start of the adapter and of the production entry, with the reason and
@@ -156,22 +156,22 @@ K64 Claude gets where a voice message, a longer one and a song are, beside the
 K65 Claude is shown the pictures of a message, also of one steered into a turn:
     as image blocks in both stream profiles, up to 4 MiB; a larger one, one of
     another type, and every one in a console by its path (#1554).
-K67 The owner's list reaches Claude, through the Agent SDK or not, as it reaches
+K72 The owner's list reaches Claude, through the Agent SDK or not, as it reaches
     Codex (K9), and the servers of its user and its project never start: at
     start, workspace change and resume, also with an empty list. Each start
     checks the servers again. Where Claude asks for permissions, the listed
     tools are approved and nothing else is.
-K68 The owner's servers go with the session to another seat of the pool, and
+K73 The owner's servers go with the session to another seat of the pool, and
     the servers of neither seat start.
-K69 The owner's plugins reach Claude, a catalog of skills as the old engine's
+K74 The owner's plugins reach Claude, a catalog of skills as the old engine's
     plugin, on every seat of the pool: their skills are there, no MCP server of
     theirs starts. A plugin with hooks, and a skill with a link that leads out, are
     left out with the reason. The plugins of the seats never load, with the
     owner's or without. Other profiles, and a relative path, refuse to start.
-K70 The production entry reports the owner's plugins in its health.
+K75 The production entry reports the owner's plugins in its health.
 K66 Codex is shown them as its own local images, in a turn and in a steer; one
     of another type by its path (#1554).
-K71 The owner's list is read again at each native start: a server or a tool
+K76 The owner's list is read again at each native start: a server or a tool
     taken back is gone, and without a list that can be read nothing of it is
     given. A server too long for a command line is left out, the rest start.
 
@@ -663,10 +663,10 @@ def claude_own(root, *places):
     return mark
 
 
-def k67():
+def k72():
     for route in ('claude-sdk', 'claude-agent-sdk'):
         for given in (True, False):
-            root = pathlib.Path(tempfile.mkdtemp(prefix='kit-k67-'))
+            root = pathlib.Path(tempfile.mkdtemp(prefix='kit-k72-'))
             state, ws, other = root / 'state', root / 'ws', root / 'other'
             mark = claude_own(root, state / '.claude.json', ws / '.mcp.json', other / '.mcp.json')
             servers = [*listed(root), {'name': 'elsewhere', 'command': sys.executable, 'args': [MCP_SERVER], 'harnesses': ['codex']}]
@@ -719,7 +719,7 @@ def k67():
                     shutil.rmtree(root, ignore_errors=True)
 
 
-def k68():
+def k73():
     from pool_checks import Pool, texts
     for route in ('claude-sdk', 'claude-agent-sdk'):
         p = Pool(TARGET, route, seats=('s1', 's2'))
@@ -748,9 +748,9 @@ def k68():
             p.done()
 
 
-def k71():
+def k76():
     for route in ('claude-sdk', 'claude-agent-sdk', 'codex'):
-        root = pathlib.Path(tempfile.mkdtemp(prefix='kit-k71-'))
+        root = pathlib.Path(tempfile.mkdtemp(prefix='kit-k76-'))
         state, places, at = root / 'state', [root / 'ws', root / 'other'], 0
         for place in places:
             place.mkdir()
@@ -834,7 +834,7 @@ def check_plugins(report):
     assert all('leads out' in s['reason'] for s in left), report
 
 
-def k69():
+def k74():
     from pool_checks import Pool, texts
     for route in ('claude-sdk', 'claude-agent-sdk'):
         for given in (True, False):
@@ -871,8 +871,8 @@ def k69():
         assert r.returncode == 2 and reason in r.stderr, f'{route}: {r}'
 
 
-def k70():
-    root = pathlib.Path(tempfile.mkdtemp(prefix='kit-k70-'))
+def k75():
+    root = pathlib.Path(tempfile.mkdtemp(prefix='kit-k75-'))
     try:
         plugins, _, _ = owner_plugins(root)
         health = entry_health(root, entry_config(root, [], 'claude-sdk', plugins=[str(d) for d in plugins]), 'plugins')
@@ -2657,11 +2657,11 @@ def main():
                      ('K64 Claude gets where the sound of a message is', k64),
                      ('K65 Claude is shown the pictures of a message', k65),
                      ('K66 Codex is shown the pictures of a message', k66),
-                     ("K67 Claude runs the owner's MCP servers and no other", k67),
-                     ("K68 the owner's MCP servers go with Claude to another seat", k68),
-                     ("K69 Claude loads the owner's plugins and not the seat's", k69),
-                     ("K70 the entry reports the owner's plugins", k70),
-                     ("K71 the owner's list is the one of now at each native start", k71)]:
+                     ("K72 Claude runs the owner's MCP servers and no other", k72),
+                     ("K73 the owner's MCP servers go with Claude to another seat", k73),
+                     ("K74 Claude loads the owner's plugins and not the seat's", k74),
+                     ("K75 the entry reports the owner's plugins", k75),
+                     ("K76 the owner's list is the one of now at each native start", k76)]:
         if not name.startswith(only):
             continue
         try:
