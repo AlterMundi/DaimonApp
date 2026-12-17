@@ -7770,6 +7770,13 @@ mod tests {
                     .phase,
                 Phase::Rejected
             );
+            let conn = store.conn.lock().unwrap();
+            conn.execute("DELETE FROM turns WHERE id=?1", [refused_turn])?;
+            conn.execute(
+                "DELETE FROM bot_state WHERE key=?1",
+                [format!("execution_root:{refused_turn}")],
+            )?;
+            drop(conn);
             let correction = admit(47)?;
             let conn = store.conn.lock().unwrap();
             conn.execute(
