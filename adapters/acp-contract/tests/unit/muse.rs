@@ -268,3 +268,57 @@ fn a_refused_start_is_before_work_only_where_muse_says_so() {
     assert_eq!(start_refused(&error("commandRejected")), End::Unavailable);
     assert!(matches!(start_refused(&error("internal")), End::Failed(_)));
 }
+
+/// A ledger with a package of each job.
+fn write_jobs(dir: &Path, jobs: &[&str]) {
+    let row = |job: &&str| {
+        let saved = json!({ "primary": { "path": dir.join(job) } });
+        let row =
+            json!({ "schema": "daimon-gateway.muse-3d-job/v1", "jobId": job, "saved": saved });
+        format!("{row}\n")
+    };
+    let rows: String = jobs.iter().map(row).collect();
+    std::fs::write(dir.join(".muse-3d-jobs.jsonl"), rows).unwrap();
+}
+
+fn gained(ledger: &mut models::Ledger) -> Vec<(String, bool)> {
+    let made = ledger.gained().into_iter();
+    made.map(|(made, of_it)| (made.name, of_it)).collect()
+}
+
+#[test]
+fn only_a_generation_tool_names_the_job_of_a_turn() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut ledger = models::Ledger::of(dir.path(), dir.path());
+    let result = |job| format!("3D model downloaded (generate, job {job}, variant pro).\nPackage");
+    write_jobs(dir.path(), &["one", "two", "three"]);
+    ledger.hear(
+        &json!({ "tool": "mcp__muse_3d__generate_3d_model", "visibleOutput": result("one") }),
+    );
+    ledger.hear(&json!({ "tool": "muse.bash", "visibleOutput": result("two") }));
+    ledger.hear(
+        &json!({ "tool": "mcp__muse_3d__check_3d_job", "visibleOutput": "job three: running" }),
+    );
+    let name = |job| format!("muse-3d-{job}.glb");
+    let all = [("one", true), ("two", false), ("three", false)].map(|(j, t)| (name(j), t));
+    assert_eq!(gained(&mut ledger), all);
+    assert_eq!(gained(&mut ledger), []);
+}
+
+#[test]
+fn a_job_is_forgotten_only_once_the_ledger_has_it_no_more() {
+    let dir = tempfile::tempdir().unwrap();
+    let jobs: Vec<String> = (0..models::KNOWN + 10).map(|n| n.to_string()).collect();
+    let jobs: Vec<&str> = jobs.iter().map(String::as_str).collect();
+    write_jobs(dir.path(), &jobs);
+    let of = || models::Ledger::of(dir.path(), dir.path());
+    of().save();
+    let mut ledger = of();
+    assert_eq!(gained(&mut ledger), [], "there before");
+    write_jobs(dir.path(), &["new"]);
+    assert_eq!(gained(&mut ledger).len(), 1);
+    ledger.save();
+    write_jobs(dir.path(), &jobs);
+    let again = gained(&mut of());
+    assert_eq!(again.len(), 11, "the oldest: {again:?}");
+}

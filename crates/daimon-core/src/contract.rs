@@ -309,6 +309,10 @@ pub struct RecoveredTurn {
     /// As in [`AdapterEvent::Outcome`] (1.5).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stopped_early: Option<EarlyStop>,
+    /// The attempts that may have reached the harness (1.9): any other was lost
+    /// with the worker before that. None where the adapter cannot tell.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub given: Option<Vec<AttemptId>>,
 }
 
 /// Quota state reported by `probe`.
@@ -588,8 +592,12 @@ pub enum AdapterEvent {
         /// Why.
         reason: String,
     },
-    /// Input someone wrote directly into the native session.
+    /// Input someone wrote directly into the native session. With an id it may
+    /// be sent again after a reopen, for a core that may have missed it (1.9).
     ExternalOriginal {
+        /// Its id, unique and stable: the core keeps each one once.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
         /// Attribution.
         label: String,
         /// Text.

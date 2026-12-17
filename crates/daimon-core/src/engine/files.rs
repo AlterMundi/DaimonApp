@@ -6,18 +6,20 @@
 //! nothing. Each is one delivery per turn, digest, destination and audience,
 //! with the receipts of a text. The bytes are dropped when no delivery needs
 //! them any more and no message may still turn out to be answered by their
-//! turn. A file that is not sent is always told.
+//! turn; one that can not be any more is told so in that commit. A file that is
+//! not sent is always told.
 
 use std::collections::BTreeSet;
-use std::path::{Path, PathBuf};
+use std::collections::btree_map::Entry;
+use std::path::Path;
 
 use super::Core;
 use crate::error::CoreError;
-use crate::files::{MAX_FILE_BYTES, digest, open_inside, read};
+use crate::files::{MAX_FILE_BYTES, Root, digest, read, root};
 use crate::ids::{ConversationId, OriginalId, TurnId};
 use crate::model::{
-    AttemptState, Audience, Delivery, DeliveryKind, DeliveryState, Original, Phase, ResultPart,
-    ReturnAddress, Surface, Turn, TurnFile, TurnResult, TurnState,
+    Attempt, Audience, Delivery, DeliveryKind, DeliveryState, Original, Phase, ResultPart,
+    ReturnAddress, SessionState, Surface, Turn, TurnFile, TurnResult, TurnState,
 };
 
 /// The most files one turn sends, as the old engine, and their size together.
@@ -271,16 +273,17 @@ impl Core {
             ));
         }
         let workspace = self.state.conversations.get(&turn.conversation);
-        let roots = workspace
-            .map(|c| PathBuf::from(&c.workspace))
-            .into_iter()
-            .chain(self.outputs(&turn.session).map(PathBuf::from));
+        let workspace = workspace.map(|c| c.workspace.clone());
         let path = Path::new(&f.path);
-        let root = roots
-            .filter(|r| r.is_absolute())
-            .find(|r| path.starts_with(r))
-            .ok_or("it is outside the workspace")?;
-        let (file, _) = open_inside(&root, path)?;
+        let within = |dir: &String| Path::new(dir).is_absolute() && path.starts_with(dir);
+        let (file, _) = if let Some(dir) = workspace.filter(within) {
+            self.hold_workspace(&dir, false)?.open(path)?
+        } else if self.outputs(&turn.session).is_some_and(|d| within(&d)) {
+            let outputs = self.output_root.as_ref();
+            outputs.ok_or("its directory cannot be read")?.open(path)?
+        } else {
+            return Err("it is outside the workspace".into());
+        };
         let body = read(file, MAX_FILE_BYTES)?;
         if body.len() as u64 != f.bytes || digest(&body) != f.digest {
             return Err("it changed after the turn".into());
@@ -289,18 +292,94 @@ impl Core {
         Ok(())
     }
 
+    /// Holds a workspace: the directory its name leads to when a worker opens
+    /// there (`anew`), so that no link made later leads out of it.
+    pub(crate) fn hold_workspace(&mut self, dir: &str, anew: bool) -> Result<&Root, String> {
+        if anew {
+            self.workspaces.remove(dir);
+        }
+        Ok(match self.workspaces.entry(dir.to_string()) {
+            Entry::Occupied(held) => held.into_mut(),
+            Entry::Vacant(new) => new.insert(root(Path::new(dir))?),
+        })
+    }
+
     /// The directory an adapter keeps this session's files in.
     pub(crate) fn outputs(&self, session: &crate::ids::SessionId) -> Option<String> {
         let root = self.config.adapter.outputs.as_ref()?;
         Some(Path::new(root).join(&session.0).display().to_string())
     }
 
+    /// The files of a turn's result that the core took.
+    fn taken(turn: &Turn) -> impl Iterator<Item = &TurnFile> {
+        let files = match &turn.state {
+            TurnState::Finished {
+                result: TurnResult::Completed { files, .. },
+                ..
+            } => files.as_slice(),
+            _ => &[],
+        };
+        let taken = files.iter().zip(&turn.refused);
+        taken.filter_map(|(f, refused)| refused.is_none().then_some(f))
+    }
+
+    /// The one attempt that can still say what became of its message: the last,
+    /// while the message waits for that. Sending a message again retires every
+    /// earlier attempt for good: a late word of one is evidence, no more.
+    pub(crate) fn current(&self, a: &Attempt) -> bool {
+        let original = self.state.originals.get(&a.original);
+        original.is_some_and(|o| {
+            let waits = matches!(o.phase, Phase::Submitting | Phase::Uncertain { .. });
+            waits && o.attempts.last() == Some(&a.id)
+        })
+    }
+
+    /// Nobody has to settle a late answer, so the files of a turn wait for one
+    /// until the session's next turn, or its end.
+    fn expired(&self, turn: &Turn) -> bool {
+        let newer = |t: &Turn| t.session == turn.session && t.started_at > turn.started_at;
+        let session = self.state.sessions.get(&turn.session);
+        Self::taken(turn).next().is_some()
+            && (session.is_none_or(|s| s.state == SessionState::Archived)
+                || self.state.turns.values().any(newer))
+    }
+
+    /// The messages whose only answer goes with the files of its turn, in this
+    /// commit: each is told, and stays without an answer.
+    fn close_late(&mut self) {
+        let over = |o: &Original| {
+            let last = self.state.attempts.get(o.attempts.last()?)?;
+            let turn = self.state.turns.get(&last.turn)?;
+            let over = matches!(o.phase, Phase::Uncertain { .. }) && self.expired(turn);
+            over.then(|| (o.clone(), turn.id.clone()))
+        };
+        let originals = self.state.originals.values();
+        let over: Vec<(Original, TurnId)> = originals.filter_map(over).collect();
+        for (o, turn) in over {
+            self.force_phase(&o.id, Phase::Unanswered { turn });
+            self.release_obligation(&o.id);
+            let text = "[It was never confirmed that this message was part of the work it was sent \
+                        into, and the files of that work are not kept any more. The message stays \
+                        without an answer: ask again if you still need it.]";
+            if o.author.is_human() {
+                let to = o.return_address.clone();
+                self.notice(Some(&o.conversation), to, vec![o.id], text.into());
+            } else {
+                self.notice_home(&o.conversation, vec![o.id.clone()], text.into());
+            }
+        }
+    }
+
     /// Drops the files nobody needs any more, with the commit that ends the
-    /// need: no delivery of it is open, and no steer of a turn that made it
-    /// waits to know whether that turn took it. Nobody has to settle such a
-    /// steer, so it waits until the session's next turn at most.
+    /// need: no delivery of it is open, and no message may still be answered
+    /// by the turn that made it.
     pub(crate) fn drop_files(&mut self) -> Result<(), CoreError> {
-        for digest in self.store.files()? {
+        let files = self.store.files()?;
+        if files.is_empty() && self.file_writes.is_empty() {
+            return Ok(());
+        }
+        self.close_late();
+        for digest in files {
             self.file_writes.entry(digest).or_insert(None);
         }
         let mut writes = std::mem::take(&mut self.file_writes);
@@ -326,31 +405,12 @@ impl Core {
                         | DeliveryState::Uncertain { .. }
                 )
         };
-        let made = |t: &Turn| match &t.state {
-            TurnState::Finished {
-                result: TurnResult::Completed { files, .. },
-                ..
-            } => files
-                .iter()
-                .zip(&t.refused)
-                .any(|(f, refused)| f.digest == digest && refused.is_none()),
-            _ => false,
-        };
-        let last = |t: &Turn| {
-            let mut turns = self.state.turns.values();
-            !turns.any(|n| n.session == t.session && n.started_at > t.started_at)
-        };
-        let waits = |a: &crate::model::Attempt| {
+        let brings = |a: &Attempt| {
             let turn = self.state.turns.get(&a.turn);
-            a.state == AttemptState::ExposedUnconfirmed
-                && turn.is_some_and(|t| made(t) && last(t))
-                && self
-                    .state
-                    .originals
-                    .get(&a.original)
-                    .is_some_and(|o| matches!(o.phase, Phase::Uncertain { .. }))
+            turn.is_some_and(|t| Self::taken(t).any(|f| f.digest == digest) && !self.expired(t))
+                && self.current(a)
         };
-        self.state.deliveries.values().any(open) || self.state.attempts.values().any(waits)
+        self.state.deliveries.values().any(open) || self.state.attempts.values().any(brings)
     }
 
     /// Nobody knows whether a file arrived: its human is told, once.

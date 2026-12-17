@@ -173,7 +173,7 @@ class Harness:
             self.native.record['finish_after'] = int(d['finish_after'])
         earlier = len(self.native.record['history'])
         self.native.received('continuation' if continuation else 'submit', text)
-        self.entry('user', text)
+        self.entry('user', text, **({'isMeta': True} if continuation else {}))
         if self.seat_out(False) or (d.get('quota_once') and self.native.once('quota', text)):
             self.accepted(text)
             time.sleep(float(d.get('slow') or 0) / 1000.0)
@@ -212,11 +212,6 @@ class Harness:
         self.first_work(d, text)
         if d.get('hook_stop'):
             return self.hook_stopped()
-        if d.get('ask_late'):
-            time.sleep(float(d['ask_late']) / 1000.0)
-            asked = Mcp(*self.mcp)
-            asked.tool('goal_get', {})
-            asked.close()
         if d.get('long_tool'):
             self.tool('long', started=True)
         if d.get('background'):
@@ -235,7 +230,7 @@ class Harness:
             if self.is_interrupt(ev) and d.get('deaf'):
                 continue
             if self.is_interrupt(ev):
-                self.entry('user', '[Request interrupted by user]')
+                self.entry('user', [{'type': 'text', 'text': '[Request interrupted by user]'}])
                 return self.interrupted()
             s = self.is_steer(ev)
             if s is not None and (d.get('steer_drop') or d.pop('steer_drop_first', None)):
@@ -341,7 +336,7 @@ class Harness:
                     self.deferred.append(ev)
         reason = self.stop_hook(continuation is not None)
         if reason:
-            self.entry('user', 'Stop hook feedback:\n' + reason)
+            self.entry('user', 'Stop hook feedback:\n' + reason, isMeta=True)
             objective = reason[len(CONT):] if reason.startswith(CONT) else reason
             return self.turn(reason, continuation=objective)
         self.finished()

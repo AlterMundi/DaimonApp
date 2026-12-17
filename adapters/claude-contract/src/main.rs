@@ -220,23 +220,23 @@ impl Backend for Claude {
         }
         each!(self, kit, m => m.open(kit, req))
     }
-    fn record(
+    fn left(
         &mut self,
-        turn: &daimon_adapter_kit::journal::JTurn,
-    ) -> (Vec<daimon_adapter_kit::Native>, bool) {
-        match &mut self.0 {
-            Some(Mode::Console(m)) => m.record(turn),
-            _ => (Vec::new(), true),
-        }
-    }
-    fn stale(&self, identity: &str) -> bool {
-        matches!(&self.0, Some(Mode::Console(m)) if m.stale(identity))
-    }
-    fn busy(&mut self, kit: &mut Kit) -> bool {
+        kit: &mut Kit,
+        journal: &daimon_adapter_kit::Journal,
+    ) -> Result<Vec<daimon_adapter_kit::Native>, String> {
         match self.mode(kit) {
-            Mode::Console(m) => m.busy(kit),
-            Mode::Sdk(_) => false,
+            Mode::Console(m) => m.left(kit, journal),
+            Mode::Sdk(_) => Ok(Vec::new()),
         }
+    }
+    fn rest(&mut self, kit: &mut Kit) -> Option<String> {
+        let Some(Mode::Console(m)) = &self.0 else {
+            return None;
+        };
+        let read = m.offset;
+        self.anchor(kit)?;
+        self.1.boundary().filter(|_| self.1.offset() == read)
     }
     fn revive(&mut self, kit: &mut Kit) -> Result<(), String> {
         each!(self, kit, m => m.revive(kit))
@@ -388,11 +388,6 @@ impl Backend for Claude {
         match self.mode(kit) {
             Mode::Console(m) => m.tick(kit),
             Mode::Sdk(_) => Vec::new(),
-        }
-    }
-    fn reset(&mut self, kit: &mut Kit) {
-        if let Mode::Console(m) = self.mode(kit) {
-            m.reset(kit);
         }
     }
 }

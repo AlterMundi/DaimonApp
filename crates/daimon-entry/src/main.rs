@@ -74,6 +74,10 @@ pub(crate) struct Config {
     pub flag_store: PathBuf,
     /// The loopback Bot API relay base (`http://127.0.0.1:PORT/bot`).
     pub telegram: String,
+    /// The file with the secret the relay gives files for (only its user can
+    /// read it). None: no file of a message is read.
+    #[serde(default)]
+    pub relay_secret: Option<PathBuf>,
     /// Telegram writes per chat at most once per this many milliseconds.
     #[serde(default = "pacing")]
     pub telegram_pacing_ms: u64,
@@ -488,6 +492,9 @@ fn run(config: Config) -> Result<(), String> {
         attachments: config.attachments(),
     };
     launcher.check(&config.conversation.harness)?;
+    if let Some(file) = &config.relay_secret {
+        media::secret(file)?;
+    }
     let standing = config
         .standing_identity
         .as_ref()

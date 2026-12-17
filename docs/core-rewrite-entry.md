@@ -34,17 +34,22 @@ are neither a picture nor sound.
 
 Telegram's photos, picture documents, voice and audio are read before their
 message is received; the conversation's later messages wait, in order, and a Stop
-does not: it ends the download and the commands at work (the file is then told
-as not read), and what is sent before Resume is read after it. Only what the
+does not: it ends the commands at work, and a download that comes later is let go
+and not kept (the file is then told as not read), and what is sent before Resume is read after it. Only what the
 paired human sends is fetched; from anybody else the caption arrives. The members
 of an album arrive as one message each, with its picture and caption (the old
 engine journals them as controls). The relay's `downloadFile` takes a file id
 and gives the bytes back, so neither the token nor Telegram's path leaves it, and
-only for the file of a message that waits in this conversation's journal
-(`--journal`, the flag store; without it, none). A file is kept once in `DIR/attachments` (0700, files
+only for the file of a message of the paired human (`--human`) that waits in this
+conversation's journal (`--journal`, the flag store), and only to who brings the
+secret both read from one file of mode 0600 (`relay_secret` in the entry's
+configuration, `--secret-file` of the relay): another program of the host gets
+nothing, and what is refused is not looked up at Telegram. Without one of the
+three no file is given. A file is kept once in `DIR/attachments` (0700, files
 0600, named by SHA-256) and goes with its message as an attachment **when the
 harness declares its type**; a day after the last waiting message that carried it,
-it is removed (looked at every hour). A file is at most 20 MiB (Telegram's limit for bots); a turn takes at
+it is removed (looked at every hour); one that the receipt of a message names stays
+until the core has that message. A file is at most 20 MiB (Telegram's limit for bots); a turn takes at
 most 8 files and 4 MiB together, or one larger file. What a harness gets:
 
 | Harness | Declares | A picture | Any other declared file |
@@ -72,7 +77,8 @@ the profile it selects there by default):
 
 `ffmpeg` decodes the clip first (found in the entry's `PATH`); silence and clips
 over two minutes are not sent. The command gets the file's path last and answers
-`{"text": ...}`. It runs once: a failure, an entry that stopped meanwhile, or a
+`{"text": ...}`. Both commands end with the entry, however it ends, with all they
+started in their process group. It runs once: a failure, an entry that stopped meanwhile, or a
 receipt (`DIR/media`) that cannot be read, is told and not asked again. The person sees "Automatic voice transcript", the
 conversation gets the words (`voice_transcript`), and the sound itself too only
 where the harness declares it, which is Claude. A clip over two minutes goes to
@@ -210,9 +216,7 @@ told, so a notice that could not be written is tried again. `GET /v1/health` say
 `standing_identity`; `ok` stays true. Only where no revision was ever valid does
 the entry refuse to start, with the reason.
 
-A session takes a new revision when its next worker opens it. A console that
-outlived its worker is started again for it if it is idle; if it still runs a
-turn, it keeps the old one until it next starts. A harness that gets
+A session takes a new revision when its next worker opens it. A harness that gets
 its identity in the first prompt (Qwen, Goose, MiniMax) takes it in its next
 native session. There is no Alerts producer in the new core yet, so the incident
 is the notice and the health field; `--identity-check` and `--identity-write` of
@@ -335,14 +339,19 @@ turn. The 3D and image tools (#1555) are a server of the list:
 ```
 
 Muse starts its servers in the conversation's workspace, which `.` names. Each
-package these tools save is written down in `.muse-3d-jobs.jsonl` there. What
-that ledger gained during a turn goes out with the turn's outcome: the model,
-its preview, the concept image and its companions (#1555). The job's receipt,
-which the old engine sends as a file too, stays in the ledger. A package of a
-turn that did not complete, of Muse's own turn, or that may be another asker's
-work is told with its place in the workspace and not sent; so is one written down
-before the prompt, while nothing ran or in a turn whose end could not read the
-ledger. One saved while the adapter was down is neither sent nor told (`check_3d_job` brings it back). Any other adapter declares a file by giving
+package these tools save is written down in `.muse-3d-jobs.jsonl` there, by
+its job. A package goes out with the outcome of the turn whose
+`generate_3d_model` or `check_3d_job` gave it, as the result of the tool names
+the job: the model, its preview, the concept image and its companions (#1555).
+The job's receipt, which the old engine sends as a file too, stays in the
+ledger. Every other package that is new there is told once with its place in the
+workspace and not sent: of a turn that did not complete, of Muse's own turn, of
+a tool that ended after its turn, or saved while the adapter was down.
+`check_3d_job` sends it to who asks. The jobs already sent or told are kept in
+the state directory (`muse-jobs-*.json`, 1000 beside those the ledger still
+has); without that file, what the ledger has when the session opens is known. A
+crash just after a notice can repeat it.
+Any other adapter declares a file by giving
 the kit `Native::File {path, name, digest}` during the turn.
 The options of this profile: `attachments`, as for Antigravity (the images are
 also written to `telegram_images/` in the workspace, for the tools that take a
@@ -413,8 +422,8 @@ start only the listed servers refuses to start with one, even an empty one:
 
 - Claude's `console`, where a person at the terminal can change its servers.
 - `qwen` and `minimax`, which the rewrite does not keep.
-- `goose` was not available to test; it needs the same proof with its real
-  program.
+- `goose`, which is pending for the next stage (#1632, do not start before
+  Nicolás launches it); it needs the same proof with its real program.
 
 ## The Claude account pool (#1628)
 

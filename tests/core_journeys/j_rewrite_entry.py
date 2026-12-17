@@ -499,15 +499,17 @@ def isolated_start(x):
     x.say('/STOP')
     wait('/STOP stops', lambda: any(c['stopped'] for c in x.observe()['conversations'] if c['id'] == x.rewrite))
     # A photo captioned "/resume" is an ordinary message: only an operation
-    # the old engine recognized changes state (review r3).
+    # the old engine recognized changes state (review r3). Its file is not read
+    # while the conversation is stopped, so it waits for the Resume (#1554).
     captioned = j.admit(None, topic=8, message_fields={
         'caption': '/resume', 'photo': [{'file_id': 'p1', 'file_unique_id': 'u1', 'width': 1, 'height': 1}]})
-    wait('the captioned photo is an original of #Rewrite',
-         lambda: x.originals(lambda o: o.get('dedup') == f'tg:{captioned}'), 20)
-    time.sleep(2)
+    photo = lambda: x.originals(lambda o: o.get('dedup') == f'tg:{captioned}')
+    time.sleep(3)
     assert any(c['stopped'] for c in x.observe()['conversations'] if c['id'] == x.rewrite), 'a caption lifted the stop'
+    assert not photo(), 'a file was read while the conversation was stopped'
     x.say('/resume')
     wait('/resume resumes', lambda: not any(c['stopped'] for c in x.observe()['conversations'] if c['id'] == x.rewrite))
+    wait('the captioned photo is an original of #Rewrite', photo, 20)
     after = f'after status {time.time_ns()}'
     x.say(after)
     wait('#Rewrite still serves', lambda: x.posts(after))

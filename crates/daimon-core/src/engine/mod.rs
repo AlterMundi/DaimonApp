@@ -28,6 +28,7 @@ use serde::{Deserialize, Serialize};
 use crate::contract::{AdapterConfig, Capabilities, Descriptor, ProbeResult, Request};
 use crate::error::CoreError;
 use crate::events::{CoreEvent, EventKind};
+use crate::files::Root;
 use crate::ids::{
     AttemptId, ConsultationId, ConversationId, DeliveryId, HarnessName, HoldId, OriginalId,
     SessionId, Timestamp, TurnId,
@@ -283,6 +284,9 @@ pub(crate) struct Link {
     /// The core asked the host to end this worker and has not yet observed
     /// its end.
     pub ending: bool,
+    /// Its turn is over and a steer of it has no answer yet: how long that is
+    /// waited for.
+    pub steers_due: Option<Timestamp>,
 }
 
 /// A session that does not open (#1665).
@@ -330,6 +334,9 @@ pub struct Core {
     meta_writes: Vec<(String, String)>,
     /// Files kept (or dropped, `None`) with it, by digest.
     pub(crate) file_writes: BTreeMap<String, Option<Vec<u8>>>,
+    /// The directories files are read from, held (not stored).
+    pub(crate) output_root: Option<Root>,
+    pub(crate) workspaces: BTreeMap<String, Root>,
     /// Calls of [`Core::observe`] (the full view), for the benchmark.
     pub(crate) observe_calls: std::cell::Cell<u64>,
     /// The operation changed state in memory only ([`Core::put_turn_volatile`]).
@@ -459,6 +466,8 @@ impl Core {
     /// turns wait for their adapter's recovered evidence.
     pub fn open(store: Store, config: CoreConfig, now: Timestamp) -> Result<Self, CoreError> {
         let state = State::load(&store)?;
+        let outputs = config.adapter.outputs.as_ref();
+        let output_root = outputs.and_then(|dir| Root::made(dir.as_ref()).ok());
         let mut core = Self {
             state,
             store,
@@ -475,6 +484,8 @@ impl Core {
             depth: 0,
             meta_writes: Vec::new(),
             file_writes: BTreeMap::new(),
+            output_root,
+            workspaces: BTreeMap::new(),
             observe_calls: std::cell::Cell::new(0),
             volatile: false,
             wake: std::sync::Arc::default(),

@@ -9,6 +9,7 @@ progress and the final answer, and reports the usual worker outcome.
 """
 import fcntl
 from datetime import datetime, timedelta, timezone
+from uuid import NAMESPACE_URL, uuid5
 import hashlib
 import importlib.util
 import base64
@@ -1053,12 +1054,14 @@ def turn_wait_log(state):
 def console_notice(profile, source, text):
     """Best-effort visible notice in the console's topic through Gateway's owner control.
 
-    `source` deduplicates the notice. The notice never carries diagnostics.
+    `source` deduplicates the notice: Gateway takes UUIDs only, so it goes as one
+    derived from it (#1693). The notice never carries diagnostics.
     """
     forward = profile.get("forward")
     if not isinstance(forward, dict) or not all(
             isinstance(forward.get(key), str) and forward[key] for key in ("chat", "thread", "gateway", "config")):
         return False
+    source = str(uuid5(NAMESPACE_URL, f"console-notice/{forward['chat']}/{forward['thread']}/{source}"))
     try:
         result = subprocess.run([forward["gateway"], "--control", forward["config"], "topics", "console-output",
                                  forward["chat"], forward["thread"], source,
@@ -1078,7 +1081,9 @@ def quota_notice(limit):
     reset = limit.get("resets_at") if isinstance(limit, dict) else None
     when = ""
     if isinstance(reset, (int, float)):
-        when = " hasta las " + datetime.fromtimestamp(reset, timezone.utc).strftime("%H:%M") + " (UTC)"
+        # People read Argentina's time (UTC-3); the machines keep UTC.
+        local = datetime.fromtimestamp(reset, timezone(timedelta(hours=-3)))
+        when = " hasta las " + local.strftime("%H:%M") + " (hora de Argentina)"
     return (f"Esta cuenta llegó a su límite de uso{when}. Tu mensaje quedó recibido: "
             "sigo con otra cuenta o cuando se libere el límite.")
 

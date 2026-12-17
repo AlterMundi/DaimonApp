@@ -12,6 +12,7 @@ N3. the entry stops while a clip is written down: it is told, not asked twice.
 N4. a Stop is applied while a clip is still being written down, and the clip
     is told as not read.
 N5. what cannot be read is told with its reason and the caption still arrives.
+N5b. a download that hangs ends: the caption and what was said after it arrive.
 N6. a clip over two minutes, and any sound that is not a voice message, goes as
     a file, never written down, to a harness that declares sound (#1538).
 N7. nothing is written down once the person stopped: a clip that still comes
@@ -182,6 +183,9 @@ def stopped_meanwhile():
         wait('the notice', lambda: x.texts('not asked twice'))
         x.say('Hello')
         wait('the next answer', lambda: x.texts('Hello'))
+        x.command('/stop')
+        wait('the stop', lambda: x.texts('Stopped'))
+        wait('the end of the transcriber and its child', lambda: not x.alive('asr'), 1)
         assert x.asked() == ['pay it'] and len(x.originals()) == 1 and len(x.texts('not asked twice')) == 1
 
 
@@ -219,6 +223,18 @@ def unread():
         assert o['text'].startswith('[A Telegram photo came with this message and was not read') and not o['attachments'], o
 
 
+def hangs():
+    with In() as x:
+        x.bot.give.clear()
+        x.send('p1', JPEG, 'photo', caption='Look here')
+        x.say('and a text after it')
+        wait('the notice', lambda: x.texts('could not be downloaded; send it again. Only its caption'), 90)
+        wait('both answers', lambda: x.texts('and a text after it'))
+        first, second = x.originals()
+        assert 'Look here' in first['text'] and not first['attachments'] and second['text'] == 'and a text after it', (first, second)
+        assert x.bot.downloads == ['p1'] * 3, x.bot.downloads
+
+
 def stopped_first():
     with In() as x:
         x.say('Hello')
@@ -232,6 +248,8 @@ def stopped_first():
         x.bot.give.set()
         time.sleep(2)
         assert x.asked() == [] and x.bot.downloads == ['v1'], (x.asked(), x.bot.downloads)
+        kept = x.root / 'entry' / 'attachments'
+        assert not kept.exists() or not list(kept.iterdir()), 'what came after the Stop was kept'
         x.command('/resume')
         wait('the transcript', lambda: x.texts('Automatic voice transcript:\nof meanwhile'))
         assert x.asked() == ['of meanwhile'], x.asked()
@@ -263,6 +281,7 @@ def once_whatever_fails():
         wait('the decoder', lambda: x.alive('bin/ffmpeg'))
         x.restart()
         wait('the transcript', lambda: x.texts('slow to decode'))
+        wait('the end of the first decoder', lambda: not x.alive('bin/ffmpeg'), 2)
         assert (x.bot.downloads, x.asked()) == (['v1', 'v2'], ['pay once', 'slow to decode']), (x.bot.downloads, x.asked())
 
         wait('the item to be settled', lambda: not list(receipts.iterdir()))
@@ -297,8 +316,9 @@ def another_sender():
 
 def relay_files():
     with In() as x:
-        def get(file_id):
-            req = urllib.request.Request(f'{x.relay}/downloadFile', json.dumps({'file_id': file_id}).encode())
+        def get(file_id, secret=x.secret):
+            req = urllib.request.Request(f'{x.relay}/downloadFile', json.dumps({'file_id': file_id}).encode(),
+                                         {'X-Relay-Secret': secret} if secret else {})
             try:
                 with urllib.request.urlopen(req, timeout=10) as r:
                     return r.status
@@ -317,6 +337,17 @@ def relay_files():
         got = [get(f) for f in ('other', 'there', 'quoted', 'mine', None, ['mine'])]
         assert got == [403] * 6 and x.bot.looked_up == ['mine'], (got, x.bot.looked_up)
 
+        # While both wait: only the entry gets one, and only the paired human's.
+        x.command('/stop')
+        wait('the stop', lambda: x.texts('Stopped'))
+        x.send('waits', b'x')
+        x.send('theirs', b'x', **{'from': {'id': 200}})
+        wait('both', lambda: len(x.journal("SELECT 1 FROM journal WHERE taken_by = 'new' AND applied = 0")) == 2)
+        got = [get('waits', None), get('waits', 'x' * 64), get('theirs', None), get('theirs')]
+        assert got == [403] * 4 and x.bot.looked_up == ['mine'], (got, x.bot.looked_up)
+        assert get('waits') == 200 and x.bot.looked_up == ['mine', 'waits'], x.bot.looked_up
+        assert x.secret not in x.relay_log.read_text() + (x.root / 'entry.log').read_text()
+
 
 def kept_a_day():
     with In() as x:
@@ -331,6 +362,20 @@ def kept_a_day():
         wait('the old file to go', lambda: not old.exists() and not old.with_suffix('.jpg').exists())
         assert new.exists()
 
+        # One whose message the core does not have yet, after a long time off.
+        x.entry.kill()
+        x.entry.wait(10)
+        x.send('v1', b'never asked for')
+        digest = hashlib.sha256(b'sound').hexdigest()
+        (kept / digest).write_bytes(b'sound')
+        os.utime(kept / digest, (time.time() - 3 * 86400,) * 2)
+        file = {'name': 'voice.ogg', 'media_type': 'audio/ogg', 'bytes': 5, 'digest': f'sha256:{digest}'}
+        (x.root / 'entry' / 'media' / f'{x.n}.json').write_text(json.dumps({'Done': {'Speech': ['said before', file]}}))
+        x.start()
+        wait('the answer', lambda: [t for t in x.texts('said before') if t.startswith('Reply')])
+        assert x.originals()[-1]['attachments'] == [file] and (kept / digest).read_bytes() == b'sound', x.originals()[-1]
+        assert x.bot.downloads == ['p1'] and not x.asked(), x.bot.downloads
+
 
 if __name__ == '__main__':
     run([('N1 a picture is downloaded once and goes with its message', picture),
@@ -339,6 +384,7 @@ if __name__ == '__main__':
          ('N3 a clip being written down when the entry stops is not asked twice', stopped_meanwhile),
          ('N4 a Stop does not wait for a clip', stop),
          ('N5 what cannot be read is told', unread),
+         ('N5b a download that hangs ends', hangs),
          ('N7 nothing is written down once the person stopped', stopped_first),
          ('N8 nothing is done twice, whatever fails', once_whatever_fails),
          ('N9 the members of an album arrive', album),

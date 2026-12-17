@@ -190,7 +190,6 @@ impl Codex {
             mcp: o.map(|o| o.mcp.clone()).unwrap_or_default(),
             helper: String::new(),
             started: true,
-            transcript: None,
             fresh: None,
         }
     }

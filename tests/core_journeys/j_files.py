@@ -18,6 +18,7 @@ usage: j_files.py <daimon-test-entry> <daimon-reference-adapter>
 import json
 import os
 import pathlib
+import secrets
 import subprocess
 import sys
 import tempfile
@@ -56,10 +57,14 @@ class Rig:
         self.root = pathlib.Path(self.tmp.name)
         self.bot, self.n, self.procs = FakeBot(), 0, []
         (self.root / 'token').write_text('TEST')
+        self.secret = secrets.token_hex(32)
+        (self.root / 'secret').write_text(self.secret + '\n')
+        (self.root / 'secret').chmod(0o600)
         self.relay_log = self.root / 'relay.log'
         self.procs.append(subprocess.Popen(
             [sys.executable, '-B', str(RELAY), '--token-file', str(self.root / 'token'), '--chat', str(CHAT),
-             '--thread', str(THREAD), '--journal', str(self.root / 'flag.sqlite'), '--log', str(self.relay_log), '--api', self.bot.api.rsplit('/bot', 1)[0]]))
+             '--thread', str(THREAD), '--journal', str(self.root / 'flag.sqlite'), '--human', '100',
+             '--secret-file', str(self.root / 'secret'), '--log', str(self.relay_log), '--api', self.bot.api.rsplit('/bot', 1)[0]]))
         wait('the relay', lambda: self.relay_log.exists() and 'listen' in self.relay_log.read_text())
         self.relay = 'http://' + json.loads(self.relay_log.read_text().splitlines()[0])['listen'] + '/bot'
         self.flag('assign', KEY, 'new')
@@ -68,6 +73,7 @@ class Rig:
             'adapter': {'program': str(pathlib.Path(ADAPTER).resolve()), 'profile': 'journey', 'args': []},
             'conversation': {'id': KEY, 'name': 'Files', 'harness': 'reference'},
             'flag_store': str(self.root / 'flag.sqlite'), 'telegram': self.relay, 'telegram_pacing_ms': 0,
+            'relay_secret': str(self.root / 'secret'),
             'status': '127.0.0.1:0', 'ready_file': str(self.root / 'ready.json'),
             'human': '100', 'being': 'test-being', 'embodiment': 'test-body',
             **{k: v(self.root) if callable(v) else v for k, v in self.config.items()}}))
