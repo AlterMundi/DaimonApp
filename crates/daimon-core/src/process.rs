@@ -68,7 +68,7 @@ impl ProcessId {
         self.runs().then_some(fd)
     }
 
-    /// The running processes whose parent is one of these, but this one.
+    /// The running processes whose parent is one of these.
     fn children(of: &[(Self, OwnedFd)]) -> Vec<Self> {
         let Some(boot) = boot() else {
             return Vec::new();
@@ -80,9 +80,7 @@ impl ProcessId {
             .filter_map(|e| e.file_name().to_str()?.parse::<u32>().ok())
             .filter_map(|pid| stat(pid).map(|(parent, start)| (pid, parent, start)))
             .filter(|(pid, parent, _)| {
-                of.iter().any(|(p, _)| p.pid == *parent)
-                    && of.iter().all(|(p, _)| p.pid != *pid)
-                    && *pid != std::process::id()
+                of.iter().any(|(p, _)| p.pid == *parent) && of.iter().all(|(p, _)| p.pid != *pid)
             })
             .map(|(pid, _, start)| Self {
                 pid,
@@ -92,8 +90,8 @@ impl ProcessId {
             .collect()
     }
 
-    /// Kills this process and everything below it (but the caller, where it is
-    /// one of those), and waits until none of them runs: true only then. Each is stopped before its children are
+    /// Kills this process and everything below it, and waits until none of
+    /// them runs: true only then. Each is stopped before its children are
     /// listed, so none starts another or leaves the tree meanwhile. One that
     /// had already left it (its parent ended before) is not found.
     #[must_use]

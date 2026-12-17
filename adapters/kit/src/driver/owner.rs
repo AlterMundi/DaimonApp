@@ -81,8 +81,7 @@ impl<B: Backend> Driver<B> {
                 // is not a writer anyone can follow.
                 Ok(()) => {
                     let left = Lease::read(&path)?.unwrap_or_default();
-                    let kept = left.kept.iter().map(|k| &k.process);
-                    if left.natives.iter().chain(kept).all(|p| p.terminate(END)) {
+                    if left.natives.iter().all(|p| p.terminate(END)) {
                         break true;
                     }
                 }
@@ -149,7 +148,6 @@ impl<B: Backend> Driver<B> {
                 stale: true,
             };
             lock.write()?;
-            self.kit.lease = std::path::absolute(lock.path.with_extension("lock")).ok();
             self.lock = Some(lock);
         }
         Ok(taken)
@@ -167,27 +165,14 @@ impl<B: Backend> Driver<B> {
     /// Writes down the harness processes started since the last time; done
     /// with the journal, so before anything is sent to them.
     pub(super) fn record_natives(&mut self) -> std::io::Result<()> {
-        let new = !self.kit.started.is_empty() || self.kit.kept.is_some();
+        let new = !self.kit.started.is_empty();
         let Some(lock) = self.lock.as_mut().filter(|l| new || l.stale) else {
             return Ok(());
         };
         let started = self.kit.started.drain(..).filter_map(ProcessId::of);
         lock.record.natives.retain(ProcessId::runs);
         lock.record.natives.extend(started);
-        lock.record.kept = self.kit.kept.take().or(lock.record.kept.take());
         lock.write()
-    }
-
-    /// What outlives this worker does so for its term only.
-    pub(super) fn renew(&mut self) {
-        if let Some(lock) = &mut self.lock
-            && self.renewed.elapsed() > self.kit.term() / 4
-        {
-            if let Err(e) = lock.write() {
-                eprintln!("the lease cannot be renewed: {e}");
-            }
-            self.renewed = Instant::now();
-        }
     }
 
     /// The next worker asks about the turn this one kept from the last core,

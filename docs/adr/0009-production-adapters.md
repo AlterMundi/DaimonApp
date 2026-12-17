@@ -183,9 +183,6 @@ cannot act out.
    refused as busy, and the core sends it again. Where a prompt still got into
    such a turn, no answer can be told to be its own, and it is uncertain.
 
-   A console for which no next worker comes ends with its term of 24 h, or when its
-   session is over (#1635, `daimon_core::lease`).
-
    A service manager that kills the whole control group cuts the turn anyway:
    a unit of the new core needs `KillMode=process`, or a stop only when no turn
    runs.
