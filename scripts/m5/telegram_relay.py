@@ -7,11 +7,14 @@ command line or in the core's configuration) and forwards only the writes the
 entry makes (messages and drafts, never reactions), only to the one test
 conversation. A file goes as multipart/form-data, with the same filter.
 `downloadFile` gives the bytes of a file, by its file id (getFile and the
-download in one; only the bytes come back), and only of one that a message of
-this conversation brings while it waits in the engine flag's journal for the new
-engine. Without --journal no file is given:
+download in one; only the bytes come back), only to who sends the secret of
+--secret-file (a file of 0600 that the entry reads too), and only of one that a
+message of --human in this conversation brings while it waits in the engine
+flag's journal for the new engine. Without these three no file is given, and what
+is refused is not looked up:
 
-  telegram_relay.py --token-file FILE --listen 127.0.0.1:PORT --chat CHAT --thread THREAD --journal FLAG_STORE
+  telegram_relay.py --token-file FILE --listen 127.0.0.1:PORT --chat CHAT --thread THREAD
+                    --journal FLAG_STORE --human ID --secret-file FILE
 
 The entry's Bot API base is then http://127.0.0.1:PORT/bot (no token).
 getUpdates is refused: the old engine's TeleDaimon stays the only poller.
@@ -20,8 +23,10 @@ import argparse
 import contextlib
 import email
 import email.policy
+import hmac
 import http.client
 import json
+import os
 import pathlib
 import sqlite3
 import sys
@@ -60,23 +65,35 @@ def form(content_type, body):
     return fields
 
 
-def brings(update, file_id):
-    """Whether the message of an update brings this file, itself: what it
-    quotes or answers does not count."""
+def brings(update, human, file_id):
+    """Whether the message of an update is this person's and brings this file,
+    itself: what it quotes or answers does not count."""
     message = update.get('message') or update.get('edited_message') or {}
+    if (message.get('from') or {}).get('id') != human:
+        return False
     files = [f for v in message.values() for f in (v if isinstance(v, list) else [v]) if isinstance(f, dict)]
     return any(f.get('file_id') == file_id for f in files)
 
 
-def waits(journal, conversation, file_id):
-    """Whether a message that this conversation's entry has not settled yet
-    brings this file."""
-    if not journal or not isinstance(file_id, str):
+def waits(journal, conversation, human, file_id):
+    """Whether a message of this person that this conversation's entry has not
+    settled yet brings this file."""
+    if not journal or human is None or not isinstance(file_id, str):
         return False
     with contextlib.closing(sqlite3.connect(pathlib.Path(journal).resolve().as_uri() + '?mode=ro', uri=True, timeout=10)) as db:
         found = db.execute("SELECT payload FROM journal WHERE conversation = ? AND entry = 'telegram'"
                            " AND taken_by = 'new' AND applied = 0", (conversation,))
-        return any(brings(json.loads(payload), file_id) for payload, in found)
+        return any(brings(json.loads(payload), human, file_id) for payload, in found)
+
+
+def shared(path):
+    """The secret of a file that only its user can read."""
+    if os.stat(path).st_mode & 0o077:
+        sys.exit(f'{path}: others can read the secret')
+    secret = pathlib.Path(path).read_text().strip()
+    if len(secret) < 32:
+        sys.exit(f'{path}: the secret is shorter than 32 characters')
+    return secret.encode()
 
 
 def main():
@@ -86,10 +103,13 @@ def main():
     p.add_argument('--chat', type=int, required=True)
     p.add_argument('--thread', type=int, required=True)
     p.add_argument('--journal', default=None, help='the engine flag store: whose files may be downloaded')
+    p.add_argument('--human', type=int, default=None, help='the paired human: only files of this person')
+    p.add_argument('--secret-file', default=None, help='the secret a download must bring, shared with the entry')
     p.add_argument('--log', default=None)
     p.add_argument('--api', default='https://api.telegram.org', help='another Bot API (tests)')
     a = p.parse_args()
     token = open(a.token_file).read().strip()
+    secret = shared(a.secret_file) if a.secret_file else None
     host, port = a.listen.rsplit(':', 1)
     out = open(a.log, 'a', buffering=1) if a.log else sys.stderr
 
@@ -114,9 +134,13 @@ def main():
 
         def download(self, body):
             """The bytes of one file. Its path and the token stay here."""
+            given = (self.headers.get('X-Relay-Secret') or '').encode()
+            if secret is None or not hmac.compare_digest(given, secret):
+                note({'refused': 'downloadFile', 'reason': 'not the entry'})
+                return self.reply(403, {'ok': False, 'description': 'relay: not the entry'})
             try:
                 file_id = json.loads(body)['file_id']
-                if not waits(a.journal, f'{a.chat}:{a.thread}', file_id):
+                if not waits(a.journal, f'{a.chat}:{a.thread}', a.human, file_id):
                     note({'refused': 'downloadFile', 'reason': 'of no message that waits here'})
                     return self.reply(403, {'ok': False, 'description': 'relay: of no message that waits here'})
                 asked = urllib.request.Request(f'{a.api}/bot{token}/getFile', data=json.dumps({'file_id': file_id}).encode(),

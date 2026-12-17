@@ -34,17 +34,22 @@ are neither a picture nor sound.
 
 Telegram's photos, picture documents, voice and audio are read before their
 message is received; the conversation's later messages wait, in order, and a Stop
-does not: it ends the download and the commands at work (the file is then told
-as not read), and what is sent before Resume is read after it. Only what the
+does not: it ends the commands at work, and a download that comes later is let go
+and not kept (the file is then told as not read), and what is sent before Resume is read after it. Only what the
 paired human sends is fetched; from anybody else the caption arrives. The members
 of an album arrive as one message each, with its picture and caption (the old
 engine journals them as controls). The relay's `downloadFile` takes a file id
 and gives the bytes back, so neither the token nor Telegram's path leaves it, and
-only for the file of a message that waits in this conversation's journal
-(`--journal`, the flag store; without it, none). A file is kept once in `DIR/attachments` (0700, files
+only for the file of a message of the paired human (`--human`) that waits in this
+conversation's journal (`--journal`, the flag store), and only to who brings the
+secret both read from one file of mode 0600 (`relay_secret` in the entry's
+configuration, `--secret-file` of the relay): another program of the host gets
+nothing, and what is refused is not looked up at Telegram. Without one of the
+three no file is given. A file is kept once in `DIR/attachments` (0700, files
 0600, named by SHA-256) and goes with its message as an attachment **when the
 harness declares its type**; a day after the last waiting message that carried it,
-it is removed (looked at every hour). A file is at most 20 MiB (Telegram's limit for bots); a turn takes at
+it is removed (looked at every hour); one that the receipt of a message names stays
+until the core has that message. A file is at most 20 MiB (Telegram's limit for bots); a turn takes at
 most 8 files and 4 MiB together, or one larger file. What a harness gets:
 
 | Harness | Declares | A picture | Any other declared file |
@@ -72,7 +77,8 @@ the profile it selects there by default):
 
 `ffmpeg` decodes the clip first (found in the entry's `PATH`); silence and clips
 over two minutes are not sent. The command gets the file's path last and answers
-`{"text": ...}`. It runs once: a failure, an entry that stopped meanwhile, or a
+`{"text": ...}`. Both commands end with the entry, however it ends, with all they
+started in their process group. It runs once: a failure, an entry that stopped meanwhile, or a
 receipt (`DIR/media`) that cannot be read, is told and not asked again. The person sees "Automatic voice transcript", the
 conversation gets the words (`voice_transcript`), and the sound itself too only
 where the harness declares it, which is Claude. A clip over two minutes goes to

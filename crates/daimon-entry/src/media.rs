@@ -12,7 +12,7 @@
 
 use std::collections::BTreeMap;
 use std::io::{ErrorKind, Read as _, Write as _};
-use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
+use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _, PermissionsExt as _};
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -50,6 +50,15 @@ const SWEEP: Duration = Duration::from_secs(3600);
 /// How long after the last look that found it needed a file goes: at least a
 /// day after the last waiting message that carried it.
 const KEPT: Duration = Duration::from_secs(25 * 3600);
+const STOPPED: &str = "the person stopped";
+/// Runs a command, and ends its whole group when the standard input closes:
+/// this entry holds the other end, so no command outlives it, however it ends.
+const TIED: &str = r#"exec 3<&0 </dev/null
+"$@" 3<&- &
+command=$!
+{ read -r _ <&3; kill -9 0; } >/dev/null &
+exec 3<&- >/dev/null
+wait $command"#;
 /// How much of a transcript the person is shown.
 const SHOWN: usize = 1_800;
 
@@ -296,12 +305,13 @@ impl Media {
         };
         self.swept = Some(Instant::now());
         let waits = |name: &str| items.iter().any(|e| e.seq.to_string() == name);
-        for e in items {
-            if let Ok(Some(Step::Kept(f) | Step::Done(Got::File(f)))) = step(&self.receipt(e.seq)) {
-                needed.insert(f.digest);
-            }
-        }
         sweep(&self.receipts(), waits);
+        // A receipt that is left is of a message the core does not have yet.
+        let receipts = std::fs::read_dir(self.receipts());
+        for receipt in receipts.into_iter().flatten().flatten() {
+            let step = step(&receipt.path()).ok().flatten();
+            needed.extend(step.and_then(Step::file).map(|f| f.digest));
+        }
         sweep(&self.config.attachments(), |name| {
             needed.contains(&format!("sha256:{name}"))
         });
@@ -335,6 +345,31 @@ enum Step {
     /// The command was started.
     Asked,
     Done(Got),
+}
+
+impl Step {
+    /// The file it names, which its message still needs.
+    fn file(self) -> Option<Attachment> {
+        match self {
+            Self::Kept(file) | Self::Done(Got::File(file)) => Some(file),
+            Self::Done(Got::Speech(_, file)) => file,
+            Self::Asked | Self::Done(Got::Nothing(_)) => None,
+        }
+    }
+}
+
+/// The secret this entry and its relay share: one line in a file that only
+/// their user can read.
+pub(crate) fn secret(path: &Path) -> Result<String, String> {
+    let mode = std::fs::metadata(path).map(|m| m.permissions().mode());
+    if mode.is_ok_and(|m| m & 0o077 != 0) {
+        return Err("others can read the relay's secret".into());
+    }
+    let text = std::fs::read_to_string(path).map_err(|e| format!("the relay's secret: {e}"))?;
+    let secret = text.trim();
+    let plain = secret.len() >= 32 && secret.chars().all(|c| c.is_ascii_graphic());
+    let plain = plain.then(|| secret.to_string());
+    plain.ok_or("the relay's secret is not one line of 32 characters or more".into())
 }
 
 /// The step an item reached; an error when there is one that cannot be read.
@@ -390,7 +425,7 @@ impl Reader {
         let body = json!(step).to_string();
         self.stopped
             .unless(|| write(&self.receipt, body.as_bytes()))
-            .ok_or("the person stopped")?
+            .ok_or(STOPPED)?
             .map_err(|e| format!("this entry cannot write ({e})"))
     }
 
@@ -478,16 +513,26 @@ impl Reader {
         }
         let url = format!("{}/downloadFile", self.config.telegram);
         let ask = json!({ "file_id": b.file_id }).to_string();
+        // The relay gives files only to who has the same secret.
+        let secret = self.config.relay_secret.as_deref().map(secret).transpose();
+        let secret = secret.map_err(|e| format!("this entry cannot ask for it ({e})"))?;
+        let headers = [
+            ("Content-Type", "application/json"),
+            ("X-Relay-Secret", secret.as_deref().unwrap_or_default()),
+        ];
         for wait in [1, 4, 0] {
             if self.stopped.is() {
                 break;
             }
             let wait_for = Duration::from_secs(60);
-            match http::post(&url, "application/json", ask.as_bytes(), wait_for) {
+            match http::post_with(&url, &headers, ask.as_bytes(), wait_for) {
                 Sent::Answered { status: 200, body } if body.len() as u64 > most => {
                     return Err(large());
                 }
-                Sent::Answered { status: 200, body } => return Ok(body),
+                Sent::Answered { status: 200, body } => {
+                    // What came after a Stop is let go.
+                    return self.stopped.unless(|| body).ok_or(STOPPED.into());
+                }
                 Sent::Answered { status, .. } if status < 500 && status != 429 => {
                     return Err("Telegram does not give it".into());
                 }
@@ -511,7 +556,10 @@ impl Reader {
     ) -> Result<(Attachment, PathBuf), String> {
         let digest = digest(body);
         let path = self.path(&digest);
-        write(&path, body).map_err(|e| format!("it could not be kept ({e})"))?;
+        self.stopped
+            .unless(|| write(&path, body))
+            .ok_or(STOPPED)?
+            .map_err(|e| format!("it could not be kept ({e})"))?;
         let file = Attachment {
             name: b.name.clone(),
             media_type: media_type.into(),
@@ -531,7 +579,7 @@ impl Reader {
             .transcription_command
             .split_first()
             .ok_or("this entry has nobody to write it down")?;
-        let mut decode = Command::new("ffmpeg");
+        let mut decode = tied("ffmpeg");
         decode.args(["-v", "error", "-nostdin", "-i"]).arg(path);
         decode.args(["-vn", "-ac", "1", "-ar", "16000", "-f", "f32le", "pipe:1"]);
         let wait = Duration::from_secs(15);
@@ -545,7 +593,7 @@ impl Reader {
             return Err("nothing is heard in it".into());
         }
         self.reached(&Step::Asked)?;
-        let mut command = Command::new(program);
+        let mut command = tied(program);
         command.args(args).arg(path);
         let wait = Duration::from_secs(voice.timeout_seconds);
         run(command, 64 * 1024, wait, &self.stopped)
@@ -592,14 +640,22 @@ fn write(path: &Path, body: &[u8]) -> std::io::Result<()> {
         .map_or(Ok(()), |dir| std::fs::File::open(dir)?.sync_all())
 }
 
+/// A command that ends with this process ([`run`] gives it its input).
+fn tied(program: &str) -> Command {
+    let mut command = Command::new("/bin/sh");
+    command.args(["-c", TIED, "sh", program]);
+    command
+}
+
 /// What a command writes, when it ends well in time with no more than `most`
 /// bytes, and the person does not stop. Nothing it started outlives it.
 fn run(mut command: Command, most: u64, wait: Duration, stopped: &Stopped) -> Option<Vec<u8>> {
     let end = Instant::now() + wait;
     command.process_group(0);
-    command.stdin(Stdio::null()).stderr(Stdio::null());
+    command.stdin(Stdio::piped()).stderr(Stdio::null());
     command.stdout(Stdio::piped());
     let mut child = stopped.unless(|| command.spawn())?.ok()?;
+    let _input = child.stdin.take(); // open until here it is over
     let mut stdout = child.stdout.take()?.take(most + 1);
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
@@ -697,7 +753,7 @@ mod tests {
     #[test]
     fn a_command_is_bounded_in_time_and_size_and_leaves_nothing_behind() {
         let sh = |script: &str, most: u64| {
-            let mut c = Command::new("sh");
+            let mut c = tied("sh");
             c.args(["-c", script]);
             run(c, most, Duration::from_millis(500), &Stopped::default())
         };
@@ -711,10 +767,29 @@ mod tests {
     }
 
     #[test]
+    fn the_secret_of_the_relay_is_for_its_user_only() {
+        let path = std::env::temp_dir().join(format!("daimon-secret-{}", std::process::id()));
+        let given = |text: &str, mode: u32| {
+            let mode = std::fs::Permissions::from_mode(mode);
+            let set = std::fs::write(&path, text);
+            set.and_then(|()| std::fs::set_permissions(&path, mode))
+                .unwrap_or_else(|e| panic!("{e}"));
+            secret(&path).ok()
+        };
+        let good = "s".repeat(32);
+        assert_eq!(given(&format!("{good}\n"), 0o600), Some(good.clone()));
+        assert_eq!(given(&good, 0o640), None);
+        assert_eq!(given("short", 0o600), None);
+        assert_eq!(given(&format!("{good}\r\nX: y"), 0o600), None);
+        let _ = std::fs::remove_file(&path);
+        assert!(secret(&path).is_err());
+    }
+
+    #[test]
     fn a_stop_ends_a_command_and_lets_none_start() {
         let stopped = Stopped::default();
         let long = || {
-            let mut c = Command::new("sh");
+            let mut c = tied("sh");
             c.args(["-c", "sleep 20 & sleep 20"]);
             run(c, 3, Duration::from_secs(20), &stopped)
         };
