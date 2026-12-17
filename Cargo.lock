@@ -264,6 +264,7 @@ dependencies = [
 name = "daimon-adapter-claude"
 version = "0.1.0"
 dependencies = [
+ "base64",
  "daimon-adapter-kit",
  "daimon-core",
  "serde",

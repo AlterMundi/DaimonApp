@@ -15,6 +15,7 @@ name = "daimon-claude-adapter"
 path = "src/main.rs"
 
 [dependencies]
+base64 = "0.22.1"
 daimon-adapter-kit = { path = "../kit" }
 daimon-core = { path = "../../crates/daimon-core" }
 serde = { version = "1.0.228", features = ["derive"] }

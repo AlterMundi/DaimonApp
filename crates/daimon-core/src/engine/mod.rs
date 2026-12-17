@@ -606,15 +606,20 @@ impl Core {
         key: &str,
         f: impl FnOnce(&mut Self, Timestamp) -> Result<T, CoreError>,
     ) -> Result<Option<T>, CoreError> {
-        let marker = format!("applied:{key}");
-        if self.store.meta(&marker)?.is_some() {
+        if self.applied(key)? {
             return Ok(None);
         }
         self.run(now, |core| {
             let value = f(core, now)?;
+            let marker = format!("applied:{key}");
             core.meta_writes.push((marker, now.0.to_string()));
             Ok(Some(value))
         })
+    }
+
+    /// Whether [`Core::apply_once`] applied the item of this key.
+    pub fn applied(&self, key: &str) -> Result<bool, CoreError> {
+        Ok(self.store.meta(&format!("applied:{key}"))?.is_some())
     }
 
     /// Fault injection: the next `n` commits fail as a store write would.

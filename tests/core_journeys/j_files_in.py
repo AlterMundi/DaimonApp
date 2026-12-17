@@ -1,0 +1,393 @@
+#!/usr/bin/env python3
+"""The pictures and the voice a person sends on Telegram reach the turn
+(#1554), through the production entry and its relay, with the reference
+adapter, a fake Bot API, a fake ffmpeg and a fake transcriber.
+
+N1. a photo with its caption is downloaded once, kept privately under its
+    digest and goes with its message, also when the entry restarts; a picture
+    sent as a document too.
+N2. a voice message is written down once; the person sees the words and the
+    conversation answers them. A message sent after it waits for it.
+N3. the entry stops while a clip is written down: it is told, not asked twice.
+N4. a Stop is applied while a clip is still being written down, and the clip
+    is told as not read.
+N5. what cannot be read is told with its reason and the caption still arrives.
+N5b. a download that hangs ends: the caption and what was said after it arrive.
+N6. a clip over two minutes, and any sound that is not a voice message, goes as
+    a file, never written down, to a harness that declares sound (#1538).
+N7. nothing is written down once the person stopped: a clip that still comes
+    down is let go, the commands of one at work end with their children, and a
+    clip sent before Resume waits for it.
+N8. an item the journal cannot mark as done, and a restart while a clip is
+    decoded, download and write down nothing twice; a receipt that cannot be
+    read is told and nothing is asked.
+N9. the members of an album, which the old engine journals as controls, arrive
+    each with its picture and caption.
+N10. only the paired human's files are read.
+N11. the relay gives only the file of a message of this conversation that waits.
+N12. a file goes a day after the last message that needs it, without another
+    one arriving.
+What a harness that takes pictures only gets, and one that opens files by their
+path: K63 to K66 of core_routes/kit_checks.py.
+
+usage: j_files_in.py <daimon-test-entry> <daimon-reference-adapter>
+"""
+import contextlib
+import hashlib
+import json
+import os
+import sqlite3
+import stat
+import sys
+import time
+import urllib.error
+import urllib.request
+
+from harness import run
+from j_files import KEY, Rig, wait
+
+PNG = b'\x89PNG\r\n\x1a\n picture'
+JPEG = b'\xff\xd8\xff picture'
+# The clip itself says what is heard in it and how long the transcriber takes.
+# Both say who they are, and who their child is.
+WORK = """
+def work(seconds):
+    import os, subprocess
+    child = subprocess.Popen(['sleep', str(seconds)])
+    with open(sys.argv[0] + '.pids', 'a') as pids:
+        pids.write(f'{os.getpid()} {child.pid}\\n')
+    child.wait()
+"""
+FFMPEG = f"""#!{sys.executable}
+import pathlib, struct, sys
+{WORK}
+clip = pathlib.Path(sys.argv[sys.argv.index('-i') + 1]).read_text()
+once = pathlib.Path(sys.argv[0] + '.once')
+if clip == 'slow to decode' and not once.exists():
+    once.touch()
+    work(60)
+sys.exit(1) if clip == 'broken' else sys.stdout.buffer.write(struct.pack('<f', 0 if clip == 'silence' else 0.5) * 16000)
+"""
+ASR = f"""#!{sys.executable}
+import json, pathlib, sys
+{WORK}
+assert sys.argv[1] == '--fixture'
+said, _, slow = pathlib.Path(sys.argv[2]).read_text().partition('|')
+with open(sys.argv[0] + '.log', 'a') as log:
+    log.write(said + '\\n')
+work(float(slow or 0))
+print(json.dumps({{'text': said}}))
+"""
+
+
+class In(Rig):
+    def __init__(self, **config):
+        super().__init__(**config, voice=lambda root: {'transcription_command': [str(root / 'asr'), '--fixture'], 'timeout_seconds': 30})
+
+    def start(self):
+        (self.root / 'bin').mkdir(exist_ok=True)
+        for path, text in ((self.root / 'bin' / 'ffmpeg', FFMPEG), (self.root / 'asr', ASR)):
+            path.write_text(text)
+            path.chmod(0o700)
+        super().start()
+
+    def send(self, file_id, body, kind='voice', journaled='human', **extra):
+        self.bot.files[file_id] = body
+        file = {'file_id': file_id, 'file_size': len(body)}
+        return self.say(kind=journaled, **{kind: [file] if kind == 'photo' else {**file, **extra.pop('file', {})}}, **extra)
+
+    def asked(self):
+        log = self.root / 'asr.log'
+        return log.read_text().splitlines() if log.exists() else []
+
+    def alive(self, program):
+        """The processes of a command that still run."""
+        log = self.root / f'{program}.pids'
+        pids = log.read_text().split() if log.exists() else []
+        def runs(pid):
+            try:
+                with open(f'/proc/{pid}/stat') as f:
+                    return f.read().rsplit(')', 1)[1].split()[0] != 'Z'
+            except OSError:
+                return False
+        return [p for p in pids if runs(p)]
+
+    def command(self, name):
+        return self.say(name, control={'command': name, 'args': ''})
+
+    def journal(self, sql):
+        with contextlib.closing(sqlite3.connect(self.root / 'flag.sqlite', timeout=10)) as db, db:
+            return db.execute(sql).fetchall()
+
+    def originals(self):
+        """What the core keeps of each message, in order."""
+        with contextlib.closing(sqlite3.connect(self.root / 'entry' / 'core.sqlite')) as db:
+            found = [json.loads(body) for body, in db.execute("SELECT body FROM docs WHERE kind = 'original'")]
+        return sorted(found, key=lambda o: int(o['return_address']['message'] or 0))
+
+
+def picture():
+    with In() as x:
+        asked = x.send('p1', JPEG, 'photo', caption='What is this?')
+        [answer] = wait('the answer', lambda: x.texts('What is this?'))
+        assert 'not read' not in answer, answer
+        digest = hashlib.sha256(JPEG).hexdigest()
+        [o] = x.originals()
+        assert (o['text'], o['kind'], o['return_address']['message']) == ('What is this?', {'kind': 'file'}, str(asked)), o
+        assert o['attachments'] == [{'name': 'photo.jpg', 'media_type': 'image/jpeg', 'bytes': len(JPEG),
+                                     'digest': f'sha256:{digest}'}], o
+        kept = x.root / 'entry' / 'attachments'
+        assert (kept / digest).read_bytes() == JPEG
+        assert [stat.S_IMODE(p.stat().st_mode) for p in (kept, kept / digest)] == [0o700, 0o600]
+        x.restart()
+        x.send('d1', PNG, 'document', file={'file_name': 'plan.png', 'mime_type': 'image/png'}, caption='And this?')
+        wait('the next answer', lambda: x.texts('And this?'))
+        assert x.originals()[1]['attachments'][0]['name'] == 'plan.png', x.originals()
+        assert x.bot.downloads == ['p1', 'd1'], x.bot.downloads
+        assert not list((x.root / 'entry' / 'media').iterdir()), 'a receipt is left'
+        log = x.relay_log.read_text()
+        assert 'downloadFile' in log and 'TEST' not in log and 'p1' not in log, log
+
+
+def voice():
+    with In() as x:
+        x.send('v1', b'good morning|1.5')
+        x.say('and a text after it')
+        wait('both answers', lambda: x.texts('and a text after it'))
+        shown = x.bot.sent[0]
+        assert shown['text'] == 'Automatic voice transcript:\ngood morning' and shown['reply_parameters']['message_id'] == 1, shown
+        first, second = x.originals()
+        assert (first['text'], first['kind']) == ('good morning', {'kind': 'voice_transcript'}), first
+        assert (first['receipts']['reception'], second['text']) < (second['receipts']['reception'], 'b'), (first, second)
+        assert x.asked() == ['good morning'], x.asked()
+
+
+def sound_files():
+    with In() as x:
+        for n, (kind, file, name) in enumerate((
+                ('voice', {'duration': 200}, 'voice.ogg'),
+                ('audio', {'duration': 3, 'file_name': 'song.mp3', 'mime_type': 'audio/mpeg'}, 'song.mp3'),
+                ('document', {'file_name': 'take.wav', 'mime_type': 'audio/wav'}, 'take.wav'))):
+            x.send(f'f{n}', b'sound %d' % n, kind, file=file)
+            wait('the answer', lambda: len(x.texts('Reply')) == n + 1)
+            o = x.originals()[n]
+            assert (o['kind'], [a['name'] for a in o['attachments']]) == ({'kind': 'file'}, [name]), o
+        assert not x.asked() and not x.texts('Automatic voice transcript'), x.bot.sent
+
+
+def stopped_meanwhile():
+    with In() as x:
+        x.send('v1', b'pay it|60')
+        wait('the transcriber', x.asked)
+        x.restart()
+        wait('the notice', lambda: x.texts('not asked twice'))
+        x.say('Hello')
+        wait('the next answer', lambda: x.texts('Hello'))
+        x.command('/stop')
+        wait('the stop', lambda: x.texts('Stopped'))
+        wait('the end of the transcriber and its child', lambda: not x.alive('asr'), 1)
+        assert x.asked() == ['pay it'] and len(x.originals()) == 1 and len(x.texts('not asked twice')) == 1
+
+
+def stop():
+    with In() as x:
+        x.say('Work [fixture:hold]')
+        wait('the turn', lambda: any(t['state'] == 'running' for t in x.observe()['turns']))
+        x.send('v1', b'go on|60')
+        wait('the transcriber', x.asked)
+        start = time.time()
+        x.say('/stop', control={'command': '/stop', 'args': ''})
+        wait('the stop', lambda: not any(t['state'] == 'running' for t in x.observe()['turns']), 10)
+        assert time.time() - start < 20
+        wait('the notice', lambda: x.texts('The voice was not read: you stopped'))
+        assert len(x.originals()) == 1, x.originals()
+
+
+def unread():
+    with In() as x:
+        for file_id, body, kind, extra, why in (
+                ('a', b'silence', 'voice', {}, 'nothing is heard'),
+                ('b', b'broken', 'voice', {}, 'cannot be decoded'),
+                ('c', b'', 'voice', {}, 'could not be written down'),
+                ('d', b'x', 'video', {}, 'only pictures'),
+                ('e', b'x', 'document', {'file': {'mime_type': 'application/pdf'}}, 'only pictures'),
+                ('f', b'x', 'document', {'file': {'mime_type': 'image/png', 'file_size': 21 << 20}}, 'over 20 MB')):
+            x.send(file_id, body, kind, **extra)
+            wait(why, lambda: x.texts(f'The {kind} was not read: ') and x.texts(why))
+        assert not x.originals(), x.originals()
+        x.send('g', b'x', 'photo', caption='Look here')
+        del x.bot.files['g']
+        wait('the notice', lambda: x.texts('Only its caption'))
+        wait('the answer', lambda: [t for t in x.texts('Look here') if t.startswith('Reply')])
+        [o] = x.originals()
+        assert o['text'].startswith('[A Telegram photo came with this message and was not read') and not o['attachments'], o
+
+
+def hangs():
+    with In() as x:
+        x.bot.give.clear()
+        x.send('p1', JPEG, 'photo', caption='Look here')
+        x.say('and a text after it')
+        wait('the notice', lambda: x.texts('could not be downloaded; send it again. Only its caption'), 90)
+        wait('both answers', lambda: x.texts('and a text after it'))
+        first, second = x.originals()
+        assert 'Look here' in first['text'] and not first['attachments'] and second['text'] == 'and a text after it', (first, second)
+        assert x.bot.downloads == ['p1'] * 3, x.bot.downloads
+
+
+def stopped_first():
+    with In() as x:
+        x.say('Hello')
+        wait('the answer', lambda: x.texts('Hello'))
+        x.bot.give.clear()
+        x.send('v1', b'of before')
+        wait('the download', lambda: x.bot.downloads)
+        x.command('/stop')
+        wait('the notice', lambda: x.texts('The voice was not read: you stopped'))
+        x.send('v2', b'of meanwhile')
+        x.bot.give.set()
+        time.sleep(2)
+        assert x.asked() == [] and x.bot.downloads == ['v1'], (x.asked(), x.bot.downloads)
+        kept = x.root / 'entry' / 'attachments'
+        assert not kept.exists() or not list(kept.iterdir()), 'what came after the Stop was kept'
+        x.command('/resume')
+        wait('the transcript', lambda: x.texts('Automatic voice transcript:\nof meanwhile'))
+        assert x.asked() == ['of meanwhile'], x.asked()
+        for body, program in ((b'at work|60', 'asr'), (b'slow to decode', 'bin/ffmpeg')):
+            x.send(program.rsplit('/', 1)[-1], body)
+            wait(program, lambda: x.alive(program))
+            x.command('/stop')
+            wait(f'the end of {program}', lambda: not x.alive(program), 5)
+            x.command('/resume')
+        assert x.asked() == ['of meanwhile', 'at work'], x.asked()
+        left = x.root / 'entry' / 'media'
+        wait('no receipt to be left', lambda: not list(left.iterdir()))
+
+
+def once_whatever_fails():
+    with In() as x:
+        x.journal("CREATE TRIGGER no_ack BEFORE UPDATE OF applied ON journal BEGIN SELECT RAISE(FAIL, 'no'); END")
+        x.send('v1', b'pay once')
+        wait('the transcript', lambda: x.texts('Automatic voice transcript'))
+        time.sleep(1.5)
+        x.restart()
+        time.sleep(1.5)
+        assert (x.bot.downloads, x.asked(), len(x.originals())) == (['v1'], ['pay once'], 1), (x.bot.downloads, x.asked())
+        x.journal('DROP TRIGGER no_ack')
+        receipts = x.root / 'entry' / 'media'
+        wait('the item to be settled', lambda: not list(receipts.iterdir()))
+
+        x.send('v2', b'slow to decode')
+        wait('the decoder', lambda: x.alive('bin/ffmpeg'))
+        x.restart()
+        wait('the transcript', lambda: x.texts('slow to decode'))
+        wait('the end of the first decoder', lambda: not x.alive('bin/ffmpeg'), 2)
+        assert (x.bot.downloads, x.asked()) == (['v1', 'v2'], ['pay once', 'slow to decode']), (x.bot.downloads, x.asked())
+
+        wait('the item to be settled', lambda: not list(receipts.iterdir()))
+        (receipts / f'{x.n + 1}.json').write_text('{"Ask')
+        x.send('v3', b'perhaps paid')
+        wait('the notice', lambda: x.texts('The voice was not read: '))
+        assert x.asked() == ['pay once', 'slow to decode'], x.asked()
+
+
+def album():
+    with In() as x:
+        for n, body in enumerate((JPEG, PNG)):
+            x.send(f'a{n}', body, 'photo', journaled='control', caption=f'Member {n}', media_group_id='g')
+            wait('the answer', lambda: x.texts(f'Member {n}'))
+        assert [(o['text'], len(o['attachments'])) for o in x.originals()] == [('Member 0', 1), ('Member 1', 1)], x.originals()
+        assert x.bot.downloads == ['a0', 'a1'] and not x.texts('not available'), x.bot.sent
+        x.say('pinned', kind='control', media_group_id='g')
+        wait('the notice', lambda: x.texts('This control is not available'))
+
+
+def another_sender():
+    with In() as x:
+        other = {'from': {'id': 200}}
+        x.send('v1', b'spend it', **other)
+        wait('the notice', lambda: x.texts('The voice was not read: '))
+        x.send('p1', JPEG, 'photo', caption='Look', **other)
+        wait('the answer', lambda: [t for t in x.texts('Look') if t.startswith('Reply')])
+        assert x.bot.looked_up == [] and x.asked() == [], (x.bot.looked_up, x.asked())
+        [o] = x.originals()
+        assert o['attachments'] == [] and 'was not read' in o['text'], o
+
+
+def relay_files():
+    with In() as x:
+        def get(file_id, secret=x.secret):
+            req = urllib.request.Request(f'{x.relay}/downloadFile', json.dumps({'file_id': file_id}).encode(),
+                                         {'X-Relay-Secret': secret} if secret else {})
+            try:
+                with urllib.request.urlopen(req, timeout=10) as r:
+                    return r.status
+            except urllib.error.HTTPError as e:
+                return e.code
+        x.bot.files.update({'other': b'x', 'there': b'x', 'quoted': b'x'})
+        there = {'update_id': 900, 'message': {'voice': {'file_id': 'there'}}}
+        x.flag('assign', '-1001:9', 'new')
+        x.flag('admit', '-1001:9', 'old', 'telegram', 'human', 'tg:900', json.dumps(there))
+        x.bot.give.clear()
+        x.send('mine', JPEG, 'photo', caption='Mine', reply_to_message={'voice': {'file_id': 'quoted'}})
+        wait('the download', lambda: x.bot.downloads)
+        x.bot.give.set()
+        wait('the answer', lambda: x.texts('Mine'))
+        wait('its end', lambda: not x.journal(f"SELECT 1 FROM journal WHERE conversation = '{KEY}' AND applied = 0"))
+        got = [get(f) for f in ('other', 'there', 'quoted', 'mine', None, ['mine'])]
+        assert got == [403] * 6 and x.bot.looked_up == ['mine'], (got, x.bot.looked_up)
+
+        # While both wait: only the entry gets one, and only the paired human's.
+        x.command('/stop')
+        wait('the stop', lambda: x.texts('Stopped'))
+        x.send('waits', b'x')
+        x.send('theirs', b'x', **{'from': {'id': 200}})
+        wait('both', lambda: len(x.journal("SELECT 1 FROM journal WHERE taken_by = 'new' AND applied = 0")) == 2)
+        got = [get('waits', None), get('waits', 'x' * 64), get('theirs', None), get('theirs')]
+        assert got == [403] * 4 and x.bot.looked_up == ['mine'], (got, x.bot.looked_up)
+        assert get('waits') == 200 and x.bot.looked_up == ['mine', 'waits'], x.bot.looked_up
+        assert x.secret not in x.relay_log.read_text() + (x.root / 'entry.log').read_text()
+
+
+def kept_a_day():
+    with In() as x:
+        kept = x.root / 'entry' / 'attachments'
+        x.send('p1', JPEG, 'photo', caption='Look')
+        wait('the answer', lambda: x.texts('Look'))
+        new, old = (kept / hashlib.sha256(body).hexdigest() for body in (JPEG, b'old'))
+        for path in (old, old.with_suffix('.jpg')):
+            path.touch()
+            os.utime(path, (time.time() - 3 * 86400,) * 2)
+        x.restart()
+        wait('the old file to go', lambda: not old.exists() and not old.with_suffix('.jpg').exists())
+        assert new.exists()
+
+        # One whose message the core does not have yet, after a long time off.
+        x.entry.kill()
+        x.entry.wait(10)
+        x.send('v1', b'never asked for')
+        digest = hashlib.sha256(b'sound').hexdigest()
+        (kept / digest).write_bytes(b'sound')
+        os.utime(kept / digest, (time.time() - 3 * 86400,) * 2)
+        file = {'name': 'voice.ogg', 'media_type': 'audio/ogg', 'bytes': 5, 'digest': f'sha256:{digest}'}
+        (x.root / 'entry' / 'media' / f'{x.n}.json').write_text(json.dumps({'Done': {'Speech': ['said before', file]}}))
+        x.start()
+        wait('the answer', lambda: [t for t in x.texts('said before') if t.startswith('Reply')])
+        assert x.originals()[-1]['attachments'] == [file] and (kept / digest).read_bytes() == b'sound', x.originals()[-1]
+        assert x.bot.downloads == ['p1'] and not x.asked(), x.bot.downloads
+
+
+if __name__ == '__main__':
+    run([('N1 a picture is downloaded once and goes with its message', picture),
+         ('N2 a voice message is written down once, in its place', voice),
+         ('N6 a long clip and other sound go as they are where the harness takes sound', sound_files),
+         ('N3 a clip being written down when the entry stops is not asked twice', stopped_meanwhile),
+         ('N4 a Stop does not wait for a clip', stop),
+         ('N5 what cannot be read is told', unread),
+         ('N5b a download that hangs ends', hangs),
+         ('N7 nothing is written down once the person stopped', stopped_first),
+         ('N8 nothing is done twice, whatever fails', once_whatever_fails),
+         ('N9 the members of an album arrive', album),
+         ('N10 only the paired human\'s files are read', another_sender),
+         ('N11 the relay gives only the file of a message that waits', relay_files),
+         ('N12 a file goes a day after it was last needed', kept_a_day)])

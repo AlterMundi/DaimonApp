@@ -25,7 +25,7 @@ fn private(dir: &Path, name: &str, content: &str) -> PathBuf {
 }
 
 fn ready(list: &Servers, conversation: &str) -> Result<Option<Server>, String> {
-    list.0[0].ready("/helper", None, &ConversationId::new(conversation))
+    list.list[0].ready("/helper", None, &ConversationId::new(conversation))
 }
 
 /// The command line of a server with this custody, after `--mcp-exec`.

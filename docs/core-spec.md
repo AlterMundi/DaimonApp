@@ -659,8 +659,9 @@ earlier one for good, and a late acknowledgement of those is kept on the attempt
 and changes nothing else. *Turn*: one adapter
 execution; at most one per session. A human original that arrives while a turn
 runs is offered through `steer` when declared, whatever its kind (text,
-quoted reply, voice transcript, file); only the turn's own outcome closes it
-to steering (F13). *Result*: `completed`,
+quoted reply, voice transcript, file; an adapter whose steer can carry no file
+declines one with files, and the next turn takes it, #1554); only the turn's
+own outcome closes it to steering (F13). *Result*: `completed`,
 `refused_before_work(reason, reset?)`, `interrupted` or `uncertain`, written
 once; no later writer replaces a proven result with `uncertain` (F10). The
 result describes the harness only. Its text is kept, returned, exported and

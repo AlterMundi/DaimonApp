@@ -32,11 +32,13 @@ mod sdk;
 mod transcript;
 
 use std::fmt::Write as _;
+use std::path::PathBuf;
 
-use daimon_adapter_kit::{Backend, Kit, OpenReq};
+use daimon_adapter_kit::{Backend, Kit, Offer, OpenReq, Picture, Server, Transport};
 use daimon_core::contract::{Capabilities, InterruptSupport, NativeGoal};
-use daimon_core::ids::AttemptId;
+use daimon_core::ids::{AttemptId, ConversationId};
 use daimon_core::model::RefusalReason;
+use serde_json::json;
 
 /// Capabilities per profile.
 pub fn capabilities(profile: &str) -> Option<Capabilities> {
@@ -52,6 +54,7 @@ pub fn capabilities(profile: &str) -> Option<Capabilities> {
         acceptance_receipt: true,
         work_receipt: true,
         controller_tools: true,
+        attachments: vec!["image/*".into(), "audio/*".into()],
         ..Capabilities::default()
     };
     match profile {
@@ -86,16 +89,46 @@ pub fn new_id() -> String {
     )
 }
 
-/// Writes the MCP configuration with the controller helper.
-pub fn mcp_config(kit: &Kit, req: &OpenReq, native: &str) -> Result<String, String> {
-    let path = kit.args.state_dir.join(format!(
+fn mcp_path(kit: &Kit, native: &str) -> PathBuf {
+    kit.args.state_dir.join(format!(
         "mcp-{}.json",
         daimon_adapter_kit::journal::safe(native)
-    ));
-    let body = serde_json::json!({ "mcpServers": { "daimon": {
-        "type": "stdio", "command": req.mcp[0], "args": &req.mcp[1..], "env": {} } } });
-    std::fs::write(&path, body.to_string()).map_err(|e| e.to_string())?;
-    Ok(path.display().to_string())
+    ))
+}
+
+/// Writes the MCP configuration of a start: the controller and the owner's
+/// servers. It holds paths and no secret.
+pub fn mcp_config(
+    kit: &Kit,
+    controller: &[String],
+    conversation: &ConversationId,
+    native: &str,
+) -> Result<Offer, String> {
+    let offer = kit.mcp_servers("claude", controller, conversation);
+    let servers: serde_json::Map<_, _> = offer
+        .servers
+        .iter()
+        .map(|s| {
+            let config = match &s.transport {
+                Transport::Stdio { command, args } => {
+                    json!({ "type": "stdio", "command": command, "args": args, "env": {} })
+                }
+                Transport::Http { url } => json!({ "type": "http", "url": url }),
+            };
+            (s.name.clone(), config)
+        })
+        .collect();
+    let body = json!({ "mcpServers": servers });
+    std::fs::write(mcp_path(kit, native), body.to_string()).map_err(|e| e.to_string())?;
+    Ok(offer)
+}
+
+/// The permission rules for the owner's servers: the selection is the approval
+/// a permission mode other than the default would ask for. One names a whole
+/// server, which has no other tools than the listed ones: the helper it starts
+/// through refuses the rest. The controller's own are not the owner's to approve.
+pub fn approved(servers: &[Server]) -> Vec<String> {
+    servers.iter().map(|s| format!("mcp__{}", s.name)).collect()
 }
 
 /// The arguments shared by both modes.
@@ -110,7 +143,7 @@ pub fn common_args(
         native.to_string(),
         "--strict-mcp-config".into(),
         "--mcp-config".into(),
-        mcp_config(kit, req, native)?,
+        mcp_path(kit, native).display().to_string(),
         "--permission-mode".into(),
         kit.args
             .option("permission-mode")
@@ -170,6 +203,14 @@ impl Backend for Claude {
     fn capabilities(&self, profile: &str) -> Option<Capabilities> {
         capabilities(profile)
     }
+    /// `--strict-mcp-config` keeps out every server of Claude's own. The
+    /// console, where a person can add one, is not proven.
+    fn takes_mcp_servers(&self, profile: &str) -> bool {
+        profile != "console"
+    }
+    fn takes_plugins(&self, profile: &str) -> bool {
+        profile != "console"
+    }
     fn new_native_id(&mut self) -> Option<String> {
         Some(new_id())
     }
@@ -211,6 +252,16 @@ impl Backend for Claude {
         match self.mode(kit) {
             Mode::Console(m) => m.yield_writer(handover),
             Mode::Sdk(_) => None,
+        }
+    }
+    fn opens_files(&self) -> bool {
+        true
+    }
+    fn show(&mut self, text: &str, pictures: Vec<Picture>, steer: bool) -> Result<(), String> {
+        match &mut self.0 {
+            Some(Mode::Sdk(m)) => m.show(text, &pictures, steer),
+            // A console takes text only: Claude opens them by their path.
+            _ => Ok(()),
         }
     }
     fn submit(&mut self, kit: &mut Kit, text: &str) -> Result<(), String> {
@@ -346,4 +397,23 @@ fn main() {
         None,
         transcript::Cursor::default(),
     )));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_listed_servers_are_approved() {
+        let server = |name: &str, tools: &[&str]| Server {
+            name: name.into(),
+            transport: Transport::Http { url: String::new() },
+            tools: tools.iter().map(ToString::to_string).collect(),
+        };
+        let servers = [
+            server("docs", &[]),
+            server("drive", &["drive_search", "x,Bash(*)"]),
+        ];
+        assert_eq!(approved(&servers), ["mcp__docs", "mcp__drive"]);
+    }
 }

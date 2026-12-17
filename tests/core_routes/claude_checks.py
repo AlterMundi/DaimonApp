@@ -22,12 +22,13 @@ from routes import ROUTES, adapter_args, program
 
 
 class Worker:
-    def __init__(self, target, route, options=(), workspace='ws', native=None, root=None, env=()):
+    def __init__(self, target, route, options=(), workspace='ws', native=None, root=None, env=(), extra=()):
         self.root = root or pathlib.Path(tempfile.mkdtemp(prefix='claude-checks-'))
         self.state = self.root / 'state'
         ws = self.ws = self.root / workspace
         ws.mkdir(exist_ok=True)
         args = [a.replace('{state_dir}', str(self.state)) for a in adapter_args(route)]
+        args += extra
         for o in options:
             args += ['--option', o]
         for e in env:

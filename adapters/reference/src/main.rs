@@ -38,6 +38,8 @@ fn main() {
             "--state-dir" => state_dir = PathBuf::from(it.next().cloned().unwrap_or_default()),
             "--version" => version = it.next().cloned(),
             "--harness" => harness = it.next().cloned().unwrap_or(harness),
+            // For the production adapters; the fixture needs none.
+            "--option" => drop(it.next()),
             other => {
                 eprintln!("unknown argument {other}");
                 std::process::exit(2);

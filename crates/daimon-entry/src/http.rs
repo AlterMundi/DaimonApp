@@ -14,7 +14,7 @@ pub enum Sent {
         /// Status code.
         status: u16,
         /// Body.
-        body: String,
+        body: Vec<u8>,
     },
     /// The connection could not be made: nothing was sent.
     Refused,
@@ -30,6 +30,12 @@ fn split_url(url: &str) -> Option<(String, String)> {
 
 /// POSTs a body of this content type.
 pub fn post(url: &str, content_type: &str, body: &[u8], timeout: Duration) -> Sent {
+    let headers = [("Content-Type", content_type)];
+    post_with(url, &headers, body, timeout)
+}
+
+/// POSTs a body with these headers.
+pub fn post_with(url: &str, headers: &[(&str, &str)], body: &[u8], timeout: Duration) -> Sent {
     let Some((host, path)) = split_url(url) else {
         return Sent::Refused;
     };
@@ -41,10 +47,14 @@ pub fn post(url: &str, content_type: &str, body: &[u8], timeout: Duration) -> Se
     };
     let _ = stream.set_read_timeout(Some(timeout));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
-    let head = format!(
-        "POST {path} HTTP/1.1\r\nHost: {host}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+    let mut head = format!(
+        "POST {path} HTTP/1.1\r\nHost: {host}\r\nContent-Length: {}\r\nConnection: close\r\n",
         body.len()
     );
+    for part in headers.iter().flat_map(|(k, v)| [*k, ": ", *v, "\r\n"]) {
+        head.push_str(part);
+    }
+    head.push_str("\r\n");
     if stream
         .write_all(head.as_bytes())
         .and_then(|()| stream.write_all(body))
@@ -90,10 +100,7 @@ pub fn post(url: &str, content_type: &str, body: &[u8], timeout: Duration) -> Se
     if read.is_err() {
         return Sent::Unacknowledged;
     }
-    Sent::Answered {
-        status,
-        body: String::from_utf8_lossy(&body).into_owned(),
-    }
+    Sent::Answered { status, body }
 }
 
 /// One server request.
