@@ -544,6 +544,7 @@ pub(super) fn sample_app() -> (App, NamedTempFile) {
         pending_approvals: Mutex::new(HashMap::new()),
         pending_questions: Mutex::new(HashMap::new()),
         routing_runs: StdMutex::new(HashMap::new()),
+        steer_retries: Default::default(),
         general_steer: StdMutex::new(None),
         matrix_foreground_runs: StdMutex::new(HashMap::new()),
         worker_budget: attention::WorkerBudget::new(2),
@@ -2014,6 +2015,22 @@ async fn falls_back_when_the_active_turn_rejects_steering() {
 #[tokio::test]
 async fn fresh_financial_execution_request_uses_ordinary_human_fallback() {
     check_rejected_steering(CodexSteerError::FreshExecutionRequired).await;
+}
+
+/// The worker already left the turn when the Stop comes: the open steer loses
+/// its retry all the same, and only that one.
+#[tokio::test]
+async fn a_stop_retires_an_open_steer_after_the_turn_was_cleaned_up() {
+    let (app, _db) = sample_app();
+    let (stopped, other) = (SessionKey::new(1, Some(2)), SessionKey::new(1, Some(3)));
+    let retries = &app.shared.steer_retries;
+    let open = [retries.grant(stopped), retries.grant(stopped)];
+    let elsewhere = retries.grant(other);
+    assert!(!app.stop_session(stopped).await);
+    let fresh = retries.grant(stopped);
+    assert!(open.iter().all(|steer| !retries.take(stopped, *steer)));
+    assert!(retries.take(other, elsewhere));
+    assert!(retries.take(stopped, fresh) && !retries.take(stopped, fresh));
 }
 
 async fn check_rejected_steering(rejection: CodexSteerError) {
@@ -3582,6 +3599,7 @@ fn rebinds_stale_session_to_latest_active_thread_for_same_cwd() {
         pending_approvals: Mutex::new(HashMap::new()),
         pending_questions: Mutex::new(HashMap::new()),
         routing_runs: StdMutex::new(HashMap::new()),
+        steer_retries: Default::default(),
         general_steer: StdMutex::new(None),
         matrix_foreground_runs: StdMutex::new(HashMap::new()),
         worker_budget: attention::WorkerBudget::new(2),
@@ -3773,6 +3791,7 @@ fn keeps_truly_archived_session_unbound_when_no_active_replacement_exists() {
         pending_approvals: Mutex::new(HashMap::new()),
         pending_questions: Mutex::new(HashMap::new()),
         routing_runs: StdMutex::new(HashMap::new()),
+        steer_retries: Default::default(),
         general_steer: StdMutex::new(None),
         matrix_foreground_runs: StdMutex::new(HashMap::new()),
         worker_budget: attention::WorkerBudget::new(2),

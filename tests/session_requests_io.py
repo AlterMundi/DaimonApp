@@ -29,6 +29,7 @@ class Sessions(Routing):
         self.outputs={};self.calls=0
         # A selected native steer receipt can be withheld to keep it outstanding.
         self.defer_steer=None;self.deferred_steer=None;self.steer_deferred=threading.Event()
+        self.on_interrupt=None
         super().__init__(binary)
         self.audience_checks=control
         if not control:return
@@ -79,6 +80,7 @@ class Sessions(Routing):
             self.packets.setdefault(m['params']['threadId'],[]).append(m['params'])
             self.deferred_steer=(m,send);self.steer_deferred.set()
             return True
+        if self.on_interrupt and m.get('method')=='turn/interrupt':self.on_interrupt()
         return super().handle_extra_rpc(m,send)
 
     def steers(self,thread):
@@ -276,6 +278,8 @@ def steer_as_the_turn_ends(binary, author, reply):
         m, send = j.deferred_steer
         turn = j.runs[thread]
         j.answer(7, 'Alpha ends its turn.', covered=[first])
+        # Other work starts on the same thread: it is not this turn's.
+        j.broadcast(thread, 'turn/started', {'turn': {'id': 'other', 'status': 'inProgress'}})
         time.sleep(.5)
         answer = {'accepted': {'result': {'turnId': turn}},
                   'refused': {'error': {'code': -32600, 'message': 'no active turn to steer'}}}.get(reply)
@@ -291,6 +295,11 @@ def steer_as_the_turn_ends(binary, author, reply):
 
         def told():
             return sum('acceptance is unconfirmed' in message['text'] for message, _ in list(j.messages))
+        local = json.loads(j.instructions(7)[0][2])['local_turn']
+        j.wait(lambda: j.row('SELECT status FROM turns WHERE id=?', (local,)) == [('completed',)], seconds=5)
+        j.broadcast(thread, 'item/completed', {'turnId': 'other', 'item': {
+            'id': 'other', 'type': 'agentMessage', 'phase': 'final_answer', 'text': 'Text of other work.'}})
+        j.broadcast(thread, 'turn/completed', {'turn': {'id': 'other', 'status': 'completed'}})
         phase = 'uncertain' if reply == 'absent' else 'accepted'
         j.wait(lambda: j.instructions(7)[1][1] == phase)
         if reply == 'absent':
@@ -302,7 +311,58 @@ def steer_as_the_turn_ends(binary, author, reply):
             j.answer(7, 'Alpha read it.')
         j.wait(lambda: j.has('Alpha ends its turn.' if reply == 'absent' else 'Alpha', 1))
         j.idle()
+        assert not j.has('Text of other work.', 1), j.messages
         print(f'PASS an input of a {author} written as the turn ends, reply {reply}')
+    finally:
+        j.close()
+
+
+def stop_retires_open_steers(binary, refused):
+    """A refusal that comes after the human's Stop is evidence: the input is
+    kept and told, and does not start another turn."""
+    markers = ('First open input.', 'Second open input.')
+    j = Sessions(binary, control=True)
+    try:
+        j.prepare()
+        j.admit('#Alpha Work for a while.', topic=1)
+        j.wait(lambda: j.instructions(7) and j.instructions(7)[0][1] == 'accepted')
+        thread = 'native-topic-7'
+        steers = []
+        for marker in markers:
+            j.steer_deferred.clear()
+            j.defer_steer = marker
+            j.admit('#Alpha ' + marker, topic=1)
+            j.wait(j.steer_deferred.is_set)
+            steers.append(j.deferred_steer)
+
+        def refuse():
+            for m, send in reversed(steers):
+                send({'id': m['id'], 'error': {'code': -32600, 'message': 'no active turn to steer'}})
+            time.sleep(.3)
+
+        def starts(text):
+            return sum(r.get('method') == 'turn/start' and text in steer_text(r['params']) for r in list(j.rpc))
+        if refused == 'before the turn ends':
+            j.on_interrupt = refuse
+        j.admit('/stop', topic=7)
+        j.wait(lambda: j.has('Stop signal sent.', 7))
+        if refused == 'after the turn ended':
+            j.wait(lambda: any(r.get('method') == 'turn/interrupt' for r in list(j.rpc)))
+            time.sleep(.5)
+            refuse()
+        j.wait(lambda: [row[1] for row in j.instructions(7)][1:] == ['rejected', 'rejected'])
+        j.wait(lambda: sum('stopped before this session took your message' in m['text'] for m, _ in list(j.messages)) == 2)
+        j.idle()
+        time.sleep(1)
+        assert not any(starts(marker) for marker in markers), j.rpc
+        # What the human writes after the Stop runs.
+        j.admit('#Alpha Fresh work after the Stop.', topic=1)
+        j.wait(lambda: len(j.instructions(7)) == 4 and j.instructions(7)[3][1] == 'accepted')
+        assert starts('Fresh work after the Stop.') == 1
+        j.answer(7, 'Fresh work is done.', covered=[j.instructions(7)[3][0]])
+        j.wait(lambda: j.has('Fresh work is done.', 1))
+        assert not any(starts(marker) for marker in markers), j.rpc
+        print(f'PASS a Stop retires the open steers, refused {refused}')
     finally:
         j.close()
 
@@ -968,6 +1028,8 @@ if __name__=='__main__':
     for author, reply in (('session', 'refused'), ('session', 'accepted'), ('session', 'absent'),
                           ('human', 'refused'), ('human', 'absent')):
         steer_as_the_turn_ends(binary, author, reply)
+    for refused in ('before the turn ends', 'after the turn ended'):
+        stop_retires_open_steers(binary, refused)
     scheduled_local_hold(binary, int(os.environ.get("SESSION_HOLD_TEST_SECONDS", "8")))
     expired_dependency_returns_to_caller_after_restart(binary)
     dependent_hold_and_cancellation(binary)

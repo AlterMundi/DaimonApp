@@ -23,7 +23,7 @@ use tokio::{
     process::{Child, ChildStdin, ChildStdout, Command},
     sync::{Mutex, mpsc, oneshot},
     task::JoinHandle,
-    time::{Duration, Instant, sleep_until},
+    time::{Duration, Instant, sleep_until, timeout_at},
 };
 use tokio_tungstenite::{
     WebSocketStream, client_async_with_config,
@@ -574,7 +574,7 @@ pub struct CodexSteerRequest {
     pub response: oneshot::Sender<CodexSteerResponse>,
 }
 
-/// How long a finished turn waits for the reply to a steer already written.
+/// How long a finished turn waits for the replies to the steers it wrote.
 const STEER_REPLY_WAIT: Duration = Duration::from_secs(2);
 
 struct PendingSteer {
@@ -2401,7 +2401,6 @@ where
     let mut interrupt_request_id: Option<u64> = None;
     let mut pending_steers: HashMap<u64, PendingSteer> = HashMap::new();
     let mut detached_returns = HashSet::<String>::new();
-    let mut steer_reply_deadline: Option<Instant> = None;
     let mut steering_open = true;
     let mut cancel_deadline: Option<Instant> = None;
     let mut turn_error: Option<String> = None;
@@ -2458,25 +2457,14 @@ where
         if turn_completed && goal_snapshot_request_id.is_some() {
             goal_snapshot_deadline.get_or_insert_with(|| Instant::now() + Duration::from_secs(2));
         }
-        // A terminal event may precede the reply to a steer that was already
-        // written. Closing this transport first would lose that reply, and with
-        // it an input the app-server refused: wait for it, for a bounded time.
-        let finished = turn_completed
+        if turn_completed
             && ((!goal_active && !goal_activation_pending && goal_snapshot_request_id.is_none())
                 || turn_error.is_some()
-                || cancelled);
-        if finished && pending_steers.is_empty() {
+                || cancelled)
+        {
             break;
         }
-        if finished {
-            steer_reply_deadline.get_or_insert_with(|| Instant::now() + STEER_REPLY_WAIT);
-        } else {
-            steer_reply_deadline = None;
-        }
         tokio::select! {
-          _=async{if let Some(deadline)=steer_reply_deadline{sleep_until(deadline).await;}}, if steer_reply_deadline.is_some() => {
-              break; // Existing unconfirmed outcomes stay uncertain; never replay.
-          }
           _=async{if let Some(deadline)=goal_snapshot_deadline{sleep_until(deadline).await;}}, if goal_snapshot_deadline.is_some() && goal_snapshot_request_id.is_some() => {
               goal_snapshot_request_id=None;
               goal_snapshot_deadline=None;
@@ -2657,21 +2645,10 @@ where
                     goal_active=goal.status=="active";
                     let _=on_event(CodexEvent::Progress(format!("Goal {}", goal.status))).await?;
                 } else if let Some(pending)=pending_steers.remove(&id) {
-                    if pending.tool_output && error.is_none()
-                        && let Some(turn)=result.as_ref().and_then(|v|v.pointer("/turn/id")).and_then(Value::as_str)
-                        && turn!=pending.expected_turn_id
-                        && let Some(client_id)=pending.client_id.clone() {
-                        let _=on_event(CodexEvent::NativeInternalReturnDetached{client_id,turn_id:turn.into()}).await?;
+                    if let Some(turn)=answer_steer(pending,result.as_ref(),error.as_ref(),on_event).await? {
                         if detached_returns.len()>=32 {bail!("Detached return observation bound exhausted; exact ACK retained");}
-                        detached_returns.insert(turn.to_owned());
+                        detached_returns.insert(turn);
                     }
-                    let response=if pending.tool_output {
-                        tool_output_response(&pending.expected_turn_id,result.as_ref(),error.as_ref())
-                    } else {steer_response(&pending.expected_turn_id,result.as_ref(),error.as_ref())};
-                    if let (Some(client_id),Ok(Some(turn_id)))=(&pending.client_id,&response) {
-                        let _=on_event(CodexEvent::NativeSteerAccepted {client_id:client_id.clone(),turn_id:turn_id.clone()}).await?;
-                    }
-                    let _=pending.response.send(response);
                 } else if interrupt_request_id==Some(id) {
                     if let Some(error)=error {
                         turn_error=Some(format!("turn/interrupt failed: {}",format_rpc_error(&error)));
@@ -2899,10 +2876,12 @@ where
     }
     steer_rx.close();
     while let Ok(steer)=steer_rx.try_recv() { queued_steers.push_back(steer); }
-    reject_outstanding_steers(queued_steers, pending_steers);
+    reject_outstanding_steers(queued_steers, HashMap::new());
     for (_,closed) in open_inputs.into_values() {
         closed.cancel();
     }
+    drain_steer_replies(&mut process, &mut pending_steers, on_event).await?;
+    reject_outstanding_steers(VecDeque::new(), pending_steers);
     // Dropping deferred receivers tells the presentation task to retire its UI.
     drop(pending_approvals);
     if interrupt_confirmed && let Some(turn) = interrupted_turn.as_deref() {
@@ -3138,6 +3117,77 @@ where
             response: steer.response,
         },
     );
+    Ok(())
+}
+
+/// Settles one written steer with the app-server's reply. Returns the turn an
+/// internal return started instead of joining the expected one.
+async fn answer_steer<F, Fut>(
+    pending: PendingSteer,
+    result: Option<&Value>,
+    error: Option<&RpcError>,
+    on_event: &mut F,
+) -> Result<Option<String>>
+where
+    F: FnMut(CodexEvent) -> Fut,
+    Fut: std::future::Future<Output = Result<CodexEventOutcome>>,
+{
+    let mut detached = None;
+    if pending.tool_output
+        && error.is_none()
+        && let Some(turn) = result
+            .and_then(|v| v.pointer("/turn/id"))
+            .and_then(Value::as_str)
+        && turn != pending.expected_turn_id
+        && let Some(client_id) = pending.client_id.clone()
+    {
+        let _ = on_event(CodexEvent::NativeInternalReturnDetached {
+            client_id,
+            turn_id: turn.into(),
+        })
+        .await?;
+        detached = Some(turn.to_owned());
+    }
+    let response = if pending.tool_output {
+        tool_output_response(&pending.expected_turn_id, result, error)
+    } else {
+        steer_response(&pending.expected_turn_id, result, error)
+    };
+    if let (Some(client_id), Ok(Some(turn_id))) = (&pending.client_id, &response) {
+        let _ = on_event(CodexEvent::NativeSteerAccepted {
+            client_id: client_id.clone(),
+            turn_id: turn_id.clone(),
+        })
+        .await?;
+    }
+    let _ = pending.response.send(response);
+    Ok(detached)
+}
+
+/// The turn's end may come before the replies to the steers it wrote. Closing
+/// the connection first would lose them, and with them an input the app-server
+/// refused. Only those replies are read: every start, tool and output that
+/// comes meanwhile belongs to other work.
+async fn drain_steer_replies<F, Fut>(
+    process: &mut AppServerProcess,
+    pending: &mut HashMap<u64, PendingSteer>,
+    on_event: &mut F,
+) -> Result<()>
+where
+    F: FnMut(CodexEvent) -> Fut,
+    Fut: std::future::Future<Output = Result<CodexEventOutcome>>,
+{
+    let deadline = Instant::now() + STEER_REPLY_WAIT;
+    while !pending.is_empty() {
+        let Ok(Ok(Some(message))) = timeout_at(deadline, process.next_message()).await else {
+            break; // Unconfirmed outcomes stay uncertain; never replay.
+        };
+        if let RpcMessage::Response { id, result, error } = message
+            && let Some(steer) = pending.remove(&id)
+        {
+            answer_steer(steer, result.as_ref(), error.as_ref(), on_event).await?;
+        }
+    }
     Ok(())
 }
 
@@ -5892,6 +5942,11 @@ mod tests {
                                     "type":"agentMessage","id":"answer","phase":"final_answer","text":"The answer"}}}),
                                 json!({"method":"turn/completed","params":{"threadId":"ending-thread","turn":{
                                     "id":"ending-turn","status":status}}}),
+                                // Other work starts on the thread and keeps running.
+                                json!({"method":"turn/started","params":{"threadId":"ending-thread","turn":{
+                                    "id":"other-turn","status":"inProgress"}}}),
+                                json!({"method":"item/completed","params":{"threadId":"ending-thread","turnId":"other-turn","item":{
+                                    "type":"agentMessage","id":"other","phase":"final_answer","text":"Other work"}}}),
                             ] {
                                 let packet = WsMessage::Text(packet.to_string().into());
                                 socket.send(packet).await.unwrap();
@@ -5936,6 +5991,9 @@ mod tests {
                     CancellationToken::new(),
                     receiver,
                     move |event| {
+                        assert!(
+                            !matches!(&event, CodexEvent::NativeTurnStarted(turn) if turn == "other-turn")
+                        );
                         if matches!(event, CodexEvent::NativeInputAccepted(_))
                             && let Some(packet) = packet.take()
                         {

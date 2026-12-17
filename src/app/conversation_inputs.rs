@@ -1396,7 +1396,12 @@ fn steer_general(app: &App, input: &ConversationInput) -> Result<bool> {
         goal: None,
         response: send,
     };
+    let retry = app.shared.steer_retries.grant(input.entry);
     if active.sender.send(packet).is_err() {
+        if !app.shared.steer_retries.take(input.entry, retry) {
+            stopped_steer(app, input, local)?;
+            return Ok(true);
+        }
         // The turn ended before the request reached it.
         return Ok(!app.shared.store.portable_steer_known_unsent(input, local)?);
     }
@@ -1405,9 +1410,13 @@ fn steer_general(app: &App, input: &ConversationInput) -> Result<bool> {
         // The native receipt is recorded by the turn itself; a correction may
         // wait for a tool boundary, so there is no local deadline.
         let answer = receive.await;
+        let retry = app.shared.steer_retries.take(input.entry, retry);
         let _ingress = app.shared.conversation_ingress.lock().await;
         let result: Result<()> = match answer {
             Ok(Ok(_)) => Ok(()),
+            Ok(Err(error)) if !retry && steer_proven_unsent(&error) => {
+                stopped_steer(&app, &input, local)
+            }
             Ok(Err(error)) if steer_proven_unsent(&error) => app
                 .shared
                 .store
@@ -1868,6 +1877,22 @@ fn defer_and_enqueue(
     Ok(())
 }
 
+/// A Stop took away this refused steer's retry: it is retained, and told.
+fn stopped_steer(app: &App, input: &ConversationInput, local_turn: i64) -> Result<()> {
+    app.shared.store.conversation_input_event(
+        input.human,
+        &input.id,
+        E::Rejected { local_turn },
+    )?;
+    let origin = crate::interaction::ReturnRoute {
+        chat_id: input.entry.chat_id,
+        thread_id: input.entry.thread_id,
+        message_id: None,
+    };
+    super::routing::notice_stopped(app.shared.clone(), origin, input.entry, "your message");
+    Ok(())
+}
+
 fn steer(
     app: &App,
     input: ConversationInput,
@@ -1928,14 +1953,20 @@ fn steer(
         },
     )?;
     let turn = active.turn_id;
+    let retry = app.shared.steer_retries.grant(entry);
     if active.sender.send(packet).is_err() {
+        if !app.shared.steer_retries.take(entry, retry) {
+            return stopped_steer(app, &input, turn);
+        }
         return defer_and_enqueue(app, &input, worker, Some(turn), "steer_channel_closed");
     }
     let app = app.clone();
     let worker = worker.clone();
     tokio::spawn(async move {
         let result: Result<()> = async {
-            match tokio::time::timeout(Duration::from_secs(10), receive).await {
+            let answer = tokio::time::timeout(Duration::from_secs(10), receive).await;
+            let retry = app.shared.steer_retries.take(entry, retry);
+            match answer {
                 Ok(Ok(Ok(_))) => {
                     app.shared.store.conversation_input_event(
                         human,
@@ -1946,6 +1977,9 @@ fn steer(
                     if let Some(active) = slot.as_ref().filter(|v| v.turn_id == turn) {
                         offer_older_inputs(&app, &worker, active, entry, human)?;
                     }
+                }
+                Ok(Ok(Err(error))) if !retry && steer_proven_unsent(&error) => {
+                    stopped_steer(&app, &input, turn)?;
                 }
                 Ok(Ok(Err(
                     error

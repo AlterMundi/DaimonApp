@@ -189,6 +189,7 @@ struct AppShared {
     pending_codex_login: Mutex<Option<PendingCodexLogin>>,
     codex_login_backoff_until: Mutex<Option<Instant>>,
     routing_runs: StdMutex<HashMap<SessionKey, routing::Run>>,
+    steer_retries: routing::SteerRetries,
     /// The running turn of a Claude-served general conversation once its
     /// worker reported steering readiness. Only the general's own ingress
     /// and return sinks read it; Codex keeps the session worker's slot.
@@ -699,6 +700,7 @@ impl App {
                 pending_codex_login: Mutex::new(None),
                 codex_login_backoff_until: Mutex::new(None),
                 routing_runs: StdMutex::new(HashMap::new()),
+                steer_retries: Default::default(),
                 general_steer: StdMutex::new(None),
                 matrix_foreground_runs: StdMutex::new(HashMap::new()),
                 worker_budget,
@@ -3767,6 +3769,7 @@ impl App {
             self.shared.store.begin_update_steer(id, active.turn_id)?;
         }
         let (response_tx, response_rx) = oneshot::channel();
+        let retry = self.shared.steer_retries.grant(session_key);
         active
             .attachments
             .files
@@ -3810,16 +3813,15 @@ impl App {
             })
             .is_err()
         {
+            let retry = self.shared.steer_retries.take(session_key, retry);
             active.attachments.release(attachments);
-            if let Some(id) = update_id {
-                self.shared.store.reject_update_steer(id)?;
-            }
-            return Ok(false);
+            return self.refused_steer(session_key, update_id, retry).await;
         }
 
         // An unconfirmed acknowledgement must not block later topic controls.
         // Timing out never authorizes replay of an input already transmitted.
         let response = tokio::time::timeout(Duration::from_secs(10), response_rx).await;
+        let retry = self.shared.steer_retries.take(session_key, retry);
         match response {
             Ok(Ok(Ok(_))) => {
                 if let Some(id) = update_id {
@@ -3842,11 +3844,8 @@ impl App {
                 error @ (CodexSteerError::Rejected(_) | CodexSteerError::FreshExecutionRequired),
             ))) => {
                 active.attachments.release(attachments);
-                if let Some(id) = update_id {
-                    self.shared.store.reject_update_steer(id)?;
-                }
-                tracing::debug!("active turn rejected steering; queueing as a new turn: {error:?}");
-                Ok(false)
+                tracing::debug!(retry, "active turn rejected steering: {error:?}");
+                self.refused_steer(session_key, update_id, retry).await
             }
             Ok(Ok(Err(CodexSteerError::Undetermined(_)))) | Ok(Err(_)) | Err(_) => {
                 if let Some(id) = update_id {
@@ -3858,6 +3857,32 @@ impl App {
                 Ok(true)
             }
         }
+    }
+
+    /// False when the refused input takes a turn of its own. After a Stop it is
+    /// retained instead, and its human is told.
+    async fn refused_steer(
+        &self,
+        key: SessionKey,
+        update_id: Option<i64>,
+        retry: bool,
+    ) -> Result<bool> {
+        if let Some(id) = update_id {
+            self.shared.store.reject_update_steer(id)?;
+        }
+        if retry {
+            return Ok(false);
+        }
+        if let Some(id) = update_id {
+            self.shared.store.stop_retain_input(id)?;
+        }
+        self.send_status(
+            key.chat_id,
+            Some(key.thread_id).filter(|value| *value != 0),
+            "Stopped before this session took your message. It was retained and is not sent again.",
+        )
+        .await?;
+        Ok(true)
     }
 
     async fn worker_for(&self, key: SessionKey) -> Result<SessionWorkerHandle> {
@@ -4166,6 +4191,8 @@ impl App {
         {
             tracing::warn!("Cross-session withdrawal not in the ledger yet: {error:#}");
         }
+        // Also when the turn has just ended and its last replies are read.
+        self.shared.steer_retries.retire(key);
         self.interrupt_session(key).await
     }
 
@@ -4175,6 +4202,7 @@ impl App {
             return false;
         };
         if let Some(cancel) = handle.cancel.lock().expect("cancel mutex poisoned").clone() {
+            self.shared.steer_retries.retire(key);
             cancel.cancel();
             true
         } else {

@@ -228,6 +228,7 @@ pub(super) async fn command(
                     .store
                     .owned_topic_turn_running(key, human, local_turn)?
             {
+                app.shared.steer_retries.retire(key);
                 token.cancel();
                 true
             } else {

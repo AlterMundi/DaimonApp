@@ -22,6 +22,32 @@ pub(super) struct SteerGate {
     held: Vec<String>,
 }
 
+/// The right of each written steer to be sent again if it is refused. A Stop of
+/// its topic takes away the open ones: a later refusal is then only evidence.
+#[derive(Default)]
+pub(super) struct SteerRetries(StdMutex<(u64, std::collections::HashSet<(SessionKey, u64)>)>);
+
+impl SteerRetries {
+    pub(super) fn grant(&self, target: SessionKey) -> u64 {
+        let mut rights = self.0.lock().expect("steer retries mutex poisoned");
+        rights.0 += 1;
+        let steer = rights.0;
+        rights.1.insert((target, steer));
+        steer
+    }
+
+    /// Uses the right, at the steer's outcome. False when a Stop took it away.
+    pub(super) fn take(&self, target: SessionKey, steer: u64) -> bool {
+        let mut rights = self.0.lock().expect("steer retries mutex poisoned");
+        rights.1.remove(&(target, steer))
+    }
+
+    pub(super) fn retire(&self, target: SessionKey) {
+        let mut rights = self.0.lock().expect("steer retries mutex poisoned");
+        rights.1.retain(|(key, _)| *key != target);
+    }
+}
+
 /// Returns true when `input` was retained in the run queue behind earlier steers.
 fn hold_attributed_steer(
     shared: &AppShared,
@@ -710,6 +736,34 @@ pub(super) fn label(shared: &AppShared, key: SessionKey) -> String {
         return title.trim().to_owned();
     }
     name
+}
+
+/// A Stop retired this input before the session took it.
+pub(super) fn notice_stopped(
+    shared: Arc<AppShared>,
+    origin: ReturnRoute,
+    target: SessionKey,
+    what: &str,
+) {
+    let text = format!(
+        "#{}: stopped before this session took {what}. It was retained and is not sent again.",
+        label(&shared, target)
+    );
+    notice_original(shared, origin, text);
+}
+
+/// What an input is for the human it is told to.
+fn described(shared: &AppShared, i: &Instruction) -> Option<String> {
+    let Some(author) = shared.store.interaction_author(&i.id, i.human_id).ok()? else {
+        return Some("your message".into());
+    };
+    let what = match author["kind"].as_str()? {
+        "session_request" => "a request another session sent it",
+        "session_result" => "the result of a request it made",
+        _ => return None,
+    };
+    let request = author["local_request"].as_str().unwrap_or("unknown");
+    Some(format!("{what} (local request {request})"))
 }
 
 pub(super) fn notice(shared: Arc<AppShared>, origin: ReturnRoute, text: String) {
@@ -3037,11 +3091,13 @@ fn steer(app: App, i: Instruction, active: ActiveTurnSteerHandle) -> Result<()> 
     ) {
         return Ok(());
     }
+    let retry = app.shared.steer_retries.grant(i.target);
     if let Err(error) =
         app.shared
             .store
             .interaction_transport(&i.id, i.human_id, active.turn_id, P::Steering, None)
     {
+        app.shared.steer_retries.take(i.target, retry);
         steers_settled(&app, i.target, &active, &[i.id.as_str()]);
         return Err(error);
     }
@@ -3129,6 +3185,7 @@ fn steer(app: App, i: Instruction, active: ActiveTurnSteerHandle) -> Result<()> 
                 "Owner channel closed before submission".into(),
             )))
         };
+        let retry = app.shared.steer_retries.take(i.target, retry);
         // Any outcome ends this steer's claim on the turn's ordering. A
         // requeued retry below registers again through `steer`.
         steers_settled(&app, i.target, &active, &[i.id.as_str()]);
@@ -3165,6 +3222,19 @@ fn steer(app: App, i: Instruction, active: ActiveTurnSteerHandle) -> Result<()> 
                     i.origin,
                     "The goal control was not sent.".into(),
                 );
+            }
+            Some(Err(CodexSteerError::Rejected(_) | CodexSteerError::FreshExecutionRequired))
+                if !retry =>
+            {
+                if app
+                    .shared
+                    .store
+                    .interaction_transport(&i.id, i.human_id, active.turn_id, P::Rejected, None)
+                    .is_ok()
+                    && let Some(what) = described(&app.shared, &i)
+                {
+                    notice_stopped(app.shared.clone(), i.origin, i.target, &what);
+                }
             }
             Some(Err(CodexSteerError::Rejected(_) | CodexSteerError::FreshExecutionRequired)) => {
                 if app
@@ -3245,24 +3315,14 @@ fn steer(app: App, i: Instruction, active: ActiveTurnSteerHandle) -> Result<()> 
                     P::Uncertain,
                     None,
                 );
-                let text = match app.shared.store.interaction_author(&i.id, i.human_id) {
-                    Ok(None) => "The worker may have received this input; acceptance is unconfirmed. It was retained without replay.".into(),
-                    // Between sessions: nobody else would say that it may be lost.
-                    Ok(Some(author)) => {
-                        let what = match author["kind"].as_str() {
-                            Some("session_request") => "a request another session sent it",
-                            Some("session_result") => "the result of a request it made",
-                            _ => return,
-                        };
-                        format!(
-                            "#{}: this session may not have received {what}; acceptance is unconfirmed. It was retained without replay (local request {}).",
-                            label(&app.shared, i.target),
-                            author["local_request"].as_str().unwrap_or("unknown"),
-                        )
-                    }
-                    Err(_) => return,
-                };
-                notice_original(app.shared.clone(), i.origin, text);
+                // Between sessions, nobody else would say that it may be lost.
+                if let Some(what) = described(&app.shared, &i) {
+                    let text = format!(
+                        "#{}: the worker may have received {what}; acceptance is unconfirmed. It was retained without replay.",
+                        label(&app.shared, i.target)
+                    );
+                    notice_original(app.shared.clone(), i.origin, text);
+                }
             }
         }
     });
