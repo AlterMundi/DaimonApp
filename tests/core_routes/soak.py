@@ -37,7 +37,7 @@ FAULTS = {
     'worker_crash': ('claude-sdk', 'any', 'real: the adapter worker exits after the harness accepted the original'),
     'gateway_restart': ('claude-sdk', 'any', 'real: the test entry (core) is SIGKILLed during a turn and started again'),
     'telegram_restart': ('claude-sdk', 'any', 'real (fake Bot API): the Bot API refuses connections for 2 s during a turn'),
-    'acp_reconnect': ('acp-qwen', 'acp', 'real: the ACP agent process is killed mid-turn (the connection drops) and '
+    'acp_reconnect': ('acp-antigravity', 'acp', 'real: the ACP agent process is killed mid-turn (the connection drops) and '
                       'the adapter reconnects a new one to the same session'),
     'quota_refusal': ('claude-sdk', 'any', 'simulated: the harness refuses the prompt for quota before any work'),
     'expired_permits': ('codex', 'any', 'simulated: the identity host refuses the binding for a window, then renews'),

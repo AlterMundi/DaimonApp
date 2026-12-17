@@ -1,16 +1,14 @@
 //! # ACP-family adapter of the Daimon core contract (core-spec A.3, M3)
 //!
 //! One adapter for the harnesses that speak the Agent Client Protocol v1
-//! over standard input and output: Qwen Code (`qwen --acp`), Goose
-//! (`goose acp`), Antigravity (`agy acp`) and `MiniMax Code` (`mcode
-//! acp`). The profile names the agent; the command is the
+//! over standard input and output: Goose (`goose acp`) and Antigravity
+//! (`agy acp`). The profile names the agent; the command is the
 //! adapter's configuration (`--native`, `--native-arg`). `session/new` or
 //! `session/load` opens, `session/prompt` submits after the core's commit,
 //! `session/cancel` interrupts, and the controller tools are a per-session
 //! MCP server. ACP has no instruction channel, so the standing identity
 //! leads the first prompt of each native session; Antigravity takes it at the
-//! rank of the system prompt. Only `MiniMax Code` steers (its
-//! `mcode/session/steer` extension); no ACP agent has a native goal.
+//! rank of the system prompt. Neither steers or has a native goal.
 //!
 //! Antigravity alone (`antigravity`, #1629) also wakes by itself between
 //! prompts. What it does then is a turn of its own: a prompt committed
@@ -32,17 +30,17 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use daimon_adapter_kit::{
-    Backend, End, Journal, Kit, Msg, Native, Offer, OpenReq, Proc, Server, SteerAnswer, Transport,
+    Backend, End, Journal, Kit, Msg, Native, Offer, OpenReq, Proc, Server, Transport,
 };
 use daimon_core::contract::{Capabilities, InterruptSupport, TurnInput};
-use daimon_core::ids::{AttemptId, ConversationId};
+use daimon_core::ids::ConversationId;
 use daimon_core::model::{EarlyStop, Spend};
 use serde_json::{Value, json};
 
 use antigravity::Asker;
 
 const START: Duration = Duration::from_secs(60);
-const AGENTS: [&str; 4] = ["qwen", "goose", "antigravity", "minimax"];
+const AGENTS: [&str; 2] = ["goose", "antigravity"];
 /// The protocol has no end for a turn the agent starts itself. It is over once
 /// nothing runs and nothing came for this long: after a message, and after a
 /// tool or a thought, which the model still has to follow up.
@@ -131,9 +129,7 @@ struct Acp {
     workspace: PathBuf,
     mcp: Vec<String>,
     can_load: bool,
-    steer_method: Option<&'static str>,
     prompt: Option<(String, String)>,
-    pending_steer: HashMap<String, AttemptId>,
     seq: u64,
     message: String,
     message_id: Option<String>,
@@ -150,7 +146,6 @@ fn quota(error: &Value) -> Option<End> {
         "rate_limit",
         "429",
         "usage limit",
-        "token plan",
         "insufficient balance",
         "billing",
         "credit",
@@ -611,7 +606,6 @@ impl Backend for Acp {
     fn capabilities(&self, profile: &str) -> Option<Capabilities> {
         AGENTS.contains(&profile).then(|| Capabilities {
             resume: true,
-            steer: profile == "minimax",
             interrupt: Some(InterruptSupport::Native),
             acceptance_receipt: true,
             work_receipt: true,
@@ -637,7 +631,6 @@ impl Backend for Acp {
 
     fn open(&mut self, kit: &mut Kit, req: &OpenReq) -> Result<String, String> {
         self.antigravity = kit.args.profile == "antigravity";
-        self.steer_method = (kit.args.profile == "minimax").then_some("mcode/session/steer");
         self.conversation.clone_from(&req.conversation.0);
         self.workspace = PathBuf::from(&req.workspace);
         self.mcp.clone_from(&req.mcp);
@@ -706,31 +699,6 @@ impl Backend for Acp {
         self.send_prompt(text)
     }
 
-    fn answers_steers(&self) -> bool {
-        true
-    }
-
-    fn steer_attempt(
-        &mut self,
-        _kit: &mut Kit,
-        attempt: &AttemptId,
-        text: &str,
-    ) -> Result<(), String> {
-        let Some(method) = self.steer_method else {
-            return Err("no steer".into());
-        };
-        self.user_count += 1;
-        let id = self.next("s");
-        self.pending_steer.insert(id.clone(), attempt.clone());
-        let v = json!({ "jsonrpc": "2.0", "id": id, "method": method,
-                        "params": { "sessionId": self.session, "text": text, "clientRequestId": id } });
-        if self.send(&v) {
-            Ok(())
-        } else {
-            Err("the agent does not read".into())
-        }
-    }
-
     fn interrupt(&mut self, _kit: &mut Kit) {
         self.withdrawn |= self.held.take().is_some();
         let v = json!({ "jsonrpc": "2.0", "method": "session/cancel", "params": { "sessionId": self.session } });
@@ -787,17 +755,6 @@ impl Backend for Acp {
             return out;
         }
         let id = v["id"].as_str().unwrap_or_default().to_string();
-        if let Some(attempt) = self.pending_steer.remove(&id) {
-            out.push(Native::SteerAck {
-                attempt,
-                answer: if v.get("error").is_none() {
-                    SteerAnswer::Joined
-                } else {
-                    SteerAnswer::Declined
-                },
-            });
-            return out;
-        }
         if self.prompt.as_ref().is_some_and(|(p, _)| *p == id) {
             let worked = self.started;
             self.reached(&mut out);
@@ -945,26 +902,4 @@ fn main() {
     } else {
         daimon_adapter_kit::main_with(Acp::default())
     });
-}
-
-#[cfg(test)]
-mod tests {
-    use daimon_adapter_kit::Backend as _;
-
-    /// Steer is declared only where the agent has a native steer with its
-    /// own receipt (`MiniMax` Code's `mcode/session/steer`, acknowledged by
-    /// its answer). No profile emulates it by interrupting and submitting
-    /// again (cross-check a6): that could repeat work already exposed.
-    #[test]
-    fn steer_only_where_the_agent_steers_natively() {
-        let acp = super::Acp::default();
-        for profile in super::AGENTS {
-            let caps = acp.capabilities(profile);
-            assert_eq!(
-                caps.map(|c| c.steer),
-                Some(profile == "minimax"),
-                "{profile}"
-            );
-        }
-    }
 }

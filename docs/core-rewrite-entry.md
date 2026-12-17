@@ -216,7 +216,7 @@ told, so a notice that could not be written is tried again. `GET /v1/health` say
 the entry refuse to start, with the reason.
 
 A session takes a new revision when its next worker opens it. A harness that gets
-its identity in the first prompt (Qwen, Goose, MiniMax) takes it in its next
+its identity in the first prompt (Goose) takes it in its next
 native session. There is no Alerts producer in the new core yet, so the incident
 is the notice and the health field; `--identity-check` and `--identity-write` of
 the old engine still validate the same file.
@@ -416,12 +416,11 @@ none. The hooks a skill names in its own header run while the skill is in
 use, as in the old engine. The MCP servers of a plugin do not start
 (`--strict-mcp-config`).
 
-**The other profiles take no list.** A profile whose harness is not proven to
+**The other profile takes no list.** A profile whose harness is not proven to
 start only the listed servers refuses to start with one, even an empty one:
 
-- `qwen` and `minimax`, which the rewrite does not keep.
-- `goose`, which is pending for the next stage (#1632, do not start before
-  Nicolás launches it); it needs the same proof with its real program.
+`goose`, which is pending for the next stage (#1632, do not start before
+Nicolás launches it); it needs the same proof with its real program.
 
 ## The Claude account pool (#1628)
 

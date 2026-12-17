@@ -568,7 +568,7 @@ def j16_wakes(route):
 
 # ---- J18: after a person's message, words before work (#1687) ---------------
 REFUSES = ('claude-sdk', 'claude-agent-sdk', 'codex')
-STEERS = ('claude-sdk', 'claude-agent-sdk', 'codex', 'acp-minimax')
+STEERS = ('claude-sdk', 'claude-agent-sdk', 'codex', 'acp-muse')
 NO_ANSWER_YET = 'there is no answer to it yet'
 RULE = '[Before any tool call'
 

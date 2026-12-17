@@ -37,7 +37,7 @@ PARTS = [
     ('adapter kit (shared by the production adapters)', ['adapters/kit/src'], 2_000, 'adapter'),
     ('adapter: claude', ['adapters/claude-contract/src'], 1_500, 'adapter'),
     ('adapter: codex', ['adapters/codex-contract/src'], 1_500, 'adapter'),
-    ('adapter: acp family (qwen, goose, antigravity, muse, minimax)', ['adapters/acp-contract/src'], 1_500, 'adapter'),
+    ('adapter: acp family (goose, antigravity, muse)', ['adapters/acp-contract/src'], 1_500, 'adapter'),
     ('production adapters together (kit, claude, codex, acp)',
      ['adapters/kit/src', 'adapters/claude-contract/src', 'adapters/codex-contract/src', 'adapters/acp-contract/src'], 4_500, 'adapter'),
     ('module: attention (heartbeat, alerts, inbox, mailbox)', ['modules/attention/src'], 3_000, 'module'),

@@ -73,9 +73,9 @@ cannot act out.
    `thread/read` for evidence, the MCP helper in the thread configuration.
 5. **One ACP adapter for the family**: the profile names the agent, the
    command is configuration. ACP has no instruction channel, so the standing
-   identity leads the first prompt of each native session. MiniMax Code
-   steers through its `mcode/session/steer` extension; the others declare no
-   steer. Antigravity (#1629) takes the identity at system rank
+   identity leads the first prompt of each native session. None
+   steers. (Qwen Code and MiniMax Code are dropped from the
+   rewrite: #1721.) Antigravity (#1629) takes the identity at system rank
    (`_meta.antigravity.systemPrompt.append`), the model and the effort by
    `session/set_config_option` and images, and it also wakes by itself between
    prompts. ACP marks no end for such a turn: it is over after 3 s without

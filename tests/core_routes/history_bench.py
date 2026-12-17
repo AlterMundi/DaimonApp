@@ -219,7 +219,7 @@ class Bench(S.Soak):
 def main():
     p = argparse.ArgumentParser()
     p.add_argument('target')
-    p.add_argument('--routes', default='claude-sdk,codex,acp-qwen')
+    p.add_argument('--routes', default='claude-sdk,codex,acp-antigravity')
     p.add_argument('--originals', type=int, default=5000)
     p.add_argument('--transcript-mb', type=float, default=20)
     p.add_argument('--samples', type=int, default=20)
