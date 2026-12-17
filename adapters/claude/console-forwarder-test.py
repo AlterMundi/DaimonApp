@@ -350,11 +350,35 @@ class MarkedReplies(Forwarder):
         self.assertEqual(gateway.replies, [(f"steer={sid},session=native", "For the caller.")])
         self.assertEqual(gateway.published, {row["uuid"]: "For you."})
 
-    def test_text_with_a_marker_left_in_it_is_not_topic_text(self):
+    def held_then_next(self, row):
+        """`row` stays unresolved; the next unrelated answer still goes out,
+        also after a reload of the cursor."""
+        following = reply("The next answer.")
+        self.append(row, following)
         gateway = Receipts()
-        _, _, done = self.offered("Hello.\n" + self.block, gateway)
-        self.assertTrue(done)
-        self.assertEqual((gateway.replies, gateway.published), ([], {}))
+        self.assertTrue(self.step(gateway))
+        self.cursor = forwarder.load_state(self.state / "forwarder-cursor", self.transcript)
+        self.assertTrue(self.step(gateway))
+        self.assertEqual((gateway.replies, gateway.published), ([], {following["uuid"]: "The next answer."}))
+        self.assertEqual(self.saved()["offset"], self.transcript.stat().st_size)
+        held = [json.loads(line) for line in (self.state / forwarder.UNRESOLVED).read_text().splitlines()]
+        self.assertEqual([item["source"] for item in held], [row["uuid"]])
+
+    def test_a_reply_nested_in_an_update_of_a_tool_call_is_held(self):
+        nested = "[Gateway update]\n" + self.block.format(sid=uuid.uuid4()) + "\n[Gateway end update]"
+        self.held_then_next(reply(nested, message={"stop_reason": "tool_use", "content": [
+            {"type": "text", "text": nested}, {"type": "tool_use", "name": "Bash", "input": {}}]}))
+
+    def test_an_indented_marker_after_human_text_is_held(self):
+        block = "\n".join("  " + line for line in self.block.format(sid=uuid.uuid4()).splitlines())
+        self.held_then_next(reply("Hello.\n" + block))
+
+    def test_a_block_with_a_placeholder_id_is_held(self):
+        self.held_then_next(reply(self.block.format(sid="abc")))
+
+    def test_a_block_over_gateway_s_bound_is_held(self):
+        oversize = "[Gateway reply {sid}]\n" + "x" * 65537 + "\n[Gateway end reply {sid}]"
+        self.held_then_next(reply(oversize.format(sid=uuid.uuid4())))
 
     def test_a_reply_its_turn_can_still_deliver_waits(self):
         gateway = Receipts(steer="running")

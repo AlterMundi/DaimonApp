@@ -76,7 +76,11 @@ answers it after the turn closed, the console forwarder never posts a marked
 reply block as topic text: it offers the block as that correction's reply
 (`steer=`), which Gateway publishes once by the correction's route or leaves
 unresolved when it cannot establish the owner, and posts only the text after
-it. A worker that dies in a turn with corrections
+it. One rule classifies the whole message, updates included, before anything
+goes out: a block Gateway could never take (an id that is not a UUID, a reply
+over its 64 KiB bound, a marker nested in it) and any text with a marker left
+anywhere in it are held unresolved (`unresolved-replies.jsonl`), and the
+forwarder moves on to the next message. A worker that dies in a turn with corrections
 leaves them unresolved; the terminated-writer proof below still frees the
 session.
 

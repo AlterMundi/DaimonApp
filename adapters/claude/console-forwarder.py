@@ -339,18 +339,22 @@ def update_blocks(text):
     return [update for update in updates if update], rest
 
 
+def tool_use_text(row):
+    """The text of a main-thread message that calls a tool, or None."""
+    if not isinstance(row, dict) or row.get("type") != "assistant" or row.get("isSidechain") or not row.get("uuid"):
+        return None
+    message = row.get("message") or {}
+    if message.get("stop_reason") != "tool_use" or not isinstance(message.get("content"), list):
+        return None
+    return "".join(item.get("text", "") for item in message["content"]
+                   if isinstance(item, dict) and item.get("type") == "text")
+
+
 def progress_updates(row):
     """The explicit progress updates a main-thread message that calls a tool
     wrote for the human, or []. Other text beside a tool call (narration) is
     never published; a finished reply (end_turn) is published whole."""
-    if not isinstance(row, dict) or row.get("type") != "assistant" or row.get("isSidechain") or not row.get("uuid"):
-        return []
-    message = row.get("message") or {}
-    if message.get("stop_reason") != "tool_use" or not isinstance(message.get("content"), list):
-        return []
-    text = "".join(item.get("text", "") for item in message["content"]
-                   if isinstance(item, dict) and item.get("type") == "text")
-    return update_blocks(text)[0]
+    return update_blocks(tool_use_text(row) or "")[0]
 
 
 def update_sources(source, count):
@@ -653,27 +657,59 @@ TURN_ROWS = "turn-rows"
 
 
 MARKED_OPEN = re.compile(r"\[Gateway reply ([^\]\n]+)\]\n")
-MARKER = re.compile(r"^\[Gateway (end )?reply [^\]\n]+\]", re.M)
+MARKER = re.compile(r"\[Gateway (?:end )?reply\b")
+# Gateway's bound for one correction's reply (stopping.rs, console-output).
+CORRECTION_REPLY_BYTES = 65536
+UNRESOLVED = "unresolved-replies.jsonl"
 
 
-def marked_split(text):
-    """([(steer, reply)], rest): the closed marked replies `text` opens with,
-    and what follows them for the topic. A marked reply belongs to its
-    correction, never to the topic; rest is None when a marker still stands
-    in it, because then whose text it is cannot be told."""
-    blocks = []
+def classify(text, tool_use=False):
+    """(replies, topic, held) for the visible text of one assistant row.
+
+    A marked reply belongs to its correction, never to the topic. `replies`
+    are the closed blocks opening the text that Gateway can deliver as their
+    correction's reply ((steer, reply): a UUID, within Gateway's bound).
+    `topic` is what is safe for the topic: the rest of a finished reply, or
+    the update blocks of a message that calls a tool (its narration never).
+    `held` stays unresolved: a block Gateway could never take (placeholder id,
+    oversize, a marker nested in it), and the whole rest when a marker stands
+    anywhere in it, since whose text it is cannot be told."""
+    replies, held = [], []
+    text = text.strip()
     while opening := MARKED_OPEN.match(text):
         closing = f"[Gateway end reply {opening.group(1)}]"
         lines = text[opening.end():].splitlines(keepends=True)
         end = next((index for index, line in enumerate(lines) if line.strip() == closing), None)
         if end is None:
             break
-        blocks.append((opening.group(1), "".join(lines[:end]).strip()))
+        sid, reply = opening.group(1), "".join(lines[:end]).strip()
         text = "".join(lines[end + 1:]).strip()
+        try:
+            valid = str(uuid.UUID(sid)) == sid.lower()
+        except ValueError:
+            valid = False
+        if valid and not MARKER.search(reply) and len(reply.encode()) <= CORRECTION_REPLY_BYTES:
+            replies.append((sid, reply))
+        elif reply:
+            held.append(reply)
     if MARKER.search(text):
-        return blocks, None
+        return replies, [], held + [text]
+    if tool_use:
+        return replies, update_blocks(text)[0], held
     visible = re.sub(r"<daimon-result>.*?</daimon-result>", "", text, flags=re.S).strip()
-    return blocks, text if visible else ""
+    return replies, [text] if visible else [], held
+
+
+def hold_unresolved(state, source, held):
+    """Record once that pieces of a native message stay unresolved."""
+    path = Path(state) / UNRESOLVED
+    try:
+        if any(json.loads(line).get("source") == source for line in path.read_text().splitlines()):
+            return
+    except (FileNotFoundError, ValueError):
+        pass
+    with path.open("a") as stream:
+        stream.write(json.dumps({"source": source, "pieces": len(held)}) + "\n")
 
 
 def forward_floor(state):
@@ -754,29 +790,35 @@ def step(state, chat, thread, gateway, config, pool_file, cursor, path, send=pos
                 return True
             elif verdict is None and owned:
                 text = None  # A closed turn's answer, delivered by the turn.
-        if text:
-            # On every path a marked block goes only as its correction's reply,
-            # by Gateway's per-correction delivery (deduplicated by the steer).
-            blocks, text = marked_split(text)
-            for sid, answer in blocks:
-                got = receipt(send(gateway, config, chat, thread, row["uuid"], answer,
-                                   f"steer={sid},session={path.stem}")) if answer else "empty"
-                if got == "running":
-                    # The turn's worker can still deliver it: look again later.
-                    cursor.update(offset=start, pending=None, done=0)
-                    save_state(cursor_file, cursor)
-                    return True
-                if got is None:
-                    cursor.update(offset=start, pending=row["uuid"], done=0)
-                    save_state(cursor_file, cursor)
-                    return False
-                # "none": Gateway cannot establish its owner. It stays unresolved.
         notice = False
         if text is None and not owned and not running:
             # A goal continuation the human-waiting guard ended outside a Gateway turn.
             text = guard_notice(row)
             notice = text is not None
-        updates = progress_updates(row) if text is None else []
+        updates = []
+        if not notice:
+            # One audience rule for the whole message, before anything goes out.
+            body = text if text is not None else tool_use_text(row)
+            replies, topic, held = classify(body, text is None) if body else ([], [], [])
+            text, updates = (None, topic) if text is None else (topic[0] if topic else None, [])
+            for sid, answer in replies:
+                # Only as its correction's reply, by Gateway's per-correction
+                # delivery, deduplicated by the correction.
+                got = receipt(send(gateway, config, chat, thread, row["uuid"], answer,
+                                   f"steer={sid},session={path.stem}"))
+                if got == "running":
+                    # The turn's worker can still deliver it: look again later.
+                    cursor.update(offset=start, pending=None, done=0)
+                    save_state(cursor_file, cursor)
+                    return True
+                if got is None:  # Not known whether Gateway took it.
+                    cursor.update(offset=start, pending=row["uuid"], done=0)
+                    save_state(cursor_file, cursor)
+                    return False
+                if got == "none":
+                    held.append(answer)  # Gateway cannot establish its owner.
+            if held:
+                hold_unresolved(state, row["uuid"], held)
         if updates:
             # Explicit progress updates inside or outside a turn: each block is
             # its own message, once (its source derives from the native message).
