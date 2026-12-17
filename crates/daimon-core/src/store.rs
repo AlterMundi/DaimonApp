@@ -116,6 +116,13 @@ impl Store {
         Ok(found.optional()?)
     }
 
+    /// The digests of all files.
+    pub(crate) fn files(&self) -> Result<Vec<String>, CoreError> {
+        let mut all = self.conn.prepare("SELECT digest FROM files")?;
+        let found = all.query_map([], |row| row.get(0))?;
+        Ok(found.collect::<Result<_, _>>()?)
+    }
+
     pub(crate) fn has_file(&self, digest: &str) -> Result<bool, CoreError> {
         Ok(self.conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM files WHERE digest = ?1)",

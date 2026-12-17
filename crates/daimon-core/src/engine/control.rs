@@ -511,6 +511,7 @@ impl Core {
                     progress: Vec::new(),
                     consultations: Vec::new(),
                     stopped_early: None,
+                    refused: Vec::new(),
                 });
                 self.count_continuation(&session.conversation, &turn);
                 self.emit(EventKind::TurnStarted {
@@ -1206,7 +1207,6 @@ impl Core {
                 DeliveryState::Resolved { action }
             };
             core.put_delivery(d.clone());
-            core.release_file(&d);
             Ok(())
         })
     }
@@ -1287,7 +1287,6 @@ impl Core {
                 _ => None,
             })?;
             let d = delivery(core, id)?;
-            core.release_file(&d);
             if matches!(d.kind, DeliveryKind::Answer | DeliveryKind::File) {
                 for oid in &d.covers {
                     core.publication_receipt(oid);

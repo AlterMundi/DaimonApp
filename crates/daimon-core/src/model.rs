@@ -519,6 +519,11 @@ pub struct Turn {
     /// Its completed result stops before the answer's end (#1637).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stopped_early: Option<EarlyStop>,
+    /// For each file its result declares, in order, why the core does not send
+    /// it; `None`: it was read and accepted (#1555). Decided once, with the
+    /// outcome.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub refused: Vec<Option<String>>,
 }
 
 impl Turn {

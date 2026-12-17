@@ -1,8 +1,9 @@
 //! The packages the generation tools save (#1555). Their server writes each job
 //! down in the topic's ledger; what the ledger gained during a turn is that
-//! turn's, as in the old engine (`adapters/muse/models.mjs`).
+//! turn's, as in the old engine (`adapters/muse/models.mjs`). What it gained
+//! outside of one is nobody's for certain.
 
-use std::io::{Read as _, Seek as _, SeekFrom};
+use std::io::{BufRead as _, BufReader, ErrorKind, Read as _, Seek as _, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use daimon_core::files::open_inside;
@@ -10,48 +11,60 @@ use serde_json::Value;
 
 const LEDGER: &str = ".muse-3d-jobs.jsonl";
 const SCHEMA: &str = "daimon-gateway.muse-3d-job/v1";
-const MAX_READ: u64 = 1024 * 1024;
+const MAX_LINE: u64 = 1024 * 1024;
 
-/// One saved file: its path, the name the person sees and its digest.
+/// One saved file: where its line begins in the ledger, its path, the name the
+/// person sees and its digest.
 pub(super) struct Made {
+    pub at: u64,
     pub path: PathBuf,
     pub name: String,
     pub digest: Option<String>,
 }
 
-/// The ledger's length now.
-pub(super) fn length(workspace: &Path) -> u64 {
-    open_inside(workspace, &workspace.join(LEDGER)).map_or(0, |(_, n)| n)
+/// The ledger's length now, also of one that cannot be read; `None`: unknown.
+pub(super) fn length(workspace: &Path) -> Option<u64> {
+    match std::fs::symlink_metadata(workspace.join(LEDGER)) {
+        Ok(m) => m.is_file().then_some(m.len()),
+        Err(e) => (e.kind() == ErrorKind::NotFound).then_some(0),
+    }
 }
 
-/// What the ledger gained after `from`, which moves past it.
+/// What the ledger gained after `from`, which moves past it. Where it cannot be
+/// read `from` stays, and a later call gives the rest.
 pub(super) fn since(workspace: &Path, from: &mut u64) -> Vec<Made> {
+    let mut all = Vec::new();
     let Ok((mut file, now)) = open_inside(workspace, &workspace.join(LEDGER)) else {
-        return Vec::new();
+        return all;
     };
-    let start = std::mem::replace(from, now);
-    let mut text = Vec::new();
-    if now <= start
-        || file.seek(SeekFrom::Start(start)).is_err()
-        || file.take(MAX_READ).read_to_end(&mut text).is_err()
-    {
-        return Vec::new();
+    *from = now.min(*from);
+    if let Err(e) = file.seek(SeekFrom::Start(*from)) {
+        eprintln!("the ledger of generation jobs: {e}");
+        return all;
     }
-    // A line still being written is read when it is whole.
-    if let Some(end) = text.iter().rposition(|b| *b == b'\n') {
-        text.truncate(end + 1);
-        *from = start + text.len() as u64;
+    let mut lines = BufReader::new(file);
+    loop {
+        let mut line = Vec::new();
+        match lines.by_ref().take(MAX_LINE).read_until(b'\n', &mut line) {
+            Ok(n) if n as u64 == MAX_LINE || line.ends_with(b"\n") => {
+                let receipt = serde_json::from_slice::<Value>(&line).ok();
+                if let Some(r) = receipt.filter(|r| r["schema"] == SCHEMA) {
+                    all.extend(package(&r, *from));
+                }
+                *from += n as u64;
+            }
+            // The end, or a line still being written: read when it is whole.
+            Ok(_) => return all,
+            Err(e) => {
+                eprintln!("the ledger of generation jobs: {e}");
+                return all;
+            }
+        }
     }
-    String::from_utf8_lossy(&text)
-        .lines()
-        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
-        .filter(|r| r["schema"] == SCHEMA)
-        .flat_map(|r| package(&r))
-        .collect()
 }
 
 /// The model first, then its preview, the concept image and the companions.
-fn package(receipt: &Value) -> Vec<Made> {
+fn package(receipt: &Value, at: u64) -> Vec<Made> {
     let saved = &receipt["saved"];
     let base = format!(
         "muse-3d-{}",
@@ -61,6 +74,7 @@ fn package(receipt: &Value) -> Vec<Made> {
         let path = PathBuf::from(path.as_str()?);
         let end = path.extension().and_then(|e| e.to_str()).unwrap_or(or);
         Some(Made {
+            at,
             name: format!("{base}{name}.{end}"),
             digest: sha.as_str().map(|s| format!("sha256:{s}")),
             path,

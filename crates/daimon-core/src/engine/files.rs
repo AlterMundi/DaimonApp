@@ -5,17 +5,18 @@
 //! same commit as the result: what becomes of the workspace later changes
 //! nothing. Each is one delivery per turn, digest, destination and audience,
 //! with the receipts of a text. The bytes are dropped when no delivery needs
-//! them any more. A file that is not sent is always told.
+//! them any more and no message may still turn out to be answered by their
+//! turn. A file that is not sent is always told.
 
 use std::path::{Path, PathBuf};
 
 use super::Core;
 use crate::error::CoreError;
 use crate::files::{MAX_FILE_BYTES, digest, open_inside, read};
-use crate::ids::OriginalId;
+use crate::ids::{OriginalId, TurnId};
 use crate::model::{
-    Audience, Delivery, DeliveryKind, DeliveryState, ResultPart, ReturnAddress, Surface, Turn,
-    TurnFile,
+    AttemptState, Audience, Delivery, DeliveryKind, DeliveryState, Original, Phase, ResultPart,
+    ReturnAddress, Surface, Turn, TurnFile, TurnResult, TurnState,
 };
 
 /// The most files one turn sends, as the old engine, and their size together.
@@ -49,16 +50,51 @@ impl Core {
             .collect()
     }
 
-    /// Whether a result has anything for this audience.
+    /// Whether a result has anything for who asked: a person gets no more of a
+    /// refused file than the reason, another session the name of any.
     pub(crate) fn has_for(
         &self,
         turn: &Turn,
         parts: &[ResultPart],
         files: &[TurnFile],
-        audience: &Audience,
+        o: &Original,
     ) -> bool {
-        parts.iter().any(|p| super::turns::authorized(p, audience))
-            || files.iter().any(|f| self.addressed(turn, f, audience))
+        let named = o.return_address.surface == Surface::Internal;
+        let mut parts = parts.iter();
+        let mut files = files.iter().enumerate();
+        parts.any(|p| super::turns::authorized(p, &o.audience))
+            || files.any(|(i, f)| {
+                (named || turn.refused.get(i) == Some(&None))
+                    && self.addressed(turn, f, &o.audience)
+            })
+    }
+
+    /// Whether a turn declared a file for this audience, sent or not.
+    pub(crate) fn had_files_for(&self, turn: &TurnId, audience: &Audience) -> bool {
+        self.state.turns.get(turn).is_some_and(|t| match &t.state {
+            TurnState::Finished {
+                result: TurnResult::Completed { files, .. },
+                ..
+            } => files.iter().any(|f| self.addressed(t, f, audience)),
+            _ => false,
+        })
+    }
+
+    /// Takes the files of an outcome into its commit: for each, why not.
+    pub(crate) fn take_files(&mut self, turn: &Turn, files: &[TurnFile]) -> Vec<Option<String>> {
+        let mut bytes = 0_u64;
+        let mut refused = Vec::new();
+        for (i, f) in files.iter().enumerate() {
+            bytes = bytes.saturating_add(f.bytes);
+            refused.push(if i >= MAX_FILES {
+                Some(format!("a turn sends at most {MAX_FILES} files"))
+            } else if bytes > MAX_BYTES {
+                Some(format!("a turn sends at most {}", megabytes(MAX_BYTES)))
+            } else {
+                self.take(turn, f).err()
+            });
+        }
+        refused
     }
 
     /// A result for another conversation: files go to people only, so it is
@@ -84,9 +120,8 @@ impl Core {
             .collect()
     }
 
-    /// The files of a result for one destination. `late`: the result was
-    /// taken before, so only the bytes that are still kept can be sent.
-    #[allow(clippy::too_many_arguments)]
+    /// The files of a result for one destination, now or when a steer turns
+    /// out to be part of the turn: what was refused with the outcome stays so.
     pub(crate) fn deliver_files(
         &mut self,
         turn: &Turn,
@@ -94,7 +129,6 @@ impl Core {
         covers: &[OriginalId],
         destination: &ReturnAddress,
         audience: &Audience,
-        late: bool,
     ) {
         if destination.surface == Surface::Internal {
             return;
@@ -114,20 +148,14 @@ impl Core {
             if known {
                 continue;
             }
-            let before = files[..i].iter().map(|f| f.bytes);
-            let taken = if i >= MAX_FILES {
-                Err(format!("a turn sends at most {MAX_FILES} files"))
-            } else if before.fold(f.bytes, u64::saturating_add) > MAX_BYTES {
-                Err(format!("a turn sends at most {}", megabytes(MAX_BYTES)))
-            } else if late {
-                self.kept(&f.digest)
-                    .then_some(())
-                    .ok_or_else(|| "it was sent before and is not kept any more".to_string())
-            } else {
-                self.take(turn, f)
+            let why = match turn.refused.get(i) {
+                Some(None) if self.kept(&f.digest) => None,
+                Some(None) => Some("it is not kept any more"),
+                Some(Some(why)) => Some(why.as_str()),
+                None => Some("it was not checked"),
             };
             let name = plain(&f.name);
-            if let Err(why) = taken {
+            if let Some(why) = why {
                 refused.push(format!("{name}: {why}."));
                 continue;
             }
@@ -151,7 +179,15 @@ impl Core {
                 self.put_delivery(d);
             }
         }
-        if !refused.is_empty() {
+        let text = format!("[Not sent. {}]", refused.join(" "));
+        // Two messages of one turn that nothing answers are told once.
+        let told = self.state.deliveries.values().any(|d| {
+            d.turn.as_ref() == Some(&turn.id)
+                && d.text == text
+                && d.destination.conversation == destination.conversation
+                && &d.audience == audience
+        });
+        if !refused.is_empty() && !told {
             self.create_delivery(
                 Some(turn.id.clone()),
                 covers.to_vec(),
@@ -160,7 +196,7 @@ impl Core {
                 0,
                 1,
                 DeliveryKind::Notice,
-                format!("[Not sent. {}]", refused.join(" ")),
+                text,
             );
         }
     }
@@ -224,21 +260,56 @@ impl Core {
         Some(Path::new(root).join(&session.0).display().to_string())
     }
 
-    /// A delivery is settled: its bytes go with the last one that needs them.
-    pub(crate) fn release_file(&mut self, d: &Delivery) {
-        let Some(file) = &d.file else { return };
-        let needed = self.state.deliveries.values().any(|o| {
-            o.file.as_ref().is_some_and(|f| f.digest == file.digest)
+    /// Drops the files nobody needs any more, with the commit that ends the
+    /// need: no delivery of it is open, and no steer of a turn that made it
+    /// waits to know whether that turn took it.
+    pub(crate) fn drop_files(&mut self) -> Result<(), CoreError> {
+        for digest in self.store.files()? {
+            self.file_writes.entry(digest).or_insert(None);
+        }
+        let mut writes = std::mem::take(&mut self.file_writes);
+        writes.retain(|digest, body| match (self.needed(digest), &body) {
+            (true, None) => false,
+            (true, Some(_)) => true,
+            (false, _) => {
+                *body = None;
+                true
+            }
+        });
+        self.file_writes = writes;
+        Ok(())
+    }
+
+    fn needed(&self, digest: &str) -> bool {
+        let open = |d: &Delivery| {
+            d.file.as_ref().is_some_and(|f| f.digest == digest)
                 && matches!(
-                    o.state,
+                    d.state,
                     DeliveryState::Pending
                         | DeliveryState::Sending { .. }
                         | DeliveryState::Uncertain { .. }
                 )
-        });
-        if !needed {
-            self.file_writes.insert(file.digest.clone(), None);
-        }
+        };
+        let made = |t: &Turn| match &t.state {
+            TurnState::Finished {
+                result: TurnResult::Completed { files, .. },
+                ..
+            } => files
+                .iter()
+                .zip(&t.refused)
+                .any(|(f, refused)| f.digest == digest && refused.is_none()),
+            _ => false,
+        };
+        let waits = |a: &crate::model::Attempt| {
+            a.state == AttemptState::ExposedUnconfirmed
+                && self.state.turns.get(&a.turn).is_some_and(made)
+                && self
+                    .state
+                    .originals
+                    .get(&a.original)
+                    .is_some_and(|o| matches!(o.phase, Phase::Uncertain { .. }))
+        };
+        self.state.deliveries.values().any(open) || self.state.attempts.values().any(waits)
     }
 
     /// Nobody knows whether a file arrived: its human is told, once.

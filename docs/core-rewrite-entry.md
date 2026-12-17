@@ -279,8 +279,9 @@ that ledger gained during a turn goes out with the turn's outcome: the model,
 its preview, the concept image and its companions (#1555). The job's receipt,
 which the old engine sends as a file too, stays in the ledger. A package of a
 turn that did not complete, of Muse's own turn, or that may be another asker's
-work is told with its place in the workspace and not sent. One saved while the
-adapter was down is neither sent nor told (`check_3d_job` brings it back). Any other adapter declares a file by giving
+work is told with its place in the workspace and not sent; so is one written down
+before the prompt, while nothing ran or in a turn whose end could not read the
+ledger. One saved while the adapter was down is neither sent nor told (`check_3d_job` brings it back). Any other adapter declares a file by giving
 the kit `Native::File {path, name, digest}` during the turn.
 The options of this profile: `attachments`, as for Antigravity (the images are
 also written to `telegram_images/` in the workspace, for the tools that take a

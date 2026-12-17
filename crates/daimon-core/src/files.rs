@@ -14,7 +14,8 @@ use sha2::{Digest as _, Sha256};
 pub const MAX_FILE_BYTES: u64 = 50_000_000;
 
 /// Opens the regular file `path` below `root`, one name at a time and
-/// following no link, and gives its size. The error says why not, for a person.
+/// following no link, not even where `root` itself is, and gives its size.
+/// The error says why not, for a person.
 pub fn open_inside(root: &Path, path: &Path) -> Result<(File, u64), String> {
     let outside = || "it is outside the workspace".to_string();
     let mut names = path
@@ -29,7 +30,7 @@ pub fn open_inside(root: &Path, path: &Path) -> Result<(File, u64), String> {
     let last = names.pop().ok_or_else(outside)?;
     let walk = || {
         let dir = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
-        let mut at = open(root, dir, Mode::empty())?;
+        let mut at = open(root, dir | OFlags::NOFOLLOW, Mode::empty())?;
         for name in names {
             at = openat(&at, name, dir | OFlags::NOFOLLOW, Mode::empty())?;
         }

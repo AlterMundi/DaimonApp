@@ -145,6 +145,9 @@ K60 The 3D package a Muse turn saved goes out with its outcome, each file as it
 K61 A package that no outcome can carry is told, with its place: one of Muse's
     own turn, of a turn that was stopped, or of nobody known. One that changed
     is declared with the content it was to have, so the core refuses it.
+K67 A package written down before a prompt, because the ledger could not be read
+    when its turn ended or because nothing ran then, never goes to the next
+    asker: it is told with its place. A long ledger is read whole.
 
 usage: kit_checks.py TARGET_DIR
 """
@@ -2202,6 +2205,39 @@ def k61():
         assert (got[0]['path'], got[0]['digest']) == (str(model), was) and len(got) == 4, got
 
 
+def k67():
+    with Muse() as a:
+        a.open()
+        ledger = a.ws / '.muse-3d-jobs.jsonl'
+
+        def told(job):
+            return sum(f'/generated_models/{job}/' in t and 'is ready' in t for _, t in a.late())
+
+        a.submit('t1', 'A chair [fixture:slow=1500,model=chair]')
+        end = time.time() + 10
+        while not ledger.exists() and time.time() < end:
+            time.sleep(0.02)
+        time.sleep(0.2)  # its lines are whole
+        ledger.chmod(0)
+        assert 'files' not in a.outcome('t1')
+        ledger.chmod(0o600)
+        got = a.run('t2', 'Good morning', author='human:2')
+        assert 'files' not in got and told('chair') == 4, (got, a.late())
+
+        idle = ledger.read_text().replace('chair', 'idle')
+        with ledger.open('a') as f:
+            f.write(idle)
+        got = a.run('t3', 'Good evening', author='human:2')
+        assert 'files' not in got and told('idle') == 4, (got, a.late())
+
+        with ledger.open('a') as f:
+            f.write('{"schema": "other"}\n' * 120_000)  # over 2 MiB
+            f.write(idle.replace('idle', 'last'))
+        got = a.run('t4', 'A table [fixture:model=table]', author='human:2')
+        assert [f['name'] for f in got['files']] == [n for n, _, _ in package('table')], got
+        assert told('last') == 4 and len(a.late()) == 12, a.late()
+
+
 def main():
     only, failed = os.environ.get('KIT_CHECK', ''), []
     for name, fn in [('K1 a second worker waits for the owner before taking its hooks', k1),
@@ -2266,7 +2302,8 @@ def main():
                      ('K54 an invalid standing identity holds nothing and is told once', k54_entry),
                      ('K55 a console turn that a tool hook ends stopped early', k55),
                      ('K60 the 3D package of a Muse turn goes out with its outcome', k60),
-                     ('K61 a Muse package no outcome can carry is told', k61)]:
+                     ('K61 a Muse package no outcome can carry is told', k61),
+                     ('K67 a Muse package of before a prompt is not for who asks next', k67)]:
         if not name.startswith(only):
             continue
         try:

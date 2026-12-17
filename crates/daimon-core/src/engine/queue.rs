@@ -482,6 +482,7 @@ impl Core {
             progress: Vec::new(),
             consultations: Vec::new(),
             stopped_early: None,
+            refused: Vec::new(),
         });
         self.emit(EventKind::TurnStarted {
             turn: turn_id.clone(),

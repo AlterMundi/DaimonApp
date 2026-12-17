@@ -622,6 +622,7 @@ impl Core {
         if self.dirty.is_empty() && self.events.is_empty() && self.meta_writes.is_empty() {
             return Ok(());
         }
+        self.drop_files()?;
         let mut docs = Vec::with_capacity(self.dirty.len());
         for (kind, id) in &self.dirty {
             docs.push(DocWrite {

@@ -536,6 +536,9 @@ impl Core {
         ) {
             turn.stopped_early.clone_from(&past_deadline);
         }
+        if let TurnResult::Completed { files, .. } = &result {
+            turn.refused = self.take_files(&turn, files);
+        }
         turn.state = TurnState::Finished {
             result,
             at: self.now,
@@ -844,9 +847,10 @@ impl Core {
                         if !returns_covered.contains(consultation)
                 )
             });
-            if !awaiting && !self.has_for(turn, parts, files, &o.audience) {
+            if !awaiting && !self.has_for(turn, parts, files, &o) {
                 // Nothing in this result may be shown to this original's
                 // audience: its obligation stays open and visible.
+                self.deliver_files(turn, files, &[], &o.return_address, &o.audience);
                 self.unanswered(&o, &turn.id);
                 if target != *oid {
                     if let Ok(h) = self.original(&target) {
@@ -926,7 +930,7 @@ impl Core {
                 conversation: conversation.clone(),
                 message,
             };
-            self.deliver_parts(
+            let published = self.deliver_parts(
                 Some(&turn.id),
                 &covers,
                 &to,
@@ -940,7 +944,10 @@ impl Core {
             );
             // A file sent with an interim text answers nothing yet.
             let covers = if progress { &[] } else { &covers[..] };
-            self.deliver_files(turn, files, covers, &to, &audience, false);
+            self.deliver_files(turn, files, covers, &to, &audience);
+            for oid in covers.iter().filter(|_| published) {
+                self.publication_receipt(oid);
+            }
         }
         self.tell_unaddressed(turn, files);
     }
@@ -952,7 +959,9 @@ impl Core {
     /// with the result, before anything is posted: each part gets its own
     /// receipt, and the originals they cover are settled only once every
     /// part is published (`publication_receipt`). A part delivered while the
-    /// turn ran takes its place in the answer and is not sent again (#1687).
+    /// turn ran takes its place in the answer and is not sent again (#1687);
+    /// true when one did: the whole answer may be published already, which the
+    /// caller settles when every delivery of it exists.
     pub(crate) fn deliver_parts(
         &mut self,
         turn: Option<&TurnId>,
@@ -961,7 +970,7 @@ impl Core {
         audience: &Audience,
         kind: DeliveryKind,
         parts: &[&ResultPart],
-    ) {
+    ) -> bool {
         let mut said = turn.map_or_else(Vec::new, |t| self.said(t, destination, audience));
         let pieces: Vec<(String, Option<Delivery>)> = parts
             .iter()
@@ -1001,12 +1010,6 @@ impl Core {
                 }
             }
         }
-        if taken {
-            // Every part may have been published before the turn ended.
-            for oid in covers {
-                self.publication_receipt(oid);
-            }
-        }
         // The harness's status follows the authored parts as a notice of its
         // own, so no reader of the answer takes it for the worker's text.
         let stopped = turn.and_then(|t| self.state.turns.get(t)?.stopped_early.clone());
@@ -1023,6 +1026,7 @@ impl Core {
                 stopped.notice(true),
             );
         }
+        taken
     }
 
     /// Keeps the harness's early stop with the live turn it was reported
@@ -1052,7 +1056,8 @@ impl Core {
         };
         // The same audience decision as a normal finish: with no part
         // authorized for this original, its obligation stays open.
-        if !self.has_for(&whole, parts, files, &o.audience) {
+        if !self.has_for(&whole, parts, files, &o) {
+            self.deliver_files(&whole, files, &[], &o.return_address, &o.audience);
             self.unanswered(&o, turn);
             return;
         }
@@ -1076,7 +1081,7 @@ impl Core {
                 .iter()
                 .filter(|p| authorized(p, &o.audience))
                 .collect();
-            self.deliver_parts(
+            let published = self.deliver_parts(
                 Some(turn),
                 std::slice::from_ref(oid),
                 &o.return_address,
@@ -1086,7 +1091,10 @@ impl Core {
             );
             let covers = std::slice::from_ref(oid);
             let (to, audience) = (&o.return_address, &o.audience);
-            self.deliver_files(&whole, files, covers, to, audience, true);
+            self.deliver_files(&whole, files, covers, to, audience);
+            if published {
+                self.publication_receipt(oid);
+            }
         } else {
             for mut d in existing {
                 d.covers.push(oid.clone());
@@ -1239,7 +1247,14 @@ impl Core {
                 .filter(|t| t.wrote_nothing())
                 .and_then(|t| Some(t.stopped_early.as_ref()?.notice(false)))
                 .map_or_else(
-                    || "No part of the answer is authorized for you, so this".to_string(),
+                    || {
+                        let why = if self.had_files_for(turn, &o.audience) {
+                            "There is no answer for you but files that could not be sent, so this"
+                        } else {
+                            "No part of the answer is authorized for you, so this"
+                        };
+                        why.to_string()
+                    },
                     |notice| format!("{notice} This"),
                 );
             self.notice(
