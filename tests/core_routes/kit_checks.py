@@ -934,14 +934,15 @@ def k10():
         shutil.rmtree(root, ignore_errors=True)
 
 
-def entry_health(root, cmd, field):
-    """The health of an entry once its adapter reported `field`."""
+def entry_health(root, cmd, field, until=lambda: True):
+    """The health of an entry once its adapter reported `field`, and `until`
+    holds."""
     subprocess.run([str(pathlib.Path(TARGET) / 'daimon-engine-flag'), str(root / 'flag.sqlite'), 'assign', '100:8', 'new'],
                    check=True, stdout=subprocess.DEVNULL)
     p = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
         end, health = time.time() + 30, {}
-        while not isinstance(health.get(field), dict) and time.time() < end:
+        while not (isinstance(health.get(field), dict) and until()) and time.time() < end:
             time.sleep(0.1)
             if (root / 'ready.json').exists() and (root / 'ready.json').read_text().endswith('\n'):
                 url = 'http://' + json.loads((root / 'ready.json').read_text())['status'] + '/v1/health'
@@ -2458,7 +2459,7 @@ def k57_reaped():
         # An entry over the same state, whose own conversation is another.
         (d.root / 'entry').mkdir()
         (d.root / 'entry' / 'adapter').symlink_to(d.state)
-        entry_health(d.root, entry_config(d.root, []), 'mcp_servers')
+        entry_health(d.root, entry_config(d.root, []), 'mcp_servers', lambda: not left(console))
         assert console and not left(console), 'the entry left it'
         d.worker()
         assert d.ask('t2', 'Second [fixture:reply=SECOND]') == ['SECOND']
