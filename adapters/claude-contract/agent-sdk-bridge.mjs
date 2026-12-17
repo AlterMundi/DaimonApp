@@ -106,7 +106,9 @@ export function sdkOptions(o, { hooks, cwd, env, spawnClaude }) {
     ...(o.resume ? { resume: o.resume } : o.sessionId ? { sessionId: o.sessionId } : {}),
     ...(o.model ? { model: o.model } : {}),
     ...(o.effort ? { effort: o.effort } : {}),
-    systemPrompt: { type: 'preset', preset: 'claude_code', ...(o.append ? { append: o.append } : {}) },
+    // By default Claude records these words once and a resumed session goes on
+    // with the old ones, so the owner's newer identity would not reach it.
+    systemPrompt: { type: 'preset', preset: 'claude_code', snapshot: false, ...(o.append ? { append: o.append } : {}) },
     tools: { type: 'preset', preset: 'claude_code' },
     mcpServers,
     strictMcpConfig: true,

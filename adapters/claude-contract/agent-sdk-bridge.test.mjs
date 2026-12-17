@@ -28,7 +28,7 @@ test('a new session in standard mode, with the identity appended', () => {
   assert.equal(o.sessionId, 's-1');
   assert.equal(o.resume, undefined);
   assert.equal(o.pathToClaudeCodeExecutable, '/bin/claude');
-  assert.deepEqual(o.systemPrompt, { type: 'preset', preset: 'claude_code', append: 'I am Rewrite' });
+  assert.deepEqual(o.systemPrompt, { type: 'preset', preset: 'claude_code', snapshot: false, append: 'I am Rewrite' });
   assert.deepEqual(o.tools, { type: 'preset', preset: 'claude_code' });
   assert.deepEqual(Object.keys(o.mcpServers), ['daimon']);
   assert.equal(o.strictMcpConfig, true);

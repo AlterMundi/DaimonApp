@@ -348,7 +348,9 @@ An adapter that learns of a file declares it by giving the kit
 
 Every harness sends a file by naming it in its answer, on a line of its own:
 `<daimon-file>PATH</daimon-file>`, absolute or from the workspace. Its standing
-text says so (`RULE` in `adapters/kit/src/files.rs`). Only the turn's own words
+text says so (`RULE` in `adapters/kit/src/files.rs`), and a resumed session gets the
+standing text of today: Claude would go on with the one it recorded first, so the
+bridge asks it not to record one. Only the turn's own words
 make a file the turn's: when it ends, the kit reads the names from the very
 texts it publishes as the answer, takes those lines out and declares the files
 with the completed outcome, a private copy of each where the core gave a
