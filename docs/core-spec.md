@@ -651,7 +651,8 @@ the human, never sent again by itself; it holds the session only while the
 worker that ran it lives, see below). Every attempt to
 hand an original to the harness, by `submit` or by `steer`, has a stable
 attempt id and ends in one of: *not sent* (proven), *incorporated*
-(acknowledged), or *exposed, unconfirmed*; a late acknowledgement adds
+(acknowledged), or *unknown* (it may have run and nobody can say); until then
+it is *exposed, unconfirmed*. A late acknowledgement adds
 evidence to the same attempt and never opens a new one. *Turn*: one adapter
 execution; at most one per session. A human original that arrives while a turn
 runs is offered through `steer` when declared, whatever its kind (text,
@@ -774,13 +775,15 @@ end of, what an earlier worker left (a console that outlives its worker is ended
 The original stays recorded as `uncertain`; its notice, told once, says that the
 work was cut, that nothing is repeated and that the conversation goes on. The
 next turn's input carries one line that says so to the model, which then checks
-before it repeats an effect. The answer to a steer may cross the end of its turn:
-the worker gets `interrupt_grace_ms` to give it and serves nothing meanwhile,
-then it is ended and the next one is asked in `open` (`recovering`). Declined, it
-waits again; incorporated, that turn answered it; only without an answer from
-either is it told. What a worker died without reading is not uncertain: the next
-one names the attempts that may have reached the harness (`given`, 1.9), and any
-other is proven unsent and waits again. An entry may let a human settle it or send it again
+before it repeats an effect. *An attempt, prompt or steer, that no worker answered
+stays open when its turn ends, whatever the result* and whatever was told about
+its original before. The worker gets `interrupt_grace_ms` to answer (none after an
+`uncertain` result) and serves nothing meanwhile; then the next one is asked for
+that turn in `open` (`recovering`). Declined, or not among the attempts that may
+have reached the harness (`given`, 1.9), it is proven unsent and waits again;
+incorporated, it shares its turn's result; only if neither worker can say is it
+uncertain, and told. `tests/interleavings.rs` checks every order of these events
+up to a depth. An entry may let a human settle it or send it again
 (the test entry's `/resolve`); nothing waits for that, nor for an original in
 `reconciliation` or `unanswered`, nor for an uncertain delivery. An original
 that no human wrote (a request, a question, a module's) is told at the

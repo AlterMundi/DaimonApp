@@ -12,6 +12,7 @@ N3. the entry stops while a clip is written down: it is told, not asked twice.
 N4. a Stop is applied while a clip is still being written down, and the clip
     is told as not read.
 N5. what cannot be read is told with its reason and the caption still arrives.
+N5b. a download that hangs ends: the caption and what was said after it arrive.
 N6. a clip over two minutes, and any sound that is not a voice message, goes as
     a file, never written down, to a harness that declares sound (#1538).
 N7. nothing is written down once the person stopped: a clip that still comes
@@ -222,6 +223,18 @@ def unread():
         assert o['text'].startswith('[A Telegram photo came with this message and was not read') and not o['attachments'], o
 
 
+def hangs():
+    with In() as x:
+        x.bot.give.clear()
+        x.send('p1', JPEG, 'photo', caption='Look here')
+        x.say('and a text after it')
+        wait('the notice', lambda: x.texts('could not be downloaded; send it again. Only its caption'), 90)
+        wait('both answers', lambda: x.texts('and a text after it'))
+        first, second = x.originals()
+        assert 'Look here' in first['text'] and not first['attachments'] and second['text'] == 'and a text after it', (first, second)
+        assert x.bot.downloads == ['p1'] * 3, x.bot.downloads
+
+
 def stopped_first():
     with In() as x:
         x.say('Hello')
@@ -371,6 +384,7 @@ if __name__ == '__main__':
          ('N3 a clip being written down when the entry stops is not asked twice', stopped_meanwhile),
          ('N4 a Stop does not wait for a clip', stop),
          ('N5 what cannot be read is told', unread),
+         ('N5b a download that hangs ends', hangs),
          ('N7 nothing is written down once the person stopped', stopped_first),
          ('N8 nothing is done twice, whatever fails', once_whatever_fails),
          ('N9 the members of an album arrive', album),
