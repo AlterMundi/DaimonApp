@@ -13,10 +13,10 @@ use std::time::Duration;
 use daimon_core::Core;
 use daimon_core::host::HostHandle;
 use daimon_core::ids::Timestamp;
-use daimon_core::model::{ReturnAddress, Surface};
+use daimon_core::model::ReturnAddress;
 use rustix::fs::OFlags;
 
-use crate::{Config, call};
+use crate::{Config, call, ingress};
 
 /// The old engine's limit (`src/identity_prompt.rs`).
 const MAX_BYTES: u64 = 16 * 1024;
@@ -109,11 +109,7 @@ impl Identity {
 
     /// Follows the file for the life of the entry.
     pub fn watch(&self, handle: &HostHandle, config: &Config) {
-        let home = ReturnAddress {
-            surface: Surface::Telegram,
-            conversation: config.conversation.id.clone(),
-            message: None,
-        };
+        let home = ingress::home(config, None);
         loop {
             let before = self.fault();
             match self.read() {
@@ -211,6 +207,8 @@ fn replace(path: &Path, text: &str) -> std::io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use daimon_core::model::Surface;
+
     use super::*;
 
     struct Dir(PathBuf);
