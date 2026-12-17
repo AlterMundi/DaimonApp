@@ -169,6 +169,9 @@ K66 Codex is shown them as its own local images, in a turn and in a steer; one
 K67 A package written down before a prompt, because the ledger could not be read
     when its turn ended or because nothing ran then, never goes to the next
     asker: it is told with its place. A long ledger is read whole.
+K69 A model family is the model of the registry at each start of a turn, also in
+    a session that is open; one that the registry does not have is refused, and
+    nothing is submitted (#1613).
 
 usage: kit_checks.py TARGET_DIR
 """
@@ -2712,6 +2715,58 @@ def k67():
         assert 'files' not in got and sum('/table/' in t for _, t in a.late()) == 4, (got, a.late())
 
 
+def k69():
+    def registry(path, **families):
+        text = 'schema = "daimon.model-registry/v1"\n'
+        for family, model in families.items():
+            text += f'[families."{family.replace("_", ":")}"]\nmodel = "{model}"\n'
+        path.write_text(text)
+
+    for route, family, models in (('claude-sdk', 'openai_kit', ('one', 'two')), ('codex', 'openai_kit', ('one', 'two')),
+                                  ('acp-antigravity', 'google_kit', ('gemini-4-neon', 'gemini-4-carbon'))):
+        root = pathlib.Path(tempfile.mkdtemp(prefix='kit-k69-'))
+        state, ws, host = root / 'state', root / 'ws', root / 'registry.toml'
+        ws.mkdir()
+
+        def record():
+            return json.loads(next(state.glob('native-*.json')).read_text())
+
+        def used():
+            if route == 'codex':
+                return record()['models'][-1]
+            if route == 'claude-sdk':
+                argv = json.loads((state / 'claude-argv.json').read_text())
+                return argv[argv.index('--model') + 1]
+            return record()['prompts'][-1]['config']['model']
+
+        registry(host, **{family: models[0]})
+        options = ['--option', f'model={family.replace("_", ":")}', '--option', f'model-registry={host}']
+        w = Worker(route, str(state), 'h', options)
+        try:
+            w.send(open_req(str(ws)))
+            assert w.wait('opened', 30), f'{route}: not opened'
+            runs(w, 't1')
+            assert used() == models[0], f'{route}: {used()}'
+            registry(host, **{family: models[1]})
+            runs(w, 't2')
+            assert used() == models[1], f'{route}: {used()}'
+            host.unlink()
+            for request in turn('t3', 'To whom?')[:1]:
+                w.send(request)
+            got = w.wait('outcome', 10)
+            assert got and got['result']['result'] == 'refused_before_work', f'{route}: {got}'
+            assert len(record()['history']) == 2, f'{route}: it was submitted'
+            w.close()
+            w = Worker(route, str(state), 'h', options)
+            w.send(open_req(str(ws)))
+            got = w.wait('open_failed', 30)
+            assert got and family.replace('_', ':') in got['reason'], f'{route}: {got}'
+        finally:
+            w.close()
+            subprocess.run(['pkill', '-f', str(root)], check=False)
+            shutil.rmtree(root, ignore_errors=True)
+
+
 def main():
     only, failed = os.environ.get('KIT_CHECK', ''), []
     for name, fn in [('K1 a second worker waits for the owner before taking its hooks', k1),
@@ -2790,7 +2845,8 @@ def main():
                      ('K64 Claude gets where the sound of a message is', k64),
                      ('K65 Claude is shown the pictures of a message', k65),
                      ('K66 Codex is shown the pictures of a message', k66),
-                     ('K67 a Muse package of before a prompt is not for who asks next', k67)]:
+                     ('K67 a Muse package of before a prompt is not for who asks next', k67),
+                     ('K69 a model family is the registry\'s model at each turn', k69)]:
         if not name.startswith(only):
             continue
         try:

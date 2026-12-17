@@ -247,6 +247,7 @@ class AppServer:
                 self.ok(msg, {'thread': t})
             elif method == 'turn/start':
                 self.images(p)
+                self.native.record.setdefault('models', []).append(p.get('model'))
                 text = ''.join(i.get('text', '') for i in p.get('input', []))
                 tid = str(uuid.uuid4())
                 late, self.late = self.late, None

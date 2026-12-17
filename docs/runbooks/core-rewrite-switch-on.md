@@ -104,7 +104,8 @@ cat > $ST/entry.json <<EOF
   "dir": "$ST/core",
   "adapter": {"program": "$PKG/bin/daimon-claude-adapter", "profile": "sdk", "args": [
     "--native", "$(ls -d ~/.local/share/claude/versions/* | sort -V | tail -1)",
-    "--option", "model=opus", "--option", "effort=medium",
+    "--option", "model=anthropic:opus", "--option", "model-registry=$HOME/.config/daimon-models/registry.toml",
+    "--option", "effort=medium",
     "--option", "account-pool=$POOL", "--option", "account-pool-broker=$BROKER",
     "--env", "HOME=$HOME",
     "--env", "PATH=$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin", "--env", "LANG=C.UTF-8"]},
