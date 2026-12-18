@@ -91,6 +91,9 @@ circuit only after confirming that the previous native binding is unchanged,
 the composer is visibly empty, no foreground or background work is present,
 and the Gateway has no unconfirmed writes. A stale or failed check returns
 the blocker and leaves the incident open.
+An exact pre-submit rejection on that same binding does not hide the previous
+completed turn. Ineligible scopes, unreleased writers and uncertain effects
+still prevent reopening.
 
 `[interaction.supervision] console_health_reopen = true` enables the same
 check automatically for the configured owner's topics (default off). It
