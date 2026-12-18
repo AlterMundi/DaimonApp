@@ -905,6 +905,11 @@ mod tests {
                 [later],
             )?;
             conn.execute(
+                "INSERT INTO incoming_updates(update_id,payload_json,status,instance_id,updated_at)
+                 VALUES(77,'{}','handled','fixture','2026-12-18')",
+                [],
+            )?;
+            conn.execute(
                 "INSERT INTO native_input_receipts(update_id,native_thread,native_turn,observed_at)
                  VALUES(77,'native','late-receipt','2026-12-18')",
                 [],
