@@ -80,23 +80,16 @@ cannot act out.
    the MCP helper in the thread configuration.
 5. **One ACP adapter for the family**: the profile names the agent, the
    command is configuration. ACP has no instruction channel, so the standing
-   identity leads the first prompt of each native session. Only Antigravity
-   steers, the way agy takes a person's words itself (seen with 1.6.0): a new
-   `session/prompt` written while one runs ends that one at once, with
-   nothing of its own, and the work goes on under the new prompt, whose end
-   is the turn's. Each steer gets one answer, from its own evidence:
-   incorporated only when the superseded prompt ended so (`end_turn`,
-   nothing written since the steer) and agy wrote something after it;
-   otherwise unknown, which the turn does not wait for and the core tells
-   the person once, with no replay. A superseded prompt that ends otherwise
-   (an error, another stop reason, text after the steer) ends the turn as it
-   ended, and the steer's prompt is cancelled. Text
-   steers only; a picture waits for the next turn. The kit's own steer for
-   words before work (#1687) is not written to agy: a prompt that comes after
-   its turn ended is a turn of its own, which would run unasked. ACP marks
-   no end of a message either: agy ends each model step with its
-   `usage_update`, and what the step wrote is delivered then, also while
-   the turn waits on a command or a subagent. (Qwen Code and MiniMax Code are dropped from the
+   identity leads the first prompt of each native session. None
+   steers. agy 1.6.0 takes a `session/prompt` written while one runs into
+   the running work, ending the running one at once with `end_turn` and
+   nothing more; but that end is the same as an empty end of its own, and a
+   cancelled answer to the later prompt says nothing of a Stop. With no
+   evidence that names the steer, a message written while agy works waits
+   for the next turn (#1758 review). ACP marks no end of a message either:
+   agy ends each model step with its `usage_update`, and what the step
+   wrote is delivered then, also while the turn waits on a command or a
+   subagent. (Qwen Code and MiniMax Code are dropped from the
    rewrite: #1721.) Antigravity (#1629) takes the identity at system rank
    (`_meta.antigravity.systemPrompt.append`), the model and the effort by
    `session/set_config_option` and images, and it also wakes by itself between

@@ -62,10 +62,8 @@ The path is in `DIR/attachments`, in the text of the message, as in the old engi
 there a picture has a copy with its ending, by which Claude's tools know it, made
 anew from the checked file for each message.
 With Claude and Codex such a message is also steered into a running turn, with
-its picture. With the others it waits for the next turn. Antigravity steers a
-message of text only: as `agy` does with what a person writes while it works,
-the adapter writes it as a new prompt, which takes over the running one (ADR
-0009, point 5).
+its picture. With the others it waits for the next turn: with Antigravity a
+message of text too (ADR 0009, point 5).
 
 Only a voice message is written down, as in the old engine and by the same command.
 `audio` messages and sound sent as documents are files like another, whatever

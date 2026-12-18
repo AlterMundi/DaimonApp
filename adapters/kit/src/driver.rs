@@ -103,9 +103,6 @@ pub enum SteerAnswer {
     Queued,
     /// Proven not sent.
     Declined,
-    /// What became of it cannot be proven: the turn waits for it no more and
-    /// nothing acknowledges it, so the core tells the person once.
-    Unknown,
 }
 
 /// Normalized native events.
@@ -286,12 +283,6 @@ pub trait Backend {
     /// names its attempt ([`Native::SteerAck`]).
     fn steer(&mut self, _kit: &mut Kit, _attempt: &AttemptId, _text: &str) -> Result<(), String> {
         Err("no steer".into())
-    }
-    /// Whether the steer that asks for words before work (#1687) may be
-    /// written. Not where a steer could outlive a turn that ended meanwhile
-    /// and run as a prompt of its own.
-    fn steers_words(&self) -> bool {
-        true
     }
     /// True when the harness reports each turn's result after its stop
     /// hook: the turn then ends there, unless the hook must decide a goal's
@@ -1913,8 +1904,7 @@ impl<B: Backend> Driver<B> {
     }
 
     fn steer_answered(&mut self, attempt: &AttemptId, answer: SteerAnswer) {
-        let taken = matches!(answer, SteerAnswer::Joined | SteerAnswer::Queued);
-        if self.words_steered(attempt, taken) {
+        if self.words_steered(attempt, answer != SteerAnswer::Declined) {
             return;
         }
         let Some(a) = self.turn.as_mut() else { return };
@@ -1922,7 +1912,7 @@ impl<B: Backend> Driver<B> {
             return;
         };
         let steer = a.steers.remove(i);
-        if taken && render::from_person(&steer) {
+        if answer != SteerAnswer::Declined && render::from_person(&steer) {
             a.words.owe();
         }
         if answer == SteerAnswer::Queued {
@@ -1931,18 +1921,16 @@ impl<B: Backend> Driver<B> {
         // With the last answer in, an end already seen is the turn's.
         let over = a.ended && a.steers.is_empty();
         let stop = a.stop.take_if(|_| over);
-        let ack = match answer {
-            SteerAnswer::Declined => Some(SteerAck::Declined),
-            SteerAnswer::Unknown => None,
-            SteerAnswer::Joined | SteerAnswer::Queued => Some(SteerAck::Incorporated),
+        let ack = if answer == SteerAnswer::Declined {
+            SteerAck::Declined
+        } else {
+            SteerAck::Incorporated
         };
-        if let Some(ack) = ack {
-            self.ack(attempt, ack);
-            Kit::emit(&AdapterEvent::Steered {
-                attempt: attempt.clone(),
-                ack,
-            });
-        }
+        self.ack(attempt, ack);
+        Kit::emit(&AdapterEvent::Steered {
+            attempt: attempt.clone(),
+            ack,
+        });
         if let Some(token) = stop {
             self.stop_hook(token);
         } else if over {

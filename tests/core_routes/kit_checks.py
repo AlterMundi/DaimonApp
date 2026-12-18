@@ -96,11 +96,10 @@ K85 With the owner's accounts Antigravity runs a turn on the first one with quot
     (#1691).
 K86 What Antigravity wrote in a model step reaches the person when the step
     ends, while the turn still waits on its work (#1749).
-K87 Each correction written to Antigravity gets one answer, from its own
-    evidence: incorporated only when agy took it in and wrote after it; text
-    from before it, a lost one or a prompt that ended otherwise leave it
-    unknown, and the turn never waits for it; a late answer to a lost one
-    touches nothing after (#1758 review).
+K87 A correction for Antigravity while it works is declined at once and
+    runs as the next turn: agy gives nothing that tells its takeover apart
+    from an empty end of its own. The running turn keeps its answer, its
+    words sent before published once (#1758 review).
 K30 The images of a message reach Antigravity; one that is not at hand refuses
     the turn before work (#1629).
 K31 With an owner's list Antigravity gets the servers of it, and permission for
@@ -1614,7 +1613,6 @@ def k87():
     def steered(a, attempt):
         return [e['ack'] for e in a.seen if e.get('event') == 'steered' and e['attempt'] == attempt]
 
-    # Zero, one or several earlier steps; the final output empty or not.
     for steps in (0, 1, 2):
         for empty in (False, True):
             with Agy() as a:
@@ -1622,38 +1620,15 @@ def k87():
                 more = (f',step_words={steps}' if steps else '') + (',reply_empty' if empty else '')
                 a.submit('t1', f'Job [fixture:slow=1500{more}]')
                 a.watch(0.4)  # at work; it accepts only with its first text
-                said = [e for e in a.seen if e.get('event') == 'message']
-                assert len(said) == steps, (steps, a.seen)
                 a.w.send(steer('t1', 'a-s', 'Include the cost please'))
-                got = a.outcome('t1')
+                a.watch(0.3)
                 case = (steps, empty)
-                assert steered(a, 'a-s') == ([] if empty else ['incorporated']), (case, a.seen)
+                assert steered(a, 'a-s') == ['declined'], (case, a.seen)
+                got = a.outcome('t1')
                 said = [p for p in answer(got) if p.startswith('Understood')]
-                assert len(said) == steps, (case, got)
-    # Lost: the original's own end is the turn's, at once, as it ended.
-    for more, result in (('', 'completed'), (',reply_empty,stop_reason=max_tokens', 'completed'),
-                         (',reply_empty,stop_reason=cancelled', 'interrupted')):
-        with Agy() as a:
-            a.open()
-            a.submit('t1', f'Job [fixture:slow=1500,steer_drop{more}]')
-            a.watch(0.4)
-            a.w.send(steer('t1', 'a-s', 'Include the cost please'))
-            started = time.time()
-            got = a.outcome('t1', timeout=6)
-            assert got['result'] == result and time.time() - started < 4, (more, got)
-            assert steered(a, 'a-s') == [], (more, a.seen)
-            assert 'After' in answer(a.run('t2', 'After'))[0], a.seen
-    # Two corrections in a row: both taken in, both answered by what follows.
-    with Agy() as a:
-        a.open()
-        a.submit('t1', 'Job [fixture:slow=2500]')
-        a.watch(0.4)
-        a.w.send(steer('t1', 'a-1', 'First correction'))
-        time.sleep(0.3)
-        a.w.send(steer('t1', 'a-2', 'Second correction'))
-        assert answer(a.outcome('t1')), a.seen
-        assert (steered(a, 'a-1'), steered(a, 'a-2')) == (['incorporated'], ['incorporated']), a.seen
-        assert 'After' in answer(a.run('t2', 'After'))[0], a.seen
+                assert len(said) == steps and bool(answer(got)) == (steps > 0 or not empty), (case, got)
+                assert len(a.record()['prompts']) == 1, 'a prompt reached agy while it worked'
+                assert 'Include the cost' in answer(a.run('t2', 'Include the cost please'))[0], a.seen
 
 
 def k86():
@@ -3618,7 +3593,7 @@ def main():
                      ('K85 another model has its own quota', k85_model),
                      ('K85 an account that could be charged never runs', k85_paid),
                      ('K86 Antigravity\'s words reach the person when its step ends', k86),
-                     ('K87 each correction to Antigravity has one answer, from its own evidence', k87),
+                     ('K87 a correction for Antigravity waits for the next turn', k87),
                      ('K30 images reach Antigravity', k30),
                      ('K40 Muse has its identity at system rank and runs on the subscription only', k40),
                      ('K41 the owner\'s MCP servers reach Muse, and no others', k41),

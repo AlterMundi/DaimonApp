@@ -8,12 +8,10 @@
 //! `session/cancel` interrupts, and the controller tools are a per-session
 //! MCP server. ACP has no instruction channel, so the standing identity
 //! leads the first prompt of each native session; Antigravity takes it at the
-//! rank of the system prompt. Neither has a native goal.
-//!
-//! Antigravity steers the way it does by itself: a `session/prompt` written
-//! while one runs ends that one at once (`end_turn`, with nothing of its own)
-//! and the agent carries on with both under the new one, whose end is the
-//! turn's (seen with agy 1.6.0). Goose does not steer.
+//! rank of the system prompt. Neither steers or has a native goal: agy 1.6.0
+//! takes a `session/prompt` written while one runs into the running work, but
+//! ends the running one with nothing that tells that apart from an empty end
+//! of its own, so what a person writes meanwhile waits for the next turn.
 //!
 //! Antigravity alone (`antigravity`, #1629) also wakes by itself between
 //! prompts. What it does then is a turn of its own: a prompt committed
@@ -35,11 +33,9 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use daimon_adapter_kit::{
-    Backend, End, Kit, Msg, Native, Offer, OpenReq, Proc, Server, SteerAnswer, Transport,
-};
+use daimon_adapter_kit::{Backend, End, Kit, Msg, Native, Offer, OpenReq, Proc, Server, Transport};
 use daimon_core::contract::{Capabilities, InterruptSupport, TurnInput};
-use daimon_core::ids::{AttemptId, ConversationId};
+use daimon_core::ids::ConversationId;
 use daimon_core::model::{EarlyStop, RefusalReason, Spend};
 use serde_json::{Value, json};
 
@@ -106,14 +102,6 @@ struct Left {
     daemons: HashSet<String>,
 }
 
-/// A steer written while the prompt `old` ran.
-struct Join {
-    old: String,
-    attempt: AttemptId,
-    /// Text came after the steer was written.
-    spoke: bool,
-}
-
 #[derive(Default)]
 struct Acp {
     antigravity: bool,
@@ -129,15 +117,6 @@ struct Acp {
     /// are not given again in the session.
     own: Vec<String>,
     http: bool,
-    /// Steers whose prompt was written over a running one, until that one
-    /// ends.
-    joining: Vec<Join>,
-    /// Steers agy took over the running work with, and whether it wrote
-    /// anything since: only that can answer them.
-    taken: Vec<(AttemptId, bool)>,
-    /// Steers' prompts cancelled because the turn ended before them: what
-    /// they still bring is nobody's.
-    orphans: Vec<String>,
     outside: Option<Outside>,
     /// The committed prompt that waits for the end of that turn, and whether
     /// an interrupt took it back.
@@ -497,92 +476,20 @@ impl Acp {
 
     fn send_prompt(&mut self, text: &str) -> Result<(), String> {
         self.on_its_plan()?;
-        let mut blocks = vec![json!({ "type": "text", "text": text })];
-        blocks.extend(self.images.iter().cloned());
-        let id = self.write_prompt(&blocks)?;
-        self.prompt = Some(id);
-        self.joining.clear();
-        self.taken.clear();
-        self.orphans.clear();
+        let id = self.next("p");
+        self.prompt = Some(id.clone());
         self.message.clear();
         self.message_id = None;
         self.started = false;
         self.turn_ran_tool = false;
-        Ok(())
-    }
-
-    /// Writes a `session/prompt`; its id.
-    fn write_prompt(&mut self, blocks: &[Value]) -> Result<String, String> {
-        let id = self.next("p");
+        let mut blocks = vec![json!({ "type": "text", "text": text })];
+        blocks.extend(self.images.iter().cloned());
         let v = json!({ "jsonrpc": "2.0", "id": id, "method": "session/prompt",
                         "params": { "sessionId": self.session, "prompt": blocks } });
         if self.send(&v) {
-            Ok(id)
+            Ok(())
         } else {
             Err("the agent does not read".into())
-        }
-    }
-
-    /// The answer to a prompt a steer was written over. agy ends it at once,
-    /// with `end_turn` and nothing written since, when it takes the steer
-    /// into the running work (1.6.0); the prompt it is now is the steer's.
-    /// Any other end (an error, another stop reason, text written after the
-    /// steer) is the turn's own end: the steers written after it are unknown,
-    /// and their prompts cancelled and not heard. A steer's own prompt
-    /// refused first was not taken: the earlier one is the turn's again.
-    fn joined(&mut self, id: &str, v: &Value, out: &mut Vec<Native>) -> bool {
-        if self.orphans.iter().any(|o| o == id) {
-            self.orphans.retain(|o| o != id);
-            return true;
-        }
-        if let Some(i) = self.joining.iter().position(|j| j.old == id) {
-            let taken = v["result"]["stopReason"] == "end_turn" && !self.joining[i].spoke;
-            if taken {
-                let j = self.joining.remove(i);
-                self.taken.push((j.attempt, false));
-                return true;
-            }
-            let newer = self.joining.split_off(i);
-            self.orphans.extend(self.prompt.take());
-            self.orphans
-                .extend(newer.iter().skip(1).map(|j| j.old.clone()));
-            for j in newer {
-                out.push(Native::SteerAck {
-                    attempt: j.attempt,
-                    answer: SteerAnswer::Unknown,
-                });
-            }
-            self.prompt = Some(id.to_string());
-            let cancel = json!({ "jsonrpc": "2.0", "method": "session/cancel",
-                                 "params": { "sessionId": self.session } });
-            self.send(&cancel);
-            return false; // the turn ends with this answer
-        }
-        let refused = v.get("error").is_some() && self.prompt.as_deref() == Some(id);
-        if let Some(j) = self.joining.pop_if(|_| refused) {
-            self.prompt = Some(j.old);
-            out.push(Native::SteerAck {
-                attempt: j.attempt,
-                answer: SteerAnswer::Declined,
-            });
-            return true;
-        }
-        false
-    }
-
-    /// The turn ends: each steer still open gets its one answer. One agy took
-    /// in is joined only if agy wrote something after it.
-    fn settle_steers(&mut self, out: &mut Vec<Native>) {
-        let open = std::mem::take(&mut self.joining)
-            .into_iter()
-            .map(|j| (j.attempt, false));
-        for (attempt, said) in std::mem::take(&mut self.taken).into_iter().chain(open) {
-            let answer = if said {
-                SteerAnswer::Joined
-            } else {
-                SteerAnswer::Unknown
-            };
-            out.push(Native::SteerAck { attempt, answer });
         }
     }
 
@@ -596,8 +503,6 @@ impl Acp {
                     self.end_message(out);
                 }
                 self.message_id = id;
-                self.joining.iter_mut().for_each(|j| j.spoke = true);
-                self.taken.iter_mut().for_each(|(_, said)| *said = true);
                 self.message
                     .push_str(u["content"]["text"].as_str().unwrap_or_default());
                 out.push(match self.owned(self.message.clone()) {
@@ -783,7 +688,6 @@ impl Backend for Acp {
             acceptance_receipt: true,
             work_receipt: true,
             controller_tools: true,
-            steer: profile == "antigravity",
             attachments: if profile == "antigravity" {
                 antigravity::IMAGES.map(String::from).to_vec()
             } else {
@@ -875,30 +779,6 @@ impl Backend for Acp {
         Ok(())
     }
 
-    /// Antigravity: a new `session/prompt` in the running one, as the agent
-    /// takes a message written while it works. Only into a prompt of ours
-    /// that is open, never into a turn of the agent's own.
-    fn steer(&mut self, _kit: &mut Kit, attempt: &AttemptId, text: &str) -> Result<(), String> {
-        let Some(open) = self.prompt.clone().filter(|_| self.antigravity) else {
-            return Err("no prompt of ours is open".into());
-        };
-        self.on_its_plan()?;
-        let id = self.write_prompt(&[json!({ "type": "text", "text": text })])?;
-        self.joining.push(Join {
-            old: open,
-            attempt: attempt.clone(),
-            spoke: false,
-        });
-        self.prompt = Some(id);
-        Ok(())
-    }
-
-    /// agy runs a prompt written after its turn ended as a new turn: a steer
-    /// of the adapter's own, not a person's, is not worth that.
-    fn steers_words(&self) -> bool {
-        !self.antigravity
-    }
-
     /// It goes out with the next `tick`, once the agent is in no turn of its own.
     fn submit(&mut self, _kit: &mut Kit, text: &str) -> Result<(), String> {
         self.held = Some(text.to_string());
@@ -935,9 +815,6 @@ impl Backend for Acp {
         }
         if v["method"] == "session/update" {
             let u = &v["params"]["update"];
-            if self.prompt.is_none() && !self.orphans.is_empty() {
-                return out;
-            }
             if self.prompt.is_none() {
                 // Only Antigravity is known to send nothing old here.
                 if self.antigravity {
@@ -959,13 +836,9 @@ impl Backend for Acp {
             return out;
         }
         let id = v["id"].as_str().unwrap_or_default().to_string();
-        if self.joined(&id, &v, &mut out) {
-            return out;
-        }
         if self.prompt.as_ref() == Some(&id) {
             let worked = self.started;
             self.reached(&mut out);
-            self.settle_steers(&mut out);
             if let Some(e) = v.get("error") {
                 let end = if self.antigravity {
                     let some = self.accounts.is_some();
@@ -1028,9 +901,6 @@ impl Backend for Acp {
             if self.prompt.is_some() {
                 self.prompt_over(self.started);
             }
-            // A steer not answered yet stays without an answer: unknown.
-            self.settle_steers(&mut out);
-            self.orphans.clear();
             if self.held.take().is_some() {
                 // It never left the adapter.
                 out.push(Native::Ended(End::Unavailable));
