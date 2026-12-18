@@ -597,17 +597,17 @@ def j19_background_survives(route):
     session's agy is the same one, not restarted for the turn."""
     e = entry(route)
     try:
-        u, _ = e.bot.send(*TOPIC, 'Watch it [fixture:background=4000]')
+        u, _ = e.bot.send(*TOPIC, 'Watch it [fixture:background=next,wake_text=Report of the first]')
         tg_settled(e, u)
         v, _ = e.bot.send(*TOPIC, 'Meanwhile')
         tg_settled(e, v)
 
-        def report(obs):
-            late = [d['text'] for d in obs['deliveries'] if d.get('late')]
-            kept = [k['text'] for c in obs['conversations'] for k in c['kept_texts']]
-            return any('Background report' in t for t in late + kept)
+        def reports(obs):
+            return [d for d in obs['deliveries'] if d.get('late') and 'Report of the first' in d['text']]
 
-        e.wait('the background report', report, timeout=15)
+        obs = e.wait('the background report', reports, timeout=15)
+        first = e.telegram_original(obs, u)['obligation']['state']['turn']
+        assert [d['turn'] for d in reports(obs)] == [first], reports(obs)
     finally:
         e.close()
 
