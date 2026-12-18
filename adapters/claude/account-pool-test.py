@@ -3,6 +3,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -18,6 +19,22 @@ STATUSLINE = Path(__file__).with_name("console-statusline.py")
 
 
 class AccountPoolTest(unittest.TestCase):
+    def test_read_only_probe_does_not_create_or_update_the_pool(self):
+        with tempfile.TemporaryDirectory() as directory:
+            pool = {"stateDirectory": directory}
+            native = str(uuid4())
+            with self.assertRaises(FileNotFoundError):
+                pooler.database(pool, read_only=True)
+            self.assertFalse((Path(directory) / "rotation.sqlite3").exists())
+            with pooler.closing(pooler.database(pool)) as db:
+                db.execute("INSERT INTO pins VALUES(?,?,?,?)",
+                           (native, "fixture@example.invalid", "/fixture", "/claude"))
+            with pooler.closing(pooler.database(pool, read_only=True)) as db:
+                self.assertEqual(db.execute("SELECT config FROM pins WHERE native=?", (native,)).fetchone(),
+                                 ("/fixture",))
+                with self.assertRaises(sqlite3.OperationalError):
+                    db.execute("DELETE FROM pins")
+
     def test_two_workers_share_rotation_and_preserve_exact_native_pins(self):
         with tempfile.TemporaryDirectory() as directory:
             pool = {"stateDirectory": directory, "binary": "/claude",

@@ -1764,7 +1764,6 @@ def lifecycle_console(profile, request):
         raise ValueError("Lifecycle operation does not match the selected console")
     console = Console(profile["topicId"])
     result = {"sessionId": native, "action": action}
-    transcript = cmw.workspace_transcript(selected_config(profile, native), profile["workspace"], native)
     fd = os.open(console.state / "writer.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
     with os.fdopen(fd, "a") as lease:
         try:
@@ -1775,6 +1774,11 @@ def lifecycle_console(profile, request):
             return {**result, "state": "not_live"}
         if not console.owned_server() or console.running_session() != native:
             return {**result, "state": "refused", "reason": "console_binding_changed"}
+        try:
+            config = selected_config(profile, native, read_only=True)
+        except (OSError, ValueError, sqlite3.Error):
+            return {**result, "state": "refused", "reason": "native_transcript_unavailable"}
+        transcript = cmw.workspace_transcript(config, profile["workspace"], native)
         if not transcript.is_file() or transcript.is_symlink():
             return {**result, "state": "refused", "reason": "native_transcript_unavailable"}
         if any((console.state / marker).exists() for marker in ("turn-active", "turn-goal", STEERS_OWED)):
@@ -2689,11 +2693,11 @@ def correction_outcome(value, submitted, accepted):
     return value
 
 
-def selected_config(profile, native):
+def selected_config(profile, native, read_only=False):
     directory = profile.get("configurationDirectory")
     if "accountPoolFile" in profile:
         pool = account_pool.load_pool(profile["accountPoolFile"])
-        with account_pool.closing(account_pool.database(pool)) as db:
+        with account_pool.closing(account_pool.database(pool, read_only=read_only)) as db:
             pin = db.execute("SELECT config FROM pins WHERE native=?", (native,)).fetchone()
         if pin is not None:
             directory = pin[0]

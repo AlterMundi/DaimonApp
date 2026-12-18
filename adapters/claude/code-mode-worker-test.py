@@ -477,14 +477,18 @@ class Worker(unittest.TestCase):
             )
             with (
                 patch.object(module, "Console", return_value=console),
-                patch.object(module, "selected_config", return_value=directory),
+                patch.object(module, "selected_config", return_value=directory) as account,
                 patch.object(module.cmw, "workspace_transcript", return_value=transcript),
             ):
                 check = lambda action="health": module.lifecycle_console(profile, {**request, "action": action})
                 with (state / "writer.lock").open("a") as lease:
                     fcntl.flock(lease, fcntl.LOCK_EX)
                     self.assertEqual(check()["reason"], "console_writer_busy")
+                with patch.object(console, "has_no_resident_writer", return_value=True):
+                    self.assertEqual(check()["state"], "not_live")
+                account.assert_not_called()
                 self.assertEqual(check()["state"], "ready")
+                account.assert_called_once_with(profile, native, read_only=True)
                 with patch.object(console, "screen", return_value=screen.replace("❯ ", "❯ draft")):
                     self.assertEqual(check("park")["reason"], "console_composer_not_ready")
                 with patch.object(console, "attached_clients", return_value=None):
