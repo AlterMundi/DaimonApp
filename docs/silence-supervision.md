@@ -96,7 +96,8 @@ the blocker and leaves the incident open.
 check automatically for the configured owner's topics (default off). It
 observes at most one open circuit per minute, with at least five minutes
 between checks of the same incident, and records changes in the diagnostic
-journal. This is separate from the existing half-open input probes. Neither
+journal. A blocker is also shown in the topic once per cause and incident,
+including across restarts. This is separate from the existing half-open input probes. Neither
 inspection nor reopening retries an uncertain original.
 
 The same supervisor can run an owner-selected resident Claude budget. Set

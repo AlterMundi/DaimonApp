@@ -317,6 +317,52 @@ impl Store {
         circuit_console_target_on(&conn, key, human)
     }
 
+    pub(crate) fn claim_console_health_notice(
+        &self,
+        observed: &CircuitIncident,
+        cause: &str,
+    ) -> Result<bool> {
+        let key = SessionKey::new(observed.chat_id, Some(observed.thread_id));
+        let state = format!("console_health_notices:{}:{}", key.chat_id, key.thread_id);
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if open_incident_on(&tx, key)?.as_ref() != Some(observed) {
+            return Ok(false);
+        }
+        let prior: Option<String> = tx
+            .query_row(
+                "SELECT value FROM bot_state WHERE key=?1",
+                [&state],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let mut causes = match prior {
+            Some(prior) => {
+                let prior: Value = serde_json::from_str(&prior)?;
+                if prior["incident"] == observed.id {
+                    serde_json::from_value::<Vec<String>>(prior["causes"].clone())?
+                } else {
+                    Vec::new()
+                }
+            }
+            None => Vec::new(),
+        };
+        if causes.iter().any(|reported| reported == cause) || causes.len() >= 8 {
+            return Ok(false);
+        }
+        causes.push(cause.to_owned());
+        tx.execute(
+            "INSERT INTO bot_state(key,value) VALUES(?1,?2)
+             ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            params![
+                state,
+                json!({"incident":observed.id,"causes":causes}).to_string()
+            ],
+        )?;
+        tx.commit()?;
+        Ok(true)
+    }
+
     pub(crate) fn circuit_close_on_console_health(
         &self,
         incident: &CircuitIncident,
@@ -820,6 +866,9 @@ mod tests {
             )?;
         }
         let incident = store.circuit_open(key)?.unwrap();
+        assert!(store.claim_console_health_notice(&incident, "busy")?);
+        assert!(!store.claim_console_health_notice(&incident, "busy")?);
+        assert!(store.claim_console_health_notice(&incident, "composer")?);
         assert!(store.circuit_console_target(key, 101)?.is_none());
         let target = store.circuit_console_target(key, 100)?.unwrap();
         assert_eq!(
@@ -835,12 +884,15 @@ mod tests {
         store.circuit_record(key, "fixture", "4", Some("same"), 4, POLICY)?;
         assert!(!store.circuit_close_on_console_health(&incident, 100, &target, 5)?);
         let changed = store.circuit_open(key)?.unwrap();
+        assert!(!store.claim_console_health_notice(&incident, "unknown")?);
+        assert!(!store.claim_console_health_notice(&changed, "busy")?);
         store.set_session_busy(key, true)?;
         assert!(store.console_budget_target(key, 100)?.is_none());
         assert!(!store.circuit_close_on_console_health(&changed, 100, &target, 6)?);
         store.set_session_busy(key, false)?;
         assert!(store.circuit_close_on_console_health(&changed, 100, &target, 7)?);
         assert!(store.circuit_open(key)?.is_none());
+        assert!(!store.claim_console_health_notice(&changed, "unknown")?);
         {
             let conn = store.conn.lock().unwrap();
             conn.execute(
