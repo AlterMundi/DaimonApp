@@ -4918,7 +4918,6 @@ impl Store {
         .flatten();
         let mut deliveries = Vec::new();
         let mut exchange_inputs = Vec::new();
-        let mut cancelled_steers = 0;
         if current.phase == Phase::Submitting
             && matches!(outcome["phase"].as_str(), Some("completed" | "interrupted"))
             && current
@@ -4928,7 +4927,6 @@ impl Store {
             && current.native_thread.as_deref() == outcome["sessionId"].as_str()
             && let Some(cancelled) = outcome["cancelled"].as_array()
         {
-            cancelled_steers = cancelled.len();
             for id in cancelled {
                 let id = id.as_str().context("Invalid cancelled correction")?;
                 let steer = super::interaction::instruction_on(&tx, id, input.human_id)?
@@ -5084,13 +5082,24 @@ impl Store {
             } else {
                 0
             };
-            if harness == Harness::Claude
-                && outcome["steerSubmitted"]
-                    .as_array()
-                    .is_some_and(|submitted| {
-                        submitted.len() > covered_steers + cancelled_steers + live_steers
-                    })
-            {
+            // Only a correction Claude took can still be working in the
+            // session. One it never confirmed is uncertain by itself.
+            let taken_steers: usize = if outcome["steerSubmitted"].is_array() {
+                tx.query_row(
+                    "SELECT count(*) FROM json_each(?1) sent JOIN interaction_instructions i
+                       ON i.id=sent.value AND i.session_id=?2 AND i.phase='accepted'
+                        AND json_extract(i.doc,'$.local_turn')=?3",
+                    params![
+                        outcome["steerSubmitted"].to_string(),
+                        current.target_session,
+                        local
+                    ],
+                    |r| r.get(0),
+                )?
+            } else {
+                0
+            };
+            if harness == Harness::Claude && taken_steers > covered_steers + live_steers {
                 tx.execute(
                     "UPDATE interaction_instructions
                     SET doc=json_set(doc,'$.native_claude_resume_fenced',json('true')) WHERE id=?1",
@@ -7424,6 +7433,8 @@ mod tests {
             "not handed over",
             "not confirmed",
             "the turn's answer",
+            "the turn completed without it",
+            "the turn completed and left it unanswered",
         ] {
             let file = tempfile::NamedTempFile::new()?;
             let defaults = super::super::tests::defaults();
@@ -7509,7 +7520,8 @@ mod tests {
             let steer = admit(42)?;
             let correction = Uuid::parse_str(&steer.id)?;
             store.interaction_transport(&steer.id, 100, local, Phase::Steering, None)?;
-            if case != "not confirmed" {
+            let confirmed = !matches!(case, "not confirmed" | "the turn completed without it");
+            if confirmed {
                 store.acknowledge_claude_steer(&root, local, &[&steer.id], None, false)?;
             }
             let reply = Uuid::new_v4();
@@ -7528,11 +7540,21 @@ mod tests {
             let outcome = if case == "the turn's answer" {
                 json!({"phase":"completed","sessionId":native,"text":"Sí.","steerSubmitted":[steer.id],
                     "steerResults":[{"ids":[steer.id],"text":null}]})
+            } else if case.starts_with("the turn completed") {
+                json!({"phase":"completed","sessionId":native,"text":"Listo.","steerSubmitted":[steer.id]})
             } else {
                 json!({"phase":"uncertain","sessionId":native,"steerSubmitted":[steer.id]})
             };
             store.finish_routed_portable(&root, local, &outcome, None, None)?;
-            if case == "not confirmed" {
+            let fenced: Option<bool> = store.conn.lock().unwrap().query_row(
+                "SELECT json_extract(doc,'$.native_claude_resume_fenced')
+                 FROM interaction_instructions WHERE id=?1",
+                [&root.id],
+                |row| row.get(0),
+            )?;
+            let unanswered = case == "the turn completed and left it unanswered";
+            assert_eq!(fenced, unanswered.then_some(true), "{case}");
+            if !confirmed {
                 store.interaction_transport(&steer.id, 100, local, Phase::Uncertain, None)?;
             }
             assert_eq!(offer(key, Uuid::new_v4())?.0, Receipt::Missing);

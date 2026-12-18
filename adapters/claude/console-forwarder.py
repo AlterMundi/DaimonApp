@@ -40,6 +40,7 @@ while no Gateway turn is collecting (a native goal or a queued reply that
 continues after a turn closed).
 """
 import base64
+import collections
 import fcntl
 import functools
 import importlib.util
@@ -339,18 +340,22 @@ def update_blocks(text):
     return [update for update in updates if update], rest
 
 
+def tool_use_text(row):
+    """The text of a main-thread message that calls a tool, or None."""
+    if not isinstance(row, dict) or row.get("type") != "assistant" or row.get("isSidechain") or not row.get("uuid"):
+        return None
+    message = row.get("message") or {}
+    if message.get("stop_reason") != "tool_use" or not isinstance(message.get("content"), list):
+        return None
+    return "".join(item.get("text", "") for item in message["content"]
+                   if isinstance(item, dict) and item.get("type") == "text")
+
+
 def progress_updates(row):
     """The explicit progress updates a main-thread message that calls a tool
     wrote for the human, or []. Other text beside a tool call (narration) is
     never published; a finished reply (end_turn) is published whole."""
-    if not isinstance(row, dict) or row.get("type") != "assistant" or row.get("isSidechain") or not row.get("uuid"):
-        return []
-    message = row.get("message") or {}
-    if message.get("stop_reason") != "tool_use" or not isinstance(message.get("content"), list):
-        return []
-    text = "".join(item.get("text", "") for item in message["content"]
-                   if isinstance(item, dict) and item.get("type") == "text")
-    return update_blocks(text)[0]
+    return update_blocks(tool_use_text(row) or "")[0]
 
 
 def update_sources(source, count):
@@ -493,12 +498,15 @@ def _find_first_words(stream, state, record, running):
         if not text or not row.get("uuid"):
             continue
         withheld = record.get("audience") == "withheld"
-        updates, rest = update_blocks(text)
-        if guard.MARKED_OPEN.match(rest):
+        reading = classify(text)
+        if reading.held:
+            continue  # Whose text it is cannot be told: never words; step() holds it.
+        updates, rest = reading.updates, reading.narration
+        if reading.replies:
             # The worker publishes a human steer's marked reply, but the
             # transcript does not say that it did: only Gateway does.
-            replies = [[sid, row["uuid"], reply] for sid, reply in guard.marked_replies(rest)
-                       if reply and sid in record.get("steers", ())]
+            replies = [[sid, row["uuid"], reply] for sid, reply in reading.replies
+                       if sid in record.get("steers", ())]
             if replies:
                 record["replies"] = replies
                 return
@@ -652,6 +660,85 @@ def wait_posting_first_words(seconds, state, chat, thread, gateway, config, step
 TURN_ROWS = "turn-rows"
 
 
+# Gateway's bound for one correction's reply (stopping.rs, console-output).
+CORRECTION_REPLY_BYTES = 65536
+UNRESOLVED = "unresolved-replies.jsonl"
+
+
+Reading = collections.namedtuple("Reading", "replies held text updates narration")
+
+
+REPLY_OPEN = re.compile(r"\[Gateway reply ([^\]\n]+)\]")
+ANY_MARKER = re.compile(r"\[Gateway (?:end )?(?:reply|update)\b")
+
+
+def classify(text):
+    """The one reading of the visible text of an assistant message, before
+    anything of it is published (by step() or as first words).
+
+    One forward scan, outside a block, in an update or in a reply to one
+    correction. The message is deliverable only when every block opens and
+    closes alone on its line at column 0, no marker stands inside a block or
+    anywhere else, every reply can be delivered (a UUID, not empty, within
+    Gateway's bound) and the scan ends outside. Then `replies` ((steer,
+    reply)) go to their corrections, and `text` (the message without its
+    replies, empty when nothing visible remains), its `updates` and the
+    `narration` around them are for the topic. Otherwise the whole message is
+    `held`: whose text any part of it is cannot be told."""
+    replies, kept, body, inside = [], [], [], None
+    for line in text.strip().splitlines():
+        line = line.rstrip()
+        if inside is None:
+            opening = REPLY_OPEN.fullmatch(line)
+            if opening:
+                inside, body = opening.group(1), []
+                continue
+            if line == UPDATE_OPEN:
+                inside = UPDATE_OPEN
+            elif ANY_MARKER.search(line):
+                break
+            kept.append(line)
+        elif inside == UPDATE_OPEN:
+            if line == UPDATE_CLOSE:
+                inside = None
+            elif ANY_MARKER.search(line):
+                break
+            kept.append(line)
+        elif line == f"[Gateway end reply {inside}]":
+            reply = "\n".join(body).strip()
+            try:
+                valid = str(uuid.UUID(inside)) == inside.lower()
+            except ValueError:
+                valid = False
+            if not (valid and reply and len(reply.encode()) <= CORRECTION_REPLY_BYTES):
+                break
+            replies.append((inside, reply))
+            inside = None
+        elif ANY_MARKER.search(line):
+            break
+        else:
+            body.append(line)
+    else:
+        if inside is None:
+            text = re.sub(r"\n{3,}", "\n\n", "\n".join(kept)).strip()
+            updates, narration = update_blocks(text)
+            visible = re.sub(r"<daimon-result>.*?</daimon-result>", "", text, flags=re.S).strip()
+            return Reading(replies, [], text if visible else "", updates, narration)
+    return Reading([], [text], "", [], "")
+
+
+def hold_unresolved(state, source, held):
+    """Record once that pieces of a native message stay unresolved."""
+    path = Path(state) / UNRESOLVED
+    try:
+        if any(json.loads(line).get("source") == source for line in path.read_text().splitlines()):
+            return
+    except (FileNotFoundError, ValueError):
+        pass
+    with path.open("a") as stream:
+        stream.write(json.dumps({"source": source, "pieces": len(held)}) + "\n")
+
+
 def forward_floor(state):
     try:
         return int((Path(state) / "forward-from").read_text())
@@ -735,7 +822,32 @@ def step(state, chat, thread, gateway, config, pool_file, cursor, path, send=pos
             # A goal continuation the human-waiting guard ended outside a Gateway turn.
             text = guard_notice(row)
             notice = text is not None
-        updates = progress_updates(row) if text is None else []
+        updates = []
+        if not notice:
+            # One audience rule for the whole message, before anything goes out.
+            body = text if text is not None else tool_use_text(row)
+            reading = classify(body or "")
+            replies, held = reading.replies, list(reading.held)
+            # A finished reply goes whole; a message that calls a tool, only its updates.
+            text, updates = (None, reading.updates) if text is None else (reading.text or None, [])
+            for sid, answer in replies:
+                # Only as its correction's reply, by Gateway's per-correction
+                # delivery, deduplicated by the correction.
+                got = receipt(send(gateway, config, chat, thread, row["uuid"], answer,
+                                   f"steer={sid},session={path.stem}"))
+                if got == "running":
+                    # The turn's worker can still deliver it: look again later.
+                    cursor.update(offset=start, pending=None, done=0)
+                    save_state(cursor_file, cursor)
+                    return True
+                if got is None:  # Not known whether Gateway took it.
+                    cursor.update(offset=start, pending=row["uuid"], done=0)
+                    save_state(cursor_file, cursor)
+                    return False
+                if got == "none":
+                    held.append(answer)  # Gateway cannot establish its owner.
+            if held:
+                hold_unresolved(state, row["uuid"], held)
         if updates:
             # Explicit progress updates inside or outside a turn: each block is
             # its own message, once (its source derives from the native message).

@@ -4260,6 +4260,280 @@ def load_console():
     return module
 
 
+class UnconfirmedPaste(unittest.TestCase):
+    """The composer cannot always confirm a paste. The transcript tells what
+    Claude took, and one unconfirmed write never costs the turn its answers."""
+    HARNESS = r"""import importlib.util, json, sys, threading, time
+from pathlib import Path
+from types import SimpleNamespace
+from uuid import uuid4
+
+spec = importlib.util.spec_from_file_location("console", sys.argv[1])
+worker = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(worker)
+state, native, mode = Path(sys.argv[2]), sys.argv[3], sys.argv[4]
+worker.CORRECTION_ARRIVAL_SECONDS = 4
+worker.NATIVE_ACCEPTANCE_TIMEOUT = 2
+transcript = state / "transcript.jsonl"
+worker.cmw.workspace_transcript = lambda *_: transcript
+worker.cmw.account_verified = lambda *_: True
+last = [None]
+
+def append(*rows):
+    with transcript.open("a") as out:
+        for row in rows:
+            row = dict(sessionId=native, isSidechain=False, uuid=str(uuid4()), parentUuid=last[0], **row)
+            last[0] = row["uuid"]
+            out.write(json.dumps(row) + "\n")
+
+def ask(packet):
+    append(dict(type="user", message={"content": packet}))
+
+def answer(text):
+    append(dict(type="assistant", requestId="req", message={
+        "model": "fixture", "stop_reason": "end_turn", "content": [{"type": "text", "text": text}]}))
+
+def stop():
+    append(dict(type="system", subtype="stop_hook_summary", preventedContinuation=False))
+    append(dict(type="system", subtype="turn_duration"))
+
+def later(seconds, *steps):
+    def run():
+        time.sleep(seconds)
+        for step in steps:
+            step()
+    threading.Thread(target=run, daemon=True).start()
+
+pasted = []
+def paste(packet):
+    pasted.append(packet)
+    first = len(pasted) == 1
+    if len(pasted) > 2:  # A later correction: Enter pressed, nothing shows it.
+        console.paste_reached_enter = True
+        return False
+    if mode == "goal chain" and not first:
+        # A goal set earlier goes on after the answer (unmet goal Stop chain).
+        answer("First answer.")
+        append(dict(type="user", isMeta=True, message={"content": "Stop hook feedback: go on"}))
+        append(dict(type="attachment", attachment={"type": "goal_status", "met": False, "condition": "Earlier goal"}))
+        append(dict(type="system", subtype="stop_hook_summary", preventedContinuation=False))
+        console.paste_reached_enter = True
+        return False
+    if first and mode.startswith("original"):
+        console.paste_reached_enter = True
+        if mode == "original late":
+            later(1, lambda: ask(packet), lambda: answer("First answer."), stop)
+        return False
+    if first:
+        ask(packet)
+        return True
+    # The correction is written just as Claude ends its answer.
+    answer("First answer.")
+    if mode == "late":
+        later(.5, stop, lambda: ask(packet), lambda: answer("Second answer."), stop)
+    else:
+        stop()
+    console.paste_reached_enter = mode != "before enter"
+    return False
+
+console = SimpleNamespace(state=state, owned_server=lambda: True, running_session=lambda: native,
+                          screen=lambda: "", paste=paste, server_alive=lambda: True, working=lambda: False,
+                          key=lambda name: pasted.append(name))
+start = worker.cmw.frame(3)
+coordinates = {key: start[key] for key in ("schema", "inputId", "sessionId")}
+worker.run_turn({"workspace": str(state)}, "fixture-scope", "", {}, start, coordinates,
+                lambda value: worker.cmw.send(coordinates, "outcome", outcome=value), console, False, None)
+written = [text for text in pasted if text != "Escape"]
+assert len(set(written)) == len(written), "a paste was repeated"
+"""
+
+    def turn(self, mode, later=(), after=None):
+        """(correction, frames after the decision, interim replies) of one turn.
+        `later` holds (seconds after the correction, frame) to send then;
+        self.closed is the time from the last of them to the outcome."""
+        native, steer = str(uuid4()), str(uuid4())
+        coords = dict(schema=SCHEMA, inputId=str(uuid4()), sessionId=str(uuid4()))
+        frames, sent = [], time.monotonic()
+        with TemporaryDirectory(prefix="claude-console-unconfirmed-") as root:
+            child = subprocess.Popen(["/usr/bin/python3", "-B", "-c", self.HARNESS, str(CONSOLE), root, native, mode],
+                                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0)
+            with child:
+                try:
+                    send(child, dict(**coords, type="start", freshNativeSessionId=native,
+                                     text="Fixture original", humanOriginal=True))
+                    self.assertEqual(read(child)["type"], "prepare_submission")
+                    send(child, dict(**coords, type="submission_decision", committed=True, observeAcceptance=True,
+                                     steering=True, liveCorrectionReplies=True, targetedInterrupt=True))
+                    while not frames or frames[-1]["type"] != "outcome":
+                        frames.append(read(child))
+                        if frames[-1]["type"] == "steer_ready" and not mode.startswith("original"):
+                            send(child, dict(**coords, type="steer", id=steer, text="Fixture correction"))
+                            sent = time.monotonic()
+                            for seconds, frame in later:
+                                threading.Timer(seconds, send, (child, {**coords, **frame})).start()
+                    self.closed = time.monotonic() - sent - max((s for s, _ in later), default=0)
+                    self.assertEqual(child.wait(timeout=5), 0)
+                finally:
+                    if child.poll() is None:
+                        child.kill()
+            if after:
+                after(Path(root), native, steer)
+            interim = Path(root) / "interim-replies"
+            texts = interim.read_text() if interim.exists() else ""
+        return steer, frames, texts
+
+    def test_a_correction_written_as_claude_ends_its_answer_keeps_both_answers(self):
+        # Eko topic 69921, 2026-12-17: the paste was not confirmed, the turn
+        # ended as uncertain and both answers were lost.
+        steer, frames, interim = self.turn("late")
+        kinds = [frame["type"] for frame in frames]
+        self.assertEqual(kinds, ["steer_ready", "input_accepted", "steer_accepted", "steer_result", "outcome"])
+        self.assertEqual((frames[2]["ids"], frames[3]["ids"]), ([steer], [steer]))
+        outcome = frames[-1]["outcome"]
+        self.assertEqual((outcome["phase"], outcome["text"], outcome["steerSubmitted"]),
+                         ("completed", "Second answer.", [steer]))
+        self.assertTrue(interim, "the first answer goes out as its own message")
+
+    def test_a_correction_that_never_appears_is_uncertain_alone(self):
+        steer, frames, _ = self.turn("never")
+        outcome = frames[-1]["outcome"]
+        self.assertEqual((outcome["phase"], outcome["text"], outcome["steerSubmitted"]),
+                         ("completed", "First answer.", [steer]))
+        self.assertNotIn("steer_accepted", [frame["type"] for frame in frames])
+
+    def test_a_correction_that_never_reached_enter_stays_unsent(self):
+        # Gateway delivers it after the turn: it is not among the submitted ones.
+        _, frames, _ = self.turn("before enter")
+        outcome = frames[-1]["outcome"]
+        self.assertEqual((outcome["phase"], outcome["text"], outcome["steerSubmitted"]),
+                         ("completed", "First answer.", []))
+
+    def test_an_unconfirmed_original_is_watched_before_any_correction(self):
+        _, frames, _ = self.turn("original late")
+        self.assertEqual([frame["type"] for frame in frames], ["input_accepted", "steer_ready", "outcome"])
+        self.assertEqual(frames[-1]["outcome"]["text"], "First answer.")
+        _, frames, _ = self.turn("original never")
+        self.assertEqual([frame["type"] for frame in frames], ["outcome"])
+        self.assertEqual((frames[0]["outcome"]["phase"], frames[0]["outcome"]["reason"]),
+                         ("uncertain", "console_native_acceptance_unconfirmed"))
+
+    def continued_reply(self, mode):
+        """What the forwarder offers when Claude answers the correction after
+        its turn closed: (correction replies, topic texts)."""
+        spec = importlib.util.spec_from_file_location("forwarder", CONSOLE.with_name("console-forwarder.py"))
+        forwarder = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(forwarder)
+        offered = {"replies": [], "topic": []}
+
+        def gateway(gw, config, chat, thread, source, text, meta=""):
+            offered["replies" if "steer=" in meta else "topic"].append((meta.split(",")[0], text))
+            return True, {"receipt": "none" if "steer=" in meta else "new"}
+
+        def after(state, native, steer):
+            transcript = state / "transcript.jsonl"
+            cursor = forwarder.load_state(state / "forwarder-cursor", transcript)
+            last = json.loads(transcript.read_text().splitlines()[-1])["uuid"]
+            rows = [dict(type="user", message={"content": f"[Gateway original {steer}]\nFixture correction"}),
+                    dict(type="assistant", message={"stop_reason": "end_turn", "content": [{"type": "text", "text":
+                         f"[Gateway reply {steer}]\nFor the caller.\n[Gateway end reply {steer}]\n\nFor you."}]})]
+            with transcript.open("a") as out:
+                for row in rows:
+                    row.update(sessionId=native, isSidechain=False, uuid=str(uuid4()), parentUuid=last)
+                    last = row["uuid"]
+                    out.write(json.dumps(row) + "\n")
+            offered["step"] = forwarder.step(state, "100", "7", "gw", "cfg", None, cursor, transcript, send=gateway)
+
+        steer, frames, _ = self.turn(mode, after=after)
+        self.assertEqual(frames[-1]["outcome"]["phase"], "completed")
+        return steer, offered
+
+    def test_a_reply_after_either_exit_keeps_its_audience(self):
+        for mode in ("goal chain", "never"):  # The goal's Stop chain, or the window's end.
+            steer, offered = self.continued_reply(mode)
+            self.assertEqual(offered["replies"], [(f"steer={steer}", "For the caller.")], mode)
+            self.assertNotIn("For the caller.", "".join(text for _, text in offered["topic"]), mode)
+            self.assertIn("For you.", [text for _, text in offered["topic"]], mode)
+
+    def test_a_stop_decides_the_exit_while_a_correction_is_unconfirmed(self):
+        # The Stop comes just before the bound for the correction's arrival.
+        # It decides the exit, and Escape cannot account for the correction.
+        steer, frames, _ = self.turn("never", [(3, {"type": "interrupt"})])
+        outcome = frames[-1]["outcome"]
+        self.assertEqual((outcome["phase"], outcome.get("reason"), outcome["steerSubmitted"]),
+                         ("uncertain", "console_interrupted_with_corrections", [steer]), outcome)
+
+    def test_a_correction_written_late_gets_its_own_window(self):
+        # Written 2.5 s into the 4 s window of the first correction.
+        late = str(uuid4())
+        steer, frames, _ = self.turn("never", [(3, {"type": "steer", "id": late, "text": "Fixture late"})])
+        outcome = frames[-1]["outcome"]
+        self.assertEqual((outcome["phase"], outcome["text"], outcome["steerSubmitted"]),
+                         ("completed", "First answer.", [steer, late]))
+        self.assertGreaterEqual(self.closed, 3.5)
+
+
+class SiblingBlocks(unittest.TestCase):
+    """A progress update and a correction's reply in one tool call, in either
+    order: the worker, first words and the forwarder's pass together deliver
+    each once, also when no worker was alive to publish the reply."""
+
+    def deliveries(self, update_first, live):
+        worker = load_console()
+        spec = importlib.util.spec_from_file_location("forwarder", CONSOLE.with_name("console-forwarder.py"))
+        forwarder = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(forwarder)
+        turn, human, native = str(uuid4()), str(uuid4()), str(uuid4())
+        update = "[Gateway update]\nTests pass.\n[Gateway end update]"
+        marked = f"[Gateway reply {human}]\nDoing fine.\n[Gateway end reply {human}]"
+        body = f"{update}\n\n{marked}" if update_first else f"{marked}\n\n{update}"
+        published = {}  # (kind, key) -> text: what the human sees, by Gateway's deduplication.
+
+        def gateway(gw, config, chat, thread, source, text, meta=""):
+            steer = next((part[6:] for part in meta.split(",") if part.startswith("steer=")), None)
+            key = ("reply", steer) if steer else ("topic", source)
+            kind = "same" if key in published else "new"
+            published.setdefault(key, text)
+            return True, {"queued": True, "receipt": kind}
+
+        with TemporaryDirectory(prefix="claude-sibling-blocks-") as root:
+            state = Path(root)
+            transcript = state / f"{native}.jsonl"
+            transcript.write_text("")
+            cursor = forwarder.load_state(state / "forwarder-cursor", transcript)
+            (state / f"first-words-{turn}.json").write_text(json.dumps({
+                "turn": turn, "transcript": str(transcript), "offset": 0, "createdAt": 1000,
+                "answered": None, "audience": "human", "notice": None}))
+            (state / "turn-active").write_text(turn)
+            row = {"type": "assistant", "uuid": str(uuid4()), "isSidechain": False, "sessionId": native,
+                   "message": {"stop_reason": "tool_use", "content": [{"type": "text", "text": body}]}}
+            with transcript.open("a") as out:
+                for item in ({"type": "user", "uuid": str(uuid4()),
+                              "message": {"content": f"[Gateway original {turn}]\nArreglá el login."}},
+                             {"type": "attachment", "attachment": {"type": "queued_command",
+                                                                    "prompt": f"[Gateway original {human}]\n¿Cómo va?"}},
+                             row):
+                    out.write(json.dumps(item) + "\n")
+            if live:
+                with patch.object(worker.cmw, "send") as send:
+                    worker.marked_turn_text({}, row, body, True, {human}, set(), set(), set())
+                for call in send.call_args_list:
+                    if call.args[1] == "steer_reply":
+                        published.setdefault(("reply", call.kwargs["id"]), call.kwargs["text"])
+            for closed in (False, True):
+                if closed:
+                    (state / "turn-active").unlink()
+                    cursor = forwarder.load_state(state / "forwarder-cursor", transcript)
+                forwarder.first_words_step(state, "100", "7", "gw", "cfg", send=gateway, now=1001)
+                forwarder.step(state, "100", "7", "gw", "cfg", None, cursor, transcript, send=gateway)
+        return sorted(published.values())
+
+    def test_an_update_and_a_reply_each_reach_their_destination_once_in_either_order(self):
+        for update_first in (True, False):
+            for live in (True, False):
+                self.assertEqual(self.deliveries(update_first, live), ["Doing fine.", "Tests pass."],
+                                 (update_first, live))
+
+
 class ConsoleWorkspaceSettle(unittest.TestCase):
     """Owner settle of a committed topic workspace on a pooled console."""
 

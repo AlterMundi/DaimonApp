@@ -56,10 +56,37 @@ looks for a proof that the old writer is gone:
 
 - the existing exact proofs (aborted collector, accepted goal deadline);
 - a **terminated writer**: the worker journal has a terminal receipt; every
-  frame belongs to that original, its attempt and the pinned session and scope;
+  frame belongs to that original, its attempt and the pinned session and scope
+  (the one the turn resumed, or the one it created once Claude took the
+  original); the console itself can live on;
   the journal's native acceptance matches Gateway's receipt; and systemd reports
   the attempt's `daimon-worker-*.service` (`KillMode=control-group`) as
   inactive.
+
+A Claude console cannot always confirm a paste. One that failed before Enter was
+not submitted: an original is retained, and a correction is delivered after the
+turn. After Enter only the native transcript tells. The turn goes on and watches
+it: an original or a correction that appears is accepted and answered as any
+other. Steering stays open. A correction that does not appear within 15 s of
+the later of Claude's last answer and the last write is uncertain by itself.
+The turn completes with its answers, the session stays free, and the human is
+told once, with the text, because nothing sends it again. A Stop received
+meanwhile decides instead, and such a correction stays uncertain. If Claude
+answers it after the turn closed, the console forwarder never posts a marked
+reply block as topic text: it offers the block as that correction's reply
+(`steer=`), which Gateway publishes once by the correction's route or leaves
+unresolved when it cannot establish the owner, and posts only the text after
+it. One rule classifies the whole message, updates included, before anything
+goes out, also as a turn's first words. It is all or nothing
+per message: one forward scan, in which every reply and update block opens and
+closes alone on its line at column 0, no marker stands inside a block or
+anywhere else, and every reply can be delivered (a UUID, not empty, within
+Gateway's 64 KiB bound). Then each reply goes to its correction and the updates
+and the rest to the topic, in either order. Otherwise the whole message is held
+unresolved (`unresolved-replies.jsonl`) and the forwarder moves on to the next
+message. A worker that dies in a turn with corrections
+leaves them unresolved; the terminated-writer proof below still frees the
+session.
 
 With a proof, Gateway records the existing boundary marker and releases only the
 resume fence. The older original stays uncertain and is **never replayed**. The

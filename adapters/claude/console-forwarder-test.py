@@ -309,6 +309,136 @@ class Forwarder(unittest.TestCase):
 
 
 
+class Receipts(Gateway):
+    """Fake owner control with receipts: a correction's reply (steer=) gets
+    `steer`, or the next of `plan`; topic text is published."""
+
+    def __init__(self, steer="new", plan=()):
+        super().__init__(plan)
+        self.steer, self.replies = steer, []
+
+    def __call__(self, gateway, config, chat, thread, source, text, meta=""):
+        if "steer=" not in meta:
+            return super().__call__(gateway, config, chat, thread, source, text, meta), {"receipt": "new"}
+        self.replies.append((meta, text))
+        outcome = self.plan.pop(0) if self.plan else self.steer
+        return (False, {}) if outcome == "lost_ack" else (True, {"receipt": outcome})
+
+
+class MarkedReplies(Forwarder):
+    """A marked reply block is never topic text, on any path: only its
+    correction's own delivery publishes it, and only the rest is the topic's."""
+    block = "[Gateway reply {sid}]\nFor the caller.\n[Gateway end reply {sid}]"
+
+    def offered(self, text, gateway):
+        sid = str(uuid.uuid4())
+        row = reply(text.format(sid=sid))
+        self.append(row)
+        return sid, row, self.step(gateway)
+
+    def test_a_marked_only_reply_whose_owner_gateway_cannot_establish_stays_unresolved(self):
+        gateway = Receipts(steer="none")
+        sid, _, done = self.offered(self.block, gateway)
+        self.assertTrue(done)
+        self.assertEqual(gateway.replies, [(f"steer={sid},session=native", "For the caller.")])
+        self.assertEqual(gateway.published, {})
+
+    def test_only_the_human_rest_of_a_mixed_reply_is_topic_text(self):
+        gateway = Receipts()
+        sid, row, done = self.offered(self.block + "\n\nFor you.", gateway)
+        self.assertTrue(done)
+        self.assertEqual(gateway.replies, [(f"steer={sid},session=native", "For the caller.")])
+        self.assertEqual(gateway.published, {row["uuid"]: "For you."})
+
+    def held_then_next(self, row):
+        """`row` stays unresolved; the next unrelated answer still goes out,
+        also after a reload of the cursor."""
+        following = reply("The next answer.")
+        self.append(row, following)
+        gateway = Receipts()
+        self.assertTrue(self.step(gateway))
+        self.cursor = forwarder.load_state(self.state / "forwarder-cursor", self.transcript)
+        self.assertTrue(self.step(gateway))
+        self.assertEqual((gateway.replies, gateway.published), ([], {following["uuid"]: "The next answer."}))
+        self.assertEqual(self.saved()["offset"], self.transcript.stat().st_size)
+        held = [json.loads(line) for line in (self.state / forwarder.UNRESOLVED).read_text().splitlines()]
+        self.assertEqual([item["source"] for item in held], [row["uuid"]])
+
+    def test_a_reply_nested_in_an_update_of_a_tool_call_is_held(self):
+        nested = "[Gateway update]\n" + self.block.format(sid=uuid.uuid4()) + "\n[Gateway end update]"
+        self.held_then_next(reply(nested, message={"stop_reason": "tool_use", "content": [
+            {"type": "text", "text": nested}, {"type": "tool_use", "name": "Bash", "input": {}}]}))
+
+    def test_an_indented_marker_after_human_text_is_held(self):
+        block = "\n".join("  " + line for line in self.block.format(sid=uuid.uuid4()).splitlines())
+        self.held_then_next(reply("Hello.\n" + block))
+
+    def test_a_block_with_a_placeholder_id_is_held(self):
+        self.held_then_next(reply(self.block.format(sid="abc")))
+
+    def test_an_empty_marked_reply_is_held(self):
+        for body in ("", "   "):
+            self.held_then_next(reply("[Gateway reply {sid}]\n{body}\n[Gateway end reply {sid}]".format(
+                sid=uuid.uuid4(), body=body).replace("\n\n", "\n")))
+            (self.state / forwarder.UNRESOLVED).unlink()
+
+    def test_a_draft_quoted_in_an_unresolved_block_never_takes_the_answer(self):
+        # Round 6: a reply to H quoted inside a session's block that is never
+        # closed, or inside an indented outer block, was offered as H's answer;
+        # Gateway then took it and the genuine answer got "same".
+        for index, (opening, closing) in enumerate((("", None), ("Intro.\n  ", "  "))):
+            if index:
+                self.tearDown()
+                self.setUp()
+            session, human = str(uuid.uuid4()), str(uuid.uuid4())
+            draft = (f"{opening}[Gateway reply {session}]\nQuoting a draft:\n"
+                     f"[Gateway reply {human}]\nDraft.\n[Gateway end reply {human}]")
+            if closing is not None:
+                draft += f"\n{closing}[Gateway end reply {session}]"
+            gateway = Receipts()
+            taken = set()
+
+            def correction(gw, config, chat, thread, source, text, meta=""):
+                if "steer=" not in meta:
+                    return gateway(gw, config, chat, thread, source, text, meta)
+                steer = meta.split(",")[0][6:]
+                gateway.replies.append((steer, text))
+                kind = "same" if steer in taken else "new"
+                taken.add(steer)
+                return True, {"receipt": kind}
+            self.append(reply(draft))
+            self.assertTrue(self.step(correction))
+            self.cursor = forwarder.load_state(self.state / "forwarder-cursor", self.transcript)
+            genuine = reply(f"[Gateway reply {human}]\nGenuine.\n[Gateway end reply {human}]")
+            self.append(genuine, reply("Unrelated."))
+            self.assertTrue(self.step(correction))
+            self.assertEqual(gateway.replies, [(human, "Genuine.")], opening)
+            self.assertEqual(list(gateway.published.values()), ["Unrelated."], opening)
+
+    def test_a_block_over_gateway_s_bound_is_held(self):
+        oversize = "[Gateway reply {sid}]\n" + "x" * 65537 + "\n[Gateway end reply {sid}]"
+        self.held_then_next(reply(oversize.format(sid=uuid.uuid4())))
+
+    def test_a_reply_its_turn_can_still_deliver_waits(self):
+        gateway = Receipts(steer="running")
+        _, _, done = self.offered(self.block + "\n\nFor you.", gateway)
+        self.assertTrue(done)
+        self.assertEqual((gateway.published, self.saved()["offset"]), ({}, 0))
+
+    def test_a_restarted_forwarder_offers_the_block_again_and_publishes_the_rest_once(self):
+        gateway = Receipts(plan=["lost_ack"])
+        sid, row, done = self.offered(self.block + "\n\nFor you.", gateway)
+        self.assertFalse(done)
+        self.assertEqual(gateway.published, {})
+        self.cursor = forwarder.load_state(self.state / "forwarder-cursor", self.transcript)
+        gateway.steer = "same"
+        self.assertTrue(self.step(gateway))
+        self.assertEqual([text for _, text in gateway.replies], ["For the caller."] * 2)
+        self.assertEqual(gateway.published, {row["uuid"]: "For you."})
+        self.assertTrue(self.step(gateway))
+        self.assertEqual(len(gateway.replies), 2)
+
+
 class FirstWords(unittest.TestCase):
     """The first words of a turn a paired human opened (#1687): found in the
     transcript, posted once, and done only with Gateway's receipt."""
@@ -522,6 +652,31 @@ class FirstWords(unittest.TestCase):
         for _ in range(rows):
             self.append(self.calls_tool(f"[Gateway reply {steer}]\nSí.\n[Gateway end reply {steer}]"))
         return turn, steer
+
+    def test_a_session_s_reply_nested_with_an_update_never_becomes_words(self):
+        # Either nesting order, with the turn running or closed: only the
+        # correction's own route may carry the private text; the human's
+        # update next to it goes to the topic once.
+        for order in ("update outside", "reply outside"):
+            for active in (True, False):
+                self.setUp()
+                turn, steer = self.open(), str(uuid.uuid4())
+                self.prompt(turn)
+                self.queued(self.SESSION, steer)
+                reply_block = f"[Gateway reply {steer}]\n{{}}\n[Gateway end reply {steer}]"
+                update = "[Gateway update]\n{}\n[Gateway end update]"
+                nested = (update.format(reply_block.format("Private.")) if order == "update outside"
+                          else reply_block.format(update.format("Private.")))
+                self.append(self.calls_tool(nested), self.calls_tool(update.format("Mirando.")))
+                if not active:
+                    (self.state / "turn-active").unlink()
+                self.words()
+                self.step(self.send)
+                topic = [text for _, text, meta in self.offers if "steer=" not in meta]
+                self.assertFalse(any("Private." in text for text in topic), (order, active, self.offers))
+                # One source, so Gateway publishes it once.
+                mirando = {source for source, text, meta in self.offers if text == "Mirando."}
+                self.assertEqual(len(mirando), 1, (order, active, self.offers))
 
     def test_a_marked_reply_to_another_session_says_nothing_to_the_human(self):
         turn, _ = self.steered(self.SESSION)
