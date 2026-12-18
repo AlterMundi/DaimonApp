@@ -967,6 +967,7 @@ jobs:
       - name: The v1 acceptance list is well formed and names cases written in their suites; the live probes (#1638)
         run: |
           python3 -B scripts/v1_acceptance.py --summary
+          python3 -B scripts/v1_acceptance_test.py
           python3 -B scripts/live_probes_test.py
       - name: Build the adapters, the test entry, the suite, the engine flag and the bridge
         run: cargo build --locked -p daimon-adapter-reference -p daimon-entry -p daimon-test-entry -p daimon-conformance -p daimon-adapter-claude -p daimon-adapter-codex -p daimon-adapter-acp -p daimon-engine-flag -p daimon-continuity-bridge
