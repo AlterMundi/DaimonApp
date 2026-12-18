@@ -641,6 +641,13 @@ async fn run_console_checks(app: App, human: i64) {
         let Some(incident) = incidents.iter().rev().find(|incident| {
             incident.chat_id == cfg.chat_id
                 && incident.thread_id > 0
+                && matches!(
+                    routing::portable_topic(
+                        &app.shared,
+                        SessionKey::new(incident.chat_id, Some(incident.thread_id)),
+                    ),
+                    Some((crate::interaction::ForegroundEngine::Claude, _))
+                )
                 && checked
                     .get(&incident.id)
                     .is_none_or(|(last, _)| now - last >= 300)
@@ -659,9 +666,66 @@ async fn run_console_checks(app: App, human: i64) {
             .is_none_or(|(_, previous)| previous != &reason);
         if changed {
             tracing::info!(topic=incident.thread_id, %reason, "Model-free console health check");
+            if let Some((class, text)) = console_health_notice(&reason, spanish(&app.shared)) {
+                match app
+                    .shared
+                    .store
+                    .claim_console_health_notice(incident, class)
+                {
+                    Ok(true) => routing::notice_topic(
+                        app.shared.clone(),
+                        SessionKey::new(incident.chat_id, Some(incident.thread_id)),
+                        text,
+                    ),
+                    Ok(false) => {}
+                    Err(error) => tracing::warn!(%error, "Console health status unavailable"),
+                }
+            }
         }
         checked.insert(incident.id.clone(), (now, reason));
     }
+}
+
+#[cfg(target_os = "linux")]
+fn console_health_notice(reason: &str, es: bool) -> Option<(&'static str, String)> {
+    let (class, spanish, english) = match reason {
+        "session_boundary_unsettled" => (
+            "unsettled",
+            "todavía no puedo confirmar el estado del último turno",
+            "I still cannot verify the last turn's state",
+        ),
+        "console_composer_not_ready" => (
+            "composer",
+            "la entrada de la consola no está vacía o espera una confirmación",
+            "the console input is not empty or is waiting for confirmation",
+        ),
+        "console_writer_busy"
+        | "console_turn_unsettled"
+        | "console_has_client"
+        | "console_work_active"
+        | "console_agents_active" => (
+            "busy",
+            "la consola tiene trabajo en curso o alguien conectado",
+            "the console has work in progress or someone connected",
+        ),
+        "console_not_live" | "console_binding_changed" | "native_transcript_unavailable" => (
+            "native",
+            "no pude comprobar que la consola esté conectada a este historial",
+            "I could not verify that the console is connected to this history",
+        ),
+        "console_agents_unreadable" | "console_health_inspection_failed" | "health_unknown" => (
+            "inspection",
+            "no pude comprobar el estado de la consola",
+            "I could not check the console's state",
+        ),
+        _ => return None,
+    };
+    let text = if es {
+        format!("La recuperación automática sigue en pausa: {spanish}.")
+    } else {
+        format!("Automatic recovery is still on hold: {english}.")
+    };
+    Some((class, text))
 }
 
 #[cfg(target_os = "linux")]
