@@ -10,7 +10,9 @@ and a default provider that sends a bearer token of its own.
 
 usage: codex_billing.py CODEX
 Exit 0 when no guarded thread sent an API key, the ChatGPT login still reaches
-the model over WebSocket and over HTTP, and the unguarded control did send one.
+the model over WebSocket and over HTTP, the unguarded control did send one,
+and after a restart the pin resumes an openai thread and refuses, before any
+model request, one saved on another provider.
 """
 import base64, hashlib, http.server, json, os, pathlib, socketserver, struct
 import subprocess, sys, tempfile, threading, time
@@ -158,23 +160,28 @@ class AppServer:
         self.send({'id': self.n, 'method': method, 'params': params})
         return self.wait(lambda m, i=self.n: m.get('id') == i and 'method' not in m) or {'error': {'message': 'no answer'}}
 
-    def turn(self, params):
-        r = self.rpc('thread/start', params)
+    def turn(self, params, method='thread/start'):
+        """Starts (or resumes) a thread and runs one turn: (outcome, thread)."""
+        r = self.rpc(method, params)
         if 'error' in r:
-            return 'thread refused: ' + r['error']['message'][:120]
+            return method + ' refused: ' + r['error']['message'][:120], None
         thread = r['result']['thread']['id']
         r = self.rpc('turn/start', {'threadId': thread, 'input': [{'type': 'text', 'text': 'hello', 'text_elements': []}]})
         if 'error' in r:
-            return 'turn refused: ' + r['error']['message'][:120]
+            return 'turn refused: ' + r['error']['message'][:120], thread
         done = self.wait(lambda m: m.get('method') == 'turn/completed', 60)
-        return done['params']['turn']['status'] if done else 'no end'
+        return (done['params']['turn']['status'] if done else 'no end'), thread
 
     def close(self):
         self.p.terminate()
         self.p.wait(20)
 
 
-def case(root, name, guard, login):
+BOTH = ('login', 'provider')
+
+
+def make_home(root, name, login):
+    """A home set against the guard; 'alt' is a provider on the ChatGPT login."""
     home = root / name
     home.mkdir()
     base = f'http://127.0.0.1:{PORT}/{name}'
@@ -183,27 +190,64 @@ def case(root, name, guard, login):
         f'openai_base_url = "{base}/v1"\nchatgpt_base_url = "{base}/chatgpt"\n'
         f'[model_providers.billed]\nname = "billed"\nbase_url = "{base}/billed/v1"\nwire_api = "responses"\n'
         f'requires_openai_auth = true\nexperimental_bearer_token = "sk-bearer-fixture"\n'
+        f'[model_providers.alt]\nname = "alt"\nbase_url = "{base}/alt/v1"\nwire_api = "responses"\n'
+        f'requires_openai_auth = true\n'
         f'[projects."{home}"]\ntrust_level = "trusted"\n')
     (home / 'auth.json').write_text(json.dumps(chatgpt_login() if login == 'chatgpt' else {'auth_mode': 'apikey', 'OPENAI_API_KEY': 'sk-home-fixture'}))
+    return home
+
+
+def sent(name):
+    """The model requests of a case: (transport, credential), in order."""
+    return [(t, c) for n, t, last, c in SEEN if n == name and last == 'responses']
+
+
+def case(root, name, guard, login):
+    home = make_home(root, name, login)
     server = AppServer(home, guard)
     try:
         params = {'cwd': str(home), 'approvalPolicy': 'never'}
         if 'provider' in guard:
             params['modelProvider'] = 'openai'
-        status = server.turn(params)
+        status, _ = server.turn(params)
     finally:
         server.close()
-    sent = sorted({(t, c) for n, t, last, c in SEEN if n == name and last == 'responses'})
-    return status, sent
+    return status, sorted(set(sent(name)))
+
+
+def restart(root, name, first):
+    """A thread made on provider 'first' with the ChatGPT login, then, after a
+    restart, resumed as the guarded adapter resumes it (pinned to 'openai')."""
+    home = make_home(root, name, 'chatgpt')
+    params = {'cwd': str(home), 'approvalPolicy': 'never', 'modelProvider': first}
+    server = AppServer(home, ('login',))
+    try:
+        made, thread = server.turn(params)
+    finally:
+        server.close()
+    before = len(sent(name))
+    server = AppServer(home, BOTH)
+    try:
+        resumed, _ = server.turn({**params, 'threadId': thread, 'modelProvider': 'openai'}, 'thread/resume')
+    finally:
+        server.close()
+    return made, resumed, sent(name)[before:]
 
 
 def main():
     threading.Thread(target=Server(('127.0.0.1', PORT), Provider).serve_forever, daemon=True).start()
-    root = pathlib.Path(tempfile.mkdtemp(prefix='codex-billing-'))
+    with tempfile.TemporaryDirectory(prefix='codex-billing-') as tmp:
+        checks = run(pathlib.Path(tmp))
+    for what, ok in checks:
+        print(('PASS ' if ok else 'FAIL ') + what)
+    sys.exit(0 if all(ok for _, ok in checks) else 1)
+
+
+def run(root):
     version = subprocess.run([CODEX, '--version'], capture_output=True, text=True).stdout.strip()
     keys = {name for s, name in SECRETS.items() if s.startswith('sk-')}
     checks = []
-    both = ('login', 'provider')
+    both = BOTH
     for name, guard, login in (('control', (), 'apikey'), ('login-only', ('login',), 'apikey'),
                                ('provider-only', ('provider',), 'apikey'), ('apikey', both, 'apikey'),
                                ('chatgpt', both, 'chatgpt'), ('http-only', both, 'chatgpt')):
@@ -218,9 +262,19 @@ def main():
             transport = 'http' if name == 'http-only' else 'websocket'
             checks.append((f'{name}: the ChatGPT login reaches the model over {transport}',
                            status == 'completed' and (transport, 'ChatGPT login') in sent))
-    for what, ok in checks:
-        print(('PASS ' if ok else 'FAIL ') + what)
-    sys.exit(0 if all(ok for _, ok in checks) else 1)
+    # Restarts: a saved provider is part of a thread. The pin resumes an
+    # 'openai' thread and refuses one saved on another provider before any
+    # model request; such a history moves by C3's archive and seed instead.
+    for name, first in (('resume-alt', 'alt'), ('resume-openai', 'openai')):
+        made, resumed, after = restart(root, name, first)
+        print(f'{version} {name:13} made on {first:6} turn={made:10} pinned resume={resumed[:90]} model requests after={after}')
+        if first == 'openai':
+            checks.append((f'{name}: an openai thread resumes on the ChatGPT login',
+                           made == 'completed' and resumed == 'completed' and set(after) == {('websocket', 'ChatGPT login')}))
+        else:
+            checks.append((f'{name}: a thread saved on another provider is refused at thread/resume, before any model request',
+                           made == 'completed' and resumed.startswith('thread/resume refused') and not after))
+    return checks
 
 
 if __name__ == '__main__':
