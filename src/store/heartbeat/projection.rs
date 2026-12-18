@@ -15,6 +15,21 @@ fn terminal(phase: &Value) -> bool {
     matches!(phase.as_str(), Some("observed" | "superseded_unconfirmed"))
 }
 
+const MAX_PROJECTION_SUPERSESSIONS: usize = 16;
+
+fn supersessions(record: &Value) -> impl Iterator<Item = &Value> {
+    record["superseded"]
+        .as_object()
+        .map(|_| &record["superseded"])
+        .into_iter()
+        .chain(
+            record["supersession_history"]
+                .as_array()
+                .into_iter()
+                .flatten(),
+        )
+}
+
 fn load(conn: &Connection, key: &str) -> Result<Value> {
     let raw: Option<String> = conn
         .query_row("SELECT value FROM bot_state WHERE key=?1", [key], |r| {
@@ -49,6 +64,10 @@ impl Store {
         let (session, actual) = super::super::presentation::entry_on(&conn, human, entry)?;
         anyhow::ensure!(actual == native, "Private projection owner changed");
         let mut record = load(&conn, &key(purpose, human, session))?;
+        if purpose == OwnerActionPurpose::Projection {
+            let history = supersessions(&record).cloned().collect();
+            record["supersessions"] = Value::Array(history);
+        }
         record["input_retained"] = json!(conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM bot_state WHERE key=?1)",
             [input_key(purpose, human, session)],
@@ -253,9 +272,12 @@ impl Store {
             if current["return_id"] == return_id
                 || !terminal(&current["phase"])
                 || (current["descriptor"] == descriptor && current["snapshot"] == snapshot)
-                || previous["superseded"]["return_id"] == return_id
-                || previous["superseded"]["snapshot"] == snapshot
-                || previous["superseded"]["supersession"]["source_sha256"] == snapshot
+                || supersessions(&previous).any(|retired| {
+                    retired["return_id"] == return_id
+                        || retired["snapshot"] == snapshot
+                        || (retired["supersession"]["state"] == "existing_projection_verified"
+                            && retired["supersession"]["source_sha256"] == snapshot)
+                })
             {
                 return Ok(json!({"claimed":false,"current":current}));
             }
@@ -274,21 +296,19 @@ impl Store {
             ))
         );
         let current = json!({"invocation":invocation,"phase":"prepared_effect_unknown","return_id":return_id,"physical":physical,"descriptor":descriptor,"snapshot":snapshot,"reconciliation":reconciliation,"deadline_unix_ms":deadline});
-        save(
-            &tx,
-            &storage,
-            &json!({"current":current,"previous":previous["current"],"superseded":previous["superseded"]}),
-        )?;
+        let mut record = previous;
+        let prior = std::mem::replace(&mut record["current"], current);
+        record["previous"] = prior;
+        save(&tx, &storage, &record)?;
         // One input is committed atomically with its intent and remains only
         // while that invocation is unresolved. Normal snapshot edits cannot
         // erase the bytes needed after a lost command/response confirmation.
         tx.execute("INSERT INTO bot_state(key,value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",params![input_key(purpose,human,p.session),snapshot_json])?;
         tx.commit()?;
-        Ok(json!({"claimed":true,"current":current}))
+        Ok(json!({"claimed":true,"current":record["current"]}))
     }
 
-    /// Retain an expired uncertain projection when a newer selected version
-    /// has been verified. Only the operator readback route supplies this proof.
+    /// Retire an expired attempt without treating an unmatched readback as publication.
     pub(crate) fn private_projection_supersede(
         &self,
         human: i64,
@@ -298,18 +318,24 @@ impl Store {
         proof: Value,
     ) -> Result<()> {
         let purpose = OwnerActionPurpose::Projection;
+        let verified = proof["state"] == "existing_projection_verified"
+            && proof["checkpoint_matches"] == true
+            && ["artifact_ref", "version_ref"]
+                .into_iter()
+                .all(|key| proof[key].as_str().is_some_and(|value| !value.is_empty()));
+        let unmatched = proof["state"] == "projection_not_matched"
+            && proof["phase"] == "unconfirmed"
+            && proof["original_invocation_execution"] == "not_established"
+            && proof["artifact_ref"].is_null()
+            && proof["version_ref"].is_null();
         anyhow::ensure!(
             serde_json::to_vec(&proof)?.len() <= 4096
-                && proof["state"] == "existing_projection_verified"
                 && proof["verification_only"] == true
-                && proof["checkpoint_matches"] == true
                 && proof["source_sha256"].as_str().is_some_and(|digest| {
                     digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit())
                 })
-                && ["artifact_ref", "version_ref"]
-                    .into_iter()
-                    .all(|key| { proof[key].as_str().is_some_and(|value| !value.is_empty()) }),
-            "A newer selected projection receipt is required"
+                && (verified || unmatched),
+            "An exact readback of a newer projection snapshot is required"
         );
         let mut conn = self.conn.lock().expect("store mutex poisoned");
         let tx = conn.transaction()?;
@@ -325,16 +351,20 @@ impl Store {
                     .as_i64()
                     .is_some_and(|deadline| deadline <= Utc::now().timestamp_millis())
                 && proof["source_sha256"] != current["snapshot"]
-                && record["previous"]["outcome"]["version_ref"]
-                    .as_str()
-                    .is_some_and(|version| !version.is_empty() && proof["version_ref"] != version)
-                && record["superseded"].is_null(),
+                && (!verified
+                    || record["previous"]["outcome"]["version_ref"]
+                        .as_str()
+                        .is_none_or(|version| proof["version_ref"] != version))
+                && supersessions(&record).count() < MAX_PROJECTION_SUPERSESSIONS
+                && !supersessions(&record).any(|retired| retired["invocation"] == invocation)
+                && invocation.len() == 64
+                && invocation.bytes().all(|byte| byte.is_ascii_hexdigit()),
             "Exact expired uncertainty and available recovery storage required"
         );
         // Move, never drop, the exact original bytes and adapter in this transaction.
         for name in ["input", "adapter"] {
             let from = format!("private_projection_{name}:{human}:{session}");
-            let to = format!("private_projection_superseded_{name}:{human}:{session}");
+            let to = format!("private_projection_superseded_{name}:{human}:{session}:{invocation}");
             anyhow::ensure!(
                 tx.execute(
                     "UPDATE bot_state SET key=?1 WHERE key=?2",
@@ -345,7 +375,14 @@ impl Store {
         }
         record["current"]["phase"] = json!("superseded_unconfirmed");
         record["current"]["supersession"] = proof;
-        record["superseded"] = record["current"].clone();
+        let retired = record["current"].clone();
+        if record["supersession_history"].is_null() {
+            record["supersession_history"] = json!([]);
+        }
+        record["supersession_history"]
+            .as_array_mut()
+            .context("Projection supersession history is invalid")?
+            .push(retired);
         save(&tx, &storage, &record)?;
         tx.commit()?;
         Ok(())

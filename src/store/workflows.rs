@@ -7184,13 +7184,19 @@ mod tests {
         let purpose = OwnerActionPurpose::Projection;
         let native = entry.codex_thread_id.as_deref().unwrap();
         let key = |slot: &str| format!("{slot}:100:{}", entry.id);
+        let invocation = "c".repeat(64);
+        let legacy = json!({
+            "invocation": "legacy", "phase": "superseded_unconfirmed",
+            "outcome": {"phase":"unconfirmed"}
+        });
         let saved = json!({
             "current": {
-                "invocation": "original", "phase": "unconfirmed",
+                "invocation": invocation, "phase": "unconfirmed",
                 "deadline_unix_ms": 1, "snapshot": "a".repeat(64),
                 "outcome": {"phase": "unconfirmed", "automatic_retry": false}
             },
-            "previous": {"outcome": {"version_ref": "earlier-version"}}
+            "previous": {"outcome": {"version_ref": "earlier-version"}},
+            "superseded": legacy
         });
         {
             let conn = store.conn.lock().unwrap();
@@ -7200,6 +7206,11 @@ mod tests {
                 (
                     "private_projection_adapter",
                     "exact original adapter".into(),
+                ),
+                ("private_projection_superseded_input", "legacy input".into()),
+                (
+                    "private_projection_superseded_adapter",
+                    "legacy adapter".into(),
                 ),
             ] {
                 conn.execute(
@@ -7217,19 +7228,32 @@ mod tests {
         let settle = |invocation, proof: Value| {
             store.private_projection_supersede(100, entry.key, native, invocation, proof)
         };
-        assert!(settle("original", proof.clone()).is_err());
+        assert!(settle(invocation.as_str(), proof.clone()).is_err());
         proof["version_ref"] = json!("current-version");
         assert!(settle("wrong-invocation", proof.clone()).is_err());
-        settle("original", proof.clone()).unwrap();
+        let unmatched = json!({
+            "state": "projection_not_matched", "phase": "unconfirmed",
+            "verification_only": true, "original_invocation_execution": "not_established",
+            "source_sha256": "b".repeat(64)
+        });
+        let mut forged = unmatched.clone();
+        forged["version_ref"] = json!("unverified-version");
+        assert!(settle(invocation.as_str(), forged).is_err());
+        settle(invocation.as_str(), unmatched.clone()).unwrap();
         let status = store
             .private_projection_status(purpose, 100, entry.key, native)
             .unwrap();
         assert_eq!(status["current"]["phase"], "superseded_unconfirmed");
-        assert_eq!(status["superseded"]["outcome"], saved["current"]["outcome"]);
-        assert_eq!(status["current"]["supersession"], proof);
+        assert_eq!(status["superseded"], legacy);
+        assert_eq!(status["supersessions"][0], legacy);
+        assert_eq!(
+            status["supersessions"][1]["outcome"],
+            saved["current"]["outcome"]
+        );
+        assert_eq!(status["current"]["supersession"], unmatched);
         assert_eq!(status["input_retained"], false);
         assert!(!status.to_string().contains("exact original bytes"));
-        assert!(settle("original", proof).is_err());
+        assert!(settle(invocation.as_str(), proof).is_err());
         let conn = store.conn.lock().unwrap();
         for (slot, original) in [
             (
@@ -7244,12 +7268,20 @@ mod tests {
             let retained: String = conn
                 .query_row(
                     "SELECT value FROM bot_state WHERE key=?1",
-                    [key(slot)],
+                    [format!("{}:{invocation}", key(slot))],
                     |row| row.get(0),
                 )
                 .unwrap();
             assert_eq!(retained, original);
         }
+        let legacy_bytes: String = conn
+            .query_row(
+                "SELECT value FROM bot_state WHERE key=?1",
+                [key("private_projection_superseded_input")],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(legacy_bytes, "legacy input");
     }
 
     #[test]

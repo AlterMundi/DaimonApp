@@ -260,6 +260,14 @@ async fn execute_mode(
         if purpose == OwnerActionPurpose::AlertsRepair {
             return validate_repair_receipt(&value, snapshot, inspect);
         }
+        if inspect && value["state"] == "not_verified" {
+            return Ok(json!({
+                "phase":"unconfirmed","state":"projection_not_matched",
+                "source_sha256":value["source_sha256"],"verification_only":true,
+                "original_invocation_execution":"not_established",
+                "inspection_required":true,"automatic_retry":false
+            }));
+        }
         if inspect {
             anyhow::ensure!(
                 value["state"] == "existing_projection_verified"
@@ -715,6 +723,24 @@ mod tests {
         assert_eq!(result["verification_only"], true);
         assert_eq!(result["original_invocation_execution"], "not_established");
         assert_eq!(result["checkpoint_matches"], false);
+        let mismatch = config(
+            directory.path(),
+            "import sys,json,hashlib; assert sys.argv[-1]=='--inspect-stdin'; data=sys.stdin.buffer.read(); print(json.dumps({'state':'not_verified','source_sha256':hashlib.sha256(data).hexdigest()}))",
+        );
+        let result = execute_mode(
+            &mismatch,
+            b"{}",
+            2,
+            &CancellationToken::new(),
+            true,
+            OwnerActionPurpose::Projection,
+        )
+        .await
+        .unwrap();
+        assert_eq!(result["phase"], "unconfirmed");
+        assert_eq!(result["state"], "projection_not_matched");
+        assert_eq!(result["original_invocation_execution"], "not_established");
+        assert!(result["version_ref"].is_null());
         let false_proof = config(
             directory.path(),
             "import sys,json,hashlib; data=sys.stdin.buffer.read(); print(json.dumps({'state':'existing_projection_verified','source_sha256':hashlib.sha256(data).hexdigest(),'artifact_ref':'own','version_ref':'version','immutable_files_match':True,'owner_broker_all_files_match':False}))",
@@ -795,8 +821,8 @@ fn same_projection_reader(
         && retained.working_directory == current.working_directory
 }
 
-/// The fixed adapter inspects the newer snapshot without publishing it. Only
-/// that proof can release an older, expired projection from the active slot.
+/// The fixed adapter compares a newer snapshot without publishing it. An
+/// explicit mismatch can release the expired slot, but never proves a publication.
 async fn supersede_projection(
     app: &App,
     human: i64,
