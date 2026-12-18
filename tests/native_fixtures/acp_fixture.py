@@ -178,9 +178,10 @@ class Agent:
             self.update(sessionUpdate='agent_thought_chunk', content={'type': 'text', 'text': aside(d)})
         if d.get('early') and hold:  # otherwise its chunks would be the answer's
             self.update(sessionUpdate='agent_message_chunk', messageId='m', content={'type': 'text', 'text': working(d)})
-        if d.get('step_words'):
+        steps = d.get('step_words')
+        for n in range(1 if steps is True else int(steps or 0)):
             # Words, then a step that waits (a command, a subagent) without a tool call.
-            self.update(sessionUpdate='agent_message_chunk', messageId='w', content={'type': 'text', 'text': f'Understood: {text}'})
+            self.update(sessionUpdate='agent_message_chunk', messageId=f'w{n}', content={'type': 'text', 'text': f'Understood: {text}'})
             if self.STEPS:
                 self.update(sessionUpdate='usage_update', used=1, size=2)
         self.first_work(d, text)
@@ -188,7 +189,7 @@ class Agent:
         if d.get('long_tool'):
             self.update(sessionUpdate='tool_call', toolCallId='long', title='sleep', status='in_progress')
         final = gone = False
-        steered = []
+        steered, lost = [], []
         while (hold and time.monotonic() < ends) or time.monotonic() - start < delay:
             ev = self.get(0.02)
             if ev is None:
@@ -204,7 +205,8 @@ class Agent:
             if ev.get('method') == 'session/cancel':
                 return self.ok(msg, {'stopReason': 'cancelled'})
             if self.JOINS and ev.get('method') == 'session/prompt' and d.get('steer_drop'):
-                continue  # the harness loses it: no record, no answer
+                lost.append(ev)  # the harness loses it: no record, and only a late answer
+                continue
             if self.JOINS and ev.get('method') == 'session/prompt':
                 # As agy 1.6.0: the running prompt ends at once with nothing of
                 # its own, and the work goes on under the new one.
@@ -225,5 +227,7 @@ class Agent:
             self.session['history'].append(['agent', part])
         self.save()
         self.ok(msg, {'stopReason': d.get('stop_reason') or 'end_turn'})
+        for ev in lost:
+            self.ok(ev, {'stopReason': 'cancelled'})
         if final or gone:
             sys.exit(0)

@@ -84,9 +84,13 @@ cannot act out.
    steers, the way agy takes a person's words itself (seen with 1.6.0): a new
    `session/prompt` written while one runs ends that one at once, with
    nothing of its own, and the work goes on under the new prompt, whose end
-   is the turn's. That empty end is the steer's answer. A superseded prompt
-   that ends otherwise (an error, or with text after the steer was written)
-   ends the turn: the steer stays unknown and its prompt is cancelled. Text
+   is the turn's. Each steer gets one answer, from its own evidence:
+   incorporated only when the superseded prompt ended so (`end_turn`,
+   nothing written since the steer) and agy wrote something after it;
+   otherwise unknown, which the turn does not wait for and the core tells
+   the person once, with no replay. A superseded prompt that ends otherwise
+   (an error, another stop reason, text after the steer) ends the turn as it
+   ended, and the steer's prompt is cancelled. Text
    steers only; a picture waits for the next turn. The kit's own steer for
    words before work (#1687) is not written to agy: a prompt that comes after
    its turn ended is a turn of its own, which would run unasked. ACP marks

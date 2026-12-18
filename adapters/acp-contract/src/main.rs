@@ -106,6 +106,14 @@ struct Left {
     daemons: HashSet<String>,
 }
 
+/// A steer written while the prompt `old` ran.
+struct Join {
+    old: String,
+    attempt: AttemptId,
+    /// Text came after the steer was written.
+    spoke: bool,
+}
+
 #[derive(Default)]
 struct Acp {
     antigravity: bool,
@@ -121,15 +129,15 @@ struct Acp {
     /// are not given again in the session.
     own: Vec<String>,
     http: bool,
-    /// The prompts a steer took over, each with the steer's attempt: their end
-    /// is not the turn's, it answers the steer.
-    joining: Vec<(String, AttemptId)>,
+    /// Steers whose prompt was written over a running one, until that one
+    /// ends.
+    joining: Vec<Join>,
+    /// Steers agy took over the running work with, and whether it wrote
+    /// anything since: only that can answer them.
+    taken: Vec<(AttemptId, bool)>,
     /// Steers' prompts cancelled because the turn ended before them: what
     /// they still bring is nobody's.
     orphans: Vec<String>,
-    /// Text came after the last steer was written: a prompt it took over
-    /// ends with that text only if the steer was lost.
-    spoke: bool,
     outside: Option<Outside>,
     /// The committed prompt that waits for the end of that turn, and whether
     /// an interrupt took it back.
@@ -494,6 +502,7 @@ impl Acp {
         let id = self.write_prompt(&blocks)?;
         self.prompt = Some(id);
         self.joining.clear();
+        self.taken.clear();
         self.orphans.clear();
         self.message.clear();
         self.message_id = None;
@@ -514,47 +523,67 @@ impl Acp {
         }
     }
 
-    /// The answer to a prompt a steer took over. Ended in order, the steer
-    /// joined the turn, which now ends with the steer's prompt. Ended
-    /// otherwise (a refusal, a quota), or after text of its own (agy ends a
-    /// joined prompt at once, with nothing), that end is the turn's: the
-    /// steers written after it stay unanswered, unknown, and their prompts
-    /// are cancelled and not heard. A steer's own prompt refused first was not
-    /// taken: the earlier one is the turn's again.
+    /// The answer to a prompt a steer was written over. agy ends it at once,
+    /// with `end_turn` and nothing written since, when it takes the steer
+    /// into the running work (1.6.0); the prompt it is now is the steer's.
+    /// Any other end (an error, another stop reason, text written after the
+    /// steer) is the turn's own end: the steers written after it are unknown,
+    /// and their prompts cancelled and not heard. A steer's own prompt
+    /// refused first was not taken: the earlier one is the turn's again.
     fn joined(&mut self, id: &str, v: &Value, out: &mut Vec<Native>) -> bool {
         if self.orphans.iter().any(|o| o == id) {
             self.orphans.retain(|o| o != id);
             return true;
         }
-        if let Some(i) = self.joining.iter().position(|(old, _)| old == id) {
-            if v.get("error").is_some() || self.spoke {
-                let newer = self.joining.split_off(i);
-                self.orphans.extend(self.prompt.take());
-                self.orphans
-                    .extend(newer.iter().skip(1).map(|(old, _)| old.clone()));
-                self.prompt = Some(id.to_string());
-                let cancel = json!({ "jsonrpc": "2.0", "method": "session/cancel",
-                                     "params": { "sessionId": self.session } });
-                self.send(&cancel);
-                return false; // the turn ends with this answer
+        if let Some(i) = self.joining.iter().position(|j| j.old == id) {
+            let taken = v["result"]["stopReason"] == "end_turn" && !self.joining[i].spoke;
+            if taken {
+                let j = self.joining.remove(i);
+                self.taken.push((j.attempt, false));
+                return true;
             }
-            let (_, attempt) = self.joining.remove(i);
-            out.push(Native::SteerAck {
-                attempt,
-                answer: SteerAnswer::Joined,
-            });
-            return true;
+            let newer = self.joining.split_off(i);
+            self.orphans.extend(self.prompt.take());
+            self.orphans
+                .extend(newer.iter().skip(1).map(|j| j.old.clone()));
+            for j in newer {
+                out.push(Native::SteerAck {
+                    attempt: j.attempt,
+                    answer: SteerAnswer::Unknown,
+                });
+            }
+            self.prompt = Some(id.to_string());
+            let cancel = json!({ "jsonrpc": "2.0", "method": "session/cancel",
+                                 "params": { "sessionId": self.session } });
+            self.send(&cancel);
+            return false; // the turn ends with this answer
         }
         let refused = v.get("error").is_some() && self.prompt.as_deref() == Some(id);
-        if let Some((old, attempt)) = self.joining.pop_if(|_| refused) {
-            self.prompt = Some(old);
+        if let Some(j) = self.joining.pop_if(|_| refused) {
+            self.prompt = Some(j.old);
             out.push(Native::SteerAck {
-                attempt,
+                attempt: j.attempt,
                 answer: SteerAnswer::Declined,
             });
             return true;
         }
         false
+    }
+
+    /// The turn ends: each steer still open gets its one answer. One agy took
+    /// in is joined only if agy wrote something after it.
+    fn settle_steers(&mut self, out: &mut Vec<Native>) {
+        let open = std::mem::take(&mut self.joining)
+            .into_iter()
+            .map(|j| (j.attempt, false));
+        for (attempt, said) in std::mem::take(&mut self.taken).into_iter().chain(open) {
+            let answer = if said {
+                SteerAnswer::Joined
+            } else {
+                SteerAnswer::Unknown
+            };
+            out.push(Native::SteerAck { attempt, answer });
+        }
     }
 
     /// Text, tools and thoughts, in a turn of ours or of the agent's own.
@@ -567,7 +596,8 @@ impl Acp {
                     self.end_message(out);
                 }
                 self.message_id = id;
-                self.spoke = true;
+                self.joining.iter_mut().for_each(|j| j.spoke = true);
+                self.taken.iter_mut().for_each(|(_, said)| *said = true);
                 self.message
                     .push_str(u["content"]["text"].as_str().unwrap_or_default());
                 out.push(match self.owned(self.message.clone()) {
@@ -854,8 +884,11 @@ impl Backend for Acp {
         };
         self.on_its_plan()?;
         let id = self.write_prompt(&[json!({ "type": "text", "text": text })])?;
-        self.joining.push((open, attempt.clone()));
-        self.spoke = false;
+        self.joining.push(Join {
+            old: open,
+            attempt: attempt.clone(),
+            spoke: false,
+        });
         self.prompt = Some(id);
         Ok(())
     }
@@ -932,6 +965,7 @@ impl Backend for Acp {
         if self.prompt.as_ref() == Some(&id) {
             let worked = self.started;
             self.reached(&mut out);
+            self.settle_steers(&mut out);
             if let Some(e) = v.get("error") {
                 let end = if self.antigravity {
                     let some = self.accounts.is_some();
@@ -995,7 +1029,7 @@ impl Backend for Acp {
                 self.prompt_over(self.started);
             }
             // A steer not answered yet stays without an answer: unknown.
-            self.joining.clear();
+            self.settle_steers(&mut out);
             self.orphans.clear();
             if self.held.take().is_some() {
                 // It never left the adapter.

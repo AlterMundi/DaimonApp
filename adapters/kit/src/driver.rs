@@ -103,6 +103,9 @@ pub enum SteerAnswer {
     Queued,
     /// Proven not sent.
     Declined,
+    /// What became of it cannot be proven: the turn waits for it no more and
+    /// nothing acknowledges it, so the core tells the person once.
+    Unknown,
 }
 
 /// Normalized native events.
@@ -1910,7 +1913,8 @@ impl<B: Backend> Driver<B> {
     }
 
     fn steer_answered(&mut self, attempt: &AttemptId, answer: SteerAnswer) {
-        if self.words_steered(attempt, answer != SteerAnswer::Declined) {
+        let taken = matches!(answer, SteerAnswer::Joined | SteerAnswer::Queued);
+        if self.words_steered(attempt, taken) {
             return;
         }
         let Some(a) = self.turn.as_mut() else { return };
@@ -1918,7 +1922,7 @@ impl<B: Backend> Driver<B> {
             return;
         };
         let steer = a.steers.remove(i);
-        if answer != SteerAnswer::Declined && render::from_person(&steer) {
+        if taken && render::from_person(&steer) {
             a.words.owe();
         }
         if answer == SteerAnswer::Queued {
@@ -1927,16 +1931,18 @@ impl<B: Backend> Driver<B> {
         // With the last answer in, an end already seen is the turn's.
         let over = a.ended && a.steers.is_empty();
         let stop = a.stop.take_if(|_| over);
-        let ack = if answer == SteerAnswer::Declined {
-            SteerAck::Declined
-        } else {
-            SteerAck::Incorporated
+        let ack = match answer {
+            SteerAnswer::Declined => Some(SteerAck::Declined),
+            SteerAnswer::Unknown => None,
+            SteerAnswer::Joined | SteerAnswer::Queued => Some(SteerAck::Incorporated),
         };
-        self.ack(attempt, ack);
-        Kit::emit(&AdapterEvent::Steered {
-            attempt: attempt.clone(),
-            ack,
-        });
+        if let Some(ack) = ack {
+            self.ack(attempt, ack);
+            Kit::emit(&AdapterEvent::Steered {
+                attempt: attempt.clone(),
+                ack,
+            });
+        }
         if let Some(token) = stop {
             self.stop_hook(token);
         } else if over {

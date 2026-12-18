@@ -314,7 +314,9 @@ directory above it. Otherwise the session does not open, and the reason names
 the place. `agy` 1.6.0 still starts the servers of those files with the
 switch above, so a server the list names (`daimon_drive` in the owner's
 `HOME`, for example) is left to it: it is not given again in the session, and
-its tools are granted like the others. The look is taken at each start, not
+its tools are granted like the others. The list selects by name: where agy's
+file defines a name the list also names, agy's definition (its command, its
+environment) is the one that runs, not the owner's. The look is taken at each start, not
 while the agent runs. Where
 `agy` asks for permission, only the tools of the list are granted, whether
 called as `mcp_SERVER_TOOL` or through `call_mcp_tool`.
