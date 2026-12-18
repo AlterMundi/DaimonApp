@@ -155,6 +155,43 @@ pub(crate) struct CircuitIncident {
     pub resolution: Option<String>,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct CircuitConsoleTarget {
+    pub session: i64,
+    pub native: String,
+    pub workspace: String,
+}
+
+fn circuit_console_target_on(
+    conn: &Connection,
+    key: SessionKey,
+    human: i64,
+) -> Result<Option<CircuitConsoleTarget>> {
+    if super::stopping::fenced_on(conn, key)? || super::maintenance_writer_held_on(conn, key)? {
+        return Ok(None);
+    }
+    Ok(conn.query_row(
+        "SELECT s.id,t.native_thread_id,s.cwd
+         FROM sessions s
+         JOIN turns t ON t.id=(SELECT max(p.id) FROM turns p
+             WHERE p.session_id=s.id AND p.native_thread_id IS NOT NULL)
+         JOIN conversation_entry_generations g ON g.session_id=s.id
+         WHERE s.chat_id=?1 AND s.thread_id=?2 AND s.creator_user_id=?3 AND s.busy=0 AND s.cwd IS NOT NULL
+           AND t.from_user_id=?3 AND t.status='completed' AND t.execution_harness='claude'
+           AND t.execution_generation=g.generation
+           AND NOT EXISTS(SELECT 1 FROM turns p WHERE p.session_id=s.id AND p.status='running')
+           AND NOT EXISTS(SELECT 1 FROM interaction_instructions i WHERE i.session_id=s.id
+               AND (i.phase IN ('uncertain','submitting','steering')
+                    OR coalesce(json_extract(i.doc,'$.native_claude_resume_fenced'),0)=1))",
+        params![key.chat_id, key.thread_id, human],
+        |row| Ok(CircuitConsoleTarget {
+            session: row.get(0)?,
+            native: row.get(1)?,
+            workspace: row.get(2)?,
+        }),
+    ).optional()?)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum CircuitOutcome {
     /// Nothing changed (success without an open circuit, or a repeated attempt).
@@ -229,6 +266,84 @@ fn open_incident_on(conn: &Connection, key: SessionKey) -> Result<Option<Circuit
 }
 
 impl Store {
+    pub(crate) fn owned_console_keys(
+        &self,
+        chat: i64,
+        human: i64,
+        live: &[i64],
+    ) -> Result<Vec<SessionKey>> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let mut query = conn.prepare(
+            "SELECT s.thread_id FROM sessions s
+             JOIN json_each(?3) live ON live.value=s.id
+             WHERE s.chat_id=?1 AND s.creator_user_id=?2 AND s.thread_id>0
+             ORDER BY (SELECT max(coalesce(t.completed_at,t.started_at)) FROM turns t
+                       WHERE t.session_id=s.id),s.id",
+        )?;
+        let rows = query.query_map(params![chat, human, serde_json::to_string(live)?], |row| {
+            Ok(SessionKey::new(chat, Some(row.get(0)?)))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub(crate) fn console_budget_target(
+        &self,
+        key: SessionKey,
+        human: i64,
+    ) -> Result<Option<CircuitConsoleTarget>> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let Some(target) = circuit_console_target_on(&conn, key, human)? else {
+            return Ok(None);
+        };
+        let work_pending = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM interaction_instructions
+                 WHERE session_id=?1 AND phase IN ('queued','retained_unsent'))
+                OR EXISTS(SELECT 1 FROM gateway_goals
+                 WHERE chat_id=?2 AND thread_id=?3 AND (status='active' OR pending_dispatch!=0))
+                OR EXISTS(SELECT 1 FROM interaction_goal_controls
+                 WHERE target_chat=?2 AND target_topic=?3 AND phase IN ('prepared','claimed','submitted','uncertain'))",
+            params![target.session, key.chat_id, key.thread_id],
+            |row| row.get::<_, bool>(0),
+        )?;
+        Ok((!work_pending).then_some(target))
+    }
+
+    pub(crate) fn circuit_console_target(
+        &self,
+        key: SessionKey,
+        human: i64,
+    ) -> Result<Option<CircuitConsoleTarget>> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        circuit_console_target_on(&conn, key, human)
+    }
+
+    pub(crate) fn circuit_close_on_console_health(
+        &self,
+        incident: &CircuitIncident,
+        human: i64,
+        observed: &CircuitConsoleTarget,
+        now: i64,
+    ) -> Result<bool> {
+        let key = SessionKey::new(incident.chat_id, Some(incident.thread_id));
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if open_incident_on(&tx, key)?.as_ref() != Some(incident)
+            || circuit_console_target_on(&tx, key, human)?.as_ref() != Some(observed)
+        {
+            return Ok(false);
+        }
+        tx.execute(
+            "UPDATE turn_circuit_incidents SET resolved_at=?2,resolution='console_health_verified' WHERE id=?1",
+            params![incident.id, now],
+        )?;
+        tx.execute(
+            "DELETE FROM turn_failure_streaks WHERE chat_id=?1 AND thread_id=?2",
+            params![key.chat_id, key.thread_id],
+        )?;
+        tx.commit()?;
+        Ok(true)
+    }
+
     pub(super) fn init_silence_supervision(&self) -> Result<()> {
         self.conn
             .lock()
@@ -668,6 +783,81 @@ mod tests {
         threshold: 3,
         window_seconds: 60,
     };
+
+    #[test]
+    fn console_health_requires_unchanged_idle_owner_and_incident() -> Result<()> {
+        let file = tempfile::NamedTempFile::new()?;
+        let defaults = super::super::tests::defaults();
+        let store = Store::open(file.path(), &[100], &defaults)?;
+        let key = SessionKey::new(100, Some(7));
+        let session = store.ensure_session(key, 100, &defaults)?;
+        {
+            let conn = store.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE sessions SET cwd='/fixture' WHERE id=?1",
+                [session.id],
+            )?;
+            conn.execute(
+                "INSERT OR REPLACE INTO conversation_entry_generations(session_id,generation)
+                 VALUES(?1,'current')",
+                [session.id],
+            )?;
+            conn.execute(
+                "INSERT INTO turns(session_id,from_user_id,prompt,status,started_at,native_thread_id,
+                    execution_harness,execution_generation)
+                 VALUES(?1,100,'fixture','completed','2026-12-18','native','claude','current')",
+                [session.id],
+            )?;
+        }
+        for number in 1..=3 {
+            store.circuit_record(
+                key,
+                "fixture",
+                &number.to_string(),
+                Some("same"),
+                number,
+                POLICY,
+            )?;
+        }
+        let incident = store.circuit_open(key)?.unwrap();
+        assert!(store.circuit_console_target(key, 101)?.is_none());
+        let target = store.circuit_console_target(key, 100)?.unwrap();
+        assert_eq!(
+            store.owned_console_keys(100, 100, &[9999, session.id])?,
+            [key]
+        );
+        assert!(
+            store
+                .owned_console_keys(100, 101, &[session.id])?
+                .is_empty()
+        );
+        assert!(store.console_budget_target(key, 100)?.is_some());
+        store.circuit_record(key, "fixture", "4", Some("same"), 4, POLICY)?;
+        assert!(!store.circuit_close_on_console_health(&incident, 100, &target, 5)?);
+        let changed = store.circuit_open(key)?.unwrap();
+        store.set_session_busy(key, true)?;
+        assert!(store.console_budget_target(key, 100)?.is_none());
+        assert!(!store.circuit_close_on_console_health(&changed, 100, &target, 6)?);
+        store.set_session_busy(key, false)?;
+        assert!(store.circuit_close_on_console_health(&changed, 100, &target, 7)?);
+        assert!(store.circuit_open(key)?.is_none());
+        {
+            let conn = store.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO interaction_sources(id,human_id,channel,event_id,origin_chat,origin_thread,doc,created_at)
+                 VALUES('next',100,'conversation','next',100,7,'{}','2026-12-18')",
+                [],
+            )?;
+            conn.execute(
+                "INSERT INTO interaction_instructions(id,input_id,session_id,sequence,phase,doc,instance_id)
+                 VALUES('next','next',?1,1,'queued','{}','fixture')",
+                [session.id],
+            )?;
+        }
+        assert!(store.console_budget_target(key, 100)?.is_none());
+        assert!(store.circuit_console_target(key, 100)?.is_some());
+        Ok(())
+    }
 
     /// #Refactor, 2026-12-09: a message written in a topic while its turn
     /// ran got a bot reply there quoting it ("recibido; se lo estoy

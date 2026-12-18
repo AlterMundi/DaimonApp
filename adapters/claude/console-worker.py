@@ -1756,6 +1756,80 @@ def restart_idle(console, profile, native):
     return active_subagents(profile, native) == 0
 
 
+def lifecycle_console(profile, request):
+    native = request.get("sessionId")
+    action = request.get("action")
+    if (set(request) != {"sessionId", "workspace", "action"} or not cmw.canonical_uuid(native)
+            or action not in ("health", "park") or request["workspace"] != profile["workspace"]):
+        raise ValueError("Lifecycle operation does not match the selected console")
+    console = Console(profile["topicId"])
+    result = {"sessionId": native, "action": action}
+    transcript = cmw.workspace_transcript(selected_config(profile, native), profile["workspace"], native)
+    fd = os.open(console.state / "writer.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "a") as lease:
+        try:
+            fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return {**result, "state": "refused", "reason": "console_writer_busy"}
+        if console.has_no_resident_writer():
+            return {**result, "state": "not_live"}
+        if not console.owned_server() or console.running_session() != native:
+            return {**result, "state": "refused", "reason": "console_binding_changed"}
+        if not transcript.is_file() or transcript.is_symlink():
+            return {**result, "state": "refused", "reason": "native_transcript_unavailable"}
+        if any((console.state / marker).exists() for marker in ("turn-active", "turn-goal", STEERS_OWED)):
+            return {**result, "state": "refused", "reason": "console_turn_unsettled"}
+        screen = console.screen()
+        if not empty_composer(screen) or blocking_dialog(screen) or live_working(screen):
+            return {**result, "state": "refused", "reason": "console_composer_not_ready"}
+        if re.search(r"/goal\s+active|\bbackground (?:tasks?|shells?|agents?|monitors?)\b", screen, re.I):
+            return {**result, "state": "refused", "reason": "console_work_active"}
+        if console.attached_clients() != 0:
+            return {**result, "state": "refused", "reason": "console_has_client"}
+        agents = transcript.with_suffix("") / "subagents"
+        try:
+            for agent in agents.iterdir():
+                if AGENT_FILE.fullmatch(agent.name) and (
+                        agent.is_symlink() or time.time() - agent.stat().st_mtime <= SUBAGENT_ACTIVE_SECONDS):
+                    return {**result, "state": "refused", "reason": "console_agents_active"}
+        except FileNotFoundError:
+            if agents.exists() or agents.is_symlink():
+                return {**result, "state": "refused", "reason": "console_agents_unreadable"}
+        except OSError:
+            return {**result, "state": "refused", "reason": "console_agents_unreadable"}
+        if action == "health":
+            return {**result, "state": "ready"}
+        if console.running_session() != native or console.screen() != screen or console.attached_clients() != 0:
+            return {**result, "state": "refused", "reason": "console_changed_during_check"}
+        console.stop()
+        if not console.has_no_resident_writer():
+            return {**result, "state": "unconfirmed", "reason": "console_exit_unconfirmed"}
+        return {**result, "state": "parked"}
+
+
+def resident_console_ids(unit_listing):
+    selected = set()
+    for line in unit_listing.splitlines():
+        fields = line.split()
+        if len(fields) < 4 or fields[2] != "active":
+            continue
+        match = re.fullmatch(r"dm-claude-console-([1-9][0-9]{0,18})\.service", fields[0])
+        if match:
+            selected.add(match.group(1))
+    if len(selected) > 256:
+        raise ValueError("Too many live console units to inventory")
+    return sorted(selected, key=int)
+
+
+def console_inventory():
+    result = subprocess.run(
+        ["systemctl", "--user", "list-units", "--plain", "--no-legend", "--no-pager",
+         "--type=service", "--state=active", "dm-claude-console-*.service"],
+        env=systemd_env(), check=True, capture_output=True, text=True, timeout=10,
+    )
+    return {"state": "observed", "sessions": resident_console_ids(result.stdout)}
+
+
 IDENTITY_RESTART_DUE = "identity-restart-due"
 
 
@@ -4305,7 +4379,10 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
 
 if __name__ == "__main__":
     try:
-        if len(sys.argv) != 3 or sys.argv[1] not in {"--profile", "--check-profile", "--terminal-receipt", "--input-receipt", "--correction-receipt", "--console-status", "--unanswered-receipt", "--workspace-settle"}:
+        if sys.argv[1:] == ["--console-inventory"]:
+            print(json.dumps(console_inventory()))
+            sys.exit(0)
+        if len(sys.argv) != 3 or sys.argv[1] not in {"--profile", "--check-profile", "--terminal-receipt", "--input-receipt", "--correction-receipt", "--console-status", "--console-lifecycle", "--unanswered-receipt", "--workspace-settle"}:
             raise ValueError("Select an owner console profile")
         if sys.argv[1] in {"--terminal-receipt", "--input-receipt", "--correction-receipt"}:
             profile, _ = load_profile(sys.argv[2])
@@ -4340,6 +4417,9 @@ if __name__ == "__main__":
             if not console.has_no_resident_writer():
                 raise ValueError("Selected console acquired a writer during observation")
             print(json.dumps(receipt))
+        elif sys.argv[1] == "--console-lifecycle":
+            profile, _ = load_profile(sys.argv[2])
+            print(json.dumps(lifecycle_console(profile, cmw.frame(5))))
         elif sys.argv[1] == "--console-status":
             profile, _ = load_profile(sys.argv[2])
             request = cmw.frame(5)
