@@ -8,7 +8,12 @@
 //! `session/cancel` interrupts, and the controller tools are a per-session
 //! MCP server. ACP has no instruction channel, so the standing identity
 //! leads the first prompt of each native session; Antigravity takes it at the
-//! rank of the system prompt. Neither steers or has a native goal.
+//! rank of the system prompt. Neither has a native goal.
+//!
+//! Antigravity steers the way it does by itself: a `session/prompt` written
+//! while one runs ends that one at once (`end_turn`, with nothing of its own)
+//! and the agent carries on with both under the new one, whose end is the
+//! turn's (seen with agy 1.6.0). Goose does not steer.
 //!
 //! Antigravity alone (`antigravity`, #1629) also wakes by itself between
 //! prompts. What it does then is a turn of its own: a prompt committed
@@ -30,9 +35,11 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use daimon_adapter_kit::{Backend, End, Kit, Msg, Native, Offer, OpenReq, Proc, Server, Transport};
+use daimon_adapter_kit::{
+    Backend, End, Kit, Msg, Native, Offer, OpenReq, Proc, Server, SteerAnswer, Transport,
+};
 use daimon_core::contract::{Capabilities, InterruptSupport, TurnInput};
-use daimon_core::ids::ConversationId;
+use daimon_core::ids::{AttemptId, ConversationId};
 use daimon_core::model::{EarlyStop, RefusalReason, Spend};
 use serde_json::{Value, json};
 
@@ -110,7 +117,19 @@ struct Acp {
     /// What the agent last said of its options (Antigravity).
     state: Value,
     grants: Grants,
+    /// The owner's servers the agent starts from its own configuration: they
+    /// are not given again in the session.
+    own: Vec<String>,
     http: bool,
+    /// The prompts a steer took over, each with the steer's attempt: their end
+    /// is not the turn's, it answers the steer.
+    joining: Vec<(String, AttemptId)>,
+    /// Steers' prompts cancelled because the turn ended before them: what
+    /// they still bring is nobody's.
+    orphans: Vec<String>,
+    /// Text came after the last steer was written: a prompt it took over
+    /// ends with that text only if the steer was lost.
+    spoke: bool,
     outside: Option<Outside>,
     /// The committed prompt that waits for the end of that turn, and whether
     /// an interrupt took it back.
@@ -260,6 +279,9 @@ impl Acp {
         let mut offer = kit.mcp_servers(&kit.args.profile, &self.mcp, &conversation);
         let mut servers = Vec::new();
         for s in offer.servers.clone() {
+            if self.own.contains(&s.name) {
+                continue; // the agent starts it itself
+            }
             match s.transport {
                 Transport::Stdio { command, args } => servers
                     .push(json!({ "name": s.name, "command": command, "args": args, "env": [] })),
@@ -301,6 +323,17 @@ impl Acp {
                 .filter(|o| o["category"] == category);
             of.next().filter(|_| of.next().is_none())
         }
+        /// Its values, also those in groups (ACP `SessionConfigSelectGroup`).
+        fn offered(option: &Value) -> Vec<&str> {
+            let mut values = Vec::new();
+            for o in option["options"].as_array().into_iter().flatten() {
+                match o["options"].as_array() {
+                    Some(group) => values.extend(group.iter().filter_map(|g| g["value"].as_str())),
+                    None => values.extend(o["value"].as_str()),
+                }
+            }
+            values
+        }
         let mut state = self.state.clone();
         let wanted: Vec<(&str, String)> = [("model", "model"), ("thought_level", "effort")]
             .into_iter()
@@ -309,6 +342,14 @@ impl Acp {
         for (category, value) in &wanted {
             let option = selected(&state, category)
                 .ok_or_else(|| format!("the agent names no {category} to select"))?;
+            // agy 1.6.0 never answers a value it does not offer.
+            let offered = offered(option);
+            if !offered.is_empty() && !offered.contains(&value.as_str()) {
+                return Err(format!(
+                    "the agent offers no {category} {value} (it offers {})",
+                    offered.join(", ")
+                ));
+            }
             if option["currentValue"] != json!(value) {
                 let params =
                     json!({ "sessionId": self.session, "configId": option["id"], "value": value });
@@ -358,17 +399,25 @@ impl Acp {
         Ok(())
     }
 
-    fn check_own_servers(&self, kit: &Kit, cwd: &Path) -> Result<(), String> {
-        let own = self.antigravity && kit.args.servers.is_some();
-        match own
-            .then(|| antigravity::own_servers(&kit.native_args(), cwd))
-            .flatten()
-        {
-            Some(path) => Err(format!(
+    /// With the owner's list, the agent starts only where the servers it
+    /// would start by itself are some of those the owner selected for it now.
+    fn check_own_servers(&mut self, kit: &Kit, cwd: &Path) -> Result<(), String> {
+        self.own.clear();
+        if !self.antigravity || kit.args.servers.is_none() {
+            return Ok(());
+        }
+        let conversation = ConversationId::new(&self.conversation);
+        let offer = kit.mcp_servers(&kit.args.profile, &self.mcp, &conversation);
+        let listed = |name: &str| offer.selected().iter().any(|s| s.name == name);
+        match antigravity::own_servers(&kit.native_args(), cwd, &listed) {
+            Ok(names) => {
+                self.own = names;
+                Ok(())
+            }
+            Err(path) => Err(format!(
                 "the owner selected the MCP servers, and the agent would start others too: {}",
                 path.display()
             )),
-            None => Ok(()),
         }
     }
 
@@ -436,21 +485,72 @@ impl Acp {
 
     fn send_prompt(&mut self, text: &str) -> Result<(), String> {
         self.on_its_plan()?;
-        let id = self.next("p");
-        self.prompt = Some(id.clone());
+        let mut blocks = vec![json!({ "type": "text", "text": text })];
+        blocks.extend(self.images.iter().cloned());
+        let id = self.write_prompt(&blocks)?;
+        self.prompt = Some(id);
+        self.joining.clear();
+        self.orphans.clear();
         self.message.clear();
         self.message_id = None;
         self.started = false;
         self.turn_ran_tool = false;
-        let mut blocks = vec![json!({ "type": "text", "text": text })];
-        blocks.extend(self.images.iter().cloned());
+        Ok(())
+    }
+
+    /// Writes a `session/prompt`; its id.
+    fn write_prompt(&mut self, blocks: &[Value]) -> Result<String, String> {
+        let id = self.next("p");
         let v = json!({ "jsonrpc": "2.0", "id": id, "method": "session/prompt",
                         "params": { "sessionId": self.session, "prompt": blocks } });
         if self.send(&v) {
-            Ok(())
+            Ok(id)
         } else {
             Err("the agent does not read".into())
         }
+    }
+
+    /// The answer to a prompt a steer took over. Ended in order, the steer
+    /// joined the turn, which now ends with the steer's prompt. Ended
+    /// otherwise (a refusal, a quota), or after text of its own (agy ends a
+    /// joined prompt at once, with nothing), that end is the turn's: the
+    /// steers written after it stay unanswered, unknown, and their prompts
+    /// are cancelled and not heard. A steer's own prompt refused first was not
+    /// taken: the earlier one is the turn's again.
+    fn joined(&mut self, id: &str, v: &Value, out: &mut Vec<Native>) -> bool {
+        if self.orphans.iter().any(|o| o == id) {
+            self.orphans.retain(|o| o != id);
+            return true;
+        }
+        if let Some(i) = self.joining.iter().position(|(old, _)| old == id) {
+            if v.get("error").is_some() || self.spoke {
+                let newer = self.joining.split_off(i);
+                self.orphans.extend(self.prompt.take());
+                self.orphans
+                    .extend(newer.iter().skip(1).map(|(old, _)| old.clone()));
+                self.prompt = Some(id.to_string());
+                let cancel = json!({ "jsonrpc": "2.0", "method": "session/cancel",
+                                     "params": { "sessionId": self.session } });
+                self.send(&cancel);
+                return false; // the turn ends with this answer
+            }
+            let (_, attempt) = self.joining.remove(i);
+            out.push(Native::SteerAck {
+                attempt,
+                answer: SteerAnswer::Joined,
+            });
+            return true;
+        }
+        let refused = v.get("error").is_some() && self.prompt.as_deref() == Some(id);
+        if let Some((old, attempt)) = self.joining.pop_if(|_| refused) {
+            self.prompt = Some(old);
+            out.push(Native::SteerAck {
+                attempt,
+                answer: SteerAnswer::Declined,
+            });
+            return true;
+        }
+        false
     }
 
     /// Text, tools and thoughts, in a turn of ours or of the agent's own.
@@ -463,6 +563,7 @@ impl Acp {
                     self.end_message(out);
                 }
                 self.message_id = id;
+                self.spoke = true;
                 self.message
                     .push_str(u["content"]["text"].as_str().unwrap_or_default());
                 out.push(match self.owned(self.message.clone()) {
@@ -645,6 +746,7 @@ impl Backend for Acp {
             acceptance_receipt: true,
             work_receipt: true,
             controller_tools: true,
+            steer: profile == "antigravity",
             attachments: if profile == "antigravity" {
                 antigravity::IMAGES.map(String::from).to_vec()
             } else {
@@ -734,6 +836,27 @@ impl Backend for Acp {
         Ok(())
     }
 
+    /// Antigravity: a new `session/prompt` in the running one, as the agent
+    /// takes a message written while it works. Only into a prompt of ours
+    /// that is open, never into a turn of the agent's own.
+    fn steer(&mut self, _kit: &mut Kit, attempt: &AttemptId, text: &str) -> Result<(), String> {
+        let Some(open) = self.prompt.clone().filter(|_| self.antigravity) else {
+            return Err("no prompt of ours is open".into());
+        };
+        self.on_its_plan()?;
+        let id = self.write_prompt(&[json!({ "type": "text", "text": text })])?;
+        self.joining.push((open, attempt.clone()));
+        self.spoke = false;
+        self.prompt = Some(id);
+        Ok(())
+    }
+
+    /// agy runs a prompt written after its turn ended as a new turn: a steer
+    /// of the adapter's own, not a person's, is not worth that.
+    fn steers_words(&self) -> bool {
+        !self.antigravity
+    }
+
     /// It goes out with the next `tick`, once the agent is in no turn of its own.
     fn submit(&mut self, _kit: &mut Kit, text: &str) -> Result<(), String> {
         self.held = Some(text.to_string());
@@ -770,6 +893,9 @@ impl Backend for Acp {
         }
         if v["method"] == "session/update" {
             let u = &v["params"]["update"];
+            if self.prompt.is_none() && !self.orphans.is_empty() {
+                return out;
+            }
             if self.prompt.is_none() {
                 // Only Antigravity is known to send nothing old here.
                 if self.antigravity {
@@ -791,6 +917,9 @@ impl Backend for Acp {
             return out;
         }
         let id = v["id"].as_str().unwrap_or_default().to_string();
+        if self.joined(&id, &v, &mut out) {
+            return out;
+        }
         if self.prompt.as_ref() == Some(&id) {
             let worked = self.started;
             self.reached(&mut out);
@@ -856,6 +985,9 @@ impl Backend for Acp {
             if self.prompt.is_some() {
                 self.prompt_over(self.started);
             }
+            // A steer not answered yet stays without an answer: unknown.
+            self.joining.clear();
+            self.orphans.clear();
             if self.held.take().is_some() {
                 // It never left the adapter.
                 out.push(Native::Ended(End::Unavailable));

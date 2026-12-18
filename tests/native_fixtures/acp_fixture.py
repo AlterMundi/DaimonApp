@@ -16,6 +16,8 @@ from directives import Native, aside, compose, controller, first_work, parse, so
 
 class Agent:
     QUOTA = 'Quota exceeded: your token plan limit was reached (429)'
+    # A prompt written while one runs: ends that one and joins its work (agy).
+    JOINS = False
 
     def __init__(self, state, argv):
         self.state = pathlib.Path(state)
@@ -164,7 +166,9 @@ class Agent:
                 self.update(sessionUpdate='tool_call', toolCallId='t1', title='run', status='completed')
             return self.fail(msg, self.QUOTA)
         consulted, hook = controller(self.mcp, d, text)
+        # A held turn ends by itself only where the case restarts the worker.
         hold = bool(d.get('hold'))
+        ends = time.monotonic() + 2 if d.get('steer_silent') or d.get('steer_drop') else float('inf')
         delay = float(d.get('slow') or 40) / 1000.0
         start = time.monotonic()
         self.update(sessionUpdate='agent_thought_chunk', content={'type': 'text', 'text': 'Working'})
@@ -177,7 +181,8 @@ class Agent:
         if d.get('long_tool'):
             self.update(sessionUpdate='tool_call', toolCallId='long', title='sleep', status='in_progress')
         final = gone = False
-        while hold or time.monotonic() - start < delay:
+        steered = []
+        while (hold and time.monotonic() < ends) or time.monotonic() - start < delay:
             ev = self.get(0.02)
             if ev is None:
                 continue
@@ -191,12 +196,24 @@ class Agent:
                 continue
             if ev.get('method') == 'session/cancel':
                 return self.ok(msg, {'stopReason': 'cancelled'})
+            if self.JOINS and ev.get('method') == 'session/prompt' and d.get('steer_drop'):
+                continue  # the harness loses it: no record, no answer
+            if self.JOINS and ev.get('method') == 'session/prompt':
+                # As agy 1.6.0: the running prompt ends at once with nothing of
+                # its own, and the work goes on under the new one.
+                said = ''.join(b.get('text', '') for b in ev['params'].get('prompt', []))
+                self.ok(msg, {'stopReason': 'end_turn'})
+                msg = ev
+                steered.append(said)
+                self.native.received('steer', said)
+                self.session['history'].append(['user', said])
+                continue
             self.deferred.append(ev)
         if d.get('long_tool'):
             self.update(sessionUpdate='tool_call_update', toolCallId='long', status='completed')
         soak_mark(self.state, d, 'first_text')
         soak_mark(self.state, d, 'terminal')
-        for i, part in enumerate(compose(text, d, consulted, [], hook, earlier, memory=self.native.record['history'])):
+        for i, part in enumerate(compose(text, d, consulted, steered, hook, earlier, memory=self.native.record['history'])):
             self.update(sessionUpdate='agent_message_chunk', messageId=f'm{i}', content={'type': 'text', 'text': part})
             self.session['history'].append(['agent', part])
         self.save()

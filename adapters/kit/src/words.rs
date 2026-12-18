@@ -103,7 +103,7 @@ impl<B: Backend> Driver<B> {
 
     /// A tool started that the harness let nobody refuse.
     pub(crate) fn unrefused(&mut self) {
-        let can_steer = self.caps.steer;
+        let can_steer = self.caps.steer && self.b.steers_words();
         let Some(w) = self.owed() else { return };
         match &w.steer {
             None if can_steer && w.refused == 0 => {

@@ -321,10 +321,18 @@ pub(crate) fn allowed(call: &Value, servers: &[Server]) -> bool {
     }
 }
 
-/// The first place where the agent would find MCP servers or plugins of its
-/// own. No setting turns those off (agy 1.5.32), so with an owner's list it
-/// is started only where there is none.
-pub(crate) fn own_servers(args: &Args, workspace: &Path) -> Option<PathBuf> {
+/// The MCP servers the agent would start by itself, from where it looks for
+/// them (see `docs/core-rewrite-entry.md`): their names, when each is one the
+/// owner selected for this harness (`listed`), so that the agent runs nothing
+/// else. Otherwise the place of the first one that is not, or that cannot be
+/// read as a list of servers: a plugin, a file that is not plain JSON.
+/// `agy` 1.6.0 starts the servers of `config/mcp_config.json` also with
+/// `--include-default-customizations=false`.
+pub(crate) fn own_servers(
+    args: &Args,
+    workspace: &Path,
+    listed: &dyn Fn(&str) -> bool,
+) -> Result<Vec<String>, PathBuf> {
     let mut named = args.native_args.iter();
     let mut gemini = None;
     while let Some(a) = named.next() {
@@ -349,23 +357,55 @@ pub(crate) fn own_servers(args: &Args, workspace: &Path) -> Option<PathBuf> {
             .ancestors()
             .flat_map(|d| [d.join(".agents"), d.join("_agents")]),
     );
-    roots
-        .flat_map(|r| ["mcp_config.json", "plugins", "plugins.json"].map(|n| r.join(n)))
-        .find(|path| {
-            if path.is_dir() {
-                return std::fs::read_dir(path).map_or(true, |mut d| d.next().is_some());
+    let mut found_names = Vec::new();
+    for path in
+        roots.flat_map(|r| ["mcp_config.json", "plugins", "plugins.json"].map(|n| r.join(n)))
+    {
+        if path.is_dir() {
+            if std::fs::read_dir(&path).map_or(true, |mut d| d.next().is_some()) {
+                return Err(path);
             }
-            let Ok(text) = std::fs::read(path) else {
-                return path.exists();
-            };
-            // An empty list of servers starts nothing; anything else counts.
-            serde_json::from_slice::<Value>(&text).map_or(true, |v| {
-                v.as_object().is_none_or(|o| {
-                    o.values()
-                        .any(|v| v.as_object().is_none_or(|servers| !servers.is_empty()))
-                })
-            })
-        })
+            continue;
+        }
+        let Ok(text) = std::fs::read(&path) else {
+            if path.exists() {
+                return Err(path);
+            }
+            continue;
+        };
+        let servers = path
+            .ends_with("mcp_config.json")
+            .then(|| serde_json::from_slice::<Value>(&text).ok())
+            .flatten()
+            .and_then(|v| config_servers(&v));
+        match servers {
+            Some(found) if found.iter().all(|n| listed(n)) => found_names.extend(found),
+            _ => return Err(path),
+        }
+    }
+    found_names.sort();
+    found_names.dedup();
+    Ok(found_names)
+}
+
+/// The servers a `mcp_config.json` starts: those of `mcpServers` that are not
+/// `disabled`. None when it says anything else that may start one.
+fn config_servers(config: &Value) -> Option<Vec<String>> {
+    let mut names = Vec::new();
+    for (key, value) in config.as_object()? {
+        match (key.as_str(), value.as_object()) {
+            ("mcpServers", Some(servers)) => names.extend(
+                servers
+                    .iter()
+                    .filter(|(_, s)| s["disabled"] != true)
+                    .map(|(name, _)| name.clone()),
+            ),
+            // An empty list of anything starts nothing.
+            (_, Some(other)) if other.is_empty() => {}
+            _ => return None,
+        }
+    }
+    Some(names)
 }
 
 /// The images of a prompt as content blocks, read from the adapter's

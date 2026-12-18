@@ -62,7 +62,10 @@ The path is in `DIR/attachments`, in the text of the message, as in the old engi
 there a picture has a copy with its ending, by which Claude's tools know it, made
 anew from the checked file for each message.
 With Claude and Codex such a message is also steered into a running turn, with
-its picture. With the others it waits for the next turn.
+its picture. With the others it waits for the next turn. Antigravity steers a
+message of text only: as `agy` does with what a person writes while it works,
+the adapter writes it as a new prompt, which takes over the running one (ADR
+0009, point 5).
 
 Only a voice message is written down, as in the old engine and by the same command.
 `audio` messages and sound sent as documents are files like another, whatever
@@ -303,11 +306,16 @@ Codex refuses every tool that declares no annotations (#1633).
 of the workspace, and 1.5.32 names no switch for them either. So with a list,
 even an empty one, the adapter passes `--include-default-customizations=false`
 and starts or moves the session only where it finds no `mcp_config.json` with a
-server, no `plugins/` with anything in it and no `plugins.json`: in `config/` of
+server the list does not name, no `plugins/` with anything in it and no
+`plugins.json`: in `config/` of
 the user's directory (`--gemini-dir`, `ANTIGRAVITY_GEMINI_DIR` or
 `HOME/.gemini`), and in `.agents/` and `_agents/` of the workspace and every
 directory above it. Otherwise the session does not open, and the reason names
-the place. The look is taken at each start, not while the agent runs. Where
+the place. `agy` 1.6.0 still starts the servers of those files with the
+switch above, so a server the list names (`daimon_drive` in the owner's
+`HOME`, for example) is left to it: it is not given again in the session, and
+its tools are granted like the others. The look is taken at each start, not
+while the agent runs. Where
 `agy` asks for permission, only the tools of the list are granted, whether
 called as `mcp_SERVER_TOOL` or through `call_mcp_tool`.
 The options of this profile: `model` and `effort` (selected in every native

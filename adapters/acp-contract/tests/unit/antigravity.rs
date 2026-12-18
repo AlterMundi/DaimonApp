@@ -319,6 +319,7 @@ fn servers_of_the_agents_own_are_found_where_it_looks_for_them() {
     let home = dir.path().join("home");
     let workspace = dir.path().join("repo/sub");
     let plain = args(&[], &[("HOME", &home)], &["acp"]);
+    let none = |_: &str| false;
     let put = |path: &str, text: &str| {
         let path = dir.path().join(path);
         std::fs::create_dir_all(path.parent().expect("parent")).expect("dir");
@@ -329,11 +330,11 @@ fn servers_of_the_agents_own_are_found_where_it_looks_for_them() {
     std::fs::create_dir_all(home.join(".gemini/config/plugins")).expect("dir");
     put(
         "home/.gemini/config/mcp_config.json",
-        r#"{"mcpServers":{}}"#,
+        r#"{"mcpServers":{"off":{"disabled":true}}}"#,
     );
     assert_eq!(
-        own_servers(&plain, &workspace),
-        None,
+        own_servers(&plain, &workspace, &none),
+        Ok(Vec::new()),
         "empty places start nothing"
     );
 
@@ -342,12 +343,16 @@ fn servers_of_the_agents_own_are_found_where_it_looks_for_them() {
             "home/.gemini/config/mcp_config.json",
             r#"{"mcpServers":{"a":{}}}"#,
         ),
+        (
+            "home/.gemini/config/mcp_config.json",
+            r#"{"other":{"a":{}}}"#,
+        ),
         ("home/.gemini/config/plugins/p/plugin.json", "{}"),
         ("repo/.agents/mcp_config.json", "// not plain JSON"),
         ("repo/sub/_agents/plugins/p/plugin.json", "{}"),
     ] {
         let made = put(path, text);
-        let found = own_servers(&plain, &workspace).expect(path);
+        let found = own_servers(&plain, &workspace, &none).expect_err(path);
         assert!(made.starts_with(&found), "{path}: {}", found.display());
         std::fs::remove_file(&made).expect("file");
         if path.ends_with("plugin.json") {
@@ -355,10 +360,27 @@ fn servers_of_the_agents_own_are_found_where_it_looks_for_them() {
         }
     }
 
+    // Servers the owner selected for it may be its own (#1753: daimon_drive in HOME).
     put(
         "home/.gemini/config/mcp_config.json",
-        r#"{"mcpServers":{"a":{}}}"#,
+        r#"{"mcpServers":{"daimon_drive":{"command":"python3"},"off":{"disabled":true}}}"#,
     );
+    put(
+        "repo/.agents/mcp_config.json",
+        r#"{"mcpServers":{"daimon_drive":{}}}"#,
+    );
+    let drive = |name: &str| name == "daimon_drive";
+    assert_eq!(
+        own_servers(&plain, &workspace, &drive),
+        Ok(vec!["daimon_drive".to_string()])
+    );
+    let made = put(
+        "repo/.agents/mcp_config.json",
+        r#"{"mcpServers":{"daimon_drive":{},"mine":{}}}"#,
+    );
+    assert_eq!(own_servers(&plain, &workspace, &drive), Err(made.clone()));
+    std::fs::remove_file(&made).expect("file");
+
     let empty = dir.path().join("empty");
     let isolated = ["acp", "--gemini-dir", &empty.display().to_string()].map(str::to_string);
     let isolated = args(
@@ -366,7 +388,7 @@ fn servers_of_the_agents_own_are_found_where_it_looks_for_them() {
         &[("HOME", &home)],
         &isolated.each_ref().map(String::as_str),
     );
-    assert_eq!(own_servers(&isolated, &workspace), None);
+    assert_eq!(own_servers(&isolated, &workspace, &none), Ok(Vec::new()));
 }
 
 #[test]

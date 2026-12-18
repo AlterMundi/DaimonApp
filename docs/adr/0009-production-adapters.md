@@ -80,8 +80,16 @@ cannot act out.
    the MCP helper in the thread configuration.
 5. **One ACP adapter for the family**: the profile names the agent, the
    command is configuration. ACP has no instruction channel, so the standing
-   identity leads the first prompt of each native session. None
-   steers. (Qwen Code and MiniMax Code are dropped from the
+   identity leads the first prompt of each native session. Only Antigravity
+   steers, the way agy takes a person's words itself (seen with 1.6.0): a new
+   `session/prompt` written while one runs ends that one at once, with
+   nothing of its own, and the work goes on under the new prompt, whose end
+   is the turn's. That empty end is the steer's answer. A superseded prompt
+   that ends otherwise (an error, or with text after the steer was written)
+   ends the turn: the steer stays unknown and its prompt is cancelled. Text
+   steers only; a picture waits for the next turn. The kit's own steer for
+   words before work (#1687) is not written to agy: a prompt that comes after
+   its turn ended is a turn of its own, which would run unasked. (Qwen Code and MiniMax Code are dropped from the
    rewrite: #1721.) Antigravity (#1629) takes the identity at system rank
    (`_meta.antigravity.systemPrompt.append`), the model and the effort by
    `session/set_config_option` and images, and it also wakes by itself between
@@ -141,7 +149,9 @@ cannot act out.
 8. **One list of extra MCP servers** (#1630): the owner's, read by the kit with
    its custody checks; an adapter only writes it in its harness's format. A
    profile whose harness may also start servers of its own refuses the list
-   (Antigravity and Muse: refuse to start where they would find any; Muse is
+   (Antigravity and Muse: refuse to start where they would find any, but
+   Antigravity accepts its own servers that the list names, and does not give
+   those again in the session; Muse is
    also asked what it runs; Claude has a switch that leaves
    its own out)
    ([core-rewrite-entry](../core-rewrite-entry.md)).

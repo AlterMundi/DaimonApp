@@ -284,6 +284,12 @@ pub trait Backend {
     fn steer(&mut self, _kit: &mut Kit, _attempt: &AttemptId, _text: &str) -> Result<(), String> {
         Err("no steer".into())
     }
+    /// Whether the steer that asks for words before work (#1687) may be
+    /// written. Not where a steer could outlive a turn that ended meanwhile
+    /// and run as a prompt of its own.
+    fn steers_words(&self) -> bool {
+        true
+    }
     /// True when the harness reports each turn's result after its stop
     /// hook: the turn then ends there, unless the hook must decide a goal's
     /// continuation first.
