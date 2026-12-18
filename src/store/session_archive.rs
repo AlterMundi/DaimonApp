@@ -239,7 +239,18 @@ impl Store {
                             "SELECT busy!=0
                                 OR EXISTS(SELECT 1 FROM turns t WHERE t.session_id=s.id AND t.status IN ('queued','running'))
                                 OR EXISTS(SELECT 1 FROM interaction_instructions i WHERE i.session_id=s.id
-                                    AND i.phase IN ('queued','submitting','steering','uncertain','retained_unsent'))
+                                    AND i.phase IN ('queued','submitting','steering','uncertain','retained_unsent')
+                                    AND NOT (i.phase='retained_unsent' AND EXISTS (
+                                        SELECT 1 FROM late_original_packets p
+                                        JOIN json_each(p.originals) member ON member.value=i.id
+                                        JOIN interaction_instructions carrier ON carrier.id=p.instruction
+                                            AND carrier.session_id=i.session_id
+                                        WHERE p.session_id=i.session_id
+                                            AND p.instruction=json_extract(i.doc,'$.late_context.instruction')
+                                            AND json_extract(carrier.doc,'$.native_thread') IS NOT NULL
+                                            AND (carrier.phase='accepted'
+                                                OR json_extract(carrier.doc,'$.native_input_accepted')=1)
+                                    )))
                              FROM sessions s WHERE s.id=?1",
                             [session],
                             |row| row.get::<_, bool>(0),
@@ -414,6 +425,63 @@ mod tests {
                 r.get(0)
             })
             .unwrap()
+    }
+
+    #[test]
+    fn archive_requires_native_acceptance_for_a_retained_originals_late_packet() -> Result<()> {
+        let file = tempfile::NamedTempFile::new()?;
+        let defaults = super::super::tests::defaults();
+        let store = Store::open(file.path(), &[100], &defaults)?;
+        let topic = SessionKey::new(FORUM, Some(7));
+        let session = store.ensure_session(topic, 100, &defaults)?;
+        {
+            let conn = store.conn.lock().unwrap();
+            for (id, sequence, phase, doc) in [
+                (
+                    "original",
+                    1,
+                    "retained_unsent",
+                    json!({"late_context":{"instruction":"carrier"}}),
+                ),
+                ("carrier", 2, "uncertain", json!({"native_thread":"native"})),
+            ] {
+                conn.execute(
+                    "INSERT INTO interaction_sources(id,human_id,channel,event_id,origin_chat,origin_thread,doc,created_at)
+                     VALUES(?1,100,'conversation',?1,?2,7,'{}','2026-12-18')",
+                    params![id, FORUM],
+                )?;
+                conn.execute(
+                    "INSERT INTO interaction_instructions(id,input_id,session_id,sequence,phase,doc,instance_id)
+                     VALUES(?1,?1,?2,?3,?4,?5,'fixture')",
+                    params![id, session.id, sequence, phase, doc.to_string()],
+                )?;
+            }
+            conn.execute(
+                "INSERT INTO late_original_packets(id,human_id,session_id,instruction,originals,mode,created_at)
+                 VALUES('packet',100,?1,'carrier',json_array('original'),'automatic','2026-12-18')",
+                [session.id],
+            )?;
+        }
+        let archive = |id: &str| {
+            store.session_archive_apply(
+                &scope(),
+                ArchiveAction::Archive,
+                id,
+                Some("fixture"),
+                FORUM,
+                &[7],
+            )
+        };
+        assert_eq!(
+            archive("uncertain")?["receipts"][0]["detail"],
+            "unsettled_work"
+        );
+        store.conn.lock().unwrap().execute(
+            "UPDATE interaction_instructions SET phase='accepted' WHERE id='carrier'",
+            [],
+        )?;
+        assert_eq!(archive("accepted")?["receipts"][0]["outcome"], "archived");
+        Ok(())
     }
 
     #[test]
