@@ -41,6 +41,23 @@ pub struct Obligation {
     pub epoch: String,
 }
 
+/// A consultation a conversation of the new engine asks the old one
+/// (#1728), keyed by its requester and consultation: `pending` until the
+/// old engine takes it (its obligation) or refuses it, or the requester
+/// withdraws it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Request {
+    /// The asking conversation.
+    pub requester: ConversationKey,
+    /// The asking core's consultation.
+    pub consultation: String,
+    /// What is asked: `selector`, `text`, `parent` and `private`.
+    pub body: Value,
+    /// Why the old engine refused it.
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
 /// One event of an obligation (the versioned envelope both engines read).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ObligationEvent {
@@ -227,11 +244,36 @@ impl FlagStore {
         if known.as_ref().is_some_and(|k| *k != mine) {
             return Err(FlagError::ObligationConflict(o.id.clone()));
         }
+        // The request of a consultation (#1728) its requester withdrew first
+        // is withdrawn as it is taken: the ledger orders the two.
+        let asked = o.author["consultation"].as_str();
+        let withdrawn = match asked {
+            Some(c) => tx
+                .query_row(
+                    "SELECT state = 'withdrawn' FROM requests WHERE requester = ?1 AND consultation = ?2",
+                    params![o.requester.as_str(), c],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .unwrap_or(false),
+            None => false,
+        };
         if known.is_none() {
             tx.execute(
-                "INSERT INTO obligations(id, requester, executor, instruction, author, state, created_at, epoch)
-                 VALUES(?1, ?2, ?3, ?4, ?5, 'open', ?6, ?7)",
-                params![o.id, o.requester.as_str(), o.executor.as_str(), o.instruction, o.author.to_string(), i(now), o.epoch],
+                "INSERT INTO obligations(id, requester, executor, instruction, author, state, created_at, epoch, withdrawn_at)
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                params![o.id, o.requester.as_str(), o.executor.as_str(), o.instruction, o.author.to_string(),
+                    if withdrawn { "withdrawn" } else { "open" }, i(now), o.epoch, withdrawn.then(|| i(now))],
+            )?;
+            if withdrawn {
+                log_step(&tx, &o.id, None, "withdrawn", now)?;
+            }
+        }
+        if let Some(c) = asked {
+            tx.execute(
+                "UPDATE requests SET state = 'taken', obligation = ?3
+                 WHERE requester = ?1 AND consultation = ?2 AND state = 'pending'",
+                params![o.requester.as_str(), c, o.id],
             )?;
         }
         tx.commit()?;
@@ -412,16 +454,49 @@ impl FlagStore {
         Ok(self.obligations_where("id = ?1", id)?.pop())
     }
 
-    /// The obligation the other engine admitted for a consultation of this
-    /// requester (#1728): the record that it was asked.
-    pub fn consultation_obligation(
-        &self,
-        requester: &ConversationKey,
-        consultation: &str,
-    ) -> Result<Option<Obligation>, FlagError> {
-        let found =
-            self.obligations_where("json_extract(author, '$.consultation') = ?1", consultation)?;
-        Ok(found.into_iter().find(|o| &o.requester == requester))
+    /// Records a consultation the new engine asks the old one (#1728),
+    /// pending, once; written in the step that opens it.
+    pub fn request(&mut self, r: &Request, now: u64) -> Result<(), FlagError> {
+        self.conn.execute(
+            "INSERT OR IGNORE INTO requests(requester, consultation, body, state, at)
+             VALUES(?1, ?2, ?3, 'pending', ?4)",
+            params![
+                r.requester.as_str(),
+                r.consultation,
+                r.body.to_string(),
+                i(now)
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// The requests in one state, oldest first.
+    pub fn requests_in(&self, state: &str) -> Result<Vec<Request>, FlagError> {
+        let mut q = self.conn.prepare(
+            "SELECT json_object('requester', requester, 'consultation', consultation,
+                'body', json(body), 'reason', reason)
+             FROM requests WHERE state = ?1 ORDER BY at, rowid",
+        )?;
+        let rows = q.query_map(params![state], |r| r.get::<_, String>(0))?;
+        rows.map(|s| Ok(serde_json::from_str(&s?)?)).collect()
+    }
+
+    /// Moves a request from one state to another (`pending` to `refused`
+    /// by the old engine, with why; `refused` to `closed` once its
+    /// requester read it). False when it was not in `from`.
+    pub fn settle_request(
+        &mut self,
+        r: &Request,
+        from: &str,
+        to: &str,
+        reason: Option<&str>,
+    ) -> Result<bool, FlagError> {
+        let n = self.conn.execute(
+            "UPDATE requests SET state = ?4, reason = coalesce(?5, reason)
+             WHERE requester = ?1 AND consultation = ?2 AND state = ?3",
+            params![r.requester.as_str(), r.consultation, from, to, reason],
+        )?;
+        Ok(n == 1)
     }
 
     fn obligations_where(&self, condition: &str, arg: &str) -> Result<Vec<Obligation>, FlagError> {
@@ -480,6 +555,12 @@ pub(crate) fn withdraw_in(
     )?;
     let rows = q.query_map(params![requester, only, i(now)], |r| r.get(0))?;
     let ids = rows.collect::<Result<Vec<String>, _>>()?;
+    // Requests not taken yet are withdrawn with them (#1728).
+    tx.execute(
+        "UPDATE requests SET state = 'withdrawn'
+         WHERE requester = ?1 AND state IN ('pending', 'taken') AND (?2 IS NULL OR obligation = ?2)",
+        params![requester, only],
+    )?;
     for id in &ids {
         log_step(tx, id, None, "withdrawn", now)?;
         tx.execute(

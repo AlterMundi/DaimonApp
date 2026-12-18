@@ -23,7 +23,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use daimon_engine_flag::{
-    ConversationKey, Engine, EventKind, FlagError, FlagStore, Obligation, WriterEvidence,
+    ConversationKey, Engine, EventKind, FlagError, FlagStore, Obligation, Request, WriterEvidence,
 };
 use proptest::prelude::*;
 use serde_json::json;
@@ -382,4 +382,65 @@ fn a_withdrawal_intent_closes_admission_until_both_sides_agree() {
             .iter()
             .all(|w| w.id != again.id)
     );
+}
+
+/// #1728: a consultation the new engine asks is a request keyed by its
+/// requester and consultation. A Stop withdraws it whether or not the old
+/// engine took it yet: an obligation registered for it after the Stop is
+/// withdrawn from the start, one registered before is withdrawn with it.
+/// A refusal stays until the requester closes it.
+#[test]
+fn a_request_of_the_new_engine_is_ordered_against_its_stop() {
+    let asked = |c: &str| Request {
+        requester: alpha(),
+        consultation: c.into(),
+        body: json!({"selector": "Beta", "text": "?", "parent": "tg:1", "private": true}),
+        reason: None,
+    };
+    let taken = |c: &str| Obligation {
+        id: format!("req-{c}"),
+        author: json!({"kind": "session_request", "consultation": c}),
+        ..obligation()
+    };
+    let state = |s: &FlagStore, id: &str| s.obligation(id).unwrap().unwrap().state;
+    let pending = |s: &FlagStore| -> Vec<String> {
+        let all = s.requests_in("pending").unwrap();
+        all.into_iter().map(|r| r.consultation).collect()
+    };
+    let mut s = FlagStore::memory().unwrap();
+    for c in ["c1", "c2", "c3"] {
+        s.request(&asked(c), 1).unwrap();
+        s.request(&asked(c), 2).unwrap();
+    }
+    assert_eq!(pending(&s), ["c1", "c2", "c3"]);
+    s.register_obligation(&taken("c1"), 3).unwrap();
+    assert_eq!(state(&s, "req-c1"), "open");
+    assert!(
+        s.settle_request(&asked("c3"), "pending", "refused", Some("no such topic"))
+            .unwrap()
+    );
+    assert_eq!(pending(&s), ["c2"]);
+    // The Stop: the taken one and the one not taken yet.
+    s.withdraw(&alpha(), None, 4).unwrap();
+    assert!(pending(&s).is_empty());
+    assert_eq!(state(&s, "req-c1"), "withdrawn");
+    s.register_obligation(&taken("c2"), 5).unwrap();
+    assert_eq!(state(&s, "req-c2"), "withdrawn", "taken after the Stop");
+    let refused = s.requests_in("refused").unwrap();
+    assert_eq!(refused[0].reason.as_deref(), Some("no such topic"));
+    assert!(
+        s.settle_request(&asked("c3"), "refused", "closed", None)
+            .unwrap()
+    );
+    assert!(
+        !s.settle_request(&asked("c3"), "refused", "closed", None)
+            .unwrap()
+    );
+    // Another requester's request is its own.
+    let other = Request {
+        requester: ConversationKey::topic(100, 9),
+        ..asked("c2")
+    };
+    s.request(&other, 6).unwrap();
+    assert_eq!(pending(&s), ["c2"]);
 }

@@ -1,19 +1,22 @@
 #!/usr/bin/env python3
 """The reverse door (#1728), end to end with the real old engine: a topic of
-the new core asks another session by its ordinary selector. Its entry hands
-each open consultation for a conversation it does not serve to the old
-Gateway's own session_request (`gateway` in the entry's configuration); the
-answer returns through the obligation ledger as the consultation's return.
+the new core asks another session by its ordinary selector. With
+`ask_outside` in the entry's configuration, each consultation for a
+conversation the core does not serve is a request in the shared ledger,
+written in the core step that opens it; the old Gateway takes it on its
+pass through its own session_request, and the answer returns through the
+obligation ledger as the consultation's return. A Stop withdraws the
+request in the ledger, taken or not.
 
 The fixture is j_rewrite_entry's: Alpha (topic 7) on the old engine, #Rewrite
 (topic 8) served by daimon-entry with the reference adapter, with its door.
 
-R1. #Rewrite asks Alpha, a topic of the old engine's own native threads: one request there, one obligation in
-   the ledger naming the consultation, one answer, read once by #Rewrite as
-   the consultation's return.
-R2. The Gateway does not answer: #Rewrite is told once that its request is not
-   confirmed, also across a restart of the entry, and the request goes by
-   itself once the Gateway is back: one request there, one answer.
+R1. #Rewrite asks Alpha, a topic of the old engine's own native threads: one
+   request there, one obligation in the ledger naming the consultation, one
+   answer, read once by #Rewrite as the consultation's return.
+R2. The Gateway cannot admit it (its store refuses the write): the request
+   waits in the ledger, also across a restart of the entry, and goes by
+   itself once the store is back: one request there, one answer.
 R3. #Rewrite is down when the answer is ready: it reads it once when back.
 R4. A Stop while the answer is pending withdraws the request: the answer is
    kept in the ledger and never read, also after /resume.
@@ -23,9 +26,18 @@ R6. Alpha served by a portable session: one request, one answer.
 R7. Alpha moves to the new core too, with its own entry, and asks #Rewrite:
    through #Rewrite's door, the request is Alpha's (never the human's) on the
    human original, and its answer returns to Alpha's consultation once.
-L1-L3. Late: the notice never ends the request (restarts on both sides of
-   it), a Stop before it sends nothing, a Stop after it keeps the answer
-   unread.
+L1. Late: the request is held across the deadline (restarts on both sides
+   of the notice); it goes once the Gateway admits again, and the answer is
+   read as a session result.
+S1. A request held before the Gateway admits it, then a Stop, the deadline
+   and the release: the stopped work never starts, also after /resume; a
+   fresh request after /resume is answered (review r2, first reproduction).
+S2. The ledger refuses the obligation after the Gateway admitted it, then a
+   Stop, the deadline, the stalled-queue recovery and the ledger back: the
+   stopped work never starts; a fresh request after /resume is answered
+   (review r2, second reproduction).
+L3. A Stop after the notice: the answer of the running helper is kept and
+   never read, across /resume and a restart; a fresh request is answered.
 Every consultation of the reference adapter is private: no bot of either
 engine posts its question (R1, R2, R7).
 
@@ -40,13 +52,13 @@ import time
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import j_rewrite_entry as base  # noqa: E402
-from j_rewrite_entry import cli, report, wait  # noqa: E402
+from j_rewrite_entry import cli, old_turns, report, wait  # noqa: E402
 
 
 def gateway_on(x, deadline=None):
-    """The entry asks through the old Gateway's owner socket."""
+    """The entry asks through the old Gateway."""
     x.kill()
-    x.config['gateway'] = str(x.j.socket)
+    x.config['ask_outside'] = True
     if deadline:
         x.config['core']['consultation_deadline_ms'] = deadline
     (x.root / 'entry.json').write_text(json.dumps(x.config))
@@ -63,6 +75,58 @@ def obligations(x, cid, requester=None):
         return db.execute("SELECT id, state FROM obligations"
                           " WHERE json_extract(author, '$.consultation') = ? AND requester = ?",
                           (cid, requester or x.rewrite)).fetchall()
+
+
+def requests(x, cid):
+    """The state of the ledger's request for a consultation."""
+    with sqlite3.connect(x.store) as db:
+        return [s for (s,) in db.execute('SELECT state FROM requests WHERE consultation = ? AND requester = ?',
+                                         (cid, x.rewrite))]
+
+
+def trigger(path, name, sql=None):
+    """A fault in a store: the trigger `sql`, or none."""
+    with sqlite3.connect(path, timeout=20) as db:
+        db.execute(f'DROP TRIGGER IF EXISTS {name}')
+        if sql:
+            db.execute(f"CREATE TRIGGER {name} {sql} BEGIN SELECT RAISE(ABORT, 'held for the test'); END")
+
+
+def held(x, on):
+    """The Gateway cannot admit a request: its store refuses the write."""
+    trigger(x.j.root / 'state.sqlite', 'held', on and 'BEFORE INSERT ON interaction_session_requests')
+
+
+def old_requests(x, cid):
+    with sqlite3.connect(x.j.root / 'state.sqlite', timeout=20) as db:
+        return db.execute("SELECT phase, json_extract(doc, '$.target_instruction') FROM interaction_session_requests"
+                          ' WHERE doc LIKE ?', (f'%"{cid}"%',)).fetchall()
+
+
+def stopped(x, on):
+    x.say('/stop' if on else '/resume')
+    wait('#Rewrite stopped' if on else '#Rewrite resumed', lambda: on == any(
+        v['stopped'] for v in x.observe()['conversations'] if v['id'] == x.rewrite))
+
+
+def expired(x, marker):
+    return wait('the consultation expired', lambda: [
+        c for c in consultations(x, marker) if 'expired' in json.dumps(c['state'])], 30)
+
+
+def notice(x, marker):
+    """What the asker was told when its consultation ended unanswered."""
+    [c] = expired(x, marker)
+    return [o['text'] for o in x.originals(lambda o: o['id'] == c['state']['original'])]
+
+
+def answered_after_resume(x):
+    """The positive control: a fresh request is answered and read."""
+    m = f'reverse-fresh-{time.time_ns()}'
+    c = ask(x, m)
+    alpha_answers(x, c['id'], m, f'Alpha answers {m}')
+    wait('#Rewrite read the fresh answer', lambda: x.harness_read(f'Alpha answers {m}'), 60)
+    return x.harness_read(f'Alpha answers {m}')
 
 
 def ask(x, marker, to='Alpha'):
@@ -90,10 +154,6 @@ def alpha_answers(x, cid, marker, text, meanwhile=lambda: None):
 
 def returned(x, marker):
     return [c for c in consultations(x, marker) if 'returned' in json.dumps(c['state'])]
-
-
-def told(x, cid, what='not confirmed'):
-    return x.originals(lambda o: what in o['text'] and cid in o['text'])
 
 
 def shown(x, marker):
@@ -150,28 +210,25 @@ def native(x):
 
 
 def gateway_down(x):
-    """R2: the Gateway's socket answers nobody, then again."""
-    aside = x.j.socket.with_name('control.aside')
-    os.rename(x.j.socket, aside)
-    m = f'reverse-unconfirmed-{time.time_ns()}'
+    """R2: the Gateway's store refuses the admission, then takes it."""
+    held(x, True)
+    m = f'reverse-held-{time.time_ns()}'
     c = ask(x, m)
-    wait('#Rewrite is told', lambda: told(x, c['id']), 30)
-    time.sleep(5)  # passes, each of which finds it unconfirmed
-    once = len(told(x, c['id']))
+    time.sleep(3)  # passes, each of which finds it held
+    waiting = requests(x, c['id'])
     x.kill()
     x.start()
-    time.sleep(5)
-    after_restart = len(told(x, c['id']))
-    os.rename(aside, x.j.socket)
+    time.sleep(2)
+    held(x, False)
     alpha_answers(x, c['id'], m, f'Alpha answers {m}')
     wait('#Rewrite read the answer', lambda: x.harness_read(f'Alpha answers {m}'), 60)
     time.sleep(2)
-    counts = {'told': once, 'told_after_restart': after_restart, 'requests_in_alpha': x.old_read(m),
+    counts = {'while_held': waiting, 'requests_in_alpha': x.old_read(m), 'request': requests(x, c['id']),
               'obligations': len(obligations(x, c['id'])), 'read': x.harness_read(f'Alpha answers {m}'),
               'private_question_posted': len(shown(x, m))}
-    assert counts == {'told': 1, 'told_after_restart': 1, 'requests_in_alpha': 1, 'obligations': 1, 'read': 1,
-                      'private_question_posted': 0}, counts
-    report('R2 the Gateway does not answer: told once, sent by itself after', counts)
+    assert counts == {'while_held': ['pending'], 'requests_in_alpha': 1, 'request': ['taken'], 'obligations': 1,
+                      'read': 1, 'private_question_posted': 0}, counts
+    report('R2 the Gateway cannot admit it: it waits in the ledger, and goes by itself after', counts)
 
 
 def refused(x):
@@ -184,8 +241,8 @@ def refused(x):
         wait('#Rewrite read the refusal', lambda: x.harness_read(f'The Gateway refused the request to {to}'), 40)
         time.sleep(3)
         counts[to] = {'returned': len(returned(x, m)), 'obligations': len(obligations(x, c['id'])),
-                      'told_unconfirmed': len(told(x, c['id']))}
-    once = {'returned': 1, 'obligations': 0, 'told_unconfirmed': 0}
+                      'request': requests(x, c['id'])}
+    once = {'returned': 1, 'obligations': 0, 'request': ['closed']}
     assert counts == {'Nobody': once, 'Beta': once}, counts
     report('R5 the Gateway refuses (no such topic, itself): the refusal is the return', counts)
 
@@ -255,75 +312,97 @@ def moved(x):
 
 
 def late(x):
-    """L1-L3, with a deadline of eight seconds: the notice that the answer is
-    late never ends the request; restarts on both sides of it change
-    nothing; a Stop before it sends nothing more, a Stop after it keeps the
-    answer unread."""
-    aside = x.j.socket.with_name('control.aside')
-
-    def notices(cid):
-        return len(told(x, cid, 'still asked'))
-
-    def stopped(on):
-        x.say('/stop' if on else '/resume')
-        wait('#Rewrite stopped' if on else '#Rewrite resumed', lambda: on == any(
-            v['stopped'] for v in x.observe()['conversations'] if v['id'] == x.rewrite))
-
-    # L1. The Gateway is down across the deadline; the entry restarts before
-    # and after the notice.
-    os.rename(x.j.socket, aside)
+    """L1, S1, S2, L3, with a deadline of eight seconds."""
+    # L1. Held across the deadline; the entry restarts before and after the
+    # notice.
+    held(x, True)
     m = f'reverse-late-{time.time_ns()}'
     c = ask(x, m)
-    wait('#Rewrite is told it is unconfirmed', lambda: told(x, c['id']), 30)
     x.kill()
     x.start()
-    wait('#Rewrite is told it is late', lambda: notices(c['id']), 30)
+    expired(x, m)
     x.kill()
     x.start()
     time.sleep(3)
-    os.rename(aside, x.j.socket)
+    held(x, False)
     alpha_answers(x, c['id'], m, f'Alpha answers {m}')
     wait('#Rewrite read the late answer', lambda: x.harness_read(f'Alpha answers {m}'), 60)
     time.sleep(2)
-    counts = {'late_notices': notices(c['id']), 'unconfirmed_notices': len(told(x, c['id'])),
-              'requests_in_alpha': x.old_read(m), 'returned': len(returned(x, m)),
-              'read': x.harness_read(f'Alpha answers {m}')}
-    assert counts == {'late_notices': 1, 'unconfirmed_notices': 1, 'requests_in_alpha': 1, 'returned': 1,
-                      'read': 1}, counts
-    report('L1 late, restarts before and after the notice: sent once the Gateway is back, read once', counts)
+    counts = {'still_asked': ['still asked' in t for t in notice(x, m)],
+              'requests_in_alpha': x.old_read(m), 'read': x.harness_read(f'Alpha answers {m}'),
+              'returned': len(returned(x, m))}
+    assert counts == {'still_asked': [True], 'requests_in_alpha': 1, 'read': 1, 'returned': 0}, counts
+    report('L1 late, restarts before and after the notice: sent once admitted, read once', counts)
 
-    # L2. A Stop before the notice: nothing more is sent, nothing is late.
-    os.rename(x.j.socket, aside)
-    m = f'reverse-late-stop-{time.time_ns()}'
+    # S1. Held before admission, then a Stop, the deadline and the release.
+    held(x, True)
+    m = f'reverse-stop-held-{time.time_ns()}'
     c = ask(x, m)
-    wait('#Rewrite is told it is unconfirmed', lambda: told(x, c['id']), 30)
-    stopped(True)
-    time.sleep(10)
-    os.rename(aside, x.j.socket)
-    time.sleep(4)
-    counts = {'late_notices': notices(c['id']), 'requests_in_alpha': x.old_read(m),
-              'obligations': len(obligations(x, c['id'])),
-              'ended': [c2['state']['state'] for c2 in consultations(x, m)]}
-    assert counts == {'late_notices': 0, 'requests_in_alpha': 0, 'obligations': 0, 'ended': ['expired']}, counts
-    stopped(False)
-    report('L2 a Stop before the notice: nothing is sent', counts)
+    time.sleep(1)
+    stopped(x, True)
+    wait('the request is withdrawn', lambda: requests(x, c['id']) == ['withdrawn'])
+    expired(x, m)
+    held(x, False)
+    time.sleep(5)
+    stopped(x, False)
+    time.sleep(3)
+    counts = {'requests_in_alpha': x.old_read(m), 'old_requests': len(old_requests(x, c['id'])),
+              'obligations': len(obligations(x, c['id'])), 'request': requests(x, c['id']),
+              'stop_notice': ['before the Stop' in t for t in notice(x, m)]}
+    assert counts == {'requests_in_alpha': 0, 'old_requests': 0, 'obligations': 0, 'request': ['withdrawn'],
+                      'stop_notice': [True]}, counts
+    counts['fresh_read'] = answered_after_resume(x)
+    assert counts['fresh_read'] == 1, counts
+    report('S1 a held request, then a Stop: the stopped work never starts; a fresh one is answered', counts)
 
-    # L3. A Stop after the notice: the answer is kept, never read.
+    # S2. The ledger refuses the obligation after the Gateway admitted it.
+    trigger(x.store, 'refused', "BEFORE INSERT ON obligations WHEN json_extract(NEW.author, '$.consultation') IS NOT NULL")
+    m = f'reverse-stop-admitted-{time.time_ns()}'
+    c = ask(x, m)
+    [(phase, instruction)] = wait('the Gateway admitted it', lambda: old_requests(x, c['id']), 30)
+    stopped(x, True)
+    wait('the request is withdrawn', lambda: requests(x, c['id']) == ['withdrawn'])
+    expired(x, m)
+    # The source is three minutes old: the stalled-queue recovery takes it.
+    with sqlite3.connect(x.j.root / 'state.sqlite', timeout=20) as db:
+        db.execute("UPDATE interaction_sources SET created_at = datetime('now', '-3 minutes')"
+                   ' WHERE id = (SELECT input_id FROM interaction_instructions WHERE id = ?)', (instruction,))
+    seen = f'stalled_queue_seen:{instruction}'
+    wait('the recovery tried it', lambda: old_turns(x, 'SELECT 1 FROM bot_state WHERE key = ?', (seen,)), 90)
+    trigger(x.store, 'refused')
+    wait('the ledger took it withdrawn', lambda: [s for _, s in obligations(x, c['id'])] == ['withdrawn'], 30)
+    time.sleep(5)
+    stopped(x, False)
+    time.sleep(3)
+    counts = {'admitted_as': phase, 'requests_in_alpha': x.old_read(m),
+              'obligations': [s for _, s in obligations(x, c['id'])],
+              'old_request': [p for p, _ in old_requests(x, c['id'])]}
+    assert counts == {'admitted_as': 'requested', 'requests_in_alpha': 0, 'obligations': ['withdrawn'],
+                      'old_request': ['withdrawn']}, counts
+    counts['fresh_read'] = answered_after_resume(x)
+    assert counts['fresh_read'] == 1, counts
+    report('S2 the obligation failed after admission, then a Stop and recovery: never starts', counts)
+
+    # L3. A Stop after the notice: the running helper's answer is kept.
     m = f'reverse-late-kept-{time.time_ns()}'
     c = ask(x, m)
 
     def stop_after_notice():
-        wait('#Rewrite is told it is late', lambda: notices(c['id']), 30)
-        stopped(True)
+        expired(x, m)
+        stopped(x, True)
         wait('the request is withdrawn', lambda: [s for _, s in obligations(x, c['id'])] == ['withdrawn'])
     alpha_answers(x, c['id'], m, f'Alpha answers {m}', meanwhile=stop_after_notice)
     wait('the answer is kept, not read', lambda: [
         e for e in x.events(x.rewrite) if m in json.dumps(e['body']) and (e['receipt'] or '').startswith('suppressed:')])
-    stopped(False)
+    stopped(x, False)
+    x.kill()
+    x.start()
     time.sleep(3)
-    counts = {'late_notices': notices(c['id']), 'read': x.harness_read(f'Alpha answers {m}')}
-    assert counts == {'late_notices': 1, 'read': 0}, counts
-    report('L3 a Stop after the notice: the answer is kept, never read', counts)
+    counts = {'still_asked': ['still asked' in t for t in notice(x, m)],
+              'read': x.harness_read(f'Alpha answers {m}')}
+    counts['fresh_read'] = answered_after_resume(x)
+    assert counts == {'still_asked': [True], 'read': 0, 'fresh_read': 1}, counts
+    report('L3 a Stop after the notice: the answer is kept, never read; a fresh one is answered', counts)
 
 
 def main():

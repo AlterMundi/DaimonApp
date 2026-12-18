@@ -75,9 +75,6 @@ pub struct CoreConfig {
     pub retry_backoff_max_ms: u64,
     /// How long the owner waits for a consultation.
     pub consultation_deadline_ms: u64,
-    /// A consultation may name a conversation this core does not serve: the
-    /// host asks it through the other engine (#1728). Off by default.
-    pub outside_consult: bool,
     /// Sessions open only with a verified identity binding (F11).
     pub require_binding: bool,
     /// Sessions serve only with a passing conformance record (R4).
@@ -118,7 +115,6 @@ impl Default for CoreConfig {
             retry_backoff_ms: 30_000,
             retry_backoff_max_ms: 60 * 60 * 1000,
             consultation_deadline_ms: 30 * 60 * 1000,
-            outside_consult: false,
             require_binding: false,
             require_conformance: false,
             automatic_limit: 50,
@@ -163,6 +159,32 @@ pub enum Effect {
         /// Start a new worker afterwards.
         restart: bool,
     },
+}
+
+/// A consultation of a conversation this core does not serve (#1728), as
+/// the host hands it to the other engine.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutsideRequest {
+    /// The consultation (its id is the request's, with `from`).
+    pub consultation: ConsultationId,
+    /// The asking conversation.
+    pub from: ConversationId,
+    /// What it named, as the other engine selects it.
+    pub to: ConversationId,
+    /// The question.
+    pub question: String,
+    /// The dedup of the human original it stands on.
+    pub parent: Option<String>,
+    /// No surface shows the question.
+    pub private: bool,
+}
+
+/// Where a consultation of a conversation this core does not serve is
+/// asked (#1728). Without one, such a conversation is unreachable.
+pub trait Outside: Send {
+    /// Records the request durably, in the step that opens its
+    /// consultation; an error refuses the consultation.
+    fn ask(&mut self, request: &OutsideRequest) -> Result<(), String>;
 }
 
 /// A passing conformance run, recorded per harness version and profile (R4).
@@ -358,6 +380,8 @@ pub struct Core {
     /// The directories files are read from, held (not stored).
     pub(crate) output_root: Option<Root>,
     pub(crate) workspaces: BTreeMap<String, Root>,
+    /// Where consultations outside this core are asked (#1728).
+    pub(crate) outside: Option<Box<dyn Outside>>,
     /// Calls of [`Core::observe`] (the full view), for the benchmark.
     pub(crate) observe_calls: std::cell::Cell<u64>,
     /// The operation changed state in memory only ([`Core::put_turn_volatile`]).
@@ -508,6 +532,7 @@ impl Core {
             file_writes: BTreeMap::new(),
             output_root,
             workspaces: BTreeMap::new(),
+            outside: None,
             observe_calls: std::cell::Cell::new(0),
             volatile: false,
             wake: std::sync::Arc::default(),
@@ -517,6 +542,12 @@ impl Core {
             Ok(())
         })?;
         Ok(core)
+    }
+
+    /// Consultations of conversations this core does not serve are asked
+    /// there from now on (#1728).
+    pub fn ask_outside(&mut self, outside: Box<dyn Outside>) {
+        self.outside = Some(outside);
     }
 
     /// Effects decided by the operations so far, in order. The host carries

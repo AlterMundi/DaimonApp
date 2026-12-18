@@ -1,25 +1,46 @@
-//! #1728: with `outside_consult` a conversation may consult one this core
-//! does not serve. The core opens the consultation and keeps its state; the
-//! request itself is the other engine's to keep, so no original is queued
-//! here. It must stand on the turn's own human original, fixed when it
-//! opens.
+//! #1728: with a port to the other engine (`Core::ask_outside`) a
+//! conversation may consult one this core does not serve. The core records
+//! the request there in the step that opens the consultation and keeps its
+//! state; the request itself is the other engine's to keep, so no original
+//! is queued here. It must stand on the turn's own human original, fixed
+//! when it opens.
 
 mod common;
 
 use common::{Sim, c, caps, config};
+use daimon_core::Store;
 use daimon_core::contract::{
     AdapterEvent, ContinuationDecision, ControllerOp, ControllerRefusal, ControllerReply, Request,
 };
+use daimon_core::engine::{Outside, OutsideRequest};
 use daimon_core::ids::{RequestId, SessionId, TurnId};
 use daimon_core::model::{Author, ConsultScope, ConsultationState, Visibility};
-use daimon_core::{CoreConfig, Store};
+use std::sync::{Arc, Mutex};
+
+/// The requests recorded for the other engine; `Err` refuses them all.
+type Asked = Arc<Mutex<Result<Vec<OutsideRequest>, String>>>;
+
+struct Port(Asked);
+
+impl Outside for Port {
+    fn ask(&mut self, request: &OutsideRequest) -> Result<(), String> {
+        let mut asked = self.0.lock().unwrap();
+        asked.as_mut().map_err(|e| e.clone())?.push(request.clone());
+        Ok(())
+    }
+}
 
 fn sim(outside: bool) -> Sim {
-    let config = CoreConfig {
-        outside_consult: outside,
-        ..config()
-    };
-    Sim::with(config, Store::memory().unwrap(), caps())
+    sim_with(outside).0
+}
+
+fn sim_with(outside: bool) -> (Sim, Asked) {
+    let mut s = Sim::with(config(), Store::memory().unwrap(), caps());
+    let asked: Asked = Arc::new(Mutex::new(Ok(Vec::new())));
+    if outside {
+        s.core.ask_outside(Box::new(Port(asked.clone())));
+    }
+    (s, asked)
 }
 
 fn ask_c9() -> ControllerOp {
@@ -82,7 +103,7 @@ fn off_by_default_a_conversation_outside_is_unreachable() {
 
 #[test]
 fn outside_the_consultation_opens_and_nothing_is_queued_here() {
-    let mut s = sim(true);
+    let (mut s, recorded) = sim_with(true);
     let reply = asked(&mut s);
     assert!(matches!(reply, ControllerReply::Ok { .. }), "{reply:?}");
     let obs = s.obs();
@@ -93,11 +114,43 @@ fn outside_the_consultation_opens_and_nothing_is_queued_here() {
     assert_eq!(consultation.to, c("c9"));
     assert!(consultation.original.is_some());
     assert!(obs.originals.iter().all(|o| o.conversation != c("c9")));
+    let question = obs
+        .originals
+        .iter()
+        .find(|o| Some(&o.id) == consultation.original.as_ref());
+    let expected = OutsideRequest {
+        consultation: consultation.id.clone(),
+        from: c("c1"),
+        to: c("c9"),
+        question: "what do you know?".into(),
+        parent: question.and_then(|o| o.dedup.clone()),
+        private: true,
+    };
+    assert_eq!(*recorded.lock().unwrap(), Ok(vec![expected]));
+}
+
+/// A request the other engine's record does not take opens nothing.
+#[test]
+fn outside_a_request_not_recorded_opens_nothing() {
+    let (mut s, recorded) = sim_with(true);
+    *recorded.lock().unwrap() = Err("the ledger is locked".into());
+    let reply = asked(&mut s);
+    assert!(
+        matches!(
+            reply,
+            ControllerReply::Refused {
+                reason: ControllerRefusal::Unreachable,
+                ..
+            }
+        ),
+        "{reply:?}"
+    );
+    assert!(s.obs().consultations.is_empty());
 }
 
 #[test]
 fn outside_only_on_a_human_original() {
-    let mut s = sim(true);
+    let (mut s, recorded) = sim_with(true);
     s.conversation("c1", "alpha");
     let reply = by_token(&mut s, ask_c9());
     assert!(
@@ -110,6 +163,7 @@ fn outside_only_on_a_human_original() {
         ),
         "{reply:?}"
     );
+    assert_eq!(*recorded.lock().unwrap(), Ok(Vec::new()), "recorded");
 }
 
 /// The harness asks to continue the current goal; the turn it gets.
@@ -200,26 +254,29 @@ fn a_turn_that_serves_another_sessions_request_asks_no_one() {
     );
 }
 
-/// Past its deadline an outside consultation stays open: its entry keeps
-/// asking. Only after a Stop does it end, and a later answer is not read.
+/// Past its deadline an outside consultation ends and says the other
+/// engine still has it; after a Stop it says a later answer is not read.
 #[test]
-fn outside_only_a_stop_ends_the_wait() {
-    let mut s = sim(true);
-    asked(&mut s);
-    s.advance(config().consultation_deadline_ms + 1);
-    assert_eq!(s.obs().consultations[0].state, ConsultationState::Open);
-    let t = s.t();
-    s.core.stop(t, &c("c1"), &common::human()).unwrap();
-    s.drain();
-    s.advance(config().consultation_deadline_ms + 1);
-    let obs = s.obs();
-    assert!(matches!(
-        obs.consultations[0].state,
-        ConsultationState::Expired { .. }
-    ));
-    assert!(
-        obs.originals
-            .iter()
-            .any(|o| o.text == "No answer came before the Stop; a later one is kept, not read."),
-    );
+fn outside_the_deadline_tells_whether_it_is_still_asked() {
+    for stopped in [false, true] {
+        let mut s = sim(true);
+        asked(&mut s);
+        if stopped {
+            let t = s.t();
+            s.core.stop(t, &c("c1"), &common::human()).unwrap();
+            s.drain();
+        }
+        s.advance(config().consultation_deadline_ms + 1);
+        let obs = s.obs();
+        assert!(matches!(
+            obs.consultations[0].state,
+            ConsultationState::Expired { .. }
+        ));
+        let told = if stopped {
+            "No answer came before the Stop; a later one is not read."
+        } else {
+            "No answer yet. It is still asked; a later answer comes as a session result."
+        };
+        assert!(obs.originals.iter().any(|o| o.text == told), "{stopped}");
+    }
 }

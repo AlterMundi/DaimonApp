@@ -706,8 +706,7 @@ impl Core {
             } => {
                 // A conversation this core does not serve is asked through the
                 // other engine, which decides (#1728).
-                let outside =
-                    self.config.outside_consult && !self.state.conversations.contains_key(&to);
+                let outside = self.outside.is_some() && !self.state.conversations.contains_key(&to);
                 if !outside
                     && (!conv.reachable.contains(&to)
                         || !self.state.conversations.contains_key(&to))
@@ -742,7 +741,7 @@ impl Core {
                     self.pause_spent(&conv.id);
                     return refused(ControllerRefusal::Paused);
                 }
-                let cid = self.open_consultation(
+                let Ok(cid) = self.open_consultation(
                     &conv,
                     live.as_ref(),
                     original,
@@ -751,7 +750,9 @@ impl Core {
                     question,
                     scope,
                     visibility,
-                );
+                ) else {
+                    return refused(ControllerRefusal::Unreachable);
+                };
                 ok(None, Some(cid))
             }
         }
@@ -843,8 +844,22 @@ impl Core {
         question: String,
         scope: ConsultScope,
         visibility: crate::model::Visibility,
-    ) -> ConsultationId {
+    ) -> Result<ConsultationId, String> {
         let cid = ConsultationId::new(self.next_id("c"));
+        // Outside this core (#1728) the other engine keeps the request: it is
+        // recorded for it now, or the consultation does not open.
+        let inside = self.state.conversations.contains_key(&to);
+        if let Some(port) = self.outside.as_mut().filter(|_| !inside) {
+            let parent = original.as_ref().and_then(|o| self.state.originals.get(o));
+            port.ask(&super::OutsideRequest {
+                consultation: cid.clone(),
+                from: conv.id.clone(),
+                to: to.clone(),
+                question: question.clone(),
+                parent: parent.and_then(|o| o.dedup.clone()),
+                private: visibility == crate::model::Visibility::Private,
+            })?;
+        }
         let effective_author = original
             .as_ref()
             .and_then(|o| self.state.originals.get(o))
@@ -854,8 +869,6 @@ impl Core {
                 id: conv.id.clone(),
             });
         let request = OriginalId::new(self.next_id("o"));
-        // Outside this core (#1728) the request is the other engine's to keep.
-        let inside = self.state.conversations.contains_key(&to);
         let queued = Original {
             id: request.clone(),
             conversation: to.clone(),
@@ -937,7 +950,7 @@ impl Core {
         self.emit(EventKind::ConsultationOpened {
             consultation: cid.clone(),
         });
-        cid
+        Ok(cid)
     }
 
     // ---- holds ----------------------------------------------------------

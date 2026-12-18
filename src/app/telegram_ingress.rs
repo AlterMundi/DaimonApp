@@ -283,6 +283,7 @@ pub(super) async fn engine_flag_pass(app: &App) {
     {
         deliver_flag_returns(app).await;
         answer_flag_obligations(app);
+        super::session_requests::of_new_engine(app).await;
         if let Err(error) = app
             .shared
             .engine_flag

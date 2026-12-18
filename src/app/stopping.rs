@@ -1515,19 +1515,6 @@ pub(super) async fn start_control_socket(
                                     Err(error) => json!({"ok":false,"error":error.to_string()}),
                                 }
                             }
-                            // A request of a conversation the new engine serves (#1728).
-                            Ok(v)
-                                if v.as_object().is_some_and(|o| o.len() == 1)
-                                    && v.get("new_engine_request").is_some() =>
-                            {
-                                let request = v["new_engine_request"].clone();
-                                match super::session_requests::of_new_engine(&app, human, request)
-                                    .await
-                                {
-                                    Ok(value) => json!({"ok":true,"result":value}),
-                                    Err(error) => json!({"ok":false,"error":error.to_string()}),
-                                }
-                            }
                             Ok(v) if n <= 262144 => match socket_global_stop_refusal(&v) {
                                 Some(refusal) => {
                                     tracing::warn!(

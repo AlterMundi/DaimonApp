@@ -881,32 +881,51 @@ fn selected(
     }
 }
 
-/// A request of a conversation the new engine serves (#1728), asked through
-/// the owner socket by its entry: the same selector and admission as this
+/// The requests conversations of the new engine asked (#1728), taken from
+/// the ledger on every pass: a refusal is final there; a store failure
+/// leaves the request pending for the next pass.
+pub(super) async fn of_new_engine(app: &App) {
+    let flag = &app.shared.engine_flag;
+    let Ok(pending) = flag.new_engine_requests() else {
+        return;
+    };
+    for r in pending {
+        match take(app, &r).await {
+            Ok(Some(reason)) => {
+                if let Err(error) = flag.refuse(&r, &reason) {
+                    tracing::warn!(consultation = %r.consultation, "A refusal for the new engine waits: {error:#}");
+                }
+            }
+            Ok(None) => {}
+            Err(error) => {
+                tracing::warn!(consultation = %r.consultation, "A request of the new engine waits: {error:#}");
+            }
+        }
+    }
+}
+
+/// One request of the new engine: the same selector and admission as this
 /// engine's own, under the human original it stands on, with the core's
-/// consultation as its request id and its audience. What is decided answers
-/// `admitted: false` and is final; only a store failure is an error, which
-/// the entry does not know the outcome of and asks again with the same id.
-pub(super) async fn of_new_engine(app: &App, human: i64, request: Value) -> Result<Value> {
+/// consultation as its request id and its audience. Its obligation is
+/// registered in the ledger, which orders it against the requester's Stop
+/// (a withdrawn request is taken withdrawn, and never sent). `Some`: why
+/// it is refused.
+async fn take(app: &App, r: &daimon_engine_flag::Request) -> Result<Option<String>> {
     #[derive(serde::Deserialize)]
     #[serde(deny_unknown_fields)]
     struct Asked {
-        consultation: String,
-        from: String,
         selector: String,
         text: String,
         parent: Option<String>,
         private: bool,
     }
-    let refused = |reason: &str| {
-        Ok(json!({"kind":"session_request_rejected","admitted":false,"reason":reason}))
-    };
-    let Ok(asked) = serde_json::from_value::<Asked>(request) else {
+    let refused = |reason: &str| Ok(Some(reason.to_string()));
+    let Ok(asked) = serde_json::from_value::<Asked>(r.body.clone()) else {
         return refused("Invalid request of the new engine.");
     };
     let flag = &app.shared.engine_flag;
     let (Some(caller), Some(config)) = (
-        super::telegram_ingress::conversation_key(&asked.from),
+        super::telegram_ingress::conversation_key(r.requester.as_str()),
         app.shared.config.interaction.as_ref(),
     ) else {
         return refused("No such conversation, or interaction is off.");
@@ -914,13 +933,15 @@ pub(super) async fn of_new_engine(app: &App, human: i64, request: Value) -> Resu
     if !flag.foreign(caller)? {
         return refused("The asking conversation is not served by the new engine.");
     }
+    let human = config.human_id;
     let cfg = app.shared.store.interaction_profile(config)?;
     let targets = selected(&cfg, &asked.selector);
     let [target] = targets[..] else {
-        return Ok(
-            json!({"kind":"clarification_required","admitted":false,"candidates":targets,
-            "reason":format!("{} topics match {:?}.", targets.len(), asked.selector)}),
-        );
+        return refused(&format!(
+            "{} topics match {:?}.",
+            targets.len(),
+            asked.selector
+        ));
     };
     if flag.refuses_cross_engine(target)? || cfg.arbiter(target).is_some() {
         return refused("The selected topic takes no request from the new engine.");
@@ -949,9 +970,9 @@ pub(super) async fn of_new_engine(app: &App, human: i64, request: Value) -> Resu
         caller,
         human,
         crate::engine_flag::NEW_ENGINE,
-        &asked.consultation,
+        &r.consultation,
         &parent,
-        &asked.consultation,
+        &r.consultation,
         target,
         &asked.text,
         &tokio_util::sync::CancellationToken::new(),
@@ -973,7 +994,7 @@ pub(super) async fn of_new_engine(app: &App, human: i64, request: Value) -> Resu
     if fresh && let Err(error) = super::routing::dispatch(app, &i.id, human).await {
         tracing::warn!(request = %call.id, "A request of the new engine waits for its dispatch: {error:#}");
     }
-    Ok(json!({"kind":"local_session_request","admitted":true,"request":call.id}))
+    Ok(None)
 }
 
 /// What the new engine's door did with a request sent to it (#1694).

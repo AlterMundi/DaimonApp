@@ -67,7 +67,7 @@ PARTS = [
     # Telegram replies through the relay, the obligation ledger both ways.
     # Over it by the pictures and the voice of a message (#1554, media.rs, 560
     # lines), the local door (#1694, door.rs, 170) and the reverse door
-    # (#1728, ledger.rs, 150: a consultation asked through the old Gateway);
+    # (#1728, ledger.rs: a consultation asked through the old Gateway);
     # without them it is within. The door and the ledger go with the old engine (M6). To meet it
     # before, a person's pictures and voice would not reach the being.
     ('production entry', ['crates/daimon-entry/src'], 1_500, 'entry'),

@@ -107,11 +107,11 @@ pub(crate) struct Config {
     /// off. None: no door.
     #[serde(default)]
     pub door: Option<PathBuf>,
-    /// The old Gateway's owner socket (#1728): a consultation of a conversation
-    /// this core does not serve is asked there, by its selector. None (the
-    /// default): this conversation asks no other.
+    /// A consultation of a conversation this core does not serve is asked
+    /// through the old Gateway, by its selector (#1728). Off by default:
+    /// this conversation asks no other.
     #[serde(default)]
-    pub gateway: Option<PathBuf>,
+    pub ask_outside: bool,
 }
 
 impl Config {
@@ -331,11 +331,11 @@ fn core_config(config: &Config) -> CoreConfig {
         retry_backoff_ms: t.retry_backoff_ms.unwrap_or(d.retry_backoff_ms),
         // Through the Gateway, the human is told after a day; the answer may
         // still come (#1728).
-        consultation_deadline_ms: t.consultation_deadline_ms.unwrap_or(match config.gateway {
-            Some(_) => 24 * 3600 * 1000,
-            None => d.consultation_deadline_ms,
+        consultation_deadline_ms: t.consultation_deadline_ms.unwrap_or(if config.ask_outside {
+            24 * 3600 * 1000
+        } else {
+            d.consultation_deadline_ms
         }),
-        outside_consult: config.gateway.is_some(),
         adapter: AdapterConfig {
             outputs: Some(config.dir.join("outputs").display().to_string()),
             ..AdapterConfig::default()
@@ -494,6 +494,9 @@ fn run(config: Config) -> Result<(), String> {
         .map_err(|e| e.to_string())?;
     if let Some(text) = text {
         core.set_standing_identity(text);
+    }
+    if config.ask_outside {
+        core.ask_outside(Box::new(ledger::Asker(flag.clone())));
     }
     prepare(&mut core, &config, seed_text(&config)?).map_err(|e| e.to_string())?;
     let reports = launcher.reports();
