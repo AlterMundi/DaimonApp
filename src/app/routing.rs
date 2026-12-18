@@ -734,6 +734,9 @@ pub(super) fn notice_topic(shared: Arc<AppShared>, key: SessionKey, text: String
         message_id: None,
     };
     notice_with(shared.clone(), origin, text.clone(), None, true);
+    if !shared.config.telegram.enabled {
+        return;
+    }
     tokio::spawn(async move {
         for part in split_text(&text, 3000) {
             let msg = SendMessage::html(

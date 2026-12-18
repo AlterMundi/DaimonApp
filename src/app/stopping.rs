@@ -647,6 +647,9 @@ pub(super) async fn command(
         return super::late_originals::command(app, human, selected).await;
     }
     if let Some(selected) = args.strip_prefix("input circuit ") {
+        if let Some(topic) = selected.strip_prefix("check ") {
+            return Box::pin(super::silence::check_command(app, topic)).await;
+        }
         return super::silence::command(app, selected);
     }
     if let Some(selected) = args.strip_prefix("input retire-unsent ") {

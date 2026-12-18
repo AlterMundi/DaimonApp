@@ -434,7 +434,16 @@ pub(super) async fn command(app: &App, human: i64, args: &str) -> Result<Value> 
     }
 }
 
-pub(super) async fn command_input(app: &App, human: i64, args: &str) -> Result<Value> {
+#[inline(never)]
+pub(super) fn command_input<'a>(
+    app: &'a App,
+    human: i64,
+    args: &'a str,
+) -> std::pin::Pin<Box<impl std::future::Future<Output = Result<Value>> + Send + 'a>> {
+    Box::pin(command_input_inner(app, human, args))
+}
+
+async fn command_input_inner(app: &App, human: i64, args: &str) -> Result<Value> {
     let cfg = app
         .shared
         .config

@@ -233,14 +233,17 @@ def verified(binary, account, home, workspace):
     return first_party(auth) and auth.get("email") == account["email"]
 
 
-def database(pool):
+def database(pool, read_only=False):
     path = Path(pool["stateDirectory"]) / "rotation.sqlite3"
-    fd = os.open(path, os.O_CREAT | os.O_NOFOLLOW | os.O_RDWR | os.O_NONBLOCK, 0o600)
+    flags = os.O_RDONLY if read_only else os.O_CREAT | os.O_RDWR
+    fd = os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
     with os.fdopen(fd, "rb") as file:
         info = os.fstat(file.fileno())
         if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077
                 or info.st_nlink != 1):
             raise ValueError("Invalid private Claude rotation state")
+    if read_only:
+        return sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=10, isolation_level=None)
     db = sqlite3.connect(path, timeout=10, isolation_level=None)
     try:
         db.executescript("""

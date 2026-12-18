@@ -458,6 +458,64 @@ class Worker(unittest.TestCase):
             inline = "header\n❯ [Gateway original fixture] Work.\n  ? for shortcuts"
             self.assertEqual(self.paste_fixture(module, console, empty, inline, 1), (True, 2, 1))
 
+    def test_console_lifecycle_checks_writer_draft_clients_and_confirmed_exit(self):
+        spec = importlib.util.spec_from_file_location("console", CONSOLE)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        native = str(uuid4())
+        profile = {"topicId": "1", "workspace": "/fixture"}
+        request = {"sessionId": native, "workspace": "/fixture", "action": "health"}
+        with TemporaryDirectory() as directory:
+            state = Path(directory)
+            transcript = state / "native.jsonl"
+            transcript.touch()
+            screen = "─" * 20 + "\n❯ \n" + "─" * 20
+            console = SimpleNamespace(
+                state=state, has_no_resident_writer=lambda: False,
+                owned_server=lambda: True, running_session=lambda: native,
+                screen=lambda: screen, attached_clients=lambda: 0,
+            )
+            with (
+                patch.object(module, "Console", return_value=console),
+                patch.object(module, "selected_config", return_value=directory) as account,
+                patch.object(module.cmw, "workspace_transcript", return_value=transcript),
+            ):
+                check = lambda action="health": module.lifecycle_console(profile, {**request, "action": action})
+                with (state / "writer.lock").open("a") as lease:
+                    fcntl.flock(lease, fcntl.LOCK_EX)
+                    self.assertEqual(check()["reason"], "console_writer_busy")
+                with patch.object(console, "has_no_resident_writer", return_value=True):
+                    self.assertEqual(check()["state"], "not_live")
+                account.assert_not_called()
+                self.assertEqual(check()["state"], "ready")
+                account.assert_called_once_with(profile, native, read_only=True)
+                with patch.object(console, "screen", return_value=screen.replace("❯ ", "❯ draft")):
+                    self.assertEqual(check("park")["reason"], "console_composer_not_ready")
+                with patch.object(console, "attached_clients", return_value=None):
+                    self.assertEqual(check("park")["reason"], "console_has_client")
+                (state / "turn-active").touch()
+                self.assertEqual(check("park")["reason"], "console_turn_unsettled")
+                (state / "turn-active").unlink()
+                with (
+                    patch.object(console, "stop", create=True) as stop,
+                    patch.object(console, "has_no_resident_writer", side_effect=[False, True]),
+                ):
+                    self.assertEqual(check("park")["state"], "parked")
+                    stop.assert_called_once()
+
+    def test_console_inventory_counts_only_active_exact_console_units(self):
+        spec = importlib.util.spec_from_file_location("console", CONSOLE)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        self.assertEqual(module.resident_console_ids("\n".join([
+            "dm-claude-console-10.service loaded active running console",
+            "dm-claude-console-2.service loaded active running console",
+            "dm-claude-console-10.service loaded active running console",
+            "dm-claude-console-7.service loaded inactive dead console",
+            "dm-claude-console-3.service.bak loaded active running other",
+            "dm-native-worker-6.service loaded active running worker",
+        ])), ["2", "10"])
+
     def test_console_confirms_code_mode_only_when_selected(self):
         spec = importlib.util.spec_from_file_location("console", CONSOLE)
         module = importlib.util.module_from_spec(spec)

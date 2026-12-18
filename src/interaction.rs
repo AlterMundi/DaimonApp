@@ -81,6 +81,12 @@ fn original_delivery_interval() -> u64 {
 pub struct SupervisionConfig {
     #[serde(default = "original_delivery_enabled")]
     pub enabled: bool,
+    /// Allow a model-free healthy-console observation to close an open circuit.
+    #[serde(default)]
+    pub console_health_reopen: bool,
+    /// Owner-selected resident Claude budget. Absent on bodies not enrolled.
+    #[serde(default)]
+    pub console_budget: Option<ConsoleBudgetConfig>,
     /// Supervisor pass cadence.
     #[serde(default = "supervision_interval")]
     pub interval_seconds: u64,
@@ -105,6 +111,13 @@ pub struct SupervisionConfig {
     pub human_waiting: bool,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConsoleBudgetConfig {
+    pub max_live: u16,
+    pub min_available_mib: u64,
+}
+
 fn supervision_interval() -> u64 {
     2
 }
@@ -124,6 +137,8 @@ impl Default for SupervisionConfig {
     fn default() -> Self {
         Self {
             enabled: original_delivery_enabled(),
+            console_health_reopen: false,
+            console_budget: None,
             interval_seconds: supervision_interval(),
             status_after_seconds: supervision_status_after(),
             failure_threshold: supervision_threshold(),

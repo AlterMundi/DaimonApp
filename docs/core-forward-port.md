@@ -119,6 +119,7 @@ issue). Rows from #1560 on are added by each change's own PR (gate).
 | `7abb7948` | #1755 | Steer: a retryable rejection and its requeue are one store transaction, so nothing waiting on the input sees it rejected for good while it goes back to the queue | n/a | The new core has no start conditions between requests and no separate requeue of a rejected steer | |
 | `8f9a69b3` | #1755 | Steer: a refused steer returns to the queue as the same input in one checked transition, with no rejection and no published outcome | n/a | The new core has no separate requeue of a refused steer and no visible-handoff state posts | |
 
+| `696f3150` | #1754 | Legacy resident Claude consoles can be inspected without inference before reopening a circuit and parked under an opt-in per-owner budget | n/a | The new core's Claude contract uses the Agent SDK, not the legacy tmux editor or console MCP process tree. This control observes and stops only those legacy managed console units. | |
 | `1bd4367b` | #1752 | The legacy failure guard stores which receipt is missing when a failed turn has no typed cause; a specific worker reason remains authoritative | n/a | The fallback concerns missing evidence in the legacy resident writer and its turn-failure incident ledger. The new core records submission, native events and terminal outcomes directly; it does not read this ledger. | |
 
 Not listed (the rewrite's own crates, scripts and docs only): #1533 (M2),
