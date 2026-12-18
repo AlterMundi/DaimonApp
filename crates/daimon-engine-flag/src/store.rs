@@ -1164,8 +1164,7 @@ mod snapshot {
         )?;
         assert!(!gateway.on_behalf(&alpha, "req-1")?, "behind the Stop");
         // The entry applies the Stop while the Gateway reads.
-        let applying = Arc::new(Mutex::new(Some((entry, alpha.clone()))));
-        let slot = Arc::clone(&applying);
+        let slot = Arc::new(Mutex::new(Some((entry, alpha.clone()))));
         gateway.conn.progress_handler(
             10,
             Some(move || {
@@ -1183,9 +1182,12 @@ mod snapshot {
         )?;
         let handed = gateway.on_behalf(&alpha, "req-1")?;
         gateway.conn.progress_handler(10, None::<fn() -> bool>)?;
+        // The writer did its work: the Stop is applied and withdrew it.
+        let state = gateway.obligation("req-1")?.map(|o| o.state);
+        assert_eq!(state.as_deref(), Some("withdrawn"), "the Stop withdrew it");
         assert!(
-            applying.lock().is_ok_and(|s| s.is_none()),
-            "the Stop was applied meanwhile"
+            quiet_in(&gateway.conn, &alpha, Engine::New)?,
+            "the Stop is applied"
         );
         assert!(!handed, "a withdrawn request handed on");
         assert!(!gateway.on_behalf(&alpha, "req-1")?, "withdrawn");
