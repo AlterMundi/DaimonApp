@@ -85,6 +85,33 @@ While a circuit is open:
 A Claude Code native `/goal` that continues inside the console is not stopped by
 this circuit; only Gateway-issued rounds are.
 
+An owner can use `input circuit check TOPIC` to inspect an exact resident
+Claude console without sending a message or starting a model. It closes the
+circuit only after confirming that the previous native binding is unchanged,
+the composer is visibly empty, no foreground or background work is present,
+and the Gateway has no unconfirmed writes. A stale or failed check returns
+the blocker and leaves the incident open.
+
+`[interaction.supervision] console_health_reopen = true` enables the same
+check automatically for the configured owner's topics (default off). It
+observes at most one open circuit per minute, with at least five minutes
+between checks of the same incident, and records changes in the diagnostic
+journal. This is separate from the existing half-open input probes. Neither
+inspection nor reopening retries an uncertain original.
+
+The same supervisor can run an owner-selected resident Claude budget. Set
+`console_budget = { max_live = 8, min_available_mib = 2048 }` under
+`[interaction.supervision]` to opt in; these numbers are an example, not a
+default. The supervisor checks managed live console units and host
+`MemAvailable` once per minute. It attempts to park the least-recently-used
+eligible console if it exceeds the count or memory floor, never the general
+conversation. It refuses unsettled writes, queued work and active goals,
+and leaves unrelated or directly attached consoles alone. The console
+worker checks again under its writer lease and confirms its unit exited.
+Parking leaves the selected native thread, workspace, account, and ledger
+unchanged; the existing foreground path resumes the same native thread
+when the next original arrives. It is not an admission limit or a Stop.
+
 ## Telling the daimon
 
 The topic notice above is for the human. The daimon itself is told in its own

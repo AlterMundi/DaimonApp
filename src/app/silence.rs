@@ -14,7 +14,7 @@ use crate::store::{
 /// A circuit whose last failure is older than this no longer speaks for the
 /// session: a new original gets the ordinary status, never "keeps failing".
 const CIRCUIT_RECENT_SECONDS: i64 = 600;
-use serde_json::Value;
+use serde_json::{Value, json};
 
 fn settings(shared: &AppShared) -> Option<(i64, crate::interaction::SupervisionConfig)> {
     let cfg = shared.config.interaction.as_ref()?;
@@ -598,6 +598,14 @@ pub(super) async fn run(app: App) {
             return;
         }
     };
+    #[cfg(target_os = "linux")]
+    if settings.console_health_reopen {
+        tokio::spawn(run_console_checks(app.clone(), human));
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(budget) = settings.console_budget.clone() {
+        tokio::spawn(run_console_budget(app.clone(), human, budget));
+    }
     let mut interval =
         tokio::time::interval(Duration::from_secs(settings.interval_seconds.clamp(1, 30)));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -612,8 +620,331 @@ pub(super) async fn run(app: App) {
     }
 }
 
-/// Owner control: 'input circuit list|close TOPIC'.
-pub(super) fn command(app: &App, args: &str) -> Result<Value> {
+#[cfg(target_os = "linux")]
+async fn run_console_checks(app: App, human: i64) {
+    let Ok(cfg) = routing::profile(&app.shared) else {
+        return;
+    };
+    let mut interval = tokio::time::interval(Duration::from_secs(60));
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut checked = std::collections::HashMap::<String, (i64, String)>::new();
+    loop {
+        tokio::select! {
+            _ = app.shared.shutdown.cancelled() => return,
+            _ = interval.tick() => {}
+        }
+        let Ok(incidents) = app.shared.store.circuits(false) else {
+            continue;
+        };
+        let now = Utc::now().timestamp();
+        checked.retain(|id, _| incidents.iter().any(|incident| &incident.id == id));
+        let Some(incident) = incidents.iter().rev().find(|incident| {
+            incident.chat_id == cfg.chat_id
+                && incident.thread_id > 0
+                && checked
+                    .get(&incident.id)
+                    .is_none_or(|(last, _)| now - last >= 300)
+        }) else {
+            continue;
+        };
+        let reason = match check_console(&app, human, incident).await {
+            Ok(receipt) => receipt["reason"]
+                .as_str()
+                .unwrap_or("health_unknown")
+                .to_owned(),
+            Err(_) => "console_health_inspection_failed".to_owned(),
+        };
+        let changed = checked
+            .get(&incident.id)
+            .is_none_or(|(_, previous)| previous != &reason);
+        if changed {
+            tracing::info!(topic=incident.thread_id, %reason, "Model-free console health check");
+        }
+        checked.insert(incident.id.clone(), (now, reason));
+    }
+}
+
+#[cfg(target_os = "linux")]
+async fn check_console(app: &App, human: i64, incident: &CircuitIncident) -> Result<Value> {
+    let key = SessionKey::new(incident.chat_id, Some(incident.thread_id));
+    let store = &app.shared.store;
+    let Some(target) = store.circuit_console_target(key, human)? else {
+        return Ok(json!({"closed":false,"reason":"session_boundary_unsettled"}));
+    };
+    let Some((crate::interaction::ForegroundEngine::Claude, profile)) =
+        routing::portable_topic(&app.shared, key)
+    else {
+        return Ok(json!({"closed":false,"reason":"not_a_claude_console"}));
+    };
+    let proof = console_lifecycle(
+        profile,
+        target.session,
+        &target.native,
+        &target.workspace,
+        "health",
+    )
+    .await?;
+    if proof["state"] != "ready" {
+        return Ok(
+            json!({"closed":false,"reason":proof["reason"].as_str().unwrap_or("console_not_live")}),
+        );
+    }
+    let closed =
+        store.circuit_close_on_console_health(incident, human, &target, Utc::now().timestamp())?;
+    Ok(
+        json!({"closed":closed,"reason":if closed { "console_health_verified" } else { "health_proof_stale" }}),
+    )
+}
+
+#[cfg(target_os = "linux")]
+async fn console_lifecycle(
+    profile: &crate::interaction::ForegroundConfig,
+    session: i64,
+    native: &str,
+    workspace: &str,
+    action: &str,
+) -> Result<Value> {
+    let proof = console_control(
+        profile,
+        "--console-lifecycle",
+        Some(json!({
+            "topicId":session.to_string(),"sessionId":native,"workspace":workspace,"action":action
+        })),
+    )
+    .await?;
+    anyhow::ensure!(
+        proof["sessionId"] == native && proof["action"] == action,
+        "Console lifecycle coordinates changed"
+    );
+    Ok(proof)
+}
+
+#[cfg(target_os = "linux")]
+async fn console_control(
+    profile: &crate::interaction::ForegroundConfig,
+    operation: &str,
+    input: Option<Value>,
+) -> Result<Value> {
+    use std::process::Stdio;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let command = &profile.worker_command;
+    let profile_position = command
+        .iter()
+        .position(|arg| arg == "--profile")
+        .filter(|position| *position > 0 && position + 1 < command.len())
+        .context("No configured console worker")?;
+    let mut process = tokio::process::Command::new(&command[0]);
+    process.args(&command[1..profile_position]).arg(operation);
+    if input.is_some() {
+        process.arg(&command[profile_position + 1]);
+    }
+    let mut child = process
+        .env_clear()
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()?;
+    let mut stdin = child
+        .stdin
+        .take()
+        .context("Console control input unavailable")?;
+    let mut stdout = child
+        .stdout
+        .take()
+        .context("Console control output unavailable")?
+        .take(8193);
+    tokio::time::timeout(Duration::from_secs(30), async {
+        if let Some(input) = input {
+            let mut request = serde_json::to_vec(&input)?;
+            request.push(b'\n');
+            stdin.write_all(&request).await?;
+        }
+        drop(stdin);
+        let mut response = Vec::new();
+        stdout.read_to_end(&mut response).await?;
+        anyhow::ensure!(
+            response.len() <= 8192 && child.wait().await?.success(),
+            "Console lifecycle inspection failed"
+        );
+        Ok::<Value, anyhow::Error>(serde_json::from_slice(&response)?)
+    })
+    .await?
+}
+
+#[cfg(target_os = "linux")]
+fn available_memory_mib() -> Result<u64> {
+    let stats = std::fs::read_to_string("/proc/meminfo")?;
+    let kib = stats
+        .lines()
+        .find_map(|line| line.strip_prefix("MemAvailable:"))
+        .and_then(|line| line.split_whitespace().next())
+        .context("Available host memory unavailable")?
+        .parse::<u64>()?;
+    Ok(kib / 1024)
+}
+
+#[cfg(target_os = "linux")]
+async fn live_console_inventory(
+    profile: &crate::interaction::ForegroundConfig,
+) -> Result<Vec<i64>> {
+    let inventory = console_control(profile, "--console-inventory", None).await?;
+    anyhow::ensure!(
+        inventory["state"] == "observed",
+        "Console inventory not observed"
+    );
+    let sessions = inventory["sessions"]
+        .as_array()
+        .context("Console inventory missing")?;
+    anyhow::ensure!(sessions.len() <= 256, "Console inventory too large");
+    sessions
+        .iter()
+        .map(|id| {
+            id.as_str()
+                .context("Invalid console inventory item")?
+                .parse::<i64>()
+                .context("Invalid console ID")
+        })
+        .collect()
+}
+
+pub(super) async fn release_archived_console(
+    _app: &App,
+    _human: i64,
+    _key: SessionKey,
+    _session: i64,
+    _inventory: &mut Option<Option<Vec<i64>>>,
+) -> Value {
+    #[cfg(target_os = "linux")]
+    {
+        let (app, human, key, session, inventory) = (_app, _human, _key, _session, _inventory);
+        let Some(profile) = routing::profile(&app.shared)
+            .ok()
+            .and_then(|cfg| cfg.claude_foreground)
+        else {
+            return json!({"state":"not_observed","reason":"managed_claude_profile_unavailable"});
+        };
+        if inventory.is_none() {
+            *inventory = Some(live_console_inventory(&profile).await.ok());
+        }
+        let Some(Some(live)) = inventory else {
+            return json!({"state":"not_observed","reason":"managed_console_inventory_unavailable"});
+        };
+        if !live.contains(&session) {
+            return json!({"state":"no_active_managed_unit"});
+        }
+        let store = &app.shared.store;
+        let Ok(Some(target)) = store.circuit_console_target(key, human) else {
+            return json!({"state":"refused","reason":"session_boundary_unsettled"});
+        };
+        if target.session != session {
+            return json!({"state":"refused","reason":"session_binding_changed"});
+        }
+        let Some((crate::interaction::ForegroundEngine::Claude, selected)) =
+            routing::portable_topic(&app.shared, key)
+        else {
+            return json!({"state":"refused","reason":"claude_route_not_current"});
+        };
+        match console_lifecycle(selected, session, &target.native, &target.workspace, "park").await
+        {
+            Ok(proof) => json!({"state":proof["state"],"reason":proof["reason"]}),
+            Err(_) => json!({"state":"unconfirmed","reason":"console_release_unconfirmed"}),
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    json!({"state":"not_observed","reason":"managed_console_lifecycle_unavailable"})
+}
+
+#[cfg(target_os = "linux")]
+async fn console_budget_pass(
+    app: &App,
+    human: i64,
+    budget: &crate::interaction::ConsoleBudgetConfig,
+    refused_until: &mut std::collections::HashMap<SessionKey, i64>,
+) -> Result<()> {
+    let cfg = routing::profile(&app.shared)?;
+    let Some(profile) = cfg.claude_foreground.as_ref() else {
+        return Ok(());
+    };
+    let live = live_console_inventory(profile).await?;
+    let keys = app
+        .shared
+        .store
+        .owned_console_keys(cfg.chat_id, human, &live)?;
+    let now = Utc::now().timestamp();
+    refused_until.retain(|key, expires| *expires > now && keys.contains(key));
+    let available = available_memory_mib()?;
+    if keys.len() <= usize::from(budget.max_live) && available >= budget.min_available_mib {
+        return Ok(());
+    }
+    let mut probes = 0;
+    for key in keys.into_iter().filter(|key| *key != cfg.entry()) {
+        if refused_until.contains_key(&key) {
+            continue;
+        }
+        let Some(target) = app.shared.store.console_budget_target(key, human)? else {
+            continue;
+        };
+        let Some((crate::interaction::ForegroundEngine::Claude, selected)) =
+            routing::portable_topic(&app.shared, key)
+        else {
+            continue;
+        };
+        if probes == 4 {
+            break;
+        }
+        probes += 1;
+        refused_until.insert(key, now + 300);
+        let receipt = console_lifecycle(
+            selected,
+            target.session,
+            &target.native,
+            &target.workspace,
+            "park",
+        )
+        .await?;
+        if receipt["state"] == "parked" {
+            tracing::info!(
+                topic = key.thread_id,
+                available_mib = available,
+                "Idle console parked under owner budget"
+            );
+            break;
+        }
+        if receipt["state"] == "unconfirmed" {
+            tracing::warn!(
+                topic = key.thread_id,
+                "Console parking exit unconfirmed; no other console stopped in this pass"
+            );
+            break;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+async fn run_console_budget(app: App, human: i64, budget: crate::interaction::ConsoleBudgetConfig) {
+    if !(1..=128).contains(&budget.max_live) || budget.min_available_mib == 0 {
+        tracing::warn!("Invalid resident Claude console budget; no consoles will be parked");
+        return;
+    }
+    let mut interval = tokio::time::interval(Duration::from_secs(60));
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut refused_until = std::collections::HashMap::new();
+    loop {
+        tokio::select! {
+            _ = app.shared.shutdown.cancelled() => return,
+            _ = interval.tick() => {}
+        }
+        if let Err(error) = console_budget_pass(&app, human, &budget, &mut refused_until).await {
+            tracing::warn!(%error, "Console budget pass could not verify its next action");
+        }
+    }
+}
+
+/// Owner control: 'input circuit list|close TOPIC|check TOPIC'.
+pub(super) async fn command(app: &App, args: &str) -> Result<Value> {
     let mut words = args.split_whitespace();
     match (words.next(), words.next(), words.next()) {
         (Some("list"), None, None) => Ok(serde_json::json!({
@@ -630,7 +961,22 @@ pub(super) fn command(app: &App, args: &str) -> Result<Value> {
                     .circuit_close(key, "owner_closed", Utc::now().timestamp())?;
             Ok(serde_json::json!({"kind": "topic_circuit_closed", "incident": closed}))
         }
-        _ => bail!("Use input circuit list|close TOPIC"),
+        #[cfg(target_os = "linux")]
+        (Some("check"), Some(topic), None) => {
+            let cfg = routing::profile(&app.shared)?;
+            let thread = topic.trim_start_matches('t').parse::<i64>()?;
+            let Some(incident) = app
+                .shared
+                .store
+                .circuits(false)?
+                .into_iter()
+                .find(|incident| incident.chat_id == cfg.chat_id && incident.thread_id == thread)
+            else {
+                return Ok(json!({"closed":false,"reason":"no_open_circuit"}));
+            };
+            check_console(app, cfg.human_id, &incident).await
+        }
+        _ => bail!("Use input circuit list|close TOPIC|check TOPIC"),
     }
 }
 

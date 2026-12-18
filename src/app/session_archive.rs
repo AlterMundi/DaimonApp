@@ -8,6 +8,8 @@ use serde_json::{Value, json};
 
 pub(super) const OWNER_USAGE: &str = "Use: topics archive --chat CHAT --request-id ID --reason TEXT [--] THREAD [THREAD...] | topics restore --chat CHAT --request-id ID [--reason TEXT] [--] THREAD [THREAD...] | topics archived [--chat CHAT]";
 
+static ARCHIVE_WRITER: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// The owner's own chats: the private chat with the human and the
 /// Interaction chat when configured. The Interaction general is protected.
 fn owner_scope(app: &App, human: i64) -> ArchiveScope {
@@ -34,7 +36,7 @@ fn thread(raw: &str) -> Result<i64> {
 }
 
 /// 'archive|restore|archived ...' after 'topics '.
-pub(super) fn owner_command(app: &App, human: i64, args: &str) -> Result<Value> {
+pub(super) async fn owner_command(app: &App, human: i64, args: &str) -> Result<Value> {
     let tokens: Vec<&str> = args.split_whitespace().collect();
     let Some((verb, rest)) = tokens.split_first() else {
         bail!(OWNER_USAGE)
@@ -97,7 +99,8 @@ pub(super) fn owner_command(app: &App, human: i64, args: &str) -> Result<Value> 
             let action = ArchiveAction::parse(verb).context(OWNER_USAGE)?;
             let chat = chat.context(OWNER_USAGE)?;
             let request_id = request_id.context(OWNER_USAGE)?;
-            app.shared.store.session_archive_apply(
+            apply(
+                app,
                 &owner_scope(app, human),
                 action,
                 request_id,
@@ -105,15 +108,80 @@ pub(super) fn owner_command(app: &App, human: i64, args: &str) -> Result<Value> 
                 chat,
                 &threads,
             )
+            .await
         }
     }
+}
+
+async fn apply(
+    app: &App,
+    scope: &ArchiveScope,
+    action: ArchiveAction,
+    request_id: &str,
+    reason: Option<&str>,
+    chat: i64,
+    threads: &[i64],
+) -> Result<Value> {
+    let _writer = ARCHIVE_WRITER.lock().await;
+    let store = &app.shared.store;
+    let mut document =
+        store.session_archive_apply(scope, action, request_id, reason, chat, threads)?;
+    if action != ArchiveAction::Archive {
+        return Ok(document);
+    }
+    let replay = document["replayed"] == true;
+    let mut inventory = None;
+    for receipt in document["receipts"].as_array_mut().into_iter().flatten() {
+        if !matches!(
+            receipt["outcome"].as_str(),
+            Some("archived" | "already_archived")
+        ) {
+            continue;
+        }
+        let (Some(thread), Some(session)) = (
+            receipt["thread_id"].as_i64(),
+            receipt["session_id"].as_i64(),
+        ) else {
+            continue;
+        };
+        let key = SessionKey {
+            chat_id: chat,
+            thread_id: thread,
+        };
+        let operation = format!("archive_console_release:{chat}:{thread}:{session}:{request_id}");
+        let outcome = if let Some(previous) = store.bot_state_value(&operation)? {
+            serde_json::from_str(&previous)?
+        } else if replay {
+            json!({"state":"not_observed","reason":"release_receipt_missing"})
+        } else if !store.session_archived(key)? {
+            json!({"state":"not_attempted","reason":"session_restored"})
+        } else if store.claim_bot_state(
+            &operation,
+            r#"{"state":"unconfirmed","reason":"release_started"}"#,
+        )? {
+            let proof = super::silence::release_archived_console(
+                app,
+                scope.human,
+                key,
+                session,
+                &mut inventory,
+            )
+            .await;
+            store.save_bot_state(&operation, &proof.to_string())?;
+            proof
+        } else {
+            json!({"state":"unconfirmed","reason":"release_started"})
+        };
+        receipt["console_release"] = outcome;
+    }
+    Ok(document)
 }
 
 pub(super) fn controller_capabilities(capabilities: &mut Value) {
     for (operation, description) in [
         (
             "archive",
-            "Hide exact owned sessions from targets and lists while keeping their history, native binding and workspace. Gateway state only; no Telegram call. One receipt per selector: archived, already_archived or refused.",
+            "Hide exact owned sessions without losing history, native binding or workspace. A separate receipt describes release of the managed Claude console; no Telegram call.",
         ),
         (
             "restore",
@@ -132,8 +200,8 @@ pub(super) fn controller_capabilities(capabilities: &mut Value) {
 /// The controller operation 'archive' or 'restore' of a session in this
 /// Interaction chat. 'direct_human_parent' tells whether parent_instruction
 /// is a direct human input of this turn.
-pub(super) fn controller(
-    store: &crate::store::Store,
+pub(super) async fn controller(
+    app: &App,
     cfg: &crate::interaction::InteractionConfig,
     human: i64,
     operation: &str,
@@ -171,16 +239,17 @@ pub(super) fn controller(
         chats: vec![cfg.chat_id],
         protected: vec![cfg.entry()],
     };
-    store
-        .session_archive_apply(
-            &scope,
-            action,
-            request_id,
-            arguments["reason"].as_str(),
-            cfg.chat_id,
-            &threads,
-        )
-        .unwrap_or_else(|error| rejected(error.to_string()))
+    apply(
+        app,
+        &scope,
+        action,
+        request_id,
+        arguments["reason"].as_str(),
+        cfg.chat_id,
+        &threads,
+    )
+    .await
+    .unwrap_or_else(|error| rejected(error.to_string()))
 }
 
 #[cfg(test)]
@@ -502,11 +571,14 @@ mod tests {
         }
     }
 
-    #[test]
-    fn controller_archive_requires_a_direct_human_parent_and_exact_selectors() {
+    #[tokio::test]
+    async fn controller_archive_requires_a_direct_human_parent_and_exact_selectors() {
         let file = tempfile::NamedTempFile::new().unwrap();
         let defaults = super::super::tests::sample_defaults();
-        let store = crate::store::Store::open(file.path(), &[100, 101], &defaults).unwrap();
+        let (mut app, _db) = super::super::tests::sample_app();
+        Arc::get_mut(&mut app.shared).unwrap().store =
+            crate::store::Store::open(file.path(), &[100, 101], &defaults).unwrap();
+        let store = &app.shared.store;
         let cfg: crate::interaction::InteractionConfig = serde_json::from_value(
             json!({"human_id":100,"chat_id":-1001,"topic_id":1,"targets":[{"name":"Work","topic_id":7}]}),
         )
@@ -517,7 +589,7 @@ mod tests {
                 .unwrap();
         }
         let args = json!({"selectors":["t7","t8","t9","t1"],"parent_instruction":"input-1","request_id":"ctl-1","reason":"done"});
-        let refused = controller(&store, &cfg, 100, "archive", &args, false);
+        let refused = controller(&app, &cfg, 100, "archive", &args, false).await;
         assert_eq!(refused["kind"], "archive_rejected");
         assert!(
             refused["reason"]
@@ -531,12 +603,12 @@ mod tests {
             .unwrap()
             .remove("parent_instruction");
         assert_eq!(
-            controller(&store, &cfg, 100, "archive", &missing, true)["kind"],
+            controller(&app, &cfg, 100, "archive", &missing, true).await["kind"],
             "archive_rejected"
         );
         let names = json!({"selectors":["Work"],"parent_instruction":"input-1","request_id":"ctl-0","reason":"done"});
         assert_eq!(
-            controller(&store, &cfg, 100, "archive", &names, true)["kind"],
+            controller(&app, &cfg, 100, "archive", &names, true).await["kind"],
             "archive_rejected"
         );
         assert!(
@@ -545,7 +617,7 @@ mod tests {
                 .unwrap()
         );
 
-        let done = controller(&store, &cfg, 100, "archive", &args, true);
+        let done = controller(&app, &cfg, 100, "archive", &args, true).await;
         let outcomes = done["receipts"]
             .as_array()
             .unwrap()
@@ -562,13 +634,13 @@ mod tests {
             ]
         );
         assert_eq!(
-            controller(&store, &cfg, 100, "archive", &args, true)["receipts"],
+            controller(&app, &cfg, 100, "archive", &args, true).await["receipts"],
             done["receipts"]
         );
         assert!(store.interaction_target_labels(&cfg).unwrap().is_empty());
         let restore = json!({"selector":"t7","parent_instruction":"input-2","request_id":"ctl-2"});
         assert_eq!(
-            controller(&store, &cfg, 100, "restore", &restore, true)["receipts"][0]["outcome"],
+            controller(&app, &cfg, 100, "restore", &restore, true).await["receipts"][0]["outcome"],
             "restored"
         );
         assert_eq!(store.interaction_target_labels(&cfg).unwrap().len(), 1);

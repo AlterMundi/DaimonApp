@@ -540,6 +540,7 @@ const BOT_STATE: &[(&str, Writer)] = &[
     ("forum_cleanup", Writer::ChatThread),
     ("stop_notice", Writer::ChatThreadSuffix),
     ("goal_recovery_policy", Writer::ChatThreadSuffix),
+    ("archive_console_release", Writer::ChatThreadSuffix),
     ("portable_goal_control", Writer::HumanChatThread),
     ("provider_quota_notice", Writer::HarnessSession),
     ("fork_notice", Writer::Native),

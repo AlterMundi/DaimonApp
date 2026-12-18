@@ -994,6 +994,34 @@ function modelCatalog(models) {
 
 async function main() {
   const [flag, path, ...extra] = process.argv.slice(2);
+  if (flag === '--console-inventory' && path === undefined) {
+    const child = spawn('/usr/bin/python3', ['-B',
+      join(dirname(new URL(import.meta.url).pathname), 'console-worker.py'), flag],
+      { stdio: ['ignore', 'inherit', 'inherit'] });
+    const [code] = await once(child, 'exit');
+    process.exitCode = code ?? 1;
+    return;
+  }
+  if (flag === '--console-lifecycle' && extra.length === 0) {
+    const request = (await frames(process.stdin).next()).value;
+    if (!closed(request, ['topicId', 'sessionId', 'workspace', 'action'])
+        || !/^[1-9][0-9]{0,18}$/.test(request.topicId ?? '')
+        || !UUID.test(request.sessionId) || typeof request.workspace !== 'string'
+        || !isAbsolute(request.workspace) || !['health', 'park'].includes(request.action)) {
+      throw new Error('Invalid console lifecycle coordinates');
+    }
+    const profile = await consoleSelection(request.topicId);
+    if (!profile) throw new Error('No owner-selected console for this topic');
+    const { topicId, ...coordinates } = request;
+    const child = spawn('/usr/bin/python3', ['-B',
+      join(dirname(new URL(import.meta.url).pathname), 'console-worker.py'), flag, profile],
+      { stdio: ['pipe', 'inherit', 'inherit'] });
+    const finished = once(child, 'exit');
+    child.stdin.end(JSON.stringify(coordinates) + '\n');
+    const [code] = await finished;
+    process.exitCode = code ?? 1;
+    return;
+  }
   if (['--console-terminal-receipt', '--console-input-receipt', '--console-unanswered-receipt', '--console-correction-receipt'].includes(flag) && extra.length === 0) {
     const request = (await frames(process.stdin).next()).value;
     if (!closed(request, ['topicId', 'inputId', 'sessionId', 'workspace'])

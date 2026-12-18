@@ -3666,8 +3666,14 @@ Default lists omit archived sessions: controller `targets` and capabilities,
 first". A human message that arrives in an archived Telegram topic is not
 submitted to a harness. The owner gets a notice to restore the session
 before writing again. The canonical turn writer also refuses archived
-sessions, including an admission racing the archive transaction. The legacy
-archive control does not tear down a live native console or its subprocesses.
+sessions, including an admission racing the archive transaction. The archive
+receipt reports console release separately. For a live managed Claude console,
+Gateway asks its adapter to stop the idle, exact native console and its MCP
+processes, after the archive has blocked new work. A blocked or unconfirmed
+release does not undo the archive and must not be treated as a confirmed stop.
+Repeating the same request returns its retained release receipt without stopping
+the console again. No active managed unit is an inventory observation, not a
+claim that Gateway stopped a process.
 
 ### Owner control (local owner socket only)
 
