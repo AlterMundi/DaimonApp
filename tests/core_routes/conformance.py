@@ -49,6 +49,9 @@ def main():
             bad = code != 0 or counts['failed'] or not results
             failed |= bool(bad)
             print(f"{'FAIL' if bad else 'PASS'} {route:16} passed {counts['passed']:2} failed {counts['failed']:2} skipped {counts['skipped']:2}", flush=True)
+            for x in results:
+                if x['status'] == 'passed':
+                    print(f"PASS {route} {x['case']}")
             if bad:
                 print('failed:', ', '.join(summary[route]['failures']) or 'the suite itself')
                 print(text[-4000:])

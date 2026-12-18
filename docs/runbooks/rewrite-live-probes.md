@@ -13,7 +13,7 @@ not a failure. Tests: `python3 -B scripts/live_probes_test.py` (in CI).
 
 | probe | what it shows | configuration |
 |---|---|---|
-| `canary_turn` | one original reaches the canary target through the serving Gateway, is answered once and is visible (daimon-deploy's canary; the target's worker is `deploy/daimon-deploy/canary_worker.py`, zero quota) | `gateway`, `profile`, `target`, optional `timeout_seconds`, `require_publication` |
+| `canary_turn` | one original reaches the canary target through the serving Gateway and its reply is visible (daimon-deploy's canary; the target's worker is `deploy/daimon-deploy/canary_worker.py`, zero quota). It proves visibility, not exactly one reply: that is the journeys' (J1, J16) | `gateway`, `profile`, `target`, optional `timeout_seconds`, `require_publication` |
 | `entry_health` | the new core's entry answers `/v1/health` with every MCP server and plugin `configured` and its standing identity `valid` | `status` (the entry's `host:port`) |
 | `heartbeat_mailbox` | `heartbeat status` is `healthy` (no lane breaks its liveness invariant) and Messaging reads the configured inbox | `gateway`, `profile` |
 | `alerts_delivery` | Daimon Alerts reports `healthy` and no notice is `pending` or `uncertain` for longer than the bound | `url`, `token_file` (a credential with the `status` and `read` grants), optional `max_age_minutes` (15) |

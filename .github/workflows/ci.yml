@@ -175,7 +175,15 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
       - run: python3 -B deploy/daimon-deploy/test_daimon_deploy.py -v
       - run: python3 -B scripts/model_registry_test.py -v
-      - run: python3 -B scripts/process_lease_test.py -v
+      - run: |
+          set -o pipefail
+          python3 -B scripts/process_lease_test.py -v 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-deploy-tool.txt" process_lease_test
+      - name: Keep the cases that passed, for the v1 acceptance check (#1638)
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
+        with:
+          name: v1-ran-deploy-tool
+          path: ${{ runner.temp }}/v1-ran-deploy-tool.txt
+          if-no-files-found: error
   speech-rendering:
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -533,11 +541,19 @@ jobs:
       - name: Flip of a real old-engine conversation to the new core and back (core M4 gate, R2/R3)
         run: |
           cargo build --locked -p daimon-test-entry -p daimon-adapter-reference -p daimon-engine-flag -p daimon-continuity-bridge
-          python3 -B tests/core_journeys/j_flip_old.py target/debug/daimon-test-entry target/debug/daimon-reference-adapter target/release/telecodex target/debug/daimon-engine-flag target/debug/daimon-continuity-bridge
+          set -o pipefail
+          python3 -B tests/core_journeys/j_flip_old.py target/debug/daimon-test-entry target/debug/daimon-reference-adapter target/release/telecodex target/debug/daimon-engine-flag target/debug/daimon-continuity-bridge 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-text-io-conversation.txt" j_flip_old
       - name: The production entry of the new core with the real old engine (#Rewrite, requirement 3)
         run: |
           cargo build --locked -p daimon-entry -p daimon-adapter-reference -p daimon-engine-flag
-          python3 -B tests/core_journeys/j_rewrite_entry.py target/debug/daimon-entry target/debug/daimon-reference-adapter target/release/telecodex target/debug/daimon-engine-flag
+          set -o pipefail
+          python3 -B tests/core_journeys/j_rewrite_entry.py target/debug/daimon-entry target/debug/daimon-reference-adapter target/release/telecodex target/debug/daimon-engine-flag 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-text-io-conversation.txt" j_rewrite_entry
+      - name: Keep the cases that passed, for the v1 acceptance check (#1638)
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
+        with:
+          name: v1-ran-text-io-conversation
+          path: ${{ runner.temp }}/v1-ran-text-io-conversation.txt
+          if-no-files-found: error
       - name: The M5 driver's old-engine steps against an isolated Gateway (M5 review r3)
         run: python3 -B scripts/m5/test_m5_move.py target/release/telecodex target/debug/daimon-engine-flag
   # The reverse door (#1728): four rigs of the real old engine and the
@@ -572,7 +588,14 @@ jobs:
       - name: The reverse door, a moved topic asks other sessions through the old Gateway (#1728)
         run: |
           cargo build --locked -p daimon-entry -p daimon-adapter-reference -p daimon-engine-flag
-          python3 -B tests/core_journeys/j_reverse_door.py target/debug/daimon-entry target/debug/daimon-reference-adapter target/release/telecodex target/debug/daimon-engine-flag
+          set -o pipefail
+          python3 -B tests/core_journeys/j_reverse_door.py target/debug/daimon-entry target/debug/daimon-reference-adapter target/release/telecodex target/debug/daimon-engine-flag 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-text-io-reverse-door.txt" j_reverse_door
+      - name: Keep the cases that passed, for the v1 acceptance check (#1638)
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
+        with:
+          name: v1-ran-text-io-reverse-door
+          path: ${{ runner.temp }}/v1-ran-text-io-reverse-door.txt
+          if-no-files-found: error
   text-io-matrix:
     needs: [scope, text-build]
     if: needs.scope.outputs.text == 'true'
@@ -941,42 +964,69 @@ jobs:
         run: cargo clippy --locked -p daimon-core -p daimon-continuity-bridge -p daimon-engine-flag -p daimon-entry -p daimon-test-entry -p daimon-adapter-reference -p daimon-conformance -p daimon-adapter-kit -p daimon-adapter-claude -p daimon-adapter-codex -p daimon-adapter-acp -p daimon-attention --all-targets -- -D warnings
       - name: Boundaries, harness names, unwrap, host specifics (§7.1-§7.3, §7.9)
         run: python3 -B scripts/core_boundaries.py
-      - name: The v1 acceptance list names scenarios that exist and run here; the live probes (#1638)
+      - name: The v1 acceptance list is well formed and names cases written in their suites; the live probes (#1638)
         run: |
           python3 -B scripts/v1_acceptance.py --summary
           python3 -B scripts/live_probes_test.py
       - name: Build the adapters, the test entry, the suite, the engine flag and the bridge
         run: cargo build --locked -p daimon-adapter-reference -p daimon-entry -p daimon-test-entry -p daimon-conformance -p daimon-adapter-claude -p daimon-adapter-codex -p daimon-adapter-acp -p daimon-engine-flag -p daimon-continuity-bridge
       - name: Core invariants, one regression per class F1-F16, property tests (§7.5)
-        run: cargo test --locked -p daimon-core
+        run: |
+          set -o pipefail
+          cargo test --locked -p daimon-core 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-core.txt" cargo
       - name: Engine flag, R2/R3 handover, property tests (M4)
-        run: cargo test --locked -p daimon-engine-flag
+        run: |
+          set -o pipefail
+          cargo test --locked -p daimon-engine-flag 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-core.txt" cargo
       - name: Translation between the engines' bundles (M4)
-        run: cargo test --locked -p daimon-continuity-bridge
+        run: |
+          set -o pipefail
+          cargo test --locked -p daimon-continuity-bridge 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-core.txt" cargo
       - name: Conformance suite, reference adapter under every profile (A.4)
-        run: cargo test --locked -p daimon-conformance
+        run: |
+          set -o pipefail
+          cargo test --locked -p daimon-conformance 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-core.txt" cargo
       - name: Unit tests of the entry, the adapters and the kit (scenarios of the v1 acceptance list, #1638)
-        run: cargo test --locked -p daimon-entry -p daimon-test-entry -p daimon-adapter-reference -p daimon-adapter-kit -p daimon-adapter-claude -p daimon-adapter-codex -p daimon-adapter-acp -p daimon-attention
+        run: |
+          set -o pipefail
+          cargo test --locked -p daimon-entry -p daimon-test-entry -p daimon-adapter-reference -p daimon-adapter-kit -p daimon-adapter-claude -p daimon-adapter-codex -p daimon-adapter-acp -p daimon-attention 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-core.txt" cargo
       - name: Parity journeys J1-J7, J16 and the flip journeys through the test entry (M2, M3, M4 gates)
-        run: python3 -B tests/core_journeys/run_all.py target/debug/daimon-test-entry target/debug/daimon-reference-adapter
+        run: |
+          set -o pipefail
+          python3 -B tests/core_journeys/run_all.py target/debug/daimon-test-entry target/debug/daimon-reference-adapter 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-core.txt" run_all
       - name: The same journeys with the engine flag set to the new engine on every entry point (M4 gate)
         env:
           CORE_JOURNEY_ENGINE: new
-        run: python3 -B tests/core_journeys/run_all.py target/debug/daimon-test-entry target/debug/daimon-reference-adapter
+        run: |
+          set -o pipefail
+          python3 -B tests/core_journeys/run_all.py target/debug/daimon-test-entry target/debug/daimon-reference-adapter 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-core.txt" run_all
       - name: Conformance suite on every production adapter route (A.4, R4, M3 gate)
-        run: python3 -B tests/core_routes/conformance.py target/debug --jobs 1 --json conformance-routes.json
+        run: |
+          set -o pipefail
+          python3 -B tests/core_routes/conformance.py target/debug --jobs 1 --json conformance-routes.json 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-core.txt" conformance
       - name: Claude's stream-JSON profiles, Stop, evidence, turn ends, permissions and process ownership (#1674)
-        run: python3 -B tests/core_routes/claude_checks.py target/debug
+        run: |
+          set -o pipefail
+          python3 -B tests/core_routes/claude_checks.py target/debug 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-core.txt" claude_checks
       - name: The Claude account pool, the old engine's own broker under both engines (#1628)
-        run: python3 -B tests/core_routes/pool_checks.py target/debug
+        run: |
+          set -o pipefail
+          python3 -B tests/core_routes/pool_checks.py target/debug 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-core.txt" pool_checks
       - name: The same, the conformance suite and the bridge tests on the pinned official Agent SDK (no model, the Claude fixture)
         run: |
+          set -o pipefail
           npm ci --prefix tests/native_fixtures/agent-sdk --ignore-scripts --omit=optional --omit=peer --no-audit --no-fund
           export CLAUDE_AGENT_SDK_MODULE="$PWD/tests/native_fixtures/agent-sdk/node_modules/@anthropic-ai/claude-agent-sdk/sdk.mjs"
           node --test adapters/claude-contract/*.test.mjs
-          python3 -B tests/core_routes/claude_checks.py target/debug claude-agent-sdk
-          python3 -B tests/core_routes/conformance.py target/debug claude-agent-sdk
-          python3 -B tests/core_routes/journeys.py target/debug claude-agent-sdk codex
+          python3 -B tests/core_routes/claude_checks.py target/debug claude-agent-sdk 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-core.txt" claude_checks
+          python3 -B tests/core_routes/conformance.py target/debug claude-agent-sdk 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-core.txt" conformance
+          python3 -B tests/core_routes/journeys.py target/debug claude-agent-sdk codex 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-core.txt" journeys
+      - name: Keep the cases that passed, for the v1 acceptance check (#1638)
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
+        with:
+          name: v1-ran-core
+          path: ${{ runner.temp }}/v1-ran-core.txt
+          if-no-files-found: error
       - name: Size budgets (A.5, informative)
         run: |
           python3 -B scripts/test_size_budget.py
@@ -1025,15 +1075,21 @@ jobs:
         run: cargo build --locked -p daimon-adapter-reference -p daimon-entry -p daimon-test-entry -p daimon-conformance -p daimon-adapter-claude -p daimon-adapter-codex -p daimon-adapter-acp -p daimon-engine-flag -p daimon-continuity-bridge
       - name: M3 journeys, J4 Claude and Codex both ways, J8-J15 per route (M3 gate)
         if: matrix.part == 'journeys-old'
-        run: python3 -B tests/core_routes/journeys.py target/debug
+        run: |
+          set -o pipefail
+          python3 -B tests/core_routes/journeys.py target/debug 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-core-routes.txt" journeys
       - name: The same M3 journeys with the engine flag set to the new engine on every entry point (M4 gate; J6, J8-J15 per route)
         if: matrix.part == 'journeys-new'
         env:
           CORE_JOURNEY_ENGINE: new
-        run: python3 -B tests/core_routes/journeys.py target/debug
+        run: |
+          set -o pipefail
+          python3 -B tests/core_routes/journeys.py target/debug 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-core-routes.txt" journeys
       - name: Kit exclusivity and journal failure checks (M3 review M3-4)
         if: matrix.part == 'kit'
-        run: python3 -B tests/core_routes/kit_checks.py target/debug
+        run: |
+          set -o pipefail
+          python3 -B tests/core_routes/kit_checks.py target/debug 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-core-routes.txt" kit_checks
       - name: M3 soak evaluator offline checks (evidence must belong to the affected original)
         if: matrix.part == 'soak'
         run: cd tests/core_routes && python3 -B soak_evaluator_test.py
@@ -1043,6 +1099,35 @@ jobs:
       - name: M3 parity soak on every route, smoke (M3 gate)
         if: matrix.part == 'soak'
         run: python3 -B tests/core_routes/soak.py target/debug --smoke --report m3-soak-smoke.json
+      - name: Keep the cases that passed, for the v1 acceptance check (#1638)
+        if: matrix.part != 'soak'
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
+        with:
+          name: v1-ran-core-routes-${{ matrix.part }}
+          path: ${{ runner.temp }}/v1-ran-core-routes.txt
+          if-no-files-found: error
+
+  # The v1 acceptance list (#1638): every case it names passed in this run, as
+  # the runners reported their cases (scripts/v1_ran.py), not as this file reads.
+  v1-acceptance:
+    needs: [scope, core, core-routes, deploy-tool, text-io-conversation, text-io-reverse-door]
+    if: always() && !cancelled()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - name: The cases that passed in each job
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
+        with:
+          pattern: v1-ran-*
+          path: v1-ran
+      - name: Every case the v1 list names passed (journeys of the old engine only when its jobs ran)
+        env:
+          TEXT: ${{ needs.scope.outputs.text }}
+        run: |
+          not_run=
+          if [ "$TEXT" != true ]; then not_run=j_flip_old,j_rewrite_entry,j_reverse_door; fi
+          python3 -B scripts/v1_acceptance.py --summary --not-run "$not_run" --ran v1-ran/*/*.txt
 
   core-dependencies:
     runs-on: ubuntu-latest
