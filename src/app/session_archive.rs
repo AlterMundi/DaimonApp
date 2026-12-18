@@ -407,6 +407,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_human_message_gets_an_archive_notice_without_awakening_the_topic() {
+        let (mut app, _db) = super::super::tests::sample_app();
+        let (base, calls) = missing_thread_telegram();
+        Arc::get_mut(&mut app.shared).unwrap().telegram = TelegramClient::new("token".into(), base);
+        let key = SessionKey::new(100, Some(7));
+        app.shared
+            .store
+            .ensure_session(key, 100, &app.shared.session_defaults)
+            .unwrap();
+        app.shared
+            .store
+            .set_session_codex_thread(key, "retained-native")
+            .unwrap();
+        let archived = owner_command(
+            &app,
+            100,
+            "archive --chat 100 --request-id archive-notice --reason done -- 7",
+        )
+        .await
+        .unwrap();
+        assert_eq!(archived["receipts"][0]["outcome"], "archived");
+        let update = serde_json::from_value(json!({
+            "update_id":17,
+            "message":{"message_id":11,"date":0,"message_thread_id":7,"is_topic_message":true,
+                "chat":{"id":100,"type":"private"},
+                "from":{"id":100,"is_bot":false,"first_name":"Owner"},
+                "text":"May I continue?"}
+        }))
+        .unwrap();
+        Box::pin(app.process_update(update)).await.unwrap();
+        assert!(app.shared.store.session_archived(key).unwrap());
+        assert!(app.workers.lock().await.is_empty());
+        let session = app.shared.store.get_session(key).unwrap().unwrap();
+        assert_eq!(session.codex_thread_id.as_deref(), Some("retained-native"));
+        assert_eq!(calls.lock().unwrap().as_slice(), &["sendMessage"]);
+    }
+
+    #[tokio::test]
     async fn owner_archives_a_private_chat_without_telegram_and_restores_it() {
         let (app, _db, telegram) = app_without_telegram();
         let store = &app.shared.store;
