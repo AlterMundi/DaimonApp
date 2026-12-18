@@ -1240,4 +1240,38 @@ mod tests {
         assert!(!probe_due(&storm, 1_000 + 3_599));
         assert!(probe_due(&storm, 1_000 + 3_600));
     }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn console_health_notices_are_visible_with_telegram_disabled() -> Result<()> {
+        let (mut app, _db) = super::super::tests::sample_app();
+        let receiver = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let shared = Arc::get_mut(&mut app.shared).unwrap();
+        shared.config.telegram.enabled = false;
+        shared.telegram = TelegramClient::new(
+            "fixture".into(),
+            format!("http://{}", receiver.local_addr()?),
+        );
+        let key = SessionKey::new(100, Some(7));
+        shared
+            .store
+            .ensure_session(key, 100, &shared.session_defaults)?;
+        shared
+            .store
+            .set_session_codex_thread(key, "native-fixture")?;
+        let (_, text) = console_health_notice("console_writer_busy", false).unwrap();
+        routing::notice_topic(app.shared.clone(), key, text.clone());
+        let stream = app.shared.store.integrator_stream_page(
+            100,
+            0,
+            crate::store::INTEGRATOR_STREAM_PAGE,
+        )?;
+        assert!(stream.to_string().contains(&text));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(30), receiver.accept())
+                .await
+                .is_err()
+        );
+        Ok(())
+    }
 }
