@@ -2,10 +2,10 @@ import { isAbsolute } from 'node:path';
 // Bounded foreground operations using the owner-selected local reader.
 import { execFile } from 'node:child_process';
 
-function query(command, flag, input, signal, env, maxBuffer) {
+function query(command, flag, input, signal, env, maxBuffer, timeout = 8_000) {
   return new Promise((resolve, reject) => {
     const child = execFile(command[0], [...command.slice(1), flag], {
-      signal, env, timeout: 8_000, maxBuffer, encoding: 'utf8',
+      signal, env, timeout, maxBuffer, encoding: 'utf8',
     }, (error, stdout) => {
       if (error) {
         reject(new Error('Selected owner observation unavailable'));
@@ -23,8 +23,8 @@ export function inspectMatrixStatus(command, source, signal, env) {
   return query(command, '--body-status', { source }, signal, env, 16 * 1024);
 }
 
-export function readDmkObservation(command, request, signal) {
-  return query(command, '--request-stdin', request, signal, { PATH: '/usr/bin:/bin' }, 32 * 1024);
+export function readDmkObservation(command, request, signal, timeout) {
+  return query(command, '--request-stdin', request, signal, { PATH: '/usr/bin:/bin' }, 32 * 1024, timeout);
 }
 
 export function validObservationCommand(command) {
