@@ -48,10 +48,11 @@ def main():
                               'failures': {x['case']: (x.get('detail') or '')[:400] for x in results if x['status'] == 'failed'}}
             bad = code != 0 or counts['failed'] or not results
             failed |= bool(bad)
-            print(f"{'FAIL' if bad else 'PASS'} {route:16} passed {counts['passed']:2} failed {counts['failed']:2} skipped {counts['skipped']:2}", flush=True)
+            # A route's summary is not a case: only `PASS route case` names one (scripts/v1_ran.py).
+            print(f"ROUTE {route:16} {'FAILED' if bad else 'ok'} passed {counts['passed']:2} failed {counts['failed']:2} skipped {counts['skipped']:2}", flush=True)
             for x in results:
-                if x['status'] == 'passed':
-                    print(f"PASS {route} {x['case']}")
+                if x['status'] in ('passed', 'skipped'):
+                    print(f"{'PASS' if x['status'] == 'passed' else 'SKIP'} {route} {x['case']}", flush=True)
             if bad:
                 print('failed:', ', '.join(summary[route]['failures']) or 'the suite itself')
                 print(text[-4000:])
