@@ -1,14 +1,14 @@
 //! #1728: with `outside_consult` a conversation may consult one this core
 //! does not serve. The core opens the consultation and keeps its state; the
 //! request itself is the other engine's to keep, so no original is queued
-//! here. It must stand on a human original, and the depth an incoming
-//! request carries counts against the chain bound.
+//! here. It must stand on the turn's own human original, fixed when it
+//! opens.
 
 mod common;
 
 use common::{Sim, c, caps, config};
 use daimon_core::contract::{
-    AdapterEvent, ControllerOp, ControllerRefusal, ControllerReply, Request,
+    AdapterEvent, ContinuationDecision, ControllerOp, ControllerRefusal, ControllerReply, Request,
 };
 use daimon_core::ids::{RequestId, SessionId, TurnId};
 use daimon_core::model::{Author, ConsultScope, ConsultationState, Visibility};
@@ -112,13 +112,37 @@ fn outside_only_on_a_human_original() {
     );
 }
 
-/// The goal keeps the human original that set it; a later call stands on it.
-fn with_goal(s: &mut Sim) -> SessionId {
+/// The harness asks to continue the current goal; the turn it gets.
+fn continued(s: &mut Sim, sid: &SessionId) -> TurnId {
+    let goal_revision = s.obs().goals[0].revision;
+    let request = RequestId::new("r");
+    s.event(
+        sid,
+        AdapterEvent::ContinuationRequest {
+            request,
+            goal_revision,
+        },
+    );
+    match s.take_request(sid, |r| matches!(r, Request::Continuation { .. })) {
+        Some(Request::Continuation {
+            decision: ContinuationDecision::Continue { turn },
+            ..
+        }) => turn,
+        other => panic!("not continued: {other:?}"),
+    }
+}
+
+/// A goal's authority alone is not pinned to a human original: its
+/// continuation is refused, while a fresh human question beside it asks,
+/// on that question, which stays its parent whatever comes after.
+#[test]
+fn only_a_turn_with_its_own_human_original_asks_outside() {
+    let mut s = sim(true);
     let sid = s.conversation("c1", "alpha");
-    let set = s.say("c1", "set a goal");
+    s.say("c1", "set a goal");
     let (turn, _) = s.start(&sid);
     let reply = op(
-        s,
+        &mut s,
         &sid,
         &turn,
         ControllerOp::GoalSet {
@@ -127,70 +151,75 @@ fn with_goal(s: &mut Sim) -> SessionId {
     );
     assert!(matches!(reply, ControllerReply::Ok { .. }), "{reply:?}");
     s.complete(&sid, &turn, "set");
-    assert_eq!(s.obs().goals[0].original, Some(set));
-    sid
-}
-
-#[test]
-fn a_goal_carries_the_human_original_that_set_it() {
-    let mut s = sim(true);
-    with_goal(&mut s);
-    let reply = by_token(&mut s, ask_c9());
+    let turn = continued(&mut s, &sid);
+    let reply = op(&mut s, &sid, &turn, ask_c9());
+    assert!(
+        matches!(
+            reply,
+            ControllerReply::Refused {
+                reason: ControllerRefusal::NoOriginal
+            }
+        ),
+        "{reply:?}"
+    );
+    s.complete(&sid, &turn, "went on");
+    let question = s.say("c1", "ask c9 now");
+    let (turn, _) = s.start(&sid);
+    let reply = op(&mut s, &sid, &turn, ask_c9());
     assert!(matches!(reply, ControllerReply::Ok { .. }), "{reply:?}");
-    assert_eq!(s.obs().consultations.len(), 1);
+    s.complete(&sid, &turn, "asked");
+    s.say("c1", "another question");
+    s.serve(&sid, "answered");
+    assert_eq!(s.obs().consultations[0].original, Some(question));
 }
 
-/// Two engines' conversations that ask each other: the depth the request
-/// carries goes on counting here, and the bound holds across the two.
+/// Two engines' conversations that ask each other: the turn that serves
+/// another session's request has no human original of its own, so it asks
+/// no one, and the chain ends there across both entries.
 #[test]
-fn the_depth_a_request_carries_meets_the_chain_bound() {
-    let limit = config().consult_chain_limit;
-    for (depth, open) in [(limit - 1, true), (limit, false)] {
-        let mut s = sim(true);
-        let sid = with_goal(&mut s);
-        let author = Author::Session {
-            id: "100:7".into(),
-            name: None,
-            request: "r1".into(),
-            parent: None,
-            depth,
-        };
-        s.request_from("c1", "and you?", author);
-        // A request gives its turn no authority of its own; the session's
-        // own capability, while that turn runs, stands on the goal.
-        s.start(&sid);
-        let reply = by_token(&mut s, ask_c9());
-        if open {
-            assert!(matches!(reply, ControllerReply::Ok { .. }), "{reply:?}");
-            assert_eq!(s.obs().consultations[0].depth, depth);
-        } else {
-            assert!(
-                matches!(
-                    reply,
-                    ControllerReply::Refused {
-                        reason: ControllerRefusal::ConsultationChainTooLong,
-                        ..
-                    }
-                ),
-                "{reply:?}"
-            );
-        }
-    }
+fn a_turn_that_serves_another_sessions_request_asks_no_one() {
+    let mut s = sim(true);
+    let sid = s.conversation("c1", "alpha");
+    let author = Author::Session {
+        id: "100:7".into(),
+        name: None,
+        request: "r1".into(),
+        parent: None,
+    };
+    s.request_from("c1", "and you?", author);
+    let (turn, _) = s.start(&sid);
+    let reply = op(&mut s, &sid, &turn, ask_c9());
+    assert!(
+        matches!(
+            reply,
+            ControllerReply::Refused {
+                reason: ControllerRefusal::NoOriginal
+            }
+        ),
+        "{reply:?}"
+    );
 }
 
-/// After the deadline the asker is told once that the answer still comes;
-/// it is not told that the consultation is over.
+/// Past its deadline an outside consultation stays open: its entry keeps
+/// asking. Only after a Stop does it end, and a later answer is not read.
 #[test]
-fn outside_the_deadline_is_a_notice_not_an_end() {
+fn outside_only_a_stop_ends_the_wait() {
     let mut s = sim(true);
     asked(&mut s);
     s.advance(config().consultation_deadline_ms + 1);
-    let texts: Vec<String> = s.obs().originals.into_iter().map(|o| o.text).collect();
+    assert_eq!(s.obs().consultations[0].state, ConsultationState::Open);
+    let t = s.t();
+    s.core.stop(t, &c("c1"), &common::human()).unwrap();
+    s.drain();
+    s.advance(config().consultation_deadline_ms + 1);
+    let obs = s.obs();
+    assert!(matches!(
+        obs.consultations[0].state,
+        ConsultationState::Expired { .. }
+    ));
     assert!(
-        texts
+        obs.originals
             .iter()
-            .any(|t| t == "No answer yet. It still comes, as a session result."),
-        "{texts:?}"
+            .any(|o| o.text == "No answer came before the Stop; a later one is kept, not read."),
     );
-    assert!(!texts.iter().any(|t| t.contains("expired")), "{texts:?}");
 }

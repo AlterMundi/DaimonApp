@@ -29,8 +29,7 @@ impl std::error::Error for SessionDependencyLimit {}
 
 impl SessionRequest {
     /// Its obligation. One a conversation of the new engine asked names its
-    /// consultation there and the depth it carries (#1728), so that its result
-    /// returns to that consultation and the chain goes on counting.
+    /// consultation there (#1728), so that its result returns to it.
     pub(crate) fn obligation(
         &self,
         executor: SessionKey,
@@ -43,11 +42,8 @@ impl SessionRequest {
             instruction,
             &self.epoch,
         );
-        if self.caller_native == crate::engine_flag::NEW_ENGINE
-            && let Some((consultation, depth)) = self.caller_turn.rsplit_once('/')
-        {
-            o.author["consultation"] = consultation.into();
-            o.author["depth"] = depth.parse::<u32>().unwrap_or_default().into();
+        if self.caller_native == crate::engine_flag::NEW_ENGINE {
+            o.author["consultation"] = self.caller_turn.clone().into();
         }
         o
     }
@@ -1636,31 +1632,14 @@ impl Store {
                 )
                 .optional()?;
             let Some(raw) = raw else { return Ok(()) };
-            let original: crate::telegram::Update = serde_json::from_str(&raw)?;
-            let Some(message) = original.message.as_ref() else {
+            let Some(found) = telegram_source_on(tx, &raw, caller, human, update, bot)? else {
                 return Ok(());
             };
-            if message.chat.id != caller.chat_id
-                || message.message_thread_id.unwrap_or_default() != caller.thread_id
-                || message
-                    .from
-                    .as_ref()
-                    .is_none_or(|user| user.id != human || user.is_bot)
-                || !(original.direct_human_text
-                    || (original.direct_human_attachment && message.voice.is_some()))
-            {
-                return Ok(());
-            }
-            let Ok((text, transcription)) = super::voice::content_on(tx, &original, human) else {
-                // Attachment-only direct messages have no text authority.
-                return Ok(());
+            let target_sessions = std::mem::take(&mut source.target_sessions);
+            source = SourceInput {
+                target_sessions,
+                ..found
             };
-            source.channel = format!("telegram:{bot}");
-            source.event_id = update.to_string();
-            source.update_id = Some(update);
-            source.origin.message_id = Some(message.message_id);
-            source.text = text;
-            source.transcription = transcription;
         } else if let Some(id) = client.strip_prefix("conversation:") {
             let input = super::conversation_inputs::read_on(tx, id, human)?;
             if input.entry != caller
@@ -3016,11 +2995,58 @@ pub(crate) fn reconcile_requests_on(
     Ok(stale)
 }
 
+/// The paired human's own direct message of a Telegram update in `caller`'s
+/// topic, as the source of a direct parent; None when it is not one.
+/// Attachment-only direct messages have no text authority.
+fn telegram_source_on(
+    tx: &Connection,
+    raw: &str,
+    caller: SessionKey,
+    human: i64,
+    update: i64,
+    bot: i64,
+) -> Result<Option<SourceInput>> {
+    let original: crate::telegram::Update = serde_json::from_str(raw)?;
+    let Some(message) = original.message.as_ref() else {
+        return Ok(None);
+    };
+    if message.chat.id != caller.chat_id
+        || message.message_thread_id.unwrap_or_default() != caller.thread_id
+        || message
+            .from
+            .as_ref()
+            .is_none_or(|user| user.id != human || user.is_bot)
+        || !(original.direct_human_text
+            || (original.direct_human_attachment && message.voice.is_some()))
+    {
+        return Ok(None);
+    }
+    let Ok((text, transcription)) = super::voice::content_on(tx, &original, human) else {
+        return Ok(None);
+    };
+    Ok(Some(SourceInput {
+        telegram_files: vec![],
+        telegram_album_members: Vec::new(),
+        tribu_source: None,
+        transcription,
+        channel: format!("telegram:{bot}"),
+        event_id: update.to_string(),
+        update_id: Some(update),
+        human_id: human,
+        target_sessions: vec![],
+        origin: crate::interaction::ReturnRoute {
+            chat_id: caller.chat_id,
+            thread_id: caller.thread_id,
+            message_id: Some(message.message_id),
+        },
+        text,
+    }))
+}
+
 impl Store {
     /// The human original a request of a conversation the new engine serves
     /// stands on (#1728): the paired human's own Telegram message in that
-    /// topic, retained here as its accepted parent and current at each ask
-    /// (the new engine withdraws its requests). None when it is not one.
+    /// topic, retained here as its accepted parent. None when it is not one.
     pub(crate) fn new_engine_parent(
         &self,
         caller: SessionKey,
@@ -3038,45 +3064,12 @@ impl Store {
                 |r| r.get(0),
             )
             .optional()?;
-        let Some(original) =
-            raw.and_then(|raw| serde_json::from_str::<crate::telegram::Update>(&raw).ok())
+        let Some(source) = raw
+            .map(|raw| telegram_source_on(&tx, &raw, caller, human, update, bot))
+            .transpose()?
+            .flatten()
         else {
             return Ok(None);
-        };
-        let Some(message) = original.message.as_ref() else {
-            return Ok(None);
-        };
-        if message.chat.id != caller.chat_id
-            || message.message_thread_id.unwrap_or_default() != caller.thread_id
-            || message
-                .from
-                .as_ref()
-                .is_none_or(|u| u.id != human || u.is_bot)
-        {
-            return Ok(None);
-        }
-        let Ok((text, transcription)) = super::voice::content_on(&tx, &original, human) else {
-            return Ok(None);
-        };
-        if text.trim().is_empty() {
-            return Ok(None);
-        }
-        let source = SourceInput {
-            telegram_files: vec![],
-            telegram_album_members: Vec::new(),
-            tribu_source: None,
-            transcription,
-            channel: format!("telegram:{bot}"),
-            event_id: update.to_string(),
-            update_id: Some(update),
-            human_id: human,
-            target_sessions: vec![],
-            origin: crate::interaction::ReturnRoute {
-                chat_id: caller.chat_id,
-                thread_id: caller.thread_id,
-                message_id: Some(message.message_id),
-            },
-            text,
         };
         let (mut parent, fresh) =
             super::interaction::retain_direct_parent_on(&tx, &source, caller, &self.instance_id)?;

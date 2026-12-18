@@ -1740,18 +1740,16 @@ impl Core {
             .consultations
             .values()
             .filter(|c| c.state == ConsultationState::Open && c.deadline <= now)
+            // Outside this core (#1728) only a Stop ends the wait: its entry
+            // keeps asking and tells the asker when it is late.
+            .filter(|c| c.chain_revoked || self.state.conversations.contains_key(&c.to))
             .cloned()
             .collect();
         for mut c in lapsed {
-            // Outside this core (#1728) it is a notice: a later answer still
-            // comes, as a session result, unless a Stop withdrew the request.
-            let text = match (
-                self.state.conversations.contains_key(&c.to),
-                c.chain_revoked,
-            ) {
-                (true, _) => "The consultation expired without an answer.",
-                (false, false) => "No answer yet. It still comes, as a session result.",
-                (false, true) => "No answer came before the Stop; a later one is kept, not read.",
+            let text = if self.state.conversations.contains_key(&c.to) {
+                "The consultation expired without an answer."
+            } else {
+                "No answer came before the Stop; a later one is kept, not read."
             };
             let rid = self.queue_return(&c, text.into());
             c.state = ConsultationState::Expired { original: rid };

@@ -24,7 +24,9 @@ use std::time::{Duration, Instant};
 use daimon_core::engine::Incoming;
 use daimon_core::host::HostHandle;
 use daimon_core::ids::{ConsultationId, ConversationId, Timestamp};
-use daimon_core::model::{Audience, Author, ConsultationState, InputKind, ReturnAddress, Surface};
+use daimon_core::model::{
+    Audience, Author, ConsultationState, InputKind, ReturnAddress, Surface, Visibility,
+};
 use daimon_core::observe::{LogicalAnswer, Observation};
 use daimon_core::{Core, CoreError};
 use daimon_engine_flag::{
@@ -77,21 +79,31 @@ const ASK_AGAIN: Duration = Duration::from_secs(2);
 
 /// Requester (#1728): each open consultation of this conversation for one this
 /// core does not serve goes to the old Gateway's own `session_request`, under
-/// the consultation's id, until the ledger has its obligation (the receipt).
-/// A refusal is its return; an unknown answer is told once and sent again. A
-/// Stop withdraws what the old engine admitted.
+/// the consultation's id and on the human original it was opened on, until
+/// the ledger has its obligation (the receipt). A refusal is its return; no
+/// answer is told once and sent again; past its deadline the asker is told
+/// once that it is still asked. A Stop withdraws what the old engine admitted.
 fn ask(handle: &HostHandle, config: &Config, flag: &Flag, socket: &Path) {
     static LAST: Mutex<Option<HashMap<String, Instant>>> = Mutex::new(None);
     let home = ConversationKey::new(&config.conversation.id);
     let Some(view) = call(handle, |core, _| core.observe()) else {
         return;
     };
-    let ours = view.consultations.iter().filter(|c| {
-        c.from.as_str() == home.as_str()
-            && c.state == ConsultationState::Open
-            && !view.conversations.iter().any(|v| v.id == c.to)
-    });
-    for c in ours {
+    let pending: Vec<_> = view
+        .consultations
+        .into_iter()
+        .filter(|c| {
+            c.from.as_str() == home.as_str()
+                && c.state == ConsultationState::Open
+                && !view.conversations.iter().any(|v| v.id == c.to)
+        })
+        .collect();
+    let mut last = LAST
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let last = last.get_or_insert_with(HashMap::new);
+    last.retain(|cid, _| pending.iter().any(|c| c.id.as_str() == cid));
+    for c in pending {
         let cid = c.id.as_str();
         let Some(Ok(known)) = flag.with(|s| s.consultation_obligation(&home, cid)) else {
             continue;
@@ -102,31 +114,27 @@ fn ask(handle: &HostHandle, config: &Config, flag: &Flag, socket: &Path) {
             }
             continue;
         }
-        {
-            let mut last = LAST
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let last = last.get_or_insert_with(HashMap::new);
-            if known.is_some() || last.get(cid).is_some_and(|at| at.elapsed() < ASK_AGAIN) {
-                continue;
-            }
-            last.insert(cid.to_string(), Instant::now());
+        if c.deadline.0 <= now() {
+            let late = told(&home, &c.id, &c.to, None);
+            let _ = call(handle, move |core, now| core.receive(now, late));
         }
-        let goal = view.goals.iter().find(|g| g.conversation == c.from);
-        let parent = c
-            .original
-            .as_ref()
-            .or(goal.and_then(|g| g.original.as_ref()));
-        let parent = view.originals.iter().find(|o| Some(&o.id) == parent);
+        if known.is_some() || last.get(cid).is_some_and(|at| at.elapsed() < ASK_AGAIN) {
+            continue;
+        }
+        last.insert(cid.to_string(), Instant::now());
+        let parent = view
+            .originals
+            .iter()
+            .find(|o| c.original.as_ref() == Some(&o.id));
         let request = json!({"new_engine_request": {
             "consultation": cid, "from": home.as_str(), "selector": c.to.as_str(),
-            "text": c.question, "parent": parent.and_then(|o| o.dedup.clone()), "depth": c.depth + 1,
+            "text": c.question, "parent": parent.and_then(|o| o.dedup.clone()),
+            "private": c.visibility == Visibility::Private,
         }});
         let answer = gateway(socket, &request);
-        let (cid, to) = (c.id.clone(), c.to.clone());
         let home = home.clone();
         let _ = call(handle, move |core, now| {
-            answered(core, now, &home, &cid, &to, answer)
+            answered(core, now, &home, &c.id, &c.to, answer)
         });
     }
 }
@@ -148,11 +156,13 @@ fn answered(
                 .or(r["kind"].as_str())
                 .unwrap_or("refused");
             let text = format!("The Gateway refused the request to {to}: {why}");
-            core.receive_consultation_return(now, cid, text, None)
+            core.receive_consultation_return(now, cid, text, None, None)
                 .map(|_| ())
         }
         Ok(_) => Ok(()),
-        Err(why) => core.receive(now, told(home, cid, to, &why)).map(|_| ()),
+        Err(why) => core
+            .receive(now, told(home, cid, to, Some(&why)))
+            .map(|_| ()),
     }
 }
 
@@ -178,17 +188,34 @@ fn gateway(socket: &Path, request: &Value) -> Result<Value, String> {
     }
 }
 
-/// The asker is told once that its request is not confirmed: the core keeps
-/// that it was told, also across a restart.
-fn told(home: &ConversationKey, cid: &ConsultationId, to: &ConversationId, why: &str) -> Incoming {
-    let text = format!(
-        "Your request {cid} to {to} is not confirmed yet ({why}). It is sent again by itself; do not repeat it."
-    );
+/// The asker is told once that its request is not confirmed (`why`), and
+/// once that it is late: the core keeps that it was told, also across a
+/// restart.
+fn told(
+    home: &ConversationKey,
+    cid: &ConsultationId,
+    to: &ConversationId,
+    why: Option<&str>,
+) -> Incoming {
+    let (text, key) = match why {
+        Some(why) => (
+            format!(
+                "Your request {cid} to {to} is not confirmed yet ({why}). It is sent again by itself; do not repeat it."
+            ),
+            "unconfirmed",
+        ),
+        None => (
+            format!(
+                "No answer yet to your request {cid} to {to}. It is still asked; the answer comes here when it is given."
+            ),
+            "late",
+        ),
+    };
     internal(
         home.as_str(),
         "session_request".into(),
         text,
-        format!("unconfirmed:{cid}"),
+        format!("{key}:{cid}"),
     )
 }
 
@@ -414,18 +441,12 @@ fn receive_event(
             .consultations
             .into_iter()
             .find(|c| c.id == cid);
-        match c.map(|c| (c.state, c.answer)) {
-            Some((ConsultationState::Open, _)) => {
-                let rid =
-                    core.receive_consultation_return(now, &cid, answer.clone(), Some(answer))?;
-                if let Some(rid) = rid {
-                    return Ok(rid.0);
-                }
+        if c.is_some_and(|c| c.state == ConsultationState::Open) {
+            let rid =
+                core.receive_consultation_return(now, &cid, answer.clone(), Some(answer), dedup)?;
+            if let Some(rid) = rid {
+                return Ok(rid.0);
             }
-            Some((ConsultationState::Returned { original }, Some(a))) if a == answer => {
-                return Ok(original.0);
-            }
-            _ => {}
         }
     }
     core.receive(now, incoming).map(|r| r.original.0)
@@ -464,7 +485,6 @@ mod tests {
             name: None,
             request: request.into(),
             parent: None,
-            depth: 0,
         }
     }
 
@@ -606,7 +626,6 @@ mod tests {
                     name: None,
                     request: "r1".into(),
                     parent: None,
-                    depth: 0,
                 },
             );
             let (turn, _) = s.start(&sid);
@@ -681,8 +700,9 @@ mod tests {
     }
 
     /// A progress leaves the consultation open; the final answer is its
-    /// return, once also when delivered again; what comes after it is a
-    /// session result; a withdrawn request's answer is never read.
+    /// return, once also when its event is delivered again; another event,
+    /// even with the same text, is a session result; a withdrawn request's
+    /// answer is never read.
     #[test]
     fn the_final_answer_closes_the_consultation_and_progress_does_not() {
         let (mut s, cid) = asking(daimon_core::Store::memory().unwrap_or_else(|e| panic!("{e}")));
@@ -703,8 +723,10 @@ mod tests {
             }
         );
         assert_eq!(take(&mut s, &last, false).0, first);
-        let later = answer(&cid, 3, EventKind::Completed, "and more");
+        // Another event with the very same text is another result.
+        let later = answer(&cid, 3, EventKind::Completed, "whole");
         let (result, _) = take(&mut s, &later, false);
+        assert_ne!(result, first);
         let view = s.obs();
         let o = view.originals.iter().find(|o| o.id.as_str() == result);
         let o = o.unwrap_or_else(|| panic!("no session result"));

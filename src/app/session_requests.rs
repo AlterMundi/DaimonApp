@@ -719,8 +719,7 @@ pub(super) fn tool_call(
                         return Ok(json!({"kind":"session_request_rejected","admitted":false,
                             "reason":"Supply parent_instruction from coordination_inputs, a stable request_id, the destination and scoped text."}));
                     }
-                    let selector=args.selector.strip_prefix("/self#").or_else(||args.selector.strip_prefix('#')).unwrap_or(&args.selector);
-                    let targets=if selector=="general" {vec![cfg.entry()]} else {cfg.resolve(selector)};
+                    let targets=selected(&cfg,&args.selector);
                     if targets.len()!=1{ return Ok(json!({"kind":"clarification_required","selector":args.selector,"candidates":targets,"admitted":false})); }
                     // A topic served by the new engine takes no requests from
                     // this engine with no door to it and cross-engine
@@ -866,11 +865,28 @@ pub(super) fn tool_call(
     recv
 }
 
+/// The topics a selector names, as `session_request` reads it.
+fn selected(
+    cfg: &crate::interaction::InteractionConfig,
+    selector: &str,
+) -> Vec<crate::models::SessionKey> {
+    let selector = selector
+        .strip_prefix("/self#")
+        .or_else(|| selector.strip_prefix('#'))
+        .unwrap_or(selector);
+    if selector == "general" {
+        vec![cfg.entry()]
+    } else {
+        cfg.resolve(selector)
+    }
+}
+
 /// A request of a conversation the new engine serves (#1728), asked through
 /// the owner socket by its entry: the same selector and admission as this
 /// engine's own, under the human original it stands on, with the core's
-/// consultation as its request id. Only a decision answers `admitted: false`;
-/// an error is unknown to the entry, which asks again with the same id.
+/// consultation as its request id and its audience. What is decided answers
+/// `admitted: false` and is final; only a store failure is an error, which
+/// the entry does not know the outcome of and asks again with the same id.
 pub(super) async fn of_new_engine(app: &App, human: i64, request: Value) -> Result<Value> {
     #[derive(serde::Deserialize)]
     #[serde(deny_unknown_fields)]
@@ -880,40 +896,34 @@ pub(super) async fn of_new_engine(app: &App, human: i64, request: Value) -> Resu
         selector: String,
         text: String,
         parent: Option<String>,
-        depth: u32,
+        private: bool,
     }
-    let asked: Asked =
-        serde_json::from_value(request).context("Invalid request of the new engine")?;
     let refused = |reason: &str| {
         Ok(json!({"kind":"session_request_rejected","admitted":false,"reason":reason}))
     };
+    let Ok(asked) = serde_json::from_value::<Asked>(request) else {
+        return refused("Invalid request of the new engine.");
+    };
     let flag = &app.shared.engine_flag;
-    let caller =
-        super::telegram_ingress::conversation_key(&asked.from).context("Invalid conversation")?;
+    let (Some(caller), Some(config)) = (
+        super::telegram_ingress::conversation_key(&asked.from),
+        app.shared.config.interaction.as_ref(),
+    ) else {
+        return refused("No such conversation, or interaction is off.");
+    };
     if !flag.foreign(caller)? {
         return refused("The asking conversation is not served by the new engine.");
     }
-    let config = app
-        .shared
-        .config
-        .interaction
-        .as_ref()
-        .context("Interaction is off")?;
     let cfg = app.shared.store.interaction_profile(config)?;
-    let selector = asked.selector.strip_prefix('#').unwrap_or(&asked.selector);
-    let targets = if selector == "general" {
-        vec![cfg.entry()]
-    } else {
-        cfg.resolve(selector)
-    };
+    let targets = selected(&cfg, &asked.selector);
     let [target] = targets[..] else {
         return Ok(
             json!({"kind":"clarification_required","admitted":false,"candidates":targets,
-            "reason":format!("{} topics match {selector:?}.", targets.len())}),
+            "reason":format!("{} topics match {:?}.", targets.len(), asked.selector)}),
         );
     };
-    if flag.refuses_cross_engine(target)? {
-        return refused("The selected topic runs on the new engine, with no door to it.");
+    if flag.refuses_cross_engine(target)? || cfg.arbiter(target).is_some() {
+        return refused("The selected topic takes no request from the new engine.");
     }
     let update = asked
         .parent
@@ -934,12 +944,12 @@ pub(super) async fn of_new_engine(app: &App, human: i64, request: Value) -> Resu
         );
     };
     let across = flag.door(target)?.is_some();
-    // Its native turn is the consultation and the depth it carries there.
+    // Its native turn is the consultation.
     let admitted = app.shared.store.session_request_admission(
         caller,
         human,
         crate::engine_flag::NEW_ENGINE,
-        &format!("{}/{}", asked.consultation, asked.depth),
+        &asked.consultation,
         &parent,
         &asked.consultation,
         target,
@@ -947,15 +957,15 @@ pub(super) async fn of_new_engine(app: &App, human: i64, request: Value) -> Resu
         &tokio_util::sync::CancellationToken::new(),
         None,
         Some(&cfg),
-        None,
+        asked.private.then_some(false),
         None,
         false,
         None,
         across,
     );
     let (call, i, fresh) = match admitted {
-        Err(e) if e.is::<crate::store::SessionDependencyLimit>() => {
-            return refused("The human original reached its limit of requests.");
+        Err(e) if !e.chain().any(|c| c.is::<rusqlite::Error>()) => {
+            return refused(&e.to_string());
         }
         admitted => admitted?,
     };

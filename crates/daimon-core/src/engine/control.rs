@@ -329,8 +329,7 @@ impl Core {
             paused_by: None,
             budget: previous.as_ref().and_then(|g| g.budget),
             accounting: previous.as_ref().map_or(Spend::default(), |g| g.accounting),
-            native_goal_ref: previous.as_ref().and_then(|g| g.native_goal_ref.clone()),
-            original: previous.and_then(|g| g.original),
+            native_goal_ref: previous.and_then(|g| g.native_goal_ref),
             updated_by: by,
             updated_at: self.now,
             braked: None,
@@ -676,10 +675,6 @@ impl Core {
                 if goal_paused {
                     return refused(ControllerRefusal::Paused);
                 }
-                let human = match named.map(|t| self.chain_authority(&conv, t)) {
-                    Some(Authority::Human(o)) => Some(o),
-                    _ => None,
-                };
                 match self.set_goal_inner(
                     &conv.id,
                     objective,
@@ -687,14 +682,7 @@ impl Core {
                         id: conv.id.clone(),
                     },
                 ) {
-                    Ok(view) => {
-                        let goal = self.state.goals.get(&conv.id).cloned();
-                        if let (Some(mut goal), Some(o)) = (goal, human) {
-                            goal.original = Some(o);
-                            self.put_goal(goal);
-                        }
-                        ok(Some(view), None)
-                    }
+                    Ok(view) => ok(Some(view), None),
                     Err(_) => refused(ControllerRefusal::StaleCapability),
                 }
             }
@@ -740,14 +728,9 @@ impl Core {
                     Some(Authority::Goal(revision, author)) => (None, Some((revision, author))),
                     None => (None, None),
                 };
-                // The other engine needs the human original it stands on: the
-                // turn's own, or the one that set the goal it continues.
-                let goal_original = self
-                    .state
-                    .goals
-                    .get(&conv.id)
-                    .and_then(|g| g.original.as_ref());
-                if outside && original.is_none() && goal_original.is_none() {
+                // The other engine needs the human original the turn stands on,
+                // fixed now: a goal's authority alone is not pinned (#1728).
+                if outside && original.is_none() {
                     return refused(ControllerRefusal::NoOriginal);
                 }
                 if self.consult_depth(live.as_ref()) >= self.config.consult_chain_limit {

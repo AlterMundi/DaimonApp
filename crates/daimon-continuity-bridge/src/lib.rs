@@ -621,7 +621,6 @@ pub fn old_to_core(m1: &Value, target: &Target) -> Result<ConversationBundle, Br
                 },
                 native_goal_ref: None,
                 braked: None,
-                original: None,
                 updated_by: author,
                 updated_at: Timestamp(millis(g.get("updated_at"))),
             },

@@ -132,15 +132,14 @@ impl Core {
     /// How many consultations led to one opened now (#1679): one more than
     /// led to the question the turn serves; as many as led to the one whose
     /// return it takes, which is the same step asked again. A request of
-    /// another engine's conversation is a step (#1694), or as many as it
-    /// carries (#1728).
+    /// another engine's conversation is a step (#1694).
     pub(crate) fn consult_depth(&self, live: Option<&Turn>) -> u32 {
         live.into_iter()
             .flat_map(|turn| &turn.originals)
             .filter_map(|o| self.state.originals.get(o))
             .filter_map(|o| {
-                if let Author::Session { depth, .. } = o.author {
-                    return Some(depth.max(1));
+                if matches!(o.author, Author::Session { .. }) {
+                    return Some(1);
                 }
                 let led = self.state.consultations.get(o.consultation.as_ref()?)?;
                 Some(led.depth + u32::from(!is_return(o)))

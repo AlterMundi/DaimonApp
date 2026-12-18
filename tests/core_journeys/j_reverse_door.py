@@ -17,11 +17,17 @@ R2. The Gateway does not answer: #Rewrite is told once that its request is not
 R3. #Rewrite is down when the answer is ready: it reads it once when back.
 R4. A Stop while the answer is pending withdraws the request: the answer is
    kept in the ledger and never read, also after /resume.
-R5. The Gateway refuses (no topic of that name): #Rewrite reads the refusal.
+R5. The Gateway refuses (no topic of that name; #Rewrite itself): #Rewrite
+   reads the refusal, which is final.
 R6. Alpha served by a portable session: one request, one answer.
 R7. Alpha moves to the new core too, with its own entry, and asks #Rewrite:
    through #Rewrite's door, the request is Alpha's (never the human's) on the
    human original, and its answer returns to Alpha's consultation once.
+L1-L3. Late: the notice never ends the request (restarts on both sides of
+   it), a Stop before it sends nothing, a Stop after it keeps the answer
+   unread.
+Every consultation of the reference adapter is private: no bot of either
+engine posts its question (R1, R2, R7).
 
 usage: j_reverse_door.py <daimon-entry> <daimon-reference-adapter> <telecodex> <daimon-engine-flag>
 """
@@ -37,10 +43,12 @@ import j_rewrite_entry as base  # noqa: E402
 from j_rewrite_entry import cli, report, wait  # noqa: E402
 
 
-def gateway_on(x):
+def gateway_on(x, deadline=None):
     """The entry asks through the old Gateway's owner socket."""
     x.kill()
     x.config['gateway'] = str(x.j.socket)
+    if deadline:
+        x.config['core']['consultation_deadline_ms'] = deadline
     (x.root / 'entry.json').write_text(json.dumps(x.config))
     x.start()
 
@@ -52,7 +60,7 @@ def consultations(x, marker):
 def obligations(x, cid, requester=None):
     """The ledger's requests for a consultation (its id is the asking core's)."""
     with sqlite3.connect(x.store) as db:
-        return db.execute("SELECT id, state, json_extract(author, '$.depth') FROM obligations"
+        return db.execute("SELECT id, state FROM obligations"
                           " WHERE json_extract(author, '$.consultation') = ? AND requester = ?",
                           (cid, requester or x.rewrite)).fetchall()
 
@@ -67,7 +75,7 @@ def alpha_answers(x, cid, marker, text, meanwhile=lambda: None):
     one) and answers it, declaring that request, and only it, complete."""
     wait('Alpha took the request', lambda: x.old_read(marker) >= 1, 60)
     meanwhile()
-    [(obligation, _, _)] = obligations(x, cid)
+    [(obligation, _)] = obligations(x, cid)
     with sqlite3.connect(x.store) as db:
         [(instruction,)] = db.execute('SELECT instruction FROM obligations WHERE id = ?', (obligation,)).fetchall()
     # Alpha's own record names the request by its instruction.
@@ -84,8 +92,15 @@ def returned(x, marker):
     return [c for c in consultations(x, marker) if 'returned' in json.dumps(c['state'])]
 
 
-def told(x, cid):
-    return x.originals(lambda o: 'not confirmed' in o['text'] and cid in o['text'])
+def told(x, cid, what='not confirmed'):
+    return x.originals(lambda o: what in o['text'] and cid in o['text'])
+
+
+def shown(x, marker):
+    """Posts of either engine's bot, in any topic, that show the question
+    (the reference harness's own replies quote what it read)."""
+    posts = [m.get('text', '') for m in list(x.bot.sent)] + [m.get('text', '') for m, _ in list(x.j.messages)]
+    return [p for p in posts if marker in p and not p.startswith('Reply:')]
 
 
 def native(x):
@@ -96,10 +111,11 @@ def native(x):
     alpha_answers(x, c['id'], m, f'Alpha answers {m}')
     wait('#Rewrite read the answer', lambda: x.harness_read(f'Alpha answers {m}'), 60)
     time.sleep(2)
-    counts = {'requests_in_alpha': x.old_read(m), 'obligations': [s for _, s, _ in obligations(x, c['id'])],
-              'depth': [d for _, _, d in obligations(x, c['id'])], 'returned': len(returned(x, m)),
-              'read': x.harness_read(f'Alpha answers {m}')}
-    assert counts == {'requests_in_alpha': 1, 'obligations': ['returned'], 'depth': [1], 'returned': 1, 'read': 1}, counts
+    counts = {'requests_in_alpha': x.old_read(m), 'obligations': [s for _, s in obligations(x, c['id'])],
+              'returned': len(returned(x, m)), 'read': x.harness_read(f'Alpha answers {m}'),
+              'private_question_posted': len(shown(x, m))}
+    assert counts == {'requests_in_alpha': 1, 'obligations': ['returned'], 'returned': 1, 'read': 1,
+                      'private_question_posted': 0}, counts
     report('R1 #Rewrite asks a native topic: one request, one answer read once', counts)
 
     # R3. #Rewrite is down when the answer is ready.
@@ -121,7 +137,7 @@ def native(x):
     def stop():
         x.say('/stop')
         wait('#Rewrite stopped', lambda: any(v['stopped'] for v in x.observe()['conversations'] if v['id'] == x.rewrite))
-        wait('the request is withdrawn', lambda: [s for _, s, _ in obligations(x, c['id'])] == ['withdrawn'])
+        wait('the request is withdrawn', lambda: [s for _, s in obligations(x, c['id'])] == ['withdrawn'])
     alpha_answers(x, c['id'], m, f'Alpha answers {m}', meanwhile=stop)
     wait('the answer is kept, not read', lambda: [
         e for e in x.events(x.rewrite) if m in json.dumps(e['body']) and (e['receipt'] or '').startswith('suppressed:')])
@@ -151,19 +167,27 @@ def gateway_down(x):
     wait('#Rewrite read the answer', lambda: x.harness_read(f'Alpha answers {m}'), 60)
     time.sleep(2)
     counts = {'told': once, 'told_after_restart': after_restart, 'requests_in_alpha': x.old_read(m),
-              'obligations': len(obligations(x, c['id'])), 'read': x.harness_read(f'Alpha answers {m}')}
-    assert counts == {'told': 1, 'told_after_restart': 1, 'requests_in_alpha': 1, 'obligations': 1, 'read': 1}, counts
+              'obligations': len(obligations(x, c['id'])), 'read': x.harness_read(f'Alpha answers {m}'),
+              'private_question_posted': len(shown(x, m))}
+    assert counts == {'told': 1, 'told_after_restart': 1, 'requests_in_alpha': 1, 'obligations': 1, 'read': 1,
+                      'private_question_posted': 0}, counts
     report('R2 the Gateway does not answer: told once, sent by itself after', counts)
 
 
 def refused(x):
-    """R5: no topic of that name."""
-    m = f'reverse-nobody-{time.time_ns()}'
-    c = ask(x, m, to='Nobody')
-    wait('#Rewrite read the refusal', lambda: x.harness_read('The Gateway refused the request to Nobody'), 40)
-    counts = {'returned': len(returned(x, m)), 'obligations': len(obligations(x, c['id']))}
-    assert counts == {'returned': 1, 'obligations': 0}, counts
-    report('R5 the Gateway refuses: the refusal is the return', counts)
+    """R5: no topic of that name, and #Rewrite itself (Beta): each refusal
+    is the return, final, never sent again."""
+    counts = {}
+    for to in ('Nobody', 'Beta'):
+        m = f'reverse-refused-{time.time_ns()}'
+        c = ask(x, m, to=to)
+        wait('#Rewrite read the refusal', lambda: x.harness_read(f'The Gateway refused the request to {to}'), 40)
+        time.sleep(3)
+        counts[to] = {'returned': len(returned(x, m)), 'obligations': len(obligations(x, c['id'])),
+                      'told_unconfirmed': len(told(x, c['id']))}
+    once = {'returned': 1, 'obligations': 0, 'told_unconfirmed': 0}
+    assert counts == {'Nobody': once, 'Beta': once}, counts
+    report('R5 the Gateway refuses (no such topic, itself): the refusal is the return', counts)
 
 
 def portable(x):
@@ -217,11 +241,12 @@ def moved(x):
         time.sleep(2)
         [c] = [c for c in observe()['consultations'] if m in c['question']]
         author = original['author']
-        counts = {'author': (author['kind'], author['id'], author.get('depth')), 'parent': bool(author.get('parent')),
+        counts = {'author': (author['kind'], author['id']), 'parent': bool(author.get('parent')),
                   'originals_in_rewrite': len(x.originals(lambda o: m in o['text'])),
-                  'obligations': len(obligations(x, c['id'], x.alpha)), 'returned': 'returned' in json.dumps(c['state'])}
-        assert counts == {'author': ('session', x.alpha, 1), 'parent': True, 'originals_in_rewrite': 1,
-                          'obligations': 1, 'returned': True}, counts
+                  'obligations': len(obligations(x, c['id'], x.alpha)), 'returned': 'returned' in json.dumps(c['state']),
+                  'private_question_posted': [p[:60] for p in shown(x, m) if not p.startswith(m)]}
+        assert counts == {'author': ('session', x.alpha), 'parent': True, 'originals_in_rewrite': 1,
+                          'obligations': 1, 'returned': True, 'private_question_posted': []}, counts
         report('R7 a moved topic asks another through its door: the session asks, one answer', counts)
     finally:
         proc.kill()
@@ -229,12 +254,85 @@ def moved(x):
         log.close()
 
 
+def late(x):
+    """L1-L3, with a deadline of eight seconds: the notice that the answer is
+    late never ends the request; restarts on both sides of it change
+    nothing; a Stop before it sends nothing more, a Stop after it keeps the
+    answer unread."""
+    aside = x.j.socket.with_name('control.aside')
+
+    def notices(cid):
+        return len(told(x, cid, 'still asked'))
+
+    def stopped(on):
+        x.say('/stop' if on else '/resume')
+        wait('#Rewrite stopped' if on else '#Rewrite resumed', lambda: on == any(
+            v['stopped'] for v in x.observe()['conversations'] if v['id'] == x.rewrite))
+
+    # L1. The Gateway is down across the deadline; the entry restarts before
+    # and after the notice.
+    os.rename(x.j.socket, aside)
+    m = f'reverse-late-{time.time_ns()}'
+    c = ask(x, m)
+    wait('#Rewrite is told it is unconfirmed', lambda: told(x, c['id']), 30)
+    x.kill()
+    x.start()
+    wait('#Rewrite is told it is late', lambda: notices(c['id']), 30)
+    x.kill()
+    x.start()
+    time.sleep(3)
+    os.rename(aside, x.j.socket)
+    alpha_answers(x, c['id'], m, f'Alpha answers {m}')
+    wait('#Rewrite read the late answer', lambda: x.harness_read(f'Alpha answers {m}'), 60)
+    time.sleep(2)
+    counts = {'late_notices': notices(c['id']), 'unconfirmed_notices': len(told(x, c['id'])),
+              'requests_in_alpha': x.old_read(m), 'returned': len(returned(x, m)),
+              'read': x.harness_read(f'Alpha answers {m}')}
+    assert counts == {'late_notices': 1, 'unconfirmed_notices': 1, 'requests_in_alpha': 1, 'returned': 1,
+                      'read': 1}, counts
+    report('L1 late, restarts before and after the notice: sent once the Gateway is back, read once', counts)
+
+    # L2. A Stop before the notice: nothing more is sent, nothing is late.
+    os.rename(x.j.socket, aside)
+    m = f'reverse-late-stop-{time.time_ns()}'
+    c = ask(x, m)
+    wait('#Rewrite is told it is unconfirmed', lambda: told(x, c['id']), 30)
+    stopped(True)
+    time.sleep(10)
+    os.rename(aside, x.j.socket)
+    time.sleep(4)
+    counts = {'late_notices': notices(c['id']), 'requests_in_alpha': x.old_read(m),
+              'obligations': len(obligations(x, c['id'])),
+              'ended': [c2['state']['state'] for c2 in consultations(x, m)]}
+    assert counts == {'late_notices': 0, 'requests_in_alpha': 0, 'obligations': 0, 'ended': ['expired']}, counts
+    stopped(False)
+    report('L2 a Stop before the notice: nothing is sent', counts)
+
+    # L3. A Stop after the notice: the answer is kept, never read.
+    m = f'reverse-late-kept-{time.time_ns()}'
+    c = ask(x, m)
+
+    def stop_after_notice():
+        wait('#Rewrite is told it is late', lambda: notices(c['id']), 30)
+        stopped(True)
+        wait('the request is withdrawn', lambda: [s for _, s in obligations(x, c['id'])] == ['withdrawn'])
+    alpha_answers(x, c['id'], m, f'Alpha answers {m}', meanwhile=stop_after_notice)
+    wait('the answer is kept, not read', lambda: [
+        e for e in x.events(x.rewrite) if m in json.dumps(e['body']) and (e['receipt'] or '').startswith('suppressed:')])
+    stopped(False)
+    time.sleep(3)
+    counts = {'late_notices': notices(c['id']), 'read': x.harness_read(f'Alpha answers {m}')}
+    assert counts == {'late_notices': 1, 'read': 0}, counts
+    report('L3 a Stop after the notice: the answer is kept, never read', counts)
+
+
 def main():
-    # Alpha moves in R7 and is served by a portable session in R6: two rigs.
-    for rows in ('native,gateway_down,refused,moved', 'portable'):
+    # Alpha moves in R7 and is served by a portable session in R6; the late
+    # rows have a short deadline: three rigs.
+    for rows, deadline in (('native,gateway_down,refused,moved', None), ('portable', None), ('late', 8000)):
         x = base.Rig(cross_engine=False, door=True)
         try:
-            gateway_on(x)
+            gateway_on(x, deadline)
             for row in os.environ.get('ROWS', rows).split(','):
                 if row in rows.split(','):
                     globals()[row](x)

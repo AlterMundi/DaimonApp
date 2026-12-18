@@ -1005,13 +1005,15 @@ impl Core {
     /// consultation here and queues its return original, exactly as a
     /// local answer would, and keeps the answer as authored (`answer`,
     /// carried with it) on the consultation. A second delivery changes
-    /// nothing.
+    /// nothing. `dedup` keys the return in the same step (#1728): the
+    /// event it came from finds it again.
     pub fn receive_consultation_return(
         &mut self,
         now: Timestamp,
         consultation: &ConsultationId,
         text: String,
         answer: Option<String>,
+        dedup: Option<String>,
     ) -> Result<Option<OriginalId>, CoreError> {
         self.run(now, |core| {
             let Some(mut c) = core.state.consultations.get(consultation).cloned() else {
@@ -1021,6 +1023,16 @@ impl Core {
                 return Ok(None);
             }
             let rid = core.queue_return(&c, text);
+            if let Some(mut o) = core
+                .state
+                .originals
+                .get(&rid)
+                .cloned()
+                .filter(|_| dedup.is_some())
+            {
+                o.dedup = dedup;
+                core.put_original(o);
+            }
             c.answer = answer;
             c.state = ConsultationState::Returned {
                 original: rid.clone(),
