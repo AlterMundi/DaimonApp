@@ -1743,7 +1743,17 @@ impl Core {
             .cloned()
             .collect();
         for mut c in lapsed {
-            let rid = self.queue_return(&c, "The consultation expired without an answer.".into());
+            // Outside this core (#1728) it is a notice: a later answer still
+            // comes, as a session result, unless a Stop withdrew the request.
+            let text = match (
+                self.state.conversations.contains_key(&c.to),
+                c.chain_revoked,
+            ) {
+                (true, _) => "The consultation expired without an answer.",
+                (false, false) => "No answer yet. It still comes, as a session result.",
+                (false, true) => "No answer came before the Stop; a later one is kept, not read.",
+            };
+            let rid = self.queue_return(&c, text.into());
             c.state = ConsultationState::Expired { original: rid };
             let cid = c.id.clone();
             self.put_consultation(c);

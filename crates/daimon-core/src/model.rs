@@ -75,6 +75,10 @@ pub enum Author {
         /// read it from its own record. Shown and kept; it gives the
         /// receiver no authority of a human's (#1634).
         parent: Option<HumanParent>,
+        /// How many consultations led to the request, where a conversation
+        /// of this core asked it (#1728): its chain goes on counting here.
+        #[serde(default, skip_serializing_if = "is_zero")]
+        depth: u32,
     },
     /// Someone who wrote into the native session directly (`external_writer`).
     ExternalWriter {
@@ -965,6 +969,10 @@ pub struct Goal {
     pub native_goal_ref: Option<String>,
     /// Who changed it last.
     pub updated_by: Author,
+    /// The human original of the turn that set it, or last changed it: what
+    /// a request of its continuations to another engine stands on (#1728).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original: Option<OriginalId>,
     /// When.
     pub updated_at: Timestamp,
     /// The brake, the adapter's or the core's, stopped continuing this

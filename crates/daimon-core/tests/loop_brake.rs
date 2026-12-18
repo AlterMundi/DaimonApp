@@ -971,6 +971,7 @@ fn session() -> Author {
         name: Some("Integradora".into()),
         request: "r1".into(),
         parent: None,
+        depth: 0,
     }
 }
 

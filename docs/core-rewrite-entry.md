@@ -551,10 +551,28 @@ items wait (order kept).
   engine before it moved is answered by an event whose requester is
   #Rewrite. The entry receives it once, as an original by `session_result from
   <key>`.
-- **New asks another** is not offered. The entry had a half of it, never
-  switched on, which #1721 removed; the door that does it for every harness
-  and every moved topic is #1728, needed before a topic that asks others is
-  moved. The old engine's half is still there:
+- **New asks another** (#1728; `gateway` in the configuration, the old
+  Gateway's owner socket; off without it). The core opens a consultation of a
+  conversation it does not serve as any other (`outside_consult`) and queues
+  nothing for it. The entry hands it to the old Gateway's own
+  `session_request` (`{"new_engine_request": ...}` on the owner socket),
+  under the consultation's id, which is the request's stable id: the Gateway
+  resolves the ordinary selector and decides and refuses as for any session.
+  The session stays the author, on the human original the consultation
+  stands on (the turn's own, or the one that set or last changed the goal it
+  continues; without one it is refused before it opens), with the depth of
+  its chain, so two moved topics that ask each other meet the round bound
+  across both entries. The obligation the old engine records
+  (`author.consultation`) is the receipt; a refusal is the consultation's
+  return; no answer is told once in the conversation (`unconfirmed:<id>`,
+  also across a restart) and the request goes again by itself. The final
+  answer, confirmed or not, is the return; a progress leaves the consultation
+  open; anything after it is a session result. After the deadline (24 h with
+  a Gateway) the asker is told once that the answer still comes. A Stop
+  withdraws the request; a later answer is kept and not read. A request to a
+  moved topic goes on through its door (#1694).
+- **The old engine's earlier half** (consultations as ledger obligations,
+  `cross_engine`), never switched on:
   **Old-engine addition (#1582, ~90 lines):** the old engine already
   retains an item with dedup `obligation:<id>` and hands it to a turn of the target conversation; the
   turn's prompt names the obligation, and once that turn has ended its
@@ -585,6 +603,10 @@ items wait (order kept).
 
 ## Evidence
 
+`tests/core_journeys/j_reverse_door.py` (CI, #1728): a moved topic asks a native
+topic, a portable one and another moved topic, one result each; the Gateway
+down (told once, sent by itself), the asker down, a refusal, a Stop with the
+answer pending.
 `tests/core_journeys/j_rewrite_entry.py` (CI, with the release build of the
 old engine): the door (rows D1-D6: once across retries and each side down,
 forgeries, Stop and the human first, a private request, a Stop still in the

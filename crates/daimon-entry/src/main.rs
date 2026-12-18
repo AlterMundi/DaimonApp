@@ -107,6 +107,11 @@ pub(crate) struct Config {
     /// off. None: no door.
     #[serde(default)]
     pub door: Option<PathBuf>,
+    /// The old Gateway's owner socket (#1728): a consultation of a conversation
+    /// this core does not serve is asked there, by its selector. None (the
+    /// default): this conversation asks no other.
+    #[serde(default)]
+    pub gateway: Option<PathBuf>,
 }
 
 impl Config {
@@ -324,9 +329,13 @@ fn core_config(config: &Config) -> CoreConfig {
         turn_max_ms: t.turn_max_ms.unwrap_or(d.turn_max_ms),
         interrupt_grace_ms: t.interrupt_grace_ms.unwrap_or(d.interrupt_grace_ms),
         retry_backoff_ms: t.retry_backoff_ms.unwrap_or(d.retry_backoff_ms),
-        consultation_deadline_ms: t
-            .consultation_deadline_ms
-            .unwrap_or(d.consultation_deadline_ms),
+        // Through the Gateway, the human is told after a day; the answer may
+        // still come (#1728).
+        consultation_deadline_ms: t.consultation_deadline_ms.unwrap_or(match config.gateway {
+            Some(_) => 24 * 3600 * 1000,
+            None => d.consultation_deadline_ms,
+        }),
+        outside_consult: config.gateway.is_some(),
         adapter: AdapterConfig {
             outputs: Some(config.dir.join("outputs").display().to_string()),
             ..AdapterConfig::default()

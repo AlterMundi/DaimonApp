@@ -146,6 +146,10 @@ pub(crate) fn obligation(
     }
 }
 
+/// The native session and turn of a request a conversation of the new engine
+/// asked (#1728): it has none here.
+pub(crate) const NEW_ENGINE: &str = "engine:new";
+
 pub(crate) fn key(k: SessionKey) -> ConversationKey {
     ConversationKey::topic(k.chat_id, k.thread_id)
 }

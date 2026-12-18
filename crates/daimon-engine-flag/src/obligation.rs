@@ -412,6 +412,18 @@ impl FlagStore {
         Ok(self.obligations_where("id = ?1", id)?.pop())
     }
 
+    /// The obligation the other engine admitted for a consultation of this
+    /// requester (#1728): the record that it was asked.
+    pub fn consultation_obligation(
+        &self,
+        requester: &ConversationKey,
+        consultation: &str,
+    ) -> Result<Option<Obligation>, FlagError> {
+        let found =
+            self.obligations_where("json_extract(author, '$.consultation') = ?1", consultation)?;
+        Ok(found.into_iter().find(|o| &o.requester == requester))
+    }
+
     fn obligations_where(&self, condition: &str, arg: &str) -> Result<Vec<Obligation>, FlagError> {
         let mut q = self.conn.prepare(&format!(
             "SELECT json_object('id', id, 'requester', requester, 'executor', executor,

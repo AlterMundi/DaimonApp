@@ -329,7 +329,8 @@ impl Core {
             paused_by: None,
             budget: previous.as_ref().and_then(|g| g.budget),
             accounting: previous.as_ref().map_or(Spend::default(), |g| g.accounting),
-            native_goal_ref: previous.and_then(|g| g.native_goal_ref),
+            native_goal_ref: previous.as_ref().and_then(|g| g.native_goal_ref.clone()),
+            original: previous.and_then(|g| g.original),
             updated_by: by,
             updated_at: self.now,
             braked: None,
@@ -675,6 +676,10 @@ impl Core {
                 if goal_paused {
                     return refused(ControllerRefusal::Paused);
                 }
+                let human = match named.map(|t| self.chain_authority(&conv, t)) {
+                    Some(Authority::Human(o)) => Some(o),
+                    _ => None,
+                };
                 match self.set_goal_inner(
                     &conv.id,
                     objective,
@@ -682,7 +687,14 @@ impl Core {
                         id: conv.id.clone(),
                     },
                 ) {
-                    Ok(view) => ok(Some(view), None),
+                    Ok(view) => {
+                        let goal = self.state.goals.get(&conv.id).cloned();
+                        if let (Some(mut goal), Some(o)) = (goal, human) {
+                            goal.original = Some(o);
+                            self.put_goal(goal);
+                        }
+                        ok(Some(view), None)
+                    }
                     Err(_) => refused(ControllerRefusal::StaleCapability),
                 }
             }
@@ -704,7 +716,14 @@ impl Core {
                 scope,
                 visibility,
             } => {
-                if !conv.reachable.contains(&to) || !self.state.conversations.contains_key(&to) {
+                // A conversation this core does not serve is asked through the
+                // other engine, which decides (#1728).
+                let outside =
+                    self.config.outside_consult && !self.state.conversations.contains_key(&to);
+                if !outside
+                    && (!conv.reachable.contains(&to)
+                        || !self.state.conversations.contains_key(&to))
+                {
                     return refused(ControllerRefusal::Unreachable);
                 }
                 let (original, goal) = match named.map(|t| self.chain_authority(&conv, t)) {
@@ -721,6 +740,16 @@ impl Core {
                     Some(Authority::Goal(revision, author)) => (None, Some((revision, author))),
                     None => (None, None),
                 };
+                // The other engine needs the human original it stands on: the
+                // turn's own, or the one that set the goal it continues.
+                let goal_original = self
+                    .state
+                    .goals
+                    .get(&conv.id)
+                    .and_then(|g| g.original.as_ref());
+                if outside && original.is_none() && goal_original.is_none() {
+                    return refused(ControllerRefusal::NoOriginal);
+                }
                 if self.consult_depth(live.as_ref()) >= self.config.consult_chain_limit {
                     return refused(ControllerRefusal::ConsultationChainTooLong);
                 }
@@ -842,7 +871,9 @@ impl Core {
                 id: conv.id.clone(),
             });
         let request = OriginalId::new(self.next_id("o"));
-        self.put_original(Original {
+        // Outside this core (#1728) the request is the other engine's to keep.
+        let inside = self.state.conversations.contains_key(&to);
+        let queued = Original {
             id: request.clone(),
             conversation: to.clone(),
             author: Author::Conversation {
@@ -876,11 +907,14 @@ impl Core {
             declined_by: Vec::new(),
             dedup: None,
             envelope: None,
-        });
-        self.emit(EventKind::OriginalReceived {
-            original: request.clone(),
-            conversation: to.clone(),
-        });
+        };
+        if inside {
+            self.put_original(queued);
+            self.emit(EventKind::OriginalReceived {
+                original: request.clone(),
+                conversation: to.clone(),
+            });
+        }
         self.put_consultation(Consultation {
             id: cid.clone(),
             from: conv.id.clone(),

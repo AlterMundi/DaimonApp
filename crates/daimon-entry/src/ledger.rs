@@ -9,15 +9,22 @@
 //! - **Requester.** The answer to a request this conversation made through
 //!   the old engine arrives as an event and is received here once; a
 //!   redelivery finds the same return. A stop withdraws the requests first:
-//!   a later answer is suppressed. This entry asks no other conversation yet
-//!   (docs/core-rewrite-entry.md, "Requests across engines").
+//!   a later answer is suppressed. With `gateway` set, a consultation of a
+//!   conversation this core does not serve is asked through the old
+//!   Gateway's own `session_request` (#1728; docs/core-rewrite-entry.md,
+//!   "Requests across engines").
 
-use std::sync::{Arc, OnceLock};
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::net::UnixStream;
+use std::path::Path;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use daimon_core::engine::Incoming;
 use daimon_core::host::HostHandle;
-use daimon_core::ids::ConversationId;
-use daimon_core::model::{Audience, Author, InputKind, ReturnAddress, Surface};
+use daimon_core::ids::{ConsultationId, ConversationId, Timestamp};
+use daimon_core::model::{Audience, Author, ConsultationState, InputKind, ReturnAddress, Surface};
 use daimon_core::observe::{LogicalAnswer, Observation};
 use daimon_core::{Core, CoreError};
 use daimon_engine_flag::{
@@ -60,6 +67,149 @@ pub(crate) fn pass(handle: &HostHandle, config: &Config, flag: &Flag, read: &mut
         *read = Some(at);
     }
     deliver(handle, config, flag);
+    if let Some(socket) = &config.gateway {
+        ask(handle, config, flag, socket);
+    }
+}
+
+/// How soon a request the Gateway did not confirm is sent again.
+const ASK_AGAIN: Duration = Duration::from_secs(2);
+
+/// Requester (#1728): each open consultation of this conversation for one this
+/// core does not serve goes to the old Gateway's own `session_request`, under
+/// the consultation's id, until the ledger has its obligation (the receipt).
+/// A refusal is its return; an unknown answer is told once and sent again. A
+/// Stop withdraws what the old engine admitted.
+fn ask(handle: &HostHandle, config: &Config, flag: &Flag, socket: &Path) {
+    static LAST: Mutex<Option<HashMap<String, Instant>>> = Mutex::new(None);
+    let home = ConversationKey::new(&config.conversation.id);
+    let Some(view) = call(handle, |core, _| core.observe()) else {
+        return;
+    };
+    let ours = view.consultations.iter().filter(|c| {
+        c.from.as_str() == home.as_str()
+            && c.state == ConsultationState::Open
+            && !view.conversations.iter().any(|v| v.id == c.to)
+    });
+    for c in ours {
+        let cid = c.id.as_str();
+        let Some(Ok(known)) = flag.with(|s| s.consultation_obligation(&home, cid)) else {
+            continue;
+        };
+        if c.chain_revoked {
+            if let Some(o) = known.filter(|o| o.state == "open") {
+                let _ = flag.with(|s| s.withdraw(&home, Some(&o.id), now()));
+            }
+            continue;
+        }
+        {
+            let mut last = LAST
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let last = last.get_or_insert_with(HashMap::new);
+            if known.is_some() || last.get(cid).is_some_and(|at| at.elapsed() < ASK_AGAIN) {
+                continue;
+            }
+            last.insert(cid.to_string(), Instant::now());
+        }
+        let goal = view.goals.iter().find(|g| g.conversation == c.from);
+        let parent = c
+            .original
+            .as_ref()
+            .or(goal.and_then(|g| g.original.as_ref()));
+        let parent = view.originals.iter().find(|o| Some(&o.id) == parent);
+        let request = json!({"new_engine_request": {
+            "consultation": cid, "from": home.as_str(), "selector": c.to.as_str(),
+            "text": c.question, "parent": parent.and_then(|o| o.dedup.clone()), "depth": c.depth + 1,
+        }});
+        let answer = gateway(socket, &request);
+        let (cid, to) = (c.id.clone(), c.to.clone());
+        let home = home.clone();
+        let _ = call(handle, move |core, now| {
+            answered(core, now, &home, &cid, &to, answer)
+        });
+    }
+}
+
+/// What the Gateway said of a request: a refusal is the consultation's
+/// return; an admission waits for the ledger; no answer is told once.
+fn answered(
+    core: &mut Core,
+    now: Timestamp,
+    home: &ConversationKey,
+    cid: &ConsultationId,
+    to: &ConversationId,
+    answer: Result<Value, String>,
+) -> Result<(), CoreError> {
+    match answer {
+        Ok(r) if r["admitted"] == false => {
+            let why = r["reason"]
+                .as_str()
+                .or(r["kind"].as_str())
+                .unwrap_or("refused");
+            let text = format!("The Gateway refused the request to {to}: {why}");
+            core.receive_consultation_return(now, cid, text, None)
+                .map(|_| ())
+        }
+        Ok(_) => Ok(()),
+        Err(why) => core.receive(now, told(home, cid, to, &why)).map(|_| ()),
+    }
+}
+
+/// The Gateway's answer, or why there is none.
+fn gateway(socket: &Path, request: &Value) -> Result<Value, String> {
+    let stream = UnixStream::connect(socket).map_err(|e| e.to_string())?;
+    let patience = Some(Duration::from_secs(10));
+    let _ = stream.set_read_timeout(patience);
+    let _ = stream.set_write_timeout(patience);
+    let mut line = request.to_string();
+    line.push('\n');
+    (&stream)
+        .write_all(line.as_bytes())
+        .map_err(|e| e.to_string())?;
+    let mut answer = String::new();
+    BufReader::new(&stream)
+        .read_line(&mut answer)
+        .map_err(|e| e.to_string())?;
+    let answer: Value = serde_json::from_str(&answer).map_err(|_| "no answer".to_string())?;
+    match answer["ok"].as_bool() {
+        Some(true) => Ok(answer["result"].clone()),
+        _ => Err(answer["error"].as_str().unwrap_or("no answer").to_string()),
+    }
+}
+
+/// The asker is told once that its request is not confirmed: the core keeps
+/// that it was told, also across a restart.
+fn told(home: &ConversationKey, cid: &ConsultationId, to: &ConversationId, why: &str) -> Incoming {
+    let text = format!(
+        "Your request {cid} to {to} is not confirmed yet ({why}). It is sent again by itself; do not repeat it."
+    );
+    internal(
+        home.as_str(),
+        "session_request".into(),
+        text,
+        format!("unconfirmed:{cid}"),
+    )
+}
+
+/// An internal original by a module, once under its dedup.
+fn internal(conversation: &str, name: String, text: String, dedup: String) -> Incoming {
+    Incoming {
+        conversation: ConversationId::new(conversation),
+        author: Author::Module { name },
+        surface: Surface::Internal,
+        kind: InputKind::Text,
+        text,
+        attachments: Vec::new(),
+        return_address: ReturnAddress {
+            surface: Surface::Internal,
+            conversation: conversation.into(),
+            message: None,
+        },
+        audience: Audience::Everyone,
+        dedup: Some(dedup),
+        envelope: None,
+    }
 }
 
 /// The history, when the outbox is not where it was, and where it is now.
@@ -219,43 +369,66 @@ fn apply_event(handle: &HostHandle, flag: &Flag, e: &ObligationEvent) -> Applied
         Some(Err(err)) => return Applied::Pending(err.to_string()),
         None => return Applied::Pending("engine flag store poisoned".into()),
     };
-    let text = e.body["text"].as_str().unwrap_or_default().to_string();
-    let dedup = Some(format!("event:{}", e.event_id));
-    let requester = e.obligation.requester.as_str();
-    let incoming = Incoming {
-        conversation: ConversationId::new(requester),
-        author: Author::Module {
-            name: format!("session_result from {}", e.obligation.executor),
-        },
-        surface: Surface::Internal,
-        kind: InputKind::Text,
-        text,
-        attachments: Vec::new(),
-        return_address: ReturnAddress {
-            surface: Surface::Internal,
-            conversation: requester.into(),
-            message: None,
-        },
-        audience: Audience::Everyone,
-        dedup: dedup.clone(),
-        envelope: None,
-    };
+    let e = e.clone();
     let r = call(handle, move |core, now| {
-        // Received by an earlier delivery whose receipt was lost.
-        let originals = core.observe().originals;
-        if let Some(o) = originals.into_iter().find(|o| o.dedup == dedup) {
-            return Ok(o.id.0);
-        }
-        if withdrawn {
-            return Ok("suppressed:request withdrawn".into());
-        }
-        core.receive(now, incoming).map(|r| r.original.0)
+        receive_event(core, now, &e, withdrawn)
     });
     match r {
         Some(Ok(receipt)) => Applied::Receipt(receipt),
         Some(Err(err)) => Applied::Pending(err.to_string()),
         None => Applied::Pending("host gone".into()),
     }
+}
+
+/// One event received: its receipt (the return original, or why it was
+/// suppressed).
+fn receive_event(
+    core: &mut Core,
+    now: Timestamp,
+    e: &ObligationEvent,
+    withdrawn: bool,
+) -> Result<String, CoreError> {
+    let text = e.body["text"].as_str().unwrap_or_default().to_string();
+    let answer = text.clone();
+    let consultation = e.obligation.author["consultation"]
+        .as_str()
+        .map(ConsultationId::new);
+    let last = matches!(e.kind, EventKind::Completed | EventKind::FinalUnconfirmed);
+    let dedup = format!("event:{}", e.event_id);
+    let name = format!("session_result from {}", e.obligation.executor);
+    let incoming = internal(e.obligation.requester.as_str(), name, text, dedup.clone());
+    let dedup = Some(dedup);
+    // Received by an earlier delivery whose receipt was lost.
+    let originals = core.observe().originals;
+    if let Some(o) = originals.into_iter().find(|o| o.dedup == dedup) {
+        return Ok(o.id.0);
+    }
+    if withdrawn {
+        return Ok("suppressed:request withdrawn".into());
+    }
+    // A final answer to a consultation (#1728) is its return, once; a
+    // progress, or what comes after it, is a session result.
+    if let Some(cid) = consultation.filter(|_| last) {
+        let c = core
+            .observe()
+            .consultations
+            .into_iter()
+            .find(|c| c.id == cid);
+        match c.map(|c| (c.state, c.answer)) {
+            Some((ConsultationState::Open, _)) => {
+                let rid =
+                    core.receive_consultation_return(now, &cid, answer.clone(), Some(answer))?;
+                if let Some(rid) = rid {
+                    return Ok(rid.0);
+                }
+            }
+            Some((ConsultationState::Returned { original }, Some(a))) if a == answer => {
+                return Ok(original.0);
+            }
+            _ => {}
+        }
+    }
+    core.receive(now, incoming).map(|r| r.original.0)
 }
 
 #[cfg(test)]
@@ -291,6 +464,7 @@ mod tests {
             name: None,
             request: request.into(),
             parent: None,
+            depth: 0,
         }
     }
 
@@ -432,6 +606,7 @@ mod tests {
                     name: None,
                     request: "r1".into(),
                     parent: None,
+                    depth: 0,
                 },
             );
             let (turn, _) = s.start(&sid);
@@ -452,5 +627,135 @@ mod tests {
             assert_eq!(e.body["stopped_early"]["reason"], early_stop_cases::STOP.0);
             assert_eq!(e.body["parts"][0]["text"].as_str(), *authored);
         }
+    }
+
+    /// #1728: conversation 100:8 of a core that asks outside, with an open
+    /// consultation of Alpha made in a turn that serves a human message.
+    fn asking(store: daimon_core::Store) -> (sim::Sim, ConsultationId) {
+        let config = daimon_core::CoreConfig {
+            outside_consult: true,
+            ..sim::config()
+        };
+        let mut s = sim::Sim::with(config, store, sim::caps());
+        let sid = s.conversation("100:8", "h");
+        s.say("100:8", "ask Alpha");
+        let (turn, _) = s.start(&sid);
+        let ask = daimon_core::contract::ControllerOp::Consult {
+            to: sim::c("Alpha"),
+            question: "what do you know?".into(),
+            scope: daimon_core::model::ConsultScope::Conversation,
+            visibility: daimon_core::model::Visibility::Private,
+        };
+        let call = daimon_core::ids::RequestId::new("k");
+        let event = daimon_core::contract::AdapterEvent::ControllerCall {
+            call,
+            turn: Some(turn),
+            op: ask,
+        };
+        s.event(&sid, event);
+        let [c] = &s.obs().consultations[..] else {
+            panic!("no consultation")
+        };
+        (s, c.id.clone())
+    }
+
+    fn answer(cid: &ConsultationId, n: u32, kind: EventKind, text: &str) -> ObligationEvent {
+        ObligationEvent {
+            v: 1,
+            event_id: format!("{cid}:{n}"),
+            obligation: Obligation {
+                id: "q1".into(),
+                requester: ConversationKey::new("100:8"),
+                executor: ConversationKey::new("100:7"),
+                instruction: "i1".into(),
+                author: json!({"kind": "session_request", "from": "100:8", "consultation": cid.as_str()}),
+                state: "open".into(),
+                epoch: String::new(),
+            },
+            kind,
+            body: json!({"text": text}),
+            emitted_by: Engine::Old,
+            receipt: None,
+            delivered_by: None,
+        }
+    }
+
+    /// A progress leaves the consultation open; the final answer is its
+    /// return, once also when delivered again; what comes after it is a
+    /// session result; a withdrawn request's answer is never read.
+    #[test]
+    fn the_final_answer_closes_the_consultation_and_progress_does_not() {
+        let (mut s, cid) = asking(daimon_core::Store::memory().unwrap_or_else(|e| panic!("{e}")));
+        let take = |s: &mut sim::Sim, e: &ObligationEvent, withdrawn: bool| {
+            let t = s.t();
+            let r = receive_event(&mut s.core, t, e, withdrawn).unwrap_or_else(|e| panic!("{e}"));
+            s.drain();
+            (r, s.obs().consultations[0].state.clone())
+        };
+        let (_, state) = take(&mut s, &answer(&cid, 1, EventKind::Progress, "half"), false);
+        assert_eq!(state, ConsultationState::Open);
+        let last = answer(&cid, 2, EventKind::FinalUnconfirmed, "whole");
+        let (first, state) = take(&mut s, &last, false);
+        assert_eq!(
+            state,
+            ConsultationState::Returned {
+                original: daimon_core::ids::OriginalId::new(&first)
+            }
+        );
+        assert_eq!(take(&mut s, &last, false).0, first);
+        let later = answer(&cid, 3, EventKind::Completed, "and more");
+        let (result, _) = take(&mut s, &later, false);
+        let view = s.obs();
+        let o = view.originals.iter().find(|o| o.id.as_str() == result);
+        let o = o.unwrap_or_else(|| panic!("no session result"));
+        assert!(matches!(&o.author, Author::Module { name } if name.starts_with("session_result")));
+        let withdrawn = answer(&cid, 4, EventKind::Completed, "too late");
+        assert_eq!(
+            take(&mut s, &withdrawn, true).0,
+            "suppressed:request withdrawn"
+        );
+    }
+
+    /// An answer the Gateway did not give is told once, at every pass and
+    /// across a restart; a refusal is the consultation's return.
+    #[test]
+    fn an_unconfirmed_request_is_told_once() {
+        let dir = std::env::temp_dir().join(format!("unconfirmed-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{e}"));
+        let path = dir.join("core.db");
+        let store = daimon_core::Store::open(&path).unwrap_or_else(|e| panic!("{e}"));
+        let (mut s, cid) = asking(store);
+        let home = ConversationKey::new("100:8");
+        let told = |s: &mut sim::Sim| {
+            let t = s.t();
+            let lost = Err("connection refused".to_string());
+            answered(&mut s.core, t, &home, &cid, &sim::c("Alpha"), lost)
+                .unwrap_or_else(|e| panic!("{e}"));
+            s.drain();
+            let view = s.obs();
+            view.originals
+                .iter()
+                .filter(|o| o.text.contains("not confirmed"))
+                .count()
+        };
+        assert_eq!((told(&mut s), told(&mut s)), (1, 1));
+        let now = s.now;
+        drop(s);
+        let config = daimon_core::CoreConfig {
+            outside_consult: true,
+            ..sim::config()
+        };
+        let mut s = sim::Sim::reopen(&path, config, sim::caps(), now);
+        assert_eq!(told(&mut s), 1);
+        let t = s.t();
+        let refusal = Ok(json!({"admitted": false, "reason": "no such topic"}));
+        answered(&mut s.core, t, &home, &cid, &sim::c("Alpha"), refusal)
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert!(matches!(
+            s.obs().consultations[0].state,
+            ConsultationState::Returned { .. }
+        ));
+        drop(s);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

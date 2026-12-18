@@ -866,6 +866,106 @@ pub(super) fn tool_call(
     recv
 }
 
+/// A request of a conversation the new engine serves (#1728), asked through
+/// the owner socket by its entry: the same selector and admission as this
+/// engine's own, under the human original it stands on, with the core's
+/// consultation as its request id. Only a decision answers `admitted: false`;
+/// an error is unknown to the entry, which asks again with the same id.
+pub(super) async fn of_new_engine(app: &App, human: i64, request: Value) -> Result<Value> {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Asked {
+        consultation: String,
+        from: String,
+        selector: String,
+        text: String,
+        parent: Option<String>,
+        depth: u32,
+    }
+    let asked: Asked =
+        serde_json::from_value(request).context("Invalid request of the new engine")?;
+    let refused = |reason: &str| {
+        Ok(json!({"kind":"session_request_rejected","admitted":false,"reason":reason}))
+    };
+    let flag = &app.shared.engine_flag;
+    let caller =
+        super::telegram_ingress::conversation_key(&asked.from).context("Invalid conversation")?;
+    if !flag.foreign(caller)? {
+        return refused("The asking conversation is not served by the new engine.");
+    }
+    let config = app
+        .shared
+        .config
+        .interaction
+        .as_ref()
+        .context("Interaction is off")?;
+    let cfg = app.shared.store.interaction_profile(config)?;
+    let selector = asked.selector.strip_prefix('#').unwrap_or(&asked.selector);
+    let targets = if selector == "general" {
+        vec![cfg.entry()]
+    } else {
+        cfg.resolve(selector)
+    };
+    let [target] = targets[..] else {
+        return Ok(
+            json!({"kind":"clarification_required","admitted":false,"candidates":targets,
+            "reason":format!("{} topics match {selector:?}.", targets.len())}),
+        );
+    };
+    if flag.refuses_cross_engine(target)? {
+        return refused("The selected topic runs on the new engine, with no door to it.");
+    }
+    let update = asked
+        .parent
+        .as_deref()
+        .and_then(|p| p.strip_prefix("tg:"))
+        .and_then(|u| u.parse().ok());
+    let parent = match update {
+        Some(update) => {
+            app.shared
+                .store
+                .new_engine_parent(caller, human, update, app.shared.bot_id)?
+        }
+        None => None,
+    };
+    let Some(parent) = parent else {
+        return refused(
+            "The request stands on no message of the paired human in the asking topic.",
+        );
+    };
+    let across = flag.door(target)?.is_some();
+    // Its native turn is the consultation and the depth it carries there.
+    let admitted = app.shared.store.session_request_admission(
+        caller,
+        human,
+        crate::engine_flag::NEW_ENGINE,
+        &format!("{}/{}", asked.consultation, asked.depth),
+        &parent,
+        &asked.consultation,
+        target,
+        &asked.text,
+        &tokio_util::sync::CancellationToken::new(),
+        None,
+        Some(&cfg),
+        None,
+        None,
+        false,
+        None,
+        across,
+    );
+    let (call, i, fresh) = match admitted {
+        Err(e) if e.is::<crate::store::SessionDependencyLimit>() => {
+            return refused("The human original reached its limit of requests.");
+        }
+        admitted => admitted?,
+    };
+    flag.register_obligation(&call.obligation(i.target, &i.id))?;
+    if fresh && let Err(error) = super::routing::dispatch(app, &i.id, human).await {
+        tracing::warn!(request = %call.id, "A request of the new engine waits for its dispatch: {error:#}");
+    }
+    Ok(json!({"kind":"local_session_request","admitted":true,"request":call.id}))
+}
+
 /// What the new engine's door did with a request sent to it (#1694).
 fn new_engine(shared: &AppShared, instruction: &str) -> Value {
     use crate::engine_flag::Handed;
@@ -1143,13 +1243,7 @@ pub(super) fn returned(
             else {
                 return Ok(());
             };
-            let obligation = crate::engine_flag::obligation(
-                &call.id,
-                call.caller,
-                delivery.target,
-                &call.target_instruction,
-                &call.epoch,
-            );
+            let obligation = call.obligation(delivery.target, &call.target_instruction);
             let event = format!("{}:{}:{result}", call.id, kind.as_str());
             let parts = json!([{"delivery": delivery.id, "text": delivery.body}]);
             // The ledger knows of a withdrawal here before the event exists

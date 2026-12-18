@@ -27,6 +27,32 @@ impl std::fmt::Display for SessionDependencyLimit {
 
 impl std::error::Error for SessionDependencyLimit {}
 
+impl SessionRequest {
+    /// Its obligation. One a conversation of the new engine asked names its
+    /// consultation there and the depth it carries (#1728), so that its result
+    /// returns to that consultation and the chain goes on counting.
+    pub(crate) fn obligation(
+        &self,
+        executor: SessionKey,
+        instruction: &str,
+    ) -> daimon_engine_flag::Obligation {
+        let mut o = crate::engine_flag::obligation(
+            &self.id,
+            self.caller,
+            executor,
+            instruction,
+            &self.epoch,
+        );
+        if self.caller_native == crate::engine_flag::NEW_ENGINE
+            && let Some((consultation, depth)) = self.caller_turn.rsplit_once('/')
+        {
+            o.author["consultation"] = consultation.into();
+            o.author["depth"] = depth.parse::<u32>().unwrap_or_default().into();
+        }
+        o
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionRequest {
     pub id: String,
@@ -1850,7 +1876,7 @@ impl Store {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn session_request_admission(
+    pub(crate) fn session_request_admission(
         &self,
         caller: SessionKey,
         human: i64,
@@ -1942,6 +1968,11 @@ impl Store {
                     local,
                     &self.instance_id,
                 )?
+        } else if native == crate::engine_flag::NEW_ENGINE {
+            // A conversation of the new engine (#1728) has no native turn here:
+            // its parent is the human original retained for it.
+            p.phase == crate::interaction::TransportPhase::Accepted
+                && p.native_turn.as_deref() == Some(native)
         } else {
             p.phase == crate::interaction::TransportPhase::Accepted
                 && p.native_turn.as_deref() == Some(turn)
@@ -2985,6 +3016,90 @@ pub(crate) fn reconcile_requests_on(
     Ok(stale)
 }
 
+impl Store {
+    /// The human original a request of a conversation the new engine serves
+    /// stands on (#1728): the paired human's own Telegram message in that
+    /// topic, retained here as its accepted parent and current at each ask
+    /// (the new engine withdraws its requests). None when it is not one.
+    pub(crate) fn new_engine_parent(
+        &self,
+        caller: SessionKey,
+        human: i64,
+        update: i64,
+        bot: i64,
+    ) -> Result<Option<String>> {
+        use crate::engine_flag::NEW_ENGINE;
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction()?;
+        let raw: Option<String> = tx
+            .query_row(
+                "SELECT payload_json FROM incoming_updates WHERE update_id=?1",
+                [update],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(original) =
+            raw.and_then(|raw| serde_json::from_str::<crate::telegram::Update>(&raw).ok())
+        else {
+            return Ok(None);
+        };
+        let Some(message) = original.message.as_ref() else {
+            return Ok(None);
+        };
+        if message.chat.id != caller.chat_id
+            || message.message_thread_id.unwrap_or_default() != caller.thread_id
+            || message
+                .from
+                .as_ref()
+                .is_none_or(|u| u.id != human || u.is_bot)
+        {
+            return Ok(None);
+        }
+        let Ok((text, transcription)) = super::voice::content_on(&tx, &original, human) else {
+            return Ok(None);
+        };
+        if text.trim().is_empty() {
+            return Ok(None);
+        }
+        let source = SourceInput {
+            telegram_files: vec![],
+            telegram_album_members: Vec::new(),
+            tribu_source: None,
+            transcription,
+            channel: format!("telegram:{bot}"),
+            event_id: update.to_string(),
+            update_id: Some(update),
+            human_id: human,
+            target_sessions: vec![],
+            origin: crate::interaction::ReturnRoute {
+                chat_id: caller.chat_id,
+                thread_id: caller.thread_id,
+                message_id: Some(message.message_id),
+            },
+            text,
+        };
+        let (mut parent, fresh) =
+            super::interaction::retain_direct_parent_on(&tx, &source, caller, &self.instance_id)?;
+        parent.phase = crate::interaction::TransportPhase::Accepted;
+        parent.native_thread = Some(NEW_ENGINE.into());
+        parent.native_turn = Some(NEW_ENGINE.into());
+        let epoch = current_epoch(&tx, human)?;
+        save_epoch(&tx, &mut parent, &epoch)?;
+        tx.execute(
+            "UPDATE interaction_instructions SET phase='accepted' WHERE id=?1",
+            [&parent.id],
+        )?;
+        if fresh {
+            tx.execute(
+                "INSERT INTO interaction_direct_parents VALUES(?1)",
+                [&parent.id],
+            )?;
+        }
+        tx.commit()?;
+        Ok(Some(parent.id))
+    }
+}
+
 /// Core M4 (review r11): open session requests (`requested`), of one
 /// requester or all, as obligations of the ledger, by their ids.
 pub(crate) fn open_requests_on(
@@ -3004,13 +3119,7 @@ pub(crate) fn open_requests_on(
         let (call, helper) = row?;
         let call: SessionRequest = serde_json::from_str(&call)?;
         let helper: Instruction = serde_json::from_str(&helper)?;
-        Ok(crate::engine_flag::obligation(
-            &call.id,
-            call.caller,
-            helper.target,
-            &helper.id,
-            &call.epoch,
-        ))
+        Ok(call.obligation(helper.target, &helper.id))
     })
     .collect()
 }

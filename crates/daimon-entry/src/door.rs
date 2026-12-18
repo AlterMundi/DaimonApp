@@ -57,6 +57,10 @@ pub(crate) struct SessionRequest {
     /// journal was shown, or not, by the old engine.
     #[serde(default, rename = "report_to_topic")]
     pub visible: bool,
+    /// The consultations that led to it, where a conversation of a new
+    /// engine asked (#1728): read from the ledger, never from the request.
+    #[serde(skip)]
+    pub depth: u32,
 }
 
 /// Opens the socket: mode 0600 in a directory only this user enters.
@@ -151,7 +155,7 @@ fn exchange(
     BufReader::new(stream.take(REQUEST_LIMIT))
         .read_line(&mut line)
         .map_err(|_| "the request did not arrive whole")?;
-    let request = read(&line)?;
+    let mut request = read(&line)?;
     check(config, &request)?;
     let _admission = admission(config, flag)?;
     let (owner, recorded, bound, settling) = flag
@@ -166,9 +170,19 @@ fn exchange(
         })
         .and_then(Result::ok)
         .ok_or("the ledger cannot be read now")?;
-    let (Engine::Old, Some(o)) = (owner, recorded) else {
+    // A conversation of a new engine asks through the old one (#1728): its
+    // consultation is in the record the old engine wrote.
+    let (Engine::Old | Engine::New, Some(o)) = (owner, recorded) else {
         return Err("the old engine recorded no such request".into());
     };
+    let consulted = o.author["consultation"].is_string();
+    if owner == Engine::New && !consulted {
+        return Err("the old engine recorded no such request".into());
+    }
+    request.depth = o.author["depth"]
+        .as_u64()
+        .and_then(|d| u32::try_from(d).ok())
+        .unwrap_or_default();
     if o.instruction != request.instruction
         || o.requester.as_str() != request.from
         || o.executor.as_str() != config.conversation.id

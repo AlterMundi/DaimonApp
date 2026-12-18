@@ -538,6 +538,8 @@ jobs:
         run: |
           cargo build --locked -p daimon-entry -p daimon-adapter-reference -p daimon-engine-flag
           python3 -B tests/core_journeys/j_rewrite_entry.py target/debug/daimon-entry target/debug/daimon-reference-adapter target/release/telecodex target/debug/daimon-engine-flag
+      - name: The reverse door, a moved topic asks other sessions through the old Gateway (#1728)
+        run: python3 -B tests/core_journeys/j_reverse_door.py target/debug/daimon-entry target/debug/daimon-reference-adapter target/release/telecodex target/debug/daimon-engine-flag
       - name: The M5 driver's old-engine steps against an isolated Gateway (M5 review r3)
         run: python3 -B scripts/m5/test_m5_move.py target/release/telecodex target/debug/daimon-engine-flag
   text-io-matrix:
