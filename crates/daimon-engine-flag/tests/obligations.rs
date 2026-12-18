@@ -23,7 +23,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use daimon_engine_flag::{
-    ConversationKey, Engine, EventKind, FlagError, FlagStore, Obligation, WriterEvidence,
+    ConversationKey, Engine, EventKind, FlagError, FlagStore, Obligation, Request, WriterEvidence,
 };
 use proptest::prelude::*;
 use serde_json::json;
@@ -382,4 +382,64 @@ fn a_withdrawal_intent_closes_admission_until_both_sides_agree() {
             .iter()
             .all(|w| w.id != again.id)
     );
+}
+
+/// #1728: a consultation the new engine asks is a request keyed by its
+/// requester and consultation, bound to one request. A Stop withdraws it
+/// whether or not the old engine took it yet: an obligation registered for
+/// it after the Stop is withdrawn from the start, one registered before is
+/// withdrawn with it. A refusal stays until the requester closes it against
+/// its receipt; one not read before the Stop is withdrawn.
+#[test]
+fn a_request_of_the_new_engine_is_ordered_against_its_stop() {
+    let asked = |c: &str| Request {
+        requester: alpha(),
+        consultation: c.into(),
+        body: json!({"selector": "Beta", "text": "?", "parent": "tg:1", "private": true}),
+        reason: None,
+    };
+    let taken = |c: &str| Obligation {
+        id: format!("req-{c}"),
+        author: json!({"kind": "session_request", "consultation": c}),
+        ..obligation()
+    };
+    let state = |s: &FlagStore, id: &str| s.obligation(id).unwrap().unwrap().state;
+    let listed = |s: &FlagStore, state: &str| -> Vec<String> {
+        let all = s.requests(Some(state), None).unwrap();
+        all.into_iter().map(|r| r.consultation).collect()
+    };
+    let mut s = FlagStore::memory().unwrap();
+    for c in ["c1", "c2", "c3", "c4"] {
+        assert_eq!(s.request(&asked(c), 1).unwrap()[0].body, asked(c).body);
+        assert_eq!(
+            s.request(&asked(c), 2).unwrap()[0].body,
+            asked(c).body,
+            "the same again"
+        );
+    }
+    let mut other = asked("c1");
+    other.body["text"] = json!("!");
+    assert_ne!(
+        s.request(&other, 2).unwrap()[0].body,
+        other.body,
+        "another under its key"
+    );
+    s.register_obligation(&taken("c1"), 3).unwrap();
+    assert_eq!(state(&s, "req-c1"), "open");
+    assert!(
+        s.settle_request(&asked("c3"), true, "no such topic")
+            .unwrap()
+    );
+    assert!(s.settle_request(&asked("c4"), true, "itself").unwrap());
+    assert!(s.settle_request(&asked("c3"), false, "o1").unwrap());
+    assert_eq!(listed(&s, "pending"), ["c2"]);
+    // The Stop: the taken one, the one not taken yet, the unread refusal.
+    s.withdraw(&alpha(), None, 4).unwrap();
+    assert!(listed(&s, "pending").is_empty() && listed(&s, "refused").is_empty());
+    assert_eq!(listed(&s, "withdrawn"), ["c1", "c2", "c4"]);
+    assert_eq!(state(&s, "req-c1"), "withdrawn");
+    s.register_obligation(&taken("c2"), 5).unwrap();
+    assert_eq!(state(&s, "req-c2"), "withdrawn", "taken after the Stop");
+    assert_eq!(listed(&s, "closed"), ["c3"]);
+    assert!(!s.settle_request(&asked("c3"), false, "o2").unwrap());
 }

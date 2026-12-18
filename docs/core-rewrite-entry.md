@@ -612,10 +612,50 @@ items wait (order kept).
   engine before it moved is answered by an event whose requester is
   #Rewrite. The entry receives it once, as an original by `session_result from
   <key>`.
-- **New asks another** is not offered. The entry had a half of it, never
-  switched on, which #1721 removed; the door that does it for every harness
-  and every moved topic is #1728, needed before a topic that asks others is
-  moved. The old engine's half is still there:
+- **New asks another** (#1728; `ask_outside` in the configuration; off
+  without it). The core opens a consultation of a conversation it does not
+  serve as any other (`outside_consult`) and queues nothing for it. Only a
+  turn with its own human original asks (a goal's continuation or a turn
+  serving another session's request is refused `NoOriginal`, so a chain
+  across engines ends at the first request); that original is the request's
+  parent, fixed when it opens. Once the core committed it, the entry
+  publishes it on the core's thread, when the outbox moved, as a pending
+  request in the ledger keyed by the requester and the consultation id:
+  only a committed consultation is published, and one a Stop revoked never
+  is, also after a restart and /resume (a Stop withdraws in the ledger
+  first, on the same thread). Publication, and the reading of refusals, take a direct
+  admission, as the door does (a pass with neither takes none), so it waits behind any journal item of the conversation not
+  applied yet (a Stop whose core commit failed), also after a restart. The
+  request is one identity built from the committed consultation (requester,
+  id, selector, text, parent, audience): the same again changes nothing,
+  another under the key refuses the consultation, and only a request equal
+  to it brings back an answer or a refusal for it (another's is kept
+  unread, and only its own receipt closes it). The answers the entry emits
+  as executor and its publications are attempted independently; the
+  outbox cursor moves only when both wrote. The old
+  Gateway takes pending requests on its engine-flag pass through its own
+  `session_request`, with the consultation's audience (private: no topic
+  report, on any route): it resolves the selector and decides as for any
+  session. What it decides (no such topic, a topic with no session,
+  itself, an arbiter, the limit) is final: the request is `refused` in the ledger. An admitted request's
+  obligation (`author.consultation`) takes the request in the same ledger
+  transaction; a store failure leaves it pending. A Stop withdraws the
+  requester's requests (pending, taken, or refused and not read) with its
+  obligations: one taken after the Stop is withdrawn from the start, and the
+  Gateway dispatches such a request (first handoff, door resend, queue
+  recovery) only while nothing of the requester waits in its journal (the
+  order `try_direct` keeps: a Stop journaled while the requester's entry is
+  down, or one whose withdrawal failed) and the ledger holds its obligation
+  open, read in one snapshot of the ledger, so stopped work never starts, through live admission or
+  recovery. Answers and refusals follow one keyed rule: received before (a
+  lost acknowledgement), the same receipt; withdrawn, nothing; an open
+  consultation, its return (an answer only when final); otherwise one late
+  session result. A refusal is closed in the ledger against its receipt.
+  Past the consultation deadline it ends with a notice that, unless a Stop
+  withdrew it, it is still asked; the request stays. A request to a moved
+  topic goes on through its door (#1694).
+- **The old engine's earlier half** (consultations as ledger obligations,
+  `cross_engine`), never switched on:
   **Old-engine addition (#1582, ~90 lines):** the old engine already
   retains an item with dedup `obligation:<id>` and hands it to a turn of the target conversation; the
   turn's prompt names the obligation, and once that turn has ended its
@@ -646,6 +686,24 @@ items wait (order kept).
 
 ## Evidence
 
+`tests/core_journeys/j_reverse_door.py` (CI, #1728): a moved topic asks a native
+topic, a portable one and another moved topic, one result each, its private
+question posted by no bot; the Gateway unable to admit (it waits, and goes
+by itself), the asker down, final refusals, a Stop with the answer pending;
+late, with restarts on both sides of the notice; a Stop while the request is
+held before admission, and while its obligation cannot be recorded (with the
+stalled-queue recovery), each never starting the work, with a fresh request
+answered after /resume; a Stop after the notice; a refusal after the
+deadline; a consultation the core cannot commit, one published after a
+restart, a Stop before publication across a restart and /resume, a
+conflicting key, and a lost closing of a refusal; a configured topic with
+no session refused; a Stop whose core commit fails, released before and
+after the publication fault, never published; another request's waiting
+refusal and its answer across a failed conflict notice, neither read by
+the consultation; an unwritten publication not holding a door answer; a
+Stop of a moved requester journaled while its entry is down, with either
+entry back first, and a Stop whose withdrawal fails, each holding the
+handoff and a waiting refusal behind it.
 `tests/core_journeys/j_rewrite_entry.py` (CI, with the release build of the
 old engine): the door (rows D1-D6: once across retries and each side down,
 forgeries, Stop and the human first, a private request, a Stop still in the

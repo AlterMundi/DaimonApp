@@ -2483,13 +2483,18 @@ pub(super) async fn dispatch(app: &App, id: &str, human: i64) -> Result<()> {
         }
         None => false,
     };
-    if let Some((_, obligation, _)) = request.as_ref().filter(|_| engaged) {
+    if let Some((caller, obligation, _)) = request.as_ref().filter(|_| engaged) {
         if app.shared.engine_flag.withdrawn(obligation)? {
             app.shared
                 .store
                 .engine_flag_reconcile_requests(&[], std::slice::from_ref(obligation))?;
         }
         if !app.shared.store.engine_flag_request_open(obligation)? {
+            return Ok(());
+        }
+        // A request of the new engine (#1728) is ordered in the ledger
+        // against its requester's Stop.
+        if !app.shared.engine_flag.may_hand(*caller, obligation)? {
             return Ok(());
         }
     }

@@ -16,7 +16,7 @@ I1-I2. the Integradora's session request to #Rewrite is refused by the old
    engine before admission (the refusal is the tool's answer); a human route
    into #Rewrite from another surface is cancelled before it is journaled.
 I3. #Rewrite's consultation of the Integradora is refused before it opens
-   (the entry asks no other conversation yet), with coordination off and on,
+   (without `gateway` the entry asks no other conversation), with coordination off and on,
    in a new store and in one an earlier entry let ask.
 2. /status is answered as unavailable and never stops #Rewrite.
 3. a second entry for the same key refuses to start; another topic owned by

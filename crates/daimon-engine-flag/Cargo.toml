@@ -25,3 +25,5 @@ thiserror = "2.0.18"
 # Arbitrary interleavings of ingress, claims, handover steps, stops and crashes.
 proptest = "1.9"
 tempfile = "3.23.0"
+# Another connection writes in the middle of a read (review r6, #1728).
+rusqlite = { version = "0.44.0", features = ["bundled", "hooks"] }

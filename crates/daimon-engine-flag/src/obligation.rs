@@ -41,6 +41,23 @@ pub struct Obligation {
     pub epoch: String,
 }
 
+/// A consultation a conversation of the new engine asks the old one
+/// (#1728), keyed by its requester and consultation: `pending` until the
+/// old engine takes it (its obligation) or refuses it, or the requester
+/// withdraws it. Published only once the asking core committed it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Request {
+    /// The asking conversation.
+    pub requester: ConversationKey,
+    /// The asking core's consultation.
+    pub consultation: String,
+    /// What is asked: `selector`, `text`, `parent` and `private`.
+    pub body: Value,
+    /// Why the old engine refused it.
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
 /// One event of an obligation (the versioned envelope both engines read).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ObligationEvent {
@@ -227,13 +244,28 @@ impl FlagStore {
         if known.as_ref().is_some_and(|k| *k != mine) {
             return Err(FlagError::ObligationConflict(o.id.clone()));
         }
+        // The request of a consultation (#1728) its requester withdrew first
+        // is withdrawn as it is taken: the ledger orders the two.
+        let author = o.author.to_string();
         if known.is_none() {
-            tx.execute(
-                "INSERT INTO obligations(id, requester, executor, instruction, author, state, created_at, epoch)
-                 VALUES(?1, ?2, ?3, ?4, ?5, 'open', ?6, ?7)",
-                params![o.id, o.requester.as_str(), o.executor.as_str(), o.instruction, o.author.to_string(), i(now), o.epoch],
+            let state: String = tx.query_row(
+                "INSERT INTO obligations(id, requester, executor, instruction, author, state, created_at, epoch, withdrawn_at)
+                 SELECT ?1, ?2, ?3, ?4, ?5, CASE WHEN w THEN 'withdrawn' ELSE 'open' END, ?6, ?7, CASE WHEN w THEN ?6 END
+                 FROM (SELECT EXISTS(SELECT 1 FROM requests WHERE requester = ?2 AND state = 'withdrawn'
+                     AND consultation = json_extract(?5, '$.consultation')) AS w)
+                 RETURNING state",
+                params![o.id, o.requester.as_str(), o.executor.as_str(), o.instruction, author, i(now), o.epoch],
+                |r| r.get(0),
             )?;
+            if state == "withdrawn" {
+                log_step(&tx, &o.id, None, "withdrawn", now)?;
+            }
         }
+        tx.execute(
+            "UPDATE requests SET state = 'taken', obligation = ?3
+             WHERE requester = ?1 AND consultation = json_extract(?2, '$.consultation') AND state = 'pending'",
+            params![o.requester.as_str(), author, o.id],
+        )?;
         tx.commit()?;
         Ok(())
     }
@@ -412,6 +444,55 @@ impl FlagStore {
         Ok(self.obligations_where("id = ?1", id)?.pop())
     }
 
+    /// Publishes a consultation the new engine asks the old one (#1728),
+    /// pending, once: the request its key holds, this one or the one held
+    /// before (the requester compares them).
+    pub fn request(&mut self, r: &Request, now: u64) -> Result<Vec<Request>, FlagError> {
+        let (who, body) = (r.requester.as_str(), r.body.to_string());
+        self.conn.execute(
+            "INSERT INTO requests(requester, consultation, body, state, at)
+             VALUES(?1, ?2, ?3, 'pending', ?4) ON CONFLICT DO NOTHING",
+            params![who, r.consultation, body, i(now)],
+        )?;
+        self.requests(None, Some((&r.requester, &r.consultation)))
+    }
+
+    /// The requests in one state, or the one a key holds, oldest first.
+    pub fn requests(
+        &self,
+        state: Option<&str>,
+        key: Option<(&ConversationKey, &str)>,
+    ) -> Result<Vec<Request>, FlagError> {
+        let mut q = self.conn.prepare(
+            "SELECT json_object('requester', requester, 'consultation', consultation,
+                'body', json(body), 'reason', reason)
+             FROM requests WHERE (?1 IS NULL OR state = ?1) AND (?2 IS NULL OR requester = ?2)
+                AND (?3 IS NULL OR consultation = ?3) ORDER BY at, rowid",
+        )?;
+        let (who, consultation) = key.map(|(k, c)| (k.as_str(), c)).unzip();
+        let rows = q.query_map(params![state, who, consultation], |r| r.get::<_, String>(0))?;
+        rows.map(|s| Ok(serde_json::from_str(&s?)?)).collect()
+    }
+
+    /// The old engine refuses a pending request (`refused`, with why); its
+    /// requester closes it against the receipt of the refusal (`closed`).
+    /// False when it was not in the state before.
+    pub fn settle_request(
+        &mut self,
+        r: &Request,
+        refused: bool,
+        note: &str,
+    ) -> Result<bool, FlagError> {
+        let (from, to) = [("refused", "closed"), ("pending", "refused")][usize::from(refused)];
+        let n = self.conn.execute(
+            "UPDATE requests SET state = ?4, reason = CASE WHEN ?4 = 'refused' THEN ?5 ELSE reason END,
+                receipt = CASE WHEN ?4 = 'closed' THEN ?5 END
+             WHERE requester = ?1 AND consultation = ?2 AND state = ?3",
+            params![r.requester.as_str(), r.consultation, from, to, note],
+        )?;
+        Ok(n == 1)
+    }
+
     fn obligations_where(&self, condition: &str, arg: &str) -> Result<Vec<Obligation>, FlagError> {
         let mut q = self.conn.prepare(&format!(
             "SELECT json_object('id', id, 'requester', requester, 'executor', executor,
@@ -468,6 +549,13 @@ pub(crate) fn withdraw_in(
     )?;
     let rows = q.query_map(params![requester, only, i(now)], |r| r.get(0))?;
     let ids = rows.collect::<Result<Vec<String>, _>>()?;
+    // Requests not taken yet, or refused and not read yet, are withdrawn
+    // with them (#1728).
+    tx.execute(
+        "UPDATE requests SET state = 'withdrawn'
+         WHERE requester = ?1 AND state IN ('pending', 'taken', 'refused') AND (?2 IS NULL OR obligation = ?2)",
+        params![requester, only],
+    )?;
     for id in &ids {
         log_step(tx, id, None, "withdrawn", now)?;
         tx.execute(

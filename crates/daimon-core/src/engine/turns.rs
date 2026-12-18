@@ -1739,7 +1739,15 @@ impl Core {
             .cloned()
             .collect();
         for mut c in lapsed {
-            let rid = self.queue_return(&c, "The consultation expired without an answer.".into());
+            // Outside this core (#1728) the other engine still holds the
+            // request: a later answer comes as a session result, unless a
+            // Stop withdrew it.
+            let text = if self.state.conversations.contains_key(&c.to) {
+                "The consultation expired without an answer."
+            } else {
+                "No answer yet. Unless a Stop withdrew it, it is still asked; a later answer comes as a session result."
+            };
+            let rid = self.queue_return(&c, text.into());
             c.state = ConsultationState::Expired { original: rid };
             let cid = c.id.clone();
             self.put_consultation(c);

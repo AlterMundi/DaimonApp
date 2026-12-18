@@ -719,8 +719,7 @@ pub(super) fn tool_call(
                         return Ok(json!({"kind":"session_request_rejected","admitted":false,
                             "reason":"Supply parent_instruction from inputs, a stable request_id, the destination and scoped text."}));
                     }
-                    let selector=args.selector.strip_prefix("/self#").or_else(||args.selector.strip_prefix('#')).unwrap_or(&args.selector);
-                    let targets=if selector=="general" {vec![cfg.entry()]} else {cfg.resolve(selector)};
+                    let targets=selected(&cfg,&args.selector);
                     if targets.len()!=1{ return Ok(json!({"kind":"clarification_required","selector":args.selector,"candidates":targets,"admitted":false})); }
                     // A topic served by the new engine takes no requests from
                     // this engine with no door to it and cross-engine
@@ -864,6 +863,129 @@ pub(super) fn tool_call(
         let _ = send.send(value);
     });
     recv
+}
+
+/// The topics a selector names, as `session_request` reads it.
+fn selected(
+    cfg: &crate::interaction::InteractionConfig,
+    selector: &str,
+) -> Vec<crate::models::SessionKey> {
+    let selector = selector
+        .strip_prefix("/self#")
+        .or_else(|| selector.strip_prefix('#'))
+        .unwrap_or(selector);
+    if selector == "general" {
+        vec![cfg.entry()]
+    } else {
+        cfg.resolve(selector)
+    }
+}
+
+/// The requests conversations of the new engine asked (#1728), taken from
+/// the ledger on every pass: a refusal is final there; a store failure
+/// leaves the request pending for the next pass.
+pub(super) async fn of_new_engine(app: &App) {
+    let flag = &app.shared.engine_flag;
+    let Ok(pending) = flag.new_engine_requests() else {
+        return;
+    };
+    for r in pending {
+        let taken = match take(app, &r).await {
+            Ok(Some(reason)) => flag.refuse(&r, &reason),
+            other => other.map(|_| ()),
+        };
+        if let Err(error) = taken {
+            tracing::warn!(consultation = %r.consultation, "A request of the new engine waits: {error:#}");
+        }
+    }
+}
+
+/// One request of the new engine: the same selector and admission as this
+/// engine's own, under the human original it stands on, with the core's
+/// consultation as its request id and its audience. Its obligation is
+/// registered in the ledger, which orders it against the requester's Stop
+/// (a withdrawn request is taken withdrawn, and never sent). `Some`: why
+/// it is refused.
+async fn take(app: &App, r: &daimon_engine_flag::Request) -> Result<Option<String>> {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Asked {
+        selector: String,
+        text: String,
+        parent: Option<String>,
+        private: bool,
+    }
+    let refused = |reason: &str| Ok(Some(reason.to_string()));
+    let Ok(asked) = serde_json::from_value::<Asked>(r.body.clone()) else {
+        return refused("Invalid request of the new engine.");
+    };
+    let flag = &app.shared.engine_flag;
+    let (Some(caller), Some(config)) = (
+        super::telegram_ingress::conversation_key(r.requester.as_str()),
+        app.shared.config.interaction.as_ref(),
+    ) else {
+        return refused("No such conversation, or interaction is off.");
+    };
+    let human = config.human_id;
+    let cfg = app.shared.store.interaction_profile(config)?;
+    let targets = selected(&cfg, &asked.selector);
+    let [target] = targets[..] else {
+        return refused(&format!(
+            "{} topics match {:?}.",
+            targets.len(),
+            asked.selector
+        ));
+    };
+    if flag.refuses_cross_engine(target)? || cfg.arbiter(target).is_some() {
+        return refused("The selected topic takes no request from the new engine.");
+    }
+    let update = asked
+        .parent
+        .as_deref()
+        .and_then(|p| p.strip_prefix("tg:")?.parse().ok());
+    let store = &app.shared.store;
+    let parent = update.map(|u| store.new_engine_parent(caller, human, u, app.shared.bot_id));
+    let Some(parent) = parent.transpose()?.flatten() else {
+        return refused(
+            "The request stands on no message of the paired human in the asking topic.",
+        );
+    };
+    let across = flag.door(target)?.is_some();
+    // Its native turn is the consultation.
+    let admitted = app.shared.store.session_request_admission(
+        caller,
+        human,
+        crate::engine_flag::NEW_ENGINE,
+        &r.consultation,
+        &parent,
+        &r.consultation,
+        target,
+        &asked.text,
+        &tokio_util::sync::CancellationToken::new(),
+        None,
+        Some(&cfg),
+        asked.private.then_some(false),
+        None,
+        false,
+        None,
+        across,
+    );
+    // Decided unless the store failed; no row: the topic has no session.
+    let (call, i, fresh) = match admitted {
+        Err(e) => {
+            return match e.chain().find_map(|c| c.downcast_ref::<rusqlite::Error>()) {
+                Some(rusqlite::Error::QueryReturnedNoRows) => refused("No session in that topic."),
+                Some(_) => Err(e),
+                None => refused(&e.to_string()),
+            };
+        }
+        Ok(admitted) => admitted,
+    };
+    flag.register_obligation(&call.obligation(i.target, &i.id))?;
+    if fresh && let Err(error) = super::routing::dispatch(app, &i.id, human).await {
+        tracing::warn!(request = %call.id, "A request of the new engine waits for its dispatch: {error:#}");
+    }
+    Ok(None)
 }
 
 /// What the new engine's door did with a request sent to it (#1694).
@@ -1144,13 +1266,7 @@ pub(super) fn returned(
             else {
                 return Ok(());
             };
-            let obligation = crate::engine_flag::obligation(
-                &call.id,
-                call.caller,
-                delivery.target,
-                &call.target_instruction,
-                &call.epoch,
-            );
+            let obligation = call.obligation(delivery.target, &call.target_instruction);
             let event = format!("{}:{}:{result}", call.id, kind.as_str());
             let parts = json!([{"delivery": delivery.id, "text": delivery.body}]);
             // The ledger knows of a withdrawal here before the event exists

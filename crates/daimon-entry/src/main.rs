@@ -107,6 +107,11 @@ pub(crate) struct Config {
     /// off. None: no door.
     #[serde(default)]
     pub door: Option<PathBuf>,
+    /// A consultation of a conversation this core does not serve is asked
+    /// through the old Gateway, by its selector (#1728). Off by default:
+    /// this conversation asks no other.
+    #[serde(default)]
+    pub ask_outside: bool,
 }
 
 impl Config {
@@ -327,6 +332,7 @@ fn core_config(config: &Config) -> CoreConfig {
         consultation_deadline_ms: t
             .consultation_deadline_ms
             .unwrap_or(d.consultation_deadline_ms),
+        outside_consult: config.ask_outside,
         adapter: AdapterConfig {
             outputs: Some(config.dir.join("outputs").display().to_string()),
             ..AdapterConfig::default()
