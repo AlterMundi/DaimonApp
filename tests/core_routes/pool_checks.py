@@ -892,6 +892,10 @@ def through_the_core(p):
         resets = {s: p.limit(s, 25 if s == first else 600) for s in ('s1', 's2', 's3')}
         u, _ = e.bot.send(*TOPIC, 'Second')
         e.wait_outcome(lambda o: e.telegram_original(o, u), 'retained_unsent', timeout=30)
+        # The notice must reach Telegram before the restart: a delivery that
+        # was sending when the entry died is uncertain and is never sent again.
+        until('the quota notice is posted', lambda: any(
+            'Not started' in m.get('text', '') for m in e.bot.messages(*TOPIC)), timeout=30)
         e.restart()
         obs = e.wait_outcome(lambda o: e.telegram_original(o, u), 'settled', timeout=60)
         told = [m['text'] for m in e.bot.messages(*TOPIC) if 'Not started' in m.get('text', '')]
