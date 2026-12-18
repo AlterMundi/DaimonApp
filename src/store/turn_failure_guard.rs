@@ -38,9 +38,28 @@ pub(super) fn retain_failure_reason_on(
     local: i64,
     outcome: &Value,
 ) -> Result<()> {
+    let reason = reason_class(outcome);
+    if reason == "unclassified" {
+        retain_missing_failure_evidence_on(conn, local)?;
+    } else {
+        conn.execute(
+            "INSERT OR REPLACE INTO turn_failure_reasons(turn_id,reason) VALUES(?1,?2)",
+            params![local, reason],
+        )?;
+    }
+    Ok(())
+}
+
+pub(super) fn retain_missing_failure_evidence_on(conn: &Connection, local: i64) -> Result<()> {
     conn.execute(
-        "INSERT OR REPLACE INTO turn_failure_reasons(turn_id,reason) VALUES(?1,?2)",
-        params![local, reason_class(outcome)],
+        "INSERT INTO turn_failure_reasons(turn_id,reason)
+         SELECT id, CASE
+             WHEN resident_attempt IS NOT NULL THEN 'resident_outcome_missing'
+             WHEN native_thread_id IS NOT NULL THEN 'native_failure_receipt_missing'
+             ELSE 'preparation_failure_receipt_missing'
+         END FROM turns WHERE id=?1
+         ON CONFLICT(turn_id) DO NOTHING",
+        [local],
     )?;
     Ok(())
 }
@@ -349,6 +368,49 @@ mod tests {
     }
 
     #[test]
+    fn failed_turn_keeps_the_missing_evidence_stage_or_a_specific_reason() {
+        let (_file, store, session) = fixture();
+        for (native, resident, expected) in [
+            (None, None, "preparation_failure_receipt_missing"),
+            (Some("native"), None, "native_failure_receipt_missing"),
+            (Some("native"), Some("attempt"), "resident_outcome_missing"),
+        ] {
+            let local = turn(&store, session, "running", None);
+            store
+                .conn
+                .lock()
+                .unwrap()
+                .execute(
+                    "UPDATE turns SET native_thread_id=?2,resident_attempt=?3 WHERE id=?1",
+                    params![local, native, resident],
+                )
+                .unwrap();
+            store.record_turn_finished(local, "failed", None).unwrap();
+            let reason = || {
+                store
+                    .conn
+                    .lock()
+                    .unwrap()
+                    .query_row(
+                        "SELECT reason FROM turn_failure_reasons WHERE turn_id=?1",
+                        [local],
+                        |row| row.get::<_, String>(0),
+                    )
+                    .unwrap()
+            };
+            assert_eq!(reason(), expected);
+            retain_failure_reason_on(
+                &store.conn.lock().unwrap(),
+                local,
+                &json!({"reason":"console_exited"}),
+            )
+            .unwrap();
+            store.record_turn_finished(local, "failed", None).unwrap();
+            assert_eq!(reason(), "console_exited");
+        }
+    }
+
+    #[test]
     fn failing_topic_opens_one_incident_and_one_notice_until_a_turn_completes() {
         let (_file, store, session) = fixture();
         let alerts = settings();
@@ -460,7 +522,7 @@ mod tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(last, "unclassified");
+        assert_eq!(last, "preparation_failure_receipt_missing");
     }
 
     #[test]

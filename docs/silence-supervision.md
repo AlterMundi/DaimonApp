@@ -85,6 +85,13 @@ While a circuit is open:
 A Claude Code native `/goal` that continues inside the console is not stopped by
 this circuit; only Gateway-issued rounds are.
 
+When a newly settled failure has no typed cause, retain the missing
+evidence instead of a generic unclassified reason: the preparation receipt,
+the native failure receipt, or the resident worker's terminal outcome.
+These are diagnostic gaps, not causes. An observed worker reason still
+takes precedence. Historical reasons are not rewritten, and a nearby
+memory incident does not identify which process failed.
+
 ## Telling the daimon
 
 The topic notice above is for the human. The daimon itself is told in its own
