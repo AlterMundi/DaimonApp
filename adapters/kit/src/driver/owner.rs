@@ -15,8 +15,8 @@ use daimon_core::lease::Lease;
 use daimon_core::process::ProcessId;
 
 use super::{
-    AdapterEvent, Backend, Driver, Duration, Instant, InterruptCause, Journal, Kit, Msg, OpenReq,
-    PathBuf, Request, Sender, TurnId, TurnResult, Value, VecDeque, bridge, json,
+    AdapterEvent, Backend, Driver, Due, Duration, End, Instant, InterruptCause, Journal, Kit, Msg,
+    Native, OpenReq, PathBuf, Request, Sender, TurnId, TurnResult, Value, VecDeque, bridge, json,
 };
 use crate::journal::safe;
 
@@ -206,6 +206,13 @@ impl<B: Backend> Driver<B> {
     pub(super) fn stop_turn(&mut self) {
         if let Some(a) = self.turn.as_mut() {
             a.stopped = true;
+            if let Some(due) = a.due.take() {
+                // The harness has nothing of it.
+                if let Due::Hook(token, _) = due {
+                    self.b.answer_stop(&mut self.kit, &token, None);
+                }
+                return self.native(Native::Ended(End::Interrupted));
+            }
             self.b.interrupt(&mut self.kit);
         }
         self.stop_by

@@ -181,6 +181,9 @@ impl Backend for Claude {
     fn revive(&mut self, kit: &mut Kit) -> Result<(), String> {
         self.0.revive(kit)
     }
+    fn elsewhere(&mut self, kit: &mut Kit) -> Result<bool, String> {
+        self.0.elsewhere(kit)
+    }
     fn refusal(&self) -> (RefusalReason, Option<u64>) {
         self.0.refusal.unwrap_or((RefusalReason::Unavailable, None))
     }
@@ -204,17 +207,20 @@ impl Backend for Claude {
     }
     fn translate(
         &mut self,
-        kit: &mut Kit,
+        _kit: &mut Kit,
         generation: u64,
         value: serde_json::Value,
     ) -> Vec<daimon_adapter_kit::Native> {
-        self.0.translate(kit, generation, &value)
+        self.0.translate(generation, &value)
     }
-    fn exited(&mut self, kit: &mut Kit, generation: u64) -> Vec<daimon_adapter_kit::Native> {
-        self.0.exited(kit, generation)
+    fn exited(&mut self, _kit: &mut Kit, generation: u64) -> Vec<daimon_adapter_kit::Native> {
+        self.0.exited(generation)
     }
-    fn answer_stop(&mut self, kit: &mut Kit, token: &str, prompt: Option<&str>) {
-        self.0.answer_stop(kit, token, prompt);
+    fn continues_here(&mut self, kit: &mut Kit) -> bool {
+        self.0.continues_here(kit)
+    }
+    fn answer_stop(&mut self, _kit: &mut Kit, token: &str, prompt: Option<&str>) {
+        self.0.answer_stop(token, prompt);
     }
     fn answer_tool(&mut self, _kit: &mut Kit, token: &str, refuse: Option<&str>) {
         self.0.answer_tool(token, refuse);

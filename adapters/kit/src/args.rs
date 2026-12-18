@@ -62,6 +62,15 @@ impl Args {
             .find(|(k, _)| k == key)
             .map(|(_, v)| v.as_str())
     }
+
+    /// The same configuration for a harness that has this HOME.
+    #[must_use]
+    pub fn at_home(&self, home: &str) -> Self {
+        let mut args = self.clone();
+        args.env.retain(|(k, _)| k != "HOME");
+        args.env.push(("HOME".into(), home.into()));
+        args
+    }
 }
 
 /// What this process is.

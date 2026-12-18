@@ -53,9 +53,9 @@ PARTS = [
     ('adapter: codex', ['adapters/codex-contract/src'], 1_500, 'adapter'),
     # Muse is not ACP: it speaks its own protocol (#1631) and is about 1,480
     # of these lines, an adapter's budget by itself; Goose and Antigravity
-    # with what they share are about 1,050. To meet 1,500 together, Muse would
-    # have to go back to `muse acp`, which has no receipt for a steer, no
-    # images and no reset of a quota.
+    # with what they share, and Antigravity's accounts (#1691), are about
+    # 1,270. To meet 1,500 together, Muse would have to go back to `muse acp`,
+    # which has no receipt for a steer, no images and no reset of a quota.
     ('adapter: acp family (goose, antigravity, muse)', ['adapters/acp-contract/src'], 1_500, 'adapter'),
     # Three adapters' budgets. Over it by what the kit and Muse are over
     # theirs; Claude and Codex are within. The same parts would have to go.

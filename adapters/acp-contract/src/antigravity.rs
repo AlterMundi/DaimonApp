@@ -31,9 +31,18 @@ const MAX_IMAGE_BYTES: u64 = 4 * 1024 * 1024;
 
 /// How a `session/prompt` error ends its turn. `worked`: the agent had shown
 /// any activity for it. Only a proven refusal may be sent again by itself.
-pub(crate) fn refusal(error: &Value, worked: bool, args: &Args, model: &str) -> End {
+/// With `accounts`, a 429 is one too: another account may take the prompt. Its
+/// words prove nothing where they only contain those of a refusal.
+pub(crate) fn refusal(
+    error: &Value,
+    worked: bool,
+    args: &Args,
+    model: &str,
+    accounts: bool,
+) -> End {
     let message = error["message"].as_str().unwrap_or_default();
-    if message.len() <= MAX_QUOTA_MESSAGE && is_quota(message) {
+    let status = |code: u64| error["code"] == code || error["data"]["status"] == code;
+    if message.len() <= MAX_QUOTA_MESSAGE && (is_quota(message) || (accounts && status(429))) {
         let reset = instant(message);
         return End::Quota {
             reset: if worked {
@@ -44,21 +53,22 @@ pub(crate) fn refusal(error: &Value, worked: bool, args: &Args, model: &str) -> 
             worked,
         };
     }
-    match super::quota(error) {
-        Some(End::Busy) if !worked => End::Busy,
-        _ => End::Failed(format!("session/prompt: {error}")),
+    if !worked && (status(503) || status(529)) {
+        return End::Busy;
     }
+    End::Failed(format!("session/prompt: {error}"))
 }
 
-/// The refusal itself, with at most its reset behind it: not a text that
-/// quotes it.
+/// The refusal itself, alone or with its whole reset and nothing else: not a
+/// text that quotes it, or says more.
 fn is_quota(message: &str) -> bool {
     let Some(rest) = message.trim().strip_prefix(QUOTA_REFUSAL) else {
         return false;
     };
-    let rest = rest.trim_start();
-    let resets = ["It resets at ", "Quota resets at ", "Resets at "];
-    rest.is_empty() || (resets.iter().any(|r| rest.starts_with(r)) && !rest.contains('\n'))
+    let when = rest
+        .strip_prefix(" It resets at ")
+        .and_then(|r| r.strip_suffix('.'));
+    rest.is_empty() || when.is_some_and(|at| utc(at).is_some())
 }
 
 /// Who asked for a turn.
@@ -173,7 +183,7 @@ fn instant(message: &str) -> Option<u64> {
 
 /// The account's quota as `agy usage --json` tells it, without a model. It runs
 /// with the agent's own environment.
-fn usage(args: &Args) -> Option<Value> {
+pub(crate) fn usage(args: &Args) -> Option<Value> {
     let mut child = Command::new(args.native.as_ref()?)
         .args(["usage", "--json"])
         .env_clear()
@@ -215,9 +225,22 @@ fn key(model: &str) -> String {
     words.join("-")
 }
 
-/// When the model's exhausted quota is back: the latest reset of the empty
-/// buckets of the one group that lists it. Nothing when any of it is unclear.
+/// An account's quota for one model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Quota {
+    /// Every bucket has some.
+    pub(crate) left: bool,
+    /// When all of them do again: the latest reset of the empty ones.
+    pub(crate) reset: Option<u64>,
+}
+
 fn reset_of(usage: &Value, model: &str) -> Option<u64> {
+    quota_of(usage, model)?.reset
+}
+
+/// The quota of the one group that lists the model. Nothing when any of it is
+/// unclear.
+pub(crate) fn quota_of(usage: &Value, model: &str) -> Option<Quota> {
     if usage["status"] != "SUCCESS" || usage["command"]["name"] != "usage" || key(model).is_empty()
     {
         return None;
@@ -232,15 +255,25 @@ fn reset_of(usage: &Value, model: &str) -> Option<u64> {
         .iter()
         .filter(lists);
     let group = groups.next().filter(|_| groups.next().is_none())?;
-    let mut latest = None;
-    for bucket in group["buckets"].as_array()? {
+    let buckets = group["buckets"].as_array().filter(|b| !b.is_empty())?;
+    let (mut left, mut latest) = (true, None);
+    for bucket in buckets {
+        if bucket["disabled"] == true {
+            // Another one is empty (agy 1.5.32); it may name no reset.
+            left = false;
+            continue;
+        }
         let time = bucket["reset_time"].as_str()?;
         utc(time)?;
         if bucket["remaining_fraction"].as_f64()? <= 0.0 {
+            left = false;
             latest = latest.max(Some(future(time)?));
         }
     }
-    latest
+    Some(Quota {
+        left,
+        reset: latest,
+    })
 }
 
 /// The standing identity at the rank of the system prompt, for a new session

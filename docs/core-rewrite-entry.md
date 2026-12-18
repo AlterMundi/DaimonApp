@@ -314,7 +314,7 @@ The options of this profile: `model` and `effort` (selected in every native
 session and read back; a change is a new start of the adapter), and
 `attachments`, a directory where each original is named by its SHA-256, from
 which the images of a message are read; the entry fills it and names it in the
-adapter's command line (#1554).
+adapter's command line (#1554); and `account`, for several accounts (#1691, below).
 
 **Muse** (#1631) refuses servers given per session, so each listed server is a
 setting of its process (`muse serve -c mcpServers.NAME={...}`), and Muse starts
@@ -468,7 +468,10 @@ or today's quota refusal with its reset.
   refused try leaves its prompt and the refusal in the native history.
 - **A goal's continuation** asks for the seat too, before Claude gets it. If
   the seat is out, or the pool does not answer, Claude's turn ends and the
-  continuation runs on another seat or is refused.
+  continuation runs in a new Claude, on the seat the pool gives then (the same
+  one included), or is refused. The kit holds it until then, and gives it only
+  if the goal is still the active one it was granted for: paused or replaced,
+  it is dropped and its turn refused once.
 - **After work** nothing runs again (`quota_after_work`). The next turn moves.
 - **No seat left:** the turn is refused with the earliest reset the pool knows.
   The person gets one notice with that time and the message waits.
@@ -500,6 +503,55 @@ If the pool cannot be read, the turn is refused as unavailable and tried again:
 Claude never starts on a default login. Claude
 now starts with the first turn and not when the session opens, so a Claude that
 cannot start shows as a refused turn.
+
+## The Google accounts of Antigravity (#1691)
+
+The owner may name several accounts, in order:
+
+```
+--option account=NAME=HOME      once for each
+```
+
+Each `HOME` is one account's own: its login and its settings. Their conversation
+stores are links to one and the same store, so that each account loads the same
+native session. Only the `HOME` of `agy`, and so of the commands it runs, follows
+the account. The MCP servers and
+everything else keep the `HOME` of the adapter's configuration (`--env`).
+
+- **Before each turn** the first account with quota for the model serves, by
+  `agy usage --json` (no model; kept for a minute). One whose quota cannot be
+  read serves only if no other shows any. A change ends `agy` and loads the
+  session again.
+- **A refusal before any activity** (the quota sentence itself, alone or
+  followed only by `It resets at` and a UTC time, or an error with the status
+  429; not a text that quotes one or says more): the same prompt runs on the next
+  account, and the core sees one turn. The account is left alone for that model
+  until its reset, or ten minutes if it names none.
+- **A Stop while the account changes** ends the turn: no account gets the prompt.
+- **After any activity** nothing runs again (`quota_after_work`). The next turn
+  changes.
+- **None left:** the turn is refused with the earliest reset that is known.
+- **Not moved:** a session with a daemon of `agy` at work, or in a turn of its
+  own, which would end with the process. It waits for its account's reset.
+- **Payment.** `agy` can go on with bought AI credits once the plan's quota is
+  used up. So an account serves only while its
+  `.gemini/antigravity-cli/settings.json` says `"useG1Credits": false` and names no
+  `modelProvider` (an API key), and its `.gemini/config/config.json` does not turn
+  credits on. Otherwise it is out, with the reason in the log, and with no other
+  account nothing opens. The settings are read before each turn, and again
+  right before `agy` starts and right before it gets a prompt: the turn is
+  refused if they changed or cannot be read. These names were read in the
+  program of 1.5.32.
+  `GEMINI_*` and `GOOGLE_*` variables and the like never reach `agy`, and
+  `--gemini-dir`, `ANTIGRAVITY_GEMINI_DIR` and `--settings` are refused. What an
+  organization allows past its plan is set by its administrator and is not seen
+  here: do not name such an account.
+- **The log** names the account of each turn, by its name only.
+
+**The store belongs to this entry.** A session has one worker, and the worker one
+`agy`, so nothing here needs a lock between accounts. The old engine's workers
+take turns on their store with a lock of their own (`holders/`), which this
+adapter does not take: give the entry a store that the old engine does not use.
 
 ## Processes that can outlive their starter (#1635)
 

@@ -22,9 +22,11 @@ cannot act out.
    the controller tools as an MCP helper, and the stop hook. Each adapter is a
    `Backend` that translates its native protocol into normalized events.
    Only an answer that names the attempt proves that a steer was received, never
-   an equal text in an echo or in the harness's history (#1721). Between the
-   write and that answer, the end of the worker leaves it uncertain: told once,
-   never sent again. For Claude (2.1.346) that can be most of a turn: it
+   an equal text in an echo or in the harness's history (#1721). From the
+   durable record of the send until that answer, the end of the worker leaves it
+   uncertain: told once, never sent again. The record comes before the native
+   write, so a steer that never went out can be told as uncertain too; that is
+   kept on purpose, as the other order could send one twice. For Claude (2.1.346) that can be most of a turn: it
    takes a steer in, and replays it, with the next tool result or once the turn
    is over. Codex and Muse answer the request itself. A steer that comes before
    the harness took the prompt waits in the kit, which the journal does not
@@ -100,7 +102,13 @@ cannot act out.
    not opened.
    Nothing is granted before the session is set up. Only its exact quota
    sentence, before any activity or grant, is a refusal that may be sent
-   again.
+   again; with several accounts of the owner (#1691) a 429 is one too, and the
+   next account takes the prompt, by the kit's path for Claude's seats: the kit
+   gives a prompt again, or lets a goal go on, only once nothing that came during
+   the change is left to handle, so a Stop wins; a continuation only while the
+   goal is still the active one it was granted for. The kit alone holds it until
+   then; on another account it goes to a new process, and bringing that process
+   authorizes nothing: the prompt is due again and passes the same checks.
    Muse (#1631) is in the same adapter but not over ACP: `muse acp` has no steer, no system rank, no account and no reset, so it
    runs as `muse serve` (MSP v1), one process for the life of the session where
    the old engine starts one per turn. Its own turns have an id and an end, and a
