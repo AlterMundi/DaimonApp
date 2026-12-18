@@ -148,17 +148,12 @@ answer before the main conversation runs another tool.
   Refusals are logged as `owed_reply` or `subagent_poll_stop` in
   `human-waiting-decisions.jsonl`. Existing consoles pick up the dedicated
   matcher when they next load their console settings.
-- **Same message, one retry.** Claude Code keeps the text written beside a
-  tool call. Interactive 2.1.346 records it while PreToolUse runs, about 0.1 s
-  after it starts, and the hook waits up to 0.3 s for that; 2.1.332 was
-  observed to record the message only after PreToolUse returned. There a reply
-  written in the same message as the tool call is seen at the next call: at
-  most one extra refusal, whose reason says to call the tool again unchanged.
-  When the refused message held no text at all, the next refusal says that. Refusals log
-  the refused call's `tool_use_id`; once that call's message is in the
-  transcript and still holds no answer that counts, the next refusal says so
-  and asks for the answer instead of another unchanged retry, so a malformed
-  reply cannot loop on the same call.
+- **One reminder per steer.** The hook reads the transcript and briefly waits
+  for the calling message, including any visible reply Claude recorded beside
+  the tool. Claude can record that text late or lose it altogether. If the
+  reply is missing, the tool is refused once for that original. Its next tool
+  can run without marking the steer answered; a later original has its own
+  reminder. A missing or unmarked reply is still not an answer.
 - **Publish at once (worker).** A closed marked reply to a human steer in a
   message that calls a tool is sent as `steer_reply` as soon as the worker
   reads it, without waiting for the tool result, and is marked published. It
@@ -221,12 +216,12 @@ first thing the human sees is what was understood and what will be done.
   on their own, until the transcript holds visible text after the original. An
   original the transcript does not show yet is still owed. Without text the
   refusal asks for what was understood and what will be done, in the human's
-  language; text in the same message as the tool call works. The hook waits up
+  language. When Claude records text beside a tool call it can count. The hook waits up
   to 1 s for that message to be recorded and up to 5 s for the receipt (normally
   well under a second); without it the refusal says that the words are written
-  and only asks to call the tool again. After two refusals (parallel calls of
-  one message count once) tools run, so neither a silent model nor a stalled
-  sender holds the turn longer. Refusals are logged as `first_words`. Subagents
+  and only asks to call the tool again. After one refusal tools run, even if
+  subsequent calls share a message ID or Claude never recorded the text.
+  The opening stays unanswered unless there is a receipt. Refusals are logged as `first_words`. Subagents
   are exempt.
 - **No silence.** When the tools then run the hook leaves
   `first-words-<turn>.unheard`, which the forwarder moves into the record as an
