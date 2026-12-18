@@ -378,6 +378,8 @@ pub(super) fn handoff_outcome_on(
                ||' · '||CASE
                  WHEN ?2='uncertain' AND json_extract(i.doc,'$.native_input_accepted')=1
                  THEN 'It reached the conversation, but I couldn’t confirm a reply.'
+                 WHEN ?2='canceled' AND json_extract(i.doc,'$.native_input_accepted')=1
+                 THEN 'stopped after it started, without a result'
                  ELSE ?3 END,'ready',''
              {CODEX_HANDOFF_ROWS}
              ORDER BY s.id=target.id"

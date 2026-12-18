@@ -6790,6 +6790,128 @@ mod tests {
             .filter(|(kind, _)| kind == "handoff_outcome")
             .collect();
         assert_eq!(sent8.len(), 4);
+
+        // Its worker took it, then a Gateway restart interrupted it: it had
+        // started, so it was never canceled before it started.
+        let (_, interrupted, _) = send("interrupted", None);
+        let local = started(&interrupted);
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE interaction_instructions
+                 SET doc=json_set(doc,'$.native_input_accepted',json('true')) WHERE id=?1",
+                [&interrupted.id],
+            )
+            .unwrap();
+        store
+            .interaction_transport(&interrupted.id, 100, local, P::Cancelled, None)
+            .unwrap();
+        assert_eq!(
+            &outcomes(&store)[12..],
+            &[
+                (
+                    7,
+                    "✕ Request to #t8 · stopped after it started, without a result".into()
+                ),
+                (
+                    8,
+                    "✕ Request from #t7 · stopped after it started, without a result".into()
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_hold_after_a_request_that_ended_otherwise_expires_at_once() {
+        use crate::interaction::session_hold::{AfterOutcome, AfterRequest, HoldStart};
+        use chrono::TimeDelta;
+
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let store = Store::open(file.path(), &[100], &super::super::tests::defaults()).unwrap();
+        let (caller, target, parent, profile) = paired_codex_handoff_fixture(&store);
+        let send = |id: &str, hold: Option<HoldSpec>| {
+            store
+                .interaction_session_request_scoped(
+                    caller.key,
+                    100,
+                    "native-7",
+                    "parent-turn",
+                    &parent.id,
+                    id,
+                    target.key,
+                    "Private helper detail",
+                    &Default::default(),
+                    None,
+                    Some(&profile),
+                    None,
+                    hold,
+                    false,
+                )
+                .unwrap()
+        };
+        let (first, first_child, _) = send("first", None);
+        let now = Utc::now();
+        let (second, _, _) = send(
+            "second",
+            Some(HoldSpec {
+                start: HoldStart::Single(HoldCondition::Dependency {
+                    after_request: AfterRequest {
+                        request_id: first.id.parse().unwrap(),
+                        outcome: AfterOutcome::Completed,
+                    },
+                }),
+                expires_at: now + TimeDelta::hours(10),
+            }),
+        );
+        let held = || {
+            store
+                .session_hold_inventory(100)
+                .unwrap()
+                .into_iter()
+                .find(|request| request.id == second.id)
+        };
+        assert!(!store.session_hold_unreachable(&held().unwrap()).unwrap());
+        assert!(
+            store
+                .settle_session_hold(100, &second.id, now, true, None, &profile)
+                .unwrap()
+                .is_none(),
+            "a hold whose prerequisite may still complete waits for its deadline"
+        );
+
+        let local = store
+            .record_turn_started(
+                target.id,
+                &TurnRequest {
+                    session_key: target.key,
+                    from_user_id: 100,
+                    prompt: first_child.text.clone(),
+                    runtime_instructions: None,
+                    attachments: vec![],
+                    review_mode: None,
+                    override_search_mode: None,
+                },
+            )
+            .unwrap();
+        store
+            .record_turn_native_thread(local, target.codex_thread_id.as_deref().unwrap())
+            .unwrap();
+        store
+            .interaction_transport(&first_child.id, 100, local, P::Submitting, None)
+            .unwrap();
+        store
+            .interaction_transport(&first_child.id, 100, local, P::Cancelled, None)
+            .unwrap();
+        assert!(store.session_hold_unreachable(&held().unwrap()).unwrap());
+        store
+            .settle_session_hold(100, &second.id, now, true, None, &profile)
+            .unwrap();
+        assert!(
+            held().is_none(),
+            "the hold still waits for a completion that cannot come"
+        );
     }
 
     #[test]

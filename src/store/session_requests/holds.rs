@@ -6,6 +6,12 @@ use chrono::{DateTime, Utc};
 use rusqlite::TransactionBehavior;
 
 impl Store {
+    /// Whether this held request can no longer start (see `unreachable_on`).
+    pub(crate) fn session_hold_unreachable(&self, hold: &SessionRequest) -> Result<bool> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        unreachable_on(&conn, hold)
+    }
+
     pub(crate) fn session_hold_inventory(&self, human: i64) -> Result<Vec<SessionRequest>> {
         let conn = self.conn.lock().expect("store mutex poisoned");
         let mut query = conn.prepare(
@@ -405,6 +411,29 @@ fn conditions_ready(
     Ok(true)
 }
 
+/// A hold that waits for a completed request which already ended otherwise
+/// can never start: it expires at once instead of at its deadline.
+fn unreachable_on(conn: &Connection, hold: &SessionRequest) -> Result<bool> {
+    use daimon_a2a::TaskState;
+    let spec = &hold.hold.as_ref().context("Missing selected hold")?.spec;
+    for condition in spec.conditions() {
+        if let HoldCondition::Dependency { after_request } = condition
+            && after_request.outcome == AfterOutcome::Completed
+        {
+            let state = super::super::coordination_graph::dependency_state_on(
+                conn,
+                hold.human,
+                hold.caller,
+                after_request.request_id,
+            )?;
+            if state.is_some_and(|state| state.is_terminal() && state != TaskState::Completed) {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
 /// A topic is busy while Gateway marks it busy or holds a running turn for it.
 fn target_turn_running_on(conn: &Connection, target: SessionKey) -> Result<bool> {
     Ok(conn.query_row(
@@ -541,8 +570,9 @@ impl Store {
         let Some(raw) = raw else { return Ok(None) };
         let mut request: SessionRequest = serde_json::from_str(&raw)?;
         let child = instruction_on(&tx, &request.target_instruction, human)?;
+        let unreachable = expiration && unreachable_on(&tx, &request)?;
         let hold = request.hold.as_mut().context("Missing selected hold")?;
-        if expiration && hold.spec.expires_at > now {
+        if expiration && hold.spec.expires_at > now && !unreachable {
             return Ok(None);
         }
         if let Some(cancellation) = cancellation {

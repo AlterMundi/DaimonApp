@@ -710,14 +710,14 @@ pub(super) fn tool_call(
                 "session_request"=>{
                     let Ok(mut args) = serde_json::from_value::<SendArgs>(args.arguments) else {
                         return Ok(json!({"kind":"session_request_rejected","admitted":false,
-                            "reason":"Supply parent_instruction from coordination_inputs, a stable request_id, the destination and scoped text."}));
+                            "reason":"Supply parent_instruction from inputs, a stable request_id, the destination and scoped text."}));
                     };
                     if args.parent_instruction.is_empty() && let Some(own)=&own_original {
                         args.parent_instruction.clone_from(own);
                     }
                     if args.parent_instruction.is_empty() {
                         return Ok(json!({"kind":"session_request_rejected","admitted":false,
-                            "reason":"Supply parent_instruction from coordination_inputs, a stable request_id, the destination and scoped text."}));
+                            "reason":"Supply parent_instruction from inputs, a stable request_id, the destination and scoped text."}));
                     }
                     let selector=args.selector.strip_prefix("/self#").or_else(||args.selector.strip_prefix('#')).unwrap_or(&args.selector);
                     let targets=if selector=="general" {vec![cfg.entry()]} else {cfg.resolve(selector)};
@@ -750,7 +750,7 @@ pub(super) fn tool_call(
                     let current_parent=active_inputs()?.iter().any(|i|i.id==args.parent_instruction);
                     if !current_parent {
                         let mut rejected=json!({"kind":"session_request_rejected","admitted":false,
-                            "reason":"The selected original has no accepted receipt in this native turn. Read coordination_inputs and select the current original."});
+                            "reason":"The selected original has no accepted receipt in this native turn. Read inputs and select the current original."});
                         if cfg.entry()==key {
                             rejected["general"]=json!("In the general conversation, coordination_inputs lists the current human original of this turn and any attributed handoff; omit parent_instruction to use this turn's own original. dispatch routes an original itself (input_ref from inputs).");
                         }
@@ -1053,7 +1053,8 @@ pub(super) async fn run_due_holds(
         let expired = selected
             .hold
             .as_ref()
-            .is_some_and(|hold| hold.spec.expires_at <= now);
+            .is_some_and(|hold| hold.spec.expires_at <= now)
+            || store.session_hold_unreachable(&selected)?;
         let ready = if expired {
             processed += 1;
             let settled =
