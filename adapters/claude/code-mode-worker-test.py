@@ -458,6 +458,33 @@ class Worker(unittest.TestCase):
             inline = "header\n❯ [Gateway original fixture] Work.\n  ? for shortcuts"
             self.assertEqual(self.paste_fixture(module, console, empty, inline, 1), (True, 2, 1))
 
+    def test_console_original_observation_refuses_incomplete_history(self):
+        spec = importlib.util.spec_from_file_location("console", CONSOLE)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        native = str(uuid4())
+        original = str(uuid4())
+        with TemporaryDirectory() as directory:
+            transcript = Path(directory) / "native.jsonl"
+            row = {"sessionId": native, "type": "user", "message": {"content": "first   prompt"}}
+            transcript.write_text(json.dumps(row) + "\n")
+            transcript.chmod(0o600)
+            found = module.observe_original_in_transcript(transcript, native, original, "first prompt")
+            self.assertEqual(found["state"], "original_found")
+            missing = module.observe_original_in_transcript(transcript, native, original, "later prompt")
+            self.assertEqual(missing["state"], "original_not_observed")
+            self.assertEqual(missing["transcriptSha256"], hashlib.sha256(transcript.read_bytes()).hexdigest())
+            changed_at = transcript.stat().st_mtime_ns // 1_000_000_000
+            with self.assertRaisesRegex(ValueError, "changed since the host reboot"):
+                module.observe_original_in_transcript(
+                    transcript, native, original, "later prompt", before_boot=changed_at)
+            self.assertEqual(module.observe_original_in_transcript(
+                transcript, native, original, "later prompt", before_boot=changed_at + 1)["state"],
+                "original_not_observed")
+            transcript.write_text(json.dumps(row))
+            with self.assertRaises(ValueError):
+                module.observe_original_in_transcript(transcript, native, original, "later prompt")
+
     def test_console_lifecycle_checks_writer_draft_clients_and_confirmed_exit(self):
         spec = importlib.util.spec_from_file_location("console", CONSOLE)
         module = importlib.util.module_from_spec(spec)

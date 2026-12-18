@@ -32,6 +32,7 @@ pub(super) async fn telegram_command(
         || args.starts_with("input reconcile-claude-console ")
         || args.starts_with("input reconcile-claude-console-interrupt ")
         || args.starts_with("input reconcile-claude-console-draft ")
+        || args.starts_with("input reconcile-general-original ")
         || args.starts_with("input reconcile-claude-aborted-collector ")
         || args.starts_with("input reconcile-claude-terminated-writer ")
         || args.starts_with("input delivery ")
@@ -99,6 +100,7 @@ fn owner_socket_conversation(args: &str) -> Option<SessionKey> {
         "topics own-goal-allowed ",
         "topics own-goal-withdraw ",
         "topics console-output ",
+        "input reconcile-general-original ",
         "attach-active ",
     ]
     .iter()
@@ -462,6 +464,45 @@ pub(super) async fn command(
     }
     if let Some(selected) = args.strip_prefix("general settle-uncertain ") {
         return general::settle(app, human, selected);
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(selected) = args.strip_prefix("input reconcile-general-original ") {
+        let fields: Vec<_> = selected.split_whitespace().collect();
+        let [chat, thread, input] = fields.as_slice() else {
+            bail!("Expected input reconcile-general-original CHAT THREAD INPUT_UUID");
+        };
+        let cfg = routing::profile(&app.shared)?;
+        let key = SessionKey::new(chat.parse()?, Some(thread.parse()?));
+        anyhow::ensure!(
+            cfg.human_id == human && key == cfg.entry(),
+            "General owner mismatch"
+        );
+        anyhow::ensure!(
+            Uuid::parse_str(input)?.to_string() == *input,
+            "Expected exact input UUID"
+        );
+        let profile = cfg
+            .general_claude(key)
+            .context("General no longer uses Claude")?;
+        let store = &app.shared.store;
+        let target = store.general_unconfirmed_original(human, key, input)?;
+        let proof = super::silence::console_control(
+            profile,
+            "--console-lifecycle",
+            Some(json!({
+                "action": "observe_original", "topicId": target.session.to_string(),
+                "workspace": target.workspace, "sessionId": target.native,
+                "inputId": input, "originalText": target.text, "attemptFinishedUnix": target.finished_unix
+            })),
+        )
+        .await?;
+        if proof["state"] != "original_not_observed" {
+            return Ok(
+                json!({"state": "not_reconciled", "observation": proof["state"],
+                "reason": proof["reason"], "replayed": false}),
+            );
+        }
+        return store.reconcile_general_original_unsent(human, key, input, &target, &proof);
     }
     #[cfg(target_os = "linux")]
     if let Some(selected) = args.strip_prefix("owner-action ") {

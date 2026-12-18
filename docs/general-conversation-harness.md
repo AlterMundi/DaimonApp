@@ -239,6 +239,21 @@ The delivery becomes `settled` with `{evidence, settled_at, native_session,
 replayed: false}`; its input is never resent and later turns continue the same
 native session. Telegram cannot issue it.
 
+For an uncertain **human text original from Telegram**, use the original's
+Conversation input UUID, not a delivery or native turn ID:
+
+    input reconcile-general-original CHAT THREAD INPUT_UUID
+
+This local owner command requires the exact current native session and an idle,
+unattached console with an empty composer. For a stopped console, the worker
+instead requires the persisted native ID, no resident writer, and a host boot
+later than the failed attempt with no transcript changes since that boot. The
+worker checks the full bounded transcript for the original's marker and text.
+Missing evidence, a native match or a changed binding leaves the original
+unsettled. Gateway checks again for a native acceptance when writing the
+digest-only receipt. Settlement does not requeue the original; it lets a
+subsequent original continue the same session.
+
 ## Remaining gaps
 
 Pause and resume of the general's Claude goal from Gateway. Voice, files and
