@@ -29,6 +29,8 @@ const MEMORY = 'dmk_read_selected';
 const SKILL = 'shared_skill';
 const RECALL = 'dmk_recall';
 const BINDING = ['beingRef', 'embodimentId', 'incarnationId', 'manifestHash'];
+// The Rust of rust-toolchain.toml, ahead of the system's older one.
+const RUST_TOOLCHAIN = join('.rustup', 'toolchains', '1.95.0-x86_64-unknown-linux-gnu', 'bin');
 
 function validMemory(value) {
   return closed(value, ['command', 'inputId', 'pool', 'recordUid', 'revision', 'bodyRef'])
@@ -142,7 +144,7 @@ async function serveMcp(binding) {
         response.result = { tools: [
           ...(binding.controller ? [{
             name: CONTROLLER,
-            description: 'Coordinate with owned conversations. Start with capabilities and use coordination_inputs to select the current original.',
+            description: 'Coordinate with owned conversations. Start with capabilities and use inputs to select the current original.',
             inputSchema: {
               type: 'object', required: ['operation', 'arguments'], additionalProperties: false,
               properties: { operation: { type: 'string' }, arguments: { type: 'object' } },
@@ -390,7 +392,7 @@ async function main(path) {
     const developmentTools = agy && profile.nativeTools === 'unrestricted';
     const env = agy ? {
       HOME: profile.home,
-      PATH: developmentTools ? ['/usr/bin', '/bin', join(profile.home, '.local', 'bin')].join(delimiter) : '/usr/bin:/bin',
+      PATH: developmentTools ? [join(profile.home, RUST_TOOLCHAIN), '/usr/bin', '/bin', join(profile.home, '.local', 'bin')].join(delimiter) : '/usr/bin:/bin',
     } : await gooseEnvironment(profile);
     const selectedMemory = profile.selectedMemory?.inputId === first.inputId ? profile.selectedMemory : undefined;
     const { sharedSkillsDirectory } = profile;

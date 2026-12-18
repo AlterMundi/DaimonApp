@@ -252,7 +252,9 @@ printf '%s' "$PATH" > "${pathReceipt}"
     });
     assert.equal(result.outcome.phase, 'not_submitted');
     const path = await readFile(pathReceipt, 'utf8');
-    const expected = nativeTools === 'unrestricted' ? `/usr/bin:/bin:${join(root, '.local', 'bin')}` : '/usr/bin:/bin';
+    const expected = nativeTools === 'unrestricted'
+      ? `${join(root, '.rustup', 'toolchains', '1.95.0-x86_64-unknown-linux-gnu', 'bin')}:/usr/bin:/bin:${join(root, '.local', 'bin')}`
+      : '/usr/bin:/bin';
     assert.equal(path, expected);
   }
 });
