@@ -1182,17 +1182,22 @@ impl Store {
         Ok(self.conn.lock().expect("store mutex poisoned").execute("UPDATE interaction_clarifications SET phase=?3 WHERE id=?1 AND human_id=?2 AND phase='awaiting_target'",params![id,human,if resolved{"resolved"}else{"cancelled"}])?==1)
     }
 
-    /// Definite native rejection permits a continuation of the same retained
-    /// instruction. It never authorizes another destination or uncertain replay.
-    pub fn interaction_requeue_rejected(&self, id: &str, human: i64) -> Result<bool> {
+    /// Definite native rejection of a steer permits a continuation of the same
+    /// retained instruction. It never authorizes another destination or
+    /// uncertain replay. The rejection and the requeue are one transaction, so
+    /// nothing that waits for this input ever sees it rejected for good.
+    pub fn interaction_reject_and_requeue(
+        &self,
+        id: &str,
+        human: i64,
+        local_turn: i64,
+    ) -> Result<()> {
+        use crate::interaction::TransportPhase as P;
         let mut conn = self.conn.lock().expect("store mutex poisoned");
         let tx = conn.transaction()?;
-        let raw:Option<String>=tx.query_row("SELECT i.doc FROM interaction_instructions i JOIN interaction_sources s ON s.id=i.input_id WHERE i.id=?1 AND s.human_id=?2 AND i.phase='rejected'",params![id,human],|r|r.get(0)).optional()?;
-        let Some(raw) = raw else {
-            return Ok(false);
-        };
-        let mut i: Instruction = serde_json::from_str(&raw)?;
-        i.phase = crate::interaction::TransportPhase::Queued;
+        let mut i =
+            super::interaction::transport_on(&tx, id, human, local_turn, P::Rejected, None)?;
+        i.phase = P::Queued;
         i.local_turn = None;
         i.native_turn = None;
         tx.execute(
@@ -1200,7 +1205,7 @@ impl Store {
             params![id, serde_json::to_string(&i)?, self.instance_id],
         )?;
         tx.commit()?;
-        Ok(true)
+        Ok(())
     }
 
     /// Like `interaction_unfinished`, but only while the input is still bound

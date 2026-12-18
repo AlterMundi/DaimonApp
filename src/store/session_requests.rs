@@ -6834,6 +6834,9 @@ mod tests {
             RejectedFailed,
             Completed,
             Canceled,
+            // A rejected steer goes back to the queue; its host turn ended
+            // before (true) or after (false) the rejection.
+            SteerRequeued(bool),
         }
         #[derive(Debug, PartialEq)]
         enum Hold {
@@ -6842,56 +6845,11 @@ mod tests {
             Expires,
         }
 
-        let file = tempfile::NamedTempFile::new().unwrap();
-        let store = Store::open(file.path(), &[100], &super::super::tests::defaults()).unwrap();
-        let (caller, target, parent, profile) = paired_codex_handoff_fixture(&store);
-        let send = |id: &str, hold: Option<HoldSpec>| {
-            store
-                .interaction_session_request_scoped(
-                    caller.key,
-                    100,
-                    "native-7",
-                    "parent-turn",
-                    &parent.id,
-                    id,
-                    target.key,
-                    "Private helper detail",
-                    &Default::default(),
-                    None,
-                    Some(&profile),
-                    None,
-                    hold,
-                    false,
-                )
-                .unwrap()
-        };
-        let started = |child: &Instruction| {
-            let local = store
-                .record_turn_started(
-                    target.id,
-                    &TurnRequest {
-                        session_key: target.key,
-                        from_user_id: 100,
-                        prompt: child.text.clone(),
-                        runtime_instructions: None,
-                        attachments: vec![],
-                        review_mode: None,
-                        override_search_mode: None,
-                    },
-                )
-                .unwrap();
-            store
-                .record_turn_native_thread(local, target.codex_thread_id.as_deref().unwrap())
-                .unwrap();
-            store
-                .interaction_transport(&child.id, 100, local, P::Submitting, None)
-                .unwrap();
-            local
-        };
         let now = Utc::now();
         let soon = now + TimeDelta::minutes(30);
         // What the request ended as, what the hold waits for (with a time
-        // still to come under "all"), and what the hold then does.
+        // still to come under "all"), and what the hold then does; each in
+        // its own store, as an original has at most 16 local dependencies.
         for (i, (end, outcome, later, expected)) in [
             (
                 End::AcceptedFailed,
@@ -6909,10 +6867,80 @@ mod tests {
             (End::Completed, AfterOutcome::Completed, false, Hold::Starts),
             (End::Canceled, AfterOutcome::Any, false, Hold::Starts),
             (End::Canceled, AfterOutcome::Any, true, Hold::Waits),
+            (
+                End::SteerRequeued(true),
+                AfterOutcome::Completed,
+                false,
+                Hold::Waits,
+            ),
+            (
+                End::SteerRequeued(true),
+                AfterOutcome::Any,
+                false,
+                Hold::Waits,
+            ),
+            (
+                End::SteerRequeued(false),
+                AfterOutcome::Completed,
+                false,
+                Hold::Waits,
+            ),
+            (
+                End::SteerRequeued(false),
+                AfterOutcome::Any,
+                false,
+                Hold::Waits,
+            ),
         ]
         .into_iter()
         .enumerate()
         {
+            let file = tempfile::NamedTempFile::new().unwrap();
+            let store = Store::open(file.path(), &[100], &super::super::tests::defaults()).unwrap();
+            let (caller, target, parent, profile) = paired_codex_handoff_fixture(&store);
+            let send = |id: &str, hold: Option<HoldSpec>| {
+                store
+                    .interaction_session_request_scoped(
+                        caller.key,
+                        100,
+                        "native-7",
+                        "parent-turn",
+                        &parent.id,
+                        id,
+                        target.key,
+                        "Private helper detail",
+                        &Default::default(),
+                        None,
+                        Some(&profile),
+                        None,
+                        hold,
+                        false,
+                    )
+                    .unwrap()
+            };
+            let started = |child: &Instruction, phase: P| {
+                let local = store
+                    .record_turn_started(
+                        target.id,
+                        &TurnRequest {
+                            session_key: target.key,
+                            from_user_id: 100,
+                            prompt: child.text.clone(),
+                            runtime_instructions: None,
+                            attachments: vec![],
+                            review_mode: None,
+                            override_search_mode: None,
+                        },
+                    )
+                    .unwrap();
+                store
+                    .record_turn_native_thread(local, target.codex_thread_id.as_deref().unwrap())
+                    .unwrap();
+                store
+                    .interaction_transport(&child.id, 100, local, phase, None)
+                    .unwrap();
+                local
+            };
             let (first, child, _) = send(&format!("first-{i}"), None);
             let after = HoldCondition::Dependency {
                 after_request: AfterRequest {
@@ -6979,7 +7007,7 @@ mod tests {
                     store.record_turn_finished(local, status, None).unwrap();
                 }
                 End::RejectedFailed => {
-                    let local = started(&child);
+                    let local = started(&child, P::Submitting);
                     store
                         .interaction_transport(&child.id, 100, local, P::Rejected, None)
                         .unwrap();
@@ -6988,13 +7016,30 @@ mod tests {
                     store.record_turn_finished(local, "failed", None).unwrap();
                 }
                 End::Canceled => {
-                    let local = started(&child);
+                    let local = started(&child, P::Submitting);
                     store
                         .interaction_transport(&child.id, 100, local, P::Cancelled, None)
                         .unwrap();
                     store
                         .record_turn_finished(local, "interrupted", None)
                         .unwrap();
+                }
+                End::SteerRequeued(turn_first) => {
+                    let local = started(&child, P::Steering);
+                    if turn_first {
+                        store
+                            .record_turn_finished(local, "completed", None)
+                            .unwrap();
+                        assert_eq!(state(), Hold::Waits, "a steer whose host turn ended");
+                    }
+                    store
+                        .interaction_reject_and_requeue(&child.id, 100, local)
+                        .unwrap();
+                    if !turn_first {
+                        store.record_turn_finished(local, "failed", None).unwrap();
+                    }
+                    let input = store.interaction_instruction(&child.id, 100).unwrap();
+                    assert_eq!(input.unwrap().phase, P::Queued);
                 }
             }
             assert_eq!(state(), expected, "{end:?} for {outcome:?}, later {later}");
