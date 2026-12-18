@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """M3 parity journeys on each production adapter's route, through the test
 entry and the new core (core-spec §2.1, M3 gate): J4 in both directions
-between Claude and Codex, and J8 to J18 per route (J6 needs the attention
+between Claude and Codex, J8 to J18 per route and J19 on Antigravity (J6 needs the attention
 module, M4). Outcomes only, observed on the fake surfaces, the fixture
 harnesses' native records and the core's observation view.
 
@@ -591,6 +591,27 @@ def j16_goes_on(route):
             e.close()
 
 
+# ---- J19: background work survives the next turn (#1749) -------------------
+def j19_background_survives(route):
+    """A daemon an Antigravity turn left still reports after the next turn: the
+    session's agy is the same one, not restarted for the turn."""
+    e = entry(route)
+    try:
+        u, _ = e.bot.send(*TOPIC, 'Watch it [fixture:background=4000]')
+        tg_settled(e, u)
+        v, _ = e.bot.send(*TOPIC, 'Meanwhile')
+        tg_settled(e, v)
+
+        def report(obs):
+            late = [d['text'] for d in obs['deliveries'] if d.get('late')]
+            kept = [k['text'] for c in obs['conversations'] for k in c['kept_texts']]
+            return any('Background report' in t for t in late + kept)
+
+        e.wait('the background report', report, timeout=15)
+    finally:
+        e.close()
+
+
 # ---- J18: after a person's message, words before work (#1687) ---------------
 REFUSES = ('claude-sdk', 'claude-agent-sdk', 'codex')
 STEERS = ('claude-sdk', 'claude-agent-sdk', 'codex', 'acp-muse')
@@ -691,6 +712,9 @@ def main():
         if r in SELECTED:
             cases.append((f'J16 {r}: a background report goes to a certain request or is kept', lambda r=r: j16_wakes(r)))
             cases.append((f'J16 {r}: a paused goal goes on when its background work ends', lambda r=r: j16_goes_on(r)))
+    if 'acp-antigravity' in SELECTED:
+        cases.append(('J19 acp-antigravity: background work survives an incoming turn',
+                      lambda: j19_background_survives('acp-antigravity')))
     for r in ('claude-sdk', 'claude-agent-sdk', 'codex'):
         if r in SELECTED:
             cases.append((f'J4 {r}: audiences kept apart, an empty result answers nobody', lambda r=r: j4_audiences(r)))

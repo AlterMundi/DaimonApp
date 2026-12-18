@@ -548,6 +548,15 @@ everything else keep the `HOME` of the adapter's configuration (`--env`).
   here: do not name such an account.
 - **The log** names the account of each turn, by its name only.
 
+**Its commands' `PATH`** is the adapter's `--env PATH=...`, nothing else: the
+adapter adds no directory. On Ítaca the Rust toolchain of `rust-toolchain.toml`
+is only under `~/.rustup` (there is no `~/.cargo/bin`), so a development body
+names it there, with the owner's own commands:
+
+```
+--env PATH=/home/debian/.local/bin:/home/debian/.rustup/toolchains/1.95.0-x86_64-unknown-linux-gnu/bin:/usr/bin:/bin
+```
+
 **The store belongs to this entry.** A session has one worker, and the worker one
 `agy`, so nothing here needs a lock between accounts. The old engine's workers
 take turns on their store with a lock of their own (`holders/`), which this
