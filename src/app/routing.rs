@@ -3183,8 +3183,8 @@ fn steer(app: App, i: Instruction, active: ActiveTurnSteerHandle) -> Result<()> 
                 if app
                     .shared
                     .store
-                    .interaction_reject_and_requeue(&i.id, i.human_id, active.turn_id)
-                    .is_ok()
+                    .interaction_requeue_steer(&i.id, i.human_id, active.turn_id)
+                    .unwrap_or(false)
                 {
                     let next = app
                         .shared
