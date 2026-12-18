@@ -17,7 +17,7 @@ pub(crate) struct GraphQuery {
     request_id: Option<Uuid>,
 }
 
-#[derive(Clone, Copy, Serialize)]
+#[derive(Clone, Copy, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum ProjectionGap {
     MissingTransport,
@@ -476,7 +476,21 @@ pub(super) fn dependency_state_on(
         .edges
         .first()
         .filter(|edge| edge.from == caller)
-        .and_then(|edge| edge.state))
+        .and_then(|edge| match edge.projection_gap {
+            None => edge.state,
+            // A confirmed final outcome settles its dependents even when the
+            // provider gave no reason. A rejection whose turn still runs may
+            // be requeued, so it stays open.
+            Some(ProjectionGap::FailureReasonUnavailable)
+                if edge.delivery == Delivery::Confirmed =>
+            {
+                Some(TaskState::Failed)
+            }
+            Some(ProjectionGap::RejectionReasonUnavailable) if edge.finished_at.is_some() => {
+                Some(TaskState::Rejected)
+            }
+            Some(_) => None,
+        }))
 }
 
 /// Join either the reserved final instruction or the retained progress event

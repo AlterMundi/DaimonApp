@@ -1,7 +1,7 @@
 //! Atomically decide retained handoffs without starting a model to evaluate them.
 use super::*;
 use crate::interaction::TransportPhase;
-use crate::interaction::session_hold::AfterOutcome;
+use crate::interaction::session_hold::{AfterOutcome, AfterRequest};
 use chrono::{DateTime, Utc};
 use rusqlite::TransactionBehavior;
 
@@ -384,17 +384,7 @@ fn conditions_ready(
             HoldCondition::Time { not_before } if now < *not_before => return Ok(false),
             HoldCondition::Time { .. } => {}
             HoldCondition::Dependency { after_request } => {
-                use daimon_a2a::TaskState;
-                let state = super::super::coordination_graph::dependency_state_on(
-                    conn,
-                    hold.human,
-                    hold.caller,
-                    after_request.request_id,
-                )?;
-                let ready = state == Some(TaskState::Completed)
-                    || (after_request.outcome == AfterOutcome::Any
-                        && state.is_some_and(TaskState::is_terminal));
-                if !ready {
+                if prerequisite_on(conn, hold, after_request)? != Prerequisite::Satisfied {
                     return Ok(false);
                 }
             }
@@ -411,24 +401,46 @@ fn conditions_ready(
     Ok(true)
 }
 
-/// A hold that waits for a completed request which already ended otherwise
-/// can never start: it expires at once instead of at its deadline.
-fn unreachable_on(conn: &Connection, hold: &SessionRequest) -> Result<bool> {
+#[derive(PartialEq)]
+enum Prerequisite {
+    Waiting,
+    Satisfied,
+    Impossible,
+}
+
+/// What the request a hold waits for means for it: still waiting, done, or
+/// ended in a way that can never satisfy it.
+fn prerequisite_on(
+    conn: &Connection,
+    hold: &SessionRequest,
+    after: &AfterRequest,
+) -> Result<Prerequisite> {
     use daimon_a2a::TaskState;
+    let state = super::super::coordination_graph::dependency_state_on(
+        conn,
+        hold.human,
+        hold.caller,
+        after.request_id,
+    )?;
+    Ok(match state {
+        Some(TaskState::Completed) => Prerequisite::Satisfied,
+        Some(state) if state.is_terminal() && after.outcome == AfterOutcome::Any => {
+            Prerequisite::Satisfied
+        }
+        Some(state) if state.is_terminal() => Prerequisite::Impossible,
+        _ => Prerequisite::Waiting,
+    })
+}
+
+/// A hold that waits for a request which can no longer satisfy it can never
+/// start: it expires at once instead of at its deadline.
+fn unreachable_on(conn: &Connection, hold: &SessionRequest) -> Result<bool> {
     let spec = &hold.hold.as_ref().context("Missing selected hold")?.spec;
     for condition in spec.conditions() {
         if let HoldCondition::Dependency { after_request } = condition
-            && after_request.outcome == AfterOutcome::Completed
+            && prerequisite_on(conn, hold, after_request)? == Prerequisite::Impossible
         {
-            let state = super::super::coordination_graph::dependency_state_on(
-                conn,
-                hold.human,
-                hold.caller,
-                after_request.request_id,
-            )?;
-            if state.is_some_and(|state| state.is_terminal() && state != TaskState::Completed) {
-                return Ok(true);
-            }
+            return Ok(true);
         }
     }
     Ok(false)

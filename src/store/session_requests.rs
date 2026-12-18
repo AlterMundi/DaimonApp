@@ -6824,9 +6824,23 @@ mod tests {
     }
 
     #[test]
-    fn a_hold_after_a_request_that_ended_otherwise_expires_at_once() {
+    fn a_hold_settles_once_its_prerequisite_ended_for_good() {
         use crate::interaction::session_hold::{AfterOutcome, AfterRequest, HoldStart};
         use chrono::TimeDelta;
+
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum End {
+            AcceptedFailed,
+            RejectedFailed,
+            Completed,
+            Canceled,
+        }
+        #[derive(Debug, PartialEq)]
+        enum Hold {
+            Waits,
+            Starts,
+            Expires,
+        }
 
         let file = tempfile::NamedTempFile::new().unwrap();
         let store = Store::open(file.path(), &[100], &super::super::tests::defaults()).unwrap();
@@ -6851,67 +6865,140 @@ mod tests {
                 )
                 .unwrap()
         };
-        let (first, first_child, _) = send("first", None);
-        let now = Utc::now();
-        let (second, _, _) = send(
-            "second",
-            Some(HoldSpec {
-                start: HoldStart::Single(HoldCondition::Dependency {
-                    after_request: AfterRequest {
-                        request_id: first.id.parse().unwrap(),
-                        outcome: AfterOutcome::Completed,
+        let started = |child: &Instruction| {
+            let local = store
+                .record_turn_started(
+                    target.id,
+                    &TurnRequest {
+                        session_key: target.key,
+                        from_user_id: 100,
+                        prompt: child.text.clone(),
+                        runtime_instructions: None,
+                        attachments: vec![],
+                        review_mode: None,
+                        override_search_mode: None,
                     },
-                }),
-                expires_at: now + TimeDelta::hours(10),
-            }),
-        );
-        let held = || {
+                )
+                .unwrap();
             store
-                .session_hold_inventory(100)
-                .unwrap()
-                .into_iter()
-                .find(|request| request.id == second.id)
+                .record_turn_native_thread(local, target.codex_thread_id.as_deref().unwrap())
+                .unwrap();
+            store
+                .interaction_transport(&child.id, 100, local, P::Submitting, None)
+                .unwrap();
+            local
         };
-        assert!(!store.session_hold_unreachable(&held().unwrap()).unwrap());
-        assert!(
-            store
-                .settle_session_hold(100, &second.id, now, true, None, &profile)
-                .unwrap()
-                .is_none(),
-            "a hold whose prerequisite may still complete waits for its deadline"
-        );
-
-        let local = store
-            .record_turn_started(
-                target.id,
-                &TurnRequest {
-                    session_key: target.key,
-                    from_user_id: 100,
-                    prompt: first_child.text.clone(),
-                    runtime_instructions: None,
-                    attachments: vec![],
-                    review_mode: None,
-                    override_search_mode: None,
+        let now = Utc::now();
+        let soon = now + TimeDelta::minutes(30);
+        // What the request ended as, what the hold waits for (with a time
+        // still to come under "all"), and what the hold then does.
+        for (i, (end, outcome, later, expected)) in [
+            (
+                End::AcceptedFailed,
+                AfterOutcome::Completed,
+                false,
+                Hold::Expires,
+            ),
+            (
+                End::RejectedFailed,
+                AfterOutcome::Completed,
+                false,
+                Hold::Expires,
+            ),
+            (End::AcceptedFailed, AfterOutcome::Any, false, Hold::Starts),
+            (End::Completed, AfterOutcome::Completed, false, Hold::Starts),
+            (End::Canceled, AfterOutcome::Any, false, Hold::Starts),
+            (End::Canceled, AfterOutcome::Any, true, Hold::Waits),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (first, child, _) = send(&format!("first-{i}"), None);
+            let after = HoldCondition::Dependency {
+                after_request: AfterRequest {
+                    request_id: first.id.parse().unwrap(),
+                    outcome,
                 },
-            )
-            .unwrap();
-        store
-            .record_turn_native_thread(local, target.codex_thread_id.as_deref().unwrap())
-            .unwrap();
-        store
-            .interaction_transport(&first_child.id, 100, local, P::Submitting, None)
-            .unwrap();
-        store
-            .interaction_transport(&first_child.id, 100, local, P::Cancelled, None)
-            .unwrap();
-        assert!(store.session_hold_unreachable(&held().unwrap()).unwrap());
-        store
-            .settle_session_hold(100, &second.id, now, true, None, &profile)
-            .unwrap();
-        assert!(
-            held().is_none(),
-            "the hold still waits for a completion that cannot come"
-        );
+            };
+            let start = if later {
+                HoldStart::All {
+                    all: vec![after, HoldCondition::Time { not_before: soon }],
+                }
+            } else {
+                HoldStart::Single(after)
+            };
+            let (second, _, _) = send(
+                &format!("second-{i}"),
+                Some(HoldSpec {
+                    start,
+                    expires_at: now + TimeDelta::hours(10),
+                }),
+            );
+            let held = || {
+                store
+                    .session_hold_inventory(100)
+                    .unwrap()
+                    .into_iter()
+                    .find(|request| request.id == second.id)
+            };
+            let state = || -> Hold {
+                let Some(hold) = held() else {
+                    return Hold::Expires;
+                };
+                if store.session_hold_unreachable(&hold).unwrap() {
+                    store
+                        .settle_session_hold(100, &second.id, now, true, None, &profile)
+                        .unwrap();
+                    assert!(held().is_none(), "{end:?}: an unreachable hold stays");
+                    return Hold::Expires;
+                }
+                if store
+                    .release_session_hold(100, &second.id, now, false, false)
+                    .unwrap()
+                    .is_some()
+                {
+                    return Hold::Starts;
+                }
+                assert!(
+                    store
+                        .settle_session_hold(100, &second.id, now, true, None, &profile)
+                        .unwrap()
+                        .is_none()
+                );
+                Hold::Waits
+            };
+            assert_eq!(state(), Hold::Waits, "{end:?} before it ended");
+            match end {
+                End::AcceptedFailed | End::Completed => {
+                    let local = accept(&store, &target, &child, &format!("turn-{i}"));
+                    let status = if end == End::Completed {
+                        "completed"
+                    } else {
+                        "failed"
+                    };
+                    store.record_turn_finished(local, status, None).unwrap();
+                }
+                End::RejectedFailed => {
+                    let local = started(&child);
+                    store
+                        .interaction_transport(&child.id, 100, local, P::Rejected, None)
+                        .unwrap();
+                    // While its turn runs, a rejected input may still be requeued.
+                    assert_eq!(state(), Hold::Waits, "a rejection with its turn running");
+                    store.record_turn_finished(local, "failed", None).unwrap();
+                }
+                End::Canceled => {
+                    let local = started(&child);
+                    store
+                        .interaction_transport(&child.id, 100, local, P::Cancelled, None)
+                        .unwrap();
+                    store
+                        .record_turn_finished(local, "interrupted", None)
+                        .unwrap();
+                }
+            }
+            assert_eq!(state(), expected, "{end:?} for {outcome:?}, later {later}");
+        }
     }
 
     #[test]
