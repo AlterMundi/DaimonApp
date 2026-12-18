@@ -119,8 +119,12 @@ Codex runs on the ChatGPT login only (#1633): the adapter starts it with
 `-c forced_login_method="chatgpt"` and gives every thread the built-in
 `openai` provider, which no configuration can redefine. So no API key (in its
 home, its environment or a provider's own token) is sent, over WebSocket or
-HTTP; the Codex fixture refuses a thread without both. Before pinning a new
-stock Codex, run `python3 -B tests/core_routes/codex_billing.py /path/to/codex`
+HTTP; the Codex fixture refuses a thread without both. A thread's saved
+provider is part of it: the adapter resumes directly only a thread saved on
+`openai`, and Codex refuses one saved on another provider at `thread/resume`,
+before any model request. Such a history moves by C3's archive and seed path
+(the old session archived, a seeded new one opened); the pin stays. Before
+pinning a new stock Codex, run `python3 -B tests/core_routes/codex_billing.py /path/to/codex`
 (no model and no network: loopback only).
 
 ## Known limits

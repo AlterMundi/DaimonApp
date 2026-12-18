@@ -324,7 +324,9 @@ impl Codex {
         }));
         config["mcp_servers"] = json!(servers);
         // The built-in provider, which no configuration can redefine: with the
-        // ChatGPT login alone (`start`), no route billed per use is left.
+        // ChatGPT login alone (`start`), no route billed per use is left. A
+        // thread saved on another provider is refused at resume: C3's archive
+        // and seed path moves it (docs/runbooks/core-adapter-conformance.md).
         let mut p = json!({
             "cwd": cwd,
             "modelProvider": "openai",
