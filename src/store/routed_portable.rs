@@ -1233,6 +1233,9 @@ pub(super) fn deferred_original_current_on(
 
 /// Source and channel admission shared by every routed original.
 fn source_admitted_on(conn: &Connection, input: &Instruction, writer: &str) -> Result<bool> {
+    if super::session_archive::session_archived_on(conn, input.target_session)? {
+        return Ok(false);
+    }
     let source = super::routing::source_on(conn, &input.id, input.human_id)?;
     let allowed = if source.channel == "conversation" {
         source.tribu_source.is_none()

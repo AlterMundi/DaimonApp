@@ -42,6 +42,16 @@ const RULES: &[(&str, Class, &str)] = &[
     ("users", C("C2 paired human"), "tg_user_id=:h"),
     ("turns", C("C2 history"), "session_id=:s"),
     (
+        "session_archive",
+        C("C2 conversation archive state"),
+        "session_id=:s",
+    ),
+    (
+        "session_archive_receipts",
+        C("C2 conversation archive receipts"),
+        "session_id=:s",
+    ),
+    (
         "incoming_updates",
         C("C4 Telegram originals"),
         "update_id IN @UPDATES",
@@ -531,6 +541,7 @@ const BOT_STATE: &[(&str, Writer)] = &[
     ("forum_cleanup", Writer::ChatThread),
     ("stop_notice", Writer::ChatThreadSuffix),
     ("goal_recovery_policy", Writer::ChatThreadSuffix),
+    ("archive_console_release", Writer::ChatThreadSuffix),
     ("portable_goal_control", Writer::HumanChatThread),
     ("provider_quota_notice", Writer::HarnessSession),
     ("fork_notice", Writer::Native),

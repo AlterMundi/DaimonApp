@@ -98,6 +98,7 @@ mod rename;
 mod repetition_guard;
 mod routing;
 mod scoped_maintenance;
+mod session_archive;
 mod session_goal;
 mod session_requests;
 mod silence;
@@ -1046,6 +1047,22 @@ impl App {
                 && named
             {
                 self.rename_session(&user, &message, title, false).await?;
+            }
+            return Ok(());
+        }
+
+        if self.shared.store.session_archived(topic_key)? {
+            if self.shared.store.session_creator(topic_key)? == from.id {
+                let text = match self.shared.config.telegram.human_request_language {
+                    crate::config::HumanRequestLanguage::Es => {
+                        "Esta conversación está archivada. El mensaje no se envió; restaurá la sesión para volver a escribir."
+                    }
+                    _ => {
+                        "This conversation is archived. Your message was not sent. Restore the conversation to write here again."
+                    }
+                };
+                self.send_plain_status(topic_key.chat_id, Some(topic_key.thread_id), text)
+                    .await?;
             }
             return Ok(());
         }

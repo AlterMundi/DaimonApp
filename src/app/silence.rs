@@ -850,6 +850,77 @@ fn available_memory_mib() -> Result<u64> {
 }
 
 #[cfg(target_os = "linux")]
+async fn live_console_inventory(
+    profile: &crate::interaction::ForegroundConfig,
+) -> Result<Vec<i64>> {
+    let inventory = console_control(profile, "--console-inventory", None).await?;
+    anyhow::ensure!(
+        inventory["state"] == "observed",
+        "Console inventory not observed"
+    );
+    let sessions = inventory["sessions"]
+        .as_array()
+        .context("Console inventory missing")?;
+    anyhow::ensure!(sessions.len() <= 256, "Console inventory too large");
+    sessions
+        .iter()
+        .map(|id| {
+            id.as_str()
+                .context("Invalid console inventory item")?
+                .parse::<i64>()
+                .context("Invalid console ID")
+        })
+        .collect()
+}
+
+pub(super) async fn release_archived_console(
+    _app: &App,
+    _human: i64,
+    _key: SessionKey,
+    _session: i64,
+    _inventory: &mut Option<Option<Vec<i64>>>,
+) -> Value {
+    #[cfg(target_os = "linux")]
+    {
+        let (app, human, key, session, inventory) = (_app, _human, _key, _session, _inventory);
+        let Some(profile) = routing::profile(&app.shared)
+            .ok()
+            .and_then(|cfg| cfg.claude_foreground)
+        else {
+            return json!({"state":"not_observed","reason":"managed_claude_profile_unavailable"});
+        };
+        if inventory.is_none() {
+            *inventory = Some(live_console_inventory(&profile).await.ok());
+        }
+        let Some(Some(live)) = inventory else {
+            return json!({"state":"not_observed","reason":"managed_console_inventory_unavailable"});
+        };
+        if !live.contains(&session) {
+            return json!({"state":"no_active_managed_unit"});
+        }
+        let store = &app.shared.store;
+        let Ok(Some(target)) = store.circuit_console_target(key, human) else {
+            return json!({"state":"refused","reason":"session_boundary_unsettled"});
+        };
+        if target.session != session {
+            return json!({"state":"refused","reason":"session_binding_changed"});
+        }
+        let Some((crate::interaction::ForegroundEngine::Claude, selected)) =
+            routing::portable_topic(&app.shared, key)
+        else {
+            return json!({"state":"refused","reason":"claude_route_not_current"});
+        };
+        match console_lifecycle(selected, session, &target.native, &target.workspace, "park").await
+        {
+            Ok(proof) => json!({"state":proof["state"],"reason":proof["reason"]}),
+            Err(_) => json!({"state":"unconfirmed","reason":"console_release_unconfirmed"}),
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    json!({"state":"not_observed","reason":"managed_console_lifecycle_unavailable"})
+}
+
+#[cfg(target_os = "linux")]
 async fn console_budget_pass(
     app: &App,
     human: i64,
@@ -860,24 +931,7 @@ async fn console_budget_pass(
     let Some(profile) = cfg.claude_foreground.as_ref() else {
         return Ok(());
     };
-    let inventory = console_control(profile, "--console-inventory", None).await?;
-    anyhow::ensure!(
-        inventory["state"] == "observed",
-        "Console inventory not observed"
-    );
-    let sessions = inventory["sessions"]
-        .as_array()
-        .context("Console inventory missing")?;
-    anyhow::ensure!(sessions.len() <= 256, "Console inventory too large");
-    let live = sessions
-        .iter()
-        .map(|id| {
-            id.as_str()
-                .context("Invalid console inventory item")?
-                .parse::<i64>()
-                .context("Invalid console ID")
-        })
-        .collect::<Result<Vec<_>>>()?;
+    let live = live_console_inventory(profile).await?;
     let keys = app
         .shared
         .store

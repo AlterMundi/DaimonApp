@@ -1,0 +1,817 @@
+//! Archive and restore of exact owned sessions (#1561).
+//!
+//! Archiving hides a session from the default lists (Interaction targets,
+//! topic inventory, observer views) and refuses new session_requests to it.
+//! It deletes nothing: the session row and id, turns, native binding, history
+//! and workspace stay, and restore returns the session exactly to visible. It is
+//! Gateway state only: no Telegram call. A topic Telegram reports as deleted is
+//! a separate fact (the topic catalog's lifecycle 'deleted'); it offers archive
+//! but never archives.
+//!
+//! session_archive is the current state per session; session_archive_receipts
+//! is the append-only journal, one receipt per requested item, keyed by the
+//! caller's request_id so a rerun returns the same receipts without writing.
+use super::*;
+use serde_json::{Value, json};
+use std::collections::HashSet;
+
+/// Items in one archive or restore request.
+pub(crate) const MAX_ARCHIVE_BATCH: usize = 100;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum ArchiveAction {
+    Archive,
+    Restore,
+}
+
+impl ArchiveAction {
+    pub(crate) fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "archive" => Some(Self::Archive),
+            "restore" => Some(Self::Restore),
+            _ => None,
+        }
+    }
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Archive => "archive",
+            Self::Restore => "restore",
+        }
+    }
+}
+
+/// Who asks and where: the requesting human, the chats that human may select
+/// in, and conversations that cannot be archived (the Interaction general).
+pub(crate) struct ArchiveScope {
+    pub human: i64,
+    pub chats: Vec<i64>,
+    pub protected: Vec<SessionKey>,
+}
+
+const ARCHIVED: &str =
+    "EXISTS(SELECT 1 FROM session_archive a WHERE a.session_id=s.id AND a.archived=1)";
+
+/// The SQL condition, on a sessions row aliased 's', that it is archived.
+pub(crate) fn archived_condition() -> &'static str {
+    ARCHIVED
+}
+
+pub(super) fn session_archived_on(conn: &Connection, session: i64) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM session_archive WHERE session_id=?1 AND archived=1)",
+        [session],
+        |row| row.get(0),
+    )?)
+}
+
+fn valid_request_id(id: &str) -> bool {
+    (1..=128).contains(&id.len())
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ':'))
+}
+
+fn receipt(
+    chat: i64,
+    thread: i64,
+    session: Option<i64>,
+    outcome: &str,
+    detail: Option<&str>,
+    at: &str,
+) -> Value {
+    let mut value =
+        json!({"chat_id":chat,"thread_id":thread,"session_id":session,"outcome":outcome,"at":at});
+    if let Some(detail) = detail {
+        value["detail"] = json!(detail);
+    }
+    value
+}
+
+pub(crate) fn archived_threads_on(conn: &Connection, chat: i64) -> Result<HashSet<i64>> {
+    let mut query = conn.prepare_cached(&format!(
+        "SELECT s.thread_id FROM sessions s WHERE s.chat_id=?1 AND {ARCHIVED}"
+    ))?;
+    let rows = query
+        .query_map([chat], |r| r.get::<_, i64>(0))?
+        .collect::<rusqlite::Result<HashSet<_>>>()?;
+    Ok(rows)
+}
+
+impl Store {
+    pub(super) fn init_session_archive(&self) -> Result<()> {
+        self.conn
+            .lock()
+            .expect("store mutex poisoned")
+            .execute_batch(
+                "CREATE TABLE IF NOT EXISTS session_archive(
+                 session_id INTEGER PRIMARY KEY,chat_id INTEGER NOT NULL,thread_id INTEGER NOT NULL,
+                 human_id INTEGER NOT NULL,archived INTEGER NOT NULL CHECK(archived IN (0,1)),
+                 reason TEXT,request_id TEXT NOT NULL,changed_at TEXT NOT NULL);
+                 CREATE INDEX IF NOT EXISTS session_archive_chat ON session_archive(chat_id,thread_id);
+                 CREATE TABLE IF NOT EXISTS session_archive_receipts(
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,request_id TEXT NOT NULL,human_id INTEGER NOT NULL,
+                 action TEXT NOT NULL,chat_id INTEGER NOT NULL,thread_id INTEGER NOT NULL,
+                 session_id INTEGER,outcome TEXT NOT NULL,detail TEXT,reason TEXT,at TEXT NOT NULL,
+                 UNIQUE(human_id,request_id,chat_id,thread_id));
+                 CREATE INDEX IF NOT EXISTS session_archive_receipts_session ON session_archive_receipts(session_id);
+                 CREATE TRIGGER IF NOT EXISTS session_archive_receipts_no_update
+                 BEFORE UPDATE ON session_archive_receipts
+                 BEGIN SELECT RAISE(ABORT,'session archive receipts are append-only'); END;
+                 CREATE TRIGGER IF NOT EXISTS session_archive_receipts_no_delete
+                 BEFORE DELETE ON session_archive_receipts
+                 BEGIN SELECT RAISE(ABORT,'session archive receipts are append-only'); END;",
+            )?;
+        Ok(())
+    }
+
+    /// Archive or restore an exact list of threads of one chat. One receipt per
+    /// item: archived, already_archived, restored, not_archived or refused
+    /// (with its detail). The batch commits as one transaction. The same
+    /// request_id returns its retained receipts and writes nothing; reusing it
+    /// for a different selection is an error.
+    pub(crate) fn session_archive_apply(
+        &self,
+        scope: &ArchiveScope,
+        action: ArchiveAction,
+        request_id: &str,
+        reason: Option<&str>,
+        chat: i64,
+        threads: &[i64],
+    ) -> Result<Value> {
+        anyhow::ensure!(
+            valid_request_id(request_id),
+            "request_id must be 1-128 characters of letters, digits, '_', '-', '.' or ':'"
+        );
+        anyhow::ensure!(
+            !threads.is_empty() && threads.len() <= MAX_ARCHIVE_BATCH,
+            "Select 1-{MAX_ARCHIVE_BATCH} exact sessions"
+        );
+        let unique = threads.iter().collect::<HashSet<_>>();
+        anyhow::ensure!(unique.len() == threads.len(), "A session is selected twice");
+        let reason = reason.map(str::trim).filter(|r| !r.is_empty());
+        if let Some(reason) = reason {
+            anyhow::ensure!(
+                reason.chars().count() <= 500 && !reason.chars().any(char::is_control),
+                "The reason has at most 500 characters on one line"
+            );
+        }
+        anyhow::ensure!(
+            action == ArchiveAction::Restore || reason.is_some(),
+            "Archive requires a reason"
+        );
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let prior = {
+            let mut query = tx.prepare(
+                "SELECT action,chat_id,thread_id,session_id,outcome,detail,at FROM session_archive_receipts
+                 WHERE human_id=?1 AND request_id=?2 ORDER BY id",
+            )?;
+            query
+                .query_map(params![scope.human, request_id], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, i64>(2)?,
+                        r.get::<_, Option<i64>>(3)?,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, Option<String>>(5)?,
+                        r.get::<_, String>(6)?,
+                    ))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        let document = |receipts: Vec<Value>, replayed: bool| {
+            json!({"schema":"telecodex.session-archive/v1","request_id":request_id,"action":action.as_str(),
+                "chat_id":chat,"replayed":replayed,"telegram":"not_called","receipts":receipts})
+        };
+        if !prior.is_empty() {
+            let same = prior.len() == threads.len()
+                && prior
+                    .iter()
+                    .all(|(a, c, t, ..)| a == action.as_str() && *c == chat && unique.contains(t));
+            anyhow::ensure!(
+                same,
+                "request_id {request_id} was already used for a different selection; choose a new request_id"
+            );
+            let receipts = threads
+                .iter()
+                .filter_map(|thread| prior.iter().find(|p| p.2 == *thread))
+                .map(|(_, c, t, s, o, d, at)| receipt(*c, *t, *s, o, d.as_deref(), at))
+                .collect();
+            return Ok(document(receipts, true));
+        }
+        let at = now_string();
+        let mut receipts = Vec::with_capacity(threads.len());
+        for &thread in threads {
+            let key = SessionKey {
+                chat_id: chat,
+                thread_id: thread,
+            };
+            let row: Option<(i64, i64, bool)> = tx
+                .query_row(
+                    "SELECT s.id,s.creator_user_id,COALESCE(u.allowed,0) FROM sessions s
+                     LEFT JOIN users u ON u.tg_user_id=s.creator_user_id
+                     WHERE s.chat_id=?1 AND s.thread_id=?2",
+                    params![chat, thread],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()?;
+            let (session, outcome, detail) = if !scope.chats.contains(&chat) {
+                (None, "refused", Some("foreign_chat"))
+            } else if thread < 0 {
+                (None, "refused", Some("invalid_thread"))
+            } else if scope.protected.contains(&key) {
+                (row.map(|r| r.0), "refused", Some("entry_conversation"))
+            } else if let Some((session, creator, allowed)) = row {
+                if creator != scope.human || !allowed {
+                    (Some(session), "refused", Some("not_owned"))
+                } else {
+                    let current: Option<bool> = tx
+                        .query_row(
+                            "SELECT archived FROM session_archive WHERE session_id=?1",
+                            [session],
+                            |r| r.get(0),
+                        )
+                        .optional()?;
+                    let archived = current == Some(true);
+                    let unsettled = action == ArchiveAction::Archive && !archived
+                        && tx.query_row(
+                            "SELECT busy!=0
+                                OR EXISTS(SELECT 1 FROM turns t WHERE t.session_id=s.id AND t.status IN ('queued','running'))
+                                OR EXISTS(SELECT 1 FROM interaction_instructions i WHERE i.session_id=s.id
+                                    AND i.phase IN ('queued','submitting','steering','uncertain','retained_unsent')
+                                    AND NOT (i.phase='retained_unsent' AND EXISTS (
+                                        SELECT 1 FROM late_original_packets p
+                                        JOIN json_each(p.originals) member ON member.value=i.id
+                                        JOIN interaction_instructions carrier ON carrier.id=p.instruction
+                                            AND carrier.session_id=i.session_id
+                                        WHERE p.session_id=i.session_id
+                                            AND p.instruction=json_extract(i.doc,'$.late_context.instruction')
+                                            AND json_extract(carrier.doc,'$.native_thread') IS NOT NULL
+                                            AND (carrier.phase='accepted'
+                                                OR json_extract(carrier.doc,'$.native_input_accepted')=1)
+                                    )))
+                             FROM sessions s WHERE s.id=?1",
+                            [session],
+                            |row| row.get::<_, bool>(0),
+                        )?;
+                    match (action, archived) {
+                        (ArchiveAction::Archive, true) => (Some(session), "already_archived", None),
+                        (ArchiveAction::Archive, false) if unsettled => {
+                            (Some(session), "refused", Some("unsettled_work"))
+                        }
+                        (ArchiveAction::Restore, false) => (Some(session), "not_archived", None),
+                        (ArchiveAction::Archive, false) | (ArchiveAction::Restore, true) => {
+                            tx.execute(
+                                "INSERT INTO session_archive(session_id,chat_id,thread_id,human_id,archived,reason,request_id,changed_at)
+                                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8)
+                                 ON CONFLICT(session_id) DO UPDATE SET chat_id=excluded.chat_id,thread_id=excluded.thread_id,
+                                 human_id=excluded.human_id,archived=excluded.archived,reason=excluded.reason,
+                                 request_id=excluded.request_id,changed_at=excluded.changed_at",
+                                params![
+                                    session,
+                                    chat,
+                                    thread,
+                                    scope.human,
+                                    action == ArchiveAction::Archive,
+                                    reason,
+                                    request_id,
+                                    at
+                                ],
+                            )?;
+                            let done = if action == ArchiveAction::Archive {
+                                "archived"
+                            } else {
+                                "restored"
+                            };
+                            (Some(session), done, None)
+                        }
+                    }
+                }
+            } else {
+                (None, "refused", Some("unknown_session"))
+            };
+            tx.execute(
+                "INSERT INTO session_archive_receipts(request_id,human_id,action,chat_id,thread_id,session_id,outcome,detail,reason,at)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+                params![
+                    request_id,
+                    scope.human,
+                    action.as_str(),
+                    chat,
+                    thread,
+                    session,
+                    outcome,
+                    detail,
+                    reason,
+                    at
+                ],
+            )?;
+            receipts.push(receipt(chat, thread, session, outcome, detail, &at));
+        }
+        tx.commit()?;
+        Ok(document(receipts, false))
+    }
+
+    /// The owner's archived sessions (all chats, or one), for restore.
+    pub(crate) fn session_archive_list(&self, human: i64, chat: Option<i64>) -> Result<Value> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let mut query = conn.prepare(
+            "SELECT a.session_id,a.chat_id,a.thread_id,a.reason,a.request_id,a.changed_at,
+                    COALESCE(json_extract(b.value,'$.name.value'),s.session_title),
+                    json_extract(b.value,'$.lifecycle.value')
+             FROM session_archive a JOIN sessions s ON s.id=a.session_id
+             LEFT JOIN bot_state b ON b.key='topic_catalog:'||s.chat_id||':'||s.thread_id
+             WHERE a.archived=1 AND a.human_id=?1 AND s.creator_user_id=?1 AND (?2 IS NULL OR a.chat_id=?2)
+             ORDER BY a.chat_id,a.thread_id LIMIT 1001",
+        )?;
+        let items = query
+            .query_map(params![human, chat], |r| {
+                Ok(json!({"session_id":r.get::<_, i64>(0)?,"chat_id":r.get::<_, i64>(1)?,
+                    "thread_id":r.get::<_, i64>(2)?,"stable_selector":format!("t{}", r.get::<_, i64>(2)?),
+                    "reason":r.get::<_, Option<String>>(3)?,"request_id":r.get::<_, String>(4)?,
+                    "archived_at":r.get::<_, String>(5)?,"title":r.get::<_, Option<String>>(6)?,
+                    "telegram_lifecycle":r.get::<_, Option<String>>(7)?}))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let truncated = items.len() > 1000;
+        Ok(
+            json!({"schema":"telecodex.session-archive-list/v1","truncated":truncated,
+            "items":items.into_iter().take(1000).collect::<Vec<_>>()}),
+        )
+    }
+
+    /// Whether the current session at this address is archived.
+    pub(crate) fn session_archived(&self, key: SessionKey) -> Result<bool> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        Ok(conn.query_row(
+            &format!(
+                "SELECT EXISTS(SELECT 1 FROM sessions s WHERE s.chat_id=?1 AND s.thread_id=?2 AND {ARCHIVED})"
+            ),
+            params![key.chat_id, key.thread_id],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// Thread ids of the archived sessions of one chat.
+    pub(crate) fn archived_threads(&self, chat: i64) -> Result<HashSet<i64>> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        archived_threads_on(&conn, chat)
+    }
+
+    /// Whether the topic catalog holds Telegram's evidence that this topic
+    /// was deleted (an explicit missing-topic answer or a deletion receipt).
+    pub(crate) fn topic_deleted_in_telegram(&self, key: SessionKey) -> Result<bool> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        Ok(conn
+            .query_row(
+                "SELECT json_extract(value,'$.lifecycle.value')='deleted' FROM bot_state WHERE key=?1",
+                [format!("topic_catalog:{}:{}", key.chat_id, key.thread_id)],
+                |r| r.get::<_, Option<bool>>(0),
+            )
+            .optional()?
+            .flatten()
+            .unwrap_or(false))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::TurnRequest;
+
+    const FORUM: i64 = -1001;
+
+    fn scope() -> ArchiveScope {
+        ArchiveScope {
+            human: 100,
+            chats: vec![100, FORUM],
+            protected: vec![SessionKey::new(FORUM, Some(1))],
+        }
+    }
+
+    fn outcomes(doc: &Value) -> Vec<(i64, String, Option<String>)> {
+        doc["receipts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| {
+                (
+                    r["thread_id"].as_i64().unwrap(),
+                    r["outcome"].as_str().unwrap().to_owned(),
+                    r["detail"].as_str().map(str::to_owned),
+                )
+            })
+            .collect()
+    }
+
+    fn inventory_threads(store: &Store) -> Vec<i64> {
+        let mut threads: Vec<i64> = store.topic_inventory(100, 7).unwrap()["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v["key"]["thread_id"].as_i64().unwrap())
+            .collect();
+        threads.sort();
+        threads
+    }
+
+    fn receipts_count(store: &Store) -> i64 {
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM session_archive_receipts", [], |r| {
+                r.get(0)
+            })
+            .unwrap()
+    }
+
+    #[test]
+    fn archive_requires_native_acceptance_for_a_retained_originals_late_packet() -> Result<()> {
+        let file = tempfile::NamedTempFile::new()?;
+        let defaults = super::super::tests::defaults();
+        let store = Store::open(file.path(), &[100], &defaults)?;
+        let topic = SessionKey::new(FORUM, Some(7));
+        let session = store.ensure_session(topic, 100, &defaults)?;
+        {
+            let conn = store.conn.lock().unwrap();
+            for (id, sequence, phase, doc) in [
+                (
+                    "original",
+                    1,
+                    "retained_unsent",
+                    json!({"late_context":{"instruction":"carrier"}}),
+                ),
+                ("carrier", 2, "uncertain", json!({"native_thread":"native"})),
+            ] {
+                conn.execute(
+                    "INSERT INTO interaction_sources(id,human_id,channel,event_id,origin_chat,origin_thread,doc,created_at)
+                     VALUES(?1,100,'conversation',?1,?2,7,'{}','2026-12-18')",
+                    params![id, FORUM],
+                )?;
+                conn.execute(
+                    "INSERT INTO interaction_instructions(id,input_id,session_id,sequence,phase,doc,instance_id)
+                     VALUES(?1,?1,?2,?3,?4,?5,'fixture')",
+                    params![id, session.id, sequence, phase, doc.to_string()],
+                )?;
+            }
+            conn.execute(
+                "INSERT INTO late_original_packets(id,human_id,session_id,instruction,originals,mode,created_at)
+                 VALUES('packet',100,?1,'carrier',json_array('original'),'automatic','2026-12-18')",
+                [session.id],
+            )?;
+        }
+        let archive = |id: &str| {
+            store.session_archive_apply(
+                &scope(),
+                ArchiveAction::Archive,
+                id,
+                Some("fixture"),
+                FORUM,
+                &[7],
+            )
+        };
+        assert_eq!(
+            archive("uncertain")?["receipts"][0]["detail"],
+            "unsettled_work"
+        );
+        store.conn.lock().unwrap().execute(
+            "UPDATE interaction_instructions SET phase='accepted' WHERE id='carrier'",
+            [],
+        )?;
+        assert_eq!(archive("accepted")?["receipts"][0]["outcome"], "archived");
+        Ok(())
+    }
+
+    #[test]
+    fn archive_keeps_history_binding_and_workspace_across_restart_and_restore() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let defaults = super::super::tests::defaults();
+        let store = Store::open(file.path(), &[100, 101], &defaults).unwrap();
+        let (kept, other, foreign, general) = (
+            SessionKey::new(FORUM, Some(7)),
+            SessionKey::new(FORUM, Some(8)),
+            SessionKey::new(FORUM, Some(9)),
+            SessionKey::new(FORUM, Some(1)),
+        );
+        let private = SessionKey::new(100, None);
+        store.ensure_session(kept, 100, &defaults).unwrap();
+        store.ensure_session(other, 100, &defaults).unwrap();
+        store.ensure_session(foreign, 101, &defaults).unwrap();
+        store.ensure_session(general, 100, &defaults).unwrap();
+        store.ensure_session(private, 100, &defaults).unwrap();
+        store.set_session_codex_thread(kept, "native-kept").unwrap();
+        store.set_session_cwd(kept, workspace.path()).unwrap();
+        let before = store.get_session(kept).unwrap().unwrap();
+        let request = TurnRequest {
+            session_key: kept,
+            from_user_id: 100,
+            prompt: "history to keep".into(),
+            runtime_instructions: None,
+            attachments: vec![],
+            review_mode: None,
+            override_search_mode: None,
+        };
+        let turn = store.record_turn_started(before.id, &request).unwrap();
+        let busy = store
+            .session_archive_apply(
+                &scope(),
+                ArchiveAction::Archive,
+                "req-running",
+                Some("fixture"),
+                FORUM,
+                &[7],
+            )
+            .unwrap();
+        assert_eq!(busy["receipts"][0]["detail"], "unsettled_work");
+        store
+            .record_turn_finished(turn, "completed", Some("settled"))
+            .unwrap();
+        let readback = |store: &Store| {
+            let session = store.get_session(kept).unwrap().unwrap();
+            let prompt: String = store
+                .conn
+                .lock()
+                .unwrap()
+                .query_row(
+                    "SELECT prompt FROM turns WHERE id=?1 AND session_id=?2",
+                    params![turn, session.id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            (session.id, session.codex_thread_id, session.cwd, prompt)
+        };
+        let original = readback(&store);
+        assert_eq!(original.1.as_deref(), Some("native-kept"));
+        assert_eq!(inventory_threads(&store), vec![0, 1, 7, 8]);
+
+        let batch = store
+            .session_archive_apply(
+                &scope(),
+                ArchiveAction::Archive,
+                "req-1",
+                Some("finished work"),
+                FORUM,
+                &[7, 8, 9, 404, 1],
+            )
+            .unwrap();
+        assert!(store.record_turn_started(before.id, &request).is_err());
+        assert_eq!(batch["replayed"], false);
+        assert_eq!(batch["telegram"], "not_called");
+        assert_eq!(
+            outcomes(&batch),
+            vec![
+                (7, "archived".into(), None),
+                (8, "archived".into(), None),
+                (9, "refused".into(), Some("not_owned".into())),
+                (404, "refused".into(), Some("unknown_session".into())),
+                (1, "refused".into(), Some("entry_conversation".into())),
+            ]
+        );
+        assert_eq!(batch["receipts"][0]["session_id"], original.0);
+        // The same request returns the same receipts and writes nothing.
+        let written = receipts_count(&store);
+        let rerun = store
+            .session_archive_apply(
+                &scope(),
+                ArchiveAction::Archive,
+                "req-1",
+                Some("finished work"),
+                FORUM,
+                &[7, 8, 9, 404, 1],
+            )
+            .unwrap();
+        assert_eq!(rerun["replayed"], true);
+        assert_eq!(rerun["receipts"], batch["receipts"]);
+        assert_eq!(receipts_count(&store), written);
+        // The same request id cannot select something else.
+        assert!(
+            store
+                .session_archive_apply(
+                    &scope(),
+                    ArchiveAction::Archive,
+                    "req-1",
+                    Some("x"),
+                    FORUM,
+                    &[7]
+                )
+                .is_err()
+        );
+        assert!(
+            store
+                .session_archive_apply(
+                    &scope(),
+                    ArchiveAction::Restore,
+                    "req-1",
+                    None,
+                    FORUM,
+                    &[7, 8, 9, 404, 1]
+                )
+                .is_err()
+        );
+        // Validation refuses before any write.
+        assert!(
+            store
+                .session_archive_apply(&scope(), ArchiveAction::Archive, "req-2", None, FORUM, &[7])
+                .is_err()
+        );
+        assert!(
+            store
+                .session_archive_apply(
+                    &scope(),
+                    ArchiveAction::Archive,
+                    "bad id",
+                    Some("r"),
+                    FORUM,
+                    &[7]
+                )
+                .is_err()
+        );
+        assert!(
+            store
+                .session_archive_apply(
+                    &scope(),
+                    ArchiveAction::Archive,
+                    "req-2",
+                    Some("r"),
+                    FORUM,
+                    &[7, 7]
+                )
+                .is_err()
+        );
+        assert!(
+            store
+                .session_archive_apply(
+                    &scope(),
+                    ArchiveAction::Archive,
+                    "req-2",
+                    Some("r"),
+                    FORUM,
+                    &[]
+                )
+                .is_err()
+        );
+        assert_eq!(receipts_count(&store), written);
+        // Stale selection and a foreign chat.
+        let stale = store
+            .session_archive_apply(
+                &scope(),
+                ArchiveAction::Archive,
+                "req-2",
+                Some("again"),
+                FORUM,
+                &[7],
+            )
+            .unwrap();
+        assert_eq!(outcomes(&stale), vec![(7, "already_archived".into(), None)]);
+        let elsewhere = store
+            .session_archive_apply(
+                &scope(),
+                ArchiveAction::Archive,
+                "req-3",
+                Some("r"),
+                -2002,
+                &[7],
+            )
+            .unwrap();
+        assert_eq!(
+            outcomes(&elsewhere),
+            vec![(7, "refused".into(), Some("foreign_chat".into()))]
+        );
+
+        // Hidden from the default inventory, listed as archived, nothing lost.
+        assert_eq!(inventory_threads(&store), vec![0, 1]);
+        assert!(store.session_archived(kept).unwrap());
+        assert!(!store.session_archived(foreign).unwrap());
+        assert_eq!(
+            store.archived_threads(FORUM).unwrap(),
+            HashSet::from([7, 8])
+        );
+        let listed = store.session_archive_list(100, Some(FORUM)).unwrap();
+        assert_eq!(listed["items"].as_array().unwrap().len(), 2);
+        assert_eq!(listed["items"][0]["stable_selector"], "t7");
+        assert_eq!(listed["items"][0]["reason"], "finished work");
+        assert!(
+            store.session_archive_list(101, None).unwrap()["items"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(readback(&store), original);
+
+        // A restart keeps the archive, the receipts and the history.
+        drop(store);
+        let store = Store::open(file.path(), &[100, 101], &defaults).unwrap();
+        assert_eq!(readback(&store), original);
+        assert!(store.session_archived(kept).unwrap());
+        assert_eq!(
+            store
+                .session_archive_apply(
+                    &scope(),
+                    ArchiveAction::Archive,
+                    "req-1",
+                    Some("finished work"),
+                    FORUM,
+                    &[7, 8, 9, 404, 1]
+                )
+                .unwrap()["receipts"],
+            batch["receipts"]
+        );
+        assert_eq!(inventory_threads(&store), vec![0, 1]);
+
+        // Restore returns it exactly to visible; a second restore is stale.
+        let restored = store
+            .session_archive_apply(
+                &scope(),
+                ArchiveAction::Restore,
+                "req-4",
+                None,
+                FORUM,
+                &[7, 9],
+            )
+            .unwrap();
+        assert_eq!(
+            outcomes(&restored),
+            vec![
+                (7, "restored".into(), None),
+                (9, "refused".into(), Some("not_owned".into()))
+            ]
+        );
+        let again = store
+            .session_archive_apply(&scope(), ArchiveAction::Restore, "req-5", None, FORUM, &[7])
+            .unwrap();
+        assert_eq!(outcomes(&again), vec![(7, "not_archived".into(), None)]);
+        assert_eq!(inventory_threads(&store), vec![0, 1, 7]);
+        assert_eq!(readback(&store), original);
+        assert!(!store.session_archived(kept).unwrap());
+
+        // A private chat (no topics, Telegram not involved) archives too.
+        let private_batch = store
+            .session_archive_apply(
+                &scope(),
+                ArchiveAction::Archive,
+                "req-6",
+                Some("old chat"),
+                100,
+                &[0],
+            )
+            .unwrap();
+        assert_eq!(outcomes(&private_batch), vec![(0, "archived".into(), None)]);
+        assert_eq!(inventory_threads(&store), vec![1, 7]);
+
+        // Receipts are append-only.
+        assert!(
+            store
+                .conn
+                .lock()
+                .unwrap()
+                .execute("DELETE FROM session_archive_receipts", [])
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn telegram_deletion_evidence_offers_archive_but_neither_archives_nor_deletes() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let defaults = super::super::tests::defaults();
+        let store = Store::open(file.path(), &[100], &defaults).unwrap();
+        let key = SessionKey::new(FORUM, Some(7));
+        store.ensure_session(key, 100, &defaults).unwrap();
+        store.set_session_codex_thread(key, "native").unwrap();
+        assert!(!store.topic_deleted_in_telegram(key).unwrap());
+        store
+            .observe_topic(
+                key,
+                None,
+                None,
+                Some("deleted"),
+                json!({"kind":"lifecycle_receipt","operation":"telegram_missing"}),
+            )
+            .unwrap();
+        drop(store);
+        let store = Store::open(file.path(), &[100], &defaults).unwrap();
+        assert!(store.topic_deleted_in_telegram(key).unwrap());
+        assert!(!store.session_archived(key).unwrap());
+        assert_eq!(
+            store
+                .get_session(key)
+                .unwrap()
+                .unwrap()
+                .codex_thread_id
+                .as_deref(),
+            Some("native")
+        );
+        let inventory = store.topic_inventory(100, 7).unwrap();
+        let item = &inventory["items"][0];
+        assert_eq!(item["lifecycle"], "deleted");
+        assert_eq!(item["offer_archive"], true);
+        assert!(
+            store.session_archive_list(100, None).unwrap()["items"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+    }
+}

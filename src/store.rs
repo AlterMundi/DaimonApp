@@ -128,6 +128,10 @@ fn record_turn_started_on(
     request: &TurnRequest,
     root: Option<&str>,
 ) -> Result<i64> {
+    anyhow::ensure!(
+        !session_archive::session_archived_on(conn, session)?,
+        "The session is archived; restore it before sending work"
+    );
     if let Some(id) = root {
         anyhow::ensure!(
             interaction::queued_root_allowed_on(conn, id, request, session)?,
@@ -295,6 +299,7 @@ pub use observer_freshness::ObserverFreshness;
 mod identity_alerts;
 mod new_topic_harness;
 mod repetition_guard;
+mod session_archive;
 mod topic_failure_alerts;
 pub(crate) mod topic_publications;
 mod topics;
@@ -304,6 +309,7 @@ pub(crate) use identity_alerts::IdentityAlert;
 pub use interactions::{HumanInteraction, TaskWithdrawal};
 pub(crate) use new_topic_harness::NewTopicPolicy;
 pub(crate) use repetition_guard::{RepetitionObservation, RepetitionTrip, ReplyEvent};
+pub(crate) use session_archive::{ArchiveAction, ArchiveScope};
 pub(crate) use topic_failure_alerts::{
     TopicAlertStage, TopicFailureAlert, console_blocked as topic_console_blocked,
 };
@@ -646,6 +652,7 @@ impl Store {
         store.init_turn_failure_guard()?;
         store.init_topic_failure_alerts()?;
         store.init_identity_alerts()?;
+        store.init_session_archive()?;
         store.init_repetition_guard()?;
         store.init_silence_supervision()?;
         store.init_observer_cards()?;

@@ -60,6 +60,13 @@ pub(super) async fn telegram_command(
     if args.starts_with("creation empty ") {
         bail!("Empty topic controls require the local owner socket");
     }
+    if args.starts_with("topics archive ")
+        || args.starts_with("topics restore ")
+        || args == "topics archived"
+        || args.starts_with("topics archived ")
+    {
+        bail!("Session archive controls require the local owner socket");
+    }
     if args.starts_with("topics workspace ")
         || args.starts_with("topics renew-claude ")
         || args.starts_with("topics continuity ")
@@ -238,6 +245,18 @@ pub(super) async fn command(
         };
         return Ok(json!({"thread_id": thread_id, "local_turn": local_turn,
             "interruption_requested": requested}));
+    }
+    if args.starts_with("topics archive ")
+        || args.starts_with("topics restore ")
+        || args == "topics archived"
+        || args.starts_with("topics archived ")
+    {
+        return Box::pin(super::session_archive::owner_command(
+            app,
+            human,
+            &args["topics ".len()..],
+        ))
+        .await;
     }
     if let Some(days) = args.strip_prefix("topics list ") {
         return app.shared.store.topic_inventory(human, days.parse()?);

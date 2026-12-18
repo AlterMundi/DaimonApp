@@ -170,19 +170,35 @@ fn circuit_console_target_on(
     if super::stopping::fenced_on(conn, key)? || super::maintenance_writer_held_on(conn, key)? {
         return Ok(None);
     }
+    let rejected = super::routed_portable::claude_rejected_before_work("later");
     Ok(conn.query_row(
-        "SELECT s.id,t.native_thread_id,s.cwd
+        &format!("SELECT s.id,t.native_thread_id,s.cwd
          FROM sessions s
          JOIN turns t ON t.id=(SELECT max(p.id) FROM turns p
-             WHERE p.session_id=s.id AND p.native_thread_id IS NOT NULL)
+             WHERE p.session_id=s.id AND p.status='completed' AND p.native_thread_id IS NOT NULL)
          JOIN conversation_entry_generations g ON g.session_id=s.id
          WHERE s.chat_id=?1 AND s.thread_id=?2 AND s.creator_user_id=?3 AND s.busy=0 AND s.cwd IS NOT NULL
            AND t.from_user_id=?3 AND t.status='completed' AND t.execution_harness='claude'
            AND t.execution_generation=g.generation
            AND NOT EXISTS(SELECT 1 FROM turns p WHERE p.session_id=s.id AND p.status='running')
+           AND NOT EXISTS(SELECT 1 FROM turns later
+               WHERE later.session_id=s.id AND later.id>t.id AND (
+                   EXISTS(SELECT 1 FROM bot_state
+                       WHERE key='claude_console_unreleased:'||later.id
+                         AND value=json_quote(later.resident_attempt))
+                   OR (later.native_thread_id IS NOT NULL AND NOT (
+                       later.status='failed'
+                       AND later.from_user_id=t.from_user_id
+                       AND later.execution_harness IS t.execution_harness
+                       AND later.execution_generation IS t.execution_generation
+                       AND later.execution_native_scope IS t.execution_native_scope
+                       AND later.native_thread_id=t.native_thread_id
+                       AND {rejected}
+                   ))
+               ))
            AND NOT EXISTS(SELECT 1 FROM interaction_instructions i WHERE i.session_id=s.id
                AND (i.phase IN ('uncertain','submitting','steering')
-                    OR coalesce(json_extract(i.doc,'$.native_claude_resume_fenced'),0)=1))",
+                    OR coalesce(json_extract(i.doc,'$.native_claude_resume_fenced'),0)=1))"),
         params![key.chat_id, key.thread_id, human],
         |row| Ok(CircuitConsoleTarget {
             session: row.get(0)?,
@@ -829,6 +845,79 @@ mod tests {
         threshold: 3,
         window_seconds: 60,
     };
+
+    #[test]
+    fn console_health_keeps_a_completed_binding_after_proven_root_rejection() -> Result<()> {
+        let file = tempfile::NamedTempFile::new()?;
+        let defaults = super::super::tests::defaults();
+        let store = Store::open(file.path(), &[100], &defaults)?;
+        let key = SessionKey::new(100, Some(7));
+        let session = store.ensure_session(key, 100, &defaults)?;
+        let later = {
+            let conn = store.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE sessions SET cwd='/fixture' WHERE id=?1",
+                [session.id],
+            )?;
+            conn.execute(
+                "INSERT OR REPLACE INTO conversation_entry_generations(session_id,generation)
+                 VALUES(?1,'current')",
+                [session.id],
+            )?;
+            conn.execute(
+                "INSERT INTO turns(session_id,from_user_id,prompt,status,started_at,native_thread_id,
+                    execution_harness,execution_generation,execution_native_scope)
+                 VALUES(?1,100,'earlier','completed','2026-12-18','native','claude','current','scope'),
+                       (?1,100,'later','failed','2026-12-18','native','claude','current','scope')",
+                [session.id],
+            )?;
+            let later = conn.last_insert_rowid();
+            conn.execute(
+                "INSERT INTO interaction_sources(id,human_id,channel,event_id,update_id,origin_chat,origin_thread,doc,created_at)
+                 VALUES('source',100,'telegram','event',77,100,7,'{}','2026-12-18')",
+                [],
+            )?;
+            conn.execute(
+                "INSERT INTO interaction_instructions(id,input_id,session_id,sequence,phase,doc,instance_id)
+                 VALUES('root','source',?1,1,'rejected',?2,'fixture')",
+                params![session.id, json!({"local_turn":later,"native_thread":"native"}).to_string()],
+            )?;
+            later
+        };
+        assert!(store.circuit_console_target(key, 100)?.is_none());
+        store.save_bot_state(&format!("execution_root:{later}"), r#""root""#)?;
+        assert_eq!(
+            store.circuit_console_target(key, 100)?.unwrap().native,
+            "native"
+        );
+        {
+            let conn = store.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE turns SET execution_native_scope='other' WHERE id=?1",
+                [later],
+            )?;
+        }
+        assert!(store.circuit_console_target(key, 100)?.is_none());
+        {
+            let conn = store.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE turns SET execution_native_scope='scope' WHERE id=?1",
+                [later],
+            )?;
+            conn.execute(
+                "INSERT INTO incoming_updates(update_id,payload_json,status,instance_id,updated_at)
+                 VALUES(77,'{}','handled','fixture','2026-12-18')",
+                [],
+            )?;
+            conn.execute(
+                "INSERT INTO native_input_receipts(update_id,native_thread,native_turn,observed_at)
+                 VALUES(77,'native','late-receipt','2026-12-18')",
+                [],
+            )?;
+        }
+        assert!(store.circuit_console_target(key, 100)?.is_none());
+        Ok(())
+    }
 
     #[test]
     fn console_health_requires_unchanged_idle_owner_and_incident() -> Result<()> {

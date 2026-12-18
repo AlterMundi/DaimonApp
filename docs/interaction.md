@@ -3633,3 +3633,81 @@ console's shared workspace shows one plain notice in its topic, and a turn
 refused by a provider usage limit shows the reset time once. The Claude console
 records both waits in its bounded local `turn-waits.jsonl` (lease holder and
 duration, quota reset); that file is diagnostics, never a user surface.
+
+## Archiving and restoring sessions (#1561)
+
+Archive hides a session from the default lists while keeping everything. It
+deletes nothing: the session row and its id, turns, the native binding
+(`codex_thread_id` and harness bindings), history and the workspace folder
+stay. Restore makes the session visible again exactly as it was. Archive and
+restore change Gateway state only. They make no Telegram call (no
+`closeForumTopic` or `deleteForumTopic`), so they also work with Telegram
+disabled and in a private chat.
+
+Each call applies to an exact list of sessions that the owner confirmed. There
+is no wildcard and no "all deleted topics". Each item gets its own receipt:
+`archived`, `already_archived`, `restored`, `not_archived` or `refused`. A
+refused receipt carries a `detail`: `unknown_session`, `foreign_chat`,
+`not_owned`, `entry_conversation` (the Interaction general),
+`invalid_thread` or `unsettled_work`. Running, queued or uncertain work
+must be reconciled before archiving. A batch commits in one transaction. The caller's
+`request_id` makes it idempotent: running the same request again returns the
+same receipts (`"replayed": true`) and writes nothing. Reusing a request_id
+for a different selection is an error. A batch has at most 100 items, and a
+75-item receipt stays far below the owner socket's reply bound.
+
+The state is the `session_archive` table (one row per session id). The
+receipts are the append-only `session_archive_receipts` journal. Both survive
+a restart and are carried by continuity (contract item C2).
+
+Default lists omit archived sessions: controller `targets` and capabilities,
+`topics list`, and the observer candidate and inventory views. A
+`session_request` to an archived session is refused with "archived; restore
+first". A human message that arrives in an archived Telegram topic is not
+submitted to a harness. The owner gets a notice to restore the session
+before writing again. The canonical turn writer also refuses archived
+sessions, including an admission racing the archive transaction. The archive
+receipt reports console release separately. For a live managed Claude console,
+Gateway asks its adapter to stop the idle, exact native console and its MCP
+processes, after the archive has blocked new work. A blocked or unconfirmed
+release does not undo the archive and must not be treated as a confirmed stop.
+Repeating the same request returns its retained release receipt without stopping
+the console again. No active managed unit is an inventory observation, not a
+claim that Gateway stopped a process.
+
+### Owner control (local owner socket only)
+
+```
+telecodex --control CONFIG topics archive --chat CHAT --request-id ID --reason TEXT [--] THREAD [THREAD...]
+telecodex --control CONFIG topics restore --chat CHAT --request-id ID [--reason TEXT] [--] THREAD [THREAD...]
+telecodex --control CONFIG topics archived [--chat CHAT]
+```
+
+THREAD is an exact topic thread id (`7` or `t7`; `0` is a chat without
+topics). Without `--`, the trailing thread ids end the reason. The owner may
+select in their private chat and in the Interaction chat. The paired Telegram
+route refuses these controls.
+
+```json
+{"schema":"telecodex.session-archive/v1","request_id":"cleanup-2026-12-14","action":"archive",
+ "chat_id":-1001,"replayed":false,"telegram":"not_called","receipts":[
+ {"chat_id":-1001,"thread_id":7,"session_id":41,"outcome":"archived","at":"2026-12-14T09:00:00Z"},
+ {"chat_id":-1001,"thread_id":9,"session_id":44,"outcome":"refused","detail":"not_owned","at":"2026-12-14T09:00:00Z"}]}
+```
+
+### Session controller operations
+
+`archive` and `restore` take `{"selectors": ["t7", ...] | "selector": "t7",
+"parent_instruction": "<a direct human input of this turn>", "request_id":
+"...", "reason": "..."}`. The reason is required for archive. Without a direct
+human parent instruction, the call is refused. `targets` with
+`{"include_archived": true}` also lists the owner's archived sessions of this
+chat, for restore.
+
+### Telegram deletion evidence
+
+When Telegram answers `TOPIC_ID_INVALID` or "message thread not found" while
+the Gateway renames or probes a topic, or sends status or help into it, the
+Gateway records the topic catalog lifecycle `deleted`. It keeps the session
+row and does not archive it. `topics list` shows `lifecycle: "deleted"` and
+`offer_archive: true`. Archiving that topic is still the owner's exact choice.
