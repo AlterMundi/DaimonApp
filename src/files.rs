@@ -208,6 +208,7 @@ fn attachments_with_limit(
     }
     let mut ids = std::collections::BTreeSet::new();
     let mut result = Vec::new();
+    let mut buffer = Vec::new();
     for reference in files {
         reference.validate()?;
         if !ids.insert(&reference.file_id) {
@@ -236,10 +237,11 @@ fn attachments_with_limit(
             bail!("Original file size changed")
         }
         let mut hash = Sha256::new();
-        let mut buffer = [0u8; 65536];
+        buffer.resize(65536, 0);
         let mut remaining = MAX_BYTES + 1;
         loop {
-            let n = file.read(&mut buffer[..remaining.min(65536) as usize])?;
+            let limit = remaining.min(buffer.len() as u64) as usize;
+            let n = file.read(&mut buffer[..limit])?;
             if n == 0 {
                 break;
             }
