@@ -115,6 +115,14 @@ environment, for example
 (the adapter passes nothing else to it, F16); `--option trace=1` keeps the
 harness's frames in `native-trace.jsonl` for diagnosis.
 
+Codex runs on the ChatGPT login only (#1633): the adapter starts it with
+`-c forced_login_method="chatgpt"` and gives every thread the built-in
+`openai` provider, which no configuration can redefine. So no API key (in its
+home, its environment or a provider's own token) is sent, over WebSocket or
+HTTP; the Codex fixture refuses a thread without both. Before pinning a new
+stock Codex, run `python3 -B tests/core_routes/codex_billing.py /path/to/codex`
+(no model and no network: loopback only).
+
 ## Known limits
 
 - The suite drives behaviour through the fixture directive vocabulary. A

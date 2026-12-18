@@ -72,6 +72,9 @@ class AppServer:
                 self.hook = json.loads(a.split('command=', 1)[1].rsplit(',timeout', 1)[0])
         self.trusted = False
         self.steps = 0
+        # Its home also holds an API key, billed per use: only the ChatGPT
+        # login and the built-in provider keep a thread off it (#1633).
+        self.chatgpt_only = 'forced_login_method="chatgpt"' in argv
 
         def reader():
             for line in sys.stdin:
@@ -146,6 +149,8 @@ class AppServer:
 
     def configure(self, params):
         """The thread's servers; starting or resuming a thread trusts its project."""
+        if not self.chatgpt_only or params.get('modelProvider') != 'openai':
+            return 'this thread could use the API key: a route billed per use'
         config = params.get('config') or {}
         user, project, plugins = self.ambient(params.get('cwd') or self.cwd)
         servers = merge(merge(user, project), config.get('mcp_servers') or {})
