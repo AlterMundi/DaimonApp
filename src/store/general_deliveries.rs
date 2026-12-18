@@ -1267,6 +1267,14 @@ mod tests {
                 .is_err()
         );
         proof["state"] = json!("original_not_observed");
+        proof["composer"] = json!("absent_after_reboot");
+        proof["bootUnix"] = json!(target.finished_unix);
+        assert!(
+            store
+                .reconcile_general_original_unsent(100, key, &unknown.id, &target, &proof)
+                .is_err()
+        );
+        proof["bootUnix"] = json!(target.finished_unix + 1);
         let receipt = store
             .reconcile_general_original_unsent(100, key, &unknown.id, &target, &proof)
             .unwrap();
