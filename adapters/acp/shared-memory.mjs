@@ -1,10 +1,10 @@
-import { isAbsolute } from 'node:path';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { isAbsolute, join } from 'node:path';
 import { readDmkObservation } from '../owner-observation.mjs';
 import { closed, privateBytes, UUID } from '../worker-pipes.mjs';
 
 const POOL = /^[a-z][a-z0-9_-]{0,39}$/;
-export const DMK_SERVER = 'hmk';
-export const DMK_TOOLS = ['dmk_recall', 'hmk_recall'];
 // A cold DMK search takes several seconds; the body check has its own budget.
 export const RECALL_TIMEOUT_MS = 30_000;
 const SAFE_FIELDS = ['action', 'query', 'pool', 'record_uid', 'offset', 'expected_revision'];
@@ -64,49 +64,39 @@ function recallRequest(args) {
   return request;
 }
 
-async function memoryPools(body, selection) {
-  const config = JSON.parse(await privateBytes(selection.bindingFile, 16 * 1024));
+async function memoryBinding(body, selection) {
+  const bytes = await privateBytes(selection.bindingFile, 16 * 1024);
+  const config = JSON.parse(bytes);
   if (config?.schema !== 'hmk.deep-recall.binding/v1'
       || config.being_ref !== body.beingRef || config.body_ref !== selection.bodyRef
       || !Array.isArray(config.pools) || !config.pools.length || config.pools.length > 8
       || !config.pools.every(item => typeof item.name === 'string' && POOL.test(item.name))) {
     throw new Error('Shared memory differs from the selected being or body');
   }
-  return config.pools.map(item => item.name);
-}
-
-/**
- * The body's own DMK stdio server, mounted as Claude consoles mount hmk. It
- * serves recall only; DMK writes go through the dmk CLI and its skill.
- */
-export async function sharedMemoryRegistration(profile) {
-  const selection = profile.sharedMemory;
-  if (!selection) return undefined;
-  await memoryPools(profile.body, selection);
-  return {
-    server: {
-      name: DMK_SERVER,
-      command: '/usr/bin/env',
-      args: ['-i', 'PATH=/usr/bin:/bin', `HOME=${profile.home}`,
-        ...selection.command, '--binding', selection.bindingFile],
-      env: [],
-    },
-    tools: DMK_TOOLS,
-  };
+  return { bytes, pools: config.pools.map(item => item.name) };
 }
 
 export async function sharedMemory(binding, args, signal) {
   const request = recallRequest(args);
   const selection = binding.sharedMemory;
-  const pools = await memoryPools(binding.body, selection);
-  const result = await readDmkObservation(
-    [...selection.command, '--binding', selection.bindingFile], request, signal, RECALL_TIMEOUT_MS,
-  );
-  const { pool } = request;
-  if (result?.being_ref !== binding.body.beingRef || result.body_ref !== selection.bodyRef
-      || !Array.isArray(result.pools) || result.pools.length > pools.length
-      || !result.pools.every(item => pools.includes(item?.pool) && (!pool || pool === item.pool))) {
-    throw new Error('DMK response differs from the selected memory binding');
+  const { bytes, pools } = await memoryBinding(binding.body, selection);
+  // The reader gets a private copy of the bytes checked here, never the
+  // owner's path, which could be replaced after the check.
+  const directory = await mkdtemp(join(tmpdir(), 'dmk-recall-'));
+  try {
+    const snapshot = join(directory, 'binding.json');
+    await writeFile(snapshot, bytes, { mode: 0o600, flag: 'wx' });
+    const result = await readDmkObservation(
+      [...selection.command, '--binding', snapshot], request, signal, RECALL_TIMEOUT_MS,
+    );
+    const { pool } = request;
+    if (result?.being_ref !== binding.body.beingRef || result.body_ref !== selection.bodyRef
+        || !Array.isArray(result.pools) || result.pools.length > pools.length
+        || !result.pools.every(item => pools.includes(item?.pool) && (!pool || pool === item.pool))) {
+      throw new Error('DMK response differs from the selected memory binding');
+    }
+    return result;
+  } finally {
+    await rm(directory, { recursive: true, force: true });
   }
-  return result;
 }

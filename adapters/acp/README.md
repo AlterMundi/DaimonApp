@@ -210,16 +210,14 @@ opens exactly as before.
 ## DMK in an Antigravity topic
 
 When the owner profile selects `sharedMemory` (`command`, `bindingFile`,
-`bodyRef`), the worker checks that the binding names this being and body and
-adds the DMK stdio server itself to the native session as `hmk`, the way
-Claude consoles mount it, and allows its `dmk_recall` and `hmk_recall`. The
-server answers with its own errors and time. It only reads; DMK writes go
-through the `dmk` command and the daimon-memory-kit skill, which an
-`unrestricted` profile reaches. A binding of another body fails the turn
-before agy opens. Qwen and MiniMax keep the `dmk_recall` of the `matrix`
-server: it takes a missing `action` as search (read with a `record_uid`),
-ignores fields it does not know, returns its validation message to the model,
-and gives the search 30 s after the 8 s body check.
+`bodyRef`), agy gets `dmk_recall` from the `matrix` server, as Qwen and
+MiniMax do. Each call checks the body, then gives the search or read its own
+30 s. A missing `action` is a search (a read with a `record_uid`), fields
+the tool does not know are ignored, and a request it cannot run returns its
+reason to the model. The reader gets a private copy of the binding bytes that
+were checked, removed when the call answers, never the owner's path. DMK
+writes go through the `dmk` command and the daimon-memory-kit skill, which
+an `unrestricted` profile reaches.
 
 ## Declined tools in an Antigravity topic
 
