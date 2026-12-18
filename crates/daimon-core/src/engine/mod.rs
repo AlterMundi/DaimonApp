@@ -75,6 +75,9 @@ pub struct CoreConfig {
     pub retry_backoff_max_ms: u64,
     /// How long the owner waits for a consultation.
     pub consultation_deadline_ms: u64,
+    /// A consultation may name a conversation this core does not serve: the
+    /// host asks it through the other engine (#1728). Off by default.
+    pub outside_consult: bool,
     /// Sessions open only with a verified identity binding (F11).
     pub require_binding: bool,
     /// Sessions serve only with a passing conformance record (R4).
@@ -121,6 +124,7 @@ impl Default for CoreConfig {
             retry_backoff_ms: 30_000,
             retry_backoff_max_ms: 60 * 60 * 1000,
             consultation_deadline_ms: 30 * 60 * 1000,
+            outside_consult: false,
             require_binding: false,
             require_conformance: false,
             automatic_limit: 50,

@@ -146,6 +146,10 @@ pub(crate) fn obligation(
     }
 }
 
+/// The native session and turn of a request a conversation of the new engine
+/// asked (#1728): it has none here.
+pub(crate) const NEW_ENGINE: &str = "engine:new";
+
 pub(crate) fn key(k: SessionKey) -> ConversationKey {
     ConversationKey::topic(k.chat_id, k.thread_id)
 }
@@ -207,6 +211,14 @@ impl EngineFlag {
     /// and requests across engines are off.
     pub(crate) fn refuses_cross_engine(&self, k: SessionKey) -> Result<bool> {
         Ok(!self.cross_engine && self.door(k)?.is_none() && self.foreign(k)?)
+    }
+
+    /// Whether a request of `caller` may be handed on now: always for this
+    /// engine's own; for the new engine's (#1728) only behind its journal (a
+    /// Stop not applied yet) and while the ledger holds it open.
+    pub(crate) fn may_hand(&self, caller: SessionKey, obligation: &str) -> Result<bool> {
+        let behalf = |s: &mut FlagStore| s.on_behalf(&key(caller), obligation);
+        Ok(!self.foreign(caller)? || self.with(behalf)?.unwrap_or(true))
     }
 
     /// The door of a conversation another engine owns, when it has one.
@@ -472,6 +484,19 @@ impl EngineFlag {
             return Ok(());
         }
         self.with(|s| s.register_obligation(obligation, now()))?;
+        Ok(())
+    }
+
+    /// The requests conversations of the new engine asked and this engine
+    /// has not taken yet (#1728), and its refusal of one.
+    pub(crate) fn new_engine_requests(&self) -> Result<Vec<daimon_engine_flag::Request>> {
+        Ok(self
+            .with(|s| s.requests(Some("pending"), None))?
+            .unwrap_or_default())
+    }
+
+    pub(crate) fn refuse(&self, r: &daimon_engine_flag::Request, reason: &str) -> Result<()> {
+        self.with(|s| s.settle_request(r, true, reason))?;
         Ok(())
     }
 

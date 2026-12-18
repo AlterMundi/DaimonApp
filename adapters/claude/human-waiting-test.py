@@ -1146,7 +1146,7 @@ class OwedReplies(unittest.TestCase):
     def reply(self, text="Va bien, sigo con el PR."):
         return f"[Gateway reply {self.sid}]\n{text}\n[Gateway end reply {self.sid}]"
 
-    def test_a_thinking_only_answer_is_refused_until_a_visible_marked_reply(self):
+    def test_a_thinking_only_answer_is_refused_once_and_stays_unanswered(self):
         self.owe()
         self.steer()
         self.says({"type": "thinking", "thinking": self.reply()},
@@ -1160,13 +1160,14 @@ class OwedReplies(unittest.TestCase):
         # Unmarked visible text or an unclosed block is not the marked answer.
         self.says({"type": "text", "text": "Sigo trabajando."})
         self.says({"type": "text", "text": f"[Gateway reply {self.sid}]\nVa bien."})
-        self.assertIsNotNone(self.pre())
+        self.assertIsNone(self.pre())
+        self.assertFalse(hook.steer_answered(hook.tail_rows(self.transcript)[0], self.sid, True))
         # A subagent's tools never wait for the main thread's answer.
         self.assertIsNone(self.pre(agent_id="agent-1"))
         self.says({"type": "text", "text": self.reply()})
         self.assertIsNone(self.pre())
         log = [json.loads(line) for line in (self.state / "human-waiting-decisions.jsonl").read_text().splitlines()]
-        self.assertEqual([entry["decision"] for entry in log], ["owed_reply", "owed_reply"])
+        self.assertEqual([entry["decision"] for entry in log], ["owed_reply"])
         self.assertNotIn("reason", log[0])
 
     def test_a_progress_update_before_the_reply_does_not_hide_it(self):
@@ -1177,27 +1178,20 @@ class OwedReplies(unittest.TestCase):
         self.says({"type": "text", "text": "[Gateway update]\nTests pass.\n[Gateway end update]\n\n" + self.reply()})
         self.assertIsNone(self.pre())
 
-    def test_a_refused_message_once_recorded_is_not_retried_unchanged(self):
-        # First refusal: the calling message may not be recorded yet, so the
-        # model may retry unchanged. Once that message is recorded and holds no
-        # answer that counts, the next refusal says so instead of inviting
-        # another identical retry.
+    def test_a_refused_message_with_malformed_text_does_not_block_progress(self):
         self.owe()
         self.steer()
         first = self.pre(tool_use_id="toolu_first")["hookSpecificOutput"]["permissionDecisionReason"]
-        self.assertIn("call the tool again unchanged", first)
+        self.assertIn("can lose text beside a tool call", first)
         self.says({"type": "text", "text": f"[Gateway reply {self.sid}] Va bien."},
                   {"type": "tool_use", "id": "toolu_first", "name": "REPL", "input": {}})
-        second = self.pre(tool_use_id="toolu_second")["hookSpecificOutput"]["permissionDecisionReason"]
-        self.assertNotIn("call the tool again unchanged", second)
-        self.assertIn("do not repeat the call unchanged", second)
+        self.assertIsNone(self.pre(tool_use_id="toolu_second"))
         log = [json.loads(line) for line in (self.state / "human-waiting-decisions.jsonl").read_text().splitlines()]
-        self.assertEqual([(entry["call"], entry["retried"]) for entry in log],
-                         [("toolu_first", False), ("toolu_second", True)])
+        self.assertEqual([entry["call"] for entry in log], ["toolu_first"])
         self.says({"type": "text", "text": self.reply()})
         self.assertIsNone(self.pre(tool_use_id="toolu_third"))
 
-    def test_a_refused_message_without_text_is_asked_for_visible_text(self):
+    def test_missing_text_beside_a_refused_tool_leaves_the_reply_owed(self):
         # The model called the tool without writing anything (its answer, if
         # any, was thinking). Claude Code 2.1.346 records each block of a
         # message as its own row and keeps text written beside tool calls.
@@ -1208,12 +1202,8 @@ class OwedReplies(unittest.TestCase):
                       {"type": "tool_use", "id": "toolu_first", "name": "REPL", "input": {}}):
             self.append({"type": "assistant", "isSidechain": False,
                          "message": {"id": "msg_silent", "stop_reason": "tool_use", "content": [block]}})
-        refused = self.pre(tool_use_id="toolu_second")["hookSpecificOutput"]["permissionDecisionReason"]
-        self.assertIn("No visible text of your refused message was recorded", refused)
-        self.assertNotIn("in the same message as the tool call", refused)  # It can be lost again (#1662).
-        self.assertIn("in a message with no tool call, and end the turn there", refused)
-        self.assertNotIn("drops", refused)
-        self.assertIn("Stop is never held", refused)
+        self.assertIsNone(self.pre(tool_use_id="toolu_second"))
+        self.assertFalse(hook.steer_answered(hook.tail_rows(self.transcript)[0], self.sid, True))
         # The answer in a message without tool calls is recorded and counts.
         self.says({"type": "text", "text": self.reply()}, reason="end_turn")
         self.assertIsNone(self.pre(tool_use_id="toolu_after"))
@@ -1235,15 +1225,15 @@ class OwedReplies(unittest.TestCase):
             "validUntil": int(time.time() + 600)}))
         self.append({"type": "attachment", "attachment": {"type": "queued_command",
                      "prompt": f"[Gateway original {later}]\n¿Y lo otro?"}})
-        self.assertIsNotNone(self.pre(tool_use_id="toolu_b"))
-        # A tool-only message never answers A: it stays held after B is answered.
+        refused = self.pre(tool_use_id="toolu_b")
+        self.assertIn(later, refused["hookSpecificOutput"]["permissionDecisionReason"])
         self.says({"type": "text", "text": f"[Gateway reply {later}]\nVa.\n[Gateway end reply {later}]"})
-        refused = self.pre(tool_use_id="toolu_c")
-        self.assertIn(self.sid, refused["hookSpecificOutput"]["permissionDecisionReason"])
+        self.assertIsNone(self.pre(tool_use_id="toolu_c"))
+        self.assertFalse(hook.steer_answered(hook.tail_rows(self.transcript)[0], self.sid, True))
         self.says({"type": "text", "text": self.reply()}, reason="end_turn")
         self.assertIsNone(self.pre(tool_use_id="toolu_d"))
 
-    def test_a_refused_message_with_recorded_unmarked_text_still_refuses(self):
+    def test_a_refused_message_with_unmarked_text_does_not_settle_the_reply(self):
         self.owe()
         self.steer()
         self.pre(tool_use_id="toolu_third")
@@ -1251,7 +1241,8 @@ class OwedReplies(unittest.TestCase):
                       {"type": "tool_use", "id": "toolu_third", "name": "REPL", "input": {}}):
             self.append({"type": "assistant", "isSidechain": False,
                          "message": {"id": "msg_kept", "stop_reason": "tool_use", "content": [block]}})
-        self.assertIsNotNone(self.pre(tool_use_id="toolu_fourth"))
+        self.assertIsNone(self.pre(tool_use_id="toolu_fourth"))
+        self.assertFalse(hook.steer_answered(hook.tail_rows(self.transcript)[0], self.sid, True))
 
     def test_the_human_is_named_from_gateway_s_marker(self):
         marker(self.mark, count=0, human="Nicolás")
@@ -1344,7 +1335,7 @@ class OwedReplies(unittest.TestCase):
 class FirstWords(unittest.TestCase):
     """After a paired human's message nothing works in silence (#1687): a turn
     the human opened owes visible text before its first main-thread tool, with
-    at most two refusals."""
+    at most one refusal."""
 
     append, says = OwedReplies.append, OwedReplies.says
 
@@ -1374,21 +1365,20 @@ class FirstWords(unittest.TestCase):
         self.says({"type": "thinking", "thinking": "Voy a revisar."})
         reason = self.tool()
         self.assertIn("what you understood and what you will do", reason)
-        self.assertIn("in the same message as the tool call works", reason)
+        self.assertIn("can lose text beside a tool call", reason)
         self.assertNotIn("call the tool again unchanged", reason)
         self.assertIsNone(self.tool("Entendí: el login falla. Lo reviso."))
         self.assertIsNone(self.tool())
 
-    def test_two_refusals_then_the_tools_run(self):
-        self.assertIsNotNone(self.tool())
+    def test_one_refusal_then_the_tools_run(self):
         self.assertIsNotNone(self.tool())
         self.assertIsNone(self.tool())
         self.assertIsNone(self.tool())
 
-    def test_parallel_calls_of_one_message_are_one_refusal(self):
-        for message in ("msg_a", "msg_a", "msg_a", "msg_b", "msg_b"):
-            self.assertIsNotNone(self.tool(message=message), message)
-        self.assertIsNone(self.tool(message="msg_c"))
+    def test_repeated_calls_of_one_message_cannot_keep_the_opening_held(self):
+        self.assertIsNotNone(self.tool(message="same_message"))
+        self.assertIsNone(self.tool(message="same_message"))
+        self.assertIsNone(self.tool(message="next_message"))
 
     def test_text_recorded_after_the_hook_started_is_waited_for(self):
         late = threading.Timer(0.2, self.says, [{"type": "text", "text": "Entendí. Lo reviso."}])
@@ -1400,7 +1390,6 @@ class FirstWords(unittest.TestCase):
         with mock.patch.object(hook.opening_decision, "__defaults__", (None, 0.1, 0.1)):
             reason = self.tool(recorded=False)
             self.assertIn("call the tool again unchanged", reason)
-            self.assertIsNotNone(self.tool(recorded=False))
             self.assertIsNone(self.tool(recorded=False))
 
     def test_an_original_recorded_after_the_hook_started_still_owes(self):
@@ -1420,7 +1409,6 @@ class FirstWords(unittest.TestCase):
         self.transcript.write_text("")
         with mock.patch.object(hook.opening_decision, "__defaults__", (None, 0.1, 0.1)):
             self.assertIn("what you understood", self.tool(recorded=False))
-            self.assertIsNotNone(self.tool(recorded=False))
             self.assertIsNone(self.tool(recorded=False))
 
     def test_the_first_tool_waits_until_gateway_holds_the_words(self):
@@ -1435,24 +1423,22 @@ class FirstWords(unittest.TestCase):
         self.assertIsNone(self.tool())
         self.assertFalse(hook.opening_unheard(self.state, self.turn).exists())
 
-    def test_a_stalled_sender_holds_the_first_tool_twice_and_no_longer(self):
+    def test_a_stalled_sender_holds_the_first_tool_once_and_no_longer(self):
         self.opening()
         began = time.monotonic()
         with mock.patch.object(hook.opening_decision, "__defaults__", (None, 0.1, 0.2)):
-            for _ in range(2):
-                reason = self.tool("Entendí. Lo reviso.")
-                self.assertIn("have not reached the human yet", reason)
-                self.assertIn("Do not write them again", reason)
-                self.assertFalse(hook.opening_unheard(self.state, self.turn).exists())
+            reason = self.tool("Entendí. Lo reviso.")
+            self.assertIn("have not reached the human yet", reason)
+            self.assertIn("Do not write them again", reason)
+            self.assertFalse(hook.opening_unheard(self.state, self.turn).exists())
             self.assertIsNone(self.tool("Entendí. Lo reviso."))
             # The forwarder now tells the human once, as the system.
             self.assertTrue(hook.opening_unheard(self.state, self.turn).exists())
         self.assertLess(time.monotonic() - began, 2)
-        self.assertLessEqual(hook.FIRST_WORDS_REFUSALS * hook.FIRST_WORDS_RECEIPT_WAIT, 10)
+        self.assertLessEqual(hook.FIRST_WORDS_RECEIPT_WAIT, 5)
 
     def test_a_silent_model_leaves_the_mark_of_the_system_notice(self):
         self.opening()
-        self.assertIsNotNone(self.tool())
         self.assertIsNotNone(self.tool())
         self.assertIsNone(self.tool())
         self.assertTrue(hook.opening_unheard(self.state, self.turn).exists())
@@ -1461,10 +1447,9 @@ class FirstWords(unittest.TestCase):
         # The forwarder read that text: another session's input came before it.
         self.says({"type": "text", "text": "For the session."})
         self.opening(root=True, audience="withheld", offset=self.transcript.stat().st_size)
-        for _ in range(2):
-            reason = self.tool()
-            self.assertIn("[Gateway update] … [Gateway end update] block", reason)
-            self.assertFalse(hook.opening_unheard(self.state, self.turn).exists())
+        reason = self.tool()
+        self.assertIn("[Gateway update] … [Gateway end update] block", reason)
+        self.assertFalse(hook.opening_unheard(self.state, self.turn).exists())
         self.assertIsNone(self.tool())
         self.assertTrue(hook.opening_unheard(self.state, self.turn).exists())
 

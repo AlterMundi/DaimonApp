@@ -51,7 +51,7 @@ class Agy(Agent):
         super().__init__(state, argv)
         self.argv, self.append = argv, '--no-append' not in argv
         self.config, self.early = {}, []
-        self.stop = threading.Event()
+        self.stop, self.next = threading.Event(), threading.Event()
         self.awake = False
 
     def asks_early(self, method):
@@ -154,9 +154,11 @@ class Agy(Agent):
         self.native.save()
 
     def prompted(self, params, d):
+        self.next.set()
         if d.get('background'):
             self.stop.clear()
-            threading.Thread(target=self.wake, args=(d,), daemon=True).start()
+            self.next = threading.Event()
+            threading.Thread(target=self.wake, args=(d, self.next), daemon=True).start()
 
     def get(self, timeout):
         ev = super().get(timeout)
@@ -164,10 +166,14 @@ class Agy(Agent):
             self.stop.set()
         return ev
 
-    def wake(self, d):
+    def wake(self, d, answered):
         """The background work is done: a turn of the agent's own, a message,
         a tool for `wake_slow` and the report, in two pieces."""
-        if self.stop.wait(float(d['background']) / 1000.0):
+        if d['background'] == 'next':
+            while not answered.wait(0.02):
+                if self.stop.is_set():
+                    return
+        elif self.stop.wait(float(d['background']) / 1000.0):
             return
         self.awake = True
 

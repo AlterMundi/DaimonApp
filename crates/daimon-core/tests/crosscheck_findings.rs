@@ -710,7 +710,7 @@ fn answered_across_engines(
     });
     let t = a.t();
     a.core
-        .receive_consultation_return(t, &cid, text, answer)
+        .receive_consultation_return(t, &cid, text, answer, None)
         .unwrap()
         .expect("Alpha receives the return");
     a.drain();

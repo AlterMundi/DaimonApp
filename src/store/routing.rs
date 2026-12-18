@@ -1182,12 +1182,24 @@ impl Store {
         Ok(self.conn.lock().expect("store mutex poisoned").execute("UPDATE interaction_clarifications SET phase=?3 WHERE id=?1 AND human_id=?2 AND phase='awaiting_target'",params![id,human,if resolved{"resolved"}else{"cancelled"}])?==1)
     }
 
-    /// Definite native rejection permits a continuation of the same retained
-    /// instruction. It never authorizes another destination or uncertain replay.
-    pub fn interaction_requeue_rejected(&self, id: &str, human: i64) -> Result<bool> {
+    /// A steer the native side refused goes back to the queue as the same
+    /// retained instruction: a retryable refusal, not a rejection, so nothing
+    /// is published and nothing waiting on it settles. It never authorizes
+    /// another destination or uncertain replay.
+    pub fn interaction_requeue_steer(&self, id: &str, human: i64, local_turn: i64) -> Result<bool> {
         let mut conn = self.conn.lock().expect("store mutex poisoned");
         let tx = conn.transaction()?;
-        let raw:Option<String>=tx.query_row("SELECT i.doc FROM interaction_instructions i JOIN interaction_sources s ON s.id=i.input_id WHERE i.id=?1 AND s.human_id=?2 AND i.phase='rejected'",params![id,human],|r|r.get(0)).optional()?;
+        let raw: Option<String> = tx
+            .query_row(
+                "SELECT i.doc FROM interaction_instructions i
+                 JOIN interaction_sources s ON s.id=i.input_id AND s.human_id=?2
+                 JOIN turns t ON t.id=?3 AND t.session_id=i.session_id AND t.from_user_id=?2
+                 WHERE i.id=?1 AND i.phase IN ('steering','uncertain')
+                   AND json_extract(i.doc,'$.local_turn')=?3",
+                params![id, human, local_turn],
+                |r| r.get(0),
+            )
+            .optional()?;
         let Some(raw) = raw else {
             return Ok(false);
         };

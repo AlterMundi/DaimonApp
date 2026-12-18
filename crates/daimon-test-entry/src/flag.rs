@@ -348,7 +348,7 @@ pub(crate) fn apply_return(
         let cid = ConsultationId::new(cid);
         let answer = body["answer"].as_str().map(str::to_string);
         return call(handle, move |core, now| {
-            core.receive_consultation_return(now, &cid, text, answer)
+            core.receive_consultation_return(now, &cid, text, answer, None)
         })
         .unwrap_or_else(|| Err(CoreError::Rejected("host gone".into())))
         .map(|r| r.map(|o| o.0));

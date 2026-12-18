@@ -7689,8 +7689,7 @@ mod tests {
         )?);
         let later = admit(42)?;
         store.interaction_transport(&later.id, 100, local, Phase::Steering, None)?;
-        store.interaction_transport(&later.id, 100, local, Phase::Rejected, None)?;
-        assert!(store.interaction_requeue_rejected(&later.id, 100)?);
+        assert!(store.interaction_requeue_steer(&later.id, 100, local)?);
         store.interaction_unfinished(&later.id, 100)?;
         assert!(!store.interaction_recover_telegram_owner(&later.id, 100)?);
         let live_recovery = admit(49)?;
