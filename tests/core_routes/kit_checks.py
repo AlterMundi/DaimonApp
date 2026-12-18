@@ -188,7 +188,9 @@ K67 A package goes to the turn whose tool gave its job, and to no other, whateve
     told once with its place, also after a worker died.
 K69 A model family is the model of the registry at each start of a turn, also in
     a session that is open; one that the registry does not have is refused, and
-    nothing is submitted (#1613).
+    nothing is submitted (#1613). With Antigravity the effort a name carries
+    (`gemini-4-neon-low`) holds too, in the agent already running, and one it
+    does not offer submits nothing (#1758 review).
 K70 If the power goes once the harness has a prompt or a steer, the journal that
     the disk still has says that it may have been given.
 K77 A worker dies after its journal says that the prompt may have been given,
@@ -3473,6 +3475,41 @@ def k69():
             w.close()
             subprocess.run(['pkill', '-f', str(root)], check=False)
             shutil.rmtree(root, ignore_errors=True)
+    # Antigravity, one adapter open: the model and its effort as `agy models`
+    # names them hold before each prompt; one agy does not offer runs nothing.
+    root = pathlib.Path(tempfile.mkdtemp(prefix='kit-k69-'))
+    state, ws, host = root / 'state', root / 'ws', root / 'registry.toml'
+    ws.mkdir()
+    options = ['--option', 'model=google:kit', '--option', f'model-registry={host}']
+    w = Worker('acp-antigravity', str(state), 'h', options)
+    try:
+        def prompts():
+            return json.loads(next(state.glob('native-*.json')).read_text())['prompts']
+
+        registry(host, google_kit='gemini-4-neon-high')
+        w.send(open_req(str(ws)))
+        assert w.wait('opened', 30), 'antigravity: not opened'
+        for tid, model, want in (('t1', 'gemini-4-neon-high', ('gemini-4-neon', 'high')),
+                                 ('t2', 'gemini-4-neon-low', ('gemini-4-neon', 'low')),
+                                 ('t3', 'gemini-4-neon-xhigh', None),
+                                 ('t4', 'gemini-4-carbon-low', ('gemini-4-carbon', 'low'))):
+            registry(host, google_kit=model)
+            for r in turn(tid, 'Hello'):
+                w.send(r)
+            got = w.wait('outcome', 30)
+            assert got and got['turn'] == tid, f'{tid}: {got}'
+            if want is None:
+                assert got['result']['result'] == 'refused_before_work', f'{tid}: {got}'
+                assert len(prompts()) == 2, f'{tid}: it was submitted'
+                continue
+            assert got['result']['result'] == 'completed', f'{tid}: {got}'
+            config = prompts()[-1]['config']
+            assert (config['model'], config['thought_level']) == want, f'{tid}: {config}'
+        assert len(prompts()) == 3, prompts()
+    finally:
+        w.close()
+        subprocess.run(['pkill', '-f', str(root)], check=False)
+        shutil.rmtree(root, ignore_errors=True)
 
 
 def k80():

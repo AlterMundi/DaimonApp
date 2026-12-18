@@ -746,10 +746,10 @@ impl Backend for Acp {
     fn revive(&mut self, kit: &mut Kit) -> Result<(), String> {
         self.choose_account(kit)?;
         if self.proc.as_mut().is_some_and(Proc::alive) {
-            let other = antigravity::chosen(&kit.args)?
-                .0
-                .is_some_and(|m| m != self.model);
-            return if self.antigravity && other {
+            // The model and the effort as chosen now (the registry may have
+            // changed either) hold before each prompt, or nothing is sent:
+            // `configure` changes only what differs.
+            return if self.antigravity {
                 self.configure(kit)
             } else {
                 Ok(())
