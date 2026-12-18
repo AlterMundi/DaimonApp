@@ -97,8 +97,8 @@ check automatically for the configured owner's topics (default off). It
 observes at most one open circuit per minute, with at least five minutes
 between checks of the same incident, and records changes in the diagnostic
 journal. A blocker is also shown in the topic once per cause and incident,
-including across restarts. This is separate from the existing half-open input probes. Neither
-inspection nor reopening retries an uncertain original.
+including across restarts. This is separate from the existing half-open input
+probes. Neither inspection nor reopening retries an uncertain original.
 
 The same supervisor can run an owner-selected resident Claude budget. Set
 `console_budget = { max_live = 8, min_available_mib = 2048 }` under
@@ -112,6 +112,13 @@ worker checks again under its writer lease and confirms its unit exited.
 Parking leaves the selected native thread, workspace, account, and ledger
 unchanged; the existing foreground path resumes the same native thread
 when the next original arrives. It is not an admission limit or a Stop.
+
+When a newly settled failure has no typed cause, retain the missing
+evidence instead of a generic unclassified reason: the preparation receipt,
+the native failure receipt, or the resident worker's terminal outcome.
+These are diagnostic gaps, not causes. An observed worker reason still
+takes precedence. Historical reasons are not rewritten, and a nearby
+memory incident does not identify which process failed.
 
 ## Telling the daimon
 

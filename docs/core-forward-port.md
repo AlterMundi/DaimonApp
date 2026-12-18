@@ -118,6 +118,8 @@ issue). Rows from #1560 on are added by each change's own PR (gate).
 | `696f3150` | #1754 | Legacy resident Claude consoles can be inspected without inference before reopening a circuit and parked under an opt-in per-owner budget | n/a | The new core's Claude contract uses the Agent SDK, not the legacy tmux editor or console MCP process tree. This control observes and stops only those legacy managed console units. | |
 | `4e3e4938` | #1643 | Archived conversations reject new originals visibly and protect still-retained originals unless an exact late-context acceptance settles them | issue | Qualify archive-aware admission and retained-input reconciliation as part of the core archive operation. The managed Claude console release step is specific to the old engine. | #1642 |
 
+| `1bd4367b` | #1752 | The legacy failure guard stores which receipt is missing when a failed turn has no typed cause; a specific worker reason remains authoritative | n/a | The fallback concerns missing evidence in the legacy resident writer and its turn-failure incident ledger. The new core records submission, native events and terminal outcomes directly; it does not read this ledger. | |
+
 Not listed (the rewrite's own crates, scripts and docs only): #1533 (M2),
 #1536 (M3), #1537 (M5 test move), #1545 (M5 re-run). Also not listed: #1553
 (`deploy/` only: the release tool repoints idle consoles' adapter links; no
