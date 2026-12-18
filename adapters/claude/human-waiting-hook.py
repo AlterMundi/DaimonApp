@@ -14,10 +14,9 @@ and every tool of the main thread after 60 s (the next tool boundary) unless
 the running Gateway turn is itself driven by the human; subagents keep
 working. Originals already pasted into the turn (steering) do not count as
 waiting; a human one owes a visible answer instead: while the console
-worker's steers-owed.json lists it, the main thread's tools are refused until
-the transcript shows that answer (see owed_decision). A turn opened by a
-paired human original owes its first words too: its tools are refused, at most
-twice, until the human has words from it (see opening_decision).
+worker's steers-owed.json lists it, the hook asks for the answer once if the
+transcript has none. A paired human's opening also gets at most one refusal
+before tools continue and Gateway can show a status (see opening_decision).
 
 The Stop side (`stop_decision`) runs inside the console's one Stop hook,
 console-hook.py: it never blocks, and ends a native /goal continuation with
@@ -249,11 +248,6 @@ def logged_refusals(state_dir, decision, original):
     return found
 
 
-def refused_calls(state_dir, sid):
-    return {entry["call"] for entry in logged_refusals(state_dir, "owed_reply", sid)
-            if isinstance(entry.get("call"), str) and entry["call"]}
-
-
 def message_of_call(rows, calls):
     """The ids of the recorded main-thread messages that hold one of `calls`
     (None for a message recorded without an id)."""
@@ -263,26 +257,7 @@ def message_of_call(rows, calls):
                     for part in ((row.get("message") or {}).get("content") or []))}
 
 
-def refused_call_recorded(state_dir, sid, rows):
-    """Whether a tool call this hook already refused for `sid` is now in the
-    transcript: the message that held it, and any answer it carried, has been
-    read and did not count, so calling the tool again unchanged cannot help."""
-    calls = refused_calls(state_dir, sid)
-    return bool(calls) and bool(message_of_call(rows, calls))
-
-
-def refused_message_without_text(state_dir, sid, rows):
-    """Whether every recorded message that held a call refused for `sid` has no
-    visible text at all: the model called the tool without writing anything the
-    human can see (an answer in its thinking is not visible)."""
-    messages = message_of_call(rows, refused_calls(state_dir, sid))
-    if not messages or None in messages:
-        return False
-    return not any(visible_text(row) for _, row in rows
-                   if (row.get("message") or {}).get("id") in messages)
-
-
-def owed_reason(sid, live, human, retried=False, silent=False):
+def owed_reason(sid, live, human):
     who = human or "the human"
     if live:
         how = (f"answer {who} in visible text first, using [Gateway reply {sid}] … [Gateway end reply {sid}] "
@@ -291,26 +266,14 @@ def owed_reason(sid, live, human, retried=False, silent=False):
         how = f"answer {who} in visible text first"
     reason = (f"{GUARD_PREFIX} {who[0].upper() + who[1:]} wrote [Gateway original {sid}] while you worked and "
               f"has no visible answer yet: {how}, then call the tool again. Thinking is not visible.")
-    if silent:
-        # Claude Code 2.1.346 sometimes loses the text of a message that also
-        # calls a tool (#1662), so the same form could be refused for ever.
-        return (reason + " No visible text of your refused message was recorded; this harness can lose text written "
-                "beside a tool call. Write the answer in a message with no tool call, and end the turn there: "
-                "Stop is never held, and an active goal continues the work.")
-    if retried:
-        # The refused message is recorded now and held no answer that counts:
-        # repeating the same call would only be refused again.
-        return (reason + " Your earlier refused call's message has been read and does not hold that answer "
-                "in this form, so do not repeat the call unchanged: write the answer now.")
-    return (reason + " If this same message already holds that answer, call the tool again unchanged: it is "
-            "recorded once this call returns.")
+    return (reason + " The console can lose text beside a tool call. If it did, include your answer in the "
+            "visible final reply. This reminder does not confirm delivery or hold the next tool.")
 
 
 def owed_decision(event, state, now=None, wait=OWED_FLUSH_WAIT):
-    """Refuse a main-thread tool while a human steer of the running turn has no
-    visible answer. Only PreToolUse: a Stop is never held, and nothing here
-    depends on the answer being published (the transcript decides)."""
-    owed = owed_steers(state["dir"], now)
+    """Prompt once per steered original, without treating release as an answer."""
+    owed = [(sid, live) for sid, live in owed_steers(state["dir"], now)
+           if not logged_refusals(state["dir"], "owed_reply", sid)]
     if not owed:
         return None
     transcript = event.get("transcript_path")
@@ -329,15 +292,11 @@ def owed_decision(event, state, now=None, wait=OWED_FLUSH_WAIT):
             break
         time.sleep(0.05)
     sid, live = unanswered[0]
-    silent = refused_message_without_text(state["dir"], sid, rows)
-    retried = refused_call_recorded(state["dir"], sid, rows)
     return {"decision": "owed_reply", "tool": event.get("tool_name") or "", "steer": sid,
-            "owed": len(unanswered), "call": call if isinstance(call, str) else "", "retried": retried,
-            "no_text": silent,
-            "reason": owed_reason(sid, live, human_name(state["marker"]), retried, silent)}
+            "owed": len(unanswered), "call": call if isinstance(call, str) else "",
+            "reason": owed_reason(sid, live, human_name(state["marker"]))}
 
 
-FIRST_WORDS_REFUSALS = 2
 # Claude Code 2.1.346 records a message's text and tool call up to about 0.1 s
 # after PreToolUse starts. The wait ends as soon as the call itself is recorded
 # (its text is recorded before it), so only an unrecorded call costs all of it.
@@ -393,15 +352,14 @@ def opening_decision(event, state, now=None, wait=FIRST_WORDS_WAIT, receipt_wait
     (console-forwarder.py first_words_step) or, where they are not posted on
     their own, the transcript holds them. Text kept in the console because its
     audience is undecided is no answer. An original the transcript does not
-    show yet is still owed. At most FIRST_WORDS_REFUSALS refusals (parallel
-    calls of one message count once); then tools run and the forwarder tells
+    show yet is still owed. After one refusal, tools run regardless of whether
+    Claude preserved the calling message's text, and the forwarder tells
     the human once that nothing was said yet."""
     turn = (owed_record(state["dir"], now) or {}).get("opening")
     if not isinstance(turn, str) or not turn:
         return None
     call = event.get("tool_use_id") if isinstance(event.get("tool_use_id"), str) else ""
-    refused = {entry.get("message") or entry.get("call") for entry in logged_refusals(state["dir"], "first_words", turn)}
-    spent = len(refused) >= FIRST_WORDS_REFUSALS
+    spent = bool(logged_refusals(state["dir"], "first_words", turn))
     began = time.monotonic()
     while True:
         record = opening_record(state["dir"], turn)
@@ -415,7 +373,7 @@ def opening_decision(event, state, now=None, wait=FIRST_WORDS_WAIT, receipt_wait
         if (message and not written) or time.monotonic() - began >= limit:
             break
         time.sleep(0.05)
-    if spent and message not in refused:
+    if spent:
         if record is not None:
             try:
                 opening_unheard(state["dir"], turn).touch(mode=0o600)
@@ -433,7 +391,7 @@ def opening_decision(event, state, now=None, wait=FIRST_WORDS_WAIT, receipt_wait
              "words, so your other text stays in the console)")
     reason = (f"{GUARD_PREFIX} {who[0].upper() + who[1:]} has seen nothing from you since the message that opened "
               f"this turn. First write in {where}, in {who}'s language, what you understood and what you will "
-              "do, then call the tool again; writing it in the same message as the tool call works. "
+              "do, then call the tool again. The console can lose text beside a tool call. "
               "Thinking is not visible.")
     if not message:
         reason += " If this same message already holds that text, call the tool again unchanged."
