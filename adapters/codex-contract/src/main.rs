@@ -323,8 +323,11 @@ impl Codex {
             (s.name, config)
         }));
         config["mcp_servers"] = json!(servers);
+        // The built-in provider, which no configuration can redefine: with the
+        // ChatGPT login alone (`start`), no route billed per use is left.
         let mut p = json!({
             "cwd": cwd,
+            "modelProvider": "openai",
             "approvalPolicy": kit.args.option("approval-policy").unwrap_or("never"),
             "sandbox": kit.args.option("sandbox").unwrap_or("workspace-write"),
             "config": config,
@@ -342,14 +345,16 @@ impl Codex {
     }
 
     fn start(&mut self, kit: &mut Kit, cwd: &Path) -> Result<(), String> {
+        // Only the ChatGPT login: Codex never loads an API key, from its
+        // home or its environment, on any transport (#1633).
+        let mut extra: Vec<String> = vec!["-c".into(), "forced_login_method=\"chatgpt\"".into()];
         // Words before work (#1687): our hook is asked before each tool.
-        let hook = self.open_req.as_ref().map(|o| json!(o.hook).to_string());
-        let extra: Vec<String> = hook.map_or_else(Vec::new, |h| {
+        if let Some(h) = self.open_req.as_ref().map(|o| json!(o.hook).to_string()) {
             let set = format!(
                 "hooks.PreToolUse=[{{hooks=[{{type=\"command\",command={h},timeout=3600}}]}}]"
             );
-            vec!["-c".into(), set]
-        });
+            extra.extend(["-c".into(), set]);
+        }
         let mut p = kit.spawn(&extra, cwd)?;
         kit.rpc(&mut p, "initialize", &json!({ "clientInfo": { "name": "daimon-core", "version": env!("CARGO_PKG_VERSION") }, "capabilities": { "experimentalApi": true } }), START)
             .map_err(|e| format!("initialize: {e}"))?;
