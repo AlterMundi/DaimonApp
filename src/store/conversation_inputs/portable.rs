@@ -18,6 +18,72 @@ pub(crate) struct Selection {
 /// session of the refused attempt).
 pub(crate) type DueGeneralQuota = (String, String, i64, Option<String>);
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct OriginalObservationTarget {
+    pub session: i64,
+    pub local: i64,
+    pub native: String,
+    pub scope: String,
+    pub workspace: String,
+    pub text: String,
+    pub finished_unix: i64,
+}
+
+fn unconfirmed_original_target(
+    conn: &rusqlite::Connection,
+    owner: i64,
+    entry: crate::models::SessionKey,
+    input: &str,
+) -> Result<OriginalObservationTarget> {
+    conn.query_row(
+        "SELECT s.id,t.id,t.native_thread_id,t.execution_native_scope,s.cwd,
+                json_extract(c.doc,'$.text'),unixepoch(t.completed_at)
+         FROM conversation_inputs c
+         JOIN sessions s ON s.id=c.session_id
+         JOIN users u ON u.tg_user_id=c.human_id AND u.allowed=1
+         JOIN turns t ON t.id=c.local_turn AND t.session_id=s.id
+         JOIN conversation_entry_generations g ON g.session_id=s.id AND g.generation=t.execution_generation
+         JOIN general_telegram_originals o ON o.input_id=c.id
+         JOIN incoming_updates i ON i.update_id=o.update_id AND json_valid(i.payload_json)
+         WHERE c.id=?1 AND c.human_id=?2 AND s.creator_user_id=?2 AND t.from_user_id=?2
+           AND s.chat_id=?3 AND s.thread_id=?4 AND s.busy=0
+           AND c.phase='claude_unconfirmed' AND c.retired=0
+           AND json_extract(c.doc,'$.portable.harness')='claude'
+           AND json_extract(c.doc,'$.native_input_accepted') IS NOT 1
+           AND json_type(c.doc,'$.voice') IS NULL AND json_type(c.doc,'$.files') IS NULL
+           AND t.status='failed' AND t.execution_harness='claude' AND t.native_thread_id IS NOT NULL
+           AND t.execution_native_scope IS NOT NULL
+           AND json_extract(i.payload_json,'$.message.from.id')=?2
+           AND json_extract(i.payload_json,'$.message.chat.id')=?3
+           AND json_extract(i.payload_json,'$.message.message_thread_id')=?4
+           AND NOT EXISTS(SELECT 1 FROM native_input_receipts r WHERE r.update_id=o.update_id)
+           AND NOT EXISTS(SELECT 1 FROM telegram_acceptance_reactions r
+             WHERE r.chat_id=?3 AND r.message_id=json_extract(i.payload_json,'$.message.message_id'))
+           AND NOT EXISTS(SELECT 1 FROM turns live WHERE live.session_id=s.id AND live.status IN ('running','queued'))
+           AND NOT EXISTS(SELECT 1 FROM bot_state WHERE key='claude_console_unreleased:'||t.id)
+           AND EXISTS(SELECT 1 FROM turns prior WHERE prior.session_id=s.id AND prior.id<t.id
+             AND prior.status='completed' AND prior.execution_harness='claude'
+             AND prior.execution_generation=t.execution_generation AND prior.native_thread_id=t.native_thread_id
+             AND prior.execution_native_scope=t.execution_native_scope AND prior.execution_body=t.execution_body)
+           AND NOT EXISTS(SELECT 1 FROM turns later WHERE later.session_id=s.id AND later.id>t.id
+             AND later.execution_generation=t.execution_generation AND later.native_thread_id IS NOT NULL)",
+        params![input, owner, entry.chat_id, entry.thread_id],
+        |row| {
+            Ok(OriginalObservationTarget {
+                session: row.get(0)?,
+                local: row.get(1)?,
+                native: row.get(2)?,
+                scope: row.get(3)?,
+                workspace: row.get(4)?,
+                text: row.get(5)?,
+                finished_unix: row.get(6)?,
+            })
+        },
+    )
+    .optional()?
+    .context("No exact unconfirmed text original in this idle owned Claude general")
+}
+
 struct PreviousExecution {
     input_row: i64,
     status: String,
@@ -366,6 +432,80 @@ fn signed_predecessor(
 }
 
 impl Store {
+    pub(crate) fn general_unconfirmed_original(
+        &self,
+        owner: i64,
+        entry: crate::models::SessionKey,
+        input: &str,
+    ) -> Result<OriginalObservationTarget> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        unconfirmed_original_target(&conn, owner, entry, input)
+    }
+
+    pub(crate) fn reconcile_general_original_unsent(
+        &self,
+        owner: i64,
+        entry: crate::models::SessionKey,
+        input: &str,
+        expected: &OriginalObservationTarget,
+        proof: &Value,
+    ) -> Result<Value> {
+        use sha2::{Digest, Sha256};
+
+        let digest = format!("{:x}", Sha256::digest(expected.text.as_bytes()));
+        anyhow::ensure!(
+            proof["state"] == "original_not_observed"
+                && proof["action"] == "observe_original"
+                && (proof["composer"] == "empty"
+                    || (proof["composer"] == "absent_after_reboot"
+                        && proof["bootUnix"]
+                            .as_i64()
+                            .is_some_and(|boot| boot > expected.finished_unix)))
+                && proof["inputId"] == input
+                && proof["sessionId"] == expected.native
+                && proof["originalSha256"] == digest
+                && proof["transcriptSha256"]
+                    .as_str()
+                    .is_some_and(valid_claude_scope)
+                && proof["transcriptBytes"]
+                    .as_u64()
+                    .is_some_and(|size| (1..=16 * 1024 * 1024).contains(&size))
+                && proof["nativeRows"].as_u64().is_some_and(|count| count > 0),
+            "The console did not prove that this original was absent from an idle session"
+        );
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        anyhow::ensure!(
+            unconfirmed_original_target(&tx, owner, entry, input)? == *expected,
+            "Original or native boundary changed during inspection"
+        );
+        let receipt = json!({
+            "input": input, "local_turn": expected.local, "native_session": expected.native,
+            "state": "known_unsent", "replayed": false, "observed_at": now_string(),
+            "original_sha256": digest, "transcript_sha256": proof["transcriptSha256"],
+            "transcript_bytes": proof["transcriptBytes"], "native_rows": proof["nativeRows"],
+            "composer": proof["composer"], "boot_unix": proof["bootUnix"]
+        });
+        anyhow::ensure!(
+            tx.execute(
+                "UPDATE conversation_inputs SET phase='claude_rejected',
+                    doc=json_set(doc,'$.native_submission_proven_unsent',json('true'),
+                                     '$.native_unsent_reconciliation',json(?2))
+                 WHERE id=?1 AND phase='claude_unconfirmed'
+                   AND EXISTS(SELECT 1 FROM app_instance_lock WHERE key='main' AND instance_id=?3)",
+                params![input, receipt.to_string(), self.instance_id],
+            )? == 1,
+            "Original settlement writer changed"
+        );
+        crate::store::turn_failure_guard::retain_failure_reason_on(
+            &tx,
+            expected.local,
+            &json!({"reason": "native_original_proven_unsent"}),
+        )?;
+        tx.commit()?;
+        Ok(receipt)
+    }
+
     /// Capture one original for the selected Claude route. Files and a visual
     /// selection follow the attachments contract of routed Claude topics. A
     /// voice original arrives already transcribed (a Telegram clip committed
@@ -866,6 +1006,8 @@ impl Store {
              WHERE t.id<current.id AND t.id>?4 AND t.from_user_id=?2 AND t.execution_harness=?3
                AND t.execution_generation=current.execution_generation AND t.native_thread_id IS NOT NULL
                AND NOT (p.phase='claude_rejected' AND json_type(p.doc,'$.subscription_limit') IS 'object')
+               AND NOT (t.status='failed' AND p.phase='claude_rejected'
+                        AND json_extract(p.doc,'$.native_submission_proven_unsent') IS 1)
              ORDER BY t.id DESC LIMIT 1",params![local,input.human,target.harness.name(),cutoff],
             |r| Ok(PreviousExecution{input_row:r.get(0)?,status:r.get(1)?,native_session:r.get(2)?,
                 scope:r.get(3)?,body:r.get(4)?})).optional()?;
@@ -897,7 +1039,10 @@ impl Store {
         // same native session. Resume the newest of either, never fork it.
         let prior_turn: Option<i64> = conn.query_row(
             "SELECT max(t.id) FROM turns t JOIN conversation_inputs p ON p.local_turn=t.id
-                 WHERE t.session_id=?1 AND t.id<?2 AND t.execution_harness=?3",
+                 WHERE t.session_id=?1 AND t.id<?2 AND t.execution_harness=?3
+                   AND t.native_thread_id IS NOT NULL
+                   AND NOT (t.status='failed' AND p.phase='claude_rejected'
+                            AND json_extract(p.doc,'$.native_submission_proven_unsent') IS 1)",
             params![input.session, local, target.harness.name()],
             |r| r.get(0),
         )?;
@@ -1022,9 +1167,22 @@ impl Store {
             limit.is_some() && crate::interaction::SubscriptionLimit::refused_before_work(outcome);
         let resume_unavailable = outcome["phase"] == "not_submitted"
             && outcome["reason"] == "claude_resume_session_missing";
+        let draft_proven_unsent = target.harness == Harness::Claude
+            && current.phase == "sending"
+            && outcome["phase"] == "not_submitted"
+            && outcome["reason"] == "console_draft_not_submitted"
+            && tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM turns t JOIN conversation_inputs p ON p.local_turn=t.id
+                  WHERE t.id=?1 AND t.native_thread_id=?2 AND p.id=?3
+                    AND json_extract(p.doc,'$.native_input_accepted') IS NOT 1
+                    AND NOT EXISTS(SELECT 1 FROM native_input_receipts r
+                      JOIN general_telegram_originals o ON o.update_id=r.update_id WHERE o.input_id=p.id))",
+                params![local, outcome["sessionId"].as_str(), input.id],
+                |row| row.get::<_, bool>(0),
+            )?;
         let (status, phase) = match (current.phase.as_str(), reply) {
             ("sending", Some(_)) => ("completed", "claude_replied"),
-            ("sending", None) if refused => ("failed", "claude_rejected"),
+            ("sending", None) if refused || draft_proven_unsent => ("failed", "claude_rejected"),
             ("sending", None) => ("failed", "claude_unconfirmed"),
             ("queued", None) => ("failed", "claude_rejected"),
             _ => bail!("Portable turn is already settled or unexposed"),
@@ -1039,6 +1197,9 @@ impl Store {
         anyhow::ensure!(tx.execute("UPDATE turns SET status=?1,assistant_text=?2,completed_at=?3
             WHERE id=?4 AND status='running' AND EXISTS(SELECT 1 FROM app_instance_lock WHERE key='main' AND instance_id=?5)",
             params![status,visible,now_string(),local,self.instance_id])?==1,"Portable result owner changed");
+        if reply.is_none() {
+            crate::store::turn_failure_guard::retain_failure_reason_on(&tx, local, outcome)?;
+        }
         if resume_unavailable && current.phase == "queued" {
             tx.execute(
                 "UPDATE turns SET execution_native_scope='resume_unavailable' WHERE id=?1",
@@ -1049,6 +1210,13 @@ impl Store {
             "UPDATE conversation_inputs SET phase=?1 WHERE id=?2",
             params![phase, input.id],
         )?;
+        if draft_proven_unsent {
+            tx.execute(
+                "UPDATE conversation_inputs SET doc=json_set(doc,'$.native_submission_proven_unsent',json('true'))
+                 WHERE id=?1",
+                [&input.id],
+            )?;
+        }
         // The worker confirmed a native interruption of this exact session
         // (a stop order or /interrupt): the evidence a stop confirmation reads.
         if current.phase == "sending" && outcome["phase"] == "interrupted" {

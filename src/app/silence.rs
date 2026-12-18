@@ -784,7 +784,7 @@ async fn console_lifecycle(
 }
 
 #[cfg(target_os = "linux")]
-async fn console_control(
+pub(super) async fn console_control(
     profile: &crate::interaction::ForegroundConfig,
     operation: &str,
     input: Option<Value>,

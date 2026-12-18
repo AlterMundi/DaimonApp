@@ -186,7 +186,9 @@ pub(in crate::store) fn general_continuation_on(
                AND t.execution_generation=current.execution_generation AND t.native_thread_id IS NOT NULL
                AND (EXISTS(SELECT 1 FROM general_deliveries d WHERE d.local_turn=t.id)
                  OR EXISTS(SELECT 1 FROM conversation_inputs p WHERE p.local_turn=t.id
-                   AND NOT (p.phase='claude_rejected' AND json_type(p.doc,'$.subscription_limit') IS 'object')))
+                   AND NOT (p.phase='claude_rejected' AND json_type(p.doc,'$.subscription_limit') IS 'object')
+                   AND NOT (t.status='failed' AND p.phase='claude_rejected'
+                            AND json_extract(p.doc,'$.native_submission_proven_unsent') IS 1)))
              ORDER BY t.id DESC LIMIT 1",
             params![local, session, human, cutoff],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
@@ -724,6 +726,9 @@ impl Store {
         anyhow::ensure!(tx.execute("UPDATE turns SET status=?1,assistant_text=?2,completed_at=?3
             WHERE id=?4 AND status='running' AND EXISTS(SELECT 1 FROM app_instance_lock WHERE key='main' AND instance_id=?5)",
             params![status, visible, now_string(), local, self.instance_id])? == 1, "Delivery result owner changed");
+        if reply.is_none() {
+            super::turn_failure_guard::retain_failure_reason_on(&tx, local, outcome)?;
+        }
         tx.execute(
             "UPDATE general_deliveries SET phase=?2,updated_at=?3 WHERE id=?1",
             params![id, phase, now_string()],
@@ -1140,6 +1145,151 @@ mod tests {
     }
 
     #[test]
+    fn portable_general_resumes_after_a_proven_unsent_draft_but_not_an_unknown_write() {
+        let (_file, store, key) = setup();
+        let binding = store.execution_binding(key, 100).unwrap().unwrap().revision;
+        let destination = crate::interaction::MatrixDestination::Body {
+            being_ref: format!("dm:being:v1:{}", "A".repeat(43)),
+            embodiment_id: format!("embodiment:{}", Uuid::new_v4()),
+        };
+        let native = Uuid::new_v4().to_string();
+        let body = json!({});
+        let begin = || {
+            let id = Uuid::new_v4().to_string();
+            let (input, fresh) = store
+                .capture_portable_turn(
+                    100,
+                    key,
+                    &binding,
+                    &id,
+                    "Work",
+                    &destination,
+                    None,
+                    Vec::new(),
+                    None,
+                )
+                .unwrap();
+            assert!(fresh && store.queue_portable_turn(&input).unwrap());
+            assert!(
+                store
+                    .conversation_input_claim_queue_start(100, &id)
+                    .unwrap()
+            );
+            let local = store
+                .begin_portable_turn(&input, &request(key, "Work"))
+                .unwrap();
+            (input, local)
+        };
+        let exposed = |input, local| {
+            assert!(
+                store
+                    .expose_portable_turn(input, local, &body, &prepared(&native), None)
+                    .unwrap()
+            );
+        };
+        let (first, local) = begin();
+        exposed(&first, local);
+        store
+            .finish_portable_turn(&first, local, &json!({"phase":"completed","text":"Done"}))
+            .unwrap();
+
+        let (unsent, local) = begin();
+        exposed(&unsent, local);
+        store
+            .finish_portable_turn(&unsent, local, &json!({
+                "phase":"not_submitted", "reason":"console_draft_not_submitted", "sessionId":native
+            }))
+            .unwrap();
+        let (unknown, local) = begin();
+        assert_eq!(
+            store
+                .prior_portable_session(&unknown, local, &body)
+                .unwrap()
+                .unwrap()
+                .session_id,
+            native
+        );
+        exposed(&unknown, local);
+        store
+            .finish_portable_turn(&unknown, local, &json!({
+                "phase":"uncertain", "reason":"console_original_write_unconfirmed", "sessionId":native
+            }))
+            .unwrap();
+        let (next, local) = begin();
+        assert!(
+            store
+                .prior_portable_session(&next, local, &body)
+                .unwrap()
+                .is_none()
+        );
+        store
+            .finish_portable_turn(
+                &next,
+                local,
+                &json!({"phase":"not_submitted","reason":"topic_native_session_unavailable"}),
+            )
+            .unwrap();
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO incoming_updates(update_id,payload_json,status,instance_id,updated_at)
+                 VALUES(98,?1,'handled','fixture',?2)",
+                params![
+                    json!({"message":{"from":{"id":100},"chat":{"id":100},
+                        "message_thread_id":key.thread_id,"message_id":11}})
+                    .to_string(),
+                    now_string()
+                ],
+            )
+            .unwrap();
+        store.general_telegram_origin(&unknown.id, 98).unwrap();
+
+        assert!(
+            store
+                .general_unconfirmed_original(101, key, &unknown.id)
+                .is_err()
+        );
+        let target = store
+            .general_unconfirmed_original(100, key, &unknown.id)
+            .unwrap();
+        use sha2::{Digest, Sha256};
+        let mut proof = json!({
+            "state":"original_found", "action":"observe_original", "composer":"empty",
+            "inputId":unknown.id, "sessionId":native, "transcriptSha256":"a".repeat(64),
+            "originalSha256":format!("{:x}", Sha256::digest(b"Work")),
+            "transcriptBytes":512, "nativeRows":4
+        });
+        assert!(
+            store
+                .reconcile_general_original_unsent(100, key, &unknown.id, &target, &proof)
+                .is_err()
+        );
+        proof["state"] = json!("original_not_observed");
+        let receipt = store
+            .reconcile_general_original_unsent(100, key, &unknown.id, &target, &proof)
+            .unwrap();
+        assert_eq!(receipt["state"], "known_unsent");
+        assert_eq!(receipt["replayed"], false);
+        assert!(!store.queue_portable_turn(&unknown).unwrap());
+        assert!(
+            store
+                .general_unconfirmed_original(100, key, &unknown.id)
+                .is_err()
+        );
+        let (later, local) = begin();
+        assert_eq!(
+            store
+                .prior_portable_session(&later, local, &body)
+                .unwrap()
+                .unwrap()
+                .session_id,
+            native
+        );
+    }
+
+    #[test]
     fn last_authenticated_body_is_the_latest_for_the_exact_body() {
         let (_file, store, key) = setup();
         let session = store.get_session(key).unwrap().unwrap().id;
@@ -1293,10 +1443,25 @@ mod tests {
         // Never exposed: known unsent, and it may be queued again.
         assert_eq!(
             store
-                .general_delivery_finish(&next.id, later, &Value::Null)
+                .general_delivery_finish(
+                    &next.id,
+                    later,
+                    &json!({"phase": "not_submitted", "reason": "topic_native_session_unavailable"}),
+                )
                 .unwrap(),
             "retained_unsent"
         );
+        let reason: String = store
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT reason FROM turn_failure_reasons WHERE turn_id=?1",
+                [later],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(reason, "topic_native_session_unavailable");
         assert!(store.general_delivery_queue(&next.id).unwrap());
 
         let listed = store.general_deliveries(100, key, 8).unwrap();

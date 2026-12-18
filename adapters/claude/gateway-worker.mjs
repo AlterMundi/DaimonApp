@@ -1004,10 +1004,16 @@ async function main() {
   }
   if (flag === '--console-lifecycle' && extra.length === 0) {
     const request = (await frames(process.stdin).next()).value;
-    if (!closed(request, ['topicId', 'sessionId', 'workspace', 'action'])
+    const observe = request?.action === 'observe_original';
+    const keys = ['topicId', 'sessionId', 'workspace', 'action'];
+    if (observe) keys.push('inputId', 'originalText', 'attemptFinishedUnix');
+    if (!closed(request, keys)
         || !/^[1-9][0-9]{0,18}$/.test(request.topicId ?? '')
         || !UUID.test(request.sessionId) || typeof request.workspace !== 'string'
-        || !isAbsolute(request.workspace) || !['health', 'park'].includes(request.action)) {
+        || !isAbsolute(request.workspace) || !['health', 'park', 'observe_original'].includes(request.action)
+        || (observe && (!UUID.test(request.inputId) || typeof request.originalText !== 'string'
+          || !request.originalText.trim() || Buffer.byteLength(request.originalText) > 12 * 1024
+          || !Number.isSafeInteger(request.attemptFinishedUnix) || request.attemptFinishedUnix <= 0))) {
       throw new Error('Invalid console lifecycle coordinates');
     }
     const profile = await consoleSelection(request.topicId);

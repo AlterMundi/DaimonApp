@@ -1756,12 +1756,60 @@ def restart_idle(console, profile, native):
     return active_subagents(profile, native) == 0
 
 
+def observe_original_in_transcript(transcript, native, input_id, original, *, before_boot=None):
+    normalized = " ".join(original.split())
+    if not normalized:
+        raise ValueError("Original has no searchable text")
+    fd = os.open(transcript, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as stream:
+        before = os.fstat(stream.fileno())
+        if (not stat.S_ISREG(before.st_mode) or before.st_uid != os.getuid()
+                or before.st_mode & 0o022 or not 0 < before.st_size <= 16 * 1024 * 1024):
+            raise ValueError("Full native transcript is not safely readable")
+        data = stream.read(before.st_size + 1)
+        after = os.fstat(stream.fileno())
+        named = os.stat(transcript, follow_symlinks=False)
+    def fingerprint(info):
+        return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+    if (len(data) != before.st_size or not data.endswith(b"\n")
+            or fingerprint(before) != fingerprint(after) or fingerprint(after) != fingerprint(named)):
+        raise ValueError("Native transcript changed or has an incomplete row")
+    if before_boot is not None and before.st_mtime_ns >= before_boot * 1_000_000_000:
+        raise ValueError("Native transcript changed since the host reboot")
+    observed = False
+    matching_native_rows = 0
+    for line in data.splitlines():
+        row = json.loads(line)
+        if row.get("sessionId") != native or row.get("isSidechain"):
+            continue
+        matching_native_rows += 1
+        prompt = prompt_of(row)
+        if isinstance(prompt, str) and (
+                goal_guard.names_original(prompt, input_id) or normalized in " ".join(prompt.split())):
+            observed = True
+    if not matching_native_rows:
+        raise ValueError("Native transcript has no rows for the selected session")
+    return {"state": "original_found" if observed else "original_not_observed",
+            "transcriptSha256": hashlib.sha256(data).hexdigest(), "transcriptBytes": len(data),
+            "originalSha256": hashlib.sha256(original.encode()).hexdigest(),
+            "nativeRows": matching_native_rows}
+
+
 def lifecycle_console(profile, request):
     native = request.get("sessionId")
     action = request.get("action")
-    if (set(request) != {"sessionId", "workspace", "action"} or not cmw.canonical_uuid(native)
-            or action not in ("health", "park") or request["workspace"] != profile["workspace"]):
+    required = {"sessionId", "workspace", "action"}
+    if action == "observe_original":
+        required |= {"inputId", "originalText", "attemptFinishedUnix"}
+    if (set(request) != required or not cmw.canonical_uuid(native)
+            or action not in ("health", "park", "observe_original")
+            or request["workspace"] != profile["workspace"]):
         raise ValueError("Lifecycle operation does not match the selected console")
+    if action == "observe_original" and (
+            not cmw.canonical_uuid(request["inputId"]) or not isinstance(request["originalText"], str)
+            or type(request["attemptFinishedUnix"]) is not int or request["attemptFinishedUnix"] <= 0
+            or not 0 < len(request["originalText"].encode()) <= 12 * 1024):
+        raise ValueError("Select the exact original")
     console = Console(profile["topicId"])
     result = {"sessionId": native, "action": action}
     fd = os.open(console.state / "writer.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
@@ -1770,9 +1818,10 @@ def lifecycle_console(profile, request):
             fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             return {**result, "state": "refused", "reason": "console_writer_busy"}
-        if console.has_no_resident_writer():
+        cold = console.has_no_resident_writer()
+        if cold and action != "observe_original":
             return {**result, "state": "not_live"}
-        if not console.owned_server() or console.running_session() != native:
+        if not cold and (not console.owned_server() or console.running_session() != native):
             return {**result, "state": "refused", "reason": "console_binding_changed"}
         try:
             config = selected_config(profile, native, read_only=True)
@@ -1783,6 +1832,18 @@ def lifecycle_console(profile, request):
             return {**result, "state": "refused", "reason": "native_transcript_unavailable"}
         if any((console.state / marker).exists() for marker in ("turn-active", "turn-goal", STEERS_OWED)):
             return {**result, "state": "refused", "reason": "console_turn_unsettled"}
+        if cold:
+            boot = next(int(line.split()[1]) for line in Path("/proc/stat").read_text().splitlines()
+                        if line.startswith("btime "))
+            if (boot <= request["attemptFinishedUnix"]
+                    or console.session_file().read_text().strip() != native):
+                return {**result, "state": "not_live", "reason": "no_matching_reboot_boundary"}
+            proof = observe_original_in_transcript(
+                transcript, native, request["inputId"], request["originalText"], before_boot=boot)
+            if not console.has_no_resident_writer():
+                return {**result, "state": "refused", "reason": "console_changed_during_check"}
+            return {**result, **proof, "inputId": request["inputId"],
+                    "composer": "absent_after_reboot", "bootUnix": boot}
         screen = console.screen()
         if not empty_composer(screen) or blocking_dialog(screen) or live_working(screen):
             return {**result, "state": "refused", "reason": "console_composer_not_ready"}
@@ -1803,6 +1864,12 @@ def lifecycle_console(profile, request):
             return {**result, "state": "refused", "reason": "console_agents_unreadable"}
         if action == "health":
             return {**result, "state": "ready"}
+        if action == "observe_original":
+            proof = observe_original_in_transcript(transcript, native, request["inputId"], request["originalText"])
+            if (console.running_session() != native or console.screen() != screen
+                    or console.attached_clients() != 0):
+                return {**result, "state": "refused", "reason": "console_changed_during_check"}
+            return {**result, **proof, "inputId": request["inputId"], "composer": "empty"}
         if console.running_session() != native or console.screen() != screen or console.attached_clients() != 0:
             return {**result, "state": "refused", "reason": "console_changed_during_check"}
         console.stop()
