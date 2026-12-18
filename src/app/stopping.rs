@@ -251,7 +251,12 @@ pub(super) async fn command(
         || args == "topics archived"
         || args.starts_with("topics archived ")
     {
-        return super::session_archive::owner_command(app, human, &args["topics ".len()..]).await;
+        return Box::pin(super::session_archive::owner_command(
+            app,
+            human,
+            &args["topics ".len()..],
+        ))
+        .await;
     }
     if let Some(days) = args.strip_prefix("topics list ") {
         return app.shared.store.topic_inventory(human, days.parse()?);
@@ -661,7 +666,10 @@ pub(super) async fn command(
         return super::late_originals::command(app, human, selected).await;
     }
     if let Some(selected) = args.strip_prefix("input circuit ") {
-        return super::silence::command(app, selected).await;
+        if let Some(topic) = selected.strip_prefix("check ") {
+            return Box::pin(super::silence::check_command(app, topic)).await;
+        }
+        return super::silence::command(app, selected);
     }
     if let Some(selected) = args.strip_prefix("input retire-unsent ") {
         let id = Uuid::parse_str(selected)?.to_string();

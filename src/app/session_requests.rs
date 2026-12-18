@@ -377,7 +377,7 @@ pub(super) fn tool_call(
                         && app.shared.store.interaction_author(parent,human)?.is_none(),
                     None => false,
                 };
-                return Ok(super::session_archive::controller(&app,&cfg,human,&args.operation,&args.arguments,direct).await);
+                return Ok(Box::pin(super::session_archive::controller(&app,&cfg,human,&args.operation,&args.arguments,direct)).await);
             }
             // A session renames its own (or another owned) topic under the
             // current human instruction, like the human /rename command.

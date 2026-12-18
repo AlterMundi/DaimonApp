@@ -944,7 +944,7 @@ async fn run_console_budget(app: App, human: i64, budget: crate::interaction::Co
 }
 
 /// Owner control: 'input circuit list|close TOPIC|check TOPIC'.
-pub(super) async fn command(app: &App, args: &str) -> Result<Value> {
+pub(super) fn command(app: &App, args: &str) -> Result<Value> {
     let mut words = args.split_whitespace();
     match (words.next(), words.next(), words.next()) {
         (Some("list"), None, None) => Ok(serde_json::json!({
@@ -961,23 +961,29 @@ pub(super) async fn command(app: &App, args: &str) -> Result<Value> {
                     .circuit_close(key, "owner_closed", Utc::now().timestamp())?;
             Ok(serde_json::json!({"kind": "topic_circuit_closed", "incident": closed}))
         }
-        #[cfg(target_os = "linux")]
-        (Some("check"), Some(topic), None) => {
-            let cfg = routing::profile(&app.shared)?;
-            let thread = topic.trim_start_matches('t').parse::<i64>()?;
-            let Some(incident) = app
-                .shared
-                .store
-                .circuits(false)?
-                .into_iter()
-                .find(|incident| incident.chat_id == cfg.chat_id && incident.thread_id == thread)
-            else {
-                return Ok(json!({"closed":false,"reason":"no_open_circuit"}));
-            };
-            check_console(app, cfg.human_id, &incident).await
-        }
         _ => bail!("Use input circuit list|close TOPIC|check TOPIC"),
     }
+}
+
+#[cfg(target_os = "linux")]
+pub(super) async fn check_command(app: &App, topic: &str) -> Result<Value> {
+    let cfg = routing::profile(&app.shared)?;
+    let thread = topic.trim().trim_start_matches('t').parse::<i64>()?;
+    let Some(incident) = app
+        .shared
+        .store
+        .circuits(false)?
+        .into_iter()
+        .find(|incident| incident.chat_id == cfg.chat_id && incident.thread_id == thread)
+    else {
+        return Ok(json!({"closed":false,"reason":"no_open_circuit"}));
+    };
+    check_console(app, cfg.human_id, &incident).await
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(super) async fn check_command(_app: &App, _topic: &str) -> Result<Value> {
+    bail!("Managed console health checks require Linux")
 }
 
 #[cfg(test)]
