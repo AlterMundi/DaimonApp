@@ -329,13 +329,10 @@ fn core_config(config: &Config) -> CoreConfig {
         turn_max_ms: t.turn_max_ms.unwrap_or(d.turn_max_ms),
         interrupt_grace_ms: t.interrupt_grace_ms.unwrap_or(d.interrupt_grace_ms),
         retry_backoff_ms: t.retry_backoff_ms.unwrap_or(d.retry_backoff_ms),
-        // Through the Gateway, the human is told after a day; the answer may
-        // still come (#1728).
-        consultation_deadline_ms: t.consultation_deadline_ms.unwrap_or(if config.ask_outside {
-            24 * 3600 * 1000
-        } else {
-            d.consultation_deadline_ms
-        }),
+        consultation_deadline_ms: t
+            .consultation_deadline_ms
+            .unwrap_or(d.consultation_deadline_ms),
+        outside_consult: config.ask_outside,
         adapter: AdapterConfig {
             outputs: Some(config.dir.join("outputs").display().to_string()),
             ..AdapterConfig::default()
@@ -494,9 +491,6 @@ fn run(config: Config) -> Result<(), String> {
         .map_err(|e| e.to_string())?;
     if let Some(text) = text {
         core.set_standing_identity(text);
-    }
-    if config.ask_outside {
-        core.ask_outside(Box::new(ledger::Asker(flag.clone())));
     }
     prepare(&mut core, &config, seed_text(&config)?).map_err(|e| e.to_string())?;
     let reports = launcher.reports();

@@ -38,6 +38,12 @@ S2. The ledger refuses the obligation after the Gateway admitted it, then a
    (review r2, second reproduction).
 L3. A Stop after the notice: the answer of the running helper is kept and
    never read, across /resume and a restart; a fresh request is answered.
+E. A refusal held past the deadline is one late result (review r3).
+C1-C3, K, A (review r3): only a committed consultation is published (the
+   core cannot commit it: nothing reaches the ledger or Alpha); committed and
+   published after a restart; a Stop before publication holds across a
+   restart and /resume; a key held by another request refuses it; a lost
+   closing of a refusal delivers it again under the same receipt.
 Every consultation of the reference adapter is private: no bot of either
 engine posts its question (R1, R2, R7).
 
@@ -348,7 +354,7 @@ def late(x):
     time.sleep(3)
     counts = {'requests_in_alpha': x.old_read(m), 'old_requests': len(old_requests(x, c['id'])),
               'obligations': len(obligations(x, c['id'])), 'request': requests(x, c['id']),
-              'stop_notice': ['before the Stop' in t for t in notice(x, m)]}
+              'stop_notice': ['Unless a Stop' in t for t in notice(x, m)]}
     assert counts == {'requests_in_alpha': 0, 'old_requests': 0, 'obligations': 0, 'request': ['withdrawn'],
                       'stop_notice': [True]}, counts
     counts['fresh_read'] = answered_after_resume(x)
@@ -404,11 +410,133 @@ def late(x):
     assert counts == {'still_asked': [True], 'read': 0, 'fresh_read': 1}, counts
     report('L3 a Stop after the notice: the answer is kept, never read; a fresh one is answered', counts)
 
+    # E. A refusal that comes after the deadline: one late result.
+    trigger(x.store, 'unrefused', "BEFORE UPDATE ON requests WHEN NEW.state = 'refused'")
+    m = f'reverse-late-refusal-{time.time_ns()}'
+    c = ask(x, m, to='Nobody')
+    expired(x, m)
+    trigger(x.store, 'unrefused')
+    wait('the refusal is closed', lambda: requests(x, c['id']) == ['closed'], 30)
+    x.kill()
+    x.start()
+    time.sleep(3)
+    counts = {'still_asked': ['still asked' in t for t in notice(x, m)],
+              'late_refusals': len(x.originals(lambda o: o.get('dedup') == f'refused:{c["id"]}')),
+              'returned': len(returned(x, m))}
+    assert counts == {'still_asked': [True], 'late_refusals': 1, 'returned': 0}, counts
+    report('E a refusal after the deadline: one late result', counts)
+
+
+def ledger_rows(x, needle):
+    with sqlite3.connect(x.store, timeout=20) as db:
+        return db.execute('SELECT consultation, state FROM requests WHERE body LIKE ?', (f'%{needle}%',)).fetchall()
+
+
+def commits(x):
+    """C1-C3, K, A: only a committed consultation is published, once, as
+    one request; a Stop before publication holds across a restart and
+    /resume; a refusal is closed only against its receipt."""
+    core = x.root / 'entry' / 'core.sqlite'
+
+    # C1. The asking core cannot commit the consultation.
+    trigger(core, 'rollback', "BEFORE INSERT ON docs WHEN NEW.kind = 'consultation'")
+    m = f'reverse-rolled-back-{time.time_ns()}'
+    x.say(f'{m} [fixture:consult=Alpha]')
+    wait('#Rewrite read it', lambda: x.harness_read(m), 40)
+    time.sleep(6)
+    counts = {'consultations': len(consultations(x, m)), 'published': len(ledger_rows(x, m)),
+              'requests_in_alpha': x.old_read(m)}
+    assert counts == {'consultations': 0, 'published': 0, 'requests_in_alpha': 0}, counts
+    trigger(core, 'rollback')
+    x.kill()
+    x.start()
+    time.sleep(8)
+    # A later attempt that commits is published, once; nothing else is.
+    counts['after'] = (len(consultations(x, m)), len(ledger_rows(x, m)), x.old_read(m))
+    assert counts['after'][0] == counts['after'][1] == counts['after'][2] <= 1, counts
+    report('C1 the core cannot commit the consultation: nothing is published, nothing reaches Alpha', counts)
+
+    # C2. Committed, not published yet (the ledger refuses the write); the
+    # entry restarts before it is published.
+    trigger(x.store, 'unpublished', 'BEFORE INSERT ON requests')
+    m = f'reverse-unpublished-{time.time_ns()}'
+    c = ask(x, m)
+    x.kill()
+    x.start()
+    time.sleep(3)
+    before = {'published': requests(x, c['id']), 'requests_in_alpha': x.old_read(m)}
+    trigger(x.store, 'unpublished')
+    alpha_answers(x, c['id'], m, f'Alpha answers {m}')
+    wait('#Rewrite read the answer', lambda: x.harness_read(f'Alpha answers {m}'), 60)
+    time.sleep(2)
+    counts = {'before': before, 'request': requests(x, c['id']), 'requests_in_alpha': x.old_read(m),
+              'read': x.harness_read(f'Alpha answers {m}')}
+    assert counts == {'before': {'published': [], 'requests_in_alpha': 0}, 'request': ['taken'],
+                      'requests_in_alpha': 1, 'read': 1}, counts
+    report('C2 committed, published after a restart: one request, one answer', counts)
+
+    # C3. A Stop before publication, then a restart and /resume.
+    trigger(x.store, 'unpublished', 'BEFORE INSERT ON requests')
+    m = f'reverse-stopped-unpublished-{time.time_ns()}'
+    c = ask(x, m)
+    stopped(x, True)
+    x.kill()
+    x.start()
+    stopped(x, False)
+    trigger(x.store, 'unpublished')
+    time.sleep(5)
+    counts = {'request': requests(x, c['id']), 'requests_in_alpha': x.old_read(m)}
+    assert counts == {'request': [], 'requests_in_alpha': 0}, counts
+    counts['fresh_read'] = answered_after_resume(x)
+    assert counts['fresh_read'] == 1, counts
+    report('C3 a Stop before publication, a restart and /resume: never published; a fresh one is answered', counts)
+
+    # K. Another request holds the consultation's key in the ledger.
+    trigger(x.store, 'unpublished', "BEFORE INSERT ON requests WHEN NEW.body NOT LIKE '%planted%'")
+    m = f'reverse-conflict-{time.time_ns()}'
+    c = ask(x, m)
+    with sqlite3.connect(x.store, timeout=20) as db:
+        db.execute("INSERT INTO requests(requester, consultation, body, state, at) VALUES(?, ?, ?, 'closed', 0)",
+                   (x.rewrite, c['id'], json.dumps({'selector': 'Beta', 'text': 'planted', 'parent': None,
+                                                     'private': True})))
+    trigger(x.store, 'unpublished')
+    wait('the consultation is refused', lambda: returned(x, m), 30)
+    time.sleep(3)
+    with sqlite3.connect(x.store) as db:
+        [(body,)] = db.execute('SELECT body FROM requests WHERE consultation = ? AND requester = ?',
+                               (c['id'], x.rewrite)).fetchall()
+    counts = {'told': x.harness_read(f'another request holds {c["id"]}'), 'kept': json.loads(body)['text'],
+              'requests_in_alpha': x.old_read(m), 'requests_in_beta': x.old_read(m, 'native-topic-8')}
+    assert counts == {'told': 1, 'kept': 'planted', 'requests_in_alpha': 0, 'requests_in_beta': 0}, counts
+    report('K a conflicting key: refused, the held request unchanged, nothing sent', counts)
+
+    # A. The refusal's closing is lost: delivered again, the same receipt.
+    trigger(x.store, 'unclosed', "BEFORE UPDATE ON requests WHEN NEW.state = 'closed'")
+    m = f'reverse-unclosed-{time.time_ns()}'
+    c = ask(x, m, to='Nobody')
+    wait('#Rewrite read the refusal', lambda: returned(x, m), 40)
+    time.sleep(3)
+    x.kill()
+    x.start()
+    time.sleep(2)
+    trigger(x.store, 'unclosed')
+    wait('the refusal is closed', lambda: requests(x, c['id']) == ['closed'], 30)
+    time.sleep(2)
+    with sqlite3.connect(x.store) as db:
+        [(receipt,)] = db.execute('SELECT receipt FROM requests WHERE consultation = ? AND requester = ?',
+                                  (c['id'], x.rewrite)).fetchall()
+    [con] = consultations(x, m)
+    counts = {'receipt_is_the_return': receipt == con['state']['original'], 'returned': len(returned(x, m)),
+              'refusals': len(x.originals(lambda o: o.get('dedup') == f'refused:{c["id"]}'))}
+    assert counts == {'receipt_is_the_return': True, 'returned': 1, 'refusals': 1}, counts
+    report('A a lost closing of the refusal: delivered again, one return, closed against it', counts)
+
 
 def main():
     # Alpha moves in R7 and is served by a portable session in R6; the late
     # rows have a short deadline: three rigs.
-    for rows, deadline in (('native,gateway_down,refused,moved', None), ('portable', None), ('late', 8000)):
+    for rows, deadline in (('native,gateway_down,refused,moved', None), ('portable', None), ('late', 8000),
+                           ('commits', None)):
         x = base.Rig(cross_engine=False, door=True)
         try:
             gateway_on(x, deadline)

@@ -44,7 +44,7 @@ pub struct Obligation {
 /// A consultation a conversation of the new engine asks the old one
 /// (#1728), keyed by its requester and consultation: `pending` until the
 /// old engine takes it (its obligation) or refuses it, or the requester
-/// withdraws it.
+/// withdraws it. Published only once the asking core committed it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Request {
     /// The asking conversation.
@@ -246,36 +246,26 @@ impl FlagStore {
         }
         // The request of a consultation (#1728) its requester withdrew first
         // is withdrawn as it is taken: the ledger orders the two.
-        let asked = o.author["consultation"].as_str();
-        let withdrawn = match asked {
-            Some(c) => tx
-                .query_row(
-                    "SELECT state = 'withdrawn' FROM requests WHERE requester = ?1 AND consultation = ?2",
-                    params![o.requester.as_str(), c],
-                    |r| r.get(0),
-                )
-                .optional()?
-                .unwrap_or(false),
-            None => false,
-        };
+        let author = o.author.to_string();
         if known.is_none() {
-            tx.execute(
+            let state: String = tx.query_row(
                 "INSERT INTO obligations(id, requester, executor, instruction, author, state, created_at, epoch, withdrawn_at)
-                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-                params![o.id, o.requester.as_str(), o.executor.as_str(), o.instruction, o.author.to_string(),
-                    if withdrawn { "withdrawn" } else { "open" }, i(now), o.epoch, withdrawn.then(|| i(now))],
+                 SELECT ?1, ?2, ?3, ?4, ?5, CASE WHEN w THEN 'withdrawn' ELSE 'open' END, ?6, ?7, CASE WHEN w THEN ?6 END
+                 FROM (SELECT EXISTS(SELECT 1 FROM requests WHERE requester = ?2 AND state = 'withdrawn'
+                     AND consultation = json_extract(?5, '$.consultation')) AS w)
+                 RETURNING state",
+                params![o.id, o.requester.as_str(), o.executor.as_str(), o.instruction, author, i(now), o.epoch],
+                |r| r.get(0),
             )?;
-            if withdrawn {
+            if state == "withdrawn" {
                 log_step(&tx, &o.id, None, "withdrawn", now)?;
             }
         }
-        if let Some(c) = asked {
-            tx.execute(
-                "UPDATE requests SET state = 'taken', obligation = ?3
-                 WHERE requester = ?1 AND consultation = ?2 AND state = 'pending'",
-                params![o.requester.as_str(), c, o.id],
-            )?;
-        }
+        tx.execute(
+            "UPDATE requests SET state = 'taken', obligation = ?3
+             WHERE requester = ?1 AND consultation = json_extract(?2, '$.consultation') AND state = 'pending'",
+            params![o.requester.as_str(), author, o.id],
+        )?;
         tx.commit()?;
         Ok(())
     }
@@ -454,20 +444,31 @@ impl FlagStore {
         Ok(self.obligations_where("id = ?1", id)?.pop())
     }
 
-    /// Records a consultation the new engine asks the old one (#1728),
-    /// pending, once; written in the step that opens it.
-    pub fn request(&mut self, r: &Request, now: u64) -> Result<(), FlagError> {
-        self.conn.execute(
-            "INSERT OR IGNORE INTO requests(requester, consultation, body, state, at)
-             VALUES(?1, ?2, ?3, 'pending', ?4)",
-            params![
-                r.requester.as_str(),
-                r.consultation,
-                r.body.to_string(),
-                i(now)
-            ],
-        )?;
-        Ok(())
+    /// Publishes a consultation the new engine asks the old one (#1728),
+    /// pending. Its key binds one request: the same again changes nothing;
+    /// another under its key is refused (false).
+    pub fn request(&mut self, r: &Request, now: u64) -> Result<bool, FlagError> {
+        let tx = self.tx()?;
+        let held: Option<String> = tx
+            .query_row(
+                "SELECT body FROM requests WHERE requester = ?1 AND consultation = ?2",
+                params![r.requester.as_str(), r.consultation],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let (who, body) = (r.requester.as_str(), r.body.to_string());
+        let same = if let Some(held) = held {
+            serde_json::from_str::<Value>(&held)? == r.body
+        } else {
+            tx.execute(
+                "INSERT INTO requests(requester, consultation, body, state, at)
+                 VALUES(?1, ?2, ?3, 'pending', ?4)",
+                params![who, r.consultation, body, i(now)],
+            )?;
+            true
+        };
+        tx.commit()?;
+        Ok(same)
     }
 
     /// The requests in one state, oldest first.
@@ -481,20 +482,21 @@ impl FlagStore {
         rows.map(|s| Ok(serde_json::from_str(&s?)?)).collect()
     }
 
-    /// Moves a request from one state to another (`pending` to `refused`
-    /// by the old engine, with why; `refused` to `closed` once its
-    /// requester read it). False when it was not in `from`.
+    /// The old engine refuses a pending request (`refused`, with why); its
+    /// requester closes it against the receipt of the refusal (`closed`).
+    /// False when it was not in the state before.
     pub fn settle_request(
         &mut self,
         r: &Request,
-        from: &str,
-        to: &str,
-        reason: Option<&str>,
+        refused: bool,
+        note: &str,
     ) -> Result<bool, FlagError> {
+        let (from, to) = [("refused", "closed"), ("pending", "refused")][usize::from(refused)];
         let n = self.conn.execute(
-            "UPDATE requests SET state = ?4, reason = coalesce(?5, reason)
+            "UPDATE requests SET state = ?4, reason = CASE WHEN ?4 = 'refused' THEN ?5 ELSE reason END,
+                receipt = CASE WHEN ?4 = 'closed' THEN ?5 END
              WHERE requester = ?1 AND consultation = ?2 AND state = ?3",
-            params![r.requester.as_str(), r.consultation, from, to, reason],
+            params![r.requester.as_str(), r.consultation, from, to, note],
         )?;
         Ok(n == 1)
     }
@@ -555,10 +557,11 @@ pub(crate) fn withdraw_in(
     )?;
     let rows = q.query_map(params![requester, only, i(now)], |r| r.get(0))?;
     let ids = rows.collect::<Result<Vec<String>, _>>()?;
-    // Requests not taken yet are withdrawn with them (#1728).
+    // Requests not taken yet, or refused and not read yet, are withdrawn
+    // with them (#1728).
     tx.execute(
         "UPDATE requests SET state = 'withdrawn'
-         WHERE requester = ?1 AND state IN ('pending', 'taken') AND (?2 IS NULL OR obligation = ?2)",
+         WHERE requester = ?1 AND state IN ('pending', 'taken', 'refused') AND (?2 IS NULL OR obligation = ?2)",
         params![requester, only],
     )?;
     for id in &ids {

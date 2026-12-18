@@ -890,16 +890,12 @@ pub(super) async fn of_new_engine(app: &App) {
         return;
     };
     for r in pending {
-        match take(app, &r).await {
-            Ok(Some(reason)) => {
-                if let Err(error) = flag.refuse(&r, &reason) {
-                    tracing::warn!(consultation = %r.consultation, "A refusal for the new engine waits: {error:#}");
-                }
-            }
-            Ok(None) => {}
-            Err(error) => {
-                tracing::warn!(consultation = %r.consultation, "A request of the new engine waits: {error:#}");
-            }
+        let taken = match take(app, &r).await {
+            Ok(Some(reason)) => flag.refuse(&r, &reason),
+            other => other.map(|_| ()),
+        };
+        if let Err(error) = taken {
+            tracing::warn!(consultation = %r.consultation, "A request of the new engine waits: {error:#}");
         }
     }
 }
@@ -930,9 +926,6 @@ async fn take(app: &App, r: &daimon_engine_flag::Request) -> Result<Option<Strin
     ) else {
         return refused("No such conversation, or interaction is off.");
     };
-    if !flag.foreign(caller)? {
-        return refused("The asking conversation is not served by the new engine.");
-    }
     let human = config.human_id;
     let cfg = app.shared.store.interaction_profile(config)?;
     let targets = selected(&cfg, &asked.selector);
@@ -949,17 +942,10 @@ async fn take(app: &App, r: &daimon_engine_flag::Request) -> Result<Option<Strin
     let update = asked
         .parent
         .as_deref()
-        .and_then(|p| p.strip_prefix("tg:"))
-        .and_then(|u| u.parse().ok());
-    let parent = match update {
-        Some(update) => {
-            app.shared
-                .store
-                .new_engine_parent(caller, human, update, app.shared.bot_id)?
-        }
-        None => None,
-    };
-    let Some(parent) = parent else {
+        .and_then(|p| p.strip_prefix("tg:")?.parse().ok());
+    let store = &app.shared.store;
+    let parent = update.map(|u| store.new_engine_parent(caller, human, u, app.shared.bot_id));
+    let Some(parent) = parent.transpose()?.flatten() else {
         return refused(
             "The request stands on no message of the paired human in the asking topic.",
         );

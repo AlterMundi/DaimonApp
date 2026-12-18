@@ -1748,10 +1748,8 @@ impl Core {
             // Stop withdrew it.
             let text = if self.state.conversations.contains_key(&c.to) {
                 "The consultation expired without an answer."
-            } else if c.chain_revoked {
-                "No answer came before the Stop; a later one is not read."
             } else {
-                "No answer yet. It is still asked; a later answer comes as a session result."
+                "No answer yet. Unless a Stop withdrew it, it is still asked; a later answer comes as a session result."
             };
             let rid = self.queue_return(&c, text.into());
             c.state = ConsultationState::Expired { original: rid };

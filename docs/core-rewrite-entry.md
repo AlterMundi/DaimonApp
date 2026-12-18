@@ -553,32 +553,35 @@ items wait (order kept).
   <key>`.
 - **New asks another** (#1728; `ask_outside` in the configuration; off
   without it). The core opens a consultation of a conversation it does not
-  serve as any other and queues nothing for it; in the same step it hands it
-  to its port (`Core::ask_outside`), which writes it to the ledger as a
-  pending request keyed by the requester and the consultation id (a failed
-  write refuses the consultation). Only a turn with its own human original
-  asks (a goal's continuation or a turn serving another session's request is
-  refused `NoOriginal`, so a chain across engines ends at the first request);
-  that original is the request's parent, fixed when it opens. The old Gateway
-  takes pending requests on its engine-flag pass through its own
+  serve as any other (`outside_consult`) and queues nothing for it. Only a
+  turn with its own human original asks (a goal's continuation or a turn
+  serving another session's request is refused `NoOriginal`, so a chain
+  across engines ends at the first request); that original is the request's
+  parent, fixed when it opens. Once the core committed it, the entry
+  publishes it on the core's thread, when the outbox moved, as a pending
+  request in the ledger keyed by the requester and the consultation id:
+  only a committed consultation is published, and one a Stop revoked never
+  is, also after a restart and /resume (a Stop withdraws in the ledger
+  first, on the same thread). The key binds one request: the same again
+  changes nothing, another under it refuses the consultation. The old
+  Gateway takes pending requests on its engine-flag pass through its own
   `session_request`, with the consultation's audience (private: no topic
   report, on any route): it resolves the selector and decides as for any
-  session. What it decides (no such topic, itself, an arbiter, the limit) is
-  final: the request is `refused` in the ledger, and the entry makes it the
-  consultation's return, once. An admitted request's obligation
-  (`author.consultation`) takes the request in the same ledger transaction;
-  a store failure leaves it pending for the next pass. A Stop withdraws the
-  requester's requests with its obligations, taken or not: one taken after
-  the Stop is withdrawn from the start, and the Gateway dispatches such a
-  request only while the ledger holds its obligation open, so stopped work
-  never starts, through live admission or recovery; a later answer of work
-  already running is kept and not read, across restarts and /resume. Past
-  the deadline (24 h by default here) the consultation ends with a notice
-  that it is still asked; the request stays, and a later answer comes as a
-  session result. The final answer, confirmed or not, is the return, keyed by
-  its event's id; a progress leaves the consultation open; any other event,
-  whatever its text, is a session result. A request to a moved topic goes on
-  through its door (#1694).
+  session. What it decides (no such topic, itself, an arbiter, the limit)
+  is final: the request is `refused` in the ledger. An admitted request's
+  obligation (`author.consultation`) takes the request in the same ledger
+  transaction; a store failure leaves it pending. A Stop withdraws the
+  requester's requests (pending, taken, or refused and not read) with its
+  obligations: one taken after the Stop is withdrawn from the start, and the
+  Gateway dispatches such a request only while the ledger holds its
+  obligation open, so stopped work never starts, through live admission or
+  recovery. Answers and refusals follow one keyed rule: received before (a
+  lost acknowledgement), the same receipt; withdrawn, nothing; an open
+  consultation, its return (an answer only when final); otherwise one late
+  session result. A refusal is closed in the ledger against its receipt.
+  Past the consultation deadline it ends with a notice that, unless a Stop
+  withdrew it, it is still asked; the request stays. A request to a moved
+  topic goes on through its door (#1694).
 - **The old engine's earlier half** (consultations as ledger obligations,
   `cross_engine`), never switched on:
   **Old-engine addition (#1582, ~90 lines):** the old engine already
@@ -618,7 +621,10 @@ by itself), the asker down, final refusals, a Stop with the answer pending;
 late, with restarts on both sides of the notice; a Stop while the request is
 held before admission, and while its obligation cannot be recorded (with the
 stalled-queue recovery), each never starting the work, with a fresh request
-answered after /resume; a Stop after the notice.
+answered after /resume; a Stop after the notice; a refusal after the
+deadline; a consultation the core cannot commit, one published after a
+restart, a Stop before publication across a restart and /resume, a
+conflicting key, and a lost closing of a refusal.
 `tests/core_journeys/j_rewrite_entry.py` (CI, with the release build of the
 old engine): the door (rows D1-D6: once across retries and each side down,
 forgeries, Stop and the human first, a private request, a Stop still in the

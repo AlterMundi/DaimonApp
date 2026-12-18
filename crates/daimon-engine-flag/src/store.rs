@@ -48,7 +48,8 @@ const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS owners(conversation TEXT PRIMAR
      CREATE TABLE IF NOT EXISTS obligation_log(seq INTEGER PRIMARY KEY AUTOINCREMENT,
         obligation TEXT NOT NULL REFERENCES obligations(id), event_id TEXT, step TEXT NOT NULL, at INTEGER NOT NULL);
      CREATE TABLE IF NOT EXISTS requests(requester TEXT NOT NULL, consultation TEXT NOT NULL, body TEXT NOT NULL,
-        state TEXT NOT NULL, obligation TEXT, reason TEXT, at INTEGER NOT NULL, PRIMARY KEY(requester, consultation));";
+        state TEXT NOT NULL, obligation TEXT, reason TEXT, receipt TEXT, at INTEGER NOT NULL,
+        PRIMARY KEY(requester, consultation));";
 
 /// The flag store.
 pub struct FlagStore {
