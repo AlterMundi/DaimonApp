@@ -62,12 +62,26 @@ pub enum Author {
         /// The conversation.
         id: ConversationId,
     },
+    /// A conversation this core does not serve, through its own engine
+    /// (#1694). Never a human, and nothing from outside for the loop brake.
+    Session {
+        /// The conversation's key.
+        id: String,
+        /// Its title.
+        name: Option<String>,
+        /// Its request: what its answer returns to.
+        request: String,
+        /// The human original the request stands on, as the sender's engine
+        /// read it from its own record. Shown and kept; it gives the
+        /// receiver no authority of a human's (#1634).
+        parent: Option<HumanParent>,
+    },
     /// Someone who wrote into the native session directly (`external_writer`).
     ExternalWriter {
         /// How the adapter attributes the writer.
         label: String,
     },
-    /// The core itself (notices, resolve actions).
+    /// The core itself.
     Core,
 }
 
@@ -76,6 +90,20 @@ impl Author {
     pub fn is_human(&self) -> bool {
         matches!(self, Author::Human { .. })
     }
+}
+
+/// A human original kept by another engine.
+#[derive(
+    Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(deny_unknown_fields)]
+pub struct HumanParent {
+    /// Its id there.
+    pub instruction: String,
+    /// The human.
+    pub human: HumanId,
+    /// The surface it came from.
+    pub channel: String,
 }
 
 /// Who may see an answer, or a part of one.
@@ -130,6 +158,63 @@ pub struct Attachment {
     pub digest: String,
 }
 
+/// What a surface gave with an original beyond its text and files (review
+/// crosscheck 7f), kept from ingress as received: the original can then be
+/// handed back to another engine whole, and a move that cannot do so says
+/// what it would lose. The core never reads it.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+pub struct SurfaceEnvelope {
+    /// The surface's kind of conversation (Telegram: `private`, `group`,
+    /// `supergroup`, `channel`).
+    pub chat_type: Option<String>,
+    /// A forum topic of a group.
+    #[serde(default)]
+    pub forum_topic: bool,
+    /// The surface's references to the original's files (Telegram:
+    /// `file_id`, `file_unique_id`, kind, name, media type, size).
+    #[serde(default)]
+    pub files: Vec<serde_json::Value>,
+    /// The surface's own payload, as received (Telegram: the update).
+    pub raw: serde_json::Value,
+}
+
+impl SurfaceEnvelope {
+    /// A Telegram update's envelope: its chat type, whether it is a forum
+    /// topic's message, and every file it refers to.
+    #[must_use]
+    pub fn telegram(update: &serde_json::Value) -> Self {
+        let m = &update["message"];
+        let mut files = Vec::new();
+        for kind in [
+            "photo",
+            "document",
+            "voice",
+            "audio",
+            "video",
+            "video_note",
+            "animation",
+            "sticker",
+        ] {
+            let found = match &m[kind] {
+                serde_json::Value::Array(sizes) => sizes.clone(),
+                f if f.is_object() => vec![f.clone()],
+                _ => Vec::new(),
+            };
+            for f in found.into_iter().filter(|f| f["file_id"].is_string()) {
+                files.push(serde_json::json!({"kind": kind, "file_id": f["file_id"],
+                    "file_unique_id": f["file_unique_id"], "file_name": f["file_name"],
+                    "mime_type": f["mime_type"], "file_size": f["file_size"]}));
+            }
+        }
+        Self {
+            chat_type: m["chat"]["type"].as_str().map(str::to_owned),
+            forum_topic: m["is_topic_message"] == true || m["chat"]["is_forum"] == true,
+            files,
+            raw: update.clone(),
+        }
+    }
+}
+
 /// The three receipts of an original.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
 pub struct Receipts {
@@ -160,11 +245,15 @@ pub enum Phase {
         /// Why it was not sent.
         reason: RefusalReason,
     },
-    /// Exposed to the harness with no outcome. Fences its session and is shown
-    /// to the human with a resolve action; never replayed automatically.
+    /// Exposed to the harness with no outcome. Told once and never replayed
+    /// automatically; its conversation goes on once the worker that ran it is
+    /// gone and another one opened.
     Uncertain {
         /// When it became uncertain.
         since: Timestamp,
+        /// False: it had nowhere to be told yet.
+        #[serde(default = "told")]
+        told: bool,
     },
     /// Work happened but could not finish (quota after acceptance); kept with
     /// its spend for reconciliation, never re-entered as a first attempt.
@@ -175,7 +264,7 @@ pub enum Phase {
     /// Its turn was interrupted by the human or a hold.
     Interrupted,
     /// A result covered it but no part of it was authorized for its
-    /// audience: the obligation stays open and visible (resolve action).
+    /// audience: the obligation stays open and visible, and holds nothing.
     Unanswered {
         /// The turn whose result had nothing for it.
         turn: TurnId,
@@ -185,6 +274,10 @@ pub enum Phase {
         /// The action taken.
         action: ResolveAction,
     },
+}
+
+const fn told() -> bool {
+    true
 }
 
 impl Phase {
@@ -293,10 +386,15 @@ pub struct Original {
     pub phase: Phase,
     /// Every attempt made to hand it to the harness.
     pub attempts: Vec<AttemptId>,
-    /// Turns that declined a steer of it (it is not offered to them again).
+    /// Not used any more (its attempts say it); written empty, because an
+    /// earlier version reads no original without it.
+    #[serde(default)]
     pub declined_by: Vec<TurnId>,
     /// Surface-side deduplication key.
     pub dedup: Option<String>,
+    /// The surface's envelope, from ingress (crosscheck 7f).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub envelope: Option<SurfaceEnvelope>,
 }
 
 /// How an attempt reached the harness.
@@ -319,8 +417,11 @@ pub enum AttemptState {
     NotSent,
     /// Acknowledged by the harness.
     Incorporated,
-    /// Exposed to the harness without an acknowledgement.
+    /// Sent to a worker and unanswered: while the worker lives it may still
+    /// answer, and then the next one is asked what became of it.
     ExposedUnconfirmed,
+    /// It may have reached the harness, and nobody can say any more.
+    Unknown,
 }
 
 /// One piece of evidence about an attempt. A late acknowledgement adds
@@ -428,6 +529,14 @@ pub struct Turn {
     pub progress: Vec<String>,
     /// Consultations opened from this turn.
     pub consultations: Vec<ConsultationId>,
+    /// Its completed result stops before the answer's end (#1637).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stopped_early: Option<EarlyStop>,
+    /// For each file its result declares, in order, why the core does not send
+    /// it; `None`: it was read and accepted (#1555). Decided once, with the
+    /// outcome.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub refused: Vec<Option<String>>,
 }
 
 impl Turn {
@@ -437,6 +546,11 @@ impl Turn {
             self.state,
             TurnState::Preparing | TurnState::Running | TurnState::Recovering
         )
+    }
+
+    /// True when it completed with no part at all.
+    pub(crate) fn wrote_nothing(&self) -> bool {
+        matches!(&self.state, TurnState::Finished { result: TurnResult::Completed { parts, .. }, .. } if parts.is_empty())
     }
 }
 
@@ -490,6 +604,9 @@ pub enum TurnResult {
     Completed {
         /// The answer, in parts.
         parts: Vec<ResultPart>,
+        /// The files it made for whoever asked (contract 1.9).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        files: Vec<TurnFile>,
     },
     /// The harness refused before any work.
     RefusedBeforeWork {
@@ -502,15 +619,80 @@ pub enum TurnResult {
     Interrupted {
         /// Why.
         cause: InterruptCause,
+        /// What it had written by then (contract 1.6).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        parts: Vec<ResultPart>,
     },
     /// Exposed with no outcome.
     Uncertain,
 }
 
 impl TurnResult {
+    /// Completed with these parts and no file.
+    pub fn completed(parts: Vec<ResultPart>) -> Self {
+        TurnResult::Completed {
+            parts,
+            files: Vec::new(),
+        }
+    }
+
+    /// Stopped for this cause, with nothing written that is known.
+    pub fn interrupted(cause: InterruptCause) -> Self {
+        TurnResult::Interrupted {
+            cause,
+            parts: Vec::new(),
+        }
+    }
+
     /// True for every result except `uncertain`: a proven fact.
     pub fn is_proven(&self) -> bool {
         !matches!(self, TurnResult::Uncertain)
+    }
+}
+
+/// The harness ended a completed turn before its answer's own end (an
+/// output or request limit, a refusal), as the adapter reports it (#1637);
+/// or the core stopped the turn at its deadline (#1680).
+/// It is a status, never part of the authored answer: what the worker
+/// declared is read without it, and [`EarlyStop::notice`] renders it for
+/// whoever receives the answer.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+pub struct EarlyStop {
+    /// The harness's own reason.
+    pub reason: String,
+    /// The same conversation can continue the answer. False when unknown,
+    /// and for a refusal.
+    #[serde(default)]
+    pub can_continue: bool,
+    /// Set by the core only: its deadline stopped the turn, not the harness.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub deadline: bool,
+}
+
+impl EarlyStop {
+    /// What the receiver reads: after the answer's text (`answered`), or
+    /// instead of it when the turn wrote none.
+    #[must_use]
+    pub fn notice(&self, answered: bool) -> String {
+        let next = if self.can_continue {
+            " Ask the same conversation to continue."
+        } else {
+            ""
+        };
+        if self.deadline {
+            let what = if answered {
+                "This answer is incomplete"
+            } else {
+                "No answer"
+            };
+            return format!("[{what}: {}, so it was stopped.{next}]", self.reason);
+        }
+        let what = if answered {
+            "This answer may be incomplete: the harness stopped it early"
+        } else {
+            "No answer: the harness stopped before writing any text"
+        };
+        format!("[{what} ({}).{next}]", self.reason)
     }
 }
 
@@ -523,6 +705,27 @@ pub struct ResultPart {
     pub audience: Option<Audience>,
 }
 
+/// A file a turn made (contract 1.9, #1555). The digest binds the content:
+/// the core sends exactly these bytes or none.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct TurnFile {
+    /// Where the core reads it, absolute: inside the conversation's workspace
+    /// or the output directory of `open`, and not through a link.
+    pub path: String,
+    /// The name the person sees.
+    pub name: String,
+    /// Media type.
+    pub media_type: String,
+    /// Size in bytes.
+    pub bytes: u64,
+    /// `sha256:` and the digest in lower-case hexadecimal.
+    pub digest: String,
+    /// Only originals with this audience get it, as with a part. Absent: the
+    /// one audience of the turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audience: Option<Audience>,
+}
+
 /// What a delivery carries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -531,8 +734,10 @@ pub enum DeliveryKind {
     Answer,
     /// Interim text while the answer waits (for example on a consultation).
     Progress,
-    /// A core notice (quota, uncertain with resolve action, stop).
+    /// A core notice (quota, uncertain, stop).
     Notice,
+    /// A file of the answer (#1555); `text` is its name.
+    File,
 }
 
 /// Where a delivery stands. A partially published answer is a delivery
@@ -572,6 +777,10 @@ pub enum DeliveryState {
 pub struct Delivery {
     /// Identifier.
     pub id: DeliveryId,
+    /// The conversation a notice is about; an answer has its turn and the
+    /// originals it covers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversation: Option<ConversationId>,
     /// The turn whose result it publishes, if any.
     pub turn: Option<TurnId>,
     /// Originals this delivery answers.
@@ -588,10 +797,22 @@ pub struct Delivery {
     pub kind: DeliveryKind,
     /// Text.
     pub text: String,
+    /// The file it sends; its bytes are `Core::file` of the digest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<TurnFile>,
     /// State.
     pub state: DeliveryState,
     /// When it was created.
     pub created_at: Timestamp,
+    /// The id of the late text it publishes (#1680); then `turn` is the one
+    /// that gave the destination and the audience. `kept:` and the
+    /// conversation on the one notice that a text was kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub late: Option<String>,
+    /// The number of the message it publishes, delivered while its turn ran
+    /// (#1687).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub said: Option<u32>,
 }
 
 /// The consulted side's scope.
@@ -668,6 +889,35 @@ pub struct Consultation {
     /// received after this are carried into the return as context.
     #[serde(default)]
     pub opened_at: Timestamp,
+    /// The consulted side's answer as authored and returned (rendered for
+    /// the human original's audience, before the human's corrections are
+    /// appended), kept here and carried with a return between engines: two
+    /// copies of a consultation are compared by it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer: Option<String>,
+    /// Opened in a continuation of a goal a human set, under this goal
+    /// revision (#1634): its return carries that human's authority for the
+    /// chain's next hop while the goal stays active at this revision.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goal_revision: Option<u64>,
+    /// The consulting conversation's human stopped it after this was opened
+    /// (#1634): its return no longer authorizes a next hop, also after
+    /// resume. Set in the stop's own transaction; never cleared.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub chain_revoked: bool,
+    /// How many consultations led to this one, each opened while serving the
+    /// one before (#1679).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub depth: u32,
+    /// The consulted side's harness stopped `result` early (#1637): the
+    /// return says so after the authored `answer`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stopped_early: Option<EarlyStop>,
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_zero(n: &u32) -> bool {
+    *n == 0
 }
 
 /// Goal status.
@@ -717,9 +967,10 @@ pub struct Goal {
     pub updated_by: Author,
     /// When.
     pub updated_at: Timestamp,
-    /// The adapter's brake stopped continuing this revision (repetition or
-    /// spend without progress). The goal keeps its status: only an explicit
-    /// decision completes it; a new revision continues again.
+    /// The brake, the adapter's or the core's, stopped continuing this
+    /// revision (repetition or spend without progress). The goal keeps its
+    /// status: only an explicit decision completes it; a human message or a
+    /// new external result lifts it (#1636).
     #[serde(default)]
     pub braked: Option<Brake>,
 }
@@ -771,7 +1022,9 @@ pub struct Hold {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "fence", rename_all = "snake_case")]
 pub enum FenceReason {
-    /// An original is uncertain; the human resolves it.
+    /// An original is uncertain. No longer written: the session is held by
+    /// the worker that ran it, not by a fence. A stored one ends at the next
+    /// open.
     Uncertain {
         /// The original.
         original: OriginalId,
@@ -901,6 +1154,75 @@ pub struct Conversation {
     pub reachable: Vec<ConversationId>,
     /// True for an arbiter conversation: it answers each consultation once.
     pub arbiter: bool,
+    /// What it ran on its own since the last outside input (#1636).
+    #[serde(default, skip_serializing_if = "Automatic::is_zero")]
+    pub automatic: Automatic,
+    /// Why it paused when no human had written yet, so there was nowhere to
+    /// tell it; told at the first human message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub untold_pause: Option<String>,
+    /// Texts its native session wrote outside any turn whose request is not
+    /// certain: never published, shown by `observe` (#1680).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub kept_texts: Vec<KeptText>,
+}
+
+/// A text a native session wrote outside any turn, kept until the request
+/// that started the work is known.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct KeptText {
+    /// Its stable id, from the adapter.
+    pub id: String,
+    /// The turn named for it, when one was.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn: Option<TurnId>,
+    /// Text.
+    pub text: String,
+    /// When it arrived.
+    pub at: Timestamp,
+}
+
+/// Turns a conversation ran on its own, with no human message and no new
+/// external result since (the loop brake, #1636).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct Automatic {
+    /// Goal continuations.
+    pub continuations: u32,
+    /// Those of a goal no human set.
+    pub own_goal: u32,
+    /// Continuations in a row reported to have run no tool.
+    pub idle: u32,
+    /// Continuations in a row, each granted soon after the one before.
+    pub quick: u32,
+    /// Continuations and turns answering a return that consulted again.
+    pub consult_rounds: u32,
+    /// Texts the native session wrote outside any turn (#1680).
+    pub late_texts: u32,
+    /// The last continuation granted in this count: the outcome of an
+    /// earlier one is not counted.
+    pub turn: Option<TurnId>,
+    /// The pause, until something new arrives.
+    pub paused: Option<LoopPause>,
+}
+
+impl Automatic {
+    fn is_zero(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// Why a conversation stopped running on its own.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct LoopPause {
+    /// Why, as shown to the human.
+    pub reason: String,
+    /// When.
+    pub at: Timestamp,
+    /// It did nothing in its last turns, so background work of its own that
+    /// ends also lifts the pause.
+    #[serde(default)]
+    pub stalled: bool,
 }
 
 /// Verification state of an identity binding (F11).

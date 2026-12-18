@@ -56,10 +56,37 @@ looks for a proof that the old writer is gone:
 
 - the existing exact proofs (aborted collector, accepted goal deadline);
 - a **terminated writer**: the worker journal has a terminal receipt; every
-  frame belongs to that original, its attempt and the pinned session and scope;
+  frame belongs to that original, its attempt and the pinned session and scope
+  (the one the turn resumed, or the one it created once Claude took the
+  original); the console itself can live on;
   the journal's native acceptance matches Gateway's receipt; and systemd reports
   the attempt's `daimon-worker-*.service` (`KillMode=control-group`) as
   inactive.
+
+A Claude console cannot always confirm a paste. One that failed before Enter was
+not submitted: an original is retained, and a correction is delivered after the
+turn. After Enter only the native transcript tells. The turn goes on and watches
+it: an original or a correction that appears is accepted and answered as any
+other. Steering stays open. A correction that does not appear within 15 s of
+the later of Claude's last answer and the last write is uncertain by itself.
+The turn completes with its answers, the session stays free, and the human is
+told once, with the text, because nothing sends it again. A Stop received
+meanwhile decides instead, and such a correction stays uncertain. If Claude
+answers it after the turn closed, the console forwarder never posts a marked
+reply block as topic text: it offers the block as that correction's reply
+(`steer=`), which Gateway publishes once by the correction's route or leaves
+unresolved when it cannot establish the owner, and posts only the text after
+it. One rule classifies the whole message, updates included, before anything
+goes out, also as a turn's first words. It is all or nothing
+per message: one forward scan, in which every reply and update block opens and
+closes alone on its line at column 0, no marker stands inside a block or
+anywhere else, and every reply can be delivered (a UUID, not empty, within
+Gateway's 64 KiB bound). Then each reply goes to its correction and the updates
+and the rest to the topic, in either order. Otherwise the whole message is held
+unresolved (`unresolved-replies.jsonl`) and the forwarder moves on to the next
+message. A worker that dies in a turn with corrections
+leaves them unresolved; the terminated-writer proof below still frees the
+session.
 
 With a proof, Gateway records the existing boundary marker and releases only the
 resume fence. The older original stays uncertain and is **never replayed**. The
@@ -123,8 +150,8 @@ later text supersedes it, the worker lists it in the console's
 `interim-replies` and the forwarder posts it through the same
 `topics console-output` path, with the native message uuid as source, while
 the turn keeps running. The forwarder's cursor waits at a reply the worker has
-not settled; after the turn closes, an unlisted reply before `forward-from`
-was the turn's answer and is skipped. A correction reply the worker already
+not settled; after the turn closes, an unlisted reply among the rows that turn
+took (`turn-rows`) was its answer and is skipped. A correction reply the worker already
 published as `steer_reply` is listed as settled and not posted again, and a
 listed reply is never also recovered as a turn's answer from its terminal
 receipt. Each complete reply therefore reaches the topic once, as the
@@ -139,8 +166,9 @@ message's `steer_reply` as soon as the message that calls the next tool
 records it, once; the turn's final answer does not repeat it. Progress the
 session means for the human while it keeps working goes in
 `[Gateway update] … [Gateway end update]` blocks, which the forwarder posts
-once each as their own messages; other text beside tool calls is not
-published.
+once each as their own messages. The first words of a turn a paired human opened
+are posted the same way without markers (`docs/human-waiting.md`, "A turn a
+human opens starts with words"); other text beside tool calls is not published.
 
 **Publication.** A reply part that Telegram definitely refused with 429
 `retry_after` was not sent. Gateway returns the reply to `reserved` and

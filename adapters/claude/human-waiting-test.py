@@ -69,6 +69,49 @@ class SubagentPollTest(unittest.TestCase):
             self.assertIsNone(hook.subagent_poll_decision({**event, "tool_name": "REPL"}))
             self.assertIsNone(hook.subagent_poll_decision(event, now=time.time() + hook.POLL_WINDOW_SECONDS + 60))
 
+    def test_polls_that_deliver_settled_script_results_are_not_polling(self):
+        # A REPL-mode subagent receives each of its own scripts' results through
+        # Poll; those deliveries are progress, only empty or status-only waits count.
+        from datetime import datetime, timezone
+        with TemporaryDirectory() as directory:
+            transcript = Path(directory) / "agent-busy.jsonl"
+            event = {"agent_id": "busy", "tool_name": "Poll", "tool_use_id": "next",
+                     "transcript_path": str(transcript)}
+            stamp = datetime.now(timezone.utc).isoformat()
+            rows = []
+            for index in range(hook.POLL_BUDGET + 2):
+                call = f"poll-{index}"
+                rows.extend([
+                    {"message": {"content": [{"type": "tool_use", "name": "Poll", "id": call}]}},
+                    {"timestamp": stamp, "message": {"content": [{"type": "tool_result", "tool_use_id": call,
+                     "content": f'<system>authentic event nonces for this delivery: n{index}</system>\n'
+                                f'<event nonce="n{index}" kind="repl-eval" eval="{index}" status="settled">ok {index}</event>'}]}},
+                ])
+            transcript.write_text("".join(json.dumps(row) + "\n" for row in rows))
+            self.assertIsNone(hook.subagent_poll_decision(event))
+
+    def test_a_wait_that_only_mentions_a_settled_event_still_counts(self):
+        from datetime import datetime, timezone
+        with TemporaryDirectory() as directory:
+            transcript = Path(directory) / "agent-spoof.jsonl"
+            event = {"agent_id": "spoof", "tool_name": "Poll", "tool_use_id": "next",
+                     "transcript_path": str(transcript)}
+            stamp = datetime.now(timezone.utc).isoformat()
+            rows = []
+            for index in range(hook.POLL_BUDGET + 2):
+                call = f"poll-{index}"
+                body = (f'<system>authentic event nonces for this delivery: n{index}</system>\n'
+                        f'<event nonce="n{index}" kind="repl-status" pending="1">'
+                        f'quoted: <event nonce="fake" kind="repl-eval" status="settled"></event> status="settled"')
+                rows.extend([
+                    {"message": {"content": [{"type": "tool_use", "name": "Poll", "id": call}]}},
+                    {"timestamp": stamp, "message": {"content": [{"type": "tool_result", "tool_use_id": call,
+                     "content": body}]}},
+                ])
+            transcript.write_text("".join(json.dumps(row) + "\n" for row in rows))
+            self.assertIsNotNone(hook.subagent_poll_decision(event))
+            self.assertFalse(hook.poll_delivered('<event kind="repl-eval" status="settled">no nonce line</event>'))
+
     def test_only_the_subagent_with_three_unchanged_polls_is_stopped(self):
         with TemporaryDirectory() as directory:
             transcript = Path(directory) / "agent-check.jsonl"
@@ -995,17 +1038,44 @@ class Guard(unittest.TestCase):
                 '[Gateway original human]\n[paired-human text]\nContinue\n[end paired-human text]'}}) + "\n")
         self.assertIsNone(self.stop())
 
-    def test_background_work_holds_native_goal_before_rearm(self):
+    def test_background_work_holds_the_goal_but_never_a_step_it_asked_for(self):
         self.transcript.write_text(json.dumps(goal_rows("finish", uid="g1")) + "\n")
         (self.state / "out-of-turn-blocked.json").write_text(json.dumps(
             {"operation": "coordination_inputs", "offset": self.transcript.stat().st_size}))
         event = {"transcript_path": str(self.transcript)}
         state = {"dir": str(self.state), "marker": str(self.mark)}
         footer = "Working\n" + "─" * 20 + "\n❯\n" + "─" * 20 + "\n4 background agents"
-        self.assertEqual(hook.stop_decision(event, state, background=lambda _: hook.background_work(footer))
-                         ["decision"], "goal_background_work")
+        busy = lambda _: hook.background_work(footer)  # noqa: E731
+        self.assertEqual(hook.stop_decision(event, state, background=busy)["decision"], "goal_rearm")
+        self.assertTrue((self.state / "goal-rearm.json").exists())
+        # One refused step is one re-arm: the next Stop waits for the background work again.
+        self.assertEqual(hook.stop_decision(event, state, background=busy)["decision"], "goal_background_work")
+
+    def test_each_refused_step_is_one_rearm_and_fast_relaunches_still_stop(self):
+        # The complete Stop hook: a goal whose every turn ends in a fresh refusal.
+        self.transcript.write_text(json.dumps(goal_rows("finish", uid="g1")) + "\n")
+        (self.state / "transcript-path").write_text(str(self.transcript))
+
+        def round_(second):
+            at = f"2026-12-16T10:{second // 60:02}:{second % 60:02}Z"
+            with self.transcript.open("a") as stream:
+                stream.write(json.dumps({"type": "assistant", "uuid": str(uuid4()), "timestamp": at, "message": {
+                    "stop_reason": "end_turn", "content": [{"type": "text", "text": f"Step {second}."}]}}) + "\n")
+            mcp.record_out_of_turn(self.state / "controller.sock",
+                                   {"name": "interaction_controller", "arguments": {"operation": "session_request"}})
+            return self.stop()["stopReason"]
+        seen = set()
+        for number in range(4):
+            self.assertIn("needs a Gateway turn", round_(number * 60))
+            seen.add(json.loads((self.state / "goal-rearm.json").read_text())["operation"])
+            self.assertFalse((self.state / "out-of-turn-blocked.json").exists())
+        self.assertEqual(len(seen), 4)
+        (self.state / "goal-rearm.json").unlink()
+        reasons = [round_(600 + number) for number in range(8)]
+        self.assertIn("relaunching itself", reasons[-1])
+        (self.state / "goal-rearm.json").unlink()
+        self.assertIn("relaunching itself", round_(609))
         self.assertFalse((self.state / "goal-rearm.json").exists())
-        self.assertEqual(hook.stop_decision(event, state, background=lambda _: False)["decision"], "goal_rearm")
 
     def test_installed_hooks_run_no_interpreter_when_nobody_waits(self):
         sys.modules.pop("console_worker", None)
@@ -1127,6 +1197,62 @@ class OwedReplies(unittest.TestCase):
         self.says({"type": "text", "text": self.reply()})
         self.assertIsNone(self.pre(tool_use_id="toolu_third"))
 
+    def test_a_refused_message_without_text_is_asked_for_visible_text(self):
+        # The model called the tool without writing anything (its answer, if
+        # any, was thinking). Claude Code 2.1.346 records each block of a
+        # message as its own row and keeps text written beside tool calls.
+        self.owe()
+        self.steer()
+        self.pre(tool_use_id="toolu_first")
+        for block in ({"type": "thinking", "thinking": "..."},
+                      {"type": "tool_use", "id": "toolu_first", "name": "REPL", "input": {}}):
+            self.append({"type": "assistant", "isSidechain": False,
+                         "message": {"id": "msg_silent", "stop_reason": "tool_use", "content": [block]}})
+        refused = self.pre(tool_use_id="toolu_second")["hookSpecificOutput"]["permissionDecisionReason"]
+        self.assertIn("No visible text of your refused message was recorded", refused)
+        self.assertNotIn("in the same message as the tool call", refused)  # It can be lost again (#1662).
+        self.assertIn("in a message with no tool call, and end the turn there", refused)
+        self.assertNotIn("drops", refused)
+        self.assertIn("Stop is never held", refused)
+        # The answer in a message without tool calls is recorded and counts.
+        self.says({"type": "text", "text": self.reply()}, reason="end_turn")
+        self.assertIsNone(self.pre(tool_use_id="toolu_after"))
+
+    def test_a_tool_only_message_never_answers_any_question(self):
+        # The release covers only the steer whose refused message was recorded
+        # without text; a later question owes its own answer and still refuses.
+        later = str(uuid4())
+        self.owe()
+        self.steer()
+        self.pre(tool_use_id="toolu_a")
+        self.append({"type": "assistant", "isSidechain": False,
+                     "message": {"id": "msg_a", "stop_reason": "tool_use",
+                                 "content": [{"type": "tool_use", "id": "toolu_a", "name": "REPL", "input": {}}]}})
+        (self.state / hook.STEERS_OWED).write_text(json.dumps({
+            "schema": hook.STEERS_OWED_SCHEMA, "turn": str(uuid4()),
+            "steers": [{"id": self.sid, "live": True, "since": int(time.time())},
+                       {"id": later, "live": True, "since": int(time.time())}],
+            "validUntil": int(time.time() + 600)}))
+        self.append({"type": "attachment", "attachment": {"type": "queued_command",
+                     "prompt": f"[Gateway original {later}]\n¿Y lo otro?"}})
+        self.assertIsNotNone(self.pre(tool_use_id="toolu_b"))
+        # A tool-only message never answers A: it stays held after B is answered.
+        self.says({"type": "text", "text": f"[Gateway reply {later}]\nVa.\n[Gateway end reply {later}]"})
+        refused = self.pre(tool_use_id="toolu_c")
+        self.assertIn(self.sid, refused["hookSpecificOutput"]["permissionDecisionReason"])
+        self.says({"type": "text", "text": self.reply()}, reason="end_turn")
+        self.assertIsNone(self.pre(tool_use_id="toolu_d"))
+
+    def test_a_refused_message_with_recorded_unmarked_text_still_refuses(self):
+        self.owe()
+        self.steer()
+        self.pre(tool_use_id="toolu_third")
+        for block in ({"type": "text", "text": "Sigo."},
+                      {"type": "tool_use", "id": "toolu_third", "name": "REPL", "input": {}}):
+            self.append({"type": "assistant", "isSidechain": False,
+                         "message": {"id": "msg_kept", "stop_reason": "tool_use", "content": [block]}})
+        self.assertIsNotNone(self.pre(tool_use_id="toolu_fourth"))
+
     def test_the_human_is_named_from_gateway_s_marker(self):
         marker(self.mark, count=0, human="Nicolás")
         self.owe()
@@ -1213,6 +1339,185 @@ class OwedReplies(unittest.TestCase):
         self.assertEqual(json.loads(refused.stdout)["hookSpecificOutput"]["permissionDecision"], "deny")
         worker.release_steer_replies(self.state, {self.sid})
         self.assertFalse((self.state / hook.STEERS_OWED).exists())
+
+
+class FirstWords(unittest.TestCase):
+    """After a paired human's message nothing works in silence (#1687): a turn
+    the human opened owes visible text before its first main-thread tool, with
+    at most two refusals."""
+
+    append, says = OwedReplies.append, OwedReplies.says
+
+    def setUp(self):
+        OwedReplies.setUp(self)
+        self.turn, self.calls = str(uuid4()), 0
+        (self.state / hook.STEERS_OWED).write_text(json.dumps({
+            "schema": hook.STEERS_OWED_SCHEMA, "turn": self.turn, "opening": self.turn, "steers": [],
+            "validUntil": int(time.time() + 600)}))
+        self.append({"type": "user", "message": {"content": f"[Gateway original {self.turn}]\nArreglá el login."}})
+
+    def tool(self, *texts, message=None, recorded=True, **event):
+        """One tool call of the main thread, in a message that also wrote `texts`."""
+        self.calls += 1
+        call, message = f"toolu_{self.calls}", message or f"msg_{self.calls}"
+        if recorded:
+            for block in [*({"type": "text", "text": text} for text in texts),
+                          {"type": "tool_use", "id": call, "name": "REPL", "input": {}}]:
+                self.append({"type": "assistant", "isSidechain": False,
+                             "message": {"id": message, "stop_reason": "tool_use", "content": [block]}})
+        reply = run_hook("pre-human", self.mark, self.state, {
+            "tool_name": "REPL", "tool_input": {}, "transcript_path": str(self.transcript),
+            "tool_use_id": call, **event})
+        return reply and reply["hookSpecificOutput"]["permissionDecisionReason"]
+
+    def test_a_silent_model_is_refused_and_then_speaks(self):
+        self.says({"type": "thinking", "thinking": "Voy a revisar."})
+        reason = self.tool()
+        self.assertIn("what you understood and what you will do", reason)
+        self.assertIn("in the same message as the tool call works", reason)
+        self.assertNotIn("call the tool again unchanged", reason)
+        self.assertIsNone(self.tool("Entendí: el login falla. Lo reviso."))
+        self.assertIsNone(self.tool())
+
+    def test_two_refusals_then_the_tools_run(self):
+        self.assertIsNotNone(self.tool())
+        self.assertIsNotNone(self.tool())
+        self.assertIsNone(self.tool())
+        self.assertIsNone(self.tool())
+
+    def test_parallel_calls_of_one_message_are_one_refusal(self):
+        for message in ("msg_a", "msg_a", "msg_a", "msg_b", "msg_b"):
+            self.assertIsNotNone(self.tool(message=message), message)
+        self.assertIsNone(self.tool(message="msg_c"))
+
+    def test_text_recorded_after_the_hook_started_is_waited_for(self):
+        late = threading.Timer(0.2, self.says, [{"type": "text", "text": "Entendí. Lo reviso."}])
+        late.start()
+        self.addCleanup(late.join)
+        self.assertIsNone(self.tool(recorded=False))
+
+    def test_a_call_never_recorded_is_refused_after_a_bounded_wait(self):
+        with mock.patch.object(hook.opening_decision, "__defaults__", (None, 0.1, 0.1)):
+            reason = self.tool(recorded=False)
+            self.assertIn("call the tool again unchanged", reason)
+            self.assertIsNotNone(self.tool(recorded=False))
+            self.assertIsNone(self.tool(recorded=False))
+
+    def test_an_original_recorded_after_the_hook_started_still_owes(self):
+        rows = self.transcript.read_text()
+        self.transcript.write_text("")
+        late = threading.Timer(0.2, self.transcript.write_text, [rows])
+        late.start()
+        self.addCleanup(late.join)
+        with mock.patch.object(hook.opening_decision, "__defaults__", (None, 0.5, 0.5)):
+            self.assertIsNotNone(self.tool(recorded=False))
+
+    def opening(self, **facts):
+        hook.opening_path(self.state, self.turn).write_text(json.dumps({
+            "turn": self.turn, "offset": 0, "answered": None, "audience": "human", "notice": None, **facts}))
+
+    def test_an_original_never_seen_is_still_owed(self):
+        self.transcript.write_text("")
+        with mock.patch.object(hook.opening_decision, "__defaults__", (None, 0.1, 0.1)):
+            self.assertIn("what you understood", self.tool(recorded=False))
+            self.assertIsNotNone(self.tool(recorded=False))
+            self.assertIsNone(self.tool(recorded=False))
+
+    def test_the_first_tool_waits_until_gateway_holds_the_words(self):
+        self.opening()
+        order = []
+        late = threading.Timer(0.3, lambda: (order.append("receipt"), self.opening(answered="words")))
+        late.start()
+        self.addCleanup(late.join)
+        self.assertIsNone(self.tool("Entendí. Lo reviso."))
+        order.append("tool")
+        self.assertEqual(order, ["receipt", "tool"])
+        self.assertIsNone(self.tool())
+        self.assertFalse(hook.opening_unheard(self.state, self.turn).exists())
+
+    def test_a_stalled_sender_holds_the_first_tool_twice_and_no_longer(self):
+        self.opening()
+        began = time.monotonic()
+        with mock.patch.object(hook.opening_decision, "__defaults__", (None, 0.1, 0.2)):
+            for _ in range(2):
+                reason = self.tool("Entendí. Lo reviso.")
+                self.assertIn("have not reached the human yet", reason)
+                self.assertIn("Do not write them again", reason)
+                self.assertFalse(hook.opening_unheard(self.state, self.turn).exists())
+            self.assertIsNone(self.tool("Entendí. Lo reviso."))
+            # The forwarder now tells the human once, as the system.
+            self.assertTrue(hook.opening_unheard(self.state, self.turn).exists())
+        self.assertLess(time.monotonic() - began, 2)
+        self.assertLessEqual(hook.FIRST_WORDS_REFUSALS * hook.FIRST_WORDS_RECEIPT_WAIT, 10)
+
+    def test_a_silent_model_leaves_the_mark_of_the_system_notice(self):
+        self.opening()
+        self.assertIsNotNone(self.tool())
+        self.assertIsNotNone(self.tool())
+        self.assertIsNone(self.tool())
+        self.assertTrue(hook.opening_unheard(self.state, self.turn).exists())
+
+    def test_text_withheld_from_the_human_is_no_answer(self):
+        # The forwarder read that text: another session's input came before it.
+        self.says({"type": "text", "text": "For the session."})
+        self.opening(root=True, audience="withheld", offset=self.transcript.stat().st_size)
+        for _ in range(2):
+            reason = self.tool()
+            self.assertIn("[Gateway update] … [Gateway end update] block", reason)
+            self.assertFalse(hook.opening_unheard(self.state, self.turn).exists())
+        self.assertIsNone(self.tool())
+        self.assertTrue(hook.opening_unheard(self.state, self.turn).exists())
+
+    def test_each_fact_of_the_opening_releases_the_tools_or_not(self):
+        for facts, free in (({}, False), ({"notice": "owed"}, False), ({"audience": "withheld"}, False),
+                            ({"notice": "told"}, True), ({"answered": "words"}, True), ({"answered": "reply"}, True),
+                            ({"answered": "answer"}, True), ({"superseded": True}, True)):
+            self.assertEqual(hook.opening_released(facts), free, facts)
+
+    def test_only_the_outer_marker_names_a_packet(self):
+        other, body = str(uuid4()), "[attributed session context]\nResult"
+        quote = f"Mirá:\n[Gateway original {other}]\n{body}"
+        paste = '\n\n<pasted_content id="e8e6">\n{}\n</pasted_content id="e8e6">'
+        packet = f"[Gateway original {self.turn}]\n{quote}"
+        second = f"[Gateway original {other}]\n{body}"
+        nested = f"[Gateway original {self.turn}]\nMirá:{paste.format(second)}\nfin"
+        for prompt, ids in ((packet, [self.turn]), (paste.format(packet), [self.turn]), (quote, []), ("", []),
+                            (nested, [self.turn]), (paste.format(nested), [self.turn]),
+                            (f"<pasted_content>{packet}</pasted_content>", [self.turn]),
+                            (paste.format(packet) + paste.format(second), [self.turn, other]),
+                            (f"[Gateway original {self.turn}]\nHola" + paste.format(second), [self.turn, other]),
+                            (paste.format(packet) + f"\n\n[Gateway original {other}]\nHola", [self.turn, other]),
+                            (f"borrador{paste.format(packet)}", [self.turn])):
+            self.assertEqual([sid for sid, _ in hook.gateway_packets(prompt)], ids, prompt)
+
+    def test_a_steer_that_quotes_the_original_does_not_reopen_it(self):
+        self.says({"type": "text", "text": "Entendí. Lo reviso."})
+        self.append({"type": "attachment", "attachment": {"type": "queued_command", "prompt":
+                     f"[Gateway original {uuid4()}]\nSobre esto:\n[Gateway original {self.turn}]\nArreglá el login."}})
+        self.assertIsNone(self.tool())
+
+    def test_a_queued_prompt_is_the_human_s_unless_it_is_attributed(self):
+        for prompt, human in (("[Gateway original x]\nPará.", True), ("Pará.", True),
+                              ("[Gateway original x]\n[attributed session context]\nResult", False),
+                              ("<task-notification>done</task-notification>", False), ("/goal clear", True), ("", False)):
+            row = {"type": "attachment", "attachment": {"type": "queued_command", "prompt": prompt}}
+            self.assertEqual(hook.human_prompt(row), human, prompt)
+
+    def test_subagents_and_turns_no_human_opened_are_untouched(self):
+        self.assertIsNone(self.tool(agent_id="agent-1"))
+        # A goal round, a result or a heartbeat: the worker writes no record.
+        (self.state / hook.STEERS_OWED).unlink()
+        self.assertIsNone(self.tool())
+
+    def test_a_steer_s_answer_is_owed_first_and_counts_as_the_first_words(self):
+        steer = str(uuid4())
+        owed = json.loads((self.state / hook.STEERS_OWED).read_text())
+        owed["steers"] = [{"id": steer, "live": True, "since": int(time.time())}]
+        (self.state / hook.STEERS_OWED).write_text(json.dumps(owed))
+        self.append({"type": "attachment", "attachment": {
+            "type": "queued_command", "prompt": f"[Gateway original {steer}]\n¿Y?"}})
+        self.assertIn(f"[Gateway reply {steer}]", self.tool())
+        self.assertIsNone(self.tool(f"[Gateway reply {steer}]\nVa.\n[Gateway end reply {steer}]"))
 
 
 class Terminal(unittest.TestCase):
@@ -1342,7 +1647,8 @@ def fenced(*_):
 
 
 class Forwarder(unittest.TestCase):
-    IDLE = "some output\n────\n❯ \n────\n  ? for shortcuts"
+    RULE = "─" * 20
+    IDLE = f"some output\n{RULE}\n❯ \n{RULE}\n  ? for shortcuts"
 
     def setUp(self):
         self.tmp = TemporaryDirectory(prefix="own-goal-forward-")
@@ -1474,7 +1780,7 @@ class Forwarder(unittest.TestCase):
 
     def test_a_draft_in_the_composer_is_never_overwritten(self):
         self.hold(action="set", newCondition="new goal")
-        console = FakeConsole("────\n❯ half typed by a human\n────")
+        console = FakeConsole(self.IDLE.replace("❯ ", "❯ half typed by a human"))
         self.step(console=console)
         self.assertEqual(console.typed, [])
 
@@ -1525,6 +1831,142 @@ class Forwarder(unittest.TestCase):
                "preventedContinuation": True, "stopReason": "[human-waiting guard] Ana is waiting (1 msg, 30s)"}
         self.assertTrue(forwarder.guard_notice(row).startswith("Goal continuation held. Ana is waiting"))
         self.assertIsNone(forwarder.guard_notice(dict(row, stopReason="other")))
+
+
+
+class LoopGuardTerminalTest(unittest.TestCase):
+    """A loop-guard stop (PostToolUse continue:false) leaves Claude with no Stop
+    hook and no assistant terminal: the guard's own spool record closes the turn."""
+
+    def setUp(self):
+        self.worker = load("console_worker_loop_guard", "console-worker.py")
+        self.alerts = load("loop_guard_alerts_terminal", "loop-guard-alerts.py")
+
+    def stop(self, state, session):
+        with mock.patch.object(hook, "pool_loop_verdict", return_value=None):
+            hook.spool_alert(str(state), session, "tool_loop_stop", {"repeats": 5, "calls": 9})
+
+    def test_a_loop_guard_stop_without_stop_hook_closes_the_turn_and_is_alerted(self):
+        with TemporaryDirectory() as directory:
+            state = Path(directory)
+            native, other = str(uuid4()), str(uuid4())
+            self.stop(state, native)  # an earlier turn's stop is not this turn's terminal
+            offset = self.worker.loop_guard_offset(state)
+            self.assertEqual(self.worker.loop_guard_stopped(state, offset, native), (False, offset))
+            self.stop(state, other)
+            found, offset = self.worker.loop_guard_stopped(state, offset, native)
+            self.assertFalse(found, "another session's stop never closes this turn")
+            # The real hook path: repeated identical failures stop the turn and spool it.
+            console = load("console_hook_loop_guard", "console-hook.py")
+            events = state / "events.jsonl"
+            event = {"hook_event_name": "PostToolUseFailure", "session_id": native, "tool_name": "Bash",
+                     "tool_input": {"command": "make"}, "error": "Error: exit 2 same failure",
+                     "tool_response": "Error: exit 2 same failure"}
+            answer = None
+            with mock.patch.object(hook, "pool_loop_verdict", return_value=None):
+                for _ in range(hook.REPEAT_STOP):
+                    answer = console.decide(dict(event), str(events)) or answer
+                    if answer and answer.get("continue") is False:
+                        break
+            self.assertEqual(answer.get("continue"), False, answer)
+            found, offset = self.worker.loop_guard_stopped(state, offset, native)
+            self.assertTrue(found, "the guard's record is the turn's terminal")
+            self.assertEqual(self.worker.loop_guard_stopped(state, offset, native), (False, offset))
+            # The same record raises the alert (loop-guard-alerts.py drain).
+            published = []
+            config = {"producer_id": "p", "receiving_scope": "s", "resource_ref": "r"}
+            self.alerts.drain_console(state, config, lambda _config, value: published.append(value), now=100)
+            self.assertTrue(any("stopped after repeated identical tool results" in value["summary"]
+                                and value["processing_state"] == "open" for value in published), published)
+
+    def test_a_partial_record_waits_and_a_normal_turn_is_unaffected(self):
+        with TemporaryDirectory() as directory:
+            state = Path(directory)
+            native = str(uuid4())
+            self.assertEqual(self.worker.loop_guard_stopped(state, 0, native), (False, 0))
+            with mock.patch.object(hook, "pool_loop_verdict", return_value=None):
+                hook.spool_alert(str(state), native, "human_prompt")
+                hook.spool_alert(str(state), native, "decider_progress")
+            found, offset = self.worker.loop_guard_stopped(state, 0, native)
+            self.assertFalse(found, "an ordinary turn's records never close it")
+            line = json.dumps({"at": 1, "session": native, "decision": "tool_loop_stop"})
+            with open(state / self.worker.LOOP_GUARD_SPOOL, "a") as spool:
+                spool.write(line)
+            self.assertEqual(self.worker.loop_guard_stopped(state, offset, native), (False, offset))
+            with open(state / self.worker.LOOP_GUARD_SPOOL, "a") as spool:
+                spool.write("\n")
+            self.assertTrue(self.worker.loop_guard_stopped(state, offset, native)[0])
+
+    def test_the_worker_closes_the_stopped_turn_as_a_resumable_interrupt(self):
+        source = (HERE / "console-worker.py").read_text()
+        self.assertIn('"phase": "interrupted", "sessionId": native, "cancelled": [],', source)
+        self.assertIn('"reason": "console_loop_guard_stopped"', source)
+
+
+class LongWaitTest(unittest.TestCase):
+    def run_calls(self, directory, calls, verdict="progress"):
+        """calls: (at, tool, input, output). Returns (decisions, decider evidences)."""
+        state = {"dir": directory}
+        asked = []
+
+        def decide(evidence, state_dir):
+            asked.append(evidence)
+            return verdict, "judged", "slot-1"
+        hook.reset_tool_guard(directory, "s", now=0.0)
+        decisions = []
+        for at, tool, tool_input, output in calls:
+            event = {"session_id": "s", "tool_name": tool, "tool_input": tool_input,
+                     "tool_response": {"stdout": output}, "transcript_path": str(Path(directory) / "t.jsonl")}
+            decisions.append(hook.tool_decision(event, state, now=at, decide=decide))
+        return decisions, asked
+
+    def test_a_first_long_awaited_build_is_a_wait(self):
+        with TemporaryDirectory() as directory:
+            decisions, asked = self.run_calls(directory, [(3000.0, "Bash", {"command": "cargo build"}, "built")])
+            self.assertEqual(decisions, [None])
+            self.assertEqual(asked, [])
+            guard = json.loads((Path(directory) / hook.TOOL_GUARD).read_text())
+            self.assertEqual(guard["waited"], 3000.0)
+
+    def test_twenty_active_minutes_after_a_wait_still_reach_the_check(self):
+        with TemporaryDirectory() as directory:
+            calls = [(3000.0, "Bash", {"command": "gh pr checks 1 --watch"}, "all checks passed")]
+            calls += [(3000.0 + 50 * i, "Bash", {"command": f"step {i}"}, f"result number {i} of the work")
+                      for i in range(1, 26)]
+            _, asked = self.run_calls(directory, calls)
+            self.assertEqual(len(asked), 1)
+            self.assertEqual(asked[0]["minutes_in_long_single_waits"], 50)
+
+    def test_a_loop_of_sleeps_and_repeated_results_reaches_the_decider_and_stops(self):
+        # SabioGPT, #1669 review: Sleep(300 s), Bash A, Bash B x3 (same successful output), repeated.
+        with TemporaryDirectory() as directory:
+            calls, now = [], 0.0
+            for _ in range(24):
+                now += 300
+                calls.append((now, "Bash", {"command": "sleep 300"}, ""))
+                for command in ("echo A", "echo B", "echo B", "echo B"):
+                    now += 1
+                    calls.append((now, "Bash", {"command": command}, "the same long successful status line"))
+            decisions, asked = self.run_calls(directory, calls, verdict="loop")
+            stops = [i for i, d in enumerate(decisions) if d and d.get("stop")]
+            self.assertTrue(stops, "the loop was never stopped")
+            self.assertLessEqual(stops[0] + 1, 40)  # the parent asked at call 16; never later than call 40
+
+    def test_long_waits_without_progress_are_credited_at_most_twice_per_check(self):
+        with TemporaryDirectory() as directory:
+            calls = [(600.0 * i, "Bash", {"command": f"gh run watch {i}"}, f"run {i} still in progress here")
+                     for i in range(1, 8)]
+            _, asked = self.run_calls(directory, calls, verdict="progress")
+            self.assertEqual(len(asked), 1)
+            self.assertEqual(asked[0]["minutes_in_long_single_waits"], 20)
+
+    def test_a_due_check_runs_before_a_repeat_hint(self):
+        with TemporaryDirectory() as directory:
+            calls = [(float(i), "Bash", {"command": "status"}, "the same long successful status line")
+                     for i in range(1, 41)]
+            decisions, asked = self.run_calls(directory, calls, verdict="loop")
+            self.assertEqual(len(asked), 1)
+            self.assertTrue(decisions[39]["stop"])
 
 
 if __name__ == "__main__":

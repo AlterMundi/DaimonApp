@@ -8,9 +8,6 @@ pub(crate) mod arbiter;
 pub(crate) mod delivery_failure;
 pub(crate) mod session_hold;
 
-/// Keep one entry plus local destinations within the existing 128-session reader.
-pub const MAX_LOCAL_TARGETS: usize = 127;
-
 /// Topics whose verified Claude quota cut Gateway continues by itself.
 /// The configuration accepts the string "all" (every Claude-routed work
 /// topic) or a list of topic IDs.
@@ -868,10 +865,9 @@ impl InteractionConfig {
         if self.human_id <= 0
             || self.chat_id == 0
             || self.topic_id <= 0
-            || self.targets.len() > MAX_LOCAL_TARGETS
             || !(1..=64).contains(&self.max_active_workers)
         {
-            bail!("Invalid interaction owner, entry, target count or active worker limit");
+            bail!("Invalid interaction owner, entry or active worker limit");
         }
         anyhow::ensure!(
             self.claude_quota_resume_topics.topics.len() <= 8

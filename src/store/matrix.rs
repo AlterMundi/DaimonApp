@@ -1396,7 +1396,6 @@ mod tests {
                     "Other",
                     "Independent work",
                     &json!({}),
-                    20,
                     &CancellationToken::new()
                 )
                 .is_err()

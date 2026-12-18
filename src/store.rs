@@ -128,6 +128,10 @@ fn record_turn_started_on(
     request: &TurnRequest,
     root: Option<&str>,
 ) -> Result<i64> {
+    anyhow::ensure!(
+        !session_archive::session_archived_on(conn, session)?,
+        "The session is archived; restore it before sending work"
+    );
     if let Some(id) = root {
         anyhow::ensure!(
             interaction::queued_root_allowed_on(conn, id, request, session)?,
@@ -328,6 +332,60 @@ pub(crate) const ENGINE_FLAG_RETURNS: &str = "CREATE TABLE IF NOT EXISTS engine_
     dedup TEXT PRIMARY KEY, chat_id INTEGER NOT NULL, thread_id INTEGER NOT NULL, human_id INTEGER NOT NULL,
     text TEXT NOT NULL, phase TEXT NOT NULL, updated_at TEXT NOT NULL)";
 
+/// Retained returns a topic's route refused for good (`phase='refused'`):
+/// the cause, and the route it was refused under; retried only once the
+/// topic's route differs.
+pub(crate) const ENGINE_FLAG_RETURN_REFUSALS: &str =
+    "CREATE TABLE IF NOT EXISTS engine_flag_return_refusals(
+    dedup TEXT PRIMARY KEY, route TEXT NOT NULL, cause TEXT NOT NULL, at TEXT NOT NULL)";
+
+/// The channel of a retained return carried to a portable topic as an
+/// attributed local input (its event id is `flag-return:<dedup>`).
+pub(crate) const FLAG_RETURN_CHANNEL: &str = "local-attention-return";
+
+/// A retained return due: (rowid, dedup, conversation, human, text).
+pub type FlagReturnRow = (i64, String, SessionKey, i64, String);
+
+/// Core rewrite entry (SabioAstra's #1582 review, item 5): the local turn
+/// that serves a consultation from the new core (`obligation:<id>`), written
+/// in the same transaction that records the turn, at the return's
+/// submission point (`submitting`). The consultation's answer is that
+/// turn's result, whatever later turns quote. A return proven unsent goes
+/// back to `retained` without its link (`engine_flag_return_outcome`), so
+/// its next submission links its own turn.
+pub(crate) const ENGINE_FLAG_RETURN_TURNS: &str =
+    "CREATE TABLE IF NOT EXISTS engine_flag_return_turns(
+    dedup TEXT PRIMARY KEY, turn INTEGER NOT NULL UNIQUE, linked_at TEXT NOT NULL)";
+
+/// Links a retained consultation to the local turn just recorded for it, in
+/// the caller's transaction (other retained returns need no link). Refused,
+/// and the turn with it, unless the return is at its submission point for
+/// that turn's conversation; never linked to a second turn.
+pub(crate) fn link_flag_return_on(conn: &Connection, dedup: &str, turn: i64) -> Result<()> {
+    if !dedup.starts_with("obligation:") {
+        return Ok(());
+    }
+    conn.execute_batch(ENGINE_FLAG_RETURNS)?;
+    conn.execute_batch(ENGINE_FLAG_RETURN_TURNS)?;
+    let submitting: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM engine_flag_returns r JOIN sessions s
+           ON s.chat_id=r.chat_id AND s.thread_id=r.thread_id JOIN turns t ON t.session_id=s.id
+         WHERE r.dedup=?1 AND r.phase='submitting' AND t.id=?2)",
+        params![dedup, turn],
+        |r| r.get(0),
+    )?;
+    anyhow::ensure!(
+        submitting,
+        "The consultation is not at its submission point for this conversation's turn"
+    );
+    conn.execute(
+        "INSERT INTO engine_flag_return_turns(dedup,turn,linked_at) VALUES(?1,?2,?3)",
+        params![dedup, turn, now_string()],
+    )
+    .context("The consultation is already served by another turn")?;
+    Ok(())
+}
+
 /// Core M5 (C3 on the way back, M5 reviews r1 and r2): the history an R3
 /// import prepared for a topic's session (the turns the other engine served),
 /// keyed by the handover. Given as context to each native input of the session
@@ -339,6 +397,21 @@ pub(crate) const ENGINE_FLAG_HISTORY: &str = "CREATE TABLE IF NOT EXISTS engine_
     handover TEXT NOT NULL, session_id INTEGER NOT NULL, chat_id INTEGER NOT NULL, thread_id INTEGER NOT NULL,
     text TEXT NOT NULL, turns TEXT NOT NULL, state TEXT NOT NULL, carried_turn INTEGER, consumed_turn INTEGER,
     seed TEXT, updated_at TEXT NOT NULL, PRIMARY KEY(handover, session_id))";
+
+/// A consultation from the new core whose turn here has ended (see
+/// `Store::engine_flag_obligation_answers`).
+pub struct ObligationAnswer {
+    /// The retained return's dedup (`obligation:<id>`).
+    pub dedup: String,
+    /// The obligation in the ledger.
+    pub obligation: String,
+    /// The local turn that served it.
+    pub turn: i64,
+    /// That turn's status.
+    pub status: String,
+    /// Its final answer, if any.
+    pub answer: Option<String>,
+}
 
 pub struct Store {
     conn: Mutex<Connection>,
@@ -1119,36 +1192,253 @@ impl Store {
         Ok(Some(blocks.join("\n\n")))
     }
 
-    /// Retained returns not yet handed to a turn (oldest first).
-    pub fn engine_flag_returns_due(&self) -> Result<Vec<(String, SessionKey, i64, String)>> {
+    /// Retained returns not yet handed to a turn, oldest first, after
+    /// `after` (a rowid: the caller pages through all of them, so returns of
+    /// conversations it cannot serve now never starve the others).
+    pub fn engine_flag_returns_due(
+        &self,
+        after: i64,
+        refuse_consultations: bool,
+    ) -> Result<Vec<FlagReturnRow>> {
         let conn = self.conn.lock().expect("store mutex poisoned");
         conn.execute_batch(ENGINE_FLAG_RETURNS)?;
-        let mut q = conn.prepare(
-            "SELECT dedup,chat_id,thread_id,human_id,text FROM engine_flag_returns WHERE phase='retained' ORDER BY rowid LIMIT 16",
-        )?;
+        // A topic's durable Stop holds its retained returns (crosscheck 7c):
+        // none is selected until the human resumes or releases it. A
+        // consultation refused while requests across engines are off
+        // (`refuse_consultations`) is selected anyway: it is refused before
+        // any turn (rewrite entry), so the asking side is not kept waiting on
+        // a stop of the consulted topic.
+        let mut q = conn.prepare(&format!(
+            "SELECT r.rowid,r.dedup,r.chat_id,r.thread_id,r.human_id,r.text FROM engine_flag_returns r WHERE r.phase='retained'
+             AND r.rowid>?1
+             AND (NOT EXISTS(SELECT 1 FROM sessions s WHERE s.chat_id=r.chat_id AND s.thread_id=r.thread_id AND {})
+                  OR (?2 AND r.dedup LIKE 'obligation:%'))
+             ORDER BY r.rowid LIMIT 16",
+            stopping::FENCED
+        ))?;
         let rows = q
-            .query_map([], |r| {
+            .query_map(params![after, refuse_consultations], |r| {
                 Ok((
-                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
                     SessionKey {
-                        chat_id: r.get(1)?,
-                        thread_id: r.get(2)?,
+                        chat_id: r.get(2)?,
+                        thread_id: r.get(3)?,
                     },
-                    r.get::<_, i64>(3)?,
-                    r.get::<_, String>(4)?,
+                    r.get::<_, i64>(4)?,
+                    r.get::<_, String>(5)?,
                 ))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
     }
 
-    /// The return was handed to a turn: satisfied, never handed again.
-    pub fn engine_flag_return_submitted(&self, dedup: &str) -> Result<bool> {
+    /// Core rewrite entry: consultations from the new core (retained under
+    /// `obligation:<id>`) whose turn here has ended. The turn is the one
+    /// linked to the consultation when it was recorded
+    /// (`engine_flag_return_turns`); a later turn that quotes the obligation
+    /// is never read for it. The row is `submitted` (its turn completed) or
+    /// `uncertain` (it failed past its submission point): an ended turn is
+    /// answered either way, so the asking side never waits on a turn that is
+    /// gone.
+    pub fn engine_flag_obligation_answers(&self) -> Result<Vec<ObligationAnswer>> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        conn.execute_batch(ENGINE_FLAG_RETURNS)?;
+        conn.execute_batch(ENGINE_FLAG_RETURN_TURNS)?;
+        let mut q = conn.prepare(
+            "SELECT r.dedup, t.id, t.status, t.assistant_text
+             FROM engine_flag_returns r JOIN engine_flag_return_turns l ON l.dedup=r.dedup
+             JOIN turns t ON t.id=l.turn
+             WHERE r.phase IN ('submitted','uncertain') AND r.dedup LIKE 'obligation:%' AND t.status<>'running'
+             ORDER BY r.rowid LIMIT 16",
+        )?;
+        let rows = q
+            .query_map([], |r| {
+                let dedup: String = r.get(0)?;
+                Ok(ObligationAnswer {
+                    obligation: dedup["obligation:".len()..].to_string(),
+                    dedup,
+                    turn: r.get(1)?,
+                    status: r.get(2)?,
+                    answer: r.get(3)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// The consultation's answer is in the ledger: never emitted again
+    /// (`submitted` or `uncertain` -> `answered`).
+    pub fn engine_flag_return_answered(&self, dedup: &str) -> Result<bool> {
+        self.engine_flag_return_move(dedup, ",submitted,uncertain,", "answered")
+    }
+
+    /// Moves a retained return, by its stable id (its dedup), to `to` when
+    /// its phase is one of `from` (`,a,b,`). Phases: `retained` → `handing`
+    /// (before the worker channel) → `queued` (in it, in memory) →
+    /// `submitting` (durable, before the native write) → `submitted`;
+    /// back to `retained` when known unsent, `uncertain` when possibly sent.
+    /// A consultation (`obligation:<id>`) ends `answered`: from `retained`
+    /// when refused before any turn, from `submitted` or `uncertain` once its
+    /// turn's answer is in the ledger.
+    pub fn engine_flag_return_move(&self, dedup: &str, from: &str, to: &str) -> Result<bool> {
         let conn = self.conn.lock().expect("store mutex poisoned");
         Ok(conn.execute(
-            "UPDATE engine_flag_returns SET phase='submitted',updated_at=?2 WHERE dedup=?1 AND phase='retained'",
-            params![dedup, now_string()],
+            "UPDATE engine_flag_returns SET phase=?3,updated_at=?4 WHERE dedup=?1 AND instr(?2,','||phase||',')>0",
+            params![dedup, from, to, now_string()],
         )? == 1)
+    }
+
+    /// The worker's outcome of a return's turn: `submitted` after its
+    /// submission point and a completed turn; `retained` (same id) when it
+    /// never reached that point (a drop for Stop or a new admission epoch,
+    /// or any earlier refusal) or the native input was proven unsubmitted;
+    /// `uncertain` when the turn failed after the submission point.
+    /// A consultation back in `retained` loses its turn link in the same
+    /// transaction: that turn never carried it, and its next submission links
+    /// its own turn.
+    pub fn engine_flag_return_outcome(&self, dedup: &str, ok: bool, unsent: bool) -> Result<()> {
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        conn.execute_batch(ENGINE_FLAG_RETURN_TURNS)?;
+        let tx = conn.transaction()?;
+        tx.execute(
+            "UPDATE engine_flag_returns SET phase=CASE WHEN phase IN ('handing','queued') OR ?3 THEN 'retained'
+             WHEN ?2 THEN 'submitted' ELSE 'uncertain' END,updated_at=?4
+             WHERE dedup=?1 AND phase IN ('handing','queued','submitting')",
+            params![dedup, ok, unsent, now_string()],
+        )?;
+        tx.execute(
+            "DELETE FROM engine_flag_return_turns WHERE dedup=?1
+             AND EXISTS(SELECT 1 FROM engine_flag_returns WHERE dedup=?1 AND phase='retained')",
+            params![dedup],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// A permanent refusal under `route`: the row waits, with its cause,
+    /// until the topic's route changes.
+    /// Phase, cause and route in one transaction: a failed write leaves the
+    /// row retained, never refused without its cause.
+    pub fn engine_flag_return_refuse(&self, dedup: &str, route: &str, cause: &str) -> Result<()> {
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        conn.execute_batch(ENGINE_FLAG_RETURN_REFUSALS)?;
+        let tx = conn.transaction()?;
+        if tx.execute(
+            "UPDATE engine_flag_returns SET phase='refused',updated_at=?2 WHERE dedup=?1 AND phase='retained'",
+            params![dedup, now_string()],
+        )? == 1
+        {
+            tx.execute(
+                "INSERT OR REPLACE INTO engine_flag_return_refusals VALUES(?1,?2,?3,?4)",
+                params![dedup, route, cause, now_string()],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Refused returns: (dedup, conversation, route refused under, cause).
+    pub fn engine_flag_returns_refused(&self) -> Result<Vec<(String, SessionKey, String, String)>> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        conn.execute_batch(ENGINE_FLAG_RETURNS)?;
+        conn.execute_batch(ENGINE_FLAG_RETURN_REFUSALS)?;
+        let rows = conn
+            .prepare(
+                "SELECT r.dedup,r.chat_id,r.thread_id,COALESCE(f.route,''),COALESCE(f.cause,'') FROM engine_flag_returns r
+                 LEFT JOIN engine_flag_return_refusals f ON f.dedup=r.dedup WHERE r.phase='refused' ORDER BY r.rowid",
+            )?
+            .query_map([], |r| {
+                Ok((
+                    r.get(0)?,
+                    SessionKey {
+                        chat_id: r.get(1)?,
+                        thread_id: r.get(2)?,
+                    },
+                    r.get(3)?,
+                    r.get(4)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// A retained return for a portable topic as an attributed local input
+    /// of its route (the same instruction for the same return id, so a retry
+    /// never makes a second one).
+    pub(crate) fn engine_flag_return_instruction(
+        &self,
+        dedup: &str,
+        key: SessionKey,
+        human: i64,
+        text: &str,
+        route: crate::interaction::ForegroundAdmission<'_>,
+    ) -> Result<crate::interaction::Instruction> {
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction()?;
+        let epoch = stopping::admission_epoch_on(&tx, key)?;
+        let session: i64 = tx.query_row(
+            "SELECT id FROM sessions WHERE chat_id=?1 AND thread_id=?2",
+            params![key.chat_id, key.thread_id],
+            |r| r.get(0),
+        )?;
+        let source = crate::interaction::SourceInput {
+            channel: FLAG_RETURN_CHANNEL.into(),
+            event_id: format!("flag-return:{dedup}"),
+            update_id: None,
+            human_id: human,
+            target_sessions: vec![session],
+            origin: crate::interaction::ReturnRoute {
+                chat_id: key.chat_id,
+                thread_id: key.thread_id,
+                message_id: None,
+            },
+            text: text.into(),
+            telegram_files: vec![],
+            telegram_album_members: vec![],
+            tribu_source: None,
+            transcription: None,
+        };
+        let (i, fresh) = interaction::admit_local_session_on(
+            &tx,
+            &source,
+            key,
+            crate::interaction::RequestRelation::New,
+            &self.instance_id,
+            Some(route),
+            &epoch,
+        )?;
+        if fresh {
+            let author = serde_json::json!({"kind":"attention_return","authorized_human":human,"flag_return":dedup});
+            crate::interaction::portable_handoff_packet(&i, &author)?;
+            tx.execute(
+                "INSERT INTO interaction_session_authors VALUES(?1,?2)",
+                params![i.input_id, author.to_string()],
+            )?;
+        }
+        tx.commit()?;
+        Ok(i)
+    }
+
+    /// On start: a return that was only in the previous process's worker
+    /// channel was never submitted (`retained` again, same id); one past its
+    /// submission point may have reached the native session (`uncertain`,
+    /// kept, never handed again). The uncertain ids.
+    pub fn engine_flag_returns_recover(&self) -> Result<Vec<String>> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        conn.execute_batch(ENGINE_FLAG_RETURNS)?;
+        let ids = conn
+            .prepare(
+                "SELECT dedup FROM engine_flag_returns WHERE phase='submitting' ORDER BY rowid",
+            )?
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        conn.execute(
+            "UPDATE engine_flag_returns SET phase=CASE phase WHEN 'submitting' THEN 'uncertain' ELSE 'retained' END,
+             updated_at=?1 WHERE phase IN ('handing','queued','submitting')",
+            params![now_string()],
+        )?;
+        Ok(ids)
     }
 
     /// Core M4: the update went to the engine flag's ingress journal for the
@@ -2366,10 +2656,14 @@ impl Store {
         session_id: i64,
         request: &TurnRequest,
         root: Option<&str>,
+        flag_return: Option<&str>,
     ) -> Result<i64> {
         let mut conn = self.conn.lock().expect("store mutex poisoned");
         let tx = conn.transaction()?;
         let id = record_turn_started_on(&tx, session_id, request, root)?;
+        if let Some(dedup) = flag_return {
+            link_flag_return_on(&tx, dedup, id)?;
+        }
         tx.execute(
             "UPDATE sessions SET busy=1,updated_at=?2 WHERE id=?1",
             params![session_id, now_string()],
@@ -2651,7 +2945,10 @@ impl Store {
             ",
         )?;
         conn.execute_batch(ENGINE_FLAG_RETURNS)?;
+        conn.execute_batch(ENGINE_FLAG_RETURN_REFUSALS)?;
+        conn.execute_batch(ENGINE_FLAG_RETURN_TURNS)?;
         conn.execute_batch(ENGINE_FLAG_HISTORY)?;
+        conn.execute_batch(crate::continuity::RETURN_META)?;
         add_column_if_missing(&conn, "turns", "native_thread_id", "TEXT")?;
         add_column_if_missing(
             &conn,
@@ -4376,5 +4673,103 @@ mod tests {
                 .unwrap(),
             None
         );
+    }
+
+    /// SabioAstra's #1582 review, item 5: a consultation's answer is the
+    /// result of the turn linked to it when that turn was recorded, never a
+    /// later turn whose prompt quotes the obligation; the link is written
+    /// with the turn or not at all, at the submission point, once; a return
+    /// proven unsent drops it and its next submission links its own turn.
+    #[test]
+    fn a_consultation_answer_is_its_linked_turn_not_a_later_quote() {
+        let file = NamedTempFile::new().unwrap();
+        let store = Store::open(file.path(), &[100], &defaults()).unwrap();
+        let key = SessionKey::new(100, Some(7));
+        let session = store.ensure_session(key, 100, &defaults()).unwrap();
+        let request = |prompt: &str| TurnRequest {
+            session_key: key,
+            from_user_id: 100,
+            prompt: prompt.into(),
+            runtime_instructions: None,
+            attachments: vec![],
+            review_mode: None,
+            override_search_mode: None,
+        };
+        let turns = || -> i64 {
+            store
+                .conn
+                .lock()
+                .unwrap()
+                .query_row("SELECT count(*) FROM turns", [], |r| r.get(0))
+                .unwrap()
+        };
+        let start = |prompt: &str, link: Option<&str>| {
+            store.record_turn_started_mode(session.id, &request(prompt), None, link)
+        };
+        let submit = |dedup: &str| {
+            assert!(
+                store
+                    .engine_flag_return_move(dedup, ",retained,", "submitting")
+                    .unwrap()
+            );
+        };
+        let o1 = "obligation:o1";
+        assert!(store.engine_flag_return_retain(key, 100, o1, "q1").unwrap());
+        // Not at its submission point: no turn may claim it.
+        assert!(start("[obligation o1] q1", Some(o1)).is_err());
+        assert_eq!(turns(), 0, "the refused link takes its turn with it");
+        // Submitted, proven unsent: the link goes with it.
+        submit(o1);
+        let unsent = start("[obligation o1] q1", Some(o1)).unwrap();
+        store.record_turn_finished(unsent, "failed", None).unwrap();
+        store.engine_flag_return_outcome(o1, false, true).unwrap();
+        submit(o1);
+        let linked = start("[obligation o1] q1", Some(o1)).unwrap();
+        // A second turn for the same submission is refused, with its turn.
+        let before = turns();
+        assert!(start("[obligation o1] again", Some(o1)).is_err());
+        assert_eq!(turns(), before);
+        store
+            .record_turn_finished(linked, "completed", Some("linked answer"))
+            .unwrap();
+        store.engine_flag_return_outcome(o1, true, false).unwrap();
+        // A later turn quotes the obligation and ends after it.
+        let quote = start("you said [obligation o1]", None).unwrap();
+        store
+            .record_turn_finished(quote, "completed", Some("quoted answer"))
+            .unwrap();
+        let due = store.engine_flag_obligation_answers().unwrap();
+        assert_eq!(
+            due.iter()
+                .map(|a| (a.dedup.as_str(), a.turn, a.answer.as_deref()))
+                .collect::<Vec<_>>(),
+            [(o1, linked, Some("linked answer"))]
+        );
+        // A turn that failed past its submission point (`uncertain`) is
+        // answered from its linked turn too.
+        let o2 = "obligation:o2";
+        assert!(store.engine_flag_return_retain(key, 100, o2, "q2").unwrap());
+        submit(o2);
+        let failed = start("q2", Some(o2)).unwrap();
+        store.record_turn_finished(failed, "failed", None).unwrap();
+        store.engine_flag_return_outcome(o2, false, false).unwrap();
+        // An ordinary retained return needs no link.
+        assert!(
+            store
+                .engine_flag_return_retain(key, 100, "ret:1", "r")
+                .unwrap()
+        );
+        submit("ret:1");
+        start("r", Some("ret:1")).unwrap();
+        let due = store.engine_flag_obligation_answers().unwrap();
+        assert_eq!(
+            due.iter()
+                .map(|a| (a.dedup.as_str(), a.turn, a.status.as_str()))
+                .collect::<Vec<_>>(),
+            [(o1, linked, "completed"), (o2, failed, "failed")]
+        );
+        assert!(store.engine_flag_return_answered(o1).unwrap());
+        assert!(store.engine_flag_return_answered(o2).unwrap());
+        assert!(store.engine_flag_obligation_answers().unwrap().is_empty());
     }
 }

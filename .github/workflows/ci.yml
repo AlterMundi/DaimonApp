@@ -175,6 +175,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
       - run: python3 -B deploy/daimon-deploy/test_daimon_deploy.py -v
       - run: python3 -B scripts/model_registry_test.py -v
+      - run: python3 -B scripts/process_lease_test.py -v
   speech-rendering:
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -261,7 +262,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
       - name: Qualify foreground harness worker contracts
         run: |
-          node --test adapters/acp/*.test.mjs adapters/claude/*.test.mjs adapters/muse/*.test.mjs
+          node --test adapters/acp/*.test.mjs adapters/claude/*.test.mjs adapters/claude-contract/*.test.mjs adapters/muse/*.test.mjs
           python3 -B adapters/antigravity/provider_gate_test.py
           python3 -B adapters/claude/code-mode-worker-test.py
           python3 -B scripts/harness_identity_appendix.py static
@@ -533,6 +534,10 @@ jobs:
         run: |
           cargo build --locked -p daimon-test-entry -p daimon-adapter-reference -p daimon-engine-flag -p daimon-continuity-bridge
           python3 -B tests/core_journeys/j_flip_old.py target/debug/daimon-test-entry target/debug/daimon-reference-adapter target/release/telecodex target/debug/daimon-engine-flag target/debug/daimon-continuity-bridge
+      - name: The production entry of the new core with the real old engine (#Rewrite, requirement 3)
+        run: |
+          cargo build --locked -p daimon-entry -p daimon-adapter-reference -p daimon-engine-flag
+          python3 -B tests/core_journeys/j_rewrite_entry.py target/debug/daimon-entry target/debug/daimon-reference-adapter target/release/telecodex target/debug/daimon-engine-flag
       - name: The M5 driver's old-engine steps against an isolated Gateway (M5 review r3)
         run: python3 -B scripts/m5/test_m5_move.py target/release/telecodex target/debug/daimon-engine-flag
   text-io-matrix:
@@ -874,7 +879,7 @@ jobs:
   # the path filter selects.
   core:
     runs-on: ubuntu-latest
-    timeout-minutes: 50
+    timeout-minutes: 40
     env:
       CARGO_INCREMENTAL: "0"
       # Journeys share a four-CPU runner; waits return as soon as their
@@ -898,13 +903,13 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-${{ runner.arch }}-core-rust195-v1-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml') }}-
       - name: Formatting (§7.4)
-        run: cargo fmt -p daimon-core -p daimon-continuity-bridge -p daimon-engine-flag -p daimon-test-entry -p daimon-adapter-reference -p daimon-conformance -p daimon-adapter-kit -p daimon-adapter-claude -p daimon-adapter-codex -p daimon-adapter-acp -p daimon-attention --check
+        run: cargo fmt -p daimon-core -p daimon-continuity-bridge -p daimon-engine-flag -p daimon-entry -p daimon-test-entry -p daimon-adapter-reference -p daimon-conformance -p daimon-adapter-kit -p daimon-adapter-claude -p daimon-adapter-codex -p daimon-adapter-acp -p daimon-attention --check
       - name: Lints, clippy pedantic (§7.4)
-        run: cargo clippy --locked -p daimon-core -p daimon-continuity-bridge -p daimon-engine-flag -p daimon-test-entry -p daimon-adapter-reference -p daimon-conformance -p daimon-adapter-kit -p daimon-adapter-claude -p daimon-adapter-codex -p daimon-adapter-acp -p daimon-attention --all-targets -- -D warnings
+        run: cargo clippy --locked -p daimon-core -p daimon-continuity-bridge -p daimon-engine-flag -p daimon-entry -p daimon-test-entry -p daimon-adapter-reference -p daimon-conformance -p daimon-adapter-kit -p daimon-adapter-claude -p daimon-adapter-codex -p daimon-adapter-acp -p daimon-attention --all-targets -- -D warnings
       - name: Boundaries, harness names, unwrap, host specifics (§7.1-§7.3, §7.9)
         run: python3 -B scripts/core_boundaries.py
       - name: Build the adapters, the test entry, the suite, the engine flag and the bridge
-        run: cargo build --locked -p daimon-adapter-reference -p daimon-test-entry -p daimon-conformance -p daimon-adapter-claude -p daimon-adapter-codex -p daimon-adapter-acp -p daimon-engine-flag -p daimon-continuity-bridge
+        run: cargo build --locked -p daimon-adapter-reference -p daimon-entry -p daimon-test-entry -p daimon-conformance -p daimon-adapter-claude -p daimon-adapter-codex -p daimon-adapter-acp -p daimon-engine-flag -p daimon-continuity-bridge
       - name: Core invariants, one regression per class F1-F16, property tests (§7.5)
         run: cargo test --locked -p daimon-core
       - name: Engine flag, R2/R3 handover, property tests (M4)
@@ -919,26 +924,24 @@ jobs:
         env:
           CORE_JOURNEY_ENGINE: new
         run: python3 -B tests/core_journeys/run_all.py target/debug/daimon-test-entry target/debug/daimon-reference-adapter
-      - name: tmux for the Claude console route's fixture
-        run: command -v tmux || (sudo apt-get update && sudo apt-get install -y tmux)
       - name: Conformance suite on every production adapter route (A.4, R4, M3 gate)
         run: python3 -B tests/core_routes/conformance.py target/debug --jobs 1 --json conformance-routes.json
-      - name: M3 journeys, J4 Claude and Codex both ways, J8-J15 per route (M3 gate)
-        run: python3 -B tests/core_routes/journeys.py target/debug
-      - name: The same M3 journeys with the engine flag set to the new engine on every entry point (M4 gate; J6, J8-J15 per route, console writer evidence)
-        env:
-          CORE_JOURNEY_ENGINE: new
-        run: python3 -B tests/core_routes/journeys.py target/debug
-      - name: Kit exclusivity and journal failure checks (M3 review M3-4)
-        run: python3 -B tests/core_routes/kit_checks.py target/debug
-      - name: M3 soak evaluator offline checks (evidence must belong to the affected original)
-        run: cd tests/core_routes && python3 -B soak_evaluator_test.py
-      - name: M3 soak evaluator negative control (disarmed faults must not count as contained)
-        run: python3 -B tests/core_routes/soak.py target/debug --negative-control --report m3-soak-negative-control.json
-      - name: M3 parity soak on every route, smoke (M3 gate)
-        run: python3 -B tests/core_routes/soak.py target/debug --smoke --report m3-soak-smoke.json
+      - name: Claude's stream-JSON profiles, Stop, evidence, turn ends, permissions and process ownership (#1674)
+        run: python3 -B tests/core_routes/claude_checks.py target/debug
+      - name: The Claude account pool, the old engine's own broker under both engines (#1628)
+        run: python3 -B tests/core_routes/pool_checks.py target/debug
+      - name: The same, the conformance suite and the bridge tests on the pinned official Agent SDK (no model, the Claude fixture)
+        run: |
+          npm ci --prefix tests/native_fixtures/agent-sdk --ignore-scripts --omit=optional --omit=peer --no-audit --no-fund
+          export CLAUDE_AGENT_SDK_MODULE="$PWD/tests/native_fixtures/agent-sdk/node_modules/@anthropic-ai/claude-agent-sdk/sdk.mjs"
+          node --test adapters/claude-contract/*.test.mjs
+          python3 -B tests/core_routes/claude_checks.py target/debug claude-agent-sdk
+          python3 -B tests/core_routes/conformance.py target/debug claude-agent-sdk
+          python3 -B tests/core_routes/journeys.py target/debug claude-agent-sdk codex
       - name: Size budgets (A.5, informative)
-        run: python3 -B scripts/size_budget.py | tee -a "$GITHUB_STEP_SUMMARY"
+        run: |
+          python3 -B scripts/test_size_budget.py
+          python3 -B scripts/size_budget.py | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Save core Rust build cache
         if: steps.rust-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
@@ -948,16 +951,77 @@ jobs:
             ~/.cargo/git
             target
           key: ${{ steps.rust-cache.outputs.cache-primary-key }}
+
+  # The long checks of the production adapter routes, side by side: in one job
+  # they outgrew its time limit. They build from the cache that `core` saves.
+  core-routes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [journeys-old, journeys-new, kit, soak]
+    env:
+      CARGO_INCREMENTAL: "0"
+      # Journeys share a four-CPU runner; waits return as soon as their
+      # condition holds, so this only lengthens a real failure.
+      CORE_JOURNEY_WAIT_SCALE: "4"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: dtolnay/rust-toolchain@7e38f4b43b4db5c8dd498af069a4f6196df1d067
+        with:
+          toolchain: 1.95.0
+          components: rustfmt, clippy
+      - name: Restore core Rust build cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-${{ runner.arch }}-core-rust195-v1-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml') }}-${{ hashFiles('crates/**/*.rs', 'adapters/reference/**/*.rs', 'adapters/kit/**/*.rs', 'adapters/*-contract/**/*.rs', 'modules/**/*.rs', 'tests/adapter_conformance/**/*.rs') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-core-rust195-v1-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml') }}-
+      - name: Build the adapters, the test entry, the suite, the engine flag and the bridge
+        run: cargo build --locked -p daimon-adapter-reference -p daimon-entry -p daimon-test-entry -p daimon-conformance -p daimon-adapter-claude -p daimon-adapter-codex -p daimon-adapter-acp -p daimon-engine-flag -p daimon-continuity-bridge
+      - name: M3 journeys, J4 Claude and Codex both ways, J8-J15 per route (M3 gate)
+        if: matrix.part == 'journeys-old'
+        run: python3 -B tests/core_routes/journeys.py target/debug
+      - name: The same M3 journeys with the engine flag set to the new engine on every entry point (M4 gate; J6, J8-J15 per route)
+        if: matrix.part == 'journeys-new'
+        env:
+          CORE_JOURNEY_ENGINE: new
+        run: python3 -B tests/core_routes/journeys.py target/debug
+      - name: Kit exclusivity and journal failure checks (M3 review M3-4)
+        if: matrix.part == 'kit'
+        run: python3 -B tests/core_routes/kit_checks.py target/debug
+      - name: M3 soak evaluator offline checks (evidence must belong to the affected original)
+        if: matrix.part == 'soak'
+        run: cd tests/core_routes && python3 -B soak_evaluator_test.py
+      - name: M3 soak evaluator negative control (disarmed faults must not count as contained)
+        if: matrix.part == 'soak'
+        run: python3 -B tests/core_routes/soak.py target/debug --negative-control --report m3-soak-negative-control.json
+      - name: M3 parity soak on every route, smoke (M3 gate)
+        if: matrix.part == 'soak'
+        run: python3 -B tests/core_routes/soak.py target/debug --smoke --report m3-soak-smoke.json
+
   core-dependencies:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
       # Licences, advisories, bans and sources of the new crates (§7.8).
-      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa
-        with:
-          command: check
-          arguments: --workspace --exclude telecodex
+      # The release binary, not its action: that one builds an image from
+      # Docker Hub, which can refuse the runner.
+      - name: cargo-deny
+        env:
+          DENY: cargo-deny-0.22.2-x86_64-unknown-linux-musl
+          DENY_SHA256: 9f831cfb5d03a5093c0810091a7bd3b5e4724a1288cbe5718d8ce8cef2590adf
+        run: |
+          curl -sSfL --retry 5 -o "$RUNNER_TEMP/deny.tar.gz" "https://github.com/EmbarkStudios/cargo-deny/releases/download/0.22.2/$DENY.tar.gz"
+          echo "$DENY_SHA256  $RUNNER_TEMP/deny.tar.gz" | sha256sum -c
+          tar xzf "$RUNNER_TEMP/deny.tar.gz" -C "$RUNNER_TEMP"
+          "$RUNNER_TEMP/$DENY/cargo-deny" --workspace --exclude telecodex check
       # Duplicated blocks of 50 tokens or more are reported, informative and
       # not blocking (§7.2): reviewers act on them.
       - name: Duplication report (informative)

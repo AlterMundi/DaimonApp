@@ -74,6 +74,9 @@ impl Core {
                 stop: None,
                 reachable: Vec::new(),
                 arbiter: new.arbiter,
+                automatic: crate::model::Automatic::default(),
+                untold_pause: None,
+                kept_texts: Vec::new(),
             });
             Ok(())
         })
@@ -97,6 +100,7 @@ impl Core {
                     return Ok(sid.clone());
                 }
             }
+            core.still_stopping(&conv)?;
             if core.live_turn_of(conversation).is_some() {
                 return Err(CoreError::Busy(conversation.clone()));
             }
@@ -104,11 +108,13 @@ impl Core {
             if let Some(mut old) = previous.clone() {
                 old.state = SessionState::Archived;
                 core.put_session(old.clone());
+                core.close_attempts(&old.id);
                 core.effect(Effect::End {
                     session: old.id.clone(),
                     restart: false,
                 });
                 core.links.remove(&old.id);
+                core.failures.remove(&old.id);
             }
             conv.revision += 1;
             let sid = SessionId::new(format!("{}~{}", conv.id, conv.revision));
@@ -184,6 +190,20 @@ impl Core {
     ) -> Result<(), CoreError> {
         self.run(now, |core| {
             let mut conv = core.conversation(conversation)?;
+            // A chain this conversation began loses its human authority now,
+            // in the stop's own write: a result that arrives later (also
+            // after resume) never sends the next hop (#1634).
+            let chains: Vec<_> = core
+                .state
+                .consultations
+                .values()
+                .filter(|c| c.from == *conversation && !c.chain_revoked)
+                .cloned()
+                .collect();
+            for mut c in chains {
+                c.chain_revoked = true;
+                core.put_consultation(c);
+            }
             if conv.stop.is_none() {
                 conv.stop = Some(StopRecord {
                     by: by.clone(),
@@ -207,21 +227,30 @@ impl Core {
                 .get(conversation)
                 .and_then(|c| c.stop.as_ref())
                 .is_some_and(|s| s.confirmed_at.is_none());
-            if unconfirmed && core.live_turn_of(conversation).is_some() {
-                if let Some(home) = core.home_address(conversation) {
-                    core.notice(
-                        home,
-                        Vec::new(),
-                        "Stopping: the current turn has been asked to stop.".into(),
-                    );
-                }
+            if unconfirmed && core.may_run(conversation) {
+                core.notice_home(
+                    conversation,
+                    Vec::new(),
+                    "Stopping: the current turn has been asked to stop.".into(),
+                );
             }
             Ok(())
         })
     }
 
+    /// Refuses what would go on beside something that was stopped and may run.
+    fn still_stopping(&self, conv: &Conversation) -> Result<(), CoreError> {
+        let unconfirmed = conv.stop.as_ref().is_some_and(|s| s.confirmed_at.is_none());
+        if unconfirmed && self.may_run(&conv.id) {
+            let why = self.waits_for(&conv.id);
+            return Err(CoreError::StillStopping(conv.id.clone(), why));
+        }
+        Ok(())
+    }
+
     /// The human resumes a stopped conversation. The goal stays paused until
-    /// the human resumes it too.
+    /// the human resumes it too. Refused until the stop is confirmed: what was
+    /// stopped may still run.
     pub fn resume(
         &mut self,
         now: Timestamp,
@@ -229,7 +258,9 @@ impl Core {
     ) -> Result<(), CoreError> {
         self.run(now, |core| {
             let mut conv = core.conversation(conversation)?;
+            core.still_stopping(&conv)?;
             if conv.stop.take().is_some() {
+                conv.automatic = crate::model::Automatic::default();
                 core.put_conversation(conv);
                 core.emit(EventKind::StopChanged {
                     conversation: conversation.clone(),
@@ -237,6 +268,27 @@ impl Core {
                 });
             }
             Ok(())
+        })
+    }
+
+    /// For an entry that has no answer to give the human who asked: tells a
+    /// resume that was refused ([`Core::resume`]) in the conversation.
+    pub fn resume_or_tell(
+        &mut self,
+        now: Timestamp,
+        conversation: &ConversationId,
+    ) -> Result<(), CoreError> {
+        self.run(now, |core| match core.resume(now, conversation) {
+            Err(CoreError::StillStopping(id, why)) => {
+                let text =
+                    format!("Not resumed: {why}. I tell you when it has stopped; resume it then.");
+                if core.notice_home(&id, Vec::new(), text) {
+                    Ok(())
+                } else {
+                    Err(CoreError::StillStopping(id, why))
+                }
+            }
+            result => result,
         })
     }
 
@@ -250,7 +302,10 @@ impl Core {
         objective: String,
         by: Author,
     ) -> Result<GoalView, CoreError> {
-        self.run(now, |core| core.set_goal_inner(conversation, objective, by))
+        self.run(now, |core| {
+            core.outside_input(conversation, &by);
+            core.set_goal_inner(conversation, objective, by)
+        })
     }
 
     fn set_goal_inner(
@@ -323,7 +378,7 @@ impl Core {
         }
     }
 
-    /// Resumes a paused goal.
+    /// Resumes a goal that is paused, or that the loop brake stopped.
     pub fn resume_goal(
         &mut self,
         now: Timestamp,
@@ -332,7 +387,9 @@ impl Core {
     ) -> Result<(), CoreError> {
         self.run(now, |core| {
             if let Some(mut g) = core.state.goals.get(conversation).cloned() {
-                if g.status == GoalStatus::Paused {
+                let braked = g.braked.take().is_some();
+                core.outside_input(conversation, &by);
+                if g.status == GoalStatus::Paused || (g.status == GoalStatus::Active && braked) {
                     g.status = GoalStatus::Active;
                     g.paused_by = None;
                     g.revision += 1;
@@ -401,6 +458,7 @@ impl Core {
             .ok_or(ContinuationRefusal::Held)?;
         if conv.stop.is_some()
             || session.state != SessionState::Open
+            || self.link(sid).leaving().is_some()
             || conv.session.as_ref() != Some(sid)
             || self.held(&conv.id, sid)
         {
@@ -417,13 +475,6 @@ impl Core {
         if goal.revision != goal_revision {
             return Err(ContinuationRefusal::StaleRevision);
         }
-        if goal
-            .braked
-            .as_ref()
-            .is_some_and(|b| b.revision == goal_revision)
-        {
-            return Err(ContinuationRefusal::Braked);
-        }
         let pending = self.state.originals.values().any(|o| {
             o.conversation == conv.id
                 && (o.author.is_human() || o.refers_to.is_some())
@@ -438,43 +489,15 @@ impl Core {
         if self.live_turn(sid).is_some() {
             return Err(ContinuationRefusal::Busy);
         }
+        if goal
+            .braked
+            .as_ref()
+            .is_some_and(|b| b.revision == goal_revision)
+            || self.loop_braked(conv)
+        {
+            return Err(ContinuationRefusal::Braked);
+        }
         Ok(())
-    }
-
-    /// The adapter braked a goal revision: recorded on the goal (which keeps
-    /// its status) and shown at the conversation's home.
-    pub(crate) fn on_continuation_braked(
-        &mut self,
-        sid: &SessionId,
-        goal_revision: u64,
-        reason: &str,
-    ) {
-        let Some(conv) = self.state.sessions.get(sid).map(|s| s.conversation.clone()) else {
-            return;
-        };
-        let Some(mut g) = self.state.goals.get(&conv).cloned() else {
-            return;
-        };
-        if g.revision != goal_revision {
-            return; // a newer revision is not braked by an older verdict
-        }
-        g.braked = Some(crate::model::Brake {
-            revision: goal_revision,
-            reason: reason.to_string(),
-            at: self.now,
-        });
-        self.put_goal(g);
-        self.emit(EventKind::ContinuationDecided {
-            conversation: conv.clone(),
-            decision: format!("braked: {reason}"),
-        });
-        if let Some(address) = self.home_address(&conv) {
-            self.notice(
-                address,
-                Vec::new(),
-                format!("The goal stopped continuing: {reason}. It is not marked complete; change it or resume it to go on."),
-            );
-        }
     }
 
     pub(crate) fn on_continuation_request(
@@ -497,18 +520,28 @@ impl Core {
                     originals: Vec::new(),
                     state: TurnState::Running,
                     started_at: self.now,
-                    deadline: self.now.plus(self.config.turn_deadline_ms),
+                    deadline: self.turn_deadline(self.now),
                     interrupt_requested: None,
                     progress: Vec::new(),
                     consultations: Vec::new(),
+                    stopped_early: None,
+                    refused: Vec::new(),
                 });
+                self.count_continuation(&session.conversation, &turn);
                 self.emit(EventKind::TurnStarted {
                     turn: turn.clone(),
                     conversation: session.conversation,
                 });
                 ContinuationDecision::Continue { turn }
             }
-            Err(reason) => ContinuationDecision::Refuse { reason },
+            Err(reason) => {
+                if reason == ContinuationRefusal::Braked
+                    && let Some(s) = self.state.sessions.get(sid).cloned()
+                {
+                    self.pause_spent(&s.conversation);
+                }
+                ContinuationDecision::Refuse { reason }
+            }
         };
         if let Some(s) = self.state.sessions.get(sid) {
             let conversation = s.conversation.clone();
@@ -571,13 +604,18 @@ impl Core {
         let Some(conv) = self.state.conversations.get(&session.conversation).cloned() else {
             return refused(ControllerRefusal::StaleCapability);
         };
-        let turn = turn
-            .and_then(|t| self.state.turns.get(t).cloned())
-            .filter(|t| t.session == *sid);
+        // The turn that runs sets the limits of every call, whatever turn the
+        // call names; only a call that names it has its authority.
+        let live = self.live_turn(sid);
+        let named = live.as_ref().filter(|t| turn == Some(&t.id));
+        let ended = named.is_none()
+            && turn
+                .and_then(|t| self.state.turns.get(t))
+                .is_some_and(|t| t.session == *sid);
         // An arbiter (or a turn answering an arbiter consultation) answers
         // once: no goal and no forwarding.
         let arbiter_turn = conv.arbiter
-            || turn.as_ref().is_some_and(|t| {
+            || live.as_ref().is_some_and(|t| {
                 t.originals.iter().any(|o| {
                     self.state
                         .originals
@@ -587,14 +625,33 @@ impl Core {
                         .is_some_and(|c| c.scope == ConsultScope::Arbiter && c.to == conv.id)
                 })
             });
+        if op != ControllerOp::GoalGet {
+            if ended {
+                return refused(ControllerRefusal::StaleCapability);
+            }
+            if arbiter_turn {
+                return refused(ControllerRefusal::OutOfScope);
+            }
+            // Stopped, or stopping: only the human's controls act.
+            if conv.stop.is_some() {
+                return refused(ControllerRefusal::Paused);
+            }
+        }
+        // A pause is the human's: the session neither replaces nor closes a
+        // paused goal, it waits for the decision to resume it.
+        let goal_paused = self
+            .state
+            .goals
+            .get(&conv.id)
+            .is_some_and(|g| g.status == GoalStatus::Paused);
         let ok = |goal: Option<GoalView>, consultation: Option<ConsultationId>| {
             ControllerReply::Ok { goal, consultation }
         };
         match op {
             ControllerOp::GoalGet => ok(Some(goal_view(self.state.goals.get(&conv.id))), None),
             ControllerOp::GoalSet { objective } => {
-                if arbiter_turn {
-                    return refused(ControllerRefusal::OutOfScope);
+                if goal_paused {
+                    return refused(ControllerRefusal::Paused);
                 }
                 match self.set_goal_inner(
                     &conv.id,
@@ -608,8 +665,8 @@ impl Core {
                 }
             }
             ControllerOp::GoalClear => {
-                if arbiter_turn {
-                    return refused(ControllerRefusal::OutOfScope);
+                if goal_paused {
+                    return refused(ControllerRefusal::Paused);
                 }
                 let view = self.clear_goal_inner(
                     &conv.id,
@@ -625,31 +682,37 @@ impl Core {
                 scope,
                 visibility,
             } => {
-                if arbiter_turn {
-                    return refused(ControllerRefusal::OutOfScope);
-                }
                 if !conv.reachable.contains(&to) || !self.state.conversations.contains_key(&to) {
                     return refused(ControllerRefusal::Unreachable);
                 }
-                let original = turn.as_ref().and_then(|t| {
-                    t.originals.iter().find_map(|o| {
-                        let o = self.state.originals.get(o)?;
-                        if o.author.is_human() {
-                            Some(o.id.clone())
-                        } else {
-                            o.refers_to.clone()
+                let (original, goal) = match named.map(|t| self.chain_authority(&conv, t)) {
+                    Some(Authority::Revoked) => {
+                        return refused(ControllerRefusal::ChainRevoked);
+                    }
+                    Some(Authority::None) => {
+                        if named.is_some_and(|t| t.kind == TurnKind::Originals) {
+                            return refused(ControllerRefusal::NoOriginal);
                         }
-                    })
-                });
-                if turn.as_ref().is_some_and(|t| t.kind == TurnKind::Originals)
-                    && original.is_none()
-                {
-                    return refused(ControllerRefusal::NoOriginal);
+                        (None, None)
+                    }
+                    Some(Authority::Human(o)) => (Some(o), None),
+                    Some(Authority::Goal(revision, author)) => (None, Some((revision, author))),
+                    None => (None, None),
+                };
+                if self.consult_depth(live.as_ref()) >= self.config.consult_chain_limit {
+                    return refused(ControllerRefusal::ConsultationChainTooLong);
+                }
+                // The loop brake charges the turn that runs; a call made while
+                // none runs is refused once a bound is spent.
+                if live.is_none() && self.loop_braked(&conv) {
+                    self.pause_spent(&conv.id);
+                    return refused(ControllerRefusal::Paused);
                 }
                 let cid = self.open_consultation(
                     &conv,
-                    turn.as_ref(),
+                    live.as_ref(),
                     original,
+                    goal,
                     to,
                     question,
                     scope,
@@ -660,12 +723,88 @@ impl Core {
         }
     }
 
+    /// The human authority a turn consults under (#1634). A human original
+    /// in the turn is its own authority. A chain's result (the return of a
+    /// consultation) carries the authority that opened the chain: the human
+    /// original it refers to, or the goal a human set, while that goal stays
+    /// active at the revision the consultation was opened under; never once
+    /// the human stopped the conversation after the chain began. A goal
+    /// continuation carries the authority of the human who set the goal, at
+    /// the revision it was checked against. Only for that chain: a turn
+    /// with none of these has no human authority.
+    fn chain_authority(&self, conv: &Conversation, turn: &Turn) -> Authority {
+        let goal = |revision: u64| {
+            self.state
+                .goals
+                .get(&conv.id)
+                .filter(|g| {
+                    g.status == GoalStatus::Active
+                        && g.revision == revision
+                        && g.updated_by.is_human()
+                })
+                .map(|g| Authority::Goal(revision, g.updated_by.clone()))
+        };
+        if let TurnKind::Continuation { goal_revision } = turn.kind {
+            return goal(goal_revision).unwrap_or(Authority::None);
+        }
+        let mut revoked = false;
+        for o in &turn.originals {
+            let Some(o) = self.state.originals.get(o) else {
+                continue;
+            };
+            if o.author.is_human() {
+                return Authority::Human(o.id.clone());
+            }
+            // Only the linked return of a consultation this conversation
+            // made carries its chain: a consultation request that reached
+            // this conversation (the question, not the answer) gives none
+            // (SabioGPT on #1671).
+            let Some(c) = o
+                .consultation
+                .as_ref()
+                .and_then(|c| self.state.consultations.get(c))
+                .filter(|c| {
+                    c.from == conv.id
+                        && c.return_to == conv.id
+                        && return_of(&c.state) == Some(&o.id)
+                })
+            else {
+                continue;
+            };
+            if c.chain_revoked {
+                revoked = true;
+                continue;
+            }
+            if let Some(h) = &c.original {
+                if o.refers_to.as_ref() == Some(h) {
+                    return Authority::Human(h.clone());
+                }
+                continue;
+            }
+            if let Some(revision) = c.goal_revision {
+                // The same goal: its revision and the human who set it.
+                match goal(revision).filter(
+                    |a| matches!(a, Authority::Goal(_, author) if *author == c.effective_author),
+                ) {
+                    Some(a) => return a,
+                    None => revoked = true,
+                }
+            }
+        }
+        if revoked {
+            Authority::Revoked
+        } else {
+            Authority::None
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn open_consultation(
         &mut self,
         conv: &Conversation,
-        turn: Option<&Turn>,
+        live: Option<&Turn>,
         original: Option<OriginalId>,
+        goal: Option<(u64, Author)>,
         to: ConversationId,
         question: String,
         scope: ConsultScope,
@@ -675,12 +814,11 @@ impl Core {
         let effective_author = original
             .as_ref()
             .and_then(|o| self.state.originals.get(o))
-            .map_or(
-                Author::Conversation {
-                    id: conv.id.clone(),
-                },
-                |o| o.author.clone(),
-            );
+            .map(|o| o.author.clone())
+            .or_else(|| goal.as_ref().map(|(_, author)| author.clone()))
+            .unwrap_or(Author::Conversation {
+                id: conv.id.clone(),
+            });
         let request = OriginalId::new(self.next_id("o"));
         self.put_original(Original {
             id: request.clone(),
@@ -715,6 +853,7 @@ impl Core {
             attempts: Vec::new(),
             declined_by: Vec::new(),
             dedup: None,
+            envelope: None,
         });
         self.emit(EventKind::OriginalReceived {
             original: request.clone(),
@@ -735,6 +874,11 @@ impl Core {
             deadline: self.now.plus(self.config.consultation_deadline_ms),
             result: Vec::new(),
             opened_at: self.now,
+            answer: None,
+            goal_revision: goal.map(|(revision, _)| revision),
+            chain_revoked: false,
+            depth: self.consult_depth(live),
+            stopped_early: None,
         });
         if let Some(h) = original {
             if let Some(mut o) = self.state.originals.get(&h).cloned() {
@@ -746,8 +890,8 @@ impl Core {
                 self.put_original(o);
             }
         }
-        if let Some(t) = turn {
-            let mut t = t.clone();
+        self.count_consult_round(&conv.id, live);
+        if let Some(mut t) = live.cloned() {
             t.consultations.push(cid.clone());
             self.put_turn(t);
         }
@@ -886,6 +1030,7 @@ impl Core {
         self.put_session(s);
         if let Some(mut c) = self.state.conversations.get(&conversation).cloned() {
             c.workspace.clone_from(&workspace);
+            let _ = self.hold_workspace(&workspace, true);
             self.put_conversation(c);
         }
         self.emit(EventKind::Relocated {
@@ -1020,9 +1165,9 @@ impl Core {
 
     // ---- resolve actions ------------------------------------------------
 
-    /// The human resolves an uncertain original. `send_again` queues it
-    /// again by the human's explicit decision; nothing is ever replayed
-    /// automatically.
+    /// A human settles an uncertain original, where the entry offers it: no
+    /// conversation waits for it. `send_again` queues it again by the human's
+    /// explicit decision; nothing is ever replayed automatically.
     pub fn resolve(
         &mut self,
         now: Timestamp,
@@ -1043,14 +1188,6 @@ impl Core {
                 Phase::Resolved { action }
             };
             core.force_phase(original, phase);
-            let session = core
-                .state
-                .conversations
-                .get(&o.conversation)
-                .and_then(|c| c.session.clone());
-            if let Some(sid) = session {
-                core.refresh_fence(&sid);
-            }
             Ok(())
         })
     }
@@ -1067,19 +1204,67 @@ impl Core {
             if !matches!(d.state, DeliveryState::Uncertain { .. }) {
                 return Err(CoreError::NotUncertain(id.0.clone()));
             }
-            d.state = if action == ResolveAction::SendAgain {
+            let again = action == ResolveAction::SendAgain;
+            if again && !core.sendable(&d) {
+                return Err(CoreError::Rejected(format!("{id}: its file is not here")));
+            }
+            d.state = if again {
                 DeliveryState::Pending
             } else {
                 DeliveryState::Resolved { action }
             };
-            core.put_delivery(d);
+            core.put_delivery(d.clone());
             Ok(())
         })
     }
 
     // ---- delivery receipts (transports) ----------------------------------
 
-    /// Deliveries a surface should publish, oldest first.
+    /// A notice from the core to an address, outside any turn: how an entry
+    /// answers an operation it does not offer (a command it has no
+    /// equivalent for) instead of dropping it or turning it into another one.
+    pub fn notify(
+        &mut self,
+        now: Timestamp,
+        address: crate::model::ReturnAddress,
+        text: String,
+    ) -> Result<(), CoreError> {
+        self.run(now, |core| {
+            core.notice(None, address, Vec::new(), text);
+            Ok(())
+        })
+    }
+
+    /// The same, about a state that changes: `state` is written with the
+    /// notice, as the last one told of `topic` ([`Core::told_state`]).
+    pub fn notify_state(
+        &mut self,
+        now: Timestamp,
+        address: crate::model::ReturnAddress,
+        text: String,
+        (topic, state): (&str, &str),
+    ) -> Result<(), CoreError> {
+        self.run(now, |core| {
+            core.notice(None, address, Vec::new(), text);
+            core.meta_writes
+                .push((format!("told:{topic}"), state.to_string()));
+            Ok(())
+        })
+    }
+
+    /// The state of `topic` that was told last, if any was.
+    pub fn told_state(&self, topic: &str) -> Result<Option<String>, CoreError> {
+        self.store.meta(&format!("told:{topic}"))
+    }
+
+    /// The owner's standing identity as it is now: a session takes it when
+    /// its next worker opens it. One that is open is not disturbed (#1605).
+    pub fn set_standing_identity(&mut self, text: String) {
+        self.config.adapter.standing_identity = Some(text);
+    }
+
+    /// Deliveries a surface should publish, oldest first. A late text of a
+    /// stopped or paused conversation waits for the human (#1680).
     pub fn pending_deliveries(&self, surface: Surface) -> Vec<Delivery> {
         let mut out: Vec<Delivery> = self
             .state
@@ -1088,6 +1273,7 @@ impl Core {
             .iter()
             .filter_map(|id| self.state.deliveries.get(id))
             .filter(|d| d.destination.surface == surface && d.state == DeliveryState::Pending)
+            .filter(|d| !self.late_text_waits(d))
             .cloned()
             .collect();
         out.sort_by(|a, b| (a.created_at, &a.id).cmp(&(b.created_at, &b.id)));
@@ -1095,8 +1281,17 @@ impl Core {
     }
 
     /// Records that a delivery is being handed to the surface. Must be
-    /// committed before the surface call.
+    /// committed before the surface call. Refused for a late text that must
+    /// wait: a Stop may have come after the surface read it.
     pub fn delivery_sending(&mut self, now: Timestamp, id: &DeliveryId) -> Result<(), CoreError> {
+        if self
+            .state
+            .deliveries
+            .get(id)
+            .is_some_and(|d| self.late_text_waits(d))
+        {
+            return Err(CoreError::DeliveryTransition(id.clone()));
+        }
         self.delivery_transition(now, id, |d, now| match d.state {
             DeliveryState::Pending => Some(DeliveryState::Sending { since: now }),
             _ => None,
@@ -1110,15 +1305,18 @@ impl Core {
         id: &DeliveryId,
         message: Option<String>,
     ) -> Result<(), CoreError> {
-        self.delivery_transition(now, id, move |d, now| match d.state {
-            DeliveryState::Sending { .. } | DeliveryState::Uncertain { .. } => {
-                Some(DeliveryState::Published { message, at: now })
-            }
-            _ => None,
-        })?;
+        // One commit: the delivery's acknowledgement and the publication
+        // receipts of the originals it covers (and only those) are written
+        // together, so neither is durable without the other.
         self.run(now, |core| {
+            core.delivery_transition(now, id, move |d, now| match d.state {
+                DeliveryState::Sending { .. } | DeliveryState::Uncertain { .. } => {
+                    Some(DeliveryState::Published { message, at: now })
+                }
+                _ => None,
+            })?;
             let d = delivery(core, id)?;
-            if d.kind == DeliveryKind::Answer {
+            if matches!(d.kind, DeliveryKind::Answer | DeliveryKind::File) {
                 for oid in &d.covers {
                     core.publication_receipt(oid);
                 }
@@ -1143,9 +1341,14 @@ impl Core {
         now: Timestamp,
         id: &DeliveryId,
     ) -> Result<(), CoreError> {
-        self.delivery_transition(now, id, |d, now| match d.state {
-            DeliveryState::Sending { .. } => Some(DeliveryState::Uncertain { since: now }),
-            _ => None,
+        self.run(now, |core| {
+            core.delivery_transition(now, id, |d, now| match d.state {
+                DeliveryState::Sending { .. } => Some(DeliveryState::Uncertain { since: now }),
+                _ => None,
+            })?;
+            let d = delivery(core, id)?;
+            core.file_unconfirmed(&d);
+            Ok(())
         })
     }
 
@@ -1175,13 +1378,32 @@ impl Core {
         })
     }
 
-    pub(crate) fn external_original(&mut self, sid: &SessionId, label: String, text: String) {
+    pub(crate) fn external_original(
+        &mut self,
+        sid: &SessionId,
+        id: Option<String>,
+        label: String,
+        text: String,
+    ) {
         let Some(mut s) = self.state.sessions.get(sid).cloned() else {
             return;
         };
+        let dedup = id.map(|id| format!("external:{id}"));
+        if dedup.as_ref().is_some_and(|key| {
+            let key = (s.conversation.clone(), key.clone());
+            self.state.dedup.contains_key(&key)
+        }) {
+            return;
+        }
         s.external_writes = true;
         let conversation = s.conversation.clone();
         self.put_session(s);
+        self.outside_input(
+            &conversation,
+            &Author::ExternalWriter {
+                label: label.clone(),
+            },
+        );
         let id = OriginalId::new(self.next_id("o"));
         self.put_original(Original {
             id: id.clone(),
@@ -1208,7 +1430,8 @@ impl Core {
             phase: Phase::Answered,
             attempts: Vec::new(),
             declined_by: Vec::new(),
-            dedup: None,
+            dedup,
+            envelope: None,
         });
         self.emit(EventKind::OriginalReceived {
             original: id,
@@ -1242,5 +1465,27 @@ pub(crate) fn goal_view(goal: Option<&Goal>) -> GoalView {
             revision: 0,
             status: None,
         },
+    }
+}
+
+/// The human authority a turn consults under (`Core::chain_authority`).
+enum Authority {
+    /// A human original: in the turn, or the one a chain's result refers to.
+    Human(OriginalId),
+    /// The goal a human set, at this revision, and that human.
+    Goal(u64, Author),
+    /// A chain's result whose authority ended (a stop, a withdrawn goal).
+    Revoked,
+    /// No human authority.
+    None,
+}
+
+/// The return original of a closed consultation.
+fn return_of(state: &ConsultationState) -> Option<&OriginalId> {
+    match state {
+        ConsultationState::Open => None,
+        ConsultationState::Returned { original } | ConsultationState::Expired { original } => {
+            Some(original)
+        }
     }
 }

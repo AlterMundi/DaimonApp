@@ -2,15 +2,16 @@
 //! bundle assert on. It uses the outcome vocabulary of the M1 bundle
 //! (`settled`, `held`, `in_flight`, `retained_unsent`, `uncertain`, ...).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::Serialize;
 
 use crate::engine::Core;
 use crate::ids::{ConversationId, OriginalId, SessionId, TurnId};
 use crate::model::{
-    Attempt, Author, Consultation, Delivery, DeliveryKind, Goal, Hold, InputKind, Obligation,
-    Phase, Receipts, SessionState, Surface, TurnKind, TurnResult, TurnState,
+    Attempt, Author, Consultation, Delivery, DeliveryKind, EarlyStop, Goal, Hold, InputKind,
+    KeptText, LoopPause, Obligation, Phase, Receipts, SessionState, Surface, TurnKind, TurnResult,
+    TurnState,
 };
 
 /// Everything observable about the core's state.
@@ -62,6 +63,12 @@ pub struct ConversationView {
     pub identity: Option<String>,
     /// Another writer may have written between turns.
     pub external_writes: bool,
+    /// Paused by the loop brake, with its reason, until a human message or
+    /// a new external result (#1636).
+    pub loop_paused: Option<LoopPause>,
+    /// Texts written outside any turn and kept, unpublished, because the
+    /// request that started the work is not certain (#1680).
+    pub kept_texts: Vec<KeptText>,
 }
 
 /// One original.
@@ -97,6 +104,93 @@ pub struct OriginalView {
     pub dedup: Option<String>,
 }
 
+/// One turn's answer to one original, as authored: its parts in order, all
+/// of them there, and the harness's status beside them (#1637).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LogicalAnswer {
+    /// The turn (a delivery without one: itself).
+    pub result: String,
+    /// The authored parts this original may see: delivery id and text.
+    pub parts: Vec<(String, String)>,
+    /// The harness stopped the answer early; without parts, before any text.
+    pub stopped_early: Option<EarlyStop>,
+}
+
+impl LogicalAnswer {
+    /// The authored text, the only one a declaration is read from.
+    #[must_use]
+    pub fn text(&self) -> String {
+        let texts: Vec<&str> = self.parts.iter().map(|p| p.1.as_str()).collect();
+        texts.join("\n\n")
+    }
+
+    /// `body` (the authored text as the receiver may see it) followed by the
+    /// harness's status, if any.
+    #[must_use]
+    pub fn rendered(&self, body: &str) -> String {
+        match &self.stopped_early {
+            Some(s) if self.parts.is_empty() => s.notice(false),
+            Some(s) => format!("{body}\n\n{}", s.notice(true)),
+            None => body.to_string(),
+        }
+    }
+}
+
+impl Observation {
+    /// The complete answers given to an original, for an executor that
+    /// returns them through the obligation ledger. A turn the harness
+    /// stopped before any text is one without parts; a turn that wrote
+    /// nothing for another reason, or nothing this original may see, gives
+    /// none.
+    #[must_use]
+    pub fn logical_answers(&self, original: &OriginalId) -> Vec<LogicalAnswer> {
+        let mut found: BTreeMap<String, Vec<&Delivery>> = BTreeMap::new();
+        for d in &self.deliveries {
+            if d.kind == DeliveryKind::Answer && d.covers.contains(original) {
+                let result = d.turn.as_ref().map_or(&d.id.0, |t| &t.0);
+                found.entry(result.clone()).or_default().push(d);
+            }
+        }
+        // Left without an answer by a turn stopped before any text.
+        let left = self.originals.iter().find(|o| &o.id == original);
+        let stopped = self
+            .turns
+            .iter()
+            .filter(|t| t.stopped_early.is_some())
+            .find(|t| match (left.map(|o| &o.phase), &t.result) {
+                (Some(Phase::Unanswered { turn }), Some(TurnResult::Completed { parts, .. })) => {
+                    &t.id == turn && parts.is_empty()
+                }
+                (Some(Phase::Interrupted), Some(TurnResult::Interrupted { .. })) => {
+                    t.originals.contains(original)
+                }
+                _ => false,
+            });
+        if let Some(t) = stopped {
+            found.entry(t.id.0.clone()).or_default();
+        }
+        found
+            .into_iter()
+            .filter(|(_, ds)| ds.first().is_none_or(|d| d.parts as usize == ds.len()))
+            .map(|(result, mut ds)| {
+                ds.sort_by_key(|d| d.part);
+                LogicalAnswer {
+                    stopped_early: self
+                        .turns
+                        .iter()
+                        .find(|t| t.id.0 == result)
+                        .and_then(|t| t.stopped_early.clone()),
+                    parts: ds
+                        .into_iter()
+                        .map(|d| (d.id.0.clone(), d.text.clone()))
+                        .collect(),
+                    result,
+                }
+            })
+            .collect()
+    }
+}
+
 /// One turn.
 #[derive(Debug, Clone, Serialize)]
 pub struct TurnView {
@@ -116,6 +210,9 @@ pub struct TurnView {
     pub originals: Vec<OriginalId>,
     /// Latest drafts.
     pub progress: Vec<String>,
+    /// The harness stopped its answer early, as reported (#1637).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stopped_early: Option<EarlyStop>,
 }
 
 /// A running turn's latest draft, for a surface's projection.
@@ -135,7 +232,7 @@ impl Core {
     /// live turns are looked at (a1), not the history.
     pub fn drafts(&self, surface: Surface) -> Vec<DraftView> {
         self.live_turns()
-            .filter(|t| t.state == TurnState::Running)
+            .filter(|t| self.may_speak(t))
             .filter_map(|t| {
                 let text = t.progress.last()?.clone();
                 let first = t
@@ -232,6 +329,8 @@ impl Core {
                     native_session: session.and_then(|s| s.native_session.clone()),
                     identity: session.and_then(|s| s.identity.clone()),
                     external_writes: session.is_some_and(|s| s.external_writes),
+                    loop_paused: c.automatic.paused.clone(),
+                    kept_texts: c.kept_texts.clone(),
                 }
             })
             .collect();
@@ -304,6 +403,7 @@ impl Core {
                 },
                 originals: t.originals.clone(),
                 progress: t.progress.clone(),
+                stopped_early: t.stopped_early.clone(),
             })
             .collect();
         Observation {

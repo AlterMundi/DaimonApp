@@ -1,5 +1,8 @@
 # Goose ACP foreground turn
 
+> Goose on the new core is pending for the next stage (#1632). Nobody starts it
+> before Nicolás launches that stage (2026-12-17). What follows is the old engine's.
+
 The [Gateway harness capability inventory](gateway-coverage.md) tracks the
 shared workflows, native features and qualification evidence across harnesses.
 
@@ -203,6 +206,18 @@ Claude) and `<grants>/<topicId>.json` holds a current grant, the worker adds
 the `home_publisher` stdio MCP server to the native session and allows its
 `read`, `publish` and `set-visibility` tools. Without a grant the session
 opens exactly as before.
+
+## DMK in an Antigravity topic
+
+When the owner profile selects `sharedMemory` (`command`, `bindingFile`,
+`bodyRef`), agy gets `dmk_recall` from the `matrix` server, as Qwen and
+MiniMax do. Each call checks the body, then gives the search or read its own
+30 s. A missing `action` is a search (a read with a `record_uid`), fields
+the tool does not know are ignored, and a request it cannot run returns its
+reason to the model. The reader gets a private copy of the binding bytes that
+were checked, removed when the call answers, never the owner's path. DMK
+writes go through the `dmk` command and the daimon-memory-kit skill, which
+an `unrestricted` profile reaches.
 
 ## Declined tools in an Antigravity topic
 

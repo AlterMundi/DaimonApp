@@ -148,6 +148,7 @@ impl Store {
         entry: SessionKey,
         native: &str,
         physical: &str,
+        local_turn: i64,
         return_id: &str,
         batch_revision: &str,
         task_id: &str,
@@ -172,9 +173,31 @@ impl Store {
             p.human == human && p.entry == entry && p.native == native && producer::bound(&tx, &p)?,
             "Private projection owner retired"
         );
+        // A Claude-served owner entry runs its heartbeat as a general delivery,
+        // whose physical identity is `claude-delivery:<local>`, while its
+        // controller calls carry the Claude worker's own turn id. The adapter
+        // supplies the local turn (tool arguments cannot), so that local turn
+        // proves the same physical execution; every check below still applies.
+        //
+        // While that delivery runs, its return is still `submitting` with no
+        // native turn: the delivery settles both only at its terminal, after
+        // the turn that reviews the batch has ended. As `heartbeat_reported`
+        // reviews a batch inside its delivery turn, the claim accepts the
+        // return carried by this running delivery; the execution check below
+        // still requires `claude-delivery:<local>` as its physical turn.
+        let delivery = format!("claude-delivery:{local_turn}");
+        let in_delivery =
+            r.local == Some(local_turn) && r.phase == "submitting" && r.native_turn.is_none();
+        let physical = if r.local == Some(local_turn)
+            && (in_delivery || r.native_turn.as_deref() == Some(delivery.as_str()))
+        {
+            delivery.as_str()
+        } else {
+            physical
+        };
         anyhow::ensure!(
-            r.native_turn.as_deref() == Some(physical)
-                && r.phase.starts_with("accepted")
+            (in_delivery
+                || r.native_turn.as_deref() == Some(physical) && r.phase.starts_with("accepted"))
                 && r.envelope["revision"] == batch_revision,
             "Private projection requires its current accepted return"
         );

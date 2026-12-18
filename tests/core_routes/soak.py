@@ -37,10 +37,10 @@ FAULTS = {
     'worker_crash': ('claude-sdk', 'any', 'real: the adapter worker exits after the harness accepted the original'),
     'gateway_restart': ('claude-sdk', 'any', 'real: the test entry (core) is SIGKILLed during a turn and started again'),
     'telegram_restart': ('claude-sdk', 'any', 'real (fake Bot API): the Bot API refuses connections for 2 s during a turn'),
-    'acp_reconnect': ('acp-qwen', 'acp', 'real: the ACP agent process is killed mid-turn (the connection drops) and '
+    'acp_reconnect': ('acp-antigravity', 'acp', 'real: the ACP agent process is killed mid-turn (the connection drops) and '
                       'the adapter reconnects a new one to the same session'),
     'quota_refusal': ('claude-sdk', 'any', 'simulated: the harness refuses the prompt for quota before any work'),
-    'expired_permits': ('claude-console', 'any', 'simulated: the identity host refuses the binding for a window, then renews'),
+    'expired_permits': ('codex', 'any', 'simulated: the identity host refuses the binding for a window, then renews'),
     'deploy_rollback': ('claude-sdk', 'any', 'real: SIGTERM with an active turn, a copy of the binary from another path, then back'),
     'lost_outcome': ('claude-sdk', 'any', 'simulated: the harness accepts, drafts, and never sends an outcome'),
 }
@@ -145,10 +145,15 @@ class Soak:
         with bot.lock:
             shown = [m for m in bot.sent + bot.drafts
                      if m.get('chat_id') == chat and m.get('message_thread_id') == thread and tag in m.get('text', '')]
-            complete = [m for m in bot.sent if m.get('x_kind') == 'answer' and tag in m.get('text', '')
+            complete = [m for m in bot.sent if m.get('x_kind') in ('answer', 'progress') and tag in m.get('text', '')
                         and m.get('message_thread_id') == thread]
             notices = [m for m in bot.sent if m.get('x_kind') == 'notice' and m.get('message_thread_id') == thread
                        and m.get('t', 0) >= o['sent']]
+        if any(m['x_kind'] == 'progress' for m in complete):
+            # A message told while its turn ran is (part of) the answer once
+            # the core made it so at the turn's end (#1687).
+            answers = {d['id'] for d in self.entry.observe()['deliveries'] if d['kind'] == 'answer'}
+            complete = [m for m in complete if m['x_kind'] == 'answer' or m.get('x_delivery') in answers]
         return (min((m['t'] for m in shown), default=None), min((m['t'] for m in complete), default=None), notices)
 
     def view(self, o, obs):
@@ -235,11 +240,8 @@ class Soak:
                 hit = self.send(route, topic, directive({'worker_crash': 'crash_after_accept_once',
                                                          'lost_outcome': 'lost_outcome_once'}[name]), name)
                 os_.append(hit)
-                # Uncertain: never replayed; the human resolves it (C4).
-                v = self.wait(hit, ('uncertain', 'settled'), 60)
-                ev['before_resolution'] = v and v['outcome']
-                if v and v['outcome'] == 'uncertain':
-                    e.resolve(original=v['id'], action='settled')
+                # Uncertain: never replayed, and nobody has to settle it (C4).
+                self.wait(hit, ('uncertain', 'settled'), 60)
             elif name == 'quota_refusal':
                 hit = self.send(route, topic, directive('quota_once'), name)
                 os_.append(hit)
@@ -252,10 +254,7 @@ class Soak:
                 if armed:
                     os.kill(pid, signal.SIGKILL)  # the connection drops
                     ev['killed'] = True
-                v = self.wait(hit, ('uncertain', 'settled'), 60)
-                ev['before_resolution'] = v and v['outcome']
-                if v and v['outcome'] == 'uncertain':
-                    e.resolve(original=v['id'], action='settled')
+                self.wait(hit, ('uncertain', 'settled'), 60)
             elif name == 'telegram_restart':
                 hit = self.send(route, topic, 'slow=1000', name)
                 os_.append(hit)
@@ -353,12 +352,11 @@ class Soak:
         """The specific evidence each fault needs (all must hold)."""
         once = ev.get('exposures') == 1  # exposed once: never replayed
         if name in ('worker_crash', 'lost_outcome'):
-            return {'uncertain before the human resolved it': ev.get('before_resolution') == 'uncertain',
-                    'resolved by the human': ev.get('outcome') == 'resolved',
+            return {'uncertain': ev.get('outcome') == 'uncertain',
                     'exposed once, never replayed': once}
         if name == 'acp_reconnect':
             return {'the ACP agent was killed mid-turn': ev.get('killed') is True,
-                    'uncertain or settled after the drop': ev.get('before_resolution') in ('uncertain', 'settled'),
+                    'uncertain or settled after the drop': ev.get('outcome') in ('uncertain', 'settled'),
                     'exposed once, never replayed': once,
                     'a new agent serves the session': ev.get('new_agent_serves') is True}
         if name == 'quota_refusal':

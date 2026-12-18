@@ -375,7 +375,7 @@ def control(spec, binary, *args, attempts=12, sleep=time.sleep):
     raise Failed(f"owner control {' '.join(args)}: {str(last)[-300:]}")
 
 
-def candidate_checks(spec, release):
+def candidate_checks(spec, release, sleep=time.sleep):
     """Preflight of the candidate with the rewritten profile, worker and console profile checks."""
     checks = []
     result = run(as_user(spec, [release / "daimon-gateway", "--preflight", spec["config"]]), timeout=120)
@@ -388,9 +388,17 @@ def candidate_checks(spec, release):
                        "detail": (result.stderr or result.stdout).strip()[-300:]})
     for console in spec["consoles"]:
         profile = Path(spec["console_profiles"]) / console
-        result = run(as_user(spec, ["python3", release / "adapters/claude/console-worker.py", "--check-profile",
-                                    profile]), timeout=120)
-        checks.append({"check": f"console {console}", "ok": result.returncode == 0,
+        argv = as_user(spec, ["python3", release / "adapters/claude/console-worker.py", "--check-profile", profile])
+        result = run(argv, timeout=120)
+        attempts = 1
+        if result.returncode != 0:
+            # The check verifies the console's subscription live; one failed
+            # verification (Eko default-46, 2026-12-16) is retried once before
+            # it fails the whole update. A real profile fault fails twice.
+            sleep(10)
+            result = run(argv, timeout=120)
+            attempts = 2
+        checks.append({"check": f"console {console}", "ok": result.returncode == 0, "attempts": attempts,
                        "detail": (result.stderr or result.stdout).strip()[-300:]})
     return checks
 

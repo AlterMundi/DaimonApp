@@ -7,12 +7,12 @@ mod common;
 use std::collections::BTreeMap;
 
 use common::{Sim, c, caps, config, human};
-use daimon_core::Store;
 use daimon_core::contract::{AdapterEvent, IdentityCheck, Request, SteerAck};
 use daimon_core::ids::TurnId;
 use daimon_core::model::{
     AttemptState, EvidenceKind, InterruptCause, RefusalReason, ResultPart, TurnResult,
 };
+use daimon_core::{CoreError, Store};
 use proptest::prelude::*;
 
 #[derive(Debug, Clone)]
@@ -61,14 +61,13 @@ fn result(kind: u8) -> TurnResult {
                 text: "ok".into(),
                 audience: None,
             }],
+            files: Vec::new(),
         },
         2 => TurnResult::RefusedBeforeWork {
             reason: RefusalReason::Busy,
             reset: None,
         },
-        3 => TurnResult::Interrupted {
-            cause: InterruptCause::Requested,
-        },
+        3 => TurnResult::interrupted(InterruptCause::Requested),
         _ => TurnResult::Uncertain,
     }
 }
@@ -195,12 +194,38 @@ proptest! {
                 }
                 Op::Resume => {
                     let t = s.t();
-                    s.core.resume(t, &c("c1")).unwrap();
+                    let stopping = s.obs().conversations[0].stop_state.as_deref() == Some("stopping");
+                    let resumed = s.core.resume(t, &c("c1"));
+                    prop_assert!(match &resumed {
+                        Ok(()) => !stopping,
+                        Err(e) => stopping && matches!(e, CoreError::StillStopping(..)),
+                    }, "{resumed:?}, stopping: {stopping}");
                     s.drain();
                 }
             }
             check(&s, &mut results)?;
         }
+        // Whatever happened, the conversation goes on by itself: the next
+        // worker confirms a stop.
+        s.exit(&sid);
+        s.boot(&sid);
+        let t = s.t();
+        s.core.resume(t, &c("c1")).unwrap();
+        s.drain();
+        let serve = |s: &mut Sim| {
+            s.sent.clear();
+            s.exit(&sid);
+            s.boot(&sid);
+            s.advance(2_000);
+            if let Some((turn, _)) = s.take_prepare(&sid) {
+                s.event(&sid, AdapterEvent::Prepared { turn: turn.clone() });
+                s.outcome(&sid, &turn, result(0));
+            }
+        };
+        (0..6).for_each(|_| serve(&mut s));
+        let last = s.say("c1", "still there?");
+        serve(&mut s);
+        prop_assert_eq!(s.outcome_of(&last), "settled");
         // No original is ever lost.
         let o = s.obs();
         for id in &received {

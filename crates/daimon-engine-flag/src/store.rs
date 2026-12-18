@@ -20,8 +20,8 @@ use crate::{ConversationKey, Engine, FlagError, Owner};
 
 /// 2: `obligations.epoch` and `obligations.withdrawn_at` (review r10)
 /// migrated onto stores created before them, and the ordered
-/// `obligation_log` (cross-check items 5 and 9).
-const SCHEMA_VERSION: &str = "2";
+/// `obligation_log` (cross-check items 5 and 9). 3: `obligations.content`.
+const SCHEMA_VERSION: &str = "3";
 
 const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS owners(conversation TEXT PRIMARY KEY, engine TEXT NOT NULL,
         revision INTEGER NOT NULL, position INTEGER NOT NULL, changed_at INTEGER NOT NULL);
@@ -41,7 +41,7 @@ const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS owners(conversation TEXT PRIMAR
         engine TEXT NOT NULL, until INTEGER NOT NULL);
      CREATE TABLE IF NOT EXISTS obligations(id TEXT PRIMARY KEY, requester TEXT NOT NULL, executor TEXT NOT NULL,
         instruction TEXT NOT NULL, author TEXT NOT NULL, state TEXT NOT NULL, created_at INTEGER NOT NULL,
-        epoch TEXT NOT NULL DEFAULT '', withdrawn_at INTEGER);
+        epoch TEXT NOT NULL DEFAULT '', withdrawn_at INTEGER, content TEXT);
      CREATE TABLE IF NOT EXISTS obligation_events(event_id TEXT PRIMARY KEY, obligation TEXT NOT NULL REFERENCES obligations(id),
         kind TEXT NOT NULL, body TEXT NOT NULL, emitted_by TEXT NOT NULL, emitted_at INTEGER NOT NULL,
         receipt TEXT, delivered_by TEXT, delivered_at INTEGER);
@@ -303,12 +303,14 @@ impl FlagStore {
         }
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute_batch(SCHEMA)?;
+        tx.execute_batch(crate::intent::INTENTS)?;
         // Columns added after the table was first created: `CREATE TABLE IF
         // NOT EXISTS` leaves an existing table as it was (cross-check item
         // 9). Existing rows, their ids and receipts, stay as they are.
         for (column, definition) in [
             ("epoch", "TEXT NOT NULL DEFAULT ''"),
             ("withdrawn_at", "INTEGER"),
+            ("content", "TEXT"),
         ] {
             let sql =
                 "SELECT EXISTS(SELECT 1 FROM pragma_table_info('obligations') WHERE name = ?1)";
@@ -622,6 +624,28 @@ impl FlagStore {
         now: u64,
         limit: usize,
     ) -> Result<Vec<JournalEntry>, FlagError> {
+        self.claim_in(engine, None, now, limit)
+    }
+
+    /// As [`FlagStore::claim`], for one conversation only: a host that
+    /// serves one conversation never reserves another's items.
+    pub fn claim_conversation(
+        &mut self,
+        engine: Engine,
+        key: &ConversationKey,
+        now: u64,
+        limit: usize,
+    ) -> Result<Vec<JournalEntry>, FlagError> {
+        self.claim_in(engine, Some(key.as_str()), now, limit)
+    }
+
+    fn claim_in(
+        &mut self,
+        engine: Engine,
+        only: Option<&str>,
+        now: u64,
+        limit: usize,
+    ) -> Result<Vec<JournalEntry>, FlagError> {
         let tx = self.tx()?;
         expire_in(&tx, now)?;
         let found = entries(
@@ -631,9 +655,10 @@ impl FlagStore {
                  WHERE COALESCE((SELECT engine FROM owners o WHERE o.conversation = j.conversation), 'old') = ?1
                    AND NOT EXISTS(SELECT 1 FROM handovers h WHERE h.conversation = j.conversation)
                    AND j.seq > COALESCE((SELECT position FROM cursors c WHERE c.conversation = j.conversation AND c.engine = ?1), 0)
+                   AND (?3 IS NULL OR j.conversation = ?3)
                  ORDER BY j.seq LIMIT ?2"
             ),
-            &[&engine.as_str(), &i64::try_from(limit).unwrap_or(i64::MAX)],
+            &[&engine.as_str(), &i64::try_from(limit).unwrap_or(i64::MAX), &only],
         )?;
         for e in &found {
             set_cursor(&tx, &e.conversation, engine, e.seq)?;
@@ -657,6 +682,21 @@ impl FlagStore {
                 "SELECT {ENTRY_COLUMNS} FROM journal WHERE taken_by = ?1 AND applied = 0 ORDER BY seq"
             ),
             &[&engine.as_str()],
+        )
+    }
+
+    /// As [`FlagStore::unapplied`], for one conversation only.
+    pub fn unapplied_conversation(
+        &self,
+        engine: Engine,
+        key: &ConversationKey,
+    ) -> Result<Vec<JournalEntry>, FlagError> {
+        entries(
+            &self.conn,
+            &format!(
+                "SELECT {ENTRY_COLUMNS} FROM journal WHERE taken_by = ?1 AND applied = 0 AND conversation = ?2 ORDER BY seq"
+            ),
+            &[&engine.as_str(), &key.as_str()],
         )
     }
 
@@ -692,6 +732,23 @@ impl FlagStore {
         let n = tx.execute(
             "DELETE FROM admissions WHERE engine = ?1",
             params![engine.as_str()],
+        )?;
+        tx.commit()?;
+        Ok(n as u64)
+    }
+
+    /// As [`FlagStore::release_engine_admissions`], for one conversation: a
+    /// host that serves one conversation restarts without touching the
+    /// admissions of another host of the same engine.
+    pub fn release_conversation_admissions(
+        &mut self,
+        engine: Engine,
+        key: &ConversationKey,
+    ) -> Result<u64, FlagError> {
+        let tx = self.tx()?;
+        let n = tx.execute(
+            "DELETE FROM admissions WHERE engine = ?1 AND conversation = ?2",
+            params![engine.as_str(), key.as_str()],
         )?;
         tx.commit()?;
         Ok(n as u64)
@@ -749,6 +806,10 @@ impl FlagStore {
         }
         if handover_of(&tx, key)?.is_some() {
             return Err(FlagError::HandoverInProgress(key.clone()));
+        }
+        // Crosscheck review: the owner settles an open stop before it lets go.
+        if crate::intent::stop_open(&tx, key)? {
+            return Err(FlagError::StopSettling(key.clone()));
         }
         let n: i64 = tx.query_row("SELECT COUNT(*) FROM history", [], |r| r.get(0))?;
         let h = Handover {

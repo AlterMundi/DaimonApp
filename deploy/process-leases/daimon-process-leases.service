@@ -1,0 +1,10 @@
+[Unit]
+Description=End process leases that expired or lost their owner, once
+Documentation=https://github.com/AlterMundi/DaimonApp/blob/master/docs/process-leases.md
+
+[Service]
+Type=oneshot
+# Example: point this at the release the host serves.
+ExecStart=/usr/bin/python3 -B %h/daimon-gateway/current/scripts/process_lease.py reap --grace 10m
+TimeoutStartSec=900
+UMask=0077

@@ -11,10 +11,58 @@ import pathlib
 import re
 import subprocess
 import time
+import uuid
 
-KEYS = {'reply', 'slow', 'hold', 'parts', 'private', 'quota_once', 'busy_once', 'quota_after_work',
+KEYS = {'steer_late', 'steer_order', 'start_reply_late', 'reply', 'slow', 'hold', 'parts', 'private', 'quota_once', 'busy_once', 'quota_after_work',
         'crash_before_commit_once', 'crash_after_accept_once', 'lost_outcome_once', 'consult', 'arbiter',
-        'consulted_slow', 'goal', 'goal_clear', 'hook_delay', 'external', 'env_probe', 'steer_silent', 'soak', 'native_goal_active', 'steer_drop', 'reply_empty', 'repeat_continuations', 'finish_after'}
+        'consulted_slow', 'goal', 'goal_clear', 'hook_delay', 'env_probe', 'steer_silent', 'soak', 'native_goal_active', 'steer_drop', 'reply_empty', 'repeat_continuations', 'finish_after', 'tool_steps', 'stop_reason',
+        # Claude's stream-JSON face only (tests/core_routes/claude_checks.py)
+        'nested', 'result_only', 'final', 'late_result', 'ask_tool', 'tool_sleep', 'steer_drop_first', 'eof_exit', 'says_first', 'queue_steers',
+        # #1680: a tool runs, silent, for the turn's whole wait; work left in
+        # the background wakes the session MS after the turn, for wake_slow.
+        # With end_first, Claude streams a message's end before the message
+        # itself, after a subagent's own message and end.
+        # wake=silent says nothing, wake=notice only notifies (the next wake
+        # reports for both), wake=early notifies before the turn's own result;
+        # wake_anon names no tool, wake_text is what it says.
+        # deaf: the harness never hears an interrupt; approval: Codex asks to
+        # run a command, and approval.json keeps the answer.
+        'deaf', 'approval',
+        'long_tool', 'background', 'wake_slow', 'end_first', 'wake', 'wake_anon', 'wake_text',
+        # #1687: how the model starts to work (see `first_work`), in a turn
+        # or after the steer that carries it.
+        # work_after is how long it thinks before that.
+        'work_first', 'tool_ms', 'work_after',
+        # #1665: a hook of a tool ends Claude's turn (`continue: false`).
+        'hook_stop',
+        # #1629, Antigravity's face: `asks` asks permission for these MCP
+        # tools (SERVER/TOOL+SERVER/TOOL) in every shape it has for one;
+        # `refuse` refuses the prompt once with this message; with
+        # wake_stall the work in the background never ends by itself, and
+        # wake_gap is the time between the two pieces of its report;
+        # asked_quota runs out of quota once, right after asking to run a
+        # command and before it reports that it did.
+        # awaits is background work, for MS, whose end the prompt waits for.
+        'asks', 'refuse', 'wake_stall', 'wake_gap', 'asked_quota', 'awaits',
+        # #1631, Muse's face: the context its last model step reports, and
+        # the reset its quota refusal names.
+        'tokens', 'quota_reset',
+        # The result of its work in the background is told in the turn that
+        # runs then (wake_joins); an interrupt of its own turn takes effect
+        # late, or is refused (wake_stop=late|refused).
+        # With monitor it is of a kind that is told of after its process ended.
+        'wake_joins', 'wake_stop', 'monitor',
+        # #1555, Muse's face: the 3D job it saves in this turn, or in its own.
+        'model', 'wake_model', 'late_model', 'accepted', 'check',
+        # sends=A+B writes these files in the workspace and the answer names
+        # them (A? is not written, /PATH is absolute); with `early` the first
+        # draft does too (early=bare ends with the name, early=line with its
+        # newline, else another begins), as a complete message with `message`
+        # (Codex, Claude, Muse); with `quoted` it only shows how that is written.
+        # tail=TEXT is the last line of that answer.
+        # aside=A names it in a text that is not in the answer: commentary
+        # (Codex, Muse), a draft that is given up (Claude), a thought (ACP).
+        'sends', 'early', 'quoted', 'message', 'tail', 'aside'}
 
 
 def parse(text):
@@ -28,8 +76,48 @@ def parse(text):
     return d
 
 
+def unruled(text):
+    """Without the kit's rule of the first words (#1687), which no model
+    repeats and only the last input of a prompt carries."""
+    return re.sub(r'\n\[Before any tool call, [^\]]*\]', '', text)
+
+
 def strip(text):
+    """The text without its directives."""
+    text = unruled(text)
     return re.sub(r'\[fixture:[^\]]*\]', '', text).strip()
+
+
+def first_work(native, d, text, say, start, finish, asked=None):
+    """A model that works (#1687). `work_first=speak` says what it will do
+    and then calls its tool; `parallel` calls two tools at once without a
+    word, and `obey` one: both speak once they are asked to; `mute` never
+    does. `start(tools, step)` calls tools in one model message and returns
+    those that run; `finish(tool)` is after their work, `tool_ms` later.
+    `asked()` tells whether the model was steered, where nothing refuses."""
+    mode = d.get('work_first')
+    if not mode:
+        return
+    time.sleep(float(d.get('work_after') or 0) / 1000.0)
+    name = strip(text).split('\n\n')[-1].split(': ', 1)[-1][:40]
+    both, refusals = mode == 'parallel', 0
+    for step in range(1 if mode == 'speak' else 5):
+        told = mode in ('obey', 'parallel', 'mute') and (refusals or (asked and asked()))
+        if mode == 'speak' or (told and mode != 'mute'):
+            say(f'Understood: {name}')
+            mode = 'spoke'
+        tools = [f'w{step}a', f'w{step}b'] if both else [f'w{step}']
+        ran = start(tools, f'msg-{uuid.uuid4()}')
+        refusals += len(ran) < len(tools)
+        if ran:
+            time.sleep(float(d.get('tool_ms') or 300) / 1000.0)
+        for tool in ran:
+            finish(tool)
+            native.record.setdefault('effects', []).append(
+                {'tool': tool, 'for': name, 'refusals': refusals, 't': time.time()})
+            native.save()
+        if ran and (asked is None or mode == 'spoke' or step >= 2):
+            return
 
 
 class Native:
@@ -58,11 +146,14 @@ class Native:
     def received(self, via, text):
         self.record['history'].append({'via': via, 'text': text, 'original': None, 't': time.time()})
         self.save()
+        for name in str(parse(text).get('sends') or '').split('+'):
+            if name and not name.endswith('?'):
+                (pathlib.Path(self.record['workspace']) / name).write_text(f'{name} of {self.record["id"]}')
 
     def once(self, key, text):
         # Once per input carrying the directive, whatever else shares its turn.
         blocks = [b for b in text.split('\n\n') if '[fixture:' in b and key in b] or [text]
-        tag = key + '@' + hashlib.sha256(blocks[0].encode()).hexdigest()[:16]
+        tag = key + '@' + hashlib.sha256(unruled(blocks[0]).encode()).hexdigest()[:16]
         lock = self.state / 'fixture-once.lock'
         with open(lock, 'a') as f:
             fcntl.flock(f, fcntl.LOCK_EX)
@@ -84,7 +175,8 @@ class Mcp:
     """An MCP client of the controller helper the adapter configured. Every
     launch strips the environment, as a harness may (F16)."""
 
-    def __init__(self, command, args):
+    def __init__(self, command, args, refuses=None):
+        self.refuses = refuses
         self.proc = subprocess.Popen([command, *args], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                      stderr=subprocess.DEVNULL, env={}, text=True)
         self.n = 0
@@ -104,6 +196,11 @@ class Mcp:
                 return msg.get('result')
 
     def tool(self, name, arguments):
+        if self.refuses:
+            listed = {t['name']: t for t in (self.call('tools/list', {}) or {}).get('tools', [])}
+            refusal = self.refuses(listed.get(name, {}))
+            if refusal:
+                return False, refusal
         r = self.call('tools/call', {'name': name, 'arguments': arguments}) or {}
         text = ''.join(c.get('text', '') for c in r.get('content', []))
         return (not r.get('isError'), text)
@@ -116,16 +213,17 @@ class Mcp:
             self.proc.kill()
 
 
-def controller(mcp_spec, d, prompt):
+def controller(mcp_spec, d, prompt, refuses=None):
     """The model's controller calls a directive asks for; returns what the
-    answer says about them."""
+    answer says about them. `refuses(tool)` is the harness's own refusal of a
+    listed tool, if any."""
     if not mcp_spec:
         return None, None
     consulted = hook = None
     need = d.get('consult') or d.get('arbiter') or d.get('goal') or d.get('goal_clear') or d.get('env_probe')
     if not need:
         return None, None
-    m = Mcp(*mcp_spec)
+    m = Mcp(*mcp_spec, refuses)
     try:
         target = d.get('consult') or d.get('arbiter')
         if target:
@@ -157,8 +255,25 @@ def controller(mcp_spec, d, prompt):
     return consulted, hook
 
 
-def compose(prompt, d, consulted, steered, hook, earlier, continuation=None, memory=()):
-    if d.get('reply_empty') and continuation is None:
+def naming(d):
+    """The lines of an answer that name the files it sends."""
+    lines = [f'<daimon-file>{n.rstrip("?")}</daimon-file>' for n in str(d.get('sends') or '').split('+') if n]
+    return '\n'.join(['```', *lines, '```'] if d.get('quoted') else lines)
+
+
+def aside(d):
+    return f'I could send this:\n{naming({"sends": d["aside"]})}'
+
+
+def compose(prompt, d, *told, **more):
+    parts = answer_parts(prompt, d, *told, **more)
+    if d.get('sends') and len(parts) < 2:
+        return ['\n'.join([*parts[-1:], naming(d), *([d['tail']] if d.get('tail') else [])])]
+    return parts
+
+
+def answer_parts(prompt, d, consulted, steered, hook, earlier, continuation=None, memory=()):
+    if d.get('reply_empty'):  # a continuation's are its goal's objective's
         return []
     if continuation is not None:
         text = continuation
@@ -198,4 +313,6 @@ def soak_mark(state, d, kind, once=None):
 
 def working(d):
     """The first draft a fixture shows; it carries the soak key."""
+    if d.get('early'):
+        return f'Working\n{naming(d)}' + {'bare': '', 'line': '\n'}.get(d['early'], '\n<daimon-fi')
     return f"soak:{d['soak']} working" if d.get('soak') else 'Working'

@@ -19,6 +19,19 @@ class Returning(WorkflowJourney):
         self.return_turns = {}
         super().__init__(binary)
 
+    rollout = None  # The session's own log, for the one who reads a detached turn.
+
+    def read_rollout(self, message, send):
+        method = message.get('method'); p = message.get('params', {}); ident = message.get('id')
+        if not self.rollout or method not in ('thread/turns/list', 'thread/read') or p['threadId'] != self.web_thread:
+            return False
+        if method == 'thread/turns/list':
+            send({'id': ident, 'error': {'code': -32601, 'message': 'list_turns is unsupported'}})
+        else:
+            assert p['includeTurns'] is False
+            send({'id': ident, 'result': {'thread': {'id': self.web_thread, 'path': str(self.rollout)}}})
+        return True
+
     def stop(self):
         if self.process:
             self.process.send_signal(signal.SIGINT)
@@ -207,7 +220,6 @@ class CompletionRace(Returning):
     def __init__(self, binary, ack_after_terminal=False):
         self.ack_after_terminal=ack_after_terminal
         self.recovery_seen = threading.Event()
-        self.rollout = None
         super().__init__(binary)
 
     def handle_extra_rpc(self, message, send):
@@ -241,12 +253,7 @@ class CompletionRace(Returning):
                     'text': 'Original human collector retained its own answer.'}})
                 self.broadcast(self.web_thread, 'turn/completed', {'turn': {'id': self.old_turn, 'status': 'completed'}})
             return True
-        if self.rollout and method == 'thread/turns/list' and p['threadId'] == self.web_thread:
-            send({'id': ident, 'error': {'code': -32601, 'message': 'list_turns is unsupported'}})
-            return True
-        if self.rollout and method == 'thread/read' and p['threadId'] == self.web_thread:
-            assert p['includeTurns'] is False
-            send({'id': ident, 'result': {'thread': {'id': self.web_thread, 'path': str(self.rollout)}}})
+        if self.read_rollout(message, send):
             self.recovery_seen.set()
             return True
         return super().handle_extra_rpc(message, send)

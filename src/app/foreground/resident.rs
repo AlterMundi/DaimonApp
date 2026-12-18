@@ -813,9 +813,20 @@ pub(super) fn verify_terminated_claude_writer(
     let Some(start) = input.first() else {
         anyhow::bail!("The Claude writer never started");
     };
+    // A turn writes to the session it resumed or to the one it created; a
+    // created one exists only once Claude took the original.
+    let created = accepted
+        && start["resume"].is_null()
+        && start["freshNativeSessionId"] == native
+        && output.first().is_some_and(|prepared| {
+            prepared["type"] == "prepare_submission"
+                && prepared["nativeSessionId"] == native
+                && prepared["sessionScope"] == scope
+        });
     ensure!(
-        start["type"] == "start" && start["resume"] == json!({"sessionId": native, "scope": scope}),
-        "The Claude writer did not resume the pinned native session"
+        start["type"] == "start"
+            && (created || start["resume"] == json!({"sessionId": native, "scope": scope})),
+        "The Claude writer neither resumed nor created the pinned native session"
     );
     let observed = output
         .iter()
@@ -1901,6 +1912,34 @@ mod unreleased_console_tests {
             verify_terminated_claude_writer(&config, attempt, "other", "native", "scope", true)
                 .is_err()
         );
+        // The turn that created the session (Eko topic 69921) retires the same.
+        db.execute(
+            "UPDATE input SET frame=?1 WHERE seq=1",
+            [frame(
+                json!({"type":"start","resume":null,"freshNativeSessionId":"native"}),
+            )],
+        )?;
+        verify_terminated_claude_writer(&config, attempt, "root", "native", "scope", true)?;
+        assert!(
+            verify_terminated_claude_writer(&config, attempt, "root", "native", "other", true)
+                .is_err()
+        );
+        db.execute(
+            "UPDATE input SET frame=?1 WHERE seq=1",
+            [frame(
+                json!({"type":"start","resume":null,"freshNativeSessionId":"elsewhere"}),
+            )],
+        )?;
+        assert!(
+            verify_terminated_claude_writer(&config, attempt, "root", "native", "scope", true)
+                .is_err()
+        );
+        db.execute(
+            "UPDATE input SET frame=?1 WHERE seq=1",
+            [frame(
+                json!({"type":"start","resume":{"sessionId":"native","scope":"scope"}}),
+            )],
+        )?;
         db.execute(
             "INSERT INTO output VALUES(3,?1)",
             [frame(

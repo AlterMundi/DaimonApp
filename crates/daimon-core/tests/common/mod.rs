@@ -14,7 +14,8 @@ use daimon_core::ids::{
     ConversationId, HarnessName, HumanId, OriginalId, SessionId, Timestamp, TurnId,
 };
 use daimon_core::model::{
-    Audience, Author, Embodiment, InputKind, ResultPart, ReturnAddress, Surface, TurnResult,
+    Audience, Author, EarlyStop, Embodiment, InputKind, ResultPart, ReturnAddress, Surface,
+    TurnResult,
 };
 use daimon_core::observe::{Observation, OriginalView};
 use daimon_core::{Core, CoreConfig, Effect, Store};
@@ -101,7 +102,8 @@ impl Sim {
             caps: BTreeMap::new(),
             default_caps: caps,
             version: "v1".into(),
-            seq: 1_000,
+            // Never the keys of an earlier run: time moves faster than them.
+            seq: u32::try_from(now).unwrap(),
         };
         sim.drain();
         sim
@@ -261,11 +263,82 @@ impl Sim {
                     },
                     audience,
                     dedup: Some(format!("u{}", self.seq)),
+                    envelope: None,
                 },
             )
             .unwrap();
         self.drain();
         r.original
+    }
+
+    /// A session request of another engine's conversation `100:7`, as the
+    /// entries receive it: obligation `r1`, instruction `i1`.
+    pub fn session_request(&mut self, conv: &str, text: &str) -> OriginalId {
+        let name = "session_request r1 from 100:7".into();
+        self.request_from(conv, text, Author::Module { name })
+    }
+
+    pub fn request_from(&mut self, conv: &str, text: &str, author: Author) -> OriginalId {
+        let t = self.t();
+        // Request r1 is instruction i1, r2 is i2.
+        let dedup = match &author {
+            Author::Session { request, .. } => request.replacen('r', "i", 1),
+            _ => "i1".into(),
+        };
+        let received = self.core.receive(
+            t,
+            Incoming {
+                conversation: c(conv),
+                author,
+                surface: Surface::Internal,
+                kind: InputKind::Text,
+                text: text.into(),
+                attachments: Vec::new(),
+                return_address: ReturnAddress {
+                    surface: Surface::Internal,
+                    conversation: conv.into(),
+                    message: None,
+                },
+                audience: Audience::Everyone,
+                dedup: Some(format!("instruction:{dedup}")),
+                envelope: None,
+            },
+        );
+        self.drain();
+        received.unwrap().original
+    }
+
+    /// Ends a turn whose harness stopped early (#1637): `text` as its one
+    /// part, or no part at all.
+    pub fn stop_early(
+        &mut self,
+        sid: &SessionId,
+        turn: &TurnId,
+        text: Option<&str>,
+        stop: (&str, bool),
+    ) {
+        self.event(
+            sid,
+            AdapterEvent::Outcome {
+                turn: turn.clone(),
+                result: TurnResult::Completed {
+                    parts: text
+                        .map(|text| ResultPart {
+                            text: text.into(),
+                            audience: None,
+                        })
+                        .into_iter()
+                        .collect(),
+                    files: Vec::new(),
+                },
+                ran_tool: None,
+                stopped_early: Some(EarlyStop {
+                    reason: stop.0.into(),
+                    can_continue: stop.1,
+                    ..EarlyStop::default()
+                }),
+            },
+        );
     }
 
     pub fn module(&mut self, conv: &str, text: &str) -> OriginalId {
@@ -332,6 +405,7 @@ impl Sim {
                     text: text.into(),
                     audience: None,
                 }],
+                files: Vec::new(),
             },
         );
     }
@@ -342,6 +416,8 @@ impl Sim {
             AdapterEvent::Outcome {
                 turn: turn.clone(),
                 result,
+                ran_tool: None,
+                stopped_early: None,
             },
         );
     }

@@ -47,7 +47,9 @@ fn outcome_written_once() {
     s.complete(&sid, &turn, "second");
     assert_eq!(s.original(&id).answers, 1);
     let t = s.obs().turns.into_iter().find(|t| t.id == turn).unwrap();
-    assert!(matches!(t.result, Some(TurnResult::Completed { parts }) if parts[0].text == "first"));
+    assert!(
+        matches!(t.result, Some(TurnResult::Completed { parts, .. }) if parts[0].text == "first")
+    );
 }
 
 /// At most one turn per session; human originals go ahead of module work.
@@ -141,7 +143,10 @@ fn steer_attempt_states_and_late_ack() {
                         text: "both".into(),
                         audience: None,
                     }],
+                    files: Vec::new(),
                 }),
+                stopped_early: None,
+                given: None,
             }],
         },
     );
@@ -319,6 +324,7 @@ fn delivery_is_separate_from_result() {
                     audience: None,
                 },
             ],
+            files: Vec::new(),
         },
     );
     let ds = s
@@ -694,9 +700,7 @@ fn stop_is_stopped_only_on_confirmation() {
     s.outcome(
         &s1,
         &turn,
-        TurnResult::Interrupted {
-            cause: daimon_core::model::InterruptCause::Requested,
-        },
+        TurnResult::interrupted(daimon_core::model::InterruptCause::Requested),
     );
     assert_eq!(stop_state(&s, "c1").as_deref(), Some("stopped"));
     assert_eq!(stopped_notices(&s), 1);
@@ -719,6 +723,86 @@ fn stop_is_stopped_only_on_confirmation() {
         "stopped before the end was observed"
     );
     s.exit(&s1);
+    assert_eq!(stop_state(&s, "c1").as_deref(), Some("stopped"));
+}
+
+/// A stop is one state until what was stopped is proven to have ended: a resume
+/// before that is refused with what it waits for, and changes nothing.
+#[test]
+fn a_resume_before_the_stop_is_confirmed_is_refused() {
+    let end_caps = daimon_core::contract::Capabilities {
+        interrupt: Some(daimon_core::contract::InterruptSupport::EndWorker),
+        ..caps()
+    };
+    let mut s = Sim::with(config(), Store::memory().unwrap(), end_caps);
+    let sid = s.conversation("c1", "alpha");
+    s.say("c1", "work");
+    s.start(&sid);
+    let t = s.t();
+    s.core.stop(t, &c("c1"), &human()).unwrap();
+    s.drain();
+    let next = s.say("c1", "and then");
+    let refused = |s: &mut Sim, why: &str| {
+        let t = s.t();
+        let told = s.obs().deliveries.len();
+        let refused = s.core.resume(t, &c("c1")).unwrap_err().to_string();
+        assert!(refused.contains(why), "{refused}");
+        assert_eq!(s.obs().deliveries.len(), told);
+        // An entry that cannot answer tells it, once for each time it is asked.
+        let t = s.t();
+        s.core.resume_or_tell(t, &c("c1")).unwrap();
+        let last = s.obs().deliveries.into_iter().skip(told);
+        let last: Vec<_> = last.map(|d| d.text).collect();
+        assert!(
+            last.len() == 1 && last[0].starts_with("Not resumed: "),
+            "{last:?}"
+        );
+        assert!(last[0].contains(why), "{last:?}");
+        assert_eq!(stop_state(s, "c1").as_deref(), Some("stopping"));
+        s.drain();
+    };
+    refused(&mut s, "the alpha worker was told to end and it has not");
+    // The host tried, and could not see all of it end.
+    let t = s.t();
+    s.core.on_adapter_unended(t, &sid, 4242);
+    refused(&mut s, "worker process 4242 (alpha)");
+    s.advance(5_000);
+    refused(&mut s, "worker process 4242 (alpha)");
+    let late = |s: &Sim| {
+        let told = s.obs().deliveries.into_iter().map(|d| d.text);
+        told.filter(|t| t.starts_with("Not stopped yet: worker process 4242"))
+            .count()
+    };
+    assert_eq!((late(&s), stopped_notices(&s)), (1, 0));
+    s.exit(&sid);
+    assert_eq!((late(&s), stopped_notices(&s)), (1, 1));
+    let t = s.t();
+    s.core.resume(t, &c("c1")).unwrap();
+    s.drain();
+    s.boot(&sid);
+    s.serve(&sid, "done");
+    assert_eq!(s.outcome_of(&next), "settled");
+    assert_eq!(stop_state(&s, "c1"), None);
+}
+
+/// A worker that ended by itself, and left something that may still run: a
+/// stop waits for that too, and nothing is given to the worker meanwhile.
+#[test]
+fn a_stop_waits_for_what_a_lost_worker_left() {
+    let mut s = Sim::new();
+    let sid = s.conversation("c1", "alpha");
+    let t = s.t();
+    s.core.on_adapter_unended(t, &sid, 4242);
+    s.say("c1", "work");
+    assert!(
+        s.take_prepare(&sid).is_none(),
+        "given to a worker that is gone"
+    );
+    let t = s.t();
+    s.core.stop(t, &c("c1"), &human()).unwrap();
+    s.drain();
+    assert_eq!(stop_state(&s, "c1").as_deref(), Some("stopping"));
+    s.exit(&sid);
     assert_eq!(stop_state(&s, "c1").as_deref(), Some("stopped"));
 }
 
@@ -812,6 +896,7 @@ fn no_authorized_part_keeps_the_obligation_open() {
                     id: daimon_core::ids::HumanId::new("7"),
                 }),
             }],
+            files: Vec::new(),
         },
     );
     let o = s.original(&id);
@@ -896,6 +981,7 @@ fn consultation_return_keeps_part_audiences() {
                         }),
                     },
                 ],
+                files: Vec::new(),
             },
         );
         let (_, inputs) = s.take_prepare(&owner).unwrap();
@@ -1053,6 +1139,8 @@ fn dissociated_receipts_change_nothing() {
         AdapterEvent::Outcome {
             turn: t2.clone(),
             result: TurnResult::Uncertain,
+            ran_tool: None,
+            stopped_early: None,
         },
     );
     let after = serde_json::to_string(
@@ -1190,6 +1278,7 @@ fn late_steer_ack_without_an_authorized_part_stays_open() {
                     id: daimon_core::ids::HumanId::new("7"),
                 }),
             }],
+            files: Vec::new(),
         },
     );
     s.event(
@@ -1259,6 +1348,8 @@ fn recovered_prepared_only_turn_is_withdrawn() {
                 turn: turn.clone(),
                 attempts: vec![(inputs[0].attempt.clone(), SteerAck::Declined)],
                 outcome: None,
+                stopped_early: None,
+                given: None,
             }],
         },
     );

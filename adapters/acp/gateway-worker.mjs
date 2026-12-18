@@ -16,7 +16,7 @@ import { runGooseTurn } from './goose-turn.mjs';
 import { retainedImages } from './images.mjs';
 import { sharedSkill } from './shared-skills.mjs';
 import { validateSessionId } from './turn.mjs';
-import { recallProperties, sharedMemory, validSharedMemory } from './shared-memory.mjs';
+import { DmkRequestError, RECALL_TIMEOUT_MS, recallProperties, sharedMemory, validSharedMemory } from './shared-memory.mjs';
 import { HOME_PUBLISHER_SERVER, HOME_PUBLISHER_TOOLS, homePublisherRegistration, validHomePublisherSelection } from '../home/registration.mjs';
 import { MATRIX_CHAT_SERVER, matrixMessagingRegistration, validMatrixMessagingSelection } from './matrix-messaging.mjs';
 import { selectedWorkspace, validTopicWorkspaceRoot } from './topic-workspace.mjs';
@@ -199,15 +199,12 @@ async function serveMcp(binding) {
         }
         if (params?.name === RECALL && binding.sharedMemory) {
           try {
-            const signal = AbortSignal.timeout(8000);
-            await observe(binding, signal);
-            // agy may attach an explanation for its permission prompt.
-            const args = { ...params.arguments };
-            delete args.toolSummary;
-            const value = await sharedMemory(binding, args, signal);
+            await observe(binding, AbortSignal.timeout(8000));
+            const value = await sharedMemory(binding, params.arguments, AbortSignal.timeout(RECALL_TIMEOUT_MS));
             response.result = { content: [{ type: 'text', text: JSON.stringify(value) }] };
-          } catch {
-            response.result = { isError: true, content: [{ type: 'text', text: 'Shared memory unavailable for this request.' }] };
+          } catch (error) {
+            const text = error instanceof DmkRequestError ? error.message : 'Shared memory unavailable for this request.';
+            response.result = { isError: true, content: [{ type: 'text', text }] };
           }
           break;
         }
@@ -297,6 +294,16 @@ async function main(path) {
       fields.push('nativeTools');
       if (!['sandboxed', 'unrestricted'].includes(profile.nativeTools)) {
         throw new Error('Invalid Antigravity native tool selection');
+      }
+    }
+    if (agy && Object.hasOwn(profile, 'approvedMcpTools')) {
+      // Owner-approved MCP tools from servers Antigravity mounts itself (for
+      // example daimon_drive/*): approved without a prompt, never widened by a turn.
+      fields.push('approvedMcpTools');
+      const approved = profile.approvedMcpTools;
+      if (!Array.isArray(approved) || approved.length > 32
+          || !approved.every(name => typeof name === 'string' && /^mcp_[a-z0-9_]{1,96}\*?$/.test(name))) {
+        throw new Error('Invalid Antigravity approved MCP tool selection');
       }
     }
     if (agy && Object.hasOwn(profile, 'bodyGuidanceFile')) {
@@ -402,8 +409,7 @@ async function main(path) {
     const matrixMessaging = agy && !acknowledgement
       ? await matrixMessagingRegistration(profile) : undefined;
     const matrixChatTools = matrixMessaging
-      ? matrixMessaging.tools.map(name => `mcp_${MATRIX_CHAT_SERVER}_${name}`) : [];
-    let instructions;
+      ? matrixMessaging.tools.map(name => `mcp_${MATRIX_CHAT_SERVER}_${name}`) : [];    let instructions;
     if (acknowledgement) {
       instructions = '[Read-only acknowledgement requested by Gateway]\n'
         + 'State what you understood and how you would approach the attributed handoff. Do not perform the work. '
@@ -463,7 +469,8 @@ async function main(path) {
         },
         allowedTools: ['mcp_matrix_' + STATUS, ...(bridge ? ['mcp_matrix_' + CONTROLLER, 'mcp_matrix_' + SESSION_GOAL.name] : []), ...(selectedMemory ? ['mcp_matrix_' + MEMORY] : []),
           ...(sharedSkillsDirectory ? ['mcp_matrix_' + SKILL] : []),
-          ...(profile.sharedMemory ? ['mcp_matrix_' + RECALL] : []), ...homeTools, ...matrixChatTools],
+          ...(profile.sharedMemory ? ['mcp_matrix_' + RECALL] : []), ...homeTools, ...matrixChatTools,
+          ...(profile.approvedMcpTools ?? [])],
       } : {}),
       mcpServers: [{ name: 'matrix', command: process.execPath,
         args: [fileURLToPath(import.meta.url), '--matrix-mcp'],

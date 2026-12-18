@@ -3,6 +3,13 @@
     "AdapterConfig": {
       "description": "Everything the adapter needs to reach its own services, given explicitly\n(never taken from the harness's ambient environment; F16).",
       "properties": {
+        "outputs": {
+          "description": "A directory of this session alone where the adapter keeps a copy of the\nfiles its turns made until the core has them (1.9, #1555). Absent: it\nnames them where they are, in the workspace.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "placeholders": {
           "description": "Placeholders the adapter's helper processes need (for example a seat\nproxy placeholder).",
           "items": {
@@ -36,6 +43,13 @@
             "type": "array"
           },
           "type": "array"
+        },
+        "standing_identity": {
+          "description": "The owner's standing identity (1.9, #1605), for the harness at the\nhighest rank it has. The adapter attests the name in `open`, never\nthis text. Absent: the name is all there is.",
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
       "required": [
@@ -99,6 +113,11 @@
         {
           "description": "The session could not be opened.",
           "properties": {
+            "ended": {
+              "default": false,
+              "description": "All that an earlier worker of the session ran has ended (1.10): the\nsession is this one's, though it cannot open. Absent: not known.",
+              "type": "boolean"
+            },
             "event": {
               "const": "open_failed",
               "type": "string"
@@ -179,7 +198,55 @@
           "type": "object"
         },
         {
-          "description": "Work happened (a tool ran) with this spend.",
+          "description": "The harness completed an authored message while its turn goes on (1.7,\noptional, #1687): the core delivers it at once where a person waits.\nThe outcome still carries every part of the result, and the core then\ndelivers only the rest.",
+          "properties": {
+            "event": {
+              "const": "message",
+              "type": "string"
+            },
+            "number": {
+              "description": "Its number in the turn: the same one is the same message.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "text": {
+              "description": "Text.",
+              "type": "string"
+            },
+            "turn": {
+              "$ref": "#/$defs/TurnId",
+              "description": "Turn."
+            }
+          },
+          "required": [
+            "event",
+            "turn",
+            "number",
+            "text"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Work goes on for a person's message that has no words yet, after\neverything the adapter could do to get them first (1.7, optional,\n#1687): the core tells the person so.",
+          "properties": {
+            "event": {
+              "const": "silent",
+              "type": "string"
+            },
+            "turn": {
+              "$ref": "#/$defs/TurnId",
+              "description": "Turn."
+            }
+          },
+          "required": [
+            "event",
+            "turn"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Work happened (a tool ran, or still runs) with this spend. It is also\nthe evidence that keeps a turn within its deadline, which measures\nsilence: an adapter repeats it, with no spend, while one tool runs\nfor long or the model works without writing text (1.6).",
           "properties": {
             "event": {
               "const": "work",
@@ -242,9 +309,27 @@
               "const": "outcome",
               "type": "string"
             },
+            "ran_tool": {
+              "description": "Whether a tool ran in the turn, when the adapter can tell (1.4,\n#1636). Absent means unknown, never \"no\".",
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
             "result": {
               "$ref": "#/$defs/TurnResult",
               "description": "Result."
+            },
+            "stopped_early": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/EarlyStop"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The harness ended a completed result before the answer's own end\n(1.5, #1637). Absent: nothing to report."
             },
             "turn": {
               "$ref": "#/$defs/TurnId",
@@ -255,6 +340,40 @@
             "event",
             "turn",
             "result"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Text the native session wrote outside any turn: after an interrupt,\nor woken by its own background work (1.6, #1680). Sent again with the\nsame id after a reopen, for a core that may have missed it.",
+          "properties": {
+            "event": {
+              "const": "late_text",
+              "type": "string"
+            },
+            "id": {
+              "description": "Its id, unique and stable: the core publishes each one once.",
+              "type": "string"
+            },
+            "text": {
+              "description": "Text.",
+              "type": "string"
+            },
+            "turn": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/TurnId"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The turn that started the work, when the adapter knows it."
+            }
+          },
+          "required": [
+            "event",
+            "id",
+            "text"
           ],
           "type": "object"
         },
@@ -415,36 +534,18 @@
           "type": "object"
         },
         {
-          "description": "The adapter's brake: it will not ask to continue this goal revision\n(repetition or spend without progress). The goal is not completed (1.2).",
-          "properties": {
-            "event": {
-              "const": "continuation_braked",
-              "type": "string"
-            },
-            "goal_revision": {
-              "description": "The revision braked.",
-              "format": "uint64",
-              "minimum": 0,
-              "type": "integer"
-            },
-            "reason": {
-              "description": "Why.",
-              "type": "string"
-            }
-          },
-          "required": [
-            "event",
-            "goal_revision",
-            "reason"
-          ],
-          "type": "object"
-        },
-        {
-          "description": "Input someone wrote directly into the native session.",
+          "description": "Input someone wrote directly into the native session. With an id it may\nbe sent again after a reopen, for a core that may have missed it (1.9).",
           "properties": {
             "event": {
               "const": "external_original",
               "type": "string"
+            },
+            "id": {
+              "description": "Its id, unique and stable: the core keeps each one once.",
+              "type": [
+                "string",
+                "null"
+              ]
             },
             "label": {
               "description": "Attribution.",
@@ -730,7 +831,7 @@
         },
         {
           "const": "braked",
-          "description": "The adapter's brake stopped this revision (1.2).",
+          "description": "The loop brake paused the conversation until a human message or a new\nexternal result (1.2, #1636).",
           "type": "string"
         }
       ]
@@ -844,7 +945,7 @@
       "oneOf": [
         {
           "const": "stale_capability",
-          "description": "The capability belongs to an older session revision.",
+          "description": "The capability belongs to an older session revision, or the call\nnames a turn of the session that already ended.",
           "type": "string"
         },
         {
@@ -865,6 +966,21 @@
         {
           "const": "no_original",
           "description": "A consultation needs a turn covering an original.",
+          "type": "string"
+        },
+        {
+          "const": "chain_revoked",
+          "description": "The turn delivers a chain's result whose human authority ended: the\nhuman stopped the conversation after the chain began, or the goal\nthat authorized it was withdrawn or changed (#1634).",
+          "type": "string"
+        },
+        {
+          "const": "paused",
+          "description": "The human stopped the conversation, the loop brake paused it, or its\ngoal is paused: a human message or decision comes first (1.4, #1636).",
+          "type": "string"
+        },
+        {
+          "const": "consultation_chain_too_long",
+          "description": "The question this turn serves already comes from a chain of as many\nconsultations as are allowed, each opened to serve the one before:\nanswer it without forwarding it (1.7, #1679).",
           "type": "string"
         }
       ]
@@ -961,6 +1077,28 @@
         "version",
         "profile",
         "capabilities"
+      ],
+      "type": "object"
+    },
+    "EarlyStop": {
+      "description": "The harness ended a completed turn before its answer's own end (an\noutput or request limit, a refusal), as the adapter reports it (#1637);\nor the core stopped the turn at its deadline (#1680).\nIt is a status, never part of the authored answer: what the worker\ndeclared is read without it, and [`EarlyStop::notice`] renders it for\nwhoever receives the answer.",
+      "properties": {
+        "can_continue": {
+          "default": false,
+          "description": "The same conversation can continue the answer. False when unknown,\nand for a refusal.",
+          "type": "boolean"
+        },
+        "deadline": {
+          "description": "Set by the core only: its deadline stopped the turn, not the harness.",
+          "type": "boolean"
+        },
+        "reason": {
+          "description": "The harness's own reason.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "reason"
       ],
       "type": "object"
     },
@@ -1313,6 +1451,16 @@
           },
           "type": "array"
         },
+        "given": {
+          "description": "The attempts that may have reached the harness (1.9): any other was lost\nwith the worker before that. None where the adapter cannot tell.",
+          "items": {
+            "$ref": "#/$defs/AttemptId"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
         "outcome": {
           "anyOf": [
             {
@@ -1323,6 +1471,17 @@
             }
           ],
           "description": "The outcome the native record holds, if any."
+        },
+        "stopped_early": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/EarlyStop"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "As in [`AdapterEvent::Outcome`] (1.5)."
         },
         "turn": {
           "$ref": "#/$defs/TurnId",
@@ -1689,11 +1848,82 @@
         }
       ]
     },
+    "Surface": {
+      "description": "Where an original came from and where its answer goes.",
+      "oneOf": [
+        {
+          "const": "telegram",
+          "description": "A Telegram chat or topic.",
+          "type": "string"
+        },
+        {
+          "const": "web",
+          "description": "The web client (DaimonApp).",
+          "type": "string"
+        },
+        {
+          "const": "matrix",
+          "description": "A Matrix (Tribe) conversation.",
+          "type": "string"
+        },
+        {
+          "const": "internal",
+          "description": "Inside the core: module returns and consultations between conversations.",
+          "type": "string"
+        }
+      ]
+    },
     "Timestamp": {
       "description": "Milliseconds since the Unix epoch.",
       "format": "uint64",
       "minimum": 0,
       "type": "integer"
+    },
+    "TurnFile": {
+      "description": "A file a turn made (contract 1.9, #1555). The digest binds the content:\nthe core sends exactly these bytes or none.",
+      "properties": {
+        "audience": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Audience"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Only originals with this audience get it, as with a part. Absent: the\none audience of the turn."
+        },
+        "bytes": {
+          "description": "Size in bytes.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "digest": {
+          "description": "`sha256:` and the digest in lower-case hexadecimal.",
+          "type": "string"
+        },
+        "media_type": {
+          "description": "Media type.",
+          "type": "string"
+        },
+        "name": {
+          "description": "The name the person sees.",
+          "type": "string"
+        },
+        "path": {
+          "description": "Where the core reads it, absolute: inside the conversation's workspace\nor the output directory of `open`, and not through a link.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "path",
+        "name",
+        "media_type",
+        "bytes",
+        "digest"
+      ],
+      "type": "object"
     },
     "TurnId": {
       "description": "One adapter execution.",
@@ -1725,6 +1955,24 @@
           "$ref": "#/$defs/OriginalId",
           "description": "The original."
         },
+        "place": {
+          "description": "Names where the answer goes and who may read it there (1.8, #1629):\nequal names, equal readers. Absent: not known.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "surface": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Surface"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Where a person wrote it (1.10, #1611). Absent: no person did."
+        },
         "text": {
           "description": "Text.",
           "type": "string"
@@ -1746,6 +1994,13 @@
         {
           "description": "The harness finished.",
           "properties": {
+            "files": {
+              "description": "The files it made for whoever asked (contract 1.9).",
+              "items": {
+                "$ref": "#/$defs/TurnFile"
+              },
+              "type": "array"
+            },
             "parts": {
               "description": "The answer, in parts.",
               "items": {
@@ -1799,6 +2054,13 @@
             "cause": {
               "$ref": "#/$defs/InterruptCause",
               "description": "Why."
+            },
+            "parts": {
+              "description": "What it had written by then (contract 1.6).",
+              "items": {
+                "$ref": "#/$defs/ResultPart"
+              },
+              "type": "array"
             },
             "result": {
               "const": "interrupted",

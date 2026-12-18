@@ -3,8 +3,7 @@
 //! Codex behind the contract: one `codex app-server` per session over
 //! standard input and output (JSON-RPC lines). A thread is the native
 //! session; `turn/start` submits after the core's commit, `turn/steer`
-//! delivers into the running turn, `turn/interrupt` stops it, and
-//! `thread/read` is the native history read for late evidence. The
+//! delivers into the running turn, `turn/interrupt` stops it. The
 //! controller tools reach Codex as an MCP server in the thread's
 //! configuration.
 //!
@@ -19,17 +18,26 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::sync::mpsc::Sender;
+use std::time::{Duration, Instant};
 
-use daimon_adapter_kit::{Backend, End, Journal, Kit, Native, OpenReq, Proc};
+use daimon_adapter_kit::{
+    Backend, CONTROLLER, End, Kit, Native, Offer, OpenReq, Picture, Proc, SteerAnswer, Transport,
+    bridge,
+};
 use daimon_core::contract::{Capabilities, ControllerOp, GoalView, InterruptSupport, NativeGoal};
+use daimon_core::ids::{AttemptId, ConversationId};
 use daimon_core::model::GoalStatus;
 use daimon_core::model::Spend;
 use serde_json::{Value, json};
 
 const START: Duration = Duration::from_secs(30);
+/// How long a thread held by another Codex process is waited for.
+const WRITER_WAIT: Duration = Duration::from_secs(10);
+/// Codex's refusal to resume a thread another process holds.
+const ACTIVE_WRITER: &str = "already has an active writer";
 
 #[derive(Default)]
 struct Codex {
@@ -42,13 +50,16 @@ struct Codex {
     draft: String,
     worked: bool,
     error: Option<Value>,
-    held: Vec<String>,
     open_req: Option<OpenParams>,
+    /// The last `turn/start` has no native turn id yet.
     starting: bool,
+    /// The request id of that `turn/start`.
+    start_id: String,
     after_turn: bool,
+    /// Codex reported the thread idle since its last turn started.
+    resting: bool,
     idle: u64,
     mirrored: Option<String>,
-    user_items: Option<u64>,
     /// Codex confirmed the goal state last asked for.
     synced: bool,
     /// The core goal revision last mirrored (asked of Codex).
@@ -57,16 +68,30 @@ struct Codex {
     goal_inflight: bool,
     /// A newer goal state waits for that answer.
     goal_dirty: bool,
+    /// The tool calls held by our `PreToolUse` hook, the ones it asked
+    /// about, and the model steps seen (each ends with its token usage).
+    held_tools: HashMap<String, Sender<Value>>,
+    asked_tools: HashSet<String>,
+    steps: u64,
+    /// The trust of that hook alone (`hooks.state` of the thread).
+    trust: Value,
+    /// The thread was resumed, so it keeps the standing identity it has.
+    resumed: bool,
+    /// The pictures of this turn's messages, by the text they go with.
+    pictures: HashMap<String, Vec<Picture>>,
 }
 
 struct OpenParams {
+    conversation: ConversationId,
     identity: String,
     mcp: Vec<String>,
+    hook: String,
 }
 
 enum Pending {
-    Start(String),
-    Steer(String),
+    Start,
+    /// A steer of the running turn (`expectedTurnId`: never of another).
+    Steer(AttemptId),
     /// A native goal change (paused mirror or clear) awaiting its answer,
     /// for this thread and core goal revision.
     Goal {
@@ -75,50 +100,58 @@ enum Pending {
     },
 }
 
-fn text_input(text: &str) -> Value {
-    json!([{ "type": "text", "text": text, "text_elements": [] }])
-}
+/// Tools a hook cannot hold where Codex starts them unasked (a web search
+/// runs at the provider).
+const TOOLS: [&str; 7] = [
+    "commandExecution",
+    "fileChange",
+    "mcpToolCall",
+    "dynamicToolCall",
+    "collabAgentToolCall",
+    "webSearch",
+    "imageGeneration",
+];
 
-fn user_text(item: &Value) -> String {
-    item["content"]
-        .as_array()
-        .map(|c| {
-            c.iter()
-                .filter_map(|x| x["text"].as_str())
-                .collect::<Vec<_>>()
-                .join("")
-        })
-        .unwrap_or_default()
-}
-
-impl Codex {
-    fn flush_held(&mut self, out: &mut Vec<Native>) {
-        for text in std::mem::take(&mut self.held) {
-            if let Err(_e) = self.steer_now(&text) {
-                out.push(Native::SteerAck {
-                    text,
-                    incorporated: false,
-                });
+/// The MCP servers Codex's own configuration defines, each as the override
+/// that turns it off. An untrusted project's layer counts too: starting a
+/// thread there trusts it. Codex refuses an override of a server it does not
+/// know, so one of such a layer is repeated whole.
+fn ambient(read: &Value) -> serde_json::Map<String, Value> {
+    let servers = |config: &Value| {
+        config["mcp_servers"]
+            .as_object()
+            .cloned()
+            .unwrap_or_default()
+    };
+    let mut off: serde_json::Map<String, Value> = servers(&read["config"])
+        .into_iter()
+        .map(|(name, _)| (name, json!({ "enabled": false })))
+        .collect();
+    for layer in read["layers"].as_array().into_iter().flatten() {
+        for (name, mut server) in servers(&layer["config"]) {
+            if !off.contains_key(&name) && server.is_object() {
+                server["enabled"] = json!(false);
+                off.insert(name, server);
             }
         }
     }
+    off
+}
 
-    fn steer_now(&mut self, text: &str) -> Result<(), String> {
-        let turn = self.turn.clone().unwrap_or_default();
-        let params =
-            json!({ "threadId": self.thread, "expectedTurnId": turn, "input": text_input(text) });
-        self.send(
-            "turn/steer",
-            &params,
-            Some(Pending::Steer(text.to_string())),
-        )
+impl Codex {
+    /// A message as Codex takes it, with its pictures.
+    fn input(&self, text: &str) -> Value {
+        let mut input = vec![json!({ "type": "text", "text": text, "text_elements": [] })];
+        let pictures = self.pictures.get(text).into_iter().flatten();
+        input.extend(pictures.map(|p| json!({ "type": "localImage", "path": p.path })));
+        input.into()
     }
 
     fn reopen_req(&self) -> OpenReq {
         let o = self.open_req.as_ref();
         OpenReq {
             session: daimon_core::ids::SessionId::new(""),
-            conversation: daimon_core::ids::ConversationId::new(""),
+            conversation: o.map_or_else(|| ConversationId::new(""), |o| o.conversation.clone()),
             workspace: self.workspace.display().to_string(),
             identity: o.map(|o| o.identity.clone()).unwrap_or_default(),
             native: Some(self.thread.clone()),
@@ -128,29 +161,6 @@ impl Codex {
             started: true,
             fresh: None,
         }
-    }
-
-    /// The thread's user messages in order (their index is the position).
-    fn user_messages(&mut self, kit: &mut Kit) -> Option<Vec<(u64, String)>> {
-        let mut p = self.proc.take()?;
-        let r = kit.rpc(
-            &mut p,
-            "thread/read",
-            &json!({ "threadId": self.thread, "includeTurns": true }),
-            START,
-        );
-        self.proc = Some(p);
-        let r = r.ok()?;
-        let turns = r["thread"]["turns"].as_array()?.clone();
-        Some(
-            turns
-                .iter()
-                .flat_map(|turn| turn["items"].as_array().cloned().unwrap_or_default())
-                .filter(|i| i["type"] == "userMessage")
-                .enumerate()
-                .map(|(n, i)| (n as u64, user_text(&i)))
-                .collect(),
-        )
     }
 
     /// Asks Codex to hold the mirrored goal paused; in effect only once its
@@ -186,6 +196,31 @@ impl Codex {
         self.goal_inflight = sent.is_ok();
     }
 
+    /// The thread is at rest after our turn: the point where Codex's runner
+    /// would continue; the core decides instead. Codex reports the idle status
+    /// and the turn's end in either order (0.177 and later: idle first).
+    fn at_rest(&mut self, out: &mut Vec<Native>) {
+        if self.resting && std::mem::take(&mut self.after_turn) {
+            self.idle += 1;
+            out.push(Native::StopHook(format!("idle-{}", self.idle)));
+        }
+    }
+
+    /// Resumes the thread. The app-server of a worker that died holds it until
+    /// it has exited (0.177.4: two seconds with an MCP server): that refusal
+    /// is waited out, so it does not fence the session.
+    fn resume_when_free(&mut self, kit: &mut Kit, req: &OpenReq, cwd: &str) -> Result<(), Value> {
+        let end = Instant::now() + WRITER_WAIT;
+        loop {
+            match self.resume(kit, req, cwd, START) {
+                Err(e) if e.to_string().contains(ACTIVE_WRITER) && Instant::now() < end => {
+                    std::thread::sleep(Duration::from_millis(200));
+                }
+                r => return r,
+            }
+        }
+    }
+
     fn proc(&mut self) -> Result<&mut Proc, String> {
         self.proc
             .as_mut()
@@ -211,30 +246,118 @@ impl Codex {
         }
     }
 
-    fn thread_params(kit: &Kit, req: &OpenReq, cwd: &str) -> Value {
+    /// Codex runs a hook only once it is trusted by its hash: ours is, and
+    /// no other by this. Without it (an earlier Codex, hooks turned off) no
+    /// tool is held, and the kit steers instead.
+    fn trust_hook(&mut self, kit: &mut Kit, cwd: &Path) {
+        let Some(hook) = self.open_req.as_ref().map(|o| o.hook.clone()) else {
+            return;
+        };
+        let Some(mut p) = self.proc.take() else {
+            return;
+        };
+        let listed = kit.rpc(&mut p, "hooks/list", &json!({ "cwds": [cwd] }), START);
+        self.proc = Some(p);
+        let listed = listed.unwrap_or_default();
+        let ours = listed["data"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|d| d["hooks"].as_array())
+            .flatten()
+            .find(|h| h["command"] == json!(hook) && h["source"] == "sessionFlags");
+        self.trust = ours.map_or(Value::Null, |h| {
+            json!({ h["key"].as_str().unwrap_or_default(): { "trusted_hash": h["currentHash"] } })
+        });
+    }
+
+    /// The thread's parameters and the MCP servers they give it. With an
+    /// owner's list, no other server starts: Codex merges a thread's servers
+    /// into those of its profile and project, so each of these is turned off
+    /// here, and so are the plugins and apps, which bring servers of their own.
+    fn thread_params(
+        &mut self,
+        kit: &mut Kit,
+        req: &OpenReq,
+        cwd: &str,
+        timeout: Duration,
+    ) -> Result<(Value, Offer), Value> {
+        const TAKEN: &str = "Codex's own configuration defines an MCP server with this name";
+        let mut offer = kit.mcp_servers("codex", &req.mcp, &req.conversation);
+        let mut config = json!({});
+        let mut servers = serde_json::Map::new();
+        if kit.args.servers.is_some() {
+            let mut p = self.proc.take().ok_or(json!("app-server not running"))?;
+            let params = json!({ "cwd": cwd, "includeLayers": true });
+            let read = kit.rpc(&mut p, "config/read", &params, timeout);
+            self.proc = Some(p);
+            servers = ambient(&read?);
+            // The two definitions would be merged, the other's variables too.
+            for s in offer.servers.clone() {
+                if servers.contains_key(&s.name) {
+                    if offer.selected().contains(&s) {
+                        offer.leave_out(&s.name, TAKEN);
+                    } else {
+                        return Err(json!({ "message": format!("{}: {TAKEN}", s.name) }));
+                    }
+                }
+            }
+            config["features"] = json!({ "plugins": false, "apps": false });
+        }
+        servers.extend(offer.servers.iter().cloned().map(|s| {
+            let mut config = match s.transport {
+                Transport::Stdio { command, args } => json!({ "command": command, "args": args }),
+                Transport::Http { url } => json!({ "url": url }),
+            };
+            // The owner's choice is the approval Codex would ask for: under
+            // `never` it refuses a tool with no annotations. The controller's
+            // own tools are not the owner's to approve.
+            if s.name != CONTROLLER {
+                if s.tools.is_empty() {
+                    config["default_tools_approval_mode"] = json!("approve");
+                } else {
+                    let approve = |t| (t, json!({ "approval_mode": "approve" }));
+                    config["tools"] = s.tools.into_iter().map(approve).collect();
+                }
+            }
+            (s.name, config)
+        }));
+        config["mcp_servers"] = json!(servers);
         let mut p = json!({
             "cwd": cwd,
             "approvalPolicy": kit.args.option("approval-policy").unwrap_or("never"),
             "sandbox": kit.args.option("sandbox").unwrap_or("workspace-write"),
-            "config": { "mcp_servers": { "daimon": { "command": req.mcp[0], "args": &req.mcp[1..] } } },
+            "config": config,
         });
+        if !self.trust.is_null() {
+            p["config"]["hooks.state"] = self.trust.clone();
+        }
         if !req.identity.is_empty() {
             p["developerInstructions"] = json!(req.identity);
         }
         if let Some(m) = kit.args.option("model") {
             p["model"] = json!(m);
         }
-        p
+        Ok((p, offer))
     }
 
     fn start(&mut self, kit: &mut Kit, cwd: &Path) -> Result<(), String> {
-        let mut p = kit.spawn(&[], cwd)?;
-        kit.rpc(&mut p, "initialize", &json!({ "clientInfo": { "name": "daimon-core", "version": env!("CARGO_PKG_VERSION") } }), START)
+        // Words before work (#1687): our hook is asked before each tool.
+        let hook = self.open_req.as_ref().map(|o| json!(o.hook).to_string());
+        let extra: Vec<String> = hook.map_or_else(Vec::new, |h| {
+            let set = format!(
+                "hooks.PreToolUse=[{{hooks=[{{type=\"command\",command={h},timeout=3600}}]}}]"
+            );
+            vec!["-c".into(), set]
+        });
+        let mut p = kit.spawn(&extra, cwd)?;
+        kit.rpc(&mut p, "initialize", &json!({ "clientInfo": { "name": "daimon-core", "version": env!("CARGO_PKG_VERSION") }, "capabilities": { "experimentalApi": true } }), START)
             .map_err(|e| format!("initialize: {e}"))?;
         p.send(&json!({ "jsonrpc": "2.0", "method": "initialized" }));
         self.proc = Some(p);
         // A goal write to an earlier process will never be answered.
         self.goal_inflight = false;
+        self.trust_hook(kit, cwd);
         Ok(())
     }
 
@@ -245,12 +368,15 @@ impl Codex {
         cwd: &str,
         timeout: Duration,
     ) -> Result<(), Value> {
-        let mut params = Self::thread_params(kit, req, cwd);
+        let (mut params, offer) = self.thread_params(kit, req, cwd, timeout)?;
         params["threadId"] = json!(self.thread);
         let mut p = self.proc.take().ok_or(json!("app-server not running"))?;
         let r = kit.rpc(&mut p, "thread/resume", &params, timeout);
         self.proc = Some(p);
-        r.map(|_| ())
+        r.map(|_| {
+            self.resumed = true;
+            kit.mcp_applied(&offer);
+        })
     }
 }
 
@@ -259,6 +385,9 @@ impl Backend for Codex {
         "codex"
     }
 
+    fn takes_mcp_servers(&self, _profile: &str) -> bool {
+        true
+    }
     fn capabilities(&self, profile: &str) -> Option<Capabilities> {
         (profile == "app-server").then(|| Capabilities {
             resume: true,
@@ -272,6 +401,7 @@ impl Backend for Codex {
             acceptance_receipt: true,
             work_receipt: true,
             controller_tools: true,
+            attachments: vec!["image/*".into()],
             ..Capabilities::default()
         })
     }
@@ -279,20 +409,21 @@ impl Backend for Codex {
     fn open(&mut self, kit: &mut Kit, req: &OpenReq) -> Result<String, String> {
         self.workspace = PathBuf::from(&req.workspace);
         let ws = self.workspace.clone();
-        self.start(kit, &ws)?;
         self.open_req = Some(OpenParams {
+            conversation: req.conversation.clone(),
             identity: req.identity.clone(),
             mcp: req.mcp.clone(),
+            hook: bridge::hook_command(&req.helper, &req.socket, "PreToolUse"),
         });
+        self.start(kit, &ws)?;
         if let Some(thread) = &req.native {
             self.thread.clone_from(thread);
-            self.resume(kit, req, &req.workspace, START)
+            self.resume_when_free(kit, req, &req.workspace)
                 .map_err(|e| format!("thread/resume: {e}"))?;
-            // Unknown (not zero) when the thread cannot be read now.
-            self.user_items = self.user_messages(kit).map(|m| m.len() as u64);
         } else {
-            self.user_items = Some(0);
-            let params = Self::thread_params(kit, req, &req.workspace);
+            let (params, offer) = self
+                .thread_params(kit, req, &req.workspace, START)
+                .map_err(|e| format!("thread/start: {e}"))?;
             let mut p = self.proc.take().ok_or("app-server not running")?;
             let r = kit.rpc(&mut p, "thread/start", &params, START);
             self.proc = Some(p);
@@ -301,6 +432,7 @@ impl Backend for Codex {
                 .as_str()
                 .ok_or("thread/start returned no thread")?
                 .to_string();
+            kit.mcp_applied(&offer);
         }
         Ok(self.thread.clone())
     }
@@ -316,28 +448,48 @@ impl Backend for Codex {
             .map_err(|e| e.to_string())
     }
 
-    fn submit(&mut self, _kit: &mut Kit, text: &str) -> Result<(), String> {
+    fn opens_files(&self) -> bool {
+        true
+    }
+
+    fn show(&mut self, text: &str, pictures: Vec<Picture>, steer: bool) -> Result<(), String> {
+        if !steer {
+            self.pictures.clear();
+        }
+        self.pictures.insert(text.into(), pictures);
+        Ok(())
+    }
+
+    fn submit(&mut self, kit: &mut Kit, text: &str) -> Result<(), String> {
         self.draft.clear();
         self.worked = false;
         self.error = None;
         self.turn = None;
-        self.held.clear();
+        self.asked_tools.clear();
         self.starting = true;
-        let params = json!({ "threadId": self.thread, "input": text_input(text) });
-        self.send(
-            "turn/start",
-            &params,
-            Some(Pending::Start(text.to_string())),
-        )
+        let mut params = json!({ "threadId": self.thread, "input": self.input(text) });
+        if let Some(m) = kit.args.option("model") {
+            params["model"] = json!(m);
+        }
+        // Codex gives a thread its developer instructions once: a resumed one
+        // goes on with the old ones. It remembers this context by its key and
+        // adds it to the thread only when it changed.
+        let identity = self.open_req.as_ref().map_or("", |o| &o.identity);
+        if self.resumed && !identity.is_empty() {
+            let value = format!("This replaces any earlier standing identity:\n\n{identity}");
+            params["additionalContext"] =
+                json!({ "standing_identity": { "value": value, "kind": "application" } });
+        }
+        let sent = self.send("turn/start", &params, Some(Pending::Start));
+        self.start_id = format!("a{}", self.seq);
+        sent
     }
 
-    fn steer(&mut self, _kit: &mut Kit, text: &str) -> Result<(), String> {
-        if self.turn.is_none() {
-            // The native turn id is not known yet: the steer waits for it.
-            self.held.push(text.to_string());
-            return Ok(());
-        }
-        self.steer_now(text)
+    fn steer(&mut self, _kit: &mut Kit, attempt: &AttemptId, text: &str) -> Result<(), String> {
+        let turn = self.turn.clone().ok_or("no native turn runs")?;
+        let params =
+            json!({ "threadId": self.thread, "expectedTurnId": turn, "input": self.input(text) });
+        self.send("turn/steer", &params, Some(Pending::Steer(attempt.clone())))
     }
 
     fn interrupt(&mut self, _kit: &mut Kit) {
@@ -363,10 +515,13 @@ impl Backend for Codex {
         if method.is_empty() {
             let id = v["id"].as_str().unwrap_or_default();
             match self.pending.remove(id) {
-                Some(Pending::Start(text)) => {
+                // An earlier turn's start, answered late.
+                Some(Pending::Start) if id != self.start_id => {}
+                Some(Pending::Start) => {
                     if v.get("error").is_some() {
                         let e = v["error"].to_string().to_lowercase();
-                        out.push(Native::Prompted(text));
+                        self.starting = false;
+                        out.push(Native::Echoed);
                         out.push(Native::Ended(if e.contains("limit") {
                             End::Quota {
                                 reset: None,
@@ -375,15 +530,21 @@ impl Backend for Codex {
                         } else {
                             End::Unavailable
                         }));
-                    } else if let Some(t) = v["result"]["turn"]["id"].as_str() {
+                    } else if let Some(t) = v["result"]["turn"]["id"].as_str()
+                        && self.starting
+                    {
+                        // Not known yet from `turn/started`, nor over.
                         self.starting = false;
                         self.turn = Some(t.to_string());
-                        self.flush_held(&mut out);
                     }
                 }
-                Some(Pending::Steer(text)) => out.push(Native::SteerAck {
-                    text,
-                    incorporated: v.get("error").is_none(),
+                Some(Pending::Steer(attempt)) => out.push(Native::SteerAck {
+                    attempt,
+                    answer: if v.get("error").is_none() {
+                        SteerAnswer::Joined
+                    } else {
+                        SteerAnswer::Declined
+                    },
                 }),
                 Some(Pending::Goal { thread, revision }) => {
                     self.goal_inflight = false;
@@ -402,11 +563,12 @@ impl Backend for Codex {
             return out;
         }
         if v.get("id").is_some() {
-            // A server request: approvals are granted (the policy is the
-            // configured one); anything else is not offered.
+            // A server request. A policy that asks wants an answer from a
+            // person, and none is asked here: declined, and the model is told.
+            // `never` (the default) asks for nothing.
             let result = match method {
                 "item/commandExecution/requestApproval" | "item/fileChange/requestApproval" => {
-                    json!({ "decision": "accept" })
+                    json!({ "decision": "decline" })
                 }
                 "mcpServer/elicitation/request" => json!({ "action": "decline" }),
                 _ => Value::Null,
@@ -424,11 +586,12 @@ impl Backend for Codex {
         let p = &v["params"];
         match method {
             "turn/started" => {
+                self.resting = false;
+                self.after_turn = false;
                 let t = p["turn"]["id"].as_str().unwrap_or_default().to_string();
                 if self.starting || self.turn.as_deref() == Some(t.as_str()) {
                     self.starting = false;
                     self.turn = Some(t);
-                    self.flush_held(&mut out);
                 } else {
                     // Nobody here started it: a native goal continuation the
                     // core did not grant. Stop it and hold the goal again.
@@ -444,12 +607,9 @@ impl Backend for Codex {
                     });
                 }
             }
-            "thread/status/changed" if p["status"]["type"] == "idle" && self.after_turn => {
-                // The thread is at rest after our turn: the point where Codex's
-                // runner would continue; the core decides instead.
-                self.after_turn = false;
-                self.idle += 1;
-                out.push(Native::StopHook(format!("idle-{}", self.idle)));
+            "thread/status/changed" => {
+                self.resting = p["status"]["type"] == "idle";
+                self.at_rest(&mut out);
             }
             "thread/goal/updated" => {
                 let g = &p["goal"];
@@ -479,21 +639,25 @@ impl Backend for Codex {
             "item/completed" => {
                 let item = &p["item"];
                 match item["type"].as_str().unwrap_or_default() {
+                    // The first of a turn is its prompt; a steer's says nothing
+                    // that the answer to it did not.
                     "userMessage" => {
-                        self.user_items = self.user_items.map(|n| n + 1);
-                        out.push(Native::Prompted(user_text(item)));
+                        let ours = self.turn.is_some() && p["turnId"] == json!(self.turn);
+                        out.extend(ours.then_some(Native::Echoed));
                     }
                     "agentMessage" => {
                         self.draft.clear();
                         let text = item["text"].as_str().unwrap_or_default().to_string();
                         if item["phase"] == "commentary" {
-                            out.push(Native::Text(text));
+                            out.push(Native::Aside(text));
                         } else if !text.trim().is_empty() {
                             out.push(Native::Part(text));
                         }
                     }
-                    "reasoning" | "plan" => {}
+                    "reasoning" | "plan" => out.push(Native::Busy),
                     _ => {
+                        let id = item["id"].as_str().unwrap_or_default();
+                        out.push(Native::ToolEnd(id.to_string()));
                         self.worked = true;
                         out.push(Native::Work(Spend {
                             tokens: 0,
@@ -502,6 +666,20 @@ impl Backend for Codex {
                     }
                 }
             }
+            "item/started" => {
+                let item = &p["item"];
+                let tool = !matches!(
+                    item["type"].as_str(),
+                    Some("userMessage" | "agentMessage" | "reasoning" | "plan") | None
+                );
+                let id = item["id"].as_str().unwrap_or_default();
+                out.extend(tool.then(|| Native::ToolStart(id.to_string())));
+                if TOOLS.iter().any(|t| item["type"] == *t) && !self.asked_tools.contains(id) {
+                    out.push(Native::Unrefused);
+                }
+            }
+            "thread/tokenUsage/updated" => self.steps += 1,
+            m if m.starts_with("item/") => out.push(Native::Busy),
             "error" if p["willRetry"] != true => self.error = Some(p["error"].clone()),
             "turn/completed" => {
                 let turn = &p["turn"];
@@ -530,17 +708,17 @@ impl Backend for Codex {
                 };
                 let id = turn["id"].as_str().unwrap_or_default();
                 if !self.starting && self.turn.as_deref() != Some(id) {
-                    return out; // the end of a turn this adapter interrupted
+                    // The end of a turn this adapter interrupted.
+                    if self.turn.is_none() && !self.starting {
+                        out.push(Native::Ended(End::Completed));
+                    }
+                    return out;
                 }
                 self.after_turn = end == End::Completed;
                 self.turn = None;
-                for text in self.held.drain(..) {
-                    out.push(Native::SteerAck {
-                        text,
-                        incorporated: false,
-                    });
-                }
+                self.starting = false;
                 out.push(Native::Ended(end));
+                self.at_rest(&mut out);
             }
             _ => {}
         }
@@ -570,6 +748,40 @@ impl Backend for Codex {
     fn answer_stop(&mut self, kit: &mut Kit, _token: &str, prompt: Option<&str>) {
         if let Some(prompt) = prompt {
             let _ = self.submit(kit, prompt);
+        }
+    }
+
+    fn hook(
+        &mut self,
+        _kit: &mut Kit,
+        _event: &str,
+        input: &Value,
+        reply: Sender<Value>,
+    ) -> Vec<Native> {
+        let name = input["tool_name"].as_str().unwrap_or_default();
+        // A subagent speaks to nobody, and these tools speak to the person.
+        if !input["agent_id"].is_null()
+            || name.contains("message_to_user")
+            || name.contains("request_user_input")
+        {
+            let _ = reply.send(json!({}));
+            return Vec::new();
+        }
+        let token = input["tool_use_id"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        self.asked_tools.insert(token.clone());
+        self.held_tools.insert(token.clone(), reply);
+        vec![Native::ToolAsk {
+            token,
+            step: Some(self.steps.to_string()),
+        }]
+    }
+
+    fn answer_tool(&mut self, _kit: &mut Kit, token: &str, refuse: Option<&str>) {
+        if let Some(reply) = self.held_tools.remove(token) {
+            let _ = reply.send(json!({ "output": bridge::tool_answer(refuse) }));
         }
     }
 
@@ -604,21 +816,6 @@ impl Backend for Codex {
             }
             Err(e) => Err(e.to_string()),
         }
-    }
-
-    fn history(&mut self, kit: &mut Kit, _journal: &Journal) -> Vec<(u64, String)> {
-        self.user_messages(kit).unwrap_or_default()
-    }
-
-    fn anchor(&mut self, _kit: &mut Kit) -> Option<u64> {
-        self.user_items
-    }
-
-    fn client_gone(&mut self, _kit: &mut Kit) -> bool {
-        if let Some(p) = self.proc.as_mut() {
-            p.close_input();
-        }
-        true
     }
 
     fn shutdown(&mut self, _kit: &mut Kit) {

@@ -11,10 +11,14 @@
 //! An operation that fails leaves the state as it was committed: the core
 //! reloads from the store and drops the pending effects.
 
+mod brake;
 mod control;
+mod deadline;
+mod files;
 mod handover;
 mod queue;
 mod turns;
+mod words;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -24,6 +28,7 @@ use serde::{Deserialize, Serialize};
 use crate::contract::{AdapterConfig, Capabilities, Descriptor, ProbeResult, Request};
 use crate::error::CoreError;
 use crate::events::{CoreEvent, EventKind};
+use crate::files::Root;
 use crate::ids::{
     AttemptId, ConsultationId, ConversationId, DeliveryId, HarnessName, HoldId, OriginalId,
     SessionId, Timestamp, TurnId,
@@ -45,11 +50,20 @@ pub use queue::{Incoming, Received};
 /// Tunables of the core. Every bound of F12 is here.
 #[derive(Debug, Clone)]
 pub struct CoreConfig {
-    /// How long a turn may run before the core asks it to stop and, without
-    /// an outcome, records it uncertain.
+    /// How long a turn may stay silent (no text, tool, acknowledgement or
+    /// call from its adapter) before the core asks it to stop and, without
+    /// an outcome, records it uncertain. Evidence of work starts it again.
     pub turn_deadline_ms: u64,
+    /// How long a turn may run whatever it reports: the safety net for a
+    /// harness that hangs inside a tool. Never below `turn_deadline_ms`.
+    pub turn_max_ms: u64,
     /// How long after an interrupt request the core ends the worker.
     pub interrupt_grace_ms: u64,
+    /// How long a worker may take to get a turn ready. One that does not is
+    /// ended, and the turn, which nobody has seen, is given back: its
+    /// originals are retained and sent again (#1667). A committed turn is
+    /// never bounded by it.
+    pub prepare_deadline_ms: u64,
     /// Retry delay of a `retained_unsent` original without a reset time,
     /// after its first refusal. It doubles with each further refusal of the
     /// same original, up to `retry_backoff_max_ms`, so a cause that never
@@ -65,6 +79,24 @@ pub struct CoreConfig {
     pub require_binding: bool,
     /// Sessions serve only with a passing conformance record (R4).
     pub require_conformance: bool,
+    /// Turns a conversation runs on its own, with no human message and no
+    /// new external result, before it pauses (the loop brake, #1636):
+    /// continuations of a goal no human set, and rounds of consultations.
+    pub automatic_limit: u32,
+    /// Consultations in one chain, each opened while serving the one before
+    /// (#1679). The next one is refused; the questions are still answered.
+    pub consult_chain_limit: u32,
+    /// The same for continuations of a goal a human set, who leaves it
+    /// working on purpose: a backstop only.
+    pub human_goal_limit: u32,
+    /// Continuations in a row that ran no tool before it pauses.
+    pub idle_limit: u32,
+    /// Continuations in a row, each granted less than `quick_ms` after the
+    /// one before, before it pauses: such turns do no work, whatever tool
+    /// they run.
+    pub quick_limit: u32,
+    /// See `quick_limit`.
+    pub quick_ms: u64,
     /// Outbox bound by age.
     pub outbox_max_age_ms: u64,
     /// Outbox bound by rows.
@@ -82,13 +114,21 @@ pub struct CoreConfig {
 impl Default for CoreConfig {
     fn default() -> Self {
         Self {
-            turn_deadline_ms: 10 * 60 * 1000,
+            turn_deadline_ms: 30 * 60 * 1000,
+            turn_max_ms: 12 * 60 * 60 * 1000,
             interrupt_grace_ms: 5_000,
+            prepare_deadline_ms: 3 * 60 * 1000,
             retry_backoff_ms: 30_000,
             retry_backoff_max_ms: 60 * 60 * 1000,
             consultation_deadline_ms: 30 * 60 * 1000,
             require_binding: false,
             require_conformance: false,
+            automatic_limit: 50,
+            consult_chain_limit: 5,
+            human_goal_limit: 500,
+            idle_limit: 5,
+            quick_limit: 20,
+            quick_ms: 20_000,
             outbox_max_age_ms: 7 * 24 * 3600 * 1000,
             outbox_max_rows: 100_000,
             progress_keep: 8,
@@ -101,6 +141,8 @@ impl Default for CoreConfig {
 /// What the core asks of the adapter workers. Carried out by the host after
 /// the operation that produced it has committed.
 #[derive(Debug, Clone, PartialEq, Eq)]
+// A handful at a time, each moved once: a box would save nothing.
+#[allow(clippy::large_enum_variant)]
 pub enum Effect {
     /// Start the worker of a session (or start it again after it went away).
     Start {
@@ -247,9 +289,36 @@ pub(crate) struct Link {
     pub probe_at: Option<Timestamp>,
     /// The last answer to a writer yield: its handover, evidence and time.
     pub writer_yield: Option<(Option<String>, Option<String>, Timestamp)>,
-    /// The core asked the host to end this worker and has not yet observed
-    /// its end.
-    pub ending: bool,
+    /// When the core asked the host to end this worker, whose end it has not
+    /// observed yet.
+    pub ending: Option<Timestamp>,
+    /// It did not open, and says that all an earlier one ran has ended.
+    pub alone: bool,
+    /// Its process, once the host tried to end it and could not see that it
+    /// and all it started have ended, and since when.
+    pub unended: Option<(u32, Timestamp)>,
+    /// The human who waits for that end was told that it takes long.
+    pub end_told: bool,
+    /// Its turn is over and a steer of it has no answer yet: how long that is
+    /// waited for.
+    pub steers_due: Option<Timestamp>,
+}
+
+impl Link {
+    /// Since when its worker is to end, if its end was not observed yet.
+    pub(crate) fn leaving(&self) -> Option<Timestamp> {
+        self.ending.or(self.unended.map(|(_, at)| at))
+    }
+}
+
+/// A session that does not open (#1665).
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Failures {
+    pub count: u32,
+    /// When it is tried again, with a new worker.
+    pub retry_at: Option<Timestamp>,
+    /// Its human was told.
+    pub told: bool,
 }
 
 impl Link {
@@ -267,6 +336,11 @@ pub struct Core {
     store: Store,
     pub(crate) config: CoreConfig,
     pub(crate) links: BTreeMap<SessionId, Link>,
+    /// The sessions that did not open, and how often in a row (not stored).
+    pub(crate) failures: BTreeMap<SessionId, Failures>,
+    /// Sessions whose last turn was lost: it may go on in its harness until
+    /// a new worker opened (not stored: see `recover`).
+    pub(crate) left: BTreeSet<SessionId>,
     /// Writer evidence taken by [`Core::end_writer`] for a handover in
     /// progress (not stored: a restart takes it again).
     pub(crate) handover_evidence: BTreeMap<ConversationId, handover::WriterYield>,
@@ -283,6 +357,11 @@ pub struct Core {
     depth: u32,
     /// Meta values written with the operation's commit.
     meta_writes: Vec<(String, String)>,
+    /// Files kept (or dropped, `None`) with it, by digest.
+    pub(crate) file_writes: BTreeMap<String, Option<Vec<u8>>>,
+    /// The directories files are read from, held (not stored).
+    pub(crate) output_root: Option<Root>,
+    pub(crate) workspaces: BTreeMap<String, Root>,
     /// Calls of [`Core::observe`] (the full view), for the benchmark.
     pub(crate) observe_calls: std::cell::Cell<u64>,
     /// The operation changed state in memory only ([`Core::put_turn_volatile`]).
@@ -412,11 +491,15 @@ impl Core {
     /// turns wait for their adapter's recovered evidence.
     pub fn open(store: Store, config: CoreConfig, now: Timestamp) -> Result<Self, CoreError> {
         let state = State::load(&store)?;
+        let outputs = config.adapter.outputs.as_ref();
+        let output_root = outputs.and_then(|dir| Root::made(dir.as_ref()).ok());
         let mut core = Self {
             state,
             store,
             config,
             links: BTreeMap::new(),
+            failures: BTreeMap::new(),
+            left: BTreeSet::new(),
             handover_evidence: BTreeMap::new(),
             yield_requested: BTreeMap::new(),
             effects: Vec::new(),
@@ -426,6 +509,9 @@ impl Core {
             ticks: 0,
             depth: 0,
             meta_writes: Vec::new(),
+            file_writes: BTreeMap::new(),
+            output_root,
+            workspaces: BTreeMap::new(),
             observe_calls: std::cell::Cell::new(0),
             volatile: false,
             wake: std::sync::Arc::default(),
@@ -500,6 +586,10 @@ impl Core {
         }
         let mark = self.effects.len();
         let links = self.links.clone();
+        let failures = self.failures.clone();
+        let left = self.left.clone();
+        let evidence = self.handover_evidence.clone();
+        let requested = self.yield_requested.clone();
         self.depth = 1;
         let outcome = f(self).and_then(|value| {
             self.pump();
@@ -516,13 +606,19 @@ impl Core {
         });
         if outcome.is_err() {
             self.meta_writes.clear();
+            self.file_writes.clear();
             // One recovery for a failed operation and a failed commit: no
             // effect of this operation reaches an adapter, the worker links
-            // are as they were, and the state is the committed one.
+            // are as they were, the handover evidence and yield requests are
+            // as they were, and the state is the committed one.
             self.effects.truncate(mark);
             self.events.clear();
             self.dirty.clear();
             self.links = links;
+            self.failures = failures;
+            self.left = left;
+            self.handover_evidence = evidence;
+            self.yield_requested = requested;
             self.state = State::load(&self.store)?;
         }
         outcome
@@ -538,15 +634,20 @@ impl Core {
         key: &str,
         f: impl FnOnce(&mut Self, Timestamp) -> Result<T, CoreError>,
     ) -> Result<Option<T>, CoreError> {
-        let marker = format!("applied:{key}");
-        if self.store.meta(&marker)?.is_some() {
+        if self.applied(key)? {
             return Ok(None);
         }
         self.run(now, |core| {
             let value = f(core, now)?;
+            let marker = format!("applied:{key}");
             core.meta_writes.push((marker, now.0.to_string()));
             Ok(Some(value))
         })
+    }
+
+    /// Whether [`Core::apply_once`] applied the item of this key.
+    pub fn applied(&self, key: &str) -> Result<bool, CoreError> {
+        Ok(self.store.meta(&format!("applied:{key}"))?.is_some())
     }
 
     /// Fault injection: the next `n` commits fail as a store write would.
@@ -555,10 +656,17 @@ impl Core {
         self.store.fail_next_commits(n);
     }
 
+    /// Fault injection: after `pass` more commits succeed, the next `n`
+    /// fail. For tests of the recovery path only.
+    pub fn inject_commit_failures_after(&mut self, pass: u32, n: u32) {
+        self.store.fail_commits_after(pass, n);
+    }
+
     fn commit(&mut self) -> Result<(), CoreError> {
         if self.dirty.is_empty() && self.events.is_empty() && self.meta_writes.is_empty() {
             return Ok(());
         }
+        self.drop_files()?;
         let mut docs = Vec::with_capacity(self.dirty.len());
         for (kind, id) in &self.dirty {
             docs.push(DocWrite {
@@ -573,8 +681,10 @@ impl Core {
                 .iter()
                 .map(|(k, v)| (k.as_str(), v.clone())),
         );
-        self.store.commit(&docs, &meta, &self.events)?;
+        self.store
+            .commit(&docs, &self.file_writes, &meta, &self.events)?;
         self.meta_writes.clear();
+        self.file_writes.clear();
         self.dirty.clear();
         self.events.clear();
         Ok(())

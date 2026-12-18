@@ -3,6 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use super::brake::waits_on_brake;
 use super::{Core, Effect, binding_key};
 use crate::contract::{Request, TurnInput};
 use crate::error::CoreError;
@@ -12,7 +13,7 @@ use crate::model::{
     Attachment, Attempt, AttemptState, AttemptVia, Audience, Author, BindingState, Delivery,
     DeliveryKind, DeliveryState, Evidence, EvidenceKind, FenceReason, InputKind, Obligation,
     ObligationState, Original, Phase, Receipts, ReturnAddress, Session, SessionState, Surface,
-    Turn, TurnKind, TurnState,
+    SurfaceEnvelope, Turn, TurnKind, TurnResult, TurnState,
 };
 
 /// An original as a transport hands it to the core.
@@ -36,6 +37,9 @@ pub struct Incoming {
     pub audience: Audience,
     /// Surface-side deduplication key (for example the update id).
     pub dedup: Option<String>,
+    /// The surface's envelope (crosscheck 7f).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub envelope: Option<SurfaceEnvelope>,
 }
 
 /// The result of receiving an original.
@@ -47,10 +51,45 @@ pub struct Received {
     pub duplicate: bool,
 }
 
+/// What the model reads after the input of the turn that follows one that was
+/// cut: only the harness's own history, if it kept it, says how far that got.
+const CUT_BEFORE: &str = "\n[The turn before this one was cut and may be partly done. It is not repeated for you: check before you repeat anything that has effects.]";
+
 /// Scheduling class: human originals and consultation returns (which carry
 /// a human obligation) go first.
 fn first_class(o: &Original) -> bool {
     o.author.is_human() || o.refers_to.is_some()
+}
+
+/// A request of another engine's conversation never shares a turn: its answer
+/// returns to that conversation alone (#1694). One of this core's has that
+/// conversation's own audience, which already keeps it apart.
+fn alone(o: &Original) -> bool {
+    matches!(o.author, Author::Session { .. })
+}
+
+/// The files one turn brings together, as the harnesses take them in one prompt
+/// (#1554): the first that has any, then in order while they fit.
+fn files_fit() -> impl FnMut(&Original) -> bool {
+    const FILES: usize = 8;
+    const BYTES: u64 = 4 * 1024 * 1024;
+    let (mut files, mut bytes) = (0, 0_u64);
+    move |o| {
+        let first = files == 0;
+        files += o.attachments.len();
+        bytes = o
+            .attachments
+            .iter()
+            .fold(bytes, |n, a| n.saturating_add(a.bytes));
+        first || o.attachments.is_empty() || (files <= FILES && bytes <= BYTES)
+    }
+}
+
+/// Admission order: the reception receipt, then the id. It travels with
+/// the original through a handover; the id alone does not order originals
+/// admitted under different id spaces (core-spec §5.1, M4).
+pub(crate) fn admission(o: &Original) -> (crate::ids::Timestamp, &OriginalId) {
+    (o.receipts.reception, &o.id)
 }
 
 impl Core {
@@ -78,6 +117,7 @@ impl Core {
                 });
             }
         }
+        self.outside_input(&incoming.conversation, &incoming.author);
         let id = OriginalId::new(self.next_id("o"));
         let original = Original {
             id: id.clone(),
@@ -104,12 +144,15 @@ impl Core {
             attempts: Vec::new(),
             declined_by: Vec::new(),
             dedup: incoming.dedup,
+            envelope: incoming.envelope,
         };
         self.put_original(original);
         self.emit(EventKind::OriginalReceived {
             original: id.clone(),
-            conversation: incoming.conversation,
+            conversation: incoming.conversation.clone(),
         });
+        self.tell_missed_pause(&incoming.conversation);
+        self.human_waits(&id);
         Ok(Received {
             original: id,
             duplicate: false,
@@ -150,10 +193,46 @@ impl Core {
         }
     }
 
-    /// A requested stop is confirmed once no turn of the conversation can
-    /// still run: its interrupt was acknowledged by an outcome, the turn was
-    /// withdrawn before commit, or its worker was seen to end. Only then is
-    /// the human told it stopped.
+    /// What a conversation asked of its harness may still run: a live turn, a
+    /// steer that nobody answered, a worker that was told to end and has not,
+    /// or a turn that one left behind. The session need not open again for that:
+    /// the worker that finds nothing left of the one before says so.
+    pub(crate) fn may_run(&self, id: &ConversationId) -> bool {
+        let conv = self.state.conversations.get(id);
+        self.live_turn_of(id).is_some()
+            || conv.and_then(|c| c.session.as_ref()).is_some_and(|sid| {
+                self.left.contains(sid)
+                    || self.links.get(sid).is_some_and(|l| l.leaving().is_some())
+                    || (!self.link(sid).alone && !self.open_attempts(sid).is_empty())
+            })
+    }
+
+    /// What [`Core::may_run`] waits for, in words for a person.
+    pub(crate) fn waits_for(&self, id: &ConversationId) -> String {
+        let conv = self.state.conversations.get(id);
+        let sid = conv.and_then(|c| c.session.as_ref());
+        let harness = conv.and_then(|c| c.harness.as_ref());
+        let harness = harness.map_or("harness", |h| h.as_str());
+        let link = sid.and_then(|s| self.links.get(s));
+        if let Some((process, _)) = link.and_then(|l| l.unended) {
+            format!(
+                "worker process {process} ({harness}) was told to end, and it is not proven that it and all it started have ended"
+            )
+        } else if link.is_some_and(|l| l.ending.is_some()) {
+            format!("the {harness} worker was told to end and it has not")
+        } else if sid.is_some_and(|s| self.left.contains(s)) {
+            format!(
+                "the {harness} worker that ran the last turn was lost, and the next one has not yet seen all it started end"
+            )
+        } else if self.live_turn_of(id).is_some() {
+            "the current turn was asked to stop and it has not ended".into()
+        } else {
+            "the last turn has not said whether it took a message".into()
+        }
+    }
+
+    /// A requested stop is confirmed once nothing of the conversation can
+    /// still run. Only then is the human told it stopped.
     fn confirm_stop(&mut self, id: &ConversationId) {
         let Some(mut conv) = self.state.conversations.get(id).cloned() else {
             return;
@@ -161,7 +240,7 @@ impl Core {
         let Some(stop) = conv.stop.as_mut() else {
             return;
         };
-        if stop.confirmed_at.is_some() || self.live_turn_of(id).is_some() {
+        if stop.confirmed_at.is_some() || self.may_run(id) {
             return;
         }
         stop.confirmed_at = Some(self.now);
@@ -170,13 +249,19 @@ impl Core {
             conversation: id.clone(),
             stopped: true,
         });
-        if let Some(home) = self.home_address(id) {
-            self.notice(
-                home,
-                Vec::new(),
-                "Stopped. Nothing more runs in this conversation until you resume it.".into(),
-            );
-        }
+        self.notice_home(
+            id,
+            Vec::new(),
+            "Stopped. Nothing more runs in this conversation until you resume it.".into(),
+        );
+    }
+
+    /// This running turn declined a steer of it.
+    fn declined(&self, o: &Original, turn: &TurnId) -> bool {
+        let attempts = o.attempts.iter();
+        attempts
+            .filter_map(|a| self.state.attempts.get(a))
+            .any(|a| &a.turn == turn && a.state == AttemptState::NotSent)
     }
 
     fn pump_conversation(&mut self, id: &ConversationId) {
@@ -192,7 +277,12 @@ impl Core {
         if !self.ensure_open(&conv, &session) {
             return;
         }
-        if session.state != SessionState::Open || !self.link(&sid).opened {
+        // A worker that is being ended takes nothing more: what it ran may go
+        // on until it is gone, also where nobody asked for a stop (a deadline).
+        // So may a steer that has no answer yet.
+        let link = self.link(&sid);
+        let busy = link.leaving().is_some() || link.steers_due.is_some();
+        if session.state != SessionState::Open || !link.opened || busy {
             return;
         }
         if let Some(turn) = self.live_turn(&sid) {
@@ -203,6 +293,9 @@ impl Core {
         }
         if conv.stop.is_some() || self.held(&conv.id, &sid) {
             return;
+        }
+        if self.chain_spent(&conv) && self.queued_of(id).any(waits_on_brake) {
+            self.pause_spent(id);
         }
         let separate = !self.link(&sid).caps().part_audiences;
         let batch = self.next_batch(&conv.id, separate);
@@ -216,11 +309,7 @@ impl Core {
     fn ensure_open(&mut self, conv: &crate::model::Conversation, session: &Session) -> bool {
         let link = self.link(&session.id);
         match &session.state {
-            SessionState::Archived => return false,
-            SessionState::Fenced { reason } => match reason {
-                FenceReason::Uncertain { .. } => {}
-                _ => return false,
-            },
+            SessionState::Archived | SessionState::Fenced { .. } => return false,
             SessionState::Opening | SessionState::Open => {}
         }
         if link.descriptor.is_none() || link.open_sent {
@@ -242,11 +331,23 @@ impl Core {
                 }
             }
         }
-        let recovering: Vec<TurnId> = self
+        let mut recovering: Vec<TurnId> = self
             .live_turns()
             .filter(|t| t.session == session.id && t.state == TurnState::Recovering)
             .map(|t| t.id.clone())
             .collect();
+        for a in self.open_attempts(&session.id) {
+            if !recovering.contains(&a.turn) {
+                recovering.push(a.turn);
+            }
+        }
+        let stopping: Vec<TurnId> = self
+            .live_turns()
+            .filter(|t| recovering.contains(&t.id) && t.interrupt_requested.is_some())
+            .map(|t| t.id.clone())
+            .collect();
+        // One that cannot be read now is tried again for the first file.
+        let _ = self.hold_workspace(&conv.workspace, true);
         self.send(
             &session.id,
             Request::Open {
@@ -256,10 +357,16 @@ impl Core {
                 identity: format!("{}@{}", conv.embodiment.being, conv.embodiment.embodiment),
                 native_session: session.native_session.clone(),
                 seed: session.seed.clone(),
-                config: self.config.adapter.clone(),
+                config: Box::new(crate::contract::AdapterConfig {
+                    outputs: self.outputs(&session.id),
+                    ..self.config.adapter.clone()
+                }),
                 recovering,
             },
         );
+        for turn in stopping {
+            self.send(&session.id, Request::Interrupt { turn });
+        }
         if let Some(link) = self.links.get_mut(&session.id) {
             link.open_sent = true;
         }
@@ -280,41 +387,6 @@ impl Core {
         }
     }
 
-    /// Lifts an `uncertain` fence once no original of the conversation is
-    /// uncertain any more.
-    pub(crate) fn refresh_fence(&mut self, sid: &SessionId) {
-        let Some(mut s) = self.state.sessions.get(sid).cloned() else {
-            return;
-        };
-        if !matches!(
-            s.state,
-            SessionState::Fenced {
-                reason: FenceReason::Uncertain { .. }
-            }
-        ) {
-            return;
-        }
-        let still = self
-            .state
-            .originals
-            .values()
-            .find(|o| {
-                o.conversation == s.conversation && matches!(o.phase, Phase::Uncertain { .. })
-            })
-            .map(|o| o.id.clone());
-        s.state = match still {
-            Some(original) => SessionState::Fenced {
-                reason: FenceReason::Uncertain { original },
-            },
-            None => SessionState::Open,
-        };
-        self.put_session(s);
-        self.emit(EventKind::SessionState {
-            session: sid.clone(),
-            state: "refreshed".into(),
-        });
-    }
-
     pub(crate) fn held(&self, conv: &ConversationId, sid: &SessionId) -> bool {
         self.state.holds.values().any(|h| {
             h.expires_at > self.now
@@ -325,13 +397,26 @@ impl Core {
         })
     }
 
+    /// A return, or a request of another engine's conversation, kept in the
+    /// queue by the loop brake (#1636, #1694).
+    fn waits_for_input(&self, o: &Original) -> bool {
+        waits_on_brake(o)
+            && self
+                .state
+                .conversations
+                .get(&o.conversation)
+                .is_some_and(|c| c.automatic.paused.is_some() || self.chain_spent(c))
+    }
+
     /// The next turn's originals. `separate`: the adapter cannot mark parts
     /// by audience, so only originals of the first one's audience go together.
     fn next_batch(&self, conv: &ConversationId, separate: bool) -> Vec<OriginalId> {
         let mut queued: Vec<&Original> = self
             .queued_of(conv)
             .filter(|o| &o.conversation == conv && o.phase == Phase::Queued)
+            .filter(|o| !self.waits_for_input(o))
             .collect();
+        queued.sort_by(|a, b| admission(a).cmp(&admission(b)));
         if separate {
             let lead = queued
                 .iter()
@@ -352,12 +437,17 @@ impl Core {
         // originals meant for different audiences never share one (a private
         // message is never mixed into a public answer). The others wait for
         // their own turn.
-        let Some(audience) = class.first().map(|o| o.audience.clone()) else {
+        let Some(lead) = class.first() else {
             return Vec::new();
         };
+        if alone(lead) {
+            return vec![lead.id.clone()];
+        }
+        let mut fits = files_fit();
         class
             .iter()
-            .filter(|o| o.audience == audience)
+            .filter(|o| o.audience == lead.audience && !alone(o))
+            .take_while(|o| fits(o))
             .map(|o| o.id.clone())
             .collect()
     }
@@ -367,6 +457,20 @@ impl Core {
             Author::Human { id } => format!("human:{id}"),
             Author::Module { name } => format!("module:{name}"),
             Author::Conversation { id } => format!("conversation:{id}"),
+            Author::Session {
+                id,
+                name,
+                request,
+                parent,
+            } => {
+                let from = name
+                    .as_ref()
+                    .map_or_else(|| id.clone(), |name| format!("{name} ({id})"));
+                let parent = parent.as_ref().map_or_else(String::new, |p| {
+                    format!(", on human:{}'s original {}", p.human, p.instruction)
+                });
+                format!("session_request {request} from {from}{parent}")
+            }
             Author::ExternalWriter { label } => format!("external:{label}"),
             Author::Core => "core".into(),
         };
@@ -374,6 +478,11 @@ impl Core {
             original: o.id.clone(),
             attempt: attempt.clone(),
             author,
+            place: Some(format!(
+                "{:?} {} {:?}",
+                o.return_address.surface, o.return_address.conversation, o.audience
+            )),
+            surface: matches!(o.author, Author::Human { .. }).then_some(o.surface),
             kind: o.kind.clone(),
             text: o.text.clone(),
             attachments: o.attachments.clone(),
@@ -381,6 +490,7 @@ impl Core {
     }
 
     fn start_turn(&mut self, sid: &SessionId, conv: &ConversationId, batch: &[OriginalId]) {
+        let cut = self.last_was_cut(conv);
         let turn_id = TurnId::new(self.next_id("t"));
         let mut inputs = Vec::new();
         for oid in batch {
@@ -401,6 +511,9 @@ impl Core {
             self.put_original(o);
             self.set_phase(oid, Phase::Submitting);
         }
+        if cut && let Some(last) = inputs.last_mut() {
+            last.text.push_str(CUT_BEFORE);
+        }
         self.put_turn(Turn {
             id: turn_id.clone(),
             session: sid.clone(),
@@ -409,10 +522,12 @@ impl Core {
             originals: batch.to_vec(),
             state: TurnState::Preparing,
             started_at: self.now,
-            deadline: self.now.plus(self.config.turn_deadline_ms),
+            deadline: self.now.plus(self.config.prepare_deadline_ms),
             interrupt_requested: None,
             progress: Vec::new(),
             consultations: Vec::new(),
+            stopped_early: None,
+            refused: Vec::new(),
         });
         self.emit(EventKind::TurnStarted {
             turn: turn_id.clone(),
@@ -425,6 +540,31 @@ impl Core {
                 inputs,
             },
         );
+    }
+
+    /// The last turn that reached the harness here was left uncertain.
+    fn last_was_cut(&self, conv: &ConversationId) -> bool {
+        let reached = |t: &&Turn| match &t.state {
+            TurnState::Finished { result, .. } => {
+                !matches!(result, TurnResult::RefusedBeforeWork { .. })
+            }
+            _ => false,
+        };
+        self.state
+            .turns
+            .values()
+            .filter(|t| &t.conversation == conv)
+            .filter(reached)
+            .max_by_key(|t| (t.started_at, &t.id))
+            .is_some_and(|t| {
+                matches!(
+                    t.state,
+                    TurnState::Finished {
+                        result: TurnResult::Uncertain,
+                        ..
+                    }
+                )
+            })
     }
 
     /// The one steer rule (F13): a first-class original for a session with a
@@ -455,17 +595,19 @@ impl Core {
             return;
         }
         let turn_audience = lead.map_or(Audience::Everyone, |o| o.audience.clone());
-        let candidates: Vec<Original> = self
+        let mut candidates: Vec<Original> = self
             .queued_of(conv)
             .filter(|o| {
                 &o.conversation == conv
                     && o.phase == Phase::Queued
                     && first_class(o)
+                    && !self.waits_for_input(o)
                     && o.audience == turn_audience
-                    && !o.declined_by.contains(&turn.id)
+                    && !self.declined(o, &turn.id)
             })
             .cloned()
             .collect();
+        candidates.sort_by(|a, b| admission(a).cmp(&admission(b)));
         for mut o in candidates {
             let aid = AttemptId::new(self.next_id("a"));
             self.put_attempt(Attempt {
@@ -495,33 +637,72 @@ impl Core {
     }
 
     /// The address a conversation's own notices and continuations go to: the
-    /// surface of its latest human original.
+    /// surface of its latest human original, in admission order.
     pub(crate) fn home_address(&self, conv: &ConversationId) -> Option<ReturnAddress> {
         self.state
             .originals
             .values()
-            .rev()
-            .find(|o| &o.conversation == conv && o.author.is_human())
+            .filter(|o| &o.conversation == conv && o.author.is_human())
+            .max_by(|a, b| admission(a).cmp(&admission(b)))
             .map(|o| ReturnAddress {
                 message: None,
                 ..o.return_address.clone()
             })
     }
 
-    /// Queues a core notice to an address.
-    pub(crate) fn notice(&mut self, address: ReturnAddress, covers: Vec<OriginalId>, text: String) {
+    /// Queues a core notice at the conversation's home, or about a private
+    /// item (a message, or the return of one's question) at that item's own
+    /// address, not where someone wrote last. False: it has no address.
+    pub(crate) fn notice_home(
+        &mut self,
+        conversation: &ConversationId,
+        covers: Vec<OriginalId>,
+        text: String,
+    ) -> bool {
+        let private = covers
+            .iter()
+            .filter_map(|o| self.state.originals.get(o))
+            .find(|o| matches!(o.audience, Audience::Human { .. }))
+            .map(|o| o.return_address.clone());
+        let Some(home) = private.or_else(|| self.home_address(conversation)) else {
+            return false;
+        };
+        self.notice(Some(conversation), home, covers, text);
+        true
+    }
+
+    /// Queues a core notice to an address. `conversation`: the one it is
+    /// about, so that a handover waits for it (it may cover no original).
+    /// About given originals, it is for their audience (one per turn), so a
+    /// private one stays private. An item between conversations has no human
+    /// audience of its own.
+    pub(crate) fn notice(
+        &mut self,
+        conversation: Option<&ConversationId>,
+        address: ReturnAddress,
+        covers: Vec<OriginalId>,
+        text: String,
+    ) {
         let id = crate::ids::DeliveryId::new(self.next_id("d"));
         let internal = address.surface == Surface::Internal;
+        let audience = covers
+            .first()
+            .and_then(|o| self.state.originals.get(o))
+            .map(|o| o.audience.clone())
+            .filter(|a| !matches!(a, Audience::Conversation { .. }))
+            .unwrap_or(Audience::Everyone);
         self.put_delivery(Delivery {
             id: id.clone(),
+            conversation: conversation.cloned(),
             turn: None,
             covers,
             destination: address,
-            audience: Audience::Everyone,
+            audience,
             part: 0,
             parts: 1,
             kind: DeliveryKind::Notice,
             text,
+            file: None,
             state: if internal {
                 DeliveryState::Published {
                     message: None,
@@ -531,6 +712,8 @@ impl Core {
                 DeliveryState::Pending
             },
             created_at: self.now,
+            late: None,
+            said: None,
         });
         self.emit(EventKind::Delivery {
             delivery: id,

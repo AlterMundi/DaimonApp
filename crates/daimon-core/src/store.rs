@@ -5,6 +5,7 @@
 //! ([`Store::compact_outbox`]); contractual history (originals and their
 //! receipts) is never deleted here and is reported against a storage budget.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use rusqlite::{Connection, OptionalExtension, params};
@@ -20,6 +21,7 @@ const SCHEMA_VERSION: &str = "1";
 pub struct Store {
     conn: Connection,
     fail_commits: u32,
+    pass_commits: u32,
     stats: StoreStats,
 }
 
@@ -68,7 +70,8 @@ impl Store {
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS docs(kind TEXT NOT NULL, id TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY(kind, id));
              CREATE TABLE IF NOT EXISTS outbox(seq INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, body TEXT NOT NULL);
-             CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);",
+             CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+             CREATE TABLE IF NOT EXISTS files(digest TEXT PRIMARY KEY, body BLOB NOT NULL);",
         )?;
         conn.execute(
             "INSERT INTO meta(key, value) VALUES('schema', ?1) ON CONFLICT(key) DO NOTHING",
@@ -77,6 +80,7 @@ impl Store {
         Ok(Self {
             conn,
             fail_commits: 0,
+            pass_commits: 0,
             stats: StoreStats::default(),
         })
     }
@@ -102,14 +106,43 @@ impl Store {
             .optional()?)
     }
 
-    /// Writes documents, meta values and events in one transaction.
+    /// The bytes of a file.
+    pub(crate) fn file(&self, digest: &str) -> Result<Option<Vec<u8>>, CoreError> {
+        let found = self.conn.query_row(
+            "SELECT body FROM files WHERE digest = ?1",
+            params![digest],
+            |row| row.get(0),
+        );
+        Ok(found.optional()?)
+    }
+
+    /// The digests of all files.
+    pub(crate) fn files(&self) -> Result<Vec<String>, CoreError> {
+        let mut all = self.conn.prepare("SELECT digest FROM files")?;
+        let found = all.query_map([], |row| row.get(0))?;
+        Ok(found.collect::<Result<_, _>>()?)
+    }
+
+    pub(crate) fn has_file(&self, digest: &str) -> Result<bool, CoreError> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM files WHERE digest = ?1)",
+            params![digest],
+            |row| row.get(0),
+        )?)
+    }
+
+    /// Writes documents, files (`None` drops one), meta values and events in
+    /// one transaction.
     pub(crate) fn commit(
         &mut self,
         docs: &[DocWrite],
+        files: &BTreeMap<String, Option<Vec<u8>>>,
         meta: &[(&str, String)],
         events: &[CoreEvent],
     ) -> Result<(), CoreError> {
-        if self.fail_commits > 0 {
+        if self.fail_commits > 0 && self.pass_commits > 0 {
+            self.pass_commits -= 1;
+        } else if self.fail_commits > 0 {
             self.fail_commits -= 1;
             return Err(CoreError::Store(rusqlite::Error::SqliteFailure(
                 rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_IOERR),
@@ -129,6 +162,15 @@ impl Store {
                     "DELETE FROM docs WHERE kind = ?1 AND id = ?2",
                     params![doc.kind, doc.id],
                 )?,
+            };
+        }
+        for (digest, body) in files {
+            match body {
+                Some(body) => tx.execute(
+                    "INSERT INTO files(digest, body) VALUES(?1, ?2) ON CONFLICT(digest) DO NOTHING",
+                    params![digest, body],
+                )?,
+                None => tx.execute("DELETE FROM files WHERE digest = ?1", params![digest])?,
             };
         }
         for (key, value) in meta {
@@ -160,6 +202,13 @@ impl Store {
 
     /// Fault injection: the next `n` commits fail before writing anything.
     pub fn fail_next_commits(&mut self, n: u32) {
+        self.fail_commits_after(0, n);
+    }
+
+    /// Fault injection: after `pass` more commits succeed, the next `n`
+    /// fail before writing anything (a crash between two commits).
+    pub fn fail_commits_after(&mut self, pass: u32, n: u32) {
+        self.pass_commits = pass;
         self.fail_commits = n;
     }
 

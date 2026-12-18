@@ -17,6 +17,8 @@ use crate::contract::AdapterEvent;
 use crate::engine::{Core, Effect};
 use crate::error::CoreError;
 use crate::ids::{Clock, HarnessName, SessionId, Timestamp};
+use crate::model::TurnState;
+use crate::process::ProcessId;
 
 /// Builds the command of a session's adapter worker. The command gets an
 /// explicit environment only: nothing ambient reaches the adapter (F16).
@@ -68,14 +70,30 @@ pub struct Host {
     pub trace: Vec<String>,
     /// Workers started so far, per session.
     pub starts: HashMap<SessionId, u32>,
-    /// Sessions whose worker was ended after a failed core operation; the
-    /// core is told of the end as soon as an operation commits again.
+    /// Sessions whose worker did not start, or was ended after a failed core
+    /// operation; the core is told as soon as an operation commits again.
     resync: Vec<SessionId>,
-    /// Workers killed whose exit was not yet observed; `true` when the
-    /// core waits for the observed end.
-    unreaped: Vec<(SessionId, Child, bool)>,
+    /// Workers killed whose end was not yet observed.
+    unreaped: Vec<Killed>,
     /// Fault injection: reaping attempts that fail.
     fail_waits: u32,
+}
+
+/// A worker killed and not yet seen to end.
+struct Killed {
+    session: SessionId,
+    /// With its input still open: closed, it could leave what it started.
+    worker: Worker,
+    /// The core waits for the observed end.
+    report: bool,
+}
+
+/// Ends a worker with all below it and reaps it. True only when that was seen;
+/// otherwise its process is left to find the rest by.
+fn ended(child: &mut Child, within: Duration) -> bool {
+    // It is not reaped, so its number is its own.
+    ProcessId::of(child.id()).is_ok_and(|p| p.is_none_or(|p| p.terminate(within)))
+        && matches!(child.try_wait(), Ok(Some(_)))
 }
 
 /// A cloneable handle to the host thread.
@@ -103,6 +121,8 @@ impl HostHandle {
 
 const TRACE_KEEP: usize = 400;
 const RESTART_DELAY_MS: u64 = 100;
+/// How long the processes below a killed worker may take to end.
+const END: Duration = Duration::from_secs(2);
 
 impl Host {
     /// A host around a core.
@@ -201,6 +221,7 @@ impl Host {
     fn start(&mut self, session: &SessionId, harness: &HarnessName) {
         let Some(mut cmd) = self.launcher.command(session, harness) else {
             self.note(format!("!! no adapter for {session}"));
+            self.resync.push(session.clone());
             return;
         };
         cmd.stdin(Stdio::piped()).stdout(Stdio::piped());
@@ -208,6 +229,7 @@ impl Host {
             Ok(child) => child,
             Err(e) => {
                 self.note(format!("!! spawn {session}: {e}"));
+                self.resync.push(session.clone());
                 return;
             }
         };
@@ -258,25 +280,27 @@ impl Host {
         self.end_observed(session, false);
     }
 
-    /// Kills a worker and reaps it. Returns true only when the end of this
+    /// Kills a worker, with the harness it runs, and reaps it. Returns true only when the end of this
     /// instance was observed; otherwise the child is kept and reaped later
     /// (`report`: tell the core when it is).
     fn end_observed(&mut self, session: &SessionId, report: bool) -> bool {
         let Some(mut w) = self.workers.remove(session) else {
             return false;
         };
-        let _ = w.child.kill();
+        let ended = ended(&mut w.child, END);
         if self.fail_waits > 0 {
             self.fail_waits -= 1;
-            self.unreaped.push((session.clone(), w.child, report));
-            return false;
+        } else if ended {
+            return true;
         }
-        if w.child.wait().is_ok() {
-            true
-        } else {
-            self.unreaped.push((session.clone(), w.child, report));
-            false
-        }
+        let (now, process) = (self.now(), w.child.id());
+        self.core.on_adapter_unended(now, session, process);
+        self.unreaped.push(Killed {
+            session: session.clone(),
+            worker: w,
+            report,
+        });
+        false
     }
 
     /// Tells the core a worker's end was observed. If the core cannot
@@ -304,19 +328,17 @@ impl Host {
     /// Retries reaping killed workers; reports each observed end once.
     fn reap(&mut self) {
         let mut observed = Vec::new();
-        for (session, mut child, report) in std::mem::take(&mut self.unreaped) {
+        for mut killed in std::mem::take(&mut self.unreaped) {
             let reaped = if self.fail_waits > 0 {
                 self.fail_waits -= 1;
                 false
             } else {
-                matches!(child.try_wait(), Ok(Some(_)))
+                ended(&mut killed.worker.child, Duration::ZERO)
             };
-            if reaped {
-                if report {
-                    observed.push(session);
-                }
-            } else {
-                self.unreaped.push((session, child, report));
+            if !reaped {
+                self.unreaped.push(killed);
+            } else if killed.report {
+                observed.push(killed.session);
             }
         }
         for session in observed {
@@ -444,12 +466,25 @@ impl Host {
         Ok(())
     }
 
-    /// Ends every worker the way a stopping process does: their input
-    /// closes, they get a moment to keep what they finished, then they end.
+    /// Leaves every worker as a crash of this process does: their input
+    /// closes and nobody ends them. For tests.
+    pub fn abandon(&mut self) {
+        self.workers.clear();
+    }
+
+    /// Ends the workers as this process stops: their input closes, they get
+    /// a moment to keep what they finished, then they end. One with a running
+    /// turn is left alone: it owns that turn until its outcome is in its own
+    /// journal, where the next core's worker finds it (ADR 0009).
     pub fn shutdown(&mut self) {
         for w in self.workers.values_mut() {
             w.stdin.take();
         }
+        let core = &self.core;
+        self.workers.retain(|session, _| {
+            core.live_turn(session)
+                .is_none_or(|t| t.state != TurnState::Running)
+        });
         let deadline = Instant::now() + Duration::from_secs(2);
         for w in self.workers.values_mut() {
             while Instant::now() < deadline {
@@ -463,9 +498,9 @@ impl Host {
         for s in sessions {
             self.end(&s);
         }
-        for (_, mut child, _) in std::mem::take(&mut self.unreaped) {
-            let _ = child.kill();
-            let _ = child.wait();
+        for mut killed in std::mem::take(&mut self.unreaped) {
+            // One that cannot be killed would keep this process for ever.
+            let _ = ended(&mut killed.worker.child, END);
         }
     }
 }

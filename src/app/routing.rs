@@ -822,6 +822,24 @@ pub(super) fn context_unavailable_notice(spanish: bool) -> &'static str {
     }
 }
 
+/// A correction the session may not have received. It names the text, because
+/// nothing sends it again: the human decides.
+fn unconfirmed_notice(text: &str, spanish: bool) -> String {
+    let mut quoted: String = text.chars().take(3000).collect();
+    if quoted.len() < text.len() {
+        quoted.push('…');
+    }
+    if spanish {
+        format!(
+            "No pude confirmar que la sesión haya recibido este mensaje. No lo repito, para no mandarlo dos veces. Si no ves una respuesta, mandalo de nuevo:\n\n{quoted}"
+        )
+    } else {
+        format!(
+            "The session may have received this message; acceptance is unconfirmed. I will not repeat it, so that it is not sent twice. If you see no answer, send it again:\n\n{quoted}"
+        )
+    }
+}
+
 pub(super) fn is_native_session_unavailable(reason: &str) -> bool {
     matches!(
         reason,
@@ -1675,18 +1693,13 @@ pub(super) async fn handle(app: &App, message: &Message, human: i64, text: &str)
             text: body.to_owned(),
         };
         let id = app.shared.store.interaction_hold(&source, &inherited)?;
-        let choices = cfg
-            .targets
-            .iter()
-            .map(|t| format!("#{} (#t{})", t.name, t.topic_id))
-            .collect::<Vec<_>>()
-            .join(", ");
+        // One message at any size of the profile: the paged status has the list.
         ask_target(
             app.shared.clone(),
             id,
             human,
             origin,
-            format!("Which conversation? Reply with a selector: {choices}"),
+            "Which conversation? Reply to this message with its selector, like #t123. /interaction status lists the conversations with their selectors.".into(),
         );
         return Ok(true);
     }
@@ -1908,6 +1921,7 @@ fn packet(shared: &AppShared, i: &Instruction, preparing_local: Option<i64>) -> 
             | "local-goal-continuation"
             | crate::store::LATE_CHANNEL
             | "local-rollout-continuation"
+            | crate::store::FLAG_RETURN_CHANNEL
     ) && i
         .target_execution
         .as_ref()
@@ -2253,8 +2267,7 @@ pub(super) fn dispatch_admission_allowed(
             .is_some_and(|u| u.allowed)
     {
         finished(shared, i.target, &i.id, i.human_id);
-        if shared.store.interaction_source(&i.id, i.human_id)?.channel == "local-session-result" {
-            tracing::warn!(instruction = %i.id, "Attributed result was retained without native submission");
+        if retained_silently(shared, i)? {
             return Ok(false);
         }
         notice(
@@ -2269,6 +2282,26 @@ pub(super) fn dispatch_admission_allowed(
         return Ok(false);
     }
     Ok(true)
+}
+
+/// Whether an input that stays unsent leaves the human nothing to recover: a
+/// session's result, or a round of a goal that was paused, completed, cleared
+/// or replaced while the round waited. A round of a goal that is still active
+/// is told like any other input.
+pub(super) fn retained_silently(shared: &AppShared, i: &Instruction) -> Result<bool> {
+    let channel = shared.store.interaction_source(&i.id, i.human_id)?.channel;
+    if channel == "local-session-result" {
+        tracing::warn!(instruction = %i.id, "Attributed result was retained without native submission");
+        return Ok(true);
+    }
+    let void = channel == crate::store::GOAL_CHANNEL
+        && !shared
+            .store
+            .interaction_session_input_allowed(&i.id, i.human_id)?;
+    if void {
+        tracing::info!(instruction = %i.id, "Goal round dropped: its goal is no longer active");
+    }
+    Ok(void)
 }
 
 pub(super) async fn recover_retained_telegram(
@@ -2315,6 +2348,83 @@ pub(super) async fn recover_retained_telegram(
     Ok((recovered, current.phase.as_str()))
 }
 
+/// Hands a session request to the conversation that serves it on the new
+/// engine, through its local door (#1694). The instruction stays queued here:
+/// one the door did not take is sent again by `resend_through_doors`, and its
+/// result comes back as an event of the obligation ledger.
+async fn hand_through_door(
+    app: &App,
+    i: &Instruction,
+    door: &std::path::Path,
+    obligation: &str,
+    visible: bool,
+    mut request: serde_json::Value,
+) -> Result<()> {
+    use crate::engine_flag::Handed;
+    let store = &app.shared.store;
+    let flag = &app.shared.engine_flag;
+    // A Stop since the request was admitted withdraws it.
+    if !flag.door_due(&i.id)
+        || i.admission_epoch.as_deref() != Some(store.stop_admission_epoch(i.target)?.as_str())
+    {
+        return Ok(());
+    }
+    let sent = async {
+        request["to"] = serde_json::json!(crate::engine_flag::key(i.target).as_str());
+        let parent = store
+            .engine_flag_human_parent(obligation)?
+            .context("The request stands on no human original of this engine")?;
+        flag.bind_request(
+            obligation,
+            &daimon_engine_flag::request_content(&i.text, &parent, visible),
+        )?;
+        request["parent"] = parent;
+        request["report_to_topic"] = serde_json::json!(visible);
+        crate::engine_door::submit(door, &request).await
+    }
+    .await;
+    match sent {
+        Ok(original) => {
+            flag.door_answered(&i.id, Handed::Accepted(original));
+            Ok(())
+        }
+        Err(error) => {
+            if flag.door_answered(&i.id, Handed::Waiting(format!("{error:#}"))) {
+                tracing::warn!(instruction = %i.id, "Request to the new engine kept, to send again: {error:#}");
+            }
+            Err(error)
+        }
+    }
+}
+
+/// The open requests a door has not taken yet: those it refused or missed,
+/// and after a restart of this engine each one once more.
+pub(super) async fn resend_through_doors(app: &App) {
+    let flag = &app.shared.engine_flag;
+    if !flag.has_doors() {
+        return;
+    }
+    let Ok(open) = app.shared.store.engine_flag_open_requests(None) else {
+        return;
+    };
+    for o in open {
+        let Some(target) = super::telegram_ingress::conversation_key(o.executor.as_str()) else {
+            continue;
+        };
+        if !matches!(flag.door(target), Ok(Some(_))) || !flag.door_due(&o.instruction) {
+            continue;
+        }
+        if let Ok(Some(human)) = app
+            .shared
+            .store
+            .engine_flag_instruction_human(&o.instruction)
+        {
+            // Its reason is recorded, and logged once.
+            let _ = dispatch(app, &o.instruction, human).await;
+        }
+    }
+}
+
 pub(super) async fn dispatch(app: &App, id: &str, human: i64) -> Result<()> {
     let mut i = app
         .shared
@@ -2341,8 +2451,26 @@ pub(super) async fn dispatch(app: &App, id: &str, human: i64) -> Result<()> {
         .filter(|a| a["kind"] == "session_request")
         .and_then(|a| {
             let caller = serde_json::from_value::<SessionKey>(a["session"].clone()).ok()?;
-            Some((caller, a["local_request"].as_str()?.to_string()))
+            let visible = a["report_to_topic"] == true;
+            Some((caller, a["local_request"].as_str()?.to_string(), visible))
         });
+    // Core rewrite entry (docs/core-rewrite-entry.md): a topic owned by the
+    // new engine never receives an instruction routed by a human from another
+    // surface (DaimonApp, another topic): the new engine has no path to answer
+    // at that origin, and an answer anywhere else is the wrong destination.
+    // Nor, with no door and cross-engine coordination off, a session request. The
+    // instruction is cancelled before it is journaled (its card shows it), so
+    // nothing reaches the other engine.
+    let door = app.shared.engine_flag.door(i.target)?;
+    if app.shared.engine_flag.foreign(i.target)?
+        && (request.is_none() || (door.is_none() && !app.shared.engine_flag.cross_engine()))
+    {
+        tracing::info!(instruction = %i.id, "Routed instruction to a topic on the new engine cancelled before admission");
+        app.shared
+            .store
+            .interaction_cancel_unsent(&i.id, i.human_id)?;
+        return Ok(());
+    }
     // A request its requester withdrew (on either engine) is never sent, a
     // released scheduled one included (review r11). By its id (review r12):
     // the ledger's withdrawal reaches this store's row, with no pass over
@@ -2350,12 +2478,12 @@ pub(super) async fn dispatch(app: &App, id: &str, human: i64) -> Result<()> {
     // Only where the flag is engaged for the requester or this target (M5
     // finding 5: inert for every other conversation).
     let engaged = match &request {
-        Some((caller, _)) => {
+        Some((caller, ..)) => {
             app.shared.engine_flag.engaged(*caller)? || app.shared.engine_flag.engaged(i.target)?
         }
         None => false,
     };
-    if let Some((_, obligation)) = request.as_ref().filter(|_| engaged) {
+    if let Some((_, obligation, _)) = request.as_ref().filter(|_| engaged) {
         if app.shared.engine_flag.withdrawn(obligation)? {
             app.shared
                 .store
@@ -2365,33 +2493,36 @@ pub(super) async fn dispatch(app: &App, id: &str, human: i64) -> Result<()> {
             return Ok(());
         }
     }
+    // The text travels with the item: the new engine serves it from the
+    // journal (M5 finding: without it the new engine received an empty
+    // original).
+    let payload = || {
+        let mut payload = serde_json::json!({
+            "instruction": i.id, "dedup": format!("instruction:{}", i.id), "text": i.text,
+        });
+        if let Some((caller, obligation, _)) = &request {
+            let title = app
+                .shared
+                .store
+                .get_session(*caller)
+                .ok()
+                .flatten()
+                .and_then(|s| s.session_title);
+            payload["from"] = serde_json::json!(format!("{}:{}", caller.chat_id, caller.thread_id));
+            payload["from_name"] = serde_json::json!(title);
+            payload["obligation"] = serde_json::json!(obligation);
+        }
+        payload
+    };
+    if let (Some(door), Some((_, obligation, visible))) = (door, &request) {
+        return hand_through_door(app, &i, door, obligation, *visible, payload()).await;
+    }
     let route = app.shared.engine_flag.admit(
         i.target,
         crate::engine_flag::EntryPoint::SessionRequest,
         crate::engine_flag::IngressKind::Return,
         &format!("instruction:{}", i.id),
-        // The text travels with the item: the new engine serves it from the
-        // journal (M5 finding: without it the new engine received an empty
-        // original).
-        || {
-            let mut payload = serde_json::json!({
-                "instruction": i.id, "dedup": format!("instruction:{}", i.id), "text": i.text,
-            });
-            if let Some((caller, obligation)) = &request {
-                let title = app
-                    .shared
-                    .store
-                    .get_session(*caller)
-                    .ok()
-                    .flatten()
-                    .and_then(|s| s.session_title);
-                payload["from"] =
-                    serde_json::json!(format!("{}:{}", caller.chat_id, caller.thread_id));
-                payload["from_name"] = serde_json::json!(title);
-                payload["obligation"] = serde_json::json!(obligation);
-            }
-            payload
-        },
+        payload,
     )?;
     // Installed before anything fallible (review r11): an error below still
     // confirms the direct admission, so this conversation's handover is
@@ -2552,6 +2683,7 @@ fn queue_root(
     };
     sender
         .send(QueuedTurn {
+            flag_return: None,
             request: TurnRequest {
                 session_key: i.target,
                 from_user_id: i.human_id,
@@ -3119,18 +3251,41 @@ fn steer(app: App, i: Instruction, active: ActiveTurnSteerHandle) -> Result<()> 
                 }
             }
             _ => {
-                let _ = app.shared.store.interaction_transport(
+                let settled = app.shared.store.interaction_transport(
                     &i.id,
                     i.human_id,
                     active.turn_id,
                     P::Uncertain,
                     None,
                 );
-                if matches!(
-                    app.shared.store.interaction_author(&i.id, i.human_id),
-                    Ok(None)
-                ) {
-                    notice(app.shared.clone(),i.origin,"The worker may have received this input; acceptance is unconfirmed. It was retained without replay.".into());
+                if settled.is_err() {
+                    return; // Its turn's recovery found the native receipt meanwhile.
+                }
+                match app.shared.store.interaction_author(&i.id, i.human_id) {
+                    // The human's own words, also when they waited and went as a late packet.
+                    Ok(author)
+                        if author
+                            .as_ref()
+                            .is_none_or(|author| author["kind"] == "late_originals") =>
+                    {
+                        let text = unconfirmed_notice(&i.text, human_spanish(&app.shared));
+                        notice(app.shared.clone(), i.origin, text);
+                    }
+                    // Between sessions, nobody else would say that it may be lost.
+                    Ok(Some(author)) => {
+                        let what = match author["kind"].as_str() {
+                            Some("session_request") => "a request another session sent it",
+                            Some("session_result") => "the result of a request it made",
+                            _ => return,
+                        };
+                        let text = format!(
+                            "#{}: the worker may have received {what} (local request {}); acceptance is unconfirmed. It was retained without replay.",
+                            label(&app.shared, i.target),
+                            author["local_request"].as_str().unwrap_or("unknown")
+                        );
+                        notice_original(app.shared.clone(), i.origin, text);
+                    }
+                    Ok(None) | Err(_) => {}
                 }
             }
         }

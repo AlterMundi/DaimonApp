@@ -442,6 +442,7 @@ pub(super) async fn tool(
             key,
             &request.native_session,
             &request.native_turn,
+            request.local_turn,
             &return_id,
             &batch_revision,
             &config.task_id,

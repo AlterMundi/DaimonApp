@@ -26,6 +26,8 @@
 //! | `steer_silent` | incorporate steers without acknowledging them |
 //! | `steer_drop` | lose steers: neither record nor acknowledge them |
 //! | `repeat_continuations` | goal continuations give the same answer (no progress) |
+//! | `reply_empty` | in a goal's objective: its continuations say nothing |
+//! | `tool_steps` | goal continuations run a tool |
 //! | `finish_after=N` | the session completes its goal at continuation N |
 //! | `slow_prepare=MS` | answer `prepare` only after MS |
 //! | `slow_interrupt=MS` | confirm an interrupt only after MS |
@@ -33,7 +35,7 @@
 //! | `private_only=HUMAN` | every part of the answer is restricted to HUMAN |
 //! | `steer_ack_late` | acknowledge incorporated steers only after the outcome |
 //! | `draft=TEXT` | send TEXT as a draft (progress) when the turn starts |
-//! | `declare=complete` / `declare=defer` / `declare=uncovered` | end the answer's last part with a `<daimon-result>` declaration completing (or deferring) the session request it answers, named in the input's author (`module:session_request <id> from ...`); `uncovered` completes it without covering it |
+//! | `declare=complete` / `declare=defer` / `declare=uncovered` | end the answer's last part with a `<daimon-result>` declaration completing (or deferring) the session request it answers, named in the input's author (`session_request <id> from ...`); `uncovered` completes it without covering it |
 //!
 //! Every native session has a record (`native-<id>.json`) of what the harness
 //! received and how each turn ended; it survives the worker and is the
@@ -55,14 +57,12 @@ use daimon_core::contract::{
 };
 use daimon_core::ids::{AttemptId, ConversationId, HumanId, RequestId, SessionId, TurnId};
 use daimon_core::model::{
-    Audience, ConsultScope, GoalStatus, InterruptCause, RefusalReason, ResultPart, Spend,
+    Audience, ConsultScope, GoalStatus, InterruptCause, RefusalReason, ResultPart, Spend, TurnFile,
     TurnResult, Visibility,
 };
 use serde::{Deserialize, Serialize};
 
 use crate::profile::{Profile, SteerMode};
-
-const MAX_CONTINUATIONS: u32 = 50;
 
 #[derive(Debug, Clone, Default)]
 struct Directives {
@@ -92,9 +92,12 @@ struct Directives {
     private_only: Option<String>,
     steer_drop: bool,
     repeat_continuations: bool,
+    reply_empty: bool,
+    tool_steps: bool,
     finish_after: Option<u32>,
     steer_ack_late: bool,
     draft: Option<String>,
+    file: Option<String>,
 }
 
 fn parse(text: &str) -> Directives {
@@ -130,6 +133,8 @@ fn parse(text: &str) -> Directives {
                 "steer_silent" => d.steer_silent = true,
                 "steer_drop" => d.steer_drop = true,
                 "repeat_continuations" => d.repeat_continuations = true,
+                "reply_empty" => d.reply_empty = true,
+                "tool_steps" => d.tool_steps = true,
                 "finish_after" => d.finish_after = value.parse().ok(),
                 "slow_prepare" => d.slow_prepare_ms = value.parse().ok(),
                 "slow_interrupt" => d.slow_interrupt_ms = value.parse().ok(),
@@ -137,6 +142,7 @@ fn parse(text: &str) -> Directives {
                 "private_only" => d.private_only = Some(value),
                 "steer_ack_late" => d.steer_ack_late = true,
                 "draft" => d.draft = Some(value),
+                "file" => d.file = Some(value),
                 _ => {}
             }
         }
@@ -202,13 +208,9 @@ struct NativeRecord {
     #[serde(default)]
     repeat: bool,
     #[serde(default)]
+    tool_steps: bool,
+    #[serde(default)]
     finish_after: Option<u32>,
-    #[serde(default)]
-    last_answer: String,
-    #[serde(default)]
-    repeats: u32,
-    #[serde(default)]
-    braked: Option<u64>,
 }
 
 struct Current {
@@ -378,7 +380,7 @@ impl Fixture {
                 identity,
                 native_session,
                 seed,
-                config,
+                *config,
                 &recovering,
             ),
             Request::Prepare { turn, inputs } => self.prepare(turn, inputs),
@@ -536,6 +538,8 @@ impl Fixture {
                     turn: t.turn.clone(),
                     attempts: t.attempts.clone(),
                     outcome: t.outcome.clone(),
+                    stopped_early: None,
+                    given: None,
                 });
                 t.unreported = false;
             }
@@ -546,6 +550,8 @@ impl Fixture {
                     turn: turn.clone(),
                     attempts: Vec::new(),
                     outcome: None,
+                    stopped_early: None,
+                    given: None,
                 });
             }
         }
@@ -567,6 +573,7 @@ impl Fixture {
         if directives.repeat_continuations {
             self.record.repeat = true;
         }
+        self.record.tool_steps |= directives.tool_steps;
         if directives.finish_after.is_some() {
             self.record.finish_after = directives.finish_after;
         }
@@ -584,6 +591,8 @@ impl Fixture {
                     reason: RefusalReason::Quota,
                     reset: Some(daimon_core::ids::Timestamp::now().plus(600)),
                 },
+                ran_tool: Some(false),
+                stopped_early: None,
             });
             return;
         }
@@ -594,6 +603,8 @@ impl Fixture {
                     reason: RefusalReason::Busy,
                     reset: Some(daimon_core::ids::Timestamp::now().plus(300)),
                 },
+                ran_tool: Some(false),
+                stopped_early: None,
             });
             return;
         }
@@ -696,15 +707,15 @@ impl Fixture {
                 turn: turn.clone(),
                 spend,
             });
-            let result = TurnResult::Interrupted {
-                cause: InterruptCause::QuotaAfterWork {
-                    observed_spend: spend.tokens,
-                },
-            };
+            let result = TurnResult::interrupted(InterruptCause::QuotaAfterWork {
+                observed_spend: spend.tokens,
+            });
             self.record_outcome(turn, &result);
             Self::emit(&AdapterEvent::Outcome {
                 turn: turn.clone(),
                 result,
+                ran_tool: Some(true),
+                stopped_early: None,
             });
             return;
         }
@@ -879,13 +890,13 @@ impl Fixture {
         self.current = None;
         self.timers
             .retain(|(_, t)| !matches!(t, Timer::Complete(id) | Timer::Prepared(id) if id == turn));
-        let result = TurnResult::Interrupted {
-            cause: InterruptCause::Requested,
-        };
+        let result = TurnResult::interrupted(InterruptCause::Requested);
         self.record_outcome(turn, &result);
         Self::emit(&AdapterEvent::Outcome {
             turn: turn.clone(),
             result,
+            ran_tool: None,
+            stopped_early: None,
         });
     }
 
@@ -896,7 +907,41 @@ impl Fixture {
         self.persist();
     }
 
+    /// The file a directive asks for, made in the workspace. Its content is its
+    /// name, but for one named `big`, which no surface takes.
+    fn make(&self, c: &Current) -> Vec<TurnFile> {
+        let Some(name) = &c.directives.file else {
+            return Vec::new();
+        };
+        let path = Path::new(&self.record.workspace).join(name);
+        let body = name.as_bytes();
+        let mut bytes = body.len() as u64;
+        let mut made = std::fs::write(&path, body);
+        if name.starts_with("big") {
+            bytes = daimon_core::files::MAX_FILE_BYTES + 1;
+            made = made.and_then(|()| File::options().write(true).open(&path)?.set_len(bytes));
+        }
+        if let Err(e) = made {
+            eprintln!("{name} was not made: {e}");
+        }
+        vec![TurnFile {
+            path: path.display().to_string(),
+            name: name.clone(),
+            media_type: if name.contains(".png") {
+                "image/png".into()
+            } else {
+                "application/octet-stream".into()
+            },
+            bytes,
+            digest: daimon_core::files::digest(body),
+            audience: None,
+        }]
+    }
+
     fn compose(&self, c: &Current) -> Vec<ResultPart> {
+        if c.continuation && parse(&self.goal.objective).reply_empty {
+            return Vec::new();
+        }
         let earlier = self
             .record
             .history
@@ -940,7 +985,8 @@ impl Fixture {
         let mut declaration = String::new();
         if let Some(how) = &c.directives.declare {
             let request = c.inputs.iter().find_map(|i| {
-                let rest = i.author.strip_prefix("module:session_request ")?;
+                let author = i.author.strip_prefix("module:").unwrap_or(&i.author);
+                let rest = author.strip_prefix("session_request ")?;
                 Some(rest.split_once(" from ")?.0.to_string())
             });
             if let Some(id) = request {
@@ -1003,20 +1049,15 @@ impl Fixture {
             return;
         }
         let parts = self.compose(c);
+        let files = self.make(c);
         let continuation = c.continuation;
         let external = c.directives.external.clone();
         let hook_delay = c.directives.hook_delay_ms;
         let late_acks = c.late_acks.clone();
         self.current = None;
+        let ran_tool = continuation && self.record.tool_steps;
         if continuation {
             self.record.continuations += 1;
-            let answer: String = parts.iter().map(|p| p.text.as_str()).collect();
-            if answer == self.record.last_answer {
-                self.record.repeats += 1;
-            } else {
-                self.record.repeats = 0;
-                self.record.last_answer = answer;
-            }
             if self
                 .record
                 .finish_after
@@ -1032,11 +1073,13 @@ impl Fixture {
                 });
             }
         }
-        let result = TurnResult::Completed { parts };
+        let result = TurnResult::Completed { parts, files };
         self.record_outcome(turn, &result);
         Self::emit(&AdapterEvent::Outcome {
             turn: turn.clone(),
             result,
+            ran_tool: Some(ran_tool),
+            stopped_early: None,
         });
         for attempt in late_acks {
             Self::emit(&AdapterEvent::Steered {
@@ -1046,6 +1089,7 @@ impl Fixture {
         }
         if let Some(text) = external {
             Self::emit(&AdapterEvent::ExternalOriginal {
+                id: None,
                 label: "console".into(),
                 text,
             });
@@ -1066,25 +1110,6 @@ impl Fixture {
             return;
         }
         let revision = self.goal.revision;
-        if self.record.braked == Some(revision) {
-            return;
-        }
-        if self.record.repeats >= 1 || self.record.continuations >= MAX_CONTINUATIONS {
-            // The brake stays in the adapter (B4, M3-1): it stops asking for
-            // this revision and says why; the goal is not completed.
-            self.record.braked = Some(revision);
-            self.persist();
-            let reason = if self.record.repeats >= 1 {
-                "two continuations in a row gave the same answer".to_string()
-            } else {
-                format!("{MAX_CONTINUATIONS} continuations of one goal revision")
-            };
-            Self::emit(&AdapterEvent::ContinuationBraked {
-                goal_revision: revision,
-                reason,
-            });
-            return;
-        }
         self.timers.push((
             Instant::now() + Duration::from_millis(delay.unwrap_or(20)),
             Timer::Hook(revision),
@@ -1110,8 +1135,8 @@ impl Fixture {
             && c.committed
             && !c.lost
         {
-            let parts = self.compose(&c);
-            self.record_outcome(&c.turn, &TurnResult::Completed { parts });
+            let (parts, files) = (self.compose(&c), self.make(&c));
+            self.record_outcome(&c.turn, &TurnResult::Completed { parts, files });
         }
         self.persist();
     }

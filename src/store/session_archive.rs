@@ -56,6 +56,14 @@ pub(crate) fn archived_condition() -> &'static str {
     ARCHIVED
 }
 
+pub(super) fn session_archived_on(conn: &Connection, session: i64) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM session_archive WHERE session_id=?1 AND archived=1)",
+        [session],
+        |row| row.get(0),
+    )?)
+}
+
 fn valid_request_id(id: &str) -> bool {
     (1..=128).contains(&id.len())
         && id
@@ -226,8 +234,21 @@ impl Store {
                         )
                         .optional()?;
                     let archived = current == Some(true);
+                    let unsettled = action == ArchiveAction::Archive && !archived
+                        && tx.query_row(
+                            "SELECT busy!=0
+                                OR EXISTS(SELECT 1 FROM turns t WHERE t.session_id=s.id AND t.status IN ('queued','running'))
+                                OR EXISTS(SELECT 1 FROM interaction_instructions i WHERE i.session_id=s.id
+                                    AND i.phase IN ('queued','submitting','steering','uncertain','retained_unsent'))
+                             FROM sessions s WHERE s.id=?1",
+                            [session],
+                            |row| row.get::<_, bool>(0),
+                        )?;
                     match (action, archived) {
                         (ArchiveAction::Archive, true) => (Some(session), "already_archived", None),
+                        (ArchiveAction::Archive, false) if unsettled => {
+                            (Some(session), "refused", Some("unsettled_work"))
+                        }
                         (ArchiveAction::Restore, false) => (Some(session), "not_archived", None),
                         (ArchiveAction::Archive, false) | (ArchiveAction::Restore, true) => {
                             tx.execute(
@@ -416,19 +437,29 @@ mod tests {
         store.set_session_codex_thread(kept, "native-kept").unwrap();
         store.set_session_cwd(kept, workspace.path()).unwrap();
         let before = store.get_session(kept).unwrap().unwrap();
-        let turn = store
-            .record_turn_started(
-                before.id,
-                &TurnRequest {
-                    session_key: kept,
-                    from_user_id: 100,
-                    prompt: "history to keep".into(),
-                    runtime_instructions: None,
-                    attachments: vec![],
-                    review_mode: None,
-                    override_search_mode: None,
-                },
+        let request = TurnRequest {
+            session_key: kept,
+            from_user_id: 100,
+            prompt: "history to keep".into(),
+            runtime_instructions: None,
+            attachments: vec![],
+            review_mode: None,
+            override_search_mode: None,
+        };
+        let turn = store.record_turn_started(before.id, &request).unwrap();
+        let busy = store
+            .session_archive_apply(
+                &scope(),
+                ArchiveAction::Archive,
+                "req-running",
+                Some("fixture"),
+                FORUM,
+                &[7],
             )
+            .unwrap();
+        assert_eq!(busy["receipts"][0]["detail"], "unsettled_work");
+        store
+            .record_turn_finished(turn, "completed", Some("settled"))
             .unwrap();
         let readback = |store: &Store| {
             let session = store.get_session(kept).unwrap().unwrap();
@@ -458,6 +489,7 @@ mod tests {
                 &[7, 8, 9, 404, 1],
             )
             .unwrap();
+        assert!(store.record_turn_started(before.id, &request).is_err());
         assert_eq!(batch["replayed"], false);
         assert_eq!(batch["telegram"], "not_called");
         assert_eq!(

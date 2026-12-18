@@ -1740,7 +1740,6 @@ mod tests {
                 "Created work",
                 "Distinct authorized task",
                 &json!({}),
-                16,
                 &CancellationToken::new(),
             )
             .unwrap();
@@ -6793,6 +6792,19 @@ mod tests {
     fn private_projection_claim_is_scoped_once_and_survives_lost_ack_restart() {
         fixed_owner_claim_is_scoped_once_and_survives_lost_ack_restart(
             crate::interaction::OwnerActionPurpose::Projection,
+            false,
+        );
+    }
+
+    /// A Claude-served owner entry: the return is bound to the general
+    /// delivery (`claude-delivery:<local>`), the controller call carries the
+    /// Claude worker turn (Bitácora, 2026-12-16 return 01a27c26).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn private_projection_claim_accepts_the_claude_delivery_serving_its_return() {
+        fixed_owner_claim_is_scoped_once_and_survives_lost_ack_restart(
+            crate::interaction::OwnerActionPurpose::Projection,
+            true,
         );
     }
 
@@ -6801,12 +6813,14 @@ mod tests {
     fn alerts_repair_claim_is_scoped_once_and_survives_lost_ack_restart() {
         fixed_owner_claim_is_scoped_once_and_survives_lost_ack_restart(
             crate::interaction::OwnerActionPurpose::AlertsRepair,
+            false,
         );
     }
 
     #[cfg(target_os = "linux")]
     fn fixed_owner_claim_is_scoped_once_and_survives_lost_ack_restart(
         action_purpose: crate::interaction::OwnerActionPurpose,
+        claude_delivery: bool,
     ) {
         use crate::store::{
             HeartbeatCommand as H, HeartbeatPurpose, HeartbeatReviewContract, HeartbeatReviewTask,
@@ -6881,14 +6895,34 @@ mod tests {
         let check = s.heartbeat_begin_check(100, e.key).unwrap().unwrap();
         s.heartbeat_finish_observation(&check, None, false).unwrap();
         let local = turn(&s, &e, "");
+        // A Codex return binds the native turn the controller call carries; a
+        // Claude general delivery binds `claude-delivery:<local>` while its
+        // controller calls carry the Claude worker's own turn id.
+        let bound = if claude_delivery {
+            format!("claude-delivery:{local}")
+        } else {
+            "physical".to_owned()
+        };
+        let caller = if claude_delivery {
+            "01a27c26-claude-worker-turn"
+        } else {
+            "physical"
+        };
         let (id, batch, task_revision) = {
             let conn = s.conn.lock().unwrap();
             let mut parent = super::heartbeat::producer::load(&conn, 100, e.id)
                 .unwrap()
                 .unwrap();
             let r = parent.native_returns.last_mut().unwrap();
-            r.phase = "accepted".into();
-            r.native_turn = Some("physical".into());
+            if claude_delivery {
+                // As a running Claude delivery leaves it (live return 01a27eb9,
+                // 2026-12-16 12:02): still submitting, no native turn yet.
+                r.phase = "submitting".into();
+                r.native_turn = None;
+            } else {
+                r.phase = "accepted".into();
+                r.native_turn = Some(bound.clone());
+            }
             r.local = Some(local);
             let task = r.envelope["offers"]
                 .as_array()
@@ -6901,7 +6935,7 @@ mod tests {
                 r.envelope["revision"].as_str().unwrap().to_owned(),
                 task["revision"].as_str().unwrap().to_owned(),
             );
-            let execution = json!({"local":local,"native":"native-1","generation":r.attention_generation,"activation":r.attention_activation,"phase":"owned","physical":"physical","source":r.id,"inference_allowance":{"deadline_unix_ms":Utc::now().timestamp_millis()+600000}});
+            let execution = json!({"local":local,"native":"native-1","generation":r.attention_generation,"activation":r.attention_activation,"phase":"owned","physical":bound,"source":r.id,"inference_allowance":{"deadline_unix_ms":Utc::now().timestamp_millis()+600000}});
             conn.execute(
                 "INSERT INTO bot_state(key,value) VALUES(?1,?2)",
                 params![
@@ -6924,13 +6958,19 @@ mod tests {
         let changed_input = r#"{"observed_at":"later-snapshot"}"#;
         let hash = format!("{:x}", Sha256::digest(original_input.as_bytes()));
         let changed = format!("{:x}", Sha256::digest(changed_input.as_bytes()));
-        let claim = |store: &Store, human, physical: &str, revision: &str, snapshot: &str| {
+        let claim_at = |store: &Store,
+                        human,
+                        physical: &str,
+                        local_turn: i64,
+                        revision: &str,
+                        snapshot: &str| {
             store.private_projection_claim(
                 action_purpose,
                 human,
                 e.key,
                 "native-1",
                 physical,
+                local_turn,
                 &id,
                 &batch,
                 "intake",
@@ -6945,8 +6985,21 @@ mod tests {
                 },
             )
         };
+        let claim = |store: &Store, human, physical: &str, revision: &str, snapshot: &str| {
+            let physical = if physical == "physical" {
+                caller
+            } else {
+                physical
+            };
+            claim_at(store, human, physical, local, revision, snapshot)
+        };
         assert!(claim(&s, 101, "physical", &task_revision, &hash).is_err());
-        assert!(claim(&s, 100, "wrong-turn", &task_revision, &hash).is_err());
+        if claude_delivery {
+            // Only the delivery's own local turn proves its physical execution.
+            assert!(claim_at(&s, 100, caller, local + 1, &task_revision, &hash).is_err());
+        } else {
+            assert!(claim(&s, 100, "wrong-turn", &task_revision, &hash).is_err());
+        }
         assert!(claim(&s, 100, "physical", "wrong-task-revision", &hash).is_err());
         for (field, wrong) in [
             ("local", json!(local + 1)),
@@ -7004,7 +7057,7 @@ mod tests {
         // not execution of the unresolved action or another model input.
         assert!(claim(&reopened, 100, "physical", &task_revision, &hash).is_err());
         reopened
-            .record_collector_attachment(local, e.key, 100, "native-1", "physical")
+            .record_collector_attachment(local, e.key, 100, "native-1", &bound)
             .unwrap();
         assert_eq!(
             claim(&reopened, 100, "physical", &task_revision, &hash).unwrap()["claimed"],

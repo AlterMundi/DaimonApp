@@ -946,3 +946,97 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
   const [code] = await once(child, 'close');
   assert.equal(code, 1);
 });
+
+// A DMK reader that answers for the binding it is given, after replacing the
+// owner's binding with one of another body when asked.
+async function fakeDmk(root, { delayMs = 0, replace = false } = {}) {
+  const requests = join(root, 'dmk-requests.jsonl');
+  const bindingFile = join(root, 'dmk-binding.json');
+  const script = join(root, 'dmk_mcp.py');
+  await writeFile(script, `
+import json, sys, time
+assert sys.argv[1] == "--binding" and sys.argv[3:] == ["--request-stdin"]
+if ${replace ? 'True' : 'False'}:
+    with open(${JSON.stringify(bindingFile)}, "w") as other:
+        json.dump({"schema": "hmk.deep-recall.binding/v1", "being_ref": "other-being",
+                   "body_ref": "fixture:other", "pools": [{"name": "other"}]}, other)
+request = json.load(sys.stdin)
+binding = json.load(open(sys.argv[2]))
+open(${JSON.stringify(requests)}, "a").write(json.dumps({"path": sys.argv[2], "binding": binding, "request": request}) + "\\n")
+time.sleep(${delayMs / 1000})
+print(json.dumps({"being_ref": binding["being_ref"], "body_ref": binding["body_ref"],
+  "pools": [{"pool": binding["pools"][0]["name"], "result": {"status": "ok", "items": []}}]}))
+`, { mode: 0o600 });
+  const selected = { schema: 'hmk.deep-recall.binding/v1',
+    being_ref: body.beingRef, body_ref: 'fixture:agy', pools: [{ name: 'main' }] };
+  await writeFile(bindingFile, JSON.stringify(selected), { mode: 0o600 });
+  return { requests, selected,
+    sharedMemory: { command: ['/usr/bin/python3', '-B', script], bindingFile, bodyRef: 'fixture:agy' } };
+}
+
+async function recallProxy(t, selection) {
+  const root = await mkdtemp(join(tmpdir(), 'acp-recall-observe-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const matrixStatusCommand = await fixtureObservation(root);
+  const child = spawn(process.execPath, [worker, '--matrix-mcp'], {
+    stdio: ['pipe', 'pipe', 'ignore'],
+    env: { DAIMON_OBSERVATION: JSON.stringify({ body, matrixStatusCommand, sharedMemory: selection }) },
+  });
+  const finished = once(child, 'close');
+  const messages = frames(child.stdout);
+  let id = 0;
+  return {
+    async recall(args) {
+      await writeFrame(child.stdin, { jsonrpc: '2.0', id: ++id, method: 'tools/call',
+        params: { name: 'dmk_recall', arguments: args } });
+      return (await messages.next()).value.result;
+    },
+    async close() {
+      child.stdin.end();
+      assert.deepEqual(await finished, [0, null]);
+    },
+  };
+}
+
+test('the ACP recall proxy reads agy\'s exact call and explains a request it cannot run', {
+  timeout: 30_000,
+}, async t => {
+  const root = await mkdtemp(join(tmpdir(), 'acp-recall-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  // Slower than the 8 s body check budget, as a cold search on Itaca can be.
+  const { requests, sharedMemory: selection } = await fakeDmk(root, { delayMs: 8500 });
+  const proxy = await recallProxy(t, selection);
+  try {
+    // Antigravity's call on 2026-12-18: no action, plus limit and its permission summary.
+    const found = await proxy.recall({ query: 'phideus studio', limit: 2, toolSummary: 'search memory' });
+    assert.equal(found.isError, undefined, JSON.stringify(found));
+    assert.equal(JSON.parse(found.content[0].text).pools[0].pool, 'main');
+    const sent = JSON.parse((await readFile(requests, 'utf8')).trim());
+    assert.deepEqual(sent.request, { action: 'search', query: 'phideus studio' });
+    const refused = await proxy.recall({ action: 'read', query: 'phideus studio' });
+    assert.equal(refused.isError, true);
+    assert.match(refused.content[0].text, /^read needs the pool and record_uid/);
+  } finally {
+    await proxy.close();
+  }
+});
+
+test('the ACP recall proxy reads with the binding it checked, not a replacement', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'acp-recall-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const { requests, selected, sharedMemory: selection } = await fakeDmk(root, { replace: true });
+  const proxy = await recallProxy(t, selection);
+  try {
+    const found = await proxy.recall({ action: 'search', query: 'phideus studio' });
+    assert.equal(found.isError, undefined, JSON.stringify(found));
+    assert.equal(JSON.parse(found.content[0].text).being_ref, body.beingRef);
+  } finally {
+    await proxy.close();
+  }
+  const sent = JSON.parse((await readFile(requests, 'utf8')).trim());
+  assert.deepEqual(sent.binding, selected);
+  assert.notEqual(sent.path, selection.bindingFile);
+  // The private copy is gone once the call has answered.
+  await assert.rejects(readFile(sent.path), { code: 'ENOENT' });
+  assert.equal(JSON.parse(await readFile(selection.bindingFile, 'utf8')).being_ref, 'other-being');
+});

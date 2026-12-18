@@ -1359,6 +1359,11 @@ the session before sending input. If the selected session cannot be resumed, the
 original stays saved. An explicit `/new` rotates the topic generation and lets
 the next original establish a fresh native session. Gateway keeps the history it already retained for the
 topic. Send a short handoff to give the fresh session the context it needs.
+For Claude, a rejected root with no native input receipt, no correction and an
+earlier completed turn in the same scope can preserve that session for the next
+original. This does not retry the rejected root, clear a hold, or make an
+uncertain outcome safe to replay.
+
 The original with the resume failure is never sent to the replacement
 automatically. The Gateway logs the failed continuation reason and local turn.
 Codex also supports an
@@ -1999,9 +2004,8 @@ select a topic by name. Use `#tID` for duplicate names, multiword titles and
 titles reserved by another route. Discovery does not change client grant
 scope or expiry. Changing the receiving configuration changes its binding bytes;
 existing companion credentials require the supported explicit owner
-reauthorization before they can use that binding. The shared limit is 127 local targets plus the entry,
-within the existing 128-session reader; an oversized profile is
-rejected rather than silently omitting candidates. Native tool restoration for
+reauthorization before they can use that binding. The number of local targets has
+no limit. Native tool restoration for
 existing work threads follows the same existing enrolled-session lifecycle.
 
 ## Creating a distinct work session
@@ -2171,9 +2175,7 @@ and retains the original instruction, then uses the same independent worker
 delivery and return path. Enrolled created destinations appear in observer
 inventory, explicit selectors and status without modifying the static config,
 and remain available across restarts. Creation cannot change an existing input's
-selected target plan or grant access to another human's sessions. Configured and
-created contexts share the existing 127-local-target bound; pending uncertain creation
-intents reserve capacity. A new topic or native acceptance is not proof of
+selected target plan or grant access to another human's sessions. A new topic or native acceptance is not proof of
 incorporation or task completion.
 
 ## Worker capacity and retained contexts
@@ -3646,8 +3648,9 @@ Each call applies to an exact list of sessions that the owner confirmed. There
 is no wildcard and no "all deleted topics". Each item gets its own receipt:
 `archived`, `already_archived`, `restored`, `not_archived` or `refused`. A
 refused receipt carries a `detail`: `unknown_session`, `foreign_chat`,
-`not_owned`, `entry_conversation` (the Interaction general) or
-`invalid_thread`. A batch commits in one transaction. The caller's
+`not_owned`, `entry_conversation` (the Interaction general),
+`invalid_thread` or `unsettled_work`. Running, queued or uncertain work
+must be reconciled before archiving. A batch commits in one transaction. The caller's
 `request_id` makes it idempotent: running the same request again returns the
 same receipts (`"replayed": true`) and writes nothing. Reusing a request_id
 for a different selection is an error. A batch has at most 100 items, and a
@@ -3660,9 +3663,11 @@ a restart and are carried by continuity (contract item C2).
 Default lists omit archived sessions: controller `targets` and capabilities,
 `topics list`, and the observer candidate and inventory views. A
 `session_request` to an archived session is refused with "archived; restore
-first". A human message that arrives in an archived topic is processed
-normally. Archiving hides a session; it does not block human input, and the
-message does not restore the session.
+first". A human message that arrives in an archived Telegram topic is not
+submitted to a harness. The owner gets a notice to restore the session
+before writing again. The canonical turn writer also refuses archived
+sessions, including an admission racing the archive transaction. The legacy
+archive control does not tear down a live native console or its subprocesses.
 
 ### Owner control (local owner socket only)
 

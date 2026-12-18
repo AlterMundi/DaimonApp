@@ -1,0 +1,663 @@
+# The production entry of the new core (#Rewrite)
+
+Status: built and tested in isolation (this PR); not deployed. Record
+cg-361995bc. Decision (Nicolás, 2026-12-13): the migration does not go back,
+so there is no backward compatibility; a new topic, #Rewrite, starts on the
+new core with a context seed and continues the migration from there; the
+other topics move one at a time later, without return, and topics on the two
+engines must keep working together.
+
+## What it is
+
+`crates/daimon-entry` (binary `daimon-entry`, ~1,300 lines) hosts the new
+core (`crates/daimon-core`) for the conversations the engine flag names
+`new`. Today that is exactly one conversation, configured by key
+(`CHAT:THREAD`). It reuses what exists and adds no new mechanism:
+
+| Need | Reused |
+|---|---|
+| One owner from creation | The flag's owner record: `daimon-engine-flag STORE assign KEY new` (new CLI verb over the existing `FlagStore::assign`), refused once anything of the key is recorded |
+| Telegram and DaimonApp reach the same owner | The old engine stays the only Telegram poller and DaimonApp backend; every one of its entry points already resolves the owner from the flag (M4) and journals the conversation's items for `new` |
+| Ingress held while the entry is down, recovered there | The flag's ingress journal: claim, apply once under the transport's key, ack; reserved-and-unapplied items are applied again on start. A pass whose reserved items cannot be read is aborted before any fresh claim (and no ledger work runs), so a reserved Stop is never overtaken; an item the host did not answer stays pending (review r4) |
+| Reply to the surface it came from | The core's return address; Telegram replies go through the M5 loopback relay (`scripts/m5/telegram_relay.py`, token in a file, only this chat and thread). A long answer is written by the core as ordered, Unicode-safe parts within Telegram's 4,096 UTF-16-unit limit (`daimon_core::segment`), each a delivery with the answer's destination and coverage and its own receipt, before anything is posted; the covered original settles only once every part is published, and a part is never reposted after a restart or an ambiguous answer (review r4) |
+| Files a turn made (#1555) | Deliveries of the core after the text (A.3, *Files*): a PNG or JPEG up to 10 MB as `sendPhoto`, anything else, or a picture Telegram refuses with a 400, as `sendDocument`, through the same relay, which lets an upload only into its own chat and thread. A lost answer leaves the file `uncertain`: told, never sent again by itself. Journey `tests/core_journeys/j_files.py` |
+| Requests across engines | The obligation ledger (ADR 0008, r8-r12) in both directions (below) |
+| The harness | The Claude contract adapter (`adapters/claude-contract`, `sdk` profile), now also taking `--option effort=...` |
+| First-turn context | The core's continuity seed (`select_harness(.., seed)`): given to the first native session only. A start that finds the conversation created but with no harness (the process died between the two commits) binds it then, with the seed; a bound session is never selected or seeded again (review r4) |
+
+What it deliberately does not have: R2/R3 routes, handover holds, a way
+back, direct Telegram polling, a web ingress, drafts and reactions (the
+projection of a running turn), and the reading of video, stickers and files that
+are neither a picture nor sound.
+
+## Pictures and voice of a message (#1554)
+
+Telegram's photos, picture documents, voice and audio are read before their
+message is received; the conversation's later messages wait, in order, and a Stop
+does not: it ends the commands at work, and a download that comes later is let go
+and not kept (the file is then told as not read), and what is sent before Resume is read after it. Only what the
+paired human sends is fetched; from anybody else the caption arrives. The members
+of an album arrive as one message each, with its picture and caption (the old
+engine journals them as controls). The relay's `downloadFile` takes a file id
+and gives the bytes back, so neither the token nor Telegram's path leaves it, and
+only for the file of a message of the paired human (`--human`) that waits in this
+conversation's journal (`--journal`, the flag store), and only to who brings the
+secret both read from one file of mode 0600 (`relay_secret` in the entry's
+configuration, `--secret-file` of the relay): another program of the host gets
+nothing, and what is refused is not looked up at Telegram. Without one of the
+three no file is given. A file is kept once in `DIR/attachments` (0700, files
+0600, named by SHA-256) and goes with its message as an attachment **when the
+harness declares its type**; a day after the last waiting message that carried it,
+it is removed (looked at every hour); one that the receipt of a message names stays
+until the core has that message. A file is at most 20 MiB (Telegram's limit for bots); a turn takes at
+most 8 files and 4 MiB together, or one larger file. What a harness gets:
+
+| Harness | Declares | A picture | Any other declared file |
+|---|---|---|---|
+| Claude, `sdk` and `agent-sdk` | `image/*`, `audio/*` | Image block of the user message (PNG, JPEG, GIF, WebP, up to 4 MiB a message), and its path | Its path |
+| Codex | `image/*` | `localImage` of `turn/start` and `turn/steer` (the same four types), and its path | Its path |
+| Antigravity, Muse | PNG, JPEG | In the prompt, up to 4 MiB | None is declared |
+
+The path is in `DIR/attachments`, in the text of the message, as in the old engine;
+there a picture has a copy with its ending, by which Claude's tools know it, made
+anew from the checked file for each message.
+With Claude and Codex such a message is also steered into a running turn, with
+its picture. With the others it waits for the next turn.
+
+Only a voice message is written down, as in the old engine and by the same command.
+`audio` messages and sound sent as documents are files like another, whatever
+their length: the command may be paid by use. `voice` in
+the entry's configuration takes two values of `[voice]` in the old engine's (or of
+the profile it selects there by default):
+
+```json
+"voice": {"transcription_command": ["/path/to/the/command", "ITS", "ARGUMENTS"], "timeout_seconds": 60}
+```
+
+`ffmpeg` decodes the clip first (found in the entry's `PATH`); silence and clips
+over two minutes are not sent. The command gets the file's path last and answers
+`{"text": ...}`. Both commands end with the entry, however it ends, with all they
+started in their process group. It runs once: a failure, an entry that stopped meanwhile, or a
+receipt (`DIR/media`) that cannot be read, is told and not asked again. The person sees "Automatic voice transcript", the
+conversation gets the words (`voice_transcript`), and the sound itself too only
+where the harness declares it, which is Claude. A clip over two minutes goes to
+Claude as a file (#1538); elsewhere it is told as not read. Without `voice` every
+shorter clip is. Unlike in the old engine, a caption may come with a clip.
+
+What is not read is told with its reason, and the caption still arrives.
+Photos sent as an album are separate messages. Journey
+`tests/core_journeys/j_files_in.py`.
+
+## One writer
+
+The entry takes an exclusive lock for its conversation key (a file beside the
+flag store's canonical path, `<store>.writer-<key>.lock`, so a symlink or another spelling of the same store takes the same lock) before it opens anything: a second
+entry for the same key refuses to start, whatever its directory. It refuses
+to start unless the flag names `new` the owner of its key and no handover is
+open. It reserves, confirms and releases journal items and direct admissions
+of its own key only (`claim_conversation`, `unapplied_conversation`,
+`release_conversation_admissions`): another conversation the new engine owns
+belongs to its own entry. The old engine never serves the key once the
+record exists (its entry points journal instead of accepting). The record is
+written right after the topic is created and before any human message
+(runbook); `assign` refuses a key with anything journaled.
+
+## Ingress (`src/ingress.rs`)
+
+| Journal item (from the old engine) | Becomes |
+|---|---|
+| Telegram update in the home thread | Human original `tg:UPDATE`, author the Telegram user, answered in the thread replying to the message; a picture or sound comes with its message or is told as not read (below, #1554) |
+| Exactly `/stop` (or `/interrupt`), `/resume`, as the old engine recognized them (`x_control` in the journaled update: its `normalize_command` result, case and spaces normalized, or `stop_phrase` for a stop typed inside a message) | The conversation's stop (ledger withdrawals first, review r11) or resume, applied once by the journal key |
+| Any other command or subcommand (`/status`, `/stop status`, `/stop release`), a control the old engine did not name, a web control | A notice at the home, once: "... is not available in this conversation yet ... keeps serving". No state change |
+| A Telegram update without `x_control` (a caption "/resume", any command-looking text) | An ordinary message. State changes only on an operation the old engine recognized; there is no fallback parse (switch-on requires a Gateway with this PR) |
+| Instruction routed by a human from another surface (DaimonApp, another topic) | Cancelled by the old engine before it is journaled (`routing::dispatch`), in both modes; the entry refuses one that still arrives. The new engine has no path to answer at that origin, and answering anywhere else is the wrong destination |
+| Session request of an old-engine conversation (`obligation`, `from`) | With a door (below) it does not come through the journal. Without one, coordination off: refused by the old engine before admission (the tool's answer says so); one that still arrives is refused and logged. On: an original attributed to that conversation, answered internally |
+
+## Cross-engine coordination is a switch
+
+`cross_engine` in the entry's configuration and in the Gateway's
+`[engine_flag]` section, **off by default** (the isolated start). Off:
+
+- the old engine refuses a `session_request` to a topic another engine owns
+  and that has no local door before admitting it, with the reason in the tool's answer; and cancels a
+  routed instruction to such a topic before it is journaled;
+- a consultation that still reaches the old engine is answered with a
+  refusal event, never handed to a turn (checked before the ownership check
+  and the direct admission; the retained row goes `retained` → `answered`
+  in one write), also while a Stop holds the topic's other returns (#1580).
+  It holds none of the conversation's later returns.
+
+On, #Rewrite takes the requests that arrive in the journal. In both modes the
+core refuses #Rewrite's own `consult` before it opens (the harness sees the
+refusal): what it needs to ask another conversation is #1728. SabioAstra's item 5 of the #1582
+review must be done before it is switched on in production:
+
+- **done:** the durable obligation → instruction → turn link in the old
+  engine (below, "the turn that serves a consultation");
+- **open:** the ledger's per-event decision (`admit_effect`) for Stop and
+  redelivery in the entry, after #1580 (which corrects that decision) is on
+  master, in its own PR.
+
+## The local door (#1694, `src/door.rs`)
+
+With a door, a conversation of the old engine hands work to #Rewrite with its
+ordinary `session_request` (same tool, same selector) and gets the result
+back, with `cross_engine` off. The door is a Unix socket: `door` in the
+entry's configuration, and the same path in the Gateway's `[engine_flag]`:
+`doors = { "CHAT:THREAD" = "/path/door.sock" }`. Nothing listens on the
+network.
+
+1. The old engine admits the request as any other, with the human original it
+   stands on, and records it in the obligation ledger. It shows
+   `→ Request to #...` in the sender's topic.
+2. It reads the human original from its own store (the one at the start of the
+   chain, when the sender is itself a helper; a request with none is not sent)
+   and binds the request's content to its ledger record, once: text, human
+   original and visibility (`bind_request`). Titles are not part of it. Then
+   it sends one JSON line through the door.
+3. The entry answers `{"accepted": ORIGINAL}` or `{"refused": REASON}`. The
+   same instruction always gives the same original. Until it is accepted the
+   old engine keeps the request and sends it again by itself, every 2 seconds
+   and after a restart; the tool's answer says which of the two it is.
+4. The original's author is the session (`Author::Session`: conversation,
+   title, request, human original). The model reads it in the message's
+   author; the human sees `← Request from #...` in #Rewrite's topic, once.
+   With `report_to_topic: false` neither topic shows the request.
+5. The request runs in a turn of its own, so its answer is nobody else's. The
+   answer is a ledger event, kept until the old engine acknowledges it.
+   It wakes the sender. A sender whose harness takes at most 8 KiB in one
+   handoff gets the start, and reads the whole with `session_receive`, which shows only
+   what the ledger admitted for that sender, never a suppressed or undecided
+   result.
+
+What the entry checks before it takes a request: the caller is this user
+(the peer's uid; the socket is 0600 in a directory 0700); there is no author
+field; the human is the paired one; the old engine owns the sender; and the
+ledger has that same request for this conversation, with that same content,
+not withdrawn and with no Stop of the sender settling. It takes the
+conversation's direct admission first, as a returned result does: while an
+earlier journal item (a Stop) or a handover is pending, the request is refused
+and comes again. The
+verification of the human original is the old engine's. The entry never takes
+a request as the human's: it gives #Rewrite's turn no human authority, so a
+`consult` from it is refused.
+
+It waits as any other input: for a Stop, for the loop brake (it does not lift
+a pause, and counts as one step of a consultation chain), and behind the
+human's messages.
+
+Limits: a request the sender's Stop withdraws after the door took it still
+runs in #Rewrite, and its result is suppressed; goals are refused through the
+door; #Rewrite asks no other conversation yet (#1728). The
+door goes away when both conversations live in the new core.
+
+## The owner's standing identity (#1605)
+
+`standing_identity` in the entry's configuration names the owner's identity file
+(the one the old engine reads). Its text reaches the harness at the highest rank
+the adapter has; without the option the harness is told its name only. The rules
+are the old engine's: a regular file that only its owner can write, UTF-8 without
+NUL, not blank, at most 16 KiB.
+
+A revision that is not valid stops nothing. The entry keeps the last valid one in
+`dir/standing-identity.last-valid` and serves it (or else the old engine's
+`FILE.last-valid`). It reads the file every 10 s: an invalid revision seen twice
+gives the conversation one notice with the reason, also across restarts, and one
+more when the file is valid again. The core writes down with the notice what it
+told, so a notice that could not be written is tried again. `GET /v1/health` says which is served in
+`standing_identity`; `ok` stays true. Only where no revision was ever valid does
+the entry refuse to start, with the reason.
+
+A session takes a new revision when its next worker opens it, also a resumed one.
+Codex keeps the developer instructions a thread began with, so the adapter gives
+a resumed thread the text as a context of its turns, which Codex adds only when it
+changed. The earlier text stays before the new one in the history of Codex and of
+Antigravity (its system prompt gets the new text after the old). A harness that gets
+its identity in the first prompt (Goose) takes it in its next
+native session. There is no Alerts producer in the new core yet, so the incident
+is the notice and the health field; `--identity-check` and `--identity-write` of
+the old engine still validate the same file.
+
+## MCP servers of the owner (#1630)
+
+`adapter.mcp_servers` in the entry's configuration names one list of MCP
+servers for the harness that serves the conversation; without the entry, the
+adapter takes it as `--mcp-servers FILE`. Only the owner's configuration
+selects them: no session, message or model can. The kit
+(`adapters/kit/src/servers.rs`) reads the list and each adapter only writes the
+result in its harness's own format. The file is JSON, private to the user
+(mode 0600):
+
+```json
+{"servers": [
+  {"name": "daimon_drive", "command": "/opt/daimon/bin/daimon-drive", "args": ["mcp"],
+   "env": {"DRIVE_TOKEN": {"file": "/opt/daimon/private/drive-token"}},
+   "tools": ["drive_whoami", "drive_search"], "harnesses": ["claude", "codex"]},
+  {"name": "dmk_recall", "command": "/opt/daimon/bin/recall-mcp",
+   "custody": {"kind": "dmk_recall", "binding": "/opt/daimon/private/dmk.json",
+               "being_ref": "BEING", "body_ref": "BODY"}},
+  {"name": "home_publisher", "command": "/usr/bin/python3",
+   "args": ["/opt/daimon/adapters/home/home_publisher_mcp.py"],
+   "custody": {"kind": "home_publisher", "chat_id": 100, "base": "https://home.example.org",
+               "grants": "/opt/daimon/private/home-grants"}},
+  {"name": "docs", "url": "https://mcp.example.org/mcp"}
+]}
+```
+
+| Field | Meaning |
+|---|---|
+| `name` | Letters, digits, `_` and `-`, no `__`, used once. `daimon` is the controller's and is refused |
+| `command`, `args` | A stdio server; the command is an absolute path. Arguments are visible on the host: no secrets there |
+| `url` | Instead of `command`: an HTTP server, `https` or loopback `http`, with no credentials. It takes none of the fields below except `harnesses` |
+| `env` | Variable → `{"file": PATH}`, never a value. The file is the user's own, mode 0600, with one name and no link |
+| `tools` | Only these tools exist for the harness (default: all) |
+| `harnesses` | `claude`, `codex`, `goose`, `antigravity`, `muse` (default: all) |
+| `custody` | A check that must hold, below. The kit writes what it checked into the command line itself; `args` that select the same thing are refused |
+
+| `custody.kind` | Fields | Adds to the command |
+|---|---|---|
+| `private_file` | `path` | the path, last |
+| `shared_skills` | `directory` | the directory, last |
+| `dmk_recall` | `binding`, `being_ref`, `body_ref` | `--binding` |
+| `home_publisher` | `chat_id`, `base`, `grants` | `--base`, and `--credential GRANTS/TOPIC.json` for the conversation's own topic. Another chat does not get the server; a topic without a current grant is left out |
+| `matrix_chat` | `connection`, `observation`, `being_ref`, `embodiment_id`, `incarnation_id`, `object_tool_schemas` (default false) | the connection is the whole command, plus `mcp`: give no `command` |
+
+They are the checks the old engine makes when it registers the server. For
+`shared_skills` and `dmk_recall` that is all: the old engine also checks each
+skill file and each memory answer as it serves them, and here that is the
+server's own task.
+
+Every stdio server starts through the adapter's own helper (`--mcp-exec`). Its
+environment is `PATH=/usr/bin:/bin`, the harness's `HOME` and the variables of
+`env`, nothing else of the harness's. The helper reads the files, filters the
+tools, replaces the configured values by `[redacted]` in what the server
+answers (an answer with one in an object's key or a protocol field becomes a
+fixed error; request ids are never changed) and discards its standard error, so the harness, its configuration and
+every command line hold only paths. A reference is a file and not the name of a
+variable: the adapter's own environment is empty, and the harness's is readable
+by the model's tools.
+
+A malformed list refuses the start. Afterwards the list is read again at each
+native start: a server or a tool taken out of it is not given any more, and
+while the list cannot be read none of its servers is. One whose program, secret
+or custody is missing, whose name the harness already uses, or which does
+not fit with the ones before it (64 KiB for all, as given to the harness) is
+left out and the conversation goes on. Reasons name
+fields and positions, never a configured value. `GET /v1/health` gives in
+`mcp_servers` what the running harness was started with (the adapter writes it
+to `mcp-servers.json` in its state directory): `configured`, `left_out` with
+its `reason`, or `not_selected` for this harness or conversation. `configured`
+means the harness was given the server, not that it loaded it.
+
+**Codex** merges a thread's servers into those of its profile and project. With
+a list, even an empty one, the adapter reads that configuration before it
+starts or resumes a thread and turns every server of it off, and the plugins
+and apps with them. A listed server whose name Codex's configuration also
+defines is left out (the two would be merged); the controller's name there
+refuses the start. Without a list nothing changes. The owner's selection also
+approves the listed tools (`approval_mode`): under `never`, the default, stock
+Codex refuses every tool that declares no annotations (#1633).
+
+**Antigravity** (#1629) has no setting that turns off its own servers: in `agy`
+1.5.30 `--gemini-dir DIR` hides the user's, but the first turn still starts those
+of the workspace, and 1.5.32 names no switch for them either. So with a list,
+even an empty one, the adapter passes `--include-default-customizations=false`
+and starts or moves the session only where it finds no `mcp_config.json` with a
+server, no `plugins/` with anything in it and no `plugins.json`: in `config/` of
+the user's directory (`--gemini-dir`, `ANTIGRAVITY_GEMINI_DIR` or
+`HOME/.gemini`), and in `.agents/` and `_agents/` of the workspace and every
+directory above it. Otherwise the session does not open, and the reason names
+the place. The look is taken at each start, not while the agent runs. Where
+`agy` asks for permission, only the tools of the list are granted, whether
+called as `mcp_SERVER_TOOL` or through `call_mcp_tool`.
+The options of this profile: `model` and `effort` (selected in every native
+session and read back; a change is a new start of the adapter), and
+`attachments`, a directory where each original is named by its SHA-256, from
+which the images of a message are read; the entry fills it and names it in the
+adapter's command line (#1554); and `account`, for several accounts (#1691, below).
+
+**Muse** (#1631) refuses servers given per session, so each listed server is a
+setting of its process (`muse serve -c mcpServers.NAME={...}`), and Muse starts
+it only in a trusted workspace (`--trust-workspace`). There it also starts the
+servers of `muse/settings.json` (in `XDG_CONFIG_HOME` and `HOME/.config`) and of
+the `.mcp.json` of the workspace and of the directories above it in the same
+repository; in 1.4.29 no argument turns those off. So with a list, even an empty
+one, the session opens or moves only where none of these files has a server that
+is not `"enabled": false`. Then the adapter asks Muse what it runs
+(`mcpServer/readInventory`), after each start and before each turn: a server
+that is not of the list, a plugin's for example, opens nothing and refuses the
+turn. The 3D and image tools (#1555) are a server of the list:
+
+```json
+{"name": "muse_3d", "command": "/usr/bin/node", "harnesses": ["muse"],
+ "args": ["/opt/daimon/adapters/muse/generation-mcp.mjs", "--binary", "/opt/daimon/bin/muse",
+          "--home", "/home/daimon", "--model", "muse-wonder-1.0-contributor", "--workspace", "."]}
+```
+
+Muse starts its servers in the conversation's workspace, which `.` names. Each
+package these tools save is written down in `.muse-3d-jobs.jsonl` there, by
+its job. A package goes out with the outcome of the turn whose
+`generate_3d_model` or `check_3d_job` gave it, as the result of the tool names
+the job: the model, its preview, the concept image and its companions (#1555).
+The job's receipt, which the old engine sends as a file too, stays in the
+ledger. Every other package that is new there is told once with its place in the
+workspace and not sent: of a turn that did not complete, of Muse's own turn, of
+a tool that ended after its turn, or saved while the adapter was down.
+`check_3d_job` sends it to who asks. The jobs already sent or told are kept in
+the state directory (`muse-jobs-*.json`, 1000 beside those the ledger still
+has); without that file, what the ledger has when the session opens is known. A
+crash just after a notice can repeat it.
+An adapter that learns of a file declares it by giving the kit
+`Native::File {path, name, digest}` during the turn.
+
+Every harness sends a file by naming it in its answer, on a line of its own:
+`<daimon-file>PATH</daimon-file>`, absolute or from the workspace. Its standing
+text says so (`RULE` in `adapters/kit/src/files.rs`), and a resumed session gets the
+standing text of today: Claude would go on with the one it recorded first, so the
+bridge asks it not to record one. Only the turn's own words
+make a file the turn's: when it ends, the kit reads the names from the very
+texts it publishes as the answer, takes those lines out and declares the files
+with the completed outcome, a private copy of each where the core gave a
+directory. Commentary beside an answer, and a draft that was given up, send
+nothing; commentary that is all a turn said is its answer. One that is missing
+or outside the workspace is declared as it was named, and the core tells why it
+is not sent. The line counts only at the start of a line and outside code
+blocks, so a quote or an example stays text. No message or draft shows the
+line. One that is not whole is text and stays, except at the end of a draft that
+is still being written. A turn that was asked to stop sends no file, however it ends, and neither
+does text outside any turn: each file they name is told once with its place.
+The `<daimon-result>` declaration cannot carry this: it is one valid block with
+its requests, read alike by both engines. Qwen and MiniMax read their standing
+text with the first prompt only, so a session that already took a turn is not
+told of the line.
+The options of this profile: `attachments`, as for Antigravity (the images are
+also written to `telegram_images/` in the workspace, for the tools that take a
+path); `lean-resume-tokens` (1024 to 4000000), the old engine's
+`lean_resume_tokens`: a session whose last model step carried that many tokens
+is left on disk as history and the next turn goes on in a new one, led by the
+topic's `CONTINUITY.md`, its goal and its last six exchanges. It waits while work in
+the background or a schedule of the session can still report. The core keeps the
+id it knows, and the adapter writes the one in use to
+`muse-session-ID.json` in its state directory; a move back to the old engine
+(R3) takes the first. That file also says whether the session had a prompt, for
+Muse removes one that never had a turn and the adapter then opens another. It is
+written before the first prompt is sent, which is refused where it cannot be;
+where the file is damaged the conversation does not open. The model is fixed, and every turn needs the
+subscription account (`account/read`): with an API key it is refused before work.
+`--native` must be a fixed release of Muse, not its launcher, which updates
+itself.
+
+**Claude**, profiles `agent-sdk` and `sdk`, always runs with
+`--strict-mcp-config`, list or none: it starts the servers it is given and no
+other. Checked on 2.1.346: without it Claude starts the servers of the user,
+of the project, of the project's local settings, of a plugin, of an agent's
+file and the account's claude.ai connectors; with it, none of them, also on a
+seat of the pool that has plugins and connectors. A plugin's skills stay. The
+configuration is written and the servers are checked at each start of Claude:
+the first turn on a seat, a resume, a workspace change and a move to another
+seat. With an account pool Claude starts with the first turn, so the report is
+there from then on. The owner's selection approves each given
+server whole (`--allowedTools`), which has no other tools than the listed ones.
+This matters where the option `permission-mode` is not its
+default, `bypassPermissions`; the controller's own tools are not approved by it.
+Claude loads the tools of its servers on demand (`ToolSearch`).
+
+**Claude's plugins and settings.** The same two profiles read no settings of the
+seat, the user or the workspace (`--setting-sources` empty), so no plugin and no
+hook of theirs loads. The seats of our pool bring `pyright-lsp`,
+`rust-analyzer-lsp` and `claude-for-nonprofits`. What Claude Code itself
+carries stays: its `cc-plugin-…` plugins and its own skills. The owner gives
+plugins with `adapter.plugins` in the entry's configuration, a list of absolute
+directories (`--plugin-dir DIRECTORY` of the adapter, once for each):
+
+```json
+"plugins": ["/home/daimon/.agents/skills"]
+```
+
+A directory with a `.claude-plugin` is a plugin. Any other is a catalog of
+skills, and Claude gets it as the old engine gives it: as the plugin
+`compaii-shared`, made in the adapter's state directory of links to the skills,
+so it follows the catalog. At each start of Claude the directory must be the
+user's own and writable by nobody else, and so must everything below it (the
+user's own group may write there, as in the old engine), and no link may lead
+out of it. A skill of a catalog may itself be a link to where it is kept: then
+the same holds for that directory. A plugin that does not pass is left out, and of a catalog only the
+skill that does not; the conversation goes on, and `plugins` in
+`GET /v1/health` gives the state and the reason (`plugins.json` in the state
+directory). A relative path, or a profile that takes no plugins, refuses the
+start.
+
+A plugin may hold skills, commands, agents and plain files. One that has hooks
+or anything else that runs on its own (monitors, language servers, an unknown
+part or manifest field) is left out: the plugin the old engine gives Claude has
+none. The hooks a skill names in its own header run while the skill is in
+use, as in the old engine. The MCP servers of a plugin do not start
+(`--strict-mcp-config`).
+
+**The other profile takes no list.** A profile whose harness is not proven to
+start only the listed servers refuses to start with one, even an empty one:
+
+`goose`, which is pending for the next stage (#1632, do not start before
+Nicolás launches it); it needs the same proof with its real program.
+
+## The Claude account pool (#1628)
+
+With two options of the adapter, a conversation runs on our pool of Claude
+seats instead of one fixed seat:
+
+```
+--option account-pool=POOL_FILE
+--option account-pool-broker=RELEASE/adapters/claude/account-pool.py
+```
+
+`POOL_FILE` is the one the old engine's owner profile names in
+`accountPoolFile`. The rules are those of
+[claude-credential-pool](claude-credential-pool.md), because the code is: the
+adapter (`adapters/claude-contract/src/pool.rs`, `seat.py`) runs the serving
+release's own broker. The core knows nothing of seats: it sees a served turn,
+or today's quota refusal with its reset.
+
+- **Before each turn** the adapter asks for the session's seat. It is the
+  session's pin in the pool, so it is the same after a restart. While that seat
+  has quota the session stays, whatever the others have. If it is limited,
+  expired or logged out, the broker moves the session: it copies the history,
+  checks it, moves the pin, and Claude resumes the same native session there.
+- **A seat that refuses the turn before any work** (no model output, no tool):
+  the refusal is recorded, the session moves and the prompt runs there. The
+  core sees one turn. If that seat refuses too, the next one is taken. Each
+  refused try leaves its prompt and the refusal in the native history.
+- **A goal's continuation** asks for the seat too, before Claude gets it. If
+  the seat is out, or the pool does not answer, Claude's turn ends and the
+  continuation runs in a new Claude, on the seat the pool gives then (the same
+  one included), or is refused. The kit holds it until then, and gives it only
+  if the goal is still the active one it was granted for: paused or replaced,
+  it is dropped and its turn refused once.
+- **After work** nothing runs again (`quota_after_work`). The next turn moves.
+- **No seat left:** the turn is refused with the earliest reset the pool knows.
+  The person gets one notice with that time and the message waits.
+- **Not moved in the turn:** one that took a correction, and one refused while
+  Claude has work in the background or a turn of its own, which would end with
+  its process. The core offers these again after its ordinary wait, with no
+  reset: that notice names the next try, not a reset. A move that Claude's own
+  work holds up this way is counted by the broker (`move_blocked`): after its 15
+  minutes the next try opens one `blocked` alert through the old engine's
+  alerts, which ends when the session moves or its seat serves it again (#1666).
+- **A refusal with no reset** proves nothing about the seat: the session stays
+  and the core waits, as without a pool.
+- **A session from before the pool** has no pin. It starts on the seat that
+  holds its history, which must be in the pool; if none does, its turns are
+  refused and nothing starts empty.
+- **Payment.** The broker takes only a seat whose own subscription login it
+  verified. With a pool the adapter removes every `ANTHROPIC_*`,
+  `CLAUDE_CODE_USE_*` and `CLAUDE_CODE_OAUTH_TOKEN` variable from Claude's
+  environment, and `CLAUDE_CONFIG_DIR` is the seat's. A seat that reports paid
+  use is out for both engines as soon as it says so: until its plan window
+  resets, or for seven days (the longest window) when it names none. Until the
+  pool has recorded that, the adapter keeps it in its state directory and the
+  session does not run, also after a restart. No billing setting is read or changed:
+  whether a seat may go past its plan is set in the organization.
+- **Nothing to read:** the adapter's log and the core name a seat by its slot.
+  The account behind it stays inside the broker's process.
+
+If the pool cannot be read, the turn is refused as unavailable and tried again:
+Claude never starts on a default login. Claude
+now starts with the first turn and not when the session opens, so a Claude that
+cannot start shows as a refused turn.
+
+## The Google accounts of Antigravity (#1691)
+
+The owner may name several accounts, in order:
+
+```
+--option account=NAME=HOME      once for each
+```
+
+Each `HOME` is one account's own: its login and its settings. Their conversation
+stores are links to one and the same store, so that each account loads the same
+native session. Only the `HOME` of `agy`, and so of the commands it runs, follows
+the account. The MCP servers and
+everything else keep the `HOME` of the adapter's configuration (`--env`).
+
+- **Before each turn** the first account with quota for the model serves, by
+  `agy usage --json` (no model; kept for a minute). One whose quota cannot be
+  read serves only if no other shows any. A change ends `agy` and loads the
+  session again.
+- **A refusal before any activity** (the quota sentence itself, alone or
+  followed only by `It resets at` and a UTC time, or an error with the status
+  429; not a text that quotes one or says more): the same prompt runs on the next
+  account, and the core sees one turn. The account is left alone for that model
+  until its reset, or ten minutes if it names none.
+- **A Stop while the account changes** ends the turn: no account gets the prompt.
+- **After any activity** nothing runs again (`quota_after_work`). The next turn
+  changes.
+- **None left:** the turn is refused with the earliest reset that is known.
+- **Not moved:** a session with a daemon of `agy` at work, or in a turn of its
+  own, which would end with the process. It waits for its account's reset.
+- **Payment.** `agy` can go on with bought AI credits once the plan's quota is
+  used up. So an account serves only while its
+  `.gemini/antigravity-cli/settings.json` says `"useG1Credits": false` and names no
+  `modelProvider` (an API key), and its `.gemini/config/config.json` does not turn
+  credits on. Otherwise it is out, with the reason in the log, and with no other
+  account nothing opens. The settings are read before each turn, and again
+  right before `agy` starts and right before it gets a prompt: the turn is
+  refused if they changed or cannot be read. These names were read in the
+  program of 1.5.32.
+  `GEMINI_*` and `GOOGLE_*` variables and the like never reach `agy`, and
+  `--gemini-dir`, `ANTIGRAVITY_GEMINI_DIR` and `--settings` are refused. What an
+  organization allows past its plan is set by its administrator and is not seen
+  here: do not name such an account.
+- **The log** names the account of each turn, by its name only.
+
+**The store belongs to this entry.** A session has one worker, and the worker one
+`agy`, so nothing here needs a lock between accounts. The old engine's workers
+take turns on their store with a lock of their own (`holders/`), which this
+adapter does not take: give the entry a store that the old engine does not use.
+
+## Processes that can outlive their starter (#1635)
+
+The unit runs with `KillMode=process`, so a restart ends the entry only.
+
+| Process | When the worker or the entry ends in order | When its parent is killed |
+|---|---|---|
+| Adapter worker | Its input closes: it finishes its turn, at most 30 min of silence, and leaves | The same |
+| Harness, with its supervisor and bridge | Its worker ends it | Its input closes and it ends; one that does not is ended by the next worker, or by the entry |
+| The owner's MCP servers | Their helper ends them when the harness closes it | The same |
+| `ffmpeg`, the transcriber | The entry ends their group | Their input closes: the group ends at once |
+| Seat broker, usage and version probes | Bounded by the adapter | End by themselves |
+| Relay | A unit of its own | The same |
+
+The worker that holds a session's lock writes in `DIR/adapter/adapter-NAME.owner`
+which processes it started (number, start time and boot), for which session and
+conversation, before it gives them work (`daimon_core::lease`). At its start and
+every 10 min (`lease_check_ms`) the entry looks at the records whose lock
+nobody holds, and ends the processes there, which no worker can follow. A
+process that is not the one written down is not touched. `GET /v1/health` lists
+in `processes` what is alive: conversation, number and worker.
+
+A record that is there and cannot be read names somebody unknown. The session
+does not open and says which file it is, the entry ends nothing of it, and
+`processes` has it as `unknown`; the file stays as it is. Once the host has
+started again it blocks nothing, as no process it named is alive. Before that,
+whoever has seen that none of them runs may remove the file.
+
+What a turn starts on purpose to outlive it is for `scripts/process_lease.py`
+([process leases](process-leases.md)).
+
+## Telegram writes
+
+The POST is made only after `sending` is durable (`Some(Ok(()))`). Only a
+known-unsent write is owed again (no connection, or a 429); anything else (a
+relay 502 after Telegram accepted, a lost answer, another refusal) leaves the
+delivery uncertain, never re-posted by itself.
+
+A transient core failure leaves the item reserved; the conversation's later
+items wait (order kept).
+
+## Requests across engines (`src/ledger.rs`)
+
+- **Old asks new** (the Integradora asks #Rewrite): the old engine registers
+  the obligation and journals the instruction (existing M4 code). The entry
+  emits one ledger event per logical answer, classified by the shared rule;
+  the old engine delivers it to the requester (existing code).
+- **Results of earlier requests.** A request #Rewrite made through the old
+  engine before it moved is answered by an event whose requester is
+  #Rewrite. The entry receives it once, as an original by `session_result from
+  <key>`.
+- **New asks another** is not offered. The entry had a half of it, never
+  switched on, which #1721 removed; the door that does it for every harness
+  and every moved topic is #1728, needed before a topic that asks others is
+  moved. The old engine's half is still there:
+  **Old-engine addition (#1582, ~90 lines):** the old engine already
+  retains an item with dedup `obligation:<id>` and hands it to a turn of the target conversation; the
+  turn's prompt names the obligation, and once that turn has ended its
+  final answer (or "ended without an answer") is emitted as one ledger event
+  (`answer_flag_obligations` in `src/app/telegram_ingress.rs`). The row is
+  handed like any retained return (#1576: retained → handing → queued →
+  submitting → submitted, or uncertain when the turn failed past its
+  submission point); a `submitted` or `uncertain` row whose turn ended
+  becomes `answered`.
+  **The turn that serves a consultation** (item 5 of the #1582 review) is
+  linked to it when it is recorded: at the submission point the worker
+  writes `engine_flag_return_turns(dedup, turn)` in the same transaction as
+  the turn (`link_flag_return_on`), refused, and the turn with it, unless
+  the return is `submitting` for that conversation, and never for a second
+  turn. A return proven unsent goes back to `retained` without its link, so
+  its next submission links its own turn. The answer is that turn's result:
+  a later turn that quotes `[obligation <id>]` (a human citing it, a
+  summary) is never read for it. The portable route (#1576) carries no
+  consultation (a consultation to a Claude-served topic is refused with a
+  ledger event), so it needs no link. A return submitted but never recorded
+  as a turn stays unanswered until the consultation's deadline: no loss, no
+  duplicate. The entry
+  delivers the event: its return is a turn
+  of #Rewrite; the receipt is the return original. A redelivery after a lost
+  receipt finds the same return. A stop withdraws the obligation first; a
+  later answer is receipted `suppressed:request withdrawn` and never read,
+  also after resume.
+
+## Evidence
+
+`tests/core_journeys/j_rewrite_entry.py` (CI, with the release build of the
+old engine): the door (rows D1-D6: once across retries and each side down,
+forgeries, Stop and the human first, a private request, a Stop still in the
+journal), the exchange with counts, a lost ledger receipt, a
+later turn that quotes a request never being its answer (row 2b), a lost
+journal ack across a restart (same native session, seed given once, next
+message a literal human original), Stop/Resume with a return pending.
+Results in the receipt `rewrite-entry-20261213.md`.
+
+## Limits (follow-ups)
+
+1. **A human message routed to #Rewrite from DaimonApp or another topic is
+   cancelled** (its card shows it); the human writes to #Rewrite in its
+   Telegram thread. Answering at the origin needs an old-engine path that
+   records a foreign answer as the routed instruction's delivery.
+2. **Coordination on** needs review item 5 first (see above). Consulting
+   an old topic served on a portable route (Claude and the other foreground
+   engines) is refused with a ledger event and closed, never routed: #1576
+   carries ordinary retained returns on that route, but the consultation's
+   answer is found only as a local Codex turn that names the obligation, and
+   the portable route has no durable obligation → instruction → turn link
+   yet (item 5).
+3. P2: drafts, reactions; media are answered with a note
+   and not read (later: read, #1554).

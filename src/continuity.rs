@@ -116,6 +116,21 @@ const RULES: &[(&str, Class, &str)] = &[
         "chat_id=:c AND thread_id=:t",
     ),
     (
+        "engine_flag_return_meta",
+        C("C4 retained returns: producer, id, phase, receipts (crosscheck 7c)"),
+        "chat_id=:c AND thread_id=:t",
+    ),
+    (
+        "engine_flag_return_refusals",
+        C("C4 retained returns a route refused, with their cause (core M4)"),
+        "dedup IN (SELECT dedup FROM engine_flag_returns WHERE chat_id=:c AND thread_id=:t)",
+    ),
+    (
+        "engine_flag_return_turns",
+        C("C4 the turn that serves a retained consultation (core rewrite entry)"),
+        "turn IN (SELECT id FROM turns WHERE session_id=:s)",
+    ),
+    (
         "engine_flag_history",
         C("C2 C3 history given back to the native session (core M5)"),
         "chat_id=:c AND thread_id=:t",
@@ -501,6 +516,8 @@ const BOT_STATE: &[(&str, Writer)] = &[
     ("workflow_return_local", Writer::Turn),
     ("stop_input_epoch", Writer::Update),
     ("held_original_notice", Writer::Instruction),
+    // Crosscheck 7d: an instruction R3 carried back under its topic's Stop.
+    ("stop_held_carry", Writer::Instruction),
     ("stalled_queue_seen", Writer::Instruction),
     ("original_delivery", Writer::Instruction),
     ("delivery_failure_notice", Writer::Instruction),
@@ -2050,7 +2067,7 @@ pub(crate) fn restore(bundle: &Value, into: &Path) -> Result<PathBuf> {
         false,
     )?);
     let mut conn = Connection::open(&db)?;
-    merge(&mut conn, bundle, false, None)?;
+    merge(&mut conn, bundle, false, None, None, None)?;
     write_files(bundle, &db)?;
     Ok(db)
 }
@@ -2067,17 +2084,38 @@ pub(crate) fn restore(bundle: &Value, into: &Path) -> Result<PathBuf> {
 /// r8); the requester's own outcomes are applied below.
 const SHARED_ON_LIVE_IMPORT: &[&str] = &["users", "interaction_session_requests"];
 
+// Test fault points of an R3 import (crosscheck 6): the named write fails.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static R3_FAULT: std::cell::Cell<&'static str> = const { std::cell::Cell::new("") };
+}
+
+fn r3_fault(point: &str) -> Result<()> {
+    #[cfg(test)]
+    ensure!(
+        R3_FAULT.with(std::cell::Cell::get) != point,
+        "{point} failed (injected)"
+    );
+    let _ = point;
+    Ok(())
+}
+
 fn merge(
     conn: &mut Connection,
     bundle: &Value,
     live: bool,
     config: Option<&crate::config::Config>,
+    mut ledger: Option<&mut daimon_engine_flag::FlagStore>,
+    handover: Option<&str>,
 ) -> Result<Value> {
     conn.pragma_update(None, "foreign_keys", "OFF")?;
     // A table this engine creates on first use (core M4) may be carried
     // before the store ever used it.
     conn.execute_batch(crate::store::ENGINE_FLAG_RETURNS)?;
+    conn.execute_batch(crate::store::ENGINE_FLAG_RETURN_REFUSALS)?;
+    conn.execute_batch(crate::store::ENGINE_FLAG_RETURN_TURNS)?;
     conn.execute_batch(crate::store::ENGINE_FLAG_HISTORY)?;
+    conn.execute_batch(RETURN_META)?;
     conn.execute_batch(IMPORT_IDS)?;
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     // Into a live store (R3): rows the other engine added get this store's
@@ -2090,6 +2128,7 @@ fn merge(
     } else {
         bundle.clone()
     };
+    let mut intended = Vec::new();
     let triggers = tx
         .prepare("SELECT name,sql FROM sqlite_master WHERE type='trigger' AND sql IS NOT NULL")?
         .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
@@ -2156,22 +2195,46 @@ fn merge(
             .and_then(|c| c.interaction.as_ref())
             .map(|c| crate::store::interaction_profile_on(&tx, c))
             .transpose()?;
-        if let Some(flag) = config.and_then(|c| c.engine_flag.as_ref()) {
-            let mut ledger = daimon_engine_flag::FlagStore::open(&flag.store)?;
+        if let Some(ledger) = ledger.as_deref_mut() {
             let open = ledger.obligations_in("open")?;
-            let withdrawn: Vec<String> = ledger
+            let mut withdrawn: Vec<String> = ledger
                 .obligations_in("withdrawn")?
                 .into_iter()
                 .map(|o| o.id)
                 .collect();
             let ids: Vec<String> = open.iter().map(|o| o.id.clone()).collect();
+            // Crosscheck 6: a withdrawal this store decides is first an
+            // intent in the ledger (its events wait while it is open); this
+            // store's side is in this transaction, the ledger's after it
+            // commits. A failure after the intent leaves it open: a retried
+            // import completes it, and so does the old engine's own
+            // reconciliation (`reconcile_withdrawals`), from this store's
+            // withdrawn row.
+            let tag = handover
+                .or_else(|| bundle["sha256"].as_str())
+                .unwrap_or_default()
+                .to_string();
             for id in crate::store::reconcile_requests_on(&tx, &ids, &withdrawn)? {
                 let requester = &open
                     .iter()
                     .find(|o| o.id == id)
                     .context("obligation")?
                     .requester;
-                ledger.withdraw(requester, Some(&id), crate::engine_flag::now())?;
+                r3_fault("r3-intent")?;
+                let intent = daimon_engine_flag::WithdrawalIntent {
+                    id: format!("r3:{tag}:{id}"),
+                    requester: requester.clone(),
+                    obligation: Some(id.clone()),
+                    epoch: crate::engine_flag::now(),
+                    handover: handover.map(str::to_string),
+                };
+                ledger.intend_withdrawal(&intent, crate::engine_flag::now())?;
+                tx.execute(
+                    "UPDATE interaction_session_requests SET phase='withdrawn' WHERE id=?1 AND phase='requested'",
+                    [&id],
+                )?;
+                intended.push(intent.id);
+                withdrawn.push(id);
             }
         }
         let mut resolved = Vec::new();
@@ -2246,14 +2309,32 @@ fn merge(
                 rusqlite::params![o["id"].as_str().unwrap_or_default(), o["phase"].as_str().unwrap_or_default()],
             )?;
             // Bound to the history turn of its answer (this store's id for
-            // it), so its authorship names that turn's author.
+            // it), so its authorship names that turn's author: also an
+            // answer that left it open (uncertain, crosscheck 7e), once the
+            // instruction is this store's and its author the one the other
+            // engine answered for; a mismatch stops the import.
             if let Some(turn) = o["turn"].as_str() {
+                let id = o["id"].as_str().unwrap_or_default();
+                let requester = instruction_requester(&tx, id)?;
+                let author = o["author"].as_str();
+                let same = o.get("author").is_none()
+                    || match (author, requester.as_deref()) {
+                        (None, None) => true,
+                        (Some(a), Some(r)) => {
+                            a.ends_with(&format!("from {r}")) || a.contains(&format!("({r})"))
+                        }
+                        _ => false,
+                    };
+                ensure!(
+                    same,
+                    "The history turn {turn} answers instruction {id} for {author:?}, but this store's instruction is {requester:?}'s"
+                );
                 tx.execute(
                     "UPDATE interaction_instructions SET doc=json_set(doc,'$.local_turn',
                         (SELECT local_id FROM continuity_import_ids WHERE source=?2))
-                     WHERE id=?1 AND phase='accepted' AND json_extract(doc,'$.local_turn') IS NULL
+                     WHERE id=?1 AND phase IN ('accepted','uncertain') AND json_extract(doc,'$.local_turn') IS NULL
                        AND EXISTS(SELECT 1 FROM continuity_import_ids WHERE source=?2)",
-                    rusqlite::params![o["id"].as_str().unwrap_or_default(), turn],
+                    rusqlite::params![id, turn],
                 )?;
             }
         }
@@ -2261,17 +2342,73 @@ fn merge(
     for (_, sql) in &triggers {
         tx.execute_batch(sql)?;
     }
+    r3_fault("r3-commit")?;
     tx.commit()?;
+    // The ledger's side of each intent, once this store's side is durable.
+    if let Some(ledger) = ledger {
+        for id in &intended {
+            if let Err(error) = r3_fault("r3-withdraw")
+                .and_then(|()| Ok(ledger.withdraw_intended(id, crate::engine_flag::now())?))
+            {
+                tracing::warn!(id, "R3 withdrawal kept as an open intent: {error:#}");
+            }
+        }
+    }
     Ok(bundle.clone())
 }
 
 use rusqlite::OptionalExtension as _;
+
+/// What the new core knew of a module's return R3 handed back as a retained
+/// return (crosscheck 7c): its id, producer, exact phase, obligation and
+/// receipts, kept beside the row (as it was `written`) so the next R2
+/// restores them while the old engine has not moved the row on.
+pub(crate) const RETURN_META: &str = "CREATE TABLE IF NOT EXISTS engine_flag_return_meta(
+    dedup TEXT PRIMARY KEY, chat_id INTEGER NOT NULL, thread_id INTEGER NOT NULL, id TEXT NOT NULL,
+    producer TEXT NOT NULL, phase TEXT NOT NULL, obligation TEXT NOT NULL, receipts TEXT NOT NULL,
+    written TEXT NOT NULL)";
 
 /// Ids this store gave to rows another engine added (core M4, R3): the same
 /// source always maps to the same local id, so importing a bundle twice
 /// changes nothing.
 pub(crate) const IMPORT_IDS: &str = "CREATE TABLE IF NOT EXISTS continuity_import_ids(
     source TEXT PRIMARY KEY, table_name TEXT NOT NULL, local_id INTEGER NOT NULL)";
+
+/// The conversation (`CHAT:THREAD`) that asked for an instruction of this
+/// store, as it recorded it: the session request it executes, else its
+/// input's session author; `None` for a human's instruction. An error when
+/// the instruction is not in this store.
+fn instruction_requester(tx: &Connection, id: &str) -> Result<Option<String>> {
+    let input: Option<String> = tx
+        .query_row(
+            "SELECT input_id FROM interaction_instructions WHERE id=?1",
+            [id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let input = input.with_context(|| format!("Instruction {id} is not in this store"))?;
+    let request: Option<(i64, i64)> = tx
+        .query_row(
+            "SELECT caller_chat, caller_topic FROM interaction_session_requests WHERE target_instruction=?1",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    if let Some((chat, topic)) = request {
+        return Ok(Some(format!("{chat}:{topic}")));
+    }
+    let author: Option<String> = tx
+        .query_row(
+            "SELECT doc FROM interaction_session_authors WHERE input_id=?1",
+            [input],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(author.map(|d| {
+        let s = &parsed(Some(&Value::String(d)))["session"];
+        format!("{}:{}", s["chat_id"], s["thread_id"])
+    }))
+}
 
 /// Replaces each `core:...` turn id of the bundle with this store's id.
 fn assign_ids(tx: &rusqlite::Transaction<'_>, bundle: &Value) -> Result<Value> {
@@ -2740,7 +2877,11 @@ pub(crate) fn import_with(
     conn.busy_timeout(std::time::Duration::from_secs(10))?;
     // Files first, by digest (idempotent): a failure leaves no row written.
     write_files(bundle, store)?;
-    let bundle = &merge(&mut conn, bundle, true, config)?;
+    let mut ledger = config
+        .and_then(|c| c.engine_flag.as_ref())
+        .map(|f| daimon_engine_flag::FlagStore::open(&f.store))
+        .transpose()?;
+    let bundle = &merge(&mut conn, bundle, true, config, ledger.as_mut(), handover)?;
     let mut discrepancies = Vec::new();
     let mut rows = 0usize;
     for (name, table) in bundle["tables"].as_object().into_iter().flatten() {
@@ -2847,15 +2988,17 @@ pub(crate) fn import_with(
         .flatten()
     {
         let id = o["id"].as_str().unwrap_or_default();
-        let found: Option<String> = conn
+        let found: Option<(String, Option<i64>)> = conn
             .query_row(
-                "SELECT phase FROM interaction_instructions WHERE id=?1",
+                "SELECT phase, json_extract(doc,'$.local_turn') FROM interaction_instructions WHERE id=?1",
                 rusqlite::params![id],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
-        if found.as_deref() != o["phase"].as_str() {
-            discrepancies.push(json!({"instruction": id, "expected": o["phase"], "found": found}));
+        // An instruction answered in a history turn is bound to it (7e).
+        let unbound = o["turn"].is_string() && found.as_ref().is_some_and(|f| f.1.is_none());
+        if found.as_ref().map(|f| f.0.as_str()) != o["phase"].as_str() || unbound {
+            discrepancies.push(json!({"instruction": id, "expected": o["phase"], "turn": o["turn"], "found": found}));
         }
     }
     // C3 on the way back (M5 reviews r1, r2): the turns this import added

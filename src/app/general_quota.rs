@@ -169,6 +169,7 @@ async fn continue_on_codex(
     worker
         .sender
         .send(QueuedTurn {
+            flag_return: None,
             request: TurnRequest {
                 session_key: entry,
                 from_user_id: refusal.human,

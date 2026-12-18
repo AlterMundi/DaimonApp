@@ -93,6 +93,16 @@ pub fn all_cases() -> Vec<Case> {
             run: restart_recovery,
         },
         Case {
+            name: "restart_keeps_a_healthy_turn",
+            needs: resume,
+            run: restart_keeps_turn,
+        },
+        Case {
+            name: "stop_after_a_core_crash_waits_for_the_writer",
+            needs: resume,
+            run: stop_after_crash,
+        },
+        Case {
             name: "declined_steer_stays_queued",
             needs: |c| c.steer,
             run: declined_steer,
@@ -138,9 +148,19 @@ pub fn all_cases() -> Vec<Case> {
             run: goal_continues,
         },
         Case {
-            name: "goal_brakes_on_repetition_and_stays_open",
+            name: "goal_pauses_on_repetition_and_stays_open",
             needs: native_goal,
             run: goal_brakes,
+        },
+        Case {
+            name: "goal_pauses_on_empty_continuations",
+            needs: native_goal,
+            run: goal_empty,
+        },
+        Case {
+            name: "goal_pauses_when_idle_not_while_it_works",
+            needs: native_goal,
+            run: goal_idle,
         },
         Case {
             name: "hold_suppresses_continuation",
@@ -286,42 +306,29 @@ fn uncertain_on_missing_outcome(a: &AdapterSpec, p: &str, c: &Capabilities) -> O
     let mut x = ctx(a, p, c)?;
     let id = x.say("c1", "Will lose its outcome [fixture:lost_outcome_once]")?;
     x.wait_outcome(&id, "uncertain")?;
-    let o = x.obs();
-    let conv = o
-        .conversations
-        .iter()
-        .find(|c| c.id.as_str() == "c1")
-        .ok_or("c1")?;
     ensure!(
-        conv.session_state.starts_with("fenced:Uncertain"),
-        "session {}",
-        conv.session_state
+        x.obs()
+            .deliveries
+            .iter()
+            .any(|d| d.kind == DeliveryKind::Notice && d.covers.contains(&id)),
+        "no notice"
     );
-    ensure!(
-        o.deliveries.iter().any(|d| d.kind == DeliveryKind::Notice
-            && d.covers.contains(&id)
-            && d.text.contains("Resolve")),
-        "no resolve notice"
-    );
-    // Never replayed automatically, and the fence holds other work back.
+    // Nobody has to settle it: the next message is served by a new worker,
+    // and the lost one is never replayed automatically.
     let other = x.say("c1", "Second message")?;
-    x.idle(800)?;
+    x.wait_outcome(&other, "settled")?;
     ensure!(
         x.exposures(&id) == 1,
         "replayed: exposed {} times",
         x.exposures(&id)
     );
-    ensure!(
-        x.original(&other).outcome == "queued",
-        "served while fenced"
-    );
-    // The human decides to send it again.
+    ensure!(x.original(&id).outcome == "uncertain", "relabeled");
+    // A human may still decide to send it again.
     x.core()
         .resolve(Timestamp::now(), &id, ResolveAction::SendAgain)
         .map_err(|e| e.to_string())?;
     x.apply();
     x.wait_outcome(&id, "settled")?;
-    x.wait_outcome(&other, "settled")?;
     ensure!(
         x.original(&id).answers == 1,
         "answers {}",
@@ -334,17 +341,13 @@ fn uncertain_after_crash(a: &AdapterSpec, p: &str, c: &Capabilities) -> Outcome 
     let mut x = ctx(a, p, c)?;
     let id = x.say(
         "c1",
-        "Crash after accepting [fixture:crash_after_accept_once]",
+        "Crash after accepting [fixture:crash_after_accept_once,work_first=speak,tool_ms=1500]",
     )?;
     x.wait_outcome(&id, "uncertain")?;
-    x.idle(500)?;
-    ensure!(x.exposures(&id) == 1, "replayed after crash");
-    x.core()
-        .resolve(Timestamp::now(), &id, ResolveAction::Settled)
-        .map_err(|e| e.to_string())?;
-    x.apply();
-    let next = x.say("c1", "After resolve")?;
+    let next = x.say("c1", "After the crash")?;
     x.wait_outcome(&next, "settled")?;
+    ensure!(x.exposures(&id) == 1, "replayed after crash");
+    ensure!(x.original(&id).outcome == "uncertain", "relabeled");
     Ok(())
 }
 
@@ -464,6 +467,97 @@ fn restart_recovery(a: &AdapterSpec, p: &str, c: &Capabilities) -> Outcome {
     Ok(())
 }
 
+/// A turn under way when the core restarts, stopped in order or crashed, is
+/// cut by no timer: it is exposed once and gives its one answer, whole.
+fn restart_keeps_turn(a: &AdapterSpec, p: &str, c: &Capabilities) -> Outcome {
+    for (ms, crash) in [(3_500, false), (6_500, false), (6_500, true)] {
+        let mut x = Ctx::new(a, p, c.clone(), |config| config.turn_deadline_ms = 20_000)?;
+        let id = x.say("c1", &format!("Slow [fixture:slow={ms}]"))?;
+        x.wait("turn running", Duration::from_secs(5), |o| {
+            o.turns.iter().any(|t| t.state == "running")
+        })?;
+        if crash {
+            x.crash()?;
+        } else {
+            x.restart()?;
+        }
+        x.wait_outcome(&id, "settled")?;
+        // What it served before, it serves after.
+        let next = x.say("c1", "And then")?;
+        x.wait_outcome(&next, "settled")?;
+        let o = x.original(&id);
+        ensure!(o.answers == 1, "{ms} ms: answers {}", o.answers);
+        ensure!(x.exposures(&id) == 1, "{ms} ms: resent after restart");
+        let finals = answers(&x.obs(), "c1", DeliveryKind::Answer);
+        ensure!(
+            finals.len() == 2 && finals[0].contains("Slow"),
+            "{ms} ms: {finals:?}"
+        );
+    }
+    Ok(())
+}
+
+/// The turns of this key a fixture harness ran to their end, if it tells.
+fn ran_to_the_end(x: &Ctx, key: &str) -> usize {
+    std::fs::read_to_string(x.state_dir().join("soak-events.jsonl"))
+        .unwrap_or_default()
+        .lines()
+        .filter(|l| l.contains("terminal") && l.contains(key))
+        .count()
+}
+
+/// After a crash of the core, the previous writer may still run. A stop is
+/// confirmed only once it does not: what the turn would do at its end does
+/// not happen after "Stopped", whether the harness obeys an interrupt or not.
+fn stop_after_crash(a: &AdapterSpec, p: &str, c: &Capabilities) -> Outcome {
+    for (key, deaf, ms) in [("obeys", "", 4_000), ("deaf", ",deaf", 9_000)] {
+        let mut x = Ctx::new(a, p, c.clone(), |config| config.turn_deadline_ms = 20_000)?;
+        let id = x.say(
+            "c1",
+            &format!("Marked [fixture:slow={ms},soak={key}{deaf}]"),
+        )?;
+        x.wait("turn running", Duration::from_secs(5), |o| {
+            o.turns.iter().any(|t| t.state == "running")
+        })?;
+        x.idle(300)?;
+        x.crash()?;
+        x.core()
+            .stop(
+                Timestamp::now(),
+                &ConversationId::new("c1"),
+                &Author::Human {
+                    id: HumanId::new(HUMAN),
+                },
+            )
+            .map_err(|e| e.to_string())?;
+        x.apply();
+        let state = |o: &Observation| {
+            let c = o.conversations.iter().find(|c| c.id.0 == "c1");
+            c.and_then(|c| c.stop_state.clone())
+        };
+        let now = state(&x.obs());
+        ensure!(
+            now.as_deref() == Some("stopping"),
+            "{key}: {now:?} with the writer not asked yet"
+        );
+        x.wait("stop confirmed", Duration::from_secs(12), |o| {
+            state(o).as_deref() == Some("stopped")
+        })?;
+        let before = ran_to_the_end(&x, key);
+        ensure!(
+            before == 0 || c.interrupt != Some(InterruptSupport::Native),
+            "{key}: the interrupt did not reach the writer"
+        );
+        x.idle(ms + 500)?;
+        ensure!(
+            ran_to_the_end(&x, key) == before,
+            "{key}: the writer worked on after the confirmed stop"
+        );
+        ensure!(x.exposures(&id) == 1, "{key}: exposed again");
+    }
+    Ok(())
+}
+
 fn declined_steer(a: &AdapterSpec, p: &str, c: &Capabilities) -> Outcome {
     let mut x = ctx(a, p, c)?;
     let first = x.say("c1", "Working [fixture:slow=700]")?;
@@ -533,7 +627,8 @@ fn lost_steer_ack(a: &AdapterSpec, p: &str, c: &Capabilities) -> Outcome {
     if p == "steer-declines" {
         return Ok(());
     }
-    let mut x = ctx(a, p, c)?;
+    // The held turn shows nothing for 2 s: the deadline must not be the same.
+    let mut x = Ctx::new(a, p, c.clone(), |config| config.turn_deadline_ms = 6_000)?;
     let first = x.say("c1", "Holding [fixture:hold,steer_silent]")?;
     x.wait("turn running", Duration::from_secs(5), |o| {
         o.turns.iter().any(|t| t.state == "running")
@@ -547,19 +642,39 @@ fn lost_steer_ack(a: &AdapterSpec, p: &str, c: &Capabilities) -> Outcome {
     x.idle(200)?;
     x.restart()?;
     x.wait_outcome(&first, "settled")?;
-    x.wait_outcome(&steer, "settled")?;
+    x.wait("steer known", Duration::from_secs(10), |o| {
+        let of = o.originals.iter().find(|v| v.id == steer);
+        of.is_some_and(|v| v.attempts[0].state != AttemptState::ExposedUnconfirmed)
+    })?;
     let o = x.original(&steer);
     ensure!(
         o.attempts.len() == 1,
         "steer duplicated: {} attempts",
         o.attempts.len()
     );
-    ensure!(
-        o.attempts[0].state == AttemptState::Incorporated,
-        "{:?}",
-        o.attempts[0].state
+    let told = x.obs().deliveries;
+    let told = told
+        .iter()
+        .filter(|d| d.kind == DeliveryKind::Notice && d.covers.contains(&steer));
+    let found = (
+        o.attempts[0].state,
+        o.outcome.as_str(),
+        o.answers,
+        told.count(),
     );
-    ensure!(o.answers == 1, "answers {}", o.answers);
+    // Only an answer that names the attempt proves it: an adapter whose own
+    // record has none leaves the steer uncertain, and it is told.
+    ensure!(
+        found == (AttemptState::Incorporated, "settled", 1, 0)
+            || found == (AttemptState::Unknown, "uncertain", 0, 1),
+        "{found:?}"
+    );
+    let told = x.obs().deliveries;
+    let mut told = told.iter().filter(|d| d.kind == DeliveryKind::Notice);
+    ensure!(
+        told.all(|d| d.text.contains("Correction while running")),
+        "not told with its text"
+    );
     Ok(())
 }
 
@@ -569,7 +684,7 @@ fn lost_steer_identical(a: &AdapterSpec, p: &str, c: &Capabilities) -> Outcome {
     if p == "steer-declines" {
         return Ok(());
     }
-    let mut x = ctx(a, p, c)?;
+    let mut x = Ctx::new(a, p, c.clone(), |config| config.turn_deadline_ms = 6_000)?;
     let first = x.say("c1", "seguí")?;
     x.wait_outcome(&first, "settled")?;
     let hold = x.say("c1", "Holding [fixture:hold,steer_drop]")?;
@@ -848,8 +963,42 @@ fn goal_continues(a: &AdapterSpec, p: &str, c: &Capabilities) -> Outcome {
     Ok(())
 }
 
-/// The same answer twice without progress: the adapter's brake stops asking
-/// for this revision and says why; the goal stays as it was, not complete.
+/// The adapter says whether a tool ran (#1636): a goal whose continuations
+/// run one goes on, even with the same answer each time, and one whose
+/// continuations only talk is paused after five.
+fn goal_idle(a: &AdapterSpec, p: &str, c: &Capabilities) -> Outcome {
+    let mut x = ctx(a, p, c)?;
+    x.say(
+        "c1",
+        "Start a goal [fixture:goal=Watch the build,repeat_continuations,tool_steps,finish_after=8]",
+    )?;
+    x.wait("working goal completed", Duration::from_secs(20), |o| {
+        o.goals.iter().any(|g| g.status == GoalStatus::Complete)
+    })?;
+    let o = x.obs();
+    let n = continuation_turns(&o, "c1");
+    ensure!(n >= 8, "{n} continuations: work was braked");
+    ensure!(
+        o.conversations.iter().all(|v| v.loop_paused.is_none()),
+        "a working goal was paused"
+    );
+
+    let mut x = ctx(a, p, c)?;
+    x.say("c1", "Start a goal [fixture:goal=Think about it]")?;
+    x.wait("idle goal paused", Duration::from_secs(20), |o| {
+        o.conversations.iter().any(|v| v.loop_paused.is_some())
+    })?;
+    let n = continuation_turns(&x.obs(), "c1");
+    ensure!(
+        n == 5,
+        "{n} idle continuations before the pause (expected 5)"
+    );
+    Ok(())
+}
+
+/// The same answer each time with no tool run is idle like any other: the
+/// goal is paused after five, stays as it was, not complete, and goes on after
+/// a human message.
 fn goal_brakes(a: &AdapterSpec, p: &str, c: &Capabilities) -> Outcome {
     let mut x = ctx(a, p, c)?;
     let id = x.say(
@@ -879,14 +1028,46 @@ fn goal_brakes(a: &AdapterSpec, p: &str, c: &Capabilities) -> Outcome {
             .is_some_and(|b| b.revision == goal.revision),
         "the brake is not on the current revision"
     );
-    ensure!(
-        n == 2,
-        "{n} continuations before the brake (expected two equal answers)"
-    );
+    ensure!(n == 5, "{n} continuations before the pause (expected five)");
     ensure!(
         continuation_turns(&o, "c1") == n,
         "continued after the brake"
     );
+    ensure!(
+        o.conversations.iter().any(|v| v.loop_paused.is_some()),
+        "the pause is not recorded on the conversation"
+    );
+    // A human message lifts the pause (#1636): the goal goes on by itself.
+    x.say("c1", "Go on")?;
+    x.wait("goal continues", Duration::from_secs(10), |o| {
+        continuation_turns(o, "c1") > n
+    })?;
+    Ok(())
+}
+
+/// Continuations that say nothing and run no tool are idle too (#1636).
+fn goal_empty(a: &AdapterSpec, p: &str, c: &Capabilities) -> Outcome {
+    let mut x = ctx(a, p, c)?;
+    let id = x.say("c1", "Hello")?;
+    x.wait_outcome(&id, "settled")?;
+    x.core()
+        .set_goal(
+            Timestamp::now(),
+            &ConversationId::new("c1"),
+            "Say nothing [fixture:reply_empty]".into(),
+            Author::Human {
+                id: HumanId::new(HUMAN),
+            },
+        )
+        .map_err(|e| e.to_string())?;
+    x.apply();
+    let id = x.say("c1", "Go on")?;
+    x.wait_outcome(&id, "settled")?;
+    x.wait("brake recorded", Duration::from_secs(10), |o| {
+        o.goals.iter().any(|g| g.braked.is_some())
+    })?;
+    let n = continuation_turns(&x.obs(), "c1");
+    ensure!(n == 5, "{n} continuations before the pause (expected five)");
     Ok(())
 }
 

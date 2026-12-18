@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::ids::{AttemptId, ConversationId, RequestId, SessionId, Timestamp, TurnId};
 use crate::model::{
-    Attachment, ConsultScope, GoalStatus, InputKind, Spend, TurnResult, Visibility,
+    Attachment, ConsultScope, EarlyStop, GoalStatus, InputKind, Spend, TurnResult, Visibility,
 };
 
 /// A semantic version of the contract.
@@ -26,7 +26,10 @@ pub struct ContractVersion {
 }
 
 /// The contract version this core implements.
-pub const CONTRACT_VERSION: ContractVersion = ContractVersion { major: 1, minor: 3 };
+pub const CONTRACT_VERSION: ContractVersion = ContractVersion {
+    major: 1,
+    minor: 10,
+};
 
 impl ContractVersion {
     /// True when an adapter declaring `self` can serve this core.
@@ -117,6 +120,16 @@ pub struct AdapterConfig {
     /// Placeholders the adapter's helper processes need (for example a seat
     /// proxy placeholder).
     pub placeholders: Vec<(String, String)>,
+    /// A directory of this session alone where the adapter keeps a copy of the
+    /// files its turns made until the core has them (1.9, #1555). Absent: it
+    /// names them where they are, in the workspace.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outputs: Option<String>,
+    /// The owner's standing identity (1.9, #1605), for the harness at the
+    /// highest rank it has. The adapter attests the name in `open`, never
+    /// this text. Absent: the name is all there is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub standing_identity: Option<String>,
 }
 
 /// One original as handed to the harness.
@@ -128,6 +141,13 @@ pub struct TurnInput {
     pub attempt: AttemptId,
     /// Author label for the prompt.
     pub author: String,
+    /// Names where the answer goes and who may read it there (1.8, #1629):
+    /// equal names, equal readers. Absent: not known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub place: Option<String>,
+    /// Where a person wrote it (1.10, #1611). Absent: no person did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub surface: Option<crate::model::Surface>,
     /// Input kind.
     pub kind: InputKind,
     /// Text.
@@ -163,7 +183,8 @@ pub enum ContinuationRefusal {
     Held,
     /// A turn is already running.
     Busy,
-    /// The adapter's brake stopped this revision (1.2).
+    /// The loop brake paused the conversation until a human message or a new
+    /// external result (1.2, #1636).
     Braked,
 }
 
@@ -231,7 +252,8 @@ pub enum ControllerReply {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ControllerRefusal {
-    /// The capability belongs to an older session revision.
+    /// The capability belongs to an older session revision, or the call
+    /// names a turn of the session that already ended.
     StaleCapability,
     /// The adapter did not declare `controller_tools`.
     NotDeclared,
@@ -242,6 +264,17 @@ pub enum ControllerRefusal {
     Unreachable,
     /// A consultation needs a turn covering an original.
     NoOriginal,
+    /// The turn delivers a chain's result whose human authority ended: the
+    /// human stopped the conversation after the chain began, or the goal
+    /// that authorized it was withdrawn or changed (#1634).
+    ChainRevoked,
+    /// The human stopped the conversation, the loop brake paused it, or its
+    /// goal is paused: a human message or decision comes first (1.4, #1636).
+    Paused,
+    /// The question this turn serves already comes from a chain of as many
+    /// consultations as are allowed, each opened to serve the one before:
+    /// answer it without forwarding it (1.7, #1679).
+    ConsultationChainTooLong,
 }
 
 /// How the harness answered a steer.
@@ -279,6 +312,13 @@ pub struct RecoveredTurn {
     pub attempts: Vec<(AttemptId, SteerAck)>,
     /// The outcome the native record holds, if any.
     pub outcome: Option<TurnResult>,
+    /// As in [`AdapterEvent::Outcome`] (1.5).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stopped_early: Option<EarlyStop>,
+    /// The attempts that may have reached the harness (1.9): any other was lost
+    /// with the worker before that. None where the adapter cannot tell.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub given: Option<Vec<AttemptId>>,
 }
 
 /// Quota state reported by `probe`.
@@ -329,7 +369,7 @@ pub enum Request {
         /// Continuity seed for a new native session.
         seed: Option<String>,
         /// Explicit configuration (F16).
-        config: AdapterConfig,
+        config: Box<AdapterConfig>,
         /// Turns the core is waiting to recover.
         recovering: Vec<TurnId>,
     },
@@ -418,6 +458,10 @@ pub enum AdapterEvent {
     OpenFailed {
         /// Why.
         reason: String,
+        /// All that an earlier worker of the session ran has ended (1.10): the
+        /// session is this one's, though it cannot open. Absent: not known.
+        #[serde(default)]
+        ended: bool,
     },
     /// The turn is prepared; nothing has reached the model.
     Prepared {
@@ -438,7 +482,29 @@ pub enum AdapterEvent {
         /// Text.
         text: String,
     },
-    /// Work happened (a tool ran) with this spend.
+    /// The harness completed an authored message while its turn goes on (1.7,
+    /// optional, #1687): the core delivers it at once where a person waits.
+    /// The outcome still carries every part of the result, and the core then
+    /// delivers only the rest.
+    Message {
+        /// Turn.
+        turn: TurnId,
+        /// Its number in the turn: the same one is the same message.
+        number: u32,
+        /// Text.
+        text: String,
+    },
+    /// Work goes on for a person's message that has no words yet, after
+    /// everything the adapter could do to get them first (1.7, optional,
+    /// #1687): the core tells the person so.
+    Silent {
+        /// Turn.
+        turn: TurnId,
+    },
+    /// Work happened (a tool ran, or still runs) with this spend. It is also
+    /// the evidence that keeps a turn within its deadline, which measures
+    /// silence: an adapter repeats it, with no spend, while one tool runs
+    /// for long or the model works without writing text (1.6).
     Work {
         /// Turn.
         turn: TurnId,
@@ -460,6 +526,26 @@ pub enum AdapterEvent {
         turn: TurnId,
         /// Result.
         result: TurnResult,
+        /// Whether a tool ran in the turn, when the adapter can tell (1.4,
+        /// #1636). Absent means unknown, never "no".
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ran_tool: Option<bool>,
+        /// The harness ended a completed result before the answer's own end
+        /// (1.5, #1637). Absent: nothing to report.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stopped_early: Option<EarlyStop>,
+    },
+    /// Text the native session wrote outside any turn: after an interrupt,
+    /// or woken by its own background work (1.6, #1680). Sent again with the
+    /// same id after a reopen, for a core that may have missed it.
+    LateText {
+        /// Its id, unique and stable: the core publishes each one once.
+        id: String,
+        /// The turn that started the work, when the adapter knows it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        turn: Option<TurnId>,
+        /// Text.
+        text: String,
     },
     /// Answer to a steer.
     Steered {
@@ -508,16 +594,12 @@ pub enum AdapterEvent {
         /// Goal revision the harness holds.
         goal_revision: u64,
     },
-    /// The adapter's brake: it will not ask to continue this goal revision
-    /// (repetition or spend without progress). The goal is not completed (1.2).
-    ContinuationBraked {
-        /// The revision braked.
-        goal_revision: u64,
-        /// Why.
-        reason: String,
-    },
-    /// Input someone wrote directly into the native session.
+    /// Input someone wrote directly into the native session. With an id it may
+    /// be sent again after a reopen, for a core that may have missed it (1.9).
     ExternalOriginal {
+        /// Its id, unique and stable: the core keeps each one once.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
         /// Attribution.
         label: String,
         /// Text.

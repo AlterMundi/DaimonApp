@@ -51,6 +51,28 @@ impl std::fmt::Display for ClaudeGoalResumeUnavailable {
 
 impl std::error::Error for ClaudeGoalResumeUnavailable {}
 
+pub(super) fn claude_rejected_before_work(turn: &str) -> String {
+    format!(
+        "EXISTS(
+        SELECT 1 FROM interaction_instructions root
+        JOIN bot_state binding ON binding.key='execution_root:'||{turn}.id
+          AND binding.value=json_quote(root.id)
+        JOIN interaction_sources source ON source.id=root.input_id
+        WHERE root.phase='rejected' AND root.session_id={turn}.session_id
+          AND json_extract(root.doc,'$.local_turn')={turn}.id
+          AND json_extract(root.doc,'$.native_thread')={turn}.native_thread_id
+          AND json_extract(root.doc,'$.native_turn') IS NULL
+          AND coalesce(json_extract(root.doc,'$.native_input_accepted'),0)=0
+          AND coalesce(json_extract(root.doc,'$.native_claude_resume_fenced'),0)=0
+          AND json_type(root.doc,'$.subscription_limit') IS NULL
+          AND NOT EXISTS(SELECT 1 FROM native_input_receipts n WHERE n.update_id=source.update_id)
+          AND NOT EXISTS(SELECT 1 FROM interaction_instructions steer
+                         WHERE steer.session_id=root.session_id AND steer.id<>root.id
+                           AND json_extract(steer.doc,'$.local_turn')={turn}.id)
+    )"
+    )
+}
+
 pub(super) fn telegram_original_epoch(
     conn: &Connection,
     source: &SourceInput,
@@ -1211,6 +1233,9 @@ pub(super) fn deferred_original_current_on(
 
 /// Source and channel admission shared by every routed original.
 fn source_admitted_on(conn: &Connection, input: &Instruction, writer: &str) -> Result<bool> {
+    if super::session_archive::session_archived_on(conn, input.target_session)? {
+        return Ok(false);
+    }
     let source = super::routing::source_on(conn, &input.id, input.human_id)?;
     let allowed = if source.channel == "conversation" {
         source.tribu_source.is_none()
@@ -1239,6 +1264,10 @@ fn source_admitted_on(conn: &Connection, input: &Instruction, writer: &str) -> R
             Some(author) => super::late_originals::late_packet_allowed_on(conn, input, &author)?,
             None => false,
         }
+    } else if source.channel == super::FLAG_RETURN_CHANNEL {
+        super::session_requests::author_on(conn, &input.input_id)?
+            .is_some_and(|author| author["kind"] == "attention_return")
+            && super::session_requests::session_input_allowed_on(conn, &input.id, input.human_id)?
     } else if matches!(
         source.channel.as_str(),
         "local-session" | "local-session-result"
@@ -2720,12 +2749,23 @@ impl Store {
         // The worker has already been selected for this authenticated body.
         // A manifest-only update preserves local history for the same incarnation.
         // The worker and Gateway still require the exact effective scope before exposure.
-        let mut entries = conn.prepare(
+        let rejected = claude_rejected_before_work("ranked");
+        let mut entries = conn.prepare(&format!(
             "WITH prior AS (
-                SELECT p.id,p.status,p.native_thread_id,p.execution_native_scope AS scope
+                SELECT p.id,p.session_id,p.status,p.native_thread_id,p.execution_native_scope AS scope
                 FROM turns p JOIN turns t ON t.id=?1 AND t.session_id=p.session_id
                 WHERE p.id<t.id AND p.id>?4 AND p.execution_harness='claude'
                   AND p.execution_generation=t.execution_generation
+                  -- A failed turn whose original never settled past 'accepted'
+                  -- (its worker died before an outcome) has no boundary of its
+                  -- own: it never shadows the scope's last completed turn.
+                  -- Only the turn's root: a correction recovered as accepted
+                  -- after its turn failed leaves the root's boundary in force.
+                  AND NOT (p.status='failed' AND EXISTS(SELECT 1 FROM interaction_instructions a
+                        JOIN bot_state root ON root.key='execution_root:'||p.id
+                          AND root.value=json_quote(a.id)
+                        WHERE a.session_id=p.session_id AND a.phase='accepted'
+                          AND json_extract(a.doc,'$.local_turn')=p.id))
                   AND NOT EXISTS(SELECT 1 FROM bot_state WHERE key='claude_console_unreleased:'||p.id
                         AND value=json_quote(p.resident_attempt))
                   AND (p.execution_native_scope='resume_unavailable'
@@ -2770,13 +2810,18 @@ impl Store {
                                    OR json_extract(i.doc,'$.native_claude_collector_abort_boundary.turn') IS NOT exposed.id)
                               AND (json_extract(i.doc,'$.native_claude_goal_boundary.native') IS NOT exposed.native_thread_id
                                    OR json_extract(i.doc,'$.native_claude_goal_boundary.turn') IS NOT exposed.id)
+                              -- The root's boundary retires its whole turn: a
+                              -- correction it took along can stay uncertain.
                               AND NOT EXISTS (
                                   SELECT 1 FROM interaction_instructions root
+                                  JOIN json_each(json_array('native_claude_quota_resume_observed',
+                                    'native_claude_sdk_abort_observed',
+                                    'native_claude_collector_abort_boundary')) boundary
                                   WHERE root.session_id=i.session_id
                                     AND json_extract(root.doc,'$.local_turn')=exposed.id
                                     AND root.phase IN ('rejected','uncertain')
-                                    AND json_extract(root.doc,'$.native_claude_quota_resume_observed.native')=exposed.native_thread_id
-                                    AND json_extract(root.doc,'$.native_claude_quota_resume_observed.turn')=exposed.id
+                                    AND json_extract(root.doc,'$.'||boundary.value||'.native')=exposed.native_thread_id
+                                    AND json_extract(root.doc,'$.'||boundary.value||'.turn')=exposed.id
                               )
                               -- A later settled writer in the same session and scope
                               -- proves continuity independently of earlier reply outcomes.
@@ -2803,7 +2848,12 @@ impl Store {
                                     )
                               )))
                ))
-               AND (status='completed' OR (status='failed' AND (?3 OR EXISTS(
+               AND (status='completed' OR (status='failed' AND (?3 OR ({rejected}
+                     AND EXISTS(SELECT 1 FROM prior previous
+                                WHERE previous.id<ranked.id AND previous.status='completed'
+                                  AND previous.native_thread_id=ranked.native_thread_id
+                                  AND previous.scope=ranked.scope)
+               ) OR EXISTS(
                    SELECT 1 FROM interaction_instructions i
                     WHERE json_extract(i.doc,'$.local_turn')=ranked.id
                       AND ((i.phase='cancelled'
@@ -2823,7 +2873,7 @@ impl Store {
                ))))
                AND scope IS NOT NULL
              ORDER BY id DESC LIMIT 8",
-        )?;
+        ))?;
         let rows = entries.query_map(
             params![
                 local,
@@ -3734,6 +3784,100 @@ impl Store {
         )?;
         tx.commit()?;
         Ok(result)
+    }
+
+    /// The marked reply of one human correction as the console's transcript
+    /// holds it, offered by the console forwarder: the turn's worker may have
+    /// died before its `steer_reply`. While the turn runs its worker owns the
+    /// reply. Afterwards it is recorded as `record_live_claude_correction`
+    /// would have done, under the same result identity, unless that already
+    /// happened or the reply was this turn's answer.
+    pub(crate) fn recover_unsent_claude_correction(
+        &self,
+        key: SessionKey,
+        human: i64,
+        correction: Uuid,
+        native: Uuid,
+        reply: Uuid,
+        text: &str,
+    ) -> Result<(super::topic_publications::ConsoleReceipt, Vec<Delivery>)> {
+        use super::topic_publications::ConsoleReceipt as Receipt;
+        let missing = || Ok((Receipt::Missing, Vec::new()));
+        let body = crate::interaction::visible_answer(text).trim();
+        if body.is_empty() {
+            return Ok((Receipt::Empty, Vec::new()));
+        }
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let id = correction.to_string();
+        let native = native.to_string();
+        let Some(next) = super::interaction::instruction_on(&tx, &id, human)? else {
+            return missing();
+        };
+        let Some(local) = next.local_turn else {
+            return missing();
+        };
+        if next.target != key || next.native_thread.as_deref() != Some(native.as_str()) {
+            return missing();
+        }
+        let prefix = format!("claude-correction:{id}:");
+        if tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM interaction_results WHERE local_turn=?1 AND native_thread=?2
+                AND (item_id LIKE (?3||'%') OR native_turn='gateway:claude:'||?4
+                    OR item_id='final' AND trim(body)=?5))",
+            params![local, native, prefix, id, body],
+            |row| row.get::<_, bool>(0),
+        )? {
+            return Ok((Receipt::Same, Vec::new()));
+        }
+        let (running, root, fenced): (bool, Option<String>, bool) = tx.query_row(
+            "SELECT t.status='running', json_extract(b.value,'$'),
+                coalesce(json_extract(i.doc,'$.native_claude_resume_fenced'),0)
+             FROM turns t LEFT JOIN bot_state b ON b.key='execution_root:'||t.id
+             LEFT JOIN interaction_instructions i ON i.id=json_extract(b.value,'$')
+             WHERE t.id=?1",
+            [local],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?;
+        if running {
+            return Ok((Receipt::Running, Vec::new()));
+        }
+        let Some(root) = root.filter(|root| *root != id) else {
+            return missing();
+        };
+        let anchor = format!("gateway:claude:{root}");
+        let accepted = match next.phase {
+            Phase::Accepted => next.native_turn.as_deref() == Some(anchor.as_str()),
+            // The worker died before it could confirm the correction: the
+            // console's reply to it is the native evidence. A fenced turn
+            // keeps the owner's own recovery.
+            Phase::Uncertain => !fenced,
+            _ => false,
+        };
+        if !accepted
+            || super::stopping::fenced_on(&tx, key)?
+            || !paired_host_access_on(&tx, &next)?
+            || !current_on(&tx, &next, &self.instance_id)?
+            || super::session_requests::author_on(&tx, &next.input_id)?.is_some()
+        {
+            return missing();
+        }
+        super::interaction::transport_on(&tx, &id, human, local, Phase::Accepted, Some(&anchor))?;
+        let deliveries = super::routing::result_on(
+            &tx,
+            &self.instance_id,
+            &id,
+            human,
+            local,
+            &native,
+            &anchor,
+            &format!("{prefix}{reply}"),
+            text,
+            true,
+            true,
+        )?;
+        tx.commit()?;
+        Ok((Receipt::New, deliveries))
     }
 
     pub(crate) fn settle_live_claude_goal_clear(
@@ -4781,7 +4925,6 @@ impl Store {
         .flatten();
         let mut deliveries = Vec::new();
         let mut exchange_inputs = Vec::new();
-        let mut cancelled_steers = 0;
         if current.phase == Phase::Submitting
             && matches!(outcome["phase"].as_str(), Some("completed" | "interrupted"))
             && current
@@ -4791,7 +4934,6 @@ impl Store {
             && current.native_thread.as_deref() == outcome["sessionId"].as_str()
             && let Some(cancelled) = outcome["cancelled"].as_array()
         {
-            cancelled_steers = cancelled.len();
             for id in cancelled {
                 let id = id.as_str().context("Invalid cancelled correction")?;
                 let steer = super::interaction::instruction_on(&tx, id, input.human_id)?
@@ -4947,13 +5089,24 @@ impl Store {
             } else {
                 0
             };
-            if harness == Harness::Claude
-                && outcome["steerSubmitted"]
-                    .as_array()
-                    .is_some_and(|submitted| {
-                        submitted.len() > covered_steers + cancelled_steers + live_steers
-                    })
-            {
+            // Only a correction Claude took can still be working in the
+            // session. One it never confirmed is uncertain by itself.
+            let taken_steers: usize = if outcome["steerSubmitted"].is_array() {
+                tx.query_row(
+                    "SELECT count(*) FROM json_each(?1) sent JOIN interaction_instructions i
+                       ON i.id=sent.value AND i.session_id=?2 AND i.phase='accepted'
+                        AND json_extract(i.doc,'$.local_turn')=?3",
+                    params![
+                        outcome["steerSubmitted"].to_string(),
+                        current.target_session,
+                        local
+                    ],
+                    |r| r.get(0),
+                )?
+            } else {
+                0
+            };
+            if harness == Harness::Claude && taken_steers > covered_steers + live_steers {
                 tx.execute(
                     "UPDATE interaction_instructions
                     SET doc=json_set(doc,'$.native_claude_resume_fenced',json('true')) WHERE id=?1",
@@ -7275,6 +7428,167 @@ mod tests {
         Ok(())
     }
 
+    /// The console's transcript is no receipt for a correction's marked reply.
+    /// Its worker dies before or after the hand-off, or before it confirmed the
+    /// correction at all: the reply reaches the human once in every case.
+    #[test]
+    fn a_dead_worker_s_correction_reply_is_recovered_once_by_its_own_route() -> Result<()> {
+        use super::super::topic_publications::ConsoleReceipt as Receipt;
+        use crate::interaction::{ForegroundEngine, InteractionConfig, ReturnRoute};
+        for case in [
+            "handed over",
+            "not handed over",
+            "not confirmed",
+            "the turn's answer",
+            "the turn completed without it",
+            "the turn completed and left it unanswered",
+        ] {
+            let file = tempfile::NamedTempFile::new()?;
+            let defaults = super::super::tests::defaults();
+            let store = Store::open(file.path(), &[100], &defaults)?;
+            let key = SessionKey::new(100, Some(7));
+            let session = store.ensure_session(key, 100, &defaults)?;
+            let being = format!("dm:being:v1:{}", "A".repeat(43));
+            let cfg: InteractionConfig = serde_json::from_value(json!({
+                "human_id":100,"chat_id":100,"topic_id":1,
+                "targets":[{"topic_id":7,"name":"Design","harness":"claude"}],
+                "claude_foreground":{"interaction_direct":true,"worker_command":["/fixture/claude"],
+                    "transport":{"command":["/fixture/matrix"],"timeout_seconds":5,
+                        "source":{"kind":"body","being_ref":being,"embodiment_id":"embodiment:fixture"}}}
+            }))?;
+            let (_, worker) = cfg.portable_route(key).unwrap();
+            let owner = json!({"beingRef":being,"embodimentId":"embodiment:fixture","incarnationId":"current"});
+            let native = Uuid::new_v4();
+            store.conn.lock().unwrap().execute(
+                "INSERT INTO bot_state(key,value) VALUES('telegram_identity',?1)",
+                [json!({"id":123}).to_string()],
+            )?;
+            let admit = |update: i64| -> Result<Instruction> {
+                let source = SourceInput {
+                    channel: "telegram:123".into(),
+                    event_id: update.to_string(),
+                    update_id: Some(update),
+                    human_id: 100,
+                    target_sessions: vec![session.id],
+                    origin: ReturnRoute {
+                        chat_id: 100,
+                        thread_id: 7,
+                        message_id: Some(update),
+                    },
+                    text: format!("Source {update}"),
+                    telegram_files: vec![],
+                    telegram_album_members: vec![],
+                    tribu_source: None,
+                    transcription: None,
+                };
+                let raw = json!({"update_id":update,"direct_human_text":true,"message":{
+                    "date":0,"message_id":update,"message_thread_id":7,"from":{"id":100,"is_bot":false,"first_name":"Human"},
+                    "chat":{"id":100,"type":"supergroup"},"text":source.text}});
+                let conn = store.conn.lock().unwrap();
+                conn.execute(
+                    "INSERT INTO bot_state(key,value) VALUES(?1,'initial')",
+                    [format!("stop_input_epoch:{update}")],
+                )?;
+                conn.execute(
+                    "INSERT INTO incoming_updates(update_id,payload_json,status,instance_id,updated_at)
+                    VALUES(?1,?2,'processing',?3,?4)",
+                    params![update, raw.to_string(), store.instance_id, now_string()],
+                )?;
+                drop(conn);
+                Ok(store
+                    .interaction_admit_portable_topic(
+                        &source,
+                        key,
+                        (ForegroundEngine::Claude, &worker.transport.source, false),
+                        None,
+                    )?
+                    .0)
+            };
+            let root = admit(41)?;
+            let request = TurnRequest {
+                session_key: key,
+                from_user_id: 100,
+                prompt: root.text.clone(),
+                runtime_instructions: None,
+                attachments: vec![],
+                review_mode: None,
+                override_search_mode: None,
+            };
+            let (local, _) = store.begin_routed_portable(&root, &request)?.unwrap();
+            assert!(store.expose_routed_portable(
+                &root,
+                local,
+                &owner,
+                &json!({"native_session_id":native,"native_session_scope":"a".repeat(64),
+                    "residentAttempt":Uuid::new_v4(),"residentOutputCursor":1}),
+                false,
+                Default::default()
+            )?);
+            let steer = admit(42)?;
+            let correction = Uuid::parse_str(&steer.id)?;
+            store.interaction_transport(&steer.id, 100, local, Phase::Steering, None)?;
+            let confirmed = !matches!(case, "not confirmed" | "the turn completed without it");
+            if confirmed {
+                store.acknowledge_claude_steer(&root, local, &[&steer.id], None, false)?;
+            }
+            let reply = Uuid::new_v4();
+            let offer = |key, session| {
+                store.recover_unsent_claude_correction(key, 100, correction, session, reply, "Sí.")
+            };
+            if case == "handed over" {
+                let sent =
+                    store.record_live_claude_correction(&root, local, correction, reply, "Sí.")?;
+                assert_eq!(sent.len(), 1);
+                assert_eq!(offer(key, native)?.0, Receipt::Same);
+            } else {
+                // The worker may still hand it over.
+                assert_eq!(offer(key, native)?.0, Receipt::Running, "{case}");
+            }
+            let outcome = if case == "the turn's answer" {
+                json!({"phase":"completed","sessionId":native,"text":"Sí.","steerSubmitted":[steer.id],
+                    "steerResults":[{"ids":[steer.id],"text":null}]})
+            } else if case.starts_with("the turn completed") {
+                json!({"phase":"completed","sessionId":native,"text":"Listo.","steerSubmitted":[steer.id]})
+            } else {
+                json!({"phase":"uncertain","sessionId":native,"steerSubmitted":[steer.id]})
+            };
+            store.finish_routed_portable(&root, local, &outcome, None, None)?;
+            let fenced: Option<bool> = store.conn.lock().unwrap().query_row(
+                "SELECT json_extract(doc,'$.native_claude_resume_fenced')
+                 FROM interaction_instructions WHERE id=?1",
+                [&root.id],
+                |row| row.get(0),
+            )?;
+            let unanswered = case == "the turn completed and left it unanswered";
+            assert_eq!(fenced, unanswered.then_some(true), "{case}");
+            if !confirmed {
+                store.interaction_transport(&steer.id, 100, local, Phase::Uncertain, None)?;
+            }
+            assert_eq!(offer(key, Uuid::new_v4())?.0, Receipt::Missing);
+            assert_eq!(
+                offer(SessionKey::new(100, Some(8)), native)?.0,
+                Receipt::Missing
+            );
+            let (receipt, sent) = offer(key, native)?;
+            if matches!(case, "handed over" | "the turn's answer") {
+                assert_eq!((receipt, sent.len()), (Receipt::Same, 0), "{case}");
+            } else {
+                assert_eq!((receipt, sent.len()), (Receipt::New, 1), "{case}");
+                assert_eq!(sent[0].origin.message_id, Some(42));
+                assert_eq!(sent[0].body, "Sí.");
+                assert_eq!(sent[0].internal, Some(false));
+            }
+            assert_eq!(offer(key, native)?.0, Receipt::Same);
+            // A worker that comes back with the same reply adds nothing.
+            assert!(
+                store
+                    .record_live_claude_correction(&root, local, correction, reply, "Sí.")?
+                    .is_empty()
+            );
+        }
+        Ok(())
+    }
+
     #[test]
     fn owner_recovers_an_idle_claude_queue_on_its_completed_native_session() -> Result<()> {
         use crate::interaction::{ForegroundEngine, InteractionConfig, ReturnRoute};
@@ -7460,9 +7774,43 @@ mod tests {
                 |row| row.get(0),
             )?;
             assert_eq!(result_count, 1);
+            let refused = admit(50)?;
+            let conn = store.conn.lock().unwrap();
+            let refused_turn: i64 = conn.query_row(
+                "INSERT INTO turns(session_id,from_user_id,prompt,status,started_at,native_thread_id,
+                    execution_harness,execution_native_scope,execution_generation,execution_body)
+                 SELECT session_id,from_user_id,'Unsubmitted draft','failed',started_at,native_thread_id,
+                    execution_harness,execution_native_scope,execution_generation,execution_body
+                   FROM turns WHERE id=?1 RETURNING id",
+                [local], |row| row.get(0),
+            )?;
+            conn.execute(
+                "UPDATE interaction_instructions SET phase='rejected',doc=json_set(doc,
+                     '$.phase','rejected','$.local_turn',?2,'$.native_thread',?3) WHERE id=?1",
+                params![refused.id, refused_turn, native],
+            )?;
+            conn.execute(
+                "INSERT INTO bot_state(key,value) VALUES(?1,json_quote(?2))",
+                params![format!("execution_root:{refused_turn}"), refused.id],
+            )?;
+            drop(conn);
             assert!(store.interaction_recover_telegram_owner(&blocked.id, 100)?);
             let ready = store.interaction_instruction(&blocked.id, 100)?.unwrap();
             assert_eq!(ready.recovered_claude_session.as_deref(), Some(native));
+            assert_eq!(
+                store
+                    .interaction_instruction(&refused.id, 100)?
+                    .unwrap()
+                    .phase,
+                Phase::Rejected
+            );
+            let conn = store.conn.lock().unwrap();
+            conn.execute("DELETE FROM turns WHERE id=?1", [refused_turn])?;
+            conn.execute(
+                "DELETE FROM bot_state WHERE key=?1",
+                [format!("execution_root:{refused_turn}")],
+            )?;
+            drop(conn);
             let correction = admit(47)?;
             let conn = store.conn.lock().unwrap();
             conn.execute(
@@ -8593,6 +8941,350 @@ mod tests {
         .unwrap();
         assert!(!super::super::session_requests::current_bound_turn_on(&conn, &parent).unwrap());
         assert!(!matches(Some(&expected), &scope, &body));
+    }
+
+    #[test]
+    fn a_failed_turn_left_accepted_never_shadows_the_last_completed_turn() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let defaults = super::super::tests::defaults();
+        let store = Store::open(file.path(), &[100], &defaults).unwrap();
+        let key = SessionKey::new(100, Some(7));
+        let session = store.ensure_session(key, 100, &defaults).unwrap();
+        let body =
+            serde_json::json!({"beingRef":"same","embodimentId":"same","incarnationId":"same"});
+        let scope = "a".repeat(64);
+        let record = |status: &str, scope: &str, native: Option<&str>| {
+            let native = native
+                .map(str::to_string)
+                .unwrap_or_else(|| Uuid::new_v4().to_string());
+            let conn = store.conn.lock().unwrap();
+            let local = conn.query_row(
+                "INSERT INTO turns (session_id,from_user_id,prompt,status,started_at,native_thread_id,
+                     execution_harness,execution_generation,execution_native_scope,execution_body)
+                 VALUES (?1,100,'shadow test',?2,'2026-12-15',?3,'claude','same',?4,?5) RETURNING id",
+                params![session.id, status, &native, scope, body.to_string()], |r| r.get::<_, i64>(0),
+            ).unwrap();
+            (local, native)
+        };
+        let instruction = |id: &str, turn: i64, phase: &str| {
+            let conn = store.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO interaction_sources
+                (id,human_id,channel,event_id,origin_chat,origin_thread,doc,created_at)
+                VALUES(?1,100,'conversation',?1,100,7,'{}','2026-12-15')",
+                [id],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO interaction_instructions
+                (id,input_id,session_id,sequence,phase,doc,instance_id)
+                VALUES(?1,?1,?2,?3,?4,?5,'test')",
+                params![
+                    id,
+                    session.id,
+                    turn,
+                    phase,
+                    json!({"local_turn": turn}).to_string()
+                ],
+            )
+            .unwrap();
+            // Each is its turn's root, as Gateway binds every routed turn.
+            conn.execute(
+                "INSERT INTO bot_state(key,value) VALUES(?1,json_quote(?2))",
+                params![format!("execution_root:{turn}"), id],
+            )
+            .unwrap();
+        };
+        let (done, native) = record("completed", &scope, None);
+        instruction("done", done, "accepted");
+        // The worker died after native acceptance: the turn failed, its
+        // original stayed 'accepted' and recorded no boundary.
+        let (stuck, _) = record("failed", &scope, Some(&native));
+        instruction("stuck", stuck, "accepted");
+        let (next, _) = record("running", "", None);
+        let scopes = store
+            .routed_claude_continuations(next, &body, false)
+            .unwrap();
+        assert_eq!(
+            scopes.len(),
+            1,
+            "The completed turn of the same scope continues"
+        );
+        assert_eq!(scopes[0].session_id, native);
+        assert_eq!(scopes[0].scope, scope);
+        // Every later turn keeps resuming; the failure never sticks.
+        let (again, _) = record("failed", &scope, Some(&native));
+        instruction("again", again, "accepted");
+        let (later, _) = record("running", "", None);
+        let scopes = store
+            .routed_claude_continuations(later, &body, false)
+            .unwrap();
+        assert_eq!(scopes.len(), 1);
+        assert_eq!(scopes[0].session_id, native);
+        let (refused, _) = record("failed", &scope, Some(&native));
+        instruction("refused", refused, "rejected");
+        {
+            let conn = store.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE interaction_instructions SET doc=json_set(doc,'$.native_thread',?1)
+                 WHERE id='refused'",
+                [&native],
+            )
+            .unwrap();
+        }
+        let (resume, _) = record("running", "", None);
+        let scopes = store
+            .routed_claude_continuations(resume, &body, false)
+            .unwrap();
+        assert_eq!(scopes.len(), 1);
+        assert_eq!(scopes[0].session_id, native);
+        {
+            let conn = store.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE interaction_instructions SET phase='uncertain' WHERE id='refused'",
+                [],
+            )
+            .unwrap();
+        }
+        assert!(
+            store
+                .routed_claude_continuations(resume, &body, false)
+                .unwrap()
+                .is_empty()
+        );
+        {
+            let conn = store.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE interaction_instructions SET phase='rejected' WHERE id='refused'",
+                [],
+            )
+            .unwrap();
+        }
+        // A failed turn with no settled original at all still fences its
+        // scope as before (only an exact boundary reopens it).
+        record("failed", &scope, None);
+        let (fenced, _) = record("running", "", None);
+        assert!(
+            store
+                .routed_claude_continuations(fenced, &body, false)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    /// A correction that never reached the console's Enter ended its turn as
+    /// uncertain, so the repair of the retired writer must free the session
+    /// although the correction itself stays uncertain.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_retired_writer_with_an_unsent_correction_frees_its_session() {
+        for accepted in [false, true] {
+            let file = tempfile::NamedTempFile::new().unwrap();
+            let defaults = super::super::tests::defaults();
+            let store = Store::open(file.path(), &[100], &defaults).unwrap();
+            let key = SessionKey::new(100, Some(7));
+            let session = store.ensure_session(key, 100, &defaults).unwrap();
+            let body = json!({"beingRef":"same","embodimentId":"same","incarnationId":"same"});
+            let (scope, native) = ("a".repeat(64), Uuid::new_v4().to_string());
+            let attempt = Uuid::new_v4();
+            let ids = [Uuid::new_v4().to_string(), Uuid::new_v4().to_string()];
+            let next = {
+                let conn = store.conn.lock().unwrap();
+                conn.execute(
+                    "INSERT OR REPLACE INTO conversation_entry_generations(session_id,generation)
+                     VALUES(?1,'same')",
+                    [session.id],
+                )
+                .unwrap();
+                let turn = |status: &str, native: Option<&str>| -> i64 {
+                    conn.query_row(
+                        "INSERT INTO turns (session_id,from_user_id,prompt,status,started_at,native_thread_id,
+                             execution_harness,execution_generation,execution_native_scope,execution_body,resident_attempt)
+                         VALUES (?1,100,'x',?2,'2026-12-17',?3,'claude','same',?4,?5,?6) RETURNING id",
+                        params![session.id, status, native, native.map(|_| &scope), body.to_string(),
+                            native.map(|_| attempt.to_string())],
+                        |r| r.get(0),
+                    )
+                    .unwrap()
+                };
+                turn("completed", Some(&native));
+                let cut = turn("failed", Some(&native));
+                conn.execute(
+                    "INSERT INTO bot_state(key,value) VALUES(?1,json_quote(?2))",
+                    params![format!("execution_root:{cut}"), ids[0]],
+                )
+                .unwrap();
+                for (sequence, id) in ids.iter().enumerate() {
+                    conn.execute(
+                        "INSERT INTO interaction_sources
+                        (id,human_id,channel,event_id,origin_chat,origin_thread,doc,created_at)
+                        VALUES(?1,100,'conversation',?1,100,7,'{}','2026-12-17')",
+                        [id],
+                    )
+                    .unwrap();
+                    conn.execute(
+                        "INSERT INTO interaction_instructions
+                        (id,input_id,session_id,sequence,phase,doc,instance_id)
+                        VALUES(?1,?1,?2,?3,'uncertain',?4,'test')",
+                        params![
+                            id,
+                            session.id,
+                            sequence,
+                            json!({
+                                "id":id,"input_id":id,"human_id":100,"target_session":session.id,
+                                "target":{"chat_id":100,"thread_id":7},
+                                "origin":{"chat_id":100,"thread_id":7,"message_id":null},
+                                "sequence":sequence,"relation":{"kind":"new"},"requests":[],
+                                "text":"x","phase":"uncertain","local_turn":cut,
+                                "native_thread":native,"native_turn":null,
+                                "native_input_accepted":accepted && sequence == 0,
+                            })
+                            .to_string()
+                        ],
+                    )
+                    .unwrap();
+                }
+                turn("running", None)
+            };
+            let resumed = || {
+                store
+                    .routed_claude_continuations(next, &body, false)
+                    .unwrap()
+                    .into_iter()
+                    .map(|c| c.session_id)
+                    .collect::<Vec<_>>()
+            };
+            assert!(resumed().is_empty(), "an unproved writer keeps its fence");
+            store
+                .conn
+                .lock()
+                .unwrap()
+                .execute("UPDATE turns SET status='queued' WHERE id=?1", [next])
+                .unwrap();
+            let (root, pending, _, _, seen) = store
+                .pending_claude_resume_boundary(session.id, 100)
+                .unwrap()
+                .expect("the repair finds the retired root");
+            assert_eq!((&root, pending, seen), (&ids[0], attempt, accepted));
+            let input = store.interaction_instruction(&root, 100).unwrap().unwrap();
+            let boundary = if accepted {
+                "native_claude_sdk_abort_observed"
+            } else {
+                "native_claude_collector_abort_boundary"
+            };
+            store
+                .reconcile_retired_claude(
+                    &input,
+                    input.local_turn.unwrap(),
+                    attempt,
+                    &native,
+                    &scope,
+                    boundary,
+                )
+                .unwrap();
+            assert_eq!(resumed(), [native.as_str()]);
+            let correction = store.interaction_instruction(&ids[1], 100).unwrap();
+            assert_eq!(correction.unwrap().phase, Phase::Uncertain);
+        }
+    }
+
+    /// Eko topic 69921, 2026-12-18: a correction whose lost answer was
+    /// recovered as accepted after its turn failed hid that turn from the
+    /// candidates although its root had a boundary. Only the root decides.
+    #[test]
+    fn an_accepted_correction_never_hides_a_failed_turn_with_a_root_boundary() {
+        for root_accepted in [false, true] {
+            let file = tempfile::NamedTempFile::new().unwrap();
+            let defaults = super::super::tests::defaults();
+            let store = Store::open(file.path(), &[100], &defaults).unwrap();
+            let key = SessionKey::new(100, Some(7));
+            let session = store.ensure_session(key, 100, &defaults).unwrap();
+            let body = json!({"beingRef":"same","embodimentId":"same","incarnationId":"same"});
+            let scope = "a".repeat(64);
+            let (earlier, cut_native) = (Uuid::new_v4().to_string(), Uuid::new_v4().to_string());
+            let (root, correction) = (Uuid::new_v4().to_string(), Uuid::new_v4().to_string());
+            let conn = store.conn.lock().unwrap();
+            conn.execute(
+                "INSERT OR REPLACE INTO conversation_entry_generations(session_id,generation)
+                 VALUES(?1,'same')",
+                [session.id],
+            )
+            .unwrap();
+            let turn = |status: &str, native: Option<&str>| -> i64 {
+                conn.query_row(
+                    "INSERT INTO turns (session_id,from_user_id,prompt,status,started_at,native_thread_id,
+                         execution_harness,execution_generation,execution_native_scope,execution_body)
+                     VALUES (?1,100,'x',?2,'2026-12-18',?3,'claude','same',?4,?5) RETURNING id",
+                    params![session.id, status, native, native.map(|_| &scope), body.to_string()],
+                    |r| r.get(0),
+                )
+                .unwrap()
+            };
+            turn("completed", Some(&earlier));
+            let cut = turn("failed", Some(&cut_native));
+            conn.execute(
+                "INSERT INTO bot_state(key,value) VALUES(?1,json_quote(?2))",
+                params![format!("execution_root:{cut}"), root],
+            )
+            .unwrap();
+            let boundary = json!({"native":cut_native,"turn":cut});
+            for (sequence, id, phase) in [
+                (
+                    0,
+                    &root,
+                    if root_accepted {
+                        "accepted"
+                    } else {
+                        "uncertain"
+                    },
+                ),
+                (1, &correction, "accepted"),
+            ] {
+                conn.execute(
+                    "INSERT INTO interaction_sources
+                    (id,human_id,channel,event_id,origin_chat,origin_thread,doc,created_at)
+                    VALUES(?1,100,'conversation',?1,100,7,'{}','2026-12-18')",
+                    [id],
+                )
+                .unwrap();
+                let mut doc = json!({
+                    "id":id,"input_id":id,"human_id":100,"target_session":session.id,
+                    "target":{"chat_id":100,"thread_id":7},
+                    "origin":{"chat_id":100,"thread_id":7,"message_id":null},
+                    "sequence":sequence,"relation":{"kind":"new"},"requests":[],
+                    "text":"x","phase":phase,"local_turn":cut,"native_thread":cut_native,
+                    "native_turn":format!("gateway:claude:{root}"),
+                });
+                if sequence == 0 && !root_accepted {
+                    doc["native_input_accepted"] = json!(true);
+                    doc["native_turn"] = Value::Null;
+                    doc["native_claude_sdk_abort_observed"] = boundary.clone();
+                }
+                conn.execute(
+                    "INSERT INTO interaction_instructions
+                    (id,input_id,session_id,sequence,phase,doc,instance_id)
+                    VALUES(?1,?1,?2,?3,?4,?5,'test')",
+                    params![id, session.id, sequence, phase, doc.to_string()],
+                )
+                .unwrap();
+            }
+            let next = turn("running", None);
+            drop(conn);
+            let resumed: Vec<_> = store
+                .routed_claude_continuations(next, &body, false)
+                .unwrap()
+                .into_iter()
+                .map(|c| c.session_id)
+                .collect();
+            // A root still accepted with no outcome has no boundary of its own:
+            // the failed turn is no candidate and the earlier session is.
+            let expected = if root_accepted { &earlier } else { &cut_native };
+            assert_eq!(
+                resumed,
+                [expected.as_str()],
+                "root accepted: {root_accepted}"
+            );
+        }
     }
 
     #[test]

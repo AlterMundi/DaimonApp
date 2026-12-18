@@ -32,6 +32,17 @@ function boot(options){
  assert.equal(catalogue.rooms[0].room,topic);
  assert.equal('private_text' in catalogue.rooms[0],false);
  assert.deepEqual(reads,[topic]);
+ for(const count of [128,129,200]){
+  const rooms=Array.from({length:count},(_,n)=>({room:(n+1).toString(16).padStart(64,'0'),title:'Room '+n,general:false,direct_available:true}));
+  const many=boot({readTopics:async()=>({schema:'daimon.topic-rooms/v1',rooms})});
+  many.receive({type:'connect',features:{topicRooms:true}});
+  const seen=[];let after;
+  do{
+   many.receive({type:'topic-rooms-read',request:id(),...(after?{after}:{})});await new Promise(resolve=>setImmediate(resolve));
+   const page=many.sent.at(-1).message;assert.equal(page.unavailable,undefined);seen.push(...page.rooms);after=page.next;
+  }while(after);
+  assert.equal(seen.length,count,'Every room is reached page by page');
+ }
  let release,closes=0;
  const result=boot({openResult:async(room,current)=>{
    assert.equal(room,topic);

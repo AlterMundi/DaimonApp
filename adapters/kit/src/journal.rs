@@ -3,11 +3,12 @@
 //! and is the evidence reported when the core reopens the session.
 
 use std::fs::File;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use daimon_core::contract::{RecoveredTurn, SteerAck};
 use daimon_core::ids::{AttemptId, TurnId};
-use daimon_core::model::TurnResult;
+use daimon_core::model::{EarlyStop, TurnResult};
 use serde::{Deserialize, Serialize};
 
 /// One attempt handed to the harness.
@@ -15,21 +16,18 @@ use serde::{Deserialize, Serialize};
 pub struct JAttempt {
     /// Attempt.
     pub attempt: AttemptId,
-    /// The text written (for matching echoes and native history).
+    /// The text written. Nothing reads it but an earlier version of the
+    /// adapter, which takes a journal without it for a damaged one.
     pub text: String,
     /// Steered (true) or submitted.
     pub steer: bool,
     /// The harness's answer, once known.
     pub ack: Option<SteerAck>,
-    /// The native history's position when it was written: evidence for it
-    /// must come after this point. None: the position was unknown (history
-    /// unreadable), so no native entry can be attributed to it.
-    #[serde(default)]
-    pub anchor: Option<u64>,
-    /// The identifiable native entry the anchor stands after, where the
-    /// history has one (see `Backend::anchor_id`).
-    #[serde(default)]
-    pub anchor_id: Option<String>,
+}
+
+/// For a turn written before `JTurn::given`.
+const fn yes() -> bool {
+    true
 }
 
 /// One turn.
@@ -37,14 +35,37 @@ pub struct JAttempt {
 pub struct JTurn {
     /// Turn.
     pub turn: TurnId,
-    /// The native turn id, where the harness has one.
-    pub native: Option<String>,
     /// Attempts.
     pub attempts: Vec<JAttempt>,
     /// The outcome, once known.
     pub outcome: Option<TurnResult>,
+    /// Its prompt may have reached the harness.
+    #[serde(default = "yes")]
+    pub given: bool,
     /// The outcome was never sent to the core.
     pub unreported: bool,
+    /// The harness stopped the completed outcome early (#1637).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stopped_early: Option<EarlyStop>,
+}
+
+impl JTurn {
+    fn taken(&self) -> bool {
+        let mut attempts = self.attempts.iter();
+        attempts.any(|a| a.ack == Some(SteerAck::Incorporated))
+    }
+}
+
+/// A text the native session wrote outside any turn (#1680), kept so that a
+/// core that missed it gets it at the next open.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct JLate {
+    /// Its id for the core.
+    pub id: String,
+    /// The turn that started the work, when known.
+    pub turn: Option<TurnId>,
+    /// Text.
+    pub text: String,
 }
 
 /// The journal.
@@ -54,35 +75,19 @@ pub struct Journal {
     pub native: String,
     /// Workspace.
     pub workspace: String,
-    /// Continuity seed not yet written into the session.
-    pub seed_pending: Option<String>,
-    /// The standing identity was written into the session (prompt channel).
-    pub identity_sent: bool,
-    /// Native transcript, where the harness keeps one.
-    pub transcript: Option<String>,
     /// Turns, oldest first (bounded).
     pub turns: Vec<JTurn>,
-    /// Goal continuations granted for the current goal revision.
-    pub continuations: u32,
-    /// The goal revision the continuations count for.
-    #[serde(default)]
-    pub counted_revision: u64,
-    /// The last continuation's answer (normalized).
-    #[serde(default)]
-    pub last_answer: String,
-    /// How many continuations in a row repeated it.
-    #[serde(default)]
-    pub repeats: u32,
-    /// The goal revision the brake stopped, if any.
-    #[serde(default)]
-    pub braked: Option<u64>,
     /// Test faults already used (once per original).
     pub faults: Vec<String>,
     /// A turn was running when the last adapter left.
     pub busy: Option<TurnId>,
+    /// Texts written outside any turn, oldest first (bounded).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub late: Vec<JLate>,
 }
 
 const KEEP_TURNS: usize = 64;
+const KEEP_LATE: usize = 64;
 
 /// A file name for a native session.
 pub fn safe(id: &str) -> String {
@@ -103,25 +108,26 @@ impl Journal {
         state_dir.join(format!("adapter-{}.json", safe(native)))
     }
 
-    /// Loads a journal, if any.
-    pub fn load(path: &Path) -> Option<Self> {
-        serde_json::from_slice(&std::fs::read(path).ok()?).ok()
+    /// Loads a journal, if any. One that cannot be read, or not understood, is
+    /// not one that is not there: it is an error, and stays as it is.
+    pub fn load(path: &Path) -> std::io::Result<Option<Self>> {
+        match std::fs::read(path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            body => Ok(Some(serde_json::from_slice(&body?)?)),
+        }
     }
 
-    /// Writes the journal atomically.
+    /// Writes the journal atomically, and returns once it is on the disk: it
+    /// is the evidence of what the harness may have been given.
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
         let tmp = path.with_extension("tmp");
         let body = serde_json::to_vec_pretty(self).map_err(std::io::Error::other)?;
-        std::fs::write(&tmp, body)?;
-        std::fs::rename(&tmp, path)
-    }
-
-    /// Takes the one-writer lock of a native session, waiting for a
-    /// previous worker of the same session to finish.
-    pub fn lock(state_dir: &Path, native: &str) -> std::io::Result<File> {
-        let f = File::create(state_dir.join(format!("adapter-{}.lock", safe(native))))?;
-        f.lock()?;
-        Ok(f)
+        let mut file = File::create(&tmp)?;
+        file.write_all(&body)?;
+        file.sync_data()?;
+        std::fs::rename(&tmp, path)?;
+        path.parent()
+            .map_or(Ok(()), |dir| File::open(dir)?.sync_all())
     }
 
     /// The turn's record.
@@ -129,13 +135,28 @@ impl Journal {
         self.turns.iter_mut().find(|t| &t.turn == id)
     }
 
-    /// Adds a turn.
+    /// The harness showed that it took a turn of this session. What may have
+    /// been given to it shows nothing.
+    pub fn taken(&self) -> bool {
+        self.turns.iter().any(JTurn::taken)
+    }
+
+    /// Adds a turn. The oldest goes, unless it is the only one that the
+    /// harness showed that it took.
     pub fn push(&mut self, t: JTurn) {
         self.turns.push(t);
-        if self.turns.len() > KEEP_TURNS {
-            let cut = self.turns.len() - KEEP_TURNS;
-            self.turns.drain(..cut);
+        while self.turns.len() > KEEP_TURNS {
+            let (first, rest) = (&self.turns[0], &self.turns[1..]);
+            let only = first.taken() && !rest.iter().any(JTurn::taken);
+            self.turns.remove(usize::from(only));
         }
+    }
+
+    /// Adds a late text.
+    pub fn push_late(&mut self, l: JLate) {
+        self.late.push(l);
+        let cut = self.late.len().saturating_sub(KEEP_LATE);
+        self.late.drain(..cut);
     }
 
     /// Evidence for one turn.
@@ -148,6 +169,15 @@ impl Journal {
                 .filter_map(|a| a.ack.map(|ack| (a.attempt.clone(), ack)))
                 .collect(),
             outcome: t.outcome.clone(),
+            stopped_early: t.stopped_early.clone(),
+            // A steer is written here before the harness gets it.
+            given: Some(
+                t.attempts
+                    .iter()
+                    .filter(|a| a.steer || t.given)
+                    .map(|a| a.attempt.clone())
+                    .collect(),
+            ),
         }
     }
 }

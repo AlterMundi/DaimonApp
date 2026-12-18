@@ -1,0 +1,255 @@
+# Runbook: switch on #Rewrite on the new core
+
+Design: [core-rewrite-entry](../core-rewrite-entry.md). Record cg-361995bc.
+Run by CompAII after SabioAstra's review of the PR and the seed. Nothing in
+this runbook touches any other topic; every other conversation stays on the
+old engine.
+
+Placeholders: `CHAT=160773344`, `THREAD` (from the creation result),
+`KEY=$CHAT:$THREAD`, `PKG` (the release package), `ST=~/.local/state/daimon-rewrite`.
+
+## 0. Preconditions
+
+```sh
+df -BG /srv | tail -1                                    # >= 100 GB free after the build
+R=$(readlink -f /srv/development/debian/releases/daimon-gateway/current)
+grep -A3 '^\[engine_flag\]' $R/gateway.toml             # a store is configured
+FLAG=$(sed -nE 's/^store *= *"(.*)"/\1/p' $R/gateway.toml | head -1)
+```
+
+- The Gateway's `[engine_flag]` already names a store (today the M5 store).
+  No `topics` entry is needed for #Rewrite: an owner record engages the flag
+  for its key. `cross_engine` stays absent or `false` (isolated start): the
+  serving release must include this PR, which refuses requests across
+  engines before admission and cancels human routes into #Rewrite.
+- Do not enable `cross_engine` (Gateway or entry) before review item 5 of
+  #1582 and #1576 are merged.
+
+## 1. Package
+
+```sh
+W=/srv/development/debian/worktrees/core-rewrite-entry   # or a fresh worktree of master after the merge
+C=$(git -C $W rev-parse --short=8 HEAD)
+(cd $W && CARGO_TARGET_DIR=/srv/development/debian/build/rewrite-entry-target \
+  cargo build --locked --release -p daimon-entry -p daimon-adapter-claude -p daimon-engine-flag)
+PKG=/srv/development/debian/releases/daimon-core/rewrite-$C
+mkdir -p $PKG/bin $PKG/scripts $PKG/seed $PKG/adapters/claude-contract
+cp /srv/development/debian/build/rewrite-entry-target/release/{daimon-entry,daimon-claude-adapter,daimon-engine-flag} $PKG/bin/
+cp $W/scripts/m5/telegram_relay.py $PKG/scripts/
+cp $W/docs/rewrite-seed.md $PKG/seed/
+cp $W/adapters/claude-contract/agent-sdk-bridge.mjs $PKG/adapters/claude-contract/
+(cd $PKG && sha256sum bin/* scripts/* seed/* adapters/*/* > release.sha256)
+```
+
+## 2. Create the topic (the human's original is required)
+
+Use Nicolás's newer go-ahead as the creation original; the older one is the
+fallback. A receipt stays valid only until the Refactor topic's Claude
+session is renewed: if both are refused, ask Nicolás for a fresh message in
+Refactor and use its update id. Do not invent one.
+
+```sh
+G="$R/daimon-gateway --control $R/gateway.toml"
+$G creation empty '{"input_ref": 674090960, "origin_topic": 444167, "name": "Rewrite",
+  "reason": "First conversation on the new core: continues the migration (Nicolás, 2026-12-13)",
+  "empty_profile": {"harness": "claude"}, "context_selectors": []}'
+#   fallback input_ref: 674090954 (update of message 141093)
+$G creation status-original 674090960                   # phase ready, topic THREAD
+```
+
+The model (Opus, latest) and effort (medium) are the new core's: they are set
+in the entry's adapter arguments (step 4), not by the old profile.
+
+## 3. The owner record: new from creation
+
+Immediately after creation, before anyone writes in the topic:
+
+```sh
+sqlite3 -readonly ~/.local/share/daimon-gateway/state.sqlite \
+  "SELECT count(*) FROM turns t JOIN sessions s ON s.id=t.session_id WHERE s.chat_id=$CHAT AND s.thread_id=$THREAD"   # 0
+$PKG/bin/daimon-engine-flag "$FLAG" assign $KEY new      # {"engine":"new","revision":0,...}
+$PKG/bin/daimon-engine-flag "$FLAG" owner $KEY           # new, revision 0
+```
+
+(The state path is the Gateway's `[store]`; read it from `$R/gateway.toml`
+if it differs.) `assign` refuses a key with anything journaled. If the old
+store shows a turn for the topic, stop: the old engine served it; create a new
+topic instead (no return).
+
+## 4. Configuration and services
+
+`TOKEN_FILE` is TeleDaimon's bot token file
+(`sed -nE 's/^bot_token_file *= *"?([^"]*)"?/\1/p' $R/teledaimon.toml`).
+`POOL` is the old engine's own pool file, and `BROKER` the code that serves it.
+Both engines must use the same two (see
+[the account pool](../core-rewrite-entry.md#the-claude-account-pool-1628)):
+
+```sh
+CUR=/srv/development/debian/releases/daimon-gateway/current     # the link, so it follows each release
+POOL=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["accountPoolFile"])' $CUR/claude-owner-profile.json)
+BROKER=$CUR/adapters/claude/account-pool.py
+test -f "$POOL" && test -f "$BROKER" && echo ok
+```
+
+To stay on one fixed seat instead, leave the two `account-pool` options out and
+add `"--env", "CLAUDE_CONFIG_DIR=<the seat's config directory>"`.
+
+```sh
+SDK=/path/to/node_modules/@anthropic-ai/claude-agent-sdk/sdk.mjs   # the version in tests/native_fixtures/agent-sdk/package-lock.json
+BRIDGE=$PKG/adapters/claude-contract/agent-sdk-bridge.mjs
+CLAUDE=$(ls -d ~/.local/share/claude/versions/* | sort -V | tail -1)
+test -f "$SDK" && test -f "$BRIDGE" && test -x "$CLAUDE" && echo ok
+mkdir -p $ST && install -d -m 700 $ST/door
+cat > $ST/entry.json <<EOF
+{
+  "dir": "$ST/core",
+  "adapter": {"program": "$PKG/bin/daimon-claude-adapter", "profile": "agent-sdk", "args": [
+    "--native", "$(command -v node)", "--native-arg", "$BRIDGE",
+    "--version-arg", "$BRIDGE", "--version-arg", "--version",
+    "--version-arg", "--claude-executable", "--version-arg", "$CLAUDE",
+    "--option", "agent-sdk=$SDK", "--option", "claude=$CLAUDE",
+    "--option", "model=anthropic:opus", "--option", "model-registry=$HOME/.config/daimon-models/registry.toml",
+    "--option", "effort=medium",
+    "--option", "account-pool=$POOL", "--option", "account-pool-broker=$BROKER",
+    "--env", "HOME=$HOME",
+    "--env", "PATH=$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin", "--env", "LANG=C.UTF-8"]},
+  "conversation": {"id": "$KEY", "name": "Rewrite", "harness": "claude", "seed_file": "$PKG/seed/rewrite-seed.md"},
+  "cross_engine": false,
+  "door": "$ST/door/door.sock",
+  "flag_store": "$FLAG",
+  "telegram": "http://127.0.0.1:18797/bot",
+  "relay_secret": "$ST/relay.secret",
+  "telegram_pacing_ms": 1000,
+  "status": "127.0.0.1:18798",
+  "ready_file": "$ST/ready.json",
+  "human": "$CHAT", "being": "CompAII", "embodiment": "ITACA",
+  "core": {"consultation_deadline_ms": 7200000}
+}
+EOF
+export XDG_RUNTIME_DIR=/run/user/$(id -u)
+(umask 077; head -c 32 /dev/urandom | base64 > $ST/relay.secret)systemd-run --user --unit=daimon-rewrite-relay --collect /usr/bin/python3 -I $PKG/scripts/telegram_relay.py \
+  --token-file "$TOKEN_FILE" --listen 127.0.0.1:18797 --chat $CHAT --thread $THREAD \
+  --journal $FLAG --human $CHAT --secret-file $ST/relay.secret --log $ST/relay.log
+systemd-run --user --unit=daimon-rewrite --collect -p Restart=on-failure -p KillMode=process $PKG/bin/daimon-entry $ST/entry.json
+curl -s http://127.0.0.1:18798/v1/health                  # {"ok":true}
+```
+
+For voice messages add `"voice"`, with the command of `[voice]` in the old engine's
+configuration (docs/core-rewrite-entry.md, "Pictures and voice of a message"), and
+start the entry with a `PATH` that has `ffmpeg`. Pictures need nothing, but the
+relay must be of the same release as the entry (`downloadFile`, uploads) and have
+`--journal`, `--human` and `--secret-file`: it gives the entry, and nobody else, the
+files of the paired human's messages that wait there.
+
+`core` also takes `turn_deadline_ms` (how long a turn may stay silent, 30
+minutes by default) and `turn_max_ms` (how long it may run in all, 12 hours).
+From #1680 the first no longer bounds a turn that works: leave it out unless
+a hung turn should be found sooner or later than that.
+
+A report that background work wrote outside any turn, and whose request the core
+cannot tell for certain, is sent to nobody: look for it in
+`conversations[].kept_texts` of `GET /v1/observe`. The first one of a
+conversation gives its human one notice, left out where it could reveal one
+human's private work to another. A report held by a Stop is a
+pending delivery there, and a handover waits until it was published (Resume).
+
+### 4a. From one fixed seat to the pool
+
+For an entry that already runs with `CLAUDE_CONFIG_DIR`. Its native session goes
+on: the pool finds it on the seat that holds its history.
+
+1. That seat is in the pool: `python3 -B $BROKER report $POOL` lists its slot,
+   and `failover` is `true` (without it a session waits for its own seat).
+2. No turn is running: `curl -s 127.0.0.1:18798/v1/observe`.
+3. Use a package with #1628 step 2. In `$ST/entry.json`, `adapter.args`: remove
+   the `--env` `CLAUDE_CONFIG_DIR=...` pair, add the two `--option` pairs above,
+   keep `--env HOME=...`. Restart `daimon-rewrite`.
+4. After one message, `report` shows a session more on that slot
+   (`pinnedSessions`), and `observe` the same `native_session`.
+
+To go back, stop the entry when no turn runs, remove the two options and set
+`CLAUDE_CONFIG_DIR` to the seat the session is on **now**: the others hold an
+older copy of its history.
+
+### 4b. The local door: work from old-engine conversations (#1694)
+
+Both sides need a build that includes #1694. Entry first, Gateway second; in
+between, requests to #Rewrite are refused as before.
+
+1. Entry: new package (step 1), `install -d -m 700 $ST/door`, add
+   `"door": "$ST/door/door.sock"` to `$ST/entry.json`, start the unit with the new
+   package. `stat -c %a $ST/door/door.sock` is `600`. Once #Rewrite has taken a
+   request, an entry from before #1694 cannot read its store.
+2. Gateway: in the profile's `[engine_flag]` add, with absolute paths,
+   `doors = { "CHAT:THREAD" = "/.../daimon-rewrite/door/door.sock" }`
+   (`cross_engine` stays off), and deploy a release from master as usual.
+   A release from before #1694 ignores that key and refuses requests again.
+3. Check: from the Integradora, `session_request` to selector `tTHREAD`. The
+   tool's answer has `new_engine.accepted_as`; both topics show the request
+   once; the result wakes the Integradora. With the entry stopped the answer
+   has `new_engine.waiting`, and the request is taken when it is back.
+
+The seed is read only when the conversation is created in the entry's store,
+i.e. on the first start. A second entry for the same key refuses to start
+(writer lock beside the flag store).
+
+### 4c. An `entry.json` from before #1721
+
+The entry refuses a field it does not know. Before the first start with a
+package that has #1721, remove `remote` from `entry.json`. An earlier package
+starts without it too.
+
+From that start a new consultation is refused, whatever the store allowed
+before. One that was already open (only with `cross_engine` on) is not closed:
+at its deadline (`consultation_deadline_ms`) the conversation is told that it
+expired without an answer. An answer the old engine still gives comes before
+that as the result of a session request.
+
+## 5. Verify the requirements
+
+**1. One writer, one entry.**
+- `daimon-engine-flag $FLAG owners` names $KEY `new`; the entry log shows no
+  refusal; `journalctl --user -u daimon-rewrite`.
+- Nicolás writes one message in #Rewrite (Telegram): the reply comes in the
+  thread, replying to it; `$FLAG journal $KEY` shows the update journaled
+  and applied; the old store has 0 turns for the topic.
+- Interruption: `systemctl --user stop daimon-rewrite`, a message is sent,
+  nothing answers, `journal $KEY` shows it unapplied; start the unit: it is
+  answered once.
+
+**2. A first turn that continues the work.**
+- The first reply shows the seed was read (it names the repo, the open PRs
+  and the next task); ask it to open `docs/core-rewrite-entry.md` and the
+  worktree, and to answer about them.
+- `systemctl --user restart daimon-rewrite`; `curl -s 127.0.0.1:18798/v1/observe`
+  shows the same `native_session` for $KEY before and after; the next human
+  message is an original with `author.kind = human` and its literal text.
+
+**3. Isolated start (coordination off).**
+- Without a door (4b), from the Integradora a `session_request` to #Rewrite (selector `tTHREAD`)
+  is answered `session_request_rejected` with the reason; `$FLAG journal $KEY`
+  shows no session_request item.
+- In #Rewrite, ask it to consult another topic: it answers that the
+  consultation was refused; `$FLAG journal` of that topic shows nothing.
+- `/status` in #Rewrite: one "not available" notice; the topic keeps serving.
+- A message routed to #Rewrite from DaimonApp shows as cancelled there; no
+  Telegram post in #Rewrite.
+- The exchange both ways stays for when `cross_engine` is enabled (after
+  review item 5 and #1576), measured as `tests/core_journeys/j_rewrite_entry.py`
+  does.
+
+## 6. Disable the entry for #Rewrite (rollback of the switch-on only)
+
+There is no way back to the old engine (Nicolás, 2026-12-13). To take
+#Rewrite out of service without touching any other topic:
+
+```sh
+systemctl --user stop daimon-rewrite daimon-rewrite-relay
+```
+
+The owner record stays `new`: the old engine keeps journaling #Rewrite's
+items and serves nothing there (one writer, nothing lost). Starting the units
+again applies what was held, once. If #Rewrite must be abandoned, say so in
+the topic and create a new one; never `assign` it to `old` or run R3 on it.
+A Gateway release without `[engine_flag]` must not be deployed while the
+record exists (that release would serve #Rewrite beside the entry).

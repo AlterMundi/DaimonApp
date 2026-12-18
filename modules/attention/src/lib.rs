@@ -17,7 +17,7 @@
 //!   core's delivery loop, not by the module (F10).
 //! - The module's obligation, not a human's: an attention return left
 //!   `uncertain` longer than `stuck_after_ms` is resolved `dismissed` by the
-//!   module (never sent again), so it cannot fence its conversation for good.
+//!   module (never sent again), so the next heartbeat does not wait for it.
 //!
 //! The module keeps no state of its own: everything it needs is read back
 //! from the core's observation view, so it survives any restart.
@@ -143,6 +143,7 @@ pub fn offer(
             },
             audience: Audience::Everyone,
             dedup: Some(format!("{PREFIX}{}:{}", offer.kind.name(), offer.key)),
+            envelope: None,
         },
     )?;
     Ok(received.original)

@@ -261,3 +261,125 @@ proptest! {
         }
     }
 }
+
+/// Crosscheck item 6: a stop's intent is written first; while it is open the
+/// requester's events wait (admission closed), whatever failed after it; its
+/// withdrawal applies once however often it is retried; resolved, the
+/// suppressed event is delivered. An R3 import's intent for one obligation
+/// closes admission only while its handover runs, and is resolved by that
+/// obligation's withdrawal (the old engine's reconciliation).
+#[test]
+fn a_withdrawal_intent_closes_admission_until_both_sides_agree() {
+    use daimon_engine_flag::WithdrawalIntent;
+    let mut s = FlagStore::memory().unwrap();
+    s.register_obligation(&obligation(), 1).unwrap();
+    s.emit(
+        "req-1",
+        "req-1:completed:o-1",
+        EventKind::Completed,
+        &json!({"text": "done"}),
+        Engine::Old,
+        2,
+    )
+    .unwrap();
+    assert_eq!(s.pending_events(Engine::Old).unwrap().len(), 1);
+    let stop = WithdrawalIntent {
+        id: "stop:100:7:5".into(),
+        requester: alpha(),
+        obligation: None,
+        epoch: 5,
+        handover: None,
+    };
+    s.intend_withdrawal(&stop, 5).unwrap();
+    s.intend_withdrawal(&stop, 6).unwrap();
+    // The withdrawal write has not happened yet: nothing is delivered.
+    assert!(s.pending_events(Engine::Old).unwrap().is_empty());
+    assert_eq!(
+        s.open_withdrawals(Some(&alpha())).unwrap(),
+        vec![stop.clone()]
+    );
+    // Retried: one withdrawal.
+    assert_eq!(
+        s.withdraw_intended(&stop.id, 7).unwrap(),
+        vec!["req-1".to_string()]
+    );
+    assert!(s.withdraw_intended(&stop.id, 8).unwrap().is_empty());
+    assert_eq!(
+        s.open_withdrawals(None).unwrap().len(),
+        1,
+        "a stop waits for its store"
+    );
+    // The owner may not change while the stop settles (retryable).
+    assert!(matches!(
+        s.begin(&alpha(), Engine::New, 9, LEASE),
+        Err(FlagError::StopSettling(_))
+    ));
+    s.resolve_withdrawal(&stop.id, 9).unwrap();
+    let h = s.begin(&alpha(), Engine::New, 9, LEASE).unwrap();
+    s.abort(&h.id, "the test only begins it", 9).unwrap();
+    assert!(s.open_withdrawals(None).unwrap().is_empty());
+    let events = s.pending_events(Engine::Old).unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].obligation.state, "withdrawn");
+    assert_eq!(
+        s.deliver(
+            "req-1:completed:o-1",
+            Engine::Old,
+            "suppressed:request withdrawn",
+            10
+        )
+        .unwrap(),
+        "suppressed:request withdrawn"
+    );
+    // The same id for another requester is a visible conflict.
+    let other = WithdrawalIntent {
+        requester: ConversationKey::topic(100, 9),
+        ..stop
+    };
+    assert!(s.intend_withdrawal(&other, 11).is_err());
+
+    // R3: one obligation, under a handover.
+    let mut s = FlagStore::memory().unwrap();
+    s.register_obligation(&obligation(), 1).unwrap();
+    s.emit(
+        "req-1",
+        "req-1:progress:1",
+        EventKind::Progress,
+        &json!({"text": "half"}),
+        Engine::Old,
+        2,
+    )
+    .unwrap();
+    let h = s.begin(&alpha(), Engine::New, 3, LEASE).unwrap();
+    let import = WithdrawalIntent {
+        id: format!("r3:{}:req-1", h.id),
+        requester: alpha(),
+        obligation: Some("req-1".into()),
+        epoch: 3,
+        handover: Some(h.id.clone()),
+    };
+    s.intend_withdrawal(&import, 3).unwrap();
+    s.abort(&h.id, "the import failed", 4).unwrap();
+    // The handover is over: its intent no longer holds the event.
+    assert_eq!(s.pending_events(Engine::Old).unwrap().len(), 1);
+    let h = s.begin(&alpha(), Engine::New, 5, LEASE).unwrap();
+    let again = WithdrawalIntent {
+        id: format!("r3:{}:req-1", h.id),
+        handover: Some(h.id.clone()),
+        ..import
+    };
+    s.intend_withdrawal(&again, 5).unwrap();
+    s.abort(&h.id, "a human stop", 6).unwrap();
+    s.register_obligation(&obligation(), 6).unwrap();
+    // The old engine's reconciliation withdraws it: the intent is resolved.
+    assert_eq!(
+        s.withdraw(&alpha(), Some("req-1"), 7).unwrap(),
+        vec!["req-1".to_string()]
+    );
+    assert!(
+        s.open_withdrawals(None)
+            .unwrap()
+            .iter()
+            .all(|w| w.id != again.id)
+    );
+}

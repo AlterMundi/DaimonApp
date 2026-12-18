@@ -13,6 +13,9 @@ only, through engine-neutral observations:
 
 Everything is synthetic, local and isolated; no model and no network.
 """
+import ctypes
+import email
+import email.policy
 import glob
 import json
 import os
@@ -27,6 +30,15 @@ import time
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+LIBC = ctypes.CDLL(None)
+
+
+def child(args, **kwargs):
+    """A process of the journey that ends with it, however the journey ends (a
+    failed start, a timeout, SIGKILL). Call it from the main thread."""
+    return subprocess.Popen(args, preexec_fn=lambda: LIBC.prctl(1, signal.SIGKILL), **kwargs)  # PR_SET_PDEATHSIG
+
+
 WAIT_SCALE = float(os.environ.get('CORE_JOURNEY_WAIT_SCALE', '1'))
 # M4: run the journeys with every entry point resolving the owner from the
 # engine flag, set to this engine for every conversation ('' = no flag).
@@ -34,8 +46,23 @@ ENGINE = os.environ.get('CORE_JOURNEY_ENGINE', '')
 TOKEN = 'TEST'
 
 
+def upload(content_type, body):
+    """An upload as the human gets it: `file` is its name, type and content."""
+    message = email.message_from_bytes(f'Content-Type: {content_type}\r\n\r\n'.encode() + body,
+                                       policy=email.policy.HTTP)
+    out = {}
+    for part in message.iter_parts():
+        name, data = part.get_param('name', header='content-disposition'), part.get_payload(decode=True)
+        if part.get_filename() is None:
+            out[name] = json.loads(data)
+        else:
+            out['file'] = (part.get_filename(), part.get_content_type(), data)
+    return out
+
+
 class FakeBot:
-    """A fake Telegram Bot API: getUpdates, sendMessage, setMessageReaction."""
+    """A fake Telegram Bot API: getUpdates, sendMessage, sendPhoto,
+    sendDocument, setMessageReaction."""
 
     def __init__(self):
         self.lock = threading.Condition()
@@ -52,17 +79,31 @@ class FakeBot:
         self.drop_when = None     # predicate: publish, then close without answering
         self.hold_when = None     # predicate: publish, then wait for release before closing
         self.release = threading.Event()
+        self.files = {}           # what a human attached, by file id
+        self.looked_up = []       # every getFile, by file id
+        self.downloads = []
+        self.give = threading.Event()  # cleared: a download waits for it
+        self.give.set()
         bot = self
 
         class Handler(BaseHTTPRequestHandler):
             def log_message(self, *a):
                 pass
 
+            def do_GET(self):
+                file_id = self.path.rsplit('/', 1)[-1]
+                with bot.lock:
+                    bot.downloads.append(file_id)
+                bot.give.wait(60)
+                self.reply(bot.files[file_id])
+
             def do_POST(self):
                 length = int(self.headers.get('Content-Length') or 0)
-                body = json.loads(self.rfile.read(length) or b'{}')
+                body = self.rfile.read(length) or b'{}'
+                kind = self.headers.get('Content-Type') or ''
+                body = upload(kind, body) if kind.startswith('multipart/') else json.loads(body)
                 method = self.path.rsplit('/', 1)[-1]
-                if method in ('sendMessage', 'sendMessageDraft', 'setMessageReaction'):
+                if method in ('sendMessage', 'sendPhoto', 'sendDocument', 'sendMessageDraft', 'setMessageReaction'):
                     with bot.lock:
                         limited = bool(bot.limit_when and bot.limit_when(method, body))
                         if limited:
@@ -84,11 +125,11 @@ class FakeBot:
                                 break
                             bot.lock.wait(0.05)
                     return self.reply({'ok': True, 'result': ready})
-                if method == 'sendMessage':
+                if method in ('sendMessage', 'sendPhoto', 'sendDocument'):
                     with bot.lock:
                         message_id = bot.next_message
                         bot.next_message += 1
-                        record = dict(body, message_id=message_id, t=time.monotonic())
+                        record = dict(body, message_id=message_id, x_method=method, t=time.monotonic())
                         bot.sent.append(record)
                         drop = bool(bot.drop_when and bot.drop_when(body))
                         hold = bool(bot.hold_when and bot.hold_when(body))
@@ -110,6 +151,11 @@ class FakeBot:
                             pass
                         return
                     return self.reply({'ok': True, 'result': {'message_id': message_id}})
+                if method == 'getFile':
+                    bot.looked_up.append(body['file_id'])
+                    if body['file_id'] not in bot.files:
+                        return self.reply({'ok': False, 'description': 'Bad Request: wrong file_id'}, 400)
+                    return self.reply({'ok': True, 'result': {'file_path': f'photos/{body["file_id"]}'}})
                 if method == 'sendMessageDraft':
                     with bot.lock:
                         bot.drafts.append(dict(body, t=time.monotonic()))
@@ -120,7 +166,7 @@ class FakeBot:
                 self.reply({'ok': False}, 404)
 
             def reply(self, value, status=200):
-                data = json.dumps(value).encode()
+                data = value if isinstance(value, bytes) else json.dumps(value).encode()
                 try:
                     self.send_response(status)
                     self.send_header('Content-Type', 'application/json')
@@ -365,6 +411,9 @@ class Entry:
 
     def close(self):
         self.kill()
+        # What outlives the entry does not outlive the test: workers that
+        # finish a turn.
+        subprocess.run(['pkill', '-KILL', '-f', '--', f'{self.root}/'], check=False)
         if self.bot and self.own_bot:
             self.bot.close()
         if self.matrix:

@@ -2393,6 +2393,29 @@ async fn claude_general_runs_goal_controls_of_claude_topics() {
 
 /// One human original in the Claude general asks for an empty topic of the
 /// selected harness; the general's Claude turn calls `create` for it.
+/// A goal round that waited while its goal ended is void, and the human is not
+/// told to recover it. While the goal is active the notice stays.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_void_goal_round_is_retained_without_a_notice() {
+    let fixture = Fixture::new(false, false).with_portable_topics();
+    let app = App::bootstrap(fixture.config.clone()).await.unwrap();
+    let claude = SessionKey::new(HUMAN, Some(5));
+    app.ensure_session(claude, HUMAN).unwrap();
+    let store = &app.shared.store;
+    let cfg = app.shared.config.interaction.as_ref().unwrap();
+    let round = store
+        .claim_native_goal_rearm(cfg, claude, "Ship the notes", None)
+        .unwrap()
+        .unwrap();
+    assert!(!routing::retained_silently(&app.shared, &round).unwrap());
+    store
+        .gateway_goal_status(claude, HUMAN, "cleared", None)
+        .unwrap();
+    assert!(!routing::dispatch_allowed(&app.shared, &round).unwrap());
+    assert!(routing::retained_silently(&app.shared, &round).unwrap());
+}
+
 async fn create_from_claude_general(
     fixture: &Fixture,
     app: &App,
@@ -2695,4 +2718,211 @@ async fn claude_general_header_names_the_serving_harness_not_codex_fallback_fiel
         runtime["model"],
         json!(app.shared.config.codex.default_model)
     );
+}
+
+/// A Claude topic with the engine flag engaged, and a retained return for it.
+async fn flagged_claude_topic(fixture: &mut Fixture, text: &str) -> (App, SessionKey) {
+    fixture.config.engine_flag = Some(crate::engine_flag::EngineFlagConfig {
+        store: fixture.state.join("flag.sqlite"),
+        topics: vec!["*".into()],
+        cross_engine: true,
+        doors: Default::default(),
+    });
+    let app = App::bootstrap(fixture.config.clone()).await.unwrap();
+    let work = SessionKey::new(HUMAN, Some(5));
+    app.ensure_session(work, HUMAN).unwrap();
+    app.shared
+        .store
+        .engine_flag_return_retain(work, HUMAN, "ret:claude", text)
+        .unwrap();
+    (app, work)
+}
+
+fn flag_return_phase(fixture: &Fixture) -> String {
+    rusqlite::Connection::open(fixture._root.path().join("general.sqlite"))
+        .unwrap()
+        .query_row(
+            "SELECT phase FROM engine_flag_returns WHERE dedup='ret:claude'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap()
+}
+
+/// Cross-check r2 (b): a retained return to a Claude topic goes through the
+/// topic's attributed route, once, under its return id.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_retained_return_reaches_a_claude_topic_once_through_its_attributed_route() {
+    let mut fixture = Fixture::new(false, false).with_portable_topics();
+    let (app, _) = flagged_claude_topic(&mut fixture, "Disk almost full on the build host").await;
+    let carrying = |fixture: &Fixture| {
+        fixture
+            .starts()
+            .into_iter()
+            .filter(|s| {
+                s["text"]
+                    .as_str()
+                    .is_some_and(|t| t.contains("Disk almost full"))
+            })
+            .collect::<Vec<_>>()
+    };
+    for _ in 0..3 {
+        telegram_ingress::deliver_flag_returns(&app).await;
+    }
+    let start = wait_for("the return's turn on the Claude topic", || {
+        carrying(&fixture).into_iter().next()
+    })
+    .await;
+    assert_eq!(start["humanOriginal"], false, "{start}");
+    assert!(
+        start["text"].as_str().unwrap().contains("flag-return")
+            || start["text"].as_str().unwrap().contains("ret:claude"),
+        "{start}"
+    );
+    for _ in 0..3 {
+        telegram_ingress::deliver_flag_returns(&app).await;
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert_eq!(carrying(&fixture).len(), 1);
+    assert_eq!(flag_return_phase(&fixture), "routed");
+}
+
+/// Cross-check r2 (b): a return the topic's route refuses for good keeps its
+/// cause and waits; it is tried again only once the route differs.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_return_its_topics_route_refuses_keeps_its_cause_and_waits_for_a_route_change() {
+    let mut fixture = Fixture::new(false, false).with_portable_topics();
+    let (app, work) = flagged_claude_topic(&mut fixture, &"x".repeat(9000)).await;
+    for _ in 0..3 {
+        telegram_ingress::deliver_flag_returns(&app).await;
+    }
+    assert_eq!(flag_return_phase(&fixture), "refused");
+    let refused = app.shared.store.engine_flag_returns_refused().unwrap();
+    assert_eq!(refused.len(), 1, "{refused:?}");
+    let (dedup, key, route, cause) = &refused[0];
+    assert_eq!((dedup.as_str(), *key), ("ret:claude", work));
+    assert!(cause.contains("8192"), "{cause}");
+    assert!(fixture.starts().is_empty());
+    // Refused under another route (as after a configuration change): tried
+    // once more, refused again under the current route, then it waits.
+    let db = rusqlite::Connection::open(fixture._root.path().join("general.sqlite")).unwrap();
+    db.execute(
+        "UPDATE engine_flag_return_refusals SET route='codex', at='earlier'",
+        [],
+    )
+    .unwrap();
+    for _ in 0..3 {
+        telegram_ingress::deliver_flag_returns(&app).await;
+    }
+    let (route_now, at): (String, String) = db
+        .query_row(
+            "SELECT route, at FROM engine_flag_return_refusals",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(&route_now, route);
+    assert_ne!(at, "earlier");
+    assert_eq!(flag_return_phase(&fixture), "refused");
+    assert!(fixture.starts().is_empty());
+}
+
+/// Cross-check r3: the refusal's phase and its cause are one write. A
+/// failed cause write leaves the return retained (never refused without a
+/// cause, which no retry would select); the next pass refuses it properly.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_refusal_whose_cause_write_fails_leaves_the_return_retained_and_retried() {
+    let mut fixture = Fixture::new(false, false).with_portable_topics();
+    let (app, work) = flagged_claude_topic(&mut fixture, &"x".repeat(9000)).await;
+    let db = rusqlite::Connection::open(fixture._root.path().join("general.sqlite")).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER fail_cause BEFORE INSERT ON engine_flag_return_refusals
+         BEGIN SELECT RAISE(ABORT, 'injected cause write failure'); END;",
+    )
+    .unwrap();
+    for _ in 0..2 {
+        telegram_ingress::deliver_flag_returns(&app).await;
+        assert_eq!(flag_return_phase(&fixture), "retained");
+        assert!(
+            app.shared
+                .store
+                .engine_flag_returns_refused()
+                .unwrap()
+                .is_empty()
+        );
+    }
+    db.execute_batch("DROP TRIGGER fail_cause").unwrap();
+    telegram_ingress::deliver_flag_returns(&app).await;
+    assert_eq!(flag_return_phase(&fixture), "refused");
+    let refused = app.shared.store.engine_flag_returns_refused().unwrap();
+    assert_eq!(refused.len(), 1, "{refused:?}");
+    assert_eq!((refused[0].0.as_str(), refused[0].1), ("ret:claude", work));
+    assert!(refused[0].3.contains("8192"), "{refused:?}");
+    assert!(fixture.starts().is_empty());
+    // A row an earlier build left refused without its cause is still found
+    // by the retry selection, and refused again with its cause.
+    db.execute_batch("DELETE FROM engine_flag_return_refusals")
+        .unwrap();
+    telegram_ingress::deliver_flag_returns(&app).await;
+    assert_eq!(flag_return_phase(&fixture), "refused");
+    let refused = app.shared.store.engine_flag_returns_refused().unwrap();
+    assert!(refused[0].3.contains("8192"), "{refused:?}");
+}
+
+/// Rewrite entry (#1582) on #1576's portable route: a consultation to a
+/// Claude topic is refused with one ledger event and closed, never routed
+/// (its answer has no obligation -> instruction -> turn link on that route).
+#[cfg(unix)]
+#[tokio::test]
+async fn a_consultation_to_a_claude_topic_is_refused_and_closed_never_routed() {
+    let mut fixture = Fixture::new(false, false).with_portable_topics();
+    let (app, work) = flagged_claude_topic(&mut fixture, "an ordinary return").await;
+    app.shared
+        .engine_flag
+        .register_obligation(&crate::engine_flag::obligation(
+            "p1",
+            SessionKey::new(HUMAN, Some(77)),
+            work,
+            "instr-p1",
+            "epoch",
+        ))
+        .unwrap();
+    app.shared
+        .store
+        .engine_flag_return_retain(work, HUMAN, "obligation:p1", "What changed?")
+        .unwrap();
+    for _ in 0..3 {
+        telegram_ingress::deliver_flag_returns(&app).await;
+    }
+    let db = rusqlite::Connection::open(fixture._root.path().join("general.sqlite")).unwrap();
+    let phase: String = db
+        .query_row(
+            "SELECT phase FROM engine_flag_returns WHERE dedup='obligation:p1'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(phase, "answered");
+    let flag = rusqlite::Connection::open(fixture.state.join("flag.sqlite")).unwrap();
+    let bodies: Vec<String> = flag
+        .prepare("SELECT body FROM obligation_events WHERE obligation='p1'")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert_eq!(bodies.len(), 1, "{bodies:?}");
+    assert!(bodies[0].contains("portable route"), "{bodies:?}");
+    // Never routed: no start carries it; the ordinary return still goes.
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(
+        fixture
+            .starts()
+            .iter()
+            .all(|s| !s["text"].as_str().unwrap_or("").contains("What changed?"))
+    );
+    assert_eq!(flag_return_phase(&fixture), "routed");
 }

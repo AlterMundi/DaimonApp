@@ -54,7 +54,9 @@ def each_surface_and_audience():
         assert tg['answers'] == 1 and web['answers'] == 1
         assert all(d['destination']['surface'] == 'telegram' for d in answers(obs, tg['id']))
         assert all(d['destination']['surface'] == 'web' for d in answers(obs, web['id']))
-        e.wait('web answer', lambda o: any(web['id'] in m['covers'] for m in e.web_messages('topic')))
+        # Every part, not the first one: the private note is shown after it.
+        parts = len(answers(obs, web['id']))
+        e.wait('web answer, every part', lambda _: sum(web['id'] in m['covers'] for m in e.web_messages('topic')) >= parts)
         web_texts = [m['text'] for m in e.web_messages('topic') if web['id'] in m['covers']]
         tg_texts = [m['text'] for m in e.bot.messages(*TOPIC) if tg['id'] in m.get('x_covers', [])]
         assert any('Private note for 200' in t for t in web_texts), web_texts

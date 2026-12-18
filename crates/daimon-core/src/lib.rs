@@ -27,10 +27,14 @@ pub mod declaration;
 pub mod engine;
 pub mod error;
 pub mod events;
+pub mod files;
 pub mod host;
 pub mod ids;
+pub mod lease;
 pub mod model;
 pub mod observe;
+pub mod process;
+pub mod segment;
 pub mod store;
 pub mod wake;
 

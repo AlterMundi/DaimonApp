@@ -212,6 +212,15 @@ impl Ctx {
         self.boot()
     }
 
+    /// The core process is killed and starts again on the same store: its
+    /// workers see their input close, and nobody ends them.
+    pub fn crash(&mut self) -> Result<(), String> {
+        if let Some(mut host) = self.host.take() {
+            host.abandon();
+        }
+        self.boot()
+    }
+
     /// The host.
     ///
     /// # Panics
@@ -313,6 +322,7 @@ impl Ctx {
                     },
                     audience,
                     dedup: Some(format!("u{seq}")),
+                    envelope: None,
                 },
             )
             .map_err(|e| e.to_string())?;

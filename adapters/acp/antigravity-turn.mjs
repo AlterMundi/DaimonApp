@@ -84,6 +84,12 @@ export function agyCapacityAvailable(usage, model) {
 }
 
 /** Read the paired agy account's quota with the model-free `agy usage --json`. */
+/** An exact MCP tool name, or a `prefix*` selection for one server's whole tool set. */
+export function toolSelected(selected, name) {
+  return typeof name === 'string' && selected.some(entry => entry.endsWith('*')
+    ? name.startsWith(entry.slice(0, -1)) : entry === name);
+}
+
 export async function readAgyUsage({ binary, env, signal }) {
   const deadline = AbortSignal.timeout(USAGE_DEADLINE_MS);
   const child = spawn(binary, ['usage', '--json'], {
@@ -192,7 +198,7 @@ export async function runAntigravityTurn({
       const resolved = resolveMcpToolCall(toolCall);
       const native = unrestricted && !resolved.isMcp && typeof resolved.name === 'string' && resolved.name.length > 0;
       const permissionCall = resolved.isMcp ? { ...toolCall, name: resolved.name, rawInput: resolved.rawInput } : toolCall;
-      if ((native || allowedTools.includes(resolved.name)) && once.length === 1
+      if ((native || toolSelected(allowedTools, resolved.name)) && once.length === 1
           && await onToolPermission?.(sessionId, permissionCall) !== false) return once[0].optionId;
       const rejected = selected('reject_once');
       return rejected.length === 1 ? rejected[0].optionId : undefined;

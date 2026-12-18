@@ -15,7 +15,7 @@ unchanged.
 | Adapter kit (shared) | [`adapters/kit`](../adapters/kit) | Contract loop, two-phase submit, steer echoes, journal and late evidence, MCP controller helper and hook helper over a bridge socket, the stop hook that asks the core before each continuation, the brake ([ADR 0009](adr/0009-production-adapters.md)) |
 | Claude adapter, modes `sdk` and `console` | [`adapters/claude-contract`](../adapters/claude-contract) | `sdk`: stream-JSON with control callbacks; `console`: the interactive console in its own tmux server, command hooks, transcript, `external_writer` |
 | Codex adapter | [`adapters/codex-contract`](../adapters/codex-contract) | `codex app-server` per session; the core's goal mirrored into the thread's native goal held paused, continuations asked of the core at idle and started by the adapter |
-| ACP-family adapter | [`adapters/acp-contract`](../adapters/acp-contract) | Profiles `qwen`, `goose`, `antigravity`, `muse`, `minimax` (MiniMax steers) |
+| ACP-family adapter | [`adapters/acp-contract`](../adapters/acp-contract) | Profiles `qwen`, `goose`, `antigravity`, `muse`, `minimax` (MiniMax steers; Muse too since #1631, over `muse serve`). `qwen` and `minimax` were removed later (#1721) |
 | Native fixture harnesses | [`tests/native_fixtures`](../tests/native_fixtures) | Fake Claude Code (stream-JSON and console), Codex app-server and ACP agent acting out the suite's `[fixture:...]` directives in each native protocol |
 | Routes, R4 runner, M3 journeys, new-engine soak | [`tests/core_routes`](../tests/core_routes) | `routes.py`, `conformance.py`, `journeys.py`, `soak.py` |
 | Test entry | [`crates/daimon-test-entry`](../crates/daimon-test-entry) | Adapter per harness with arguments, placeholders, workspaces created, `relocate` and `select_harness` controls, drafts as projections |
@@ -234,6 +234,8 @@ refusal at prepare.
    session completes the goal; never braked) and
    `goal_brakes_on_repetition_and_stays_open` (two equal answers: braked on
    the current revision, goal still active, no further continuation).
+   *Since #1741 the adapters have no brake and the event is gone: the core
+   pauses the goal after five continuations with no tool run.*
 2. **Recovery could credit the wrong message.** Fixed. Backends return the
    native history as positions (Claude: transcript line; Codex: user item
    index from `thread/read`; ACP: replayed user message index) and the
@@ -243,6 +245,8 @@ refusal at prepare.
    attempt stays uncertain. New suite case
    `lost_steer_ack_identical_text_needs_its_own_evidence` (two identical
    steers, native evidence of one: one incorporated, one uncertain).
+   *Since #1721 nothing is credited from the native history: see ADR 0009,
+   point 1.*
 3. **Audiences and empty results.** Fixed. Contract 1.2 adds the capability
    `part_audiences`; production adapters do not declare it (their harnesses
    carry no audience marks), so the core never puts originals of different

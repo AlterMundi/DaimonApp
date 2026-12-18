@@ -8,7 +8,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 
 import { frames, writeFrame } from '../worker-pipes.mjs';
-import { agyCapacityAvailable, agyQuotaReset, antigravityPromptQuota, resolveMcpToolCall, runAntigravityTurn } from './antigravity-turn.mjs';
+import { agyCapacityAvailable, agyQuotaReset, antigravityPromptQuota, resolveMcpToolCall, runAntigravityTurn , toolSelected } from './antigravity-turn.mjs';
 
 const binary = process.env.AGY_TEST_AUTHENTICATED_BINARY;
 
@@ -458,4 +458,15 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
     ['mcp_matrix_interaction_controller', { operation: 'capabilities', arguments: {} }],
     ['mcp_matrix_chat_messaging_inbox', { channel_id: 'tribe' }],
   ]);
+});
+
+
+test('owner-approved MCP tools match exactly or by one server prefix', () => {
+  const approved = ['mcp_daimon_drive_*', 'mcp_matrix_interaction_controller'];
+  assert.equal(toolSelected(approved, 'mcp_daimon_drive_drive_upload'), true);
+  assert.equal(toolSelected(approved, 'mcp_matrix_interaction_controller'), true);
+  assert.equal(toolSelected(approved, 'mcp_matrix_interaction_controller_x'), false);
+  assert.equal(toolSelected(approved, 'mcp_matrix_session_goal'), false);
+  assert.equal(toolSelected(approved, 'run_command'), false);
+  assert.equal(toolSelected(approved, undefined), false);
 });

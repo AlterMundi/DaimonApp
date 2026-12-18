@@ -29,6 +29,7 @@ use daimon_core::engine::{ConversationBundle, Incoming};
 use daimon_core::host::HostHandle;
 use daimon_core::ids::{ConsultationId, ConversationId, Timestamp};
 use daimon_core::model::{Audience, Author, InputKind, ReturnAddress, Surface};
+use daimon_core::observe::Observation;
 use daimon_engine_flag::{Admission, ConversationKey, Engine, FlagStore, JournalEntry};
 pub(crate) use daimon_engine_flag::{EntryPoint, IngressKind};
 use serde::Deserialize;
@@ -106,32 +107,121 @@ pub(crate) fn install(flag: std::sync::Arc<Flag>) {
     let _ = LEDGER.set(flag);
 }
 
-/// A stop of a conversation withdraws the obligations it asked for: a
-/// result that arrives afterwards is suppressed, also after a resume.
-/// Called under the core's lock, before the stop: a failed write refuses
-/// the stop (review r11), so a confirmed stop always has its withdrawal.
-/// The failure is a storage failure, retryable (review r12): the journal
-/// keeps the stop pending and Telegram keeps its offset, so the same stop
-/// applies once the store recovers.
-pub(crate) fn withdraw_requested_by(conv: &str) -> Result<(), CoreError> {
-    let failed = |e: String| CoreError::Io(std::io::Error::other(e));
-    withdraw_in_ledger(conv).map_err(failed)
+/// Test hook (journeys): true while the file the variable names exists.
+fn injected(var: &str) -> bool {
+    std::env::var_os(var).is_some_and(|m| std::path::Path::new(&m).exists())
 }
 
-fn withdraw_in_ledger(conv: &str) -> Result<(), String> {
-    // Test hook (journeys, review r11): this write fails while the marker exists.
-    if std::env::var_os("DAIMON_TEST_WITHDRAW_FAILS")
-        .is_some_and(|m| std::path::Path::new(&m).exists())
-    {
-        return Err("obligation withdrawal failed (injected)".into());
+fn storage(e: impl std::fmt::Display) -> CoreError {
+    CoreError::Io(std::io::Error::other(e.to_string()))
+}
+
+/// A ledger write, or a storage failure (retryable).
+fn ledger<T>(
+    hook: &str,
+    f: impl FnOnce(&mut FlagStore) -> Result<T, daimon_engine_flag::FlagError>,
+) -> Result<T, CoreError> {
+    if injected(hook) {
+        return Err(storage(format!("{hook}: ledger write failed (injected)")));
     }
-    let Some(f) = LEDGER.get() else {
-        return Ok(());
+    match LEDGER.get().and_then(|l| l.with(f)) {
+        Some(r) => r.map_err(storage),
+        None => Err(storage("engine flag store poisoned")),
+    }
+}
+
+/// A human stop (crosscheck item 6). A stop withdraws the obligations the
+/// conversation asked for (a result arriving afterwards is suppressed, also
+/// after a resume, review r10) and stops it in this core: two stores. So
+/// its intent is written first, with its id and epoch, and while it is open
+/// no result of the conversation is admitted (the ledger holds its events).
+/// Then the withdrawal, then the stop, whose confirmation is the human's
+/// "Stopped" (both sides agree by then). Any failure is a storage failure,
+/// retryable (review r12): the same open intent is completed by the next
+/// attempt of the stop (the journal keeps it pending, Telegram keeps its
+/// offset) or by [`settle_stops`] after a restart, each side once.
+pub(crate) fn stop_conversation(
+    core: &mut daimon_core::engine::Core,
+    now: Timestamp,
+    id: &ConversationId,
+) -> Result<(), CoreError> {
+    if LEDGER.get().is_none() {
+        return core.stop(now, id, &crate::human());
+    }
+    let k = key(id.as_str());
+    let open = ledger("DAIMON_TEST_STOP_INTENT_FAILS", |s| {
+        s.open_withdrawals(Some(&k))
+    })?;
+    let intent = if let Some(w) = open.into_iter().find(|w| w.obligation.is_none()) {
+        w
+    } else {
+        let w = daimon_engine_flag::WithdrawalIntent {
+            id: format!("stop:{id}:{}", now.0),
+            requester: k,
+            obligation: None,
+            epoch: now.0,
+            handover: None,
+        };
+        ledger("DAIMON_TEST_STOP_INTENT_FAILS", |s| {
+            s.intend_withdrawal(&w, self::now())
+        })?;
+        w
     };
-    match f.with(|s| s.withdraw(&key(conv), None, now())) {
-        Some(Ok(_)) => Ok(()),
-        Some(Err(e)) => Err(e.to_string()),
-        None => Err("engine flag store poisoned".into()),
+    ledger("DAIMON_TEST_WITHDRAW_FAILS", |s| {
+        s.withdraw_intended(&intent.id, self::now())
+    })?;
+    if injected("DAIMON_TEST_STOP_CORE_FAILS") {
+        core.inject_commit_failures(1);
+    }
+    core.stop(now, id, &crate::human())
+}
+
+/// A resume waits while a stop of the conversation is still settling: the
+/// stop is completed (or resolved) first, never overtaken.
+pub(crate) fn stop_settling(id: &ConversationId) -> Result<(), CoreError> {
+    let k = key(id.as_str());
+    match LEDGER
+        .get()
+        .and_then(|l| l.with(|s| s.open_withdrawals(Some(&k))))
+    {
+        None => Ok(()),
+        Some(Ok(open)) if open.iter().all(|w| w.obligation.is_some()) => Ok(()),
+        Some(Ok(_)) => Err(storage("the stop of this conversation is still settling")),
+        Some(Err(e)) => Err(storage(e)),
+    }
+}
+
+/// Completes every open stop intent of a conversation this core holds:
+/// the stop applied (each side once), then the intent resolved, after the
+/// stop is durable here. Run on every pass and after a restart.
+pub(crate) fn settle_stops(handle: &HostHandle) {
+    let Some(open) = LEDGER
+        .get()
+        .and_then(|l| l.with(|s| s.open_withdrawals(None)))
+        .and_then(Result::ok)
+    else {
+        return;
+    };
+    for w in open.into_iter().filter(|w| w.obligation.is_none()) {
+        let id = ConversationId::new(w.requester.as_str());
+        let settled = call(handle, move |core, now| {
+            let view = core.observe();
+            let Some(c) = view.conversations.iter().find(|c| c.id == id) else {
+                return Ok(());
+            };
+            if core.is_retired(&id, LOCAL) {
+                return Ok(());
+            }
+            if !c.stopped {
+                stop_conversation(core, now, &id)?;
+            }
+            ledger("DAIMON_TEST_STOP_RESOLVE_FAILS", |s| {
+                s.resolve_withdrawal(&w.id, self::now())
+            })
+        });
+        if let Some(Err(e)) = settled {
+            eprintln!("engine flag: stop not settled yet: {e}");
+        }
     }
 }
 
@@ -256,8 +346,9 @@ pub(crate) fn apply_return(
     let text = body["text"].as_str().unwrap_or_default().to_string();
     if let Some(cid) = body["consultation"].as_str() {
         let cid = ConsultationId::new(cid);
+        let answer = body["answer"].as_str().map(str::to_string);
         return call(handle, move |core, now| {
-            core.receive_consultation_return(now, &cid, text)
+            core.receive_consultation_return(now, &cid, text, answer)
         })
         .unwrap_or_else(|| Err(CoreError::Rejected("host gone".into())))
         .map(|r| r.map(|o| o.0));
@@ -290,6 +381,7 @@ pub(crate) fn apply_return(
         },
         audience: Audience::Everyone,
         dedup: body["dedup"].as_str().map(str::to_string),
+        envelope: None,
     };
     crate::receive_core(handle, incoming).map(|o| Some(o.0))
 }
@@ -400,7 +492,7 @@ fn apply(handle: &HostHandle, config: &Config, e: &JournalEntry, originals_only:
                     core.inject_commit_failures(1);
                 }
                 core.apply_once(now, &key, |core, now| {
-                    crate::control_core(core, now, &id, &op, arg, seed)
+                    crate::unanswered_control(core, now, &id, &op, arg, seed)
                 })
             });
             settled(
@@ -530,71 +622,51 @@ fn disposition(
 /// (idempotent; the ledger, not memory, holds what is pending). Its
 /// disposition is computed once, by the native rule both engines share.
 fn emit_obligation_events(handle: &HostHandle, flag: &Flag) {
-    type Parts = std::collections::BTreeMap<String, Vec<(u32, u32, String, String)>>;
-    let answered = call(handle, |core, _| {
-        let view = core.observe();
-        view.originals
-            .iter()
-            .filter_map(|o| {
-                let instruction = o
-                    .dedup
-                    .as_deref()?
-                    .strip_prefix("instruction:")?
-                    .to_string();
-                let daimon_core::model::Author::Module { name } = &o.author else {
-                    return None;
-                };
-                let (obligation, requester) = obligation_of(name)?;
-                let mut results = Parts::new();
-                for d in view.deliveries.iter().filter(|d| {
-                    d.kind == daimon_core::model::DeliveryKind::Answer && d.covers.contains(&o.id)
-                }) {
-                    let result = d.turn.as_ref().map_or(&d.id.0, |t| &t.0).clone();
-                    let part = (d.part, d.parts, d.id.0.clone(), d.text.clone());
-                    results.entry(result).or_default().push(part);
-                }
-                Some((
-                    obligation,
-                    requester,
-                    o.conversation.0.clone(),
-                    instruction,
-                    o.id.0.clone(),
-                    results,
-                ))
-            })
-            .collect::<Vec<_>>()
-    })
-    .unwrap_or_default();
-    for (obligation, requester, executor, instruction, original, results) in answered {
+    if let Some(view) = call(handle, |core, _| core.observe()) {
+        emit_answers(&view, flag);
+    }
+}
+
+/// As the production entry's: the disposition comes from the authored text
+/// alone, and the harness's status (#1637) is rendered after it.
+fn emit_answers(view: &Observation, flag: &Flag) {
+    for original in &view.originals {
+        let instruction = original
+            .dedup
+            .as_deref()
+            .and_then(|d| d.strip_prefix("instruction:"));
+        let request = match &original.author {
+            Author::Module { name } => obligation_of(name),
+            _ => None,
+        };
+        let (Some(instruction), Some((obligation, requester))) = (instruction, request) else {
+            continue;
+        };
         let o = Obligation {
             id: obligation.clone(),
             requester: key(&requester),
-            executor: key(&executor),
-            instruction: instruction.clone(),
+            executor: key(original.conversation.as_str()),
+            instruction: instruction.to_string(),
             author: json!({"kind": "session_request", "from": requester}),
             state: "open".into(),
             epoch: String::new(),
         };
-        for (result, mut parts) in results {
-            parts.sort();
-            if parts.len() != parts[0].1 as usize {
-                continue;
-            }
-            let joined = parts
-                .iter()
-                .map(|p| p.3.as_str())
-                .collect::<Vec<_>>()
-                .join("\n\n");
-            let Some((kind, body)) = disposition(&joined, &obligation, &instruction, &original)
+        let id = original.id.as_str();
+        for answer in view.logical_answers(&original.id) {
+            let Some((kind, body)) = disposition(&answer.text(), &obligation, instruction, id)
             else {
                 continue;
             };
-            let event = format!("{obligation}:{}:{result}", kind.as_str());
-            let parts: Vec<Value> = parts
+            let event = format!("{obligation}:{}:{}", kind.as_str(), answer.result);
+            let parts: Vec<Value> = answer
+                .parts
                 .iter()
-                .map(|p| json!({"delivery": p.2, "text": p.3}))
+                .map(|(delivery, text)| json!({"delivery": delivery, "text": text}))
                 .collect();
-            let body = json!({"text": body, "parts": parts, "history": format!("core:{original}")});
+            let mut body = json!({"text": answer.rendered(&body), "parts": parts, "history": format!("core:{id}")});
+            if let Some(stopped) = &answer.stopped_early {
+                body["stopped_early"] = json!(stopped);
+            }
             let r = flag.with(|s| {
                 s.register_obligation(&o, now())?;
                 s.emit(&obligation, &event, kind, &body, flag.me, now())
@@ -647,11 +719,12 @@ fn deliver_obligation_events(handle: &HostHandle, flag: &Flag) {
             },
             audience: Audience::Everyone,
             dedup: Some(format!("event:{}", e.event_id)),
+            envelope: None,
         };
         // The return an earlier delivery, a retry or R2 left is found first;
         // otherwise the admission is serialized with the withdrawal: both
         // run under the core's lock (a stop withdraws the ledger's
-        // obligations inside it, `withdraw_requested_by`).
+        // obligations inside it, `stop_conversation`).
         let event = e.event_id.clone();
         let applied = call(handle, move |core, now| {
             let dedup = incoming.dedup.clone();
@@ -677,6 +750,12 @@ fn deliver_obligation_events(handle: &HostHandle, flag: &Flag) {
                 }
                 Some(Ok(EffectAdmission::Admitted)) => {}
                 Some(Ok(EffectAdmission::Withdrawn)) => return Ok(Applied::Withdrawn),
+                // A stop still settling: nothing decided, the event waits.
+                Some(Ok(EffectAdmission::Settling)) => {
+                    return Ok(Applied::Unread(
+                        "a stop of the requester is settling".into(),
+                    ));
+                }
                 Some(Ok(EffectAdmission::Delivered(receipt))) => {
                     return Ok(Applied::Found(receipt));
                 }
@@ -730,6 +809,7 @@ pub(crate) fn run(handle: &HostHandle, config: &Config, flag: &Flag) {
         .and_then(Result::ok)
         .unwrap_or_default();
     apply_in_order(handle, config, flag, pending.iter(), None);
+    settle_stops(handle);
     let crash_marker =
         std::env::var_os("DAIMON_TEST_CRASH_AFTER_CLAIM").map(std::path::PathBuf::from);
     let crash_after_apply =
@@ -768,6 +848,7 @@ pub(crate) fn run(handle: &HostHandle, config: &Config, flag: &Flag) {
                 .chain(&taken),
             crash_after_apply.as_deref(),
         );
+        settle_stops(handle);
         emit_obligation_events(handle, flag);
         deliver_obligation_events(handle, flag);
         let returns = call(handle, |core, _| core.outbound_returns(LOCAL)).unwrap_or_default();
@@ -776,7 +857,7 @@ pub(crate) fn run(handle: &HostHandle, config: &Config, flag: &Flag) {
             if forwarded.contains(&dedup) {
                 continue;
             }
-            let payload = json!({ "consultation": r.consultation, "text": r.text, "dedup": dedup });
+            let payload = json!({ "consultation": r.consultation, "text": r.text, "answer": r.answer, "dedup": dedup });
             match flag.try_admit(
                 r.conversation.as_str(),
                 EntryPoint::SessionRequest,
@@ -899,8 +980,17 @@ pub(crate) fn handover(handle: &HostHandle, op: &str, body: &Value) -> (u16, Str
 mod declaration_cases;
 
 #[cfg(test)]
+#[path = "../../daimon-core/tests/common/early_stop_cases.rs"]
+mod early_stop_cases;
+
+#[cfg(test)]
+#[path = "../../daimon-core/tests/common/mod.rs"]
+mod sim;
+
+#[cfg(test)]
 mod tests {
     use super::declaration_cases::{CASES, NAMES, REQUESTS};
+    use super::*;
 
     /// The emitter classifies every shared case as the core and the ledger
     /// do (cross-check item 8), with the instruction and original as names
@@ -920,6 +1010,39 @@ mod tests {
             if let Some((_, body)) = got {
                 assert_eq!(body, case.visible.trim(), "{}", case.name);
             }
+        }
+    }
+
+    /// #1637: each case goes from the core's outcome to the shared ledger;
+    /// the status never changes the authored answer's disposition, and the
+    /// raw parts stay as evidence.
+    #[test]
+    fn an_early_stop_keeps_the_authored_disposition_through_the_ledger() {
+        for (authored, kind, text) in early_stop_cases::CASES {
+            let mut s = sim::Sim::new();
+            let sid = s.conversation("100:8", "h");
+            s.session_request("100:8", "what do you know?");
+            let (turn, _) = s.start(&sid);
+            s.stop_early(&sid, &turn, *authored, early_stop_cases::STOP);
+            let Ok(store) = FlagStore::memory() else {
+                panic!("no flag store");
+            };
+            let flag = Flag {
+                store: Mutex::new(store),
+                me: Engine::New,
+                counter: AtomicU64::new(0),
+            };
+            emit_answers(&s.obs(), &flag);
+            emit_answers(&s.obs(), &flag);
+            let Some(Ok(events)) = flag.with(|s| s.pending_events(Engine::Old)) else {
+                panic!("the ledger cannot be read");
+            };
+            assert_eq!(events.len(), usize::from(kind.is_some()), "{authored:?}");
+            let Some(e) = events.first() else { continue };
+            assert_eq!(Some(e.kind.as_str()), *kind, "{authored:?}");
+            assert_eq!(e.body["text"].as_str(), *text);
+            assert_eq!(e.body["stopped_early"]["reason"], early_stop_cases::STOP.0);
+            assert_eq!(e.body["parts"][0]["text"].as_str(), *authored);
         }
     }
 }

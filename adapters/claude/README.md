@@ -380,7 +380,11 @@ existing subprocess credential protections and restricted catalog.
 
 Startup remains bounded. After the Gateway records submission,
 private full-access turns without an explicit test budget can run until Claude
-returns or the input is interrupted. Use `hostTools` to select a subset explicitly. Set
+returns or the input is interrupted. Gateway's 130-second bound
+covers preparation only: once committed, no Claude turn (a delegated session
+request included) is cut by it; the console worker closes its turn at its own
+turn deadline with an exact outcome, and the SDK worker keeps its own bound for
+limited turns. Use `hostTools` to select a subset explicitly. Set
 `hostToolDirectory` to the owner-managed directory of shared command wrappers
 to expose commands such as the existing `dmk` writer to authenticated Bash
 turns. It extends the worker's explicit system path and starts a fresh native
@@ -408,7 +412,8 @@ Code's subprocess credential-environment scrub.
 Every console also carries the human-waiting guard
 (`human-waiting-hook.py`): while a paired human original waits, blocking tools
 are refused after 20 seconds, every main-conversation tool after 60 seconds,
-and a native goal continuation ends at its next Stop. A session can pause,
+and a native goal continuation ends at its next Stop. A turn a paired human
+opened says what it understood before its first tool. A session can pause,
 resume, clear or set its own goal through `session_goal` also without a Gateway
 turn. See [Human waiting](../../docs/human-waiting.md).
 

@@ -370,7 +370,8 @@ fn f12_bounded_retention() {
             s.core
                 .resolve(t, &o.id, daimon_core::model::ResolveAction::Dismissed)
                 .unwrap();
-            s.drain();
+            s.exit(&sid);
+            s.boot(&sid);
         } else {
             s.complete(&sid, &turn, "ok");
         }
@@ -410,6 +411,7 @@ impl SeqAttachment for Sim {
                     },
                     audience: Audience::Everyone,
                     dedup: Some(format!("f{i}")),
+                    envelope: None,
                 },
             )
             .unwrap();
@@ -522,6 +524,7 @@ fn f14_answer_from_the_originals() {
                     }),
                 },
             ],
+            files: Vec::new(),
         },
     );
     let (t2, inputs) = s.start(&sid);
@@ -548,6 +551,7 @@ fn f14_answer_from_the_originals() {
                     }),
                 },
             ],
+            files: Vec::new(),
         },
     );
     let o = s.obs();

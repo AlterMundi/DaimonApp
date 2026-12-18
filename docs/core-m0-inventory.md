@@ -223,7 +223,7 @@ the count went from 39 to 41.
 | G21 workflows | the integrating conversations of ITACA, Oliva, Eko, Emma and C-137; 92 still "active" (OL 40, EK 49, EM 2, C1 1) | Consultations for new work; per affected conversation, the pending obligation, the return recipient and what was delivered are carried, or closure is shown, before it moves |
 | G24 questions | ITACA, none in 30 d (no open obligation); `tests/questions_io.py` | none; historical questions and answers are carried as history |
 | G28, G29 team board, merge | nobody (0 rows) | — |
-| G30 repetition guard | nobody (it never tripped) | the adapter's brake (review B4) |
+| G30 repetition guard | nobody (it never tripped) | the core's loop brake (#1636) |
 
 ## 3. In-flight state M1's bundle must carry
 

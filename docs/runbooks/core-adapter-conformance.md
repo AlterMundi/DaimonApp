@@ -28,8 +28,8 @@ declares them; the others are reported as skipped:
 | `two_phase_submit` | — | prepare, prepared, commit; receipts |
 | `worker_dies_before_commit_not_sent` | — | proven not sent, answered once |
 | `exactly_one_terminal_outcome` | — | one `outcome` per turn; parts |
-| `uncertain_on_missing_outcome` | — | `uncertain` fences, resolve action, never replayed |
-| `uncertain_after_worker_dies_exposed` | — | same, after a crash |
+| `uncertain_on_missing_outcome` | — | `uncertain`, told, never replayed; the next message is served by a new worker; a human may send it again |
+| `uncertain_after_worker_dies_exposed` | — | `uncertain`, never replayed, the next message served, after a crash |
 | `quota_refused_before_work_no_provider_change` | — | F3, J12 |
 | `quota_after_work_goes_to_reconciliation` | — | review I2 |
 | `retained_unsent_retried_never_uncertain` | — | F10 |
@@ -43,7 +43,8 @@ declares them; the others are reported as skipped:
 | `controller_outside_turn` | `controller_tools` | F6; arbiter scope |
 | `stale_capability_after_select_harness` | `controller_tools` | A.3 Controller |
 | `goal_continues_while_progressing` | native goal | M3-1: distinct answers continue (5 continuations); only the session's explicit decision completes the goal |
-| `goal_brakes_on_repetition_and_stays_open` | native goal | M3-1: two equal continuation answers brake the revision; the goal stays active with the brake and its reason recorded |
+| `goal_pauses_on_empty_continuations` | native goal | #1636: continuations that say nothing and run no tool are idle: paused after five |
+| `goal_pauses_on_repetition_and_stays_open` | native goal | M3-1, #1636: the same answer each time with no tool run is paused after five; the goal stays active with the reason recorded, and a human message lifts it |
 | `hold_suppresses_continuation` | native goal | A.3 Hold |
 | `stale_or_paused_goal_never_continues` | native goal | B4 |
 | `pending_human_original_goes_first` | native goal | B4 |
@@ -96,9 +97,12 @@ Each production adapter runs the suite with its native fixture harness
 | Route | Adapter | Profile | Fixture face |
 |---|---|---|---|
 | `claude-sdk` | `daimon-claude-adapter` | `sdk` | `claude-sdk` |
-| `claude-console` | `daimon-claude-adapter` | `console` | `claude-console` (needs tmux) |
 | `codex` | `daimon-codex-adapter` | `app-server` | `codex` |
-| `acp-qwen`, `acp-goose`, `acp-antigravity`, `acp-muse`, `acp-minimax` | `daimon-acp-adapter` | the agent's name | `acp` |
+| `acp-goose`, `acp-antigravity`, `acp-muse` | `daimon-acp-adapter` | the agent's name | `acp`; `agy` for Antigravity, `muse` for Muse (`muse serve`) |
+
+The profile `console` (Claude Code in tmux) was removed: the Agent SDK is the one way for
+Claude (#1628) and no conversation of the new core used it. It
+is last in commit `1ad13562` (#1722).
 
 ```
 python3 -B tests/core_routes/conformance.py target/debug --json conformance-routes.json
@@ -132,7 +136,11 @@ K1 (a second worker waits on the session lock before it takes the bridge socket,
 so the owner keeps its hooks), K2 (a journal that cannot be written before the
 prompt or a granted continuation is sent refuses the turn before work, zero
 exposures) and K3 (a Codex goal change not yet confirmed by Codex, answered late
-or refused once, is not reported as synced and grants no continuation).
+or refused once, is not reported as synced and grants no continuation). K9 is
+the case of the owner's MCP servers ([core-rewrite-entry](../core-rewrite-entry.md))
+on Codex and of every other profile's refusal; K10 and K11 check the refused
+start and the entry's health; K12 that Codex starts none of its own servers
+with a list; K13 that a topic gets its own Home grant only.
 
 `tests/core_routes/soak.py TARGET --negative-control` disarms every fault and
 passes only when the evaluator reports none of them as contained;

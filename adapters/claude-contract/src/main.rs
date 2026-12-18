@@ -1,34 +1,43 @@
 //! # Claude adapter of the Daimon core contract (core-spec A.3, M3)
 //!
-//! One adapter, two modes, chosen by profile:
+//! One adapter, two profiles:
 //!
 //! - `sdk`: Claude Code in stream-JSON mode. Steers are written into the
 //!   running turn and acknowledged by their replay; interrupt is the
 //!   control request; the Stop hook is a control callback.
-//! - `console`: the interactive console in its own tmux server. Input is
-//!   pasted, the transcript is followed, and command hooks reach the
-//!   adapter through the bridge socket. Someone typing into the console is
-//!   reported as an attributed original (`external_writer`).
+//! - `agent-sdk`: the same mode through the official Agent SDK (#1628), in
+//!   standard mode (no Code Mode). The native program is Node running
+//!   `agent-sdk-bridge.mjs`, which takes the same stream-JSON lines and
+//!   arguments and drives the SDK's `query()`; the options `agent-sdk` (the
+//!   SDK's module) and `claude` (the Claude Code executable) are required.
 //!
-//! In both modes the Stop hook asks the core before every native
+//! With the owner's account pool (`pool.rs`, #1628) both take the
+//! session's Claude seat before each turn, and run a turn that its seat
+//! refused for quota before any work on another one.
+//!
+//! The Stop hook asks the core before every native
 //! continuation of a goal (J5/J7): the turn's outcome is written first, then
 //! the adapter sends `continuation_request` and holds the hook until the
 //! core decides.
 
 #![forbid(unsafe_code)]
 
-mod console;
+mod pool;
 mod sdk;
 mod transcript;
 
 use std::fmt::Write as _;
+use std::path::PathBuf;
 
-use daimon_adapter_kit::{Backend, Kit, OpenReq};
+use daimon_adapter_kit::{Backend, Kit, Offer, OpenReq, Picture, Server, Transport};
 use daimon_core::contract::{Capabilities, InterruptSupport, NativeGoal};
+use daimon_core::ids::{AttemptId, ConversationId};
+use daimon_core::model::RefusalReason;
+use serde_json::json;
 
 /// Capabilities per profile.
 pub fn capabilities(profile: &str) -> Option<Capabilities> {
-    let sdk = Capabilities {
+    matches!(profile, "sdk" | "agent-sdk").then(|| Capabilities {
         resume: true,
         steer: true,
         interrupt: Some(InterruptSupport::Native),
@@ -40,20 +49,13 @@ pub fn capabilities(profile: &str) -> Option<Capabilities> {
         acceptance_receipt: true,
         work_receipt: true,
         controller_tools: true,
+        attachments: vec!["image/*".into(), "audio/*".into()],
         ..Capabilities::default()
-    };
-    match profile {
-        "sdk" => Some(sdk),
-        "console" => Some(Capabilities {
-            external_writer: true,
-            ..sdk
-        }),
-        _ => None,
-    }
+    })
 }
 
-/// A new native session id (a random UUID, as Claude Code expects).
-pub fn new_session_id() -> String {
+/// A new native session or message id (a random UUID, as Claude Code expects).
+pub fn new_id() -> String {
     let mut b = [0u8; 16];
     if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
         let _ = std::io::Read::read_exact(&mut f, &mut b);
@@ -74,31 +76,62 @@ pub fn new_session_id() -> String {
     )
 }
 
-/// Writes the MCP configuration with the controller helper.
-pub fn mcp_config(kit: &Kit, req: &OpenReq, native: &str) -> Result<String, String> {
-    let path = kit.args.state_dir.join(format!(
+fn mcp_path(kit: &Kit, native: &str) -> PathBuf {
+    kit.args.state_dir.join(format!(
         "mcp-{}.json",
         daimon_adapter_kit::journal::safe(native)
-    ));
-    let body = serde_json::json!({ "mcpServers": { "daimon": {
-        "type": "stdio", "command": req.mcp[0], "args": &req.mcp[1..], "env": {} } } });
-    std::fs::write(&path, body.to_string()).map_err(|e| e.to_string())?;
-    Ok(path.display().to_string())
+    ))
 }
 
-/// The arguments shared by both modes.
-pub fn common_args(
+/// Writes the MCP configuration of a start: the controller and the owner's
+/// servers. It holds paths and no secret.
+pub fn mcp_config(
     kit: &Kit,
-    req: &OpenReq,
+    controller: &[String],
+    conversation: &ConversationId,
     native: &str,
-    resume: bool,
-) -> Result<Vec<String>, String> {
+) -> Result<Offer, String> {
+    let offer = kit.mcp_servers("claude", controller, conversation);
+    let servers: serde_json::Map<_, _> = offer
+        .servers
+        .iter()
+        .map(|s| {
+            let config = match &s.transport {
+                Transport::Stdio { command, args } => {
+                    json!({ "type": "stdio", "command": command, "args": args, "env": {} })
+                }
+                Transport::Http { url } => json!({ "type": "http", "url": url }),
+            };
+            (s.name.clone(), config)
+        })
+        .collect();
+    let body = json!({ "mcpServers": servers });
+    std::fs::write(mcp_path(kit, native), body.to_string()).map_err(|e| e.to_string())?;
+    Ok(offer)
+}
+
+/// The permission rules for the owner's servers: the selection is the approval
+/// a permission mode other than the default would ask for. One names a whole
+/// server, which has no other tools than the listed ones: the helper it starts
+/// through refuses the rest. The controller's own are not the owner's to approve.
+pub fn approved(servers: &[Server]) -> Vec<String> {
+    servers.iter().map(|s| format!("mcp__{}", s.name)).collect()
+}
+
+/// Claude Code's tools that publish on claude.ai: a daimon publishes from its
+/// own home, as in the old engine (#1616).
+const PUBLICATION_TOOLS: &str = "Artifact,ArtifactData,ArtifactComments,ArtifactCheck";
+
+/// The arguments for a new session.
+pub fn common_args(kit: &Kit, req: &OpenReq, native: &str) -> Vec<String> {
     let mut a = vec![
-        if resume { "--resume" } else { "--session-id" }.to_string(),
+        "--session-id".to_string(),
         native.to_string(),
         "--strict-mcp-config".into(),
         "--mcp-config".into(),
-        mcp_config(kit, req, native)?,
+        mcp_path(kit, native).display().to_string(),
+        "--disallowedTools".into(),
+        PUBLICATION_TOOLS.into(),
         "--permission-mode".into(),
         kit.args
             .option("permission-mode")
@@ -113,37 +146,17 @@ pub fn common_args(
         a.push("--model".into());
         a.push(m.into());
     }
-    Ok(a)
-}
-
-enum Mode {
-    Sdk(sdk::Sdk),
-    Console(console::Console),
-}
-
-/// The mode, and where the transcript was counted up to (a2).
-struct Claude(Option<Mode>, transcript::Cursor);
-
-impl Claude {
-    fn mode(&mut self, kit: &Kit) -> &mut Mode {
-        self.0.get_or_insert_with(|| {
-            if kit.args.profile == "console" {
-                Mode::Console(console::Console::default())
-            } else {
-                Mode::Sdk(sdk::Sdk::default())
-            }
-        })
+    // The session's reasoning effort (low, medium, high, xhigh, max), given
+    // by the entry's configuration like the model.
+    if let Some(e) = kit.args.option("effort") {
+        a.push("--effort".into());
+        a.push(e.into());
     }
+    a
 }
 
-macro_rules! each {
-    ($self:ident, $kit:ident, $m:ident => $e:expr) => {
-        match $self.mode($kit) {
-            Mode::Sdk($m) => $e,
-            Mode::Console($m) => $e,
-        }
-    };
-}
+#[derive(Default)]
+struct Claude(sdk::Sdk);
 
 impl Backend for Claude {
     fn harness(&self) -> &'static str {
@@ -152,137 +165,96 @@ impl Backend for Claude {
     fn capabilities(&self, profile: &str) -> Option<Capabilities> {
         capabilities(profile)
     }
+    /// `--strict-mcp-config` keeps out every server of Claude's own.
+    fn takes_mcp_servers(&self, _profile: &str) -> bool {
+        true
+    }
+    fn takes_plugins(&self, _profile: &str) -> bool {
+        true
+    }
     fn new_native_id(&mut self) -> Option<String> {
-        Some(new_session_id())
+        Some(new_id())
     }
     fn open(&mut self, kit: &mut Kit, req: &OpenReq) -> Result<String, String> {
-        each!(self, kit, m => m.open(kit, req))
-    }
-    fn busy(&mut self, kit: &mut Kit) -> bool {
-        match self.mode(kit) {
-            Mode::Console(m) => m.busy(kit),
-            Mode::Sdk(_) => false,
-        }
+        self.0.open(kit, req)
     }
     fn revive(&mut self, kit: &mut Kit) -> Result<(), String> {
-        each!(self, kit, m => m.revive(kit))
+        self.0.revive(kit)
     }
-    fn yield_writer(&mut self, kit: &mut Kit, handover: Option<&str>) -> Option<String> {
-        match self.mode(kit) {
-            Mode::Console(m) => m.yield_writer(handover),
-            Mode::Sdk(_) => None,
-        }
+    fn elsewhere(&mut self, kit: &mut Kit) -> Result<bool, String> {
+        self.0.elsewhere(kit)
+    }
+    fn refusal(&self) -> (RefusalReason, Option<u64>) {
+        self.0.refusal.unwrap_or((RefusalReason::Unavailable, None))
+    }
+    fn opens_files(&self) -> bool {
+        true
+    }
+    fn show(&mut self, text: &str, pictures: Vec<Picture>, steer: bool) -> Result<(), String> {
+        self.0.show(text, &pictures, steer)
     }
     fn submit(&mut self, kit: &mut Kit, text: &str) -> Result<(), String> {
-        each!(self, kit, m => m.submit(kit, text))
+        self.0.submit(kit, text)
     }
-    fn steer(&mut self, kit: &mut Kit, text: &str) -> Result<(), String> {
-        each!(self, kit, m => m.submit(kit, text))
+    fn steer(&mut self, _kit: &mut Kit, attempt: &AttemptId, text: &str) -> Result<(), String> {
+        self.0.steer(attempt, text)
+    }
+    fn result_follows_stop(&self) -> bool {
+        true
     }
     fn interrupt(&mut self, kit: &mut Kit) {
-        each!(self, kit, m => m.interrupt(kit));
+        self.0.interrupt(kit);
     }
     fn translate(
         &mut self,
-        kit: &mut Kit,
+        _kit: &mut Kit,
         generation: u64,
         value: serde_json::Value,
     ) -> Vec<daimon_adapter_kit::Native> {
-        match self.mode(kit) {
-            Mode::Sdk(m) => m.translate(kit, generation, &value),
-            Mode::Console(_) => Vec::new(),
-        }
+        self.0.translate(generation, &value)
     }
-    fn exited(&mut self, kit: &mut Kit, generation: u64) -> Vec<daimon_adapter_kit::Native> {
-        match self.mode(kit) {
-            Mode::Sdk(m) => m.exited(generation),
-            Mode::Console(_) => Vec::new(),
-        }
+    fn exited(&mut self, _kit: &mut Kit, generation: u64) -> Vec<daimon_adapter_kit::Native> {
+        self.0.exited(generation)
     }
-    fn hook(
-        &mut self,
-        kit: &mut Kit,
-        event: &str,
-        input: &serde_json::Value,
-        reply: std::sync::mpsc::Sender<serde_json::Value>,
-    ) -> Vec<daimon_adapter_kit::Native> {
-        match self.mode(kit) {
-            Mode::Console(m) => m.hook(event, input, reply),
-            Mode::Sdk(_) => {
-                let _ = reply.send(serde_json::json!({}));
-                Vec::new()
-            }
-        }
+    fn continues_here(&mut self, kit: &mut Kit) -> bool {
+        self.0.continues_here(kit)
     }
-    fn answer_stop(&mut self, kit: &mut Kit, token: &str, prompt: Option<&str>) {
-        each!(self, kit, m => m.answer_stop(token, prompt));
+    fn answer_stop(&mut self, _kit: &mut Kit, token: &str, prompt: Option<&str>) {
+        self.0.answer_stop(token, prompt);
+    }
+    fn answer_tool(&mut self, _kit: &mut Kit, token: &str, refuse: Option<&str>) {
+        self.0.answer_tool(token, refuse);
     }
     fn relocate(&mut self, kit: &mut Kit, workspace: &str) -> Result<(), String> {
-        each!(self, kit, m => m.relocate(kit, workspace))
+        self.0.relocate(kit, workspace)
     }
-    fn history(
-        &mut self,
-        _kit: &mut Kit,
-        journal: &daimon_adapter_kit::Journal,
-    ) -> Vec<(u64, String)> {
-        transcript::history(journal)
-    }
-    fn anchor(&mut self, _kit: &mut Kit) -> Option<u64> {
-        let path = self.transcript();
-        self.1.lines(path.as_deref())
-    }
-    fn anchor_id(&mut self, _kit: &mut Kit) -> Option<String> {
-        self.1.boundary()
-    }
-    fn anchors_by_reference(&self) -> bool {
-        true
-    }
-    fn history_with_anchors(
-        &mut self,
-        _kit: &mut Kit,
-        journal: &daimon_adapter_kit::Journal,
-        refs: &[String],
-    ) -> (Vec<(u64, String)>, Vec<Option<u64>>) {
-        transcript::history_with_anchors(journal, refs)
-    }
-    fn client_gone(&mut self, kit: &mut Kit) -> bool {
-        match self.mode(kit) {
-            Mode::Sdk(m) => m.client_gone(),
-            // The console outlives the worker and reports to the next one.
-            Mode::Console(_) => false,
-        }
-    }
-    fn shutdown(&mut self, kit: &mut Kit) {
-        if let Mode::Sdk(m) = self.mode(kit) {
-            m.shutdown();
-        }
+    fn shutdown(&mut self, _kit: &mut Kit) {
+        self.0.shutdown();
     }
     fn kill(&mut self, kit: &mut Kit) {
-        each!(self, kit, m => m.kill(kit));
-    }
-    fn transcript(&self) -> Option<String> {
-        match &self.0 {
-            Some(Mode::Sdk(m)) => m.transcript.clone(),
-            Some(Mode::Console(m)) => m.transcript.clone(),
-            None => None,
-        }
-    }
-    fn tick(&mut self, kit: &mut Kit) -> Vec<daimon_adapter_kit::Native> {
-        match self.mode(kit) {
-            Mode::Console(m) => m.tick(kit),
-            Mode::Sdk(_) => Vec::new(),
-        }
-    }
-    fn reset(&mut self, kit: &mut Kit) {
-        if let Mode::Console(m) = self.mode(kit) {
-            m.reset(kit);
-        }
+        self.0.kill(kit);
     }
 }
 
 fn main() {
-    std::process::exit(daimon_adapter_kit::main_with(Claude(
-        None,
-        transcript::Cursor::default(),
-    )));
+    std::process::exit(daimon_adapter_kit::main_with(Claude::default()));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_listed_servers_are_approved() {
+        let server = |name: &str, tools: &[&str]| Server {
+            name: name.into(),
+            transport: Transport::Http { url: String::new() },
+            tools: tools.iter().map(ToString::to_string).collect(),
+        };
+        let servers = [
+            server("docs", &[]),
+            server("drive", &["drive_search", "x,Bash(*)"]),
+        ];
+        assert_eq!(approved(&servers), ["mcp__docs", "mcp__drive"]);
+    }
 }

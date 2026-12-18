@@ -44,6 +44,32 @@ fn retry_after_refusal_doubles_up_to_the_maximum() {
     assert_eq!(s.outcome_of(&id), "settled");
 }
 
+/// The person hears once, with the time as people read it (#1628), that the
+/// message waits for quota.
+#[test]
+fn the_notice_of_a_refusal_names_the_reset_for_a_person() {
+    for (reset, text) in [
+        (4_102_455_599_000, "23:59 on 2099-12-31 (UTC-3)"),
+        (4_107_555_600_000, "00:40 on 2100-03-01 (UTC-3)"),
+    ] {
+        let mut s = Sim::new();
+        let sid = s.conversation("c1", "alpha");
+        s.say("c1", "work");
+        let (turn, _) = s.take_prepare(&sid).expect("offered");
+        s.outcome(
+            &sid,
+            &turn,
+            TurnResult::RefusedBeforeWork {
+                reason: RefusalReason::Quota,
+                reset: Some(Timestamp(reset)),
+            },
+        );
+        let seen = format!("{:?}", s.obs());
+        let want = format!("Your message is kept and is sent again at {text}.");
+        assert_eq!(seen.matches(&want).count(), 1, "{seen}");
+    }
+}
+
 /// A reset time given by the harness is used as it is.
 #[test]
 fn a_refusal_with_a_reset_time_waits_for_it() {

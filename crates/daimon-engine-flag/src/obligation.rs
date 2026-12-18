@@ -82,10 +82,13 @@ pub enum EffectAdmission {
     /// `suppressed:<reason>` receipt); the event stays as the executor's
     /// evidence and nothing is executed.
     Withdrawn,
+    /// A stop of the requester is still settling (an open withdrawal intent
+    /// covers the obligation): nothing is decided, the event stays pending.
+    Settling,
 }
 
 fn log_step(
-    tx: &rusqlite::Transaction<'_>,
+    tx: &rusqlite::Connection,
     obligation: &str,
     event: Option<&str>,
     step: &str,
@@ -96,6 +99,20 @@ fn log_step(
         params![obligation, event, step, i(now)],
     )?;
     Ok(())
+}
+
+fn content_in(conn: &rusqlite::Connection, obligation: &str) -> Result<Option<Value>, FlagError> {
+    let content: Option<Option<String>> = conn
+        .query_row(
+            "SELECT content FROM obligations WHERE id = ?1",
+            params![obligation],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(content
+        .flatten()
+        .map(|c| serde_json::from_str(&c))
+        .transpose()?)
 }
 
 type Undelivered = Result<(String, String, String, bool), String>;
@@ -129,7 +146,68 @@ fn undelivered(
     Ok(Ok((obligation, kind, state, admitted)))
 }
 
+/// What a request asks, beyond the ids its obligation names: the text, the
+/// human original it stands on and whether the topics show it. Never the
+/// titles, which change.
+#[must_use]
+pub fn request_content(text: &str, parent: &Value, visible: bool) -> Value {
+    serde_json::json!({"text": text, "parent": parent, "report_to_topic": visible})
+}
+
 impl FlagStore {
+    /// Records what a registered request asks ([`request_content`]), once,
+    /// before it is sent: the executor runs this content and no other.
+    /// Another content for the same obligation is a visible conflict.
+    pub fn bind_request(&mut self, obligation: &str, content: &Value) -> Result<(), FlagError> {
+        let tx = self.tx()?;
+        tx.execute(
+            "UPDATE obligations SET content = ?2 WHERE id = ?1 AND content IS NULL",
+            params![obligation, content.to_string()],
+        )?;
+        if content_in(&tx, obligation)?.as_ref() != Some(content) {
+            return Err(FlagError::ObligationConflict(obligation.into()));
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// The content [`FlagStore::bind_request`] recorded, if any.
+    pub fn bound_request(&self, obligation: &str) -> Result<Option<Value>, FlagError> {
+        content_in(&self.conn, obligation)
+    }
+
+    /// Whether a stop of the requester that covers the obligation is still
+    /// settling: nothing of it is decided meanwhile.
+    pub fn settling(&self, obligation: &str) -> Result<bool, FlagError> {
+        crate::intent::closes(&self.conn, obligation)
+    }
+
+    /// The events of one obligation that its requester was given: admitted
+    /// before any withdrawal ([`FlagStore::admit_effect`]) and not
+    /// suppressed. One nobody decided yet is not among them.
+    pub fn admitted_events(
+        &self,
+        requester: &ConversationKey,
+        obligation: &str,
+    ) -> Result<Vec<ObligationEvent>, FlagError> {
+        let admitted: Vec<String> = self
+            .effect_order(obligation)?
+            .into_iter()
+            .filter(|(step, _)| step == "admitted")
+            .filter_map(|(_, event)| event)
+            .collect();
+        let mut events = self.obligation_events(requester)?;
+        events.retain(|e| {
+            e.obligation.id == obligation
+                && &e.obligation.requester == requester
+                && match &e.receipt {
+                    Some(receipt) => !receipt.starts_with("suppressed:"),
+                    None => admitted.contains(&e.event_id),
+                }
+        });
+        Ok(events)
+    }
+
     /// Records an obligation (idempotent). The same id with another
     /// requester, executor or instruction is a visible conflict.
     pub fn register_obligation(&mut self, o: &Obligation, now: u64) -> Result<(), FlagError> {
@@ -205,7 +283,11 @@ impl FlagStore {
         let mut out = Vec::new();
         for e in all {
             let r = &e.obligation.requester;
-            if owner_in(&self.conn, r)?.engine == engine && handover_of(&self.conn, r)?.is_none() {
+            // An open withdrawal intent keeps its events waiting (crosscheck 6).
+            if owner_in(&self.conn, r)?.engine == engine
+                && handover_of(&self.conn, r)?.is_none()
+                && !crate::intent::closes(&self.conn, &e.obligation.id)?
+            {
                 out.push(e);
             }
         }
@@ -229,7 +311,12 @@ impl FlagStore {
             Ok(event) => event,
             Err(receipt) => return Ok(EffectAdmission::Delivered(receipt)),
         };
-        let admission = if admitted {
+        // A stop still settling decides nothing, also for an event admitted
+        // earlier (review round 3): then the durable order of admission and
+        // withdrawal.
+        let admission = if crate::intent::closes(&tx, &obligation)? {
+            EffectAdmission::Settling
+        } else if admitted {
             EffectAdmission::Admitted
         } else if state == "withdrawn" {
             EffectAdmission::Withdrawn
@@ -309,17 +396,7 @@ impl FlagStore {
         now: u64,
     ) -> Result<Vec<String>, FlagError> {
         let tx = self.tx()?;
-        let ids = {
-            let mut q = tx.prepare(
-                "UPDATE obligations SET state = 'withdrawn', withdrawn_at = ?3
-                 WHERE requester = ?1 AND state = 'open' AND (?2 IS NULL OR id = ?2) RETURNING id",
-            )?;
-            let rows = q.query_map(params![requester.as_str(), only, i(now)], |r| r.get(0))?;
-            rows.collect::<Result<Vec<String>, _>>()?
-        };
-        for id in &ids {
-            log_step(&tx, id, None, "withdrawn", now)?;
-        }
+        let ids = withdraw_in(&tx, requester.as_str(), only, now)?;
         tx.commit()?;
         Ok(ids)
     }
@@ -375,4 +452,28 @@ impl FlagStore {
             .map(|s| serde_json::from_str(s).map_err(FlagError::from))
             .collect()
     }
+}
+
+/// Withdraws the requester's open obligations (all, or one); an intent for
+/// exactly one of them is resolved with it (crosscheck 6).
+pub(crate) fn withdraw_in(
+    tx: &rusqlite::Connection,
+    requester: &str,
+    only: Option<&str>,
+    now: u64,
+) -> Result<Vec<String>, FlagError> {
+    let mut q = tx.prepare(
+        "UPDATE obligations SET state = 'withdrawn', withdrawn_at = ?3
+         WHERE requester = ?1 AND state = 'open' AND (?2 IS NULL OR id = ?2) RETURNING id",
+    )?;
+    let rows = q.query_map(params![requester, only, i(now)], |r| r.get(0))?;
+    let ids = rows.collect::<Result<Vec<String>, _>>()?;
+    for id in &ids {
+        log_step(tx, id, None, "withdrawn", now)?;
+        tx.execute(
+            "UPDATE withdrawal_intents SET resolved_at = ?2 WHERE obligation = ?1 AND resolved_at IS NULL",
+            params![id, i(now)],
+        )?;
+    }
+    Ok(ids)
 }

@@ -3,7 +3,7 @@
 the production adapters driven directly over the contract:
 
 K1  A second worker opening a native session that a live worker owns waits
-    for it before it takes the bridge socket: the console's hooks keep
+    for it before it takes the bridge socket: the harness's hooks keep
     reaching the owner, and the second worker opens once the owner leaves.
 K2  A journal that cannot be written before the prompt is sent leaves zero
     exposures: the turn is refused before work and the harness never saw it.
@@ -11,31 +11,241 @@ K2  A journal that cannot be written before the prompt is sent leaves zero
 K3  A native goal state Codex has not confirmed (answer delayed, or refused
     once) is never reported as synced and grants no continuation until Codex
     confirms it (review M3 r2, point 4).
+K4  A long ACP answer arrives whole with no status; one the agent stopped early
+    (max_tokens, max_turn_requests, refusal), with text or with none, keeps
+    its authored parts as they are and tells the core why beside them (#1637).
+K5  A steer that reaches Codex after its turn ended is declined and the turn
+    still reports its outcome; so does one sent after that end, before the
+    first is answered (J4 codex -> claude lost the outcome this way).
+K6  Codex took one of two identical corrections (it answers and echoes that
+    one, in either order) and refused the other: one is incorporated, the
+    other declined. After a restart, a correction identical to the turn's own
+    prompt that had no answer is not confirmed.
+K7  Codex accepts a steer after it reported the turn's end: that end is the
+    turn's outcome, once, whatever the order of the answers and of the idle
+    status, and the goal is asked about after it.
+K8  Codex's answer to an earlier turn/start, late, does not touch the next turn.
+K9  One owner's list of MCP servers (#1630) reaches Codex: a listed server is
+    started by the harness with its secret and only its allowed tools, which
+    run without an approval; one that fails custody, lacks its secret or its
+    program, or is for another harness is not there, the reason is reported by
+    name, the turn runs, and the secret is in no file, output or command line.
+    A server gets none of the harness's environment, one that repeats its secret
+    in its errors and diagnostics does not expose it, and a reference to a pipe
+    nobody writes to holds no turn. Every profile but Codex's, Antigravity's
+    (K31), Muse's (K41) and Claude's (K72) refuses to start with a list, even an empty one, the entry's check
+    included.
+K10 A malformed list, or one that takes the controller's name, refuses the
+    start of the adapter and of the production entry, with the reason and
+    without any value of the list.
+K11 The production entry reports the servers left out in its health.
+K12 With an owner's list, even an empty one, Codex starts no MCP server of its
+    profile, its project or its plugins: at start, resume and workspace change.
+    Without a list they start as before.
+K13 A topic gets its own Home grant and never another topic's.
+K14 While one silent tool runs, each adapter keeps telling the core that the
+    turn is at work; a turn silent without a tool is not vouched for (#1680).
+K15 An interrupted turn's outcome carries what it had written. What its
+    background work writes later reaches the core under one id with the turn
+    that started it, also when the core was away at that moment (#1680).
+K16 Claude streams a message's end before the message itself, after a
+    subagent's own message and end: the answer and the background report are
+    each published once, the report with the turn that started it (#1680).
+K17 A person's message has no words and the agent can only be steered: the
+    words are asked for once, and while one long tool runs the core is told
+    after the wait, once; for a module's message neither happens (#1687).
+K18 A Codex that runs no hook of ours is steered instead: it speaks, works
+    on, and nothing is refused (#1687).
+K20 A thread still held by the app-server of a worker that died is waited for
+    (Codex: "already has an active writer"); any other refusal fails the open.
+K21 The worker whose core died keeps its turn. A frozen one is ended, with its
+    harness, before the next worker opens, and the turn it ran never ends
+    later; one that still has a core is never ended, whatever the next asks.
+K22 A harness that outlives its killed worker is ended before the next worker
+    opens; so is a turn that the new core does not know.
+K23 Codex's requests to approve a command or a file change are declined.
+K24 While no core hears it, nobody can read the first words: a turn that its
+    worker keeps is refused no tool for them, none waits, and it is not steered.
+K25 A turn's outcome that the journal cannot take stays with its worker, also
+    when its core is gone: the answer is recovered once the disk writes again.
+    Where it never does, a Stop (or a core that waits for no turn) still ends
+    that worker, which says what is lost.
+K26 Antigravity gets the standing identity at system rank at every start, resume
+    and workspace change, never in a prompt; one that cannot take it there is
+    not opened (#1629).
+K27 The model and the effort chosen for Antigravity are selected at start,
+    resume and restart; a choice it does not apply opens nothing (#1629).
+K28 What comes while a prompt is open is its answer, unless another asker has
+    work left in the session: a daemon, or what a turn that did not end in order
+    left running. Then it is kept. All of that ends with the agent's process.
+    What Antigravity does with no prompt open is published once, with the one
+    turn that can have started it, or with none. A prompt committed meanwhile
+    waits for its end, also when the core died meanwhile, and an interrupt takes
+    that prompt back; text cut by the end of the adapter is kept. Goose is as
+    before (#1629).
+K29 Antigravity's quota refusal is told with its reset, from the refusal or from
+    `agy usage`; after any activity, or with another error, nothing is sent
+    again by itself (#1629).
+K85 With the owner's accounts Antigravity runs a turn on the first one with quota.
+    One that refuses it before any activity hands it, with its images, to the
+    next in the same session; after activity nothing runs again and the next
+    turn changes. With none left it is refused with the earliest reset. Work in
+    the background is not cut. An account that could go on with bought credits or
+    an API key never runs, also when that changes while it is being taken.
+    What is known of an account is of one model. Only the agent's HOME changes
+    (#1691).
+K30 The images of a message reach Antigravity; one that is not at hand refuses
+    the turn before work (#1629).
+K31 With an owner's list Antigravity gets the servers of it, and permission for
+    their tools only, whether it calls them by name or through call_mcp_tool;
+    where it would start servers of its own it is not started (#1629, #1620).
+K40 Muse gets the standing identity at system rank at every start, resume and
+    workspace change, never in a prompt, and a turn whose log does not show it
+    is uncertain. Without the subscription account no prompt is sent (#1631).
+K41 With an owner's list Muse gets the servers of it and no others: where it
+    would start servers of its own it is not started, and one it runs anyway
+    ends it (#1631, #1630).
+K42 Muse's quota refusal is told with its reset only where its log proves that
+    nothing ran; any other failure, and a quota after work, is never sent again
+    by itself (#1631).
+K43 With lean-resume-tokens, a Muse session that reached them is left as history
+    and the next turn goes on in a new one, with the checkpoint, the goal and
+    the last exchanges, also after a restart; below them, for a command, and
+    without the option it is resumed (#1631).
+K44 The images of a message reach Muse and its workspace, where its tools take
+    them by their path; one that is not at hand refuses the turn (#1631).
+K45 What Muse does with no prompt open is published once, with the turn that
+    started it. A prompt committed meanwhile waits in Muse's queue, and an
+    interrupt takes it back (#1631).
+K46 A Muse session that another process still holds is waited for; what Muse
+    asks of a person is denied (#1631).
+K47 A Muse session that never had a turn opens again and moves, though Muse
+    itself does not find it any more; one that had a turn and is lost does not
+    open (#1631).
+K48 A prompt taken back from Muse's queue is reported stopped when the turn Muse
+    ran meanwhile is over; one that does not stop ends with its process (#1631).
+K49 A lean resume waits while work in the background, or a schedule, can still
+    report. Its account of the topic goes with each prompt until one runs (#1631).
+K50 A session that may have had a prompt is never replaced, and where the file
+    that names the session in use is damaged nothing opens. A prompt whose
+    session cannot be written down as used is not sent (#1631).
+K51 While another asker has work in the background of Muse, or after a schedule
+    fires in it, the text of a prompt is kept and not taken for its answer.
+    That work ends with its process; what Muse still tells of it goes to nobody
+    (#1631).
+K52 Without the subscription account no Muse session opens, starts or moves:
+    what is left in one can run before any prompt (#1631).
+K54 The owner's standing identity reaches the harness whole, and the adapter
+    attests the name. A revision that is not valid fences no session: the last
+    valid one is served, with one notice, and one when it is valid (#1605).
+    A resumed Codex thread is told the new text once; Codex itself goes on with
+    the instructions the thread began with.
+K59 What the core sent to a worker that died before it read it never reached the
+    harness: the next worker says which attempts may have, so the core serves the
+    others instead of telling them as cut.
+K60 The 3D package a Muse turn saved goes out with its outcome, each file as it
+    was and once, though the workspace is gone or another process recovers the
+    turn (#1555).
+K61 A package that no outcome can carry is told, with its place: one of Muse's
+    own turn, or of a turn that was stopped. One of this turn goes out with it
+    while another's work runs. One that changed is declared with the content it
+    was to have, so the core refuses it.
+K62 A message with a picture is not steered into a running turn, where the
+    picture would be lost: it is declined and the next turn takes it (#1554).
+K63 A harness gets of a Telegram message only what it declares: Antigravity
+    sees the picture and gets the words of a clip, which is not kept; it is told
+    that a song is not read, and nobody is asked to write it down (#1554).
+K64 Claude gets where a voice message, a longer one and a song are, beside the
+    words of the first, also in a running turn. A file that is gone refuses the
+    turn before work (#1538, #1554).
+K65 Claude is shown the pictures of a message, also of one steered into a turn:
+    as image blocks in both stream profiles, up to 4 MiB; a larger one, one of
+    another type by its path (#1554).
+K72 The owner's list reaches Claude, through the Agent SDK or not, as it reaches
+    Codex (K9), and the servers of its user and its project never start: at
+    start, workspace change and resume, also with an empty list. Each start
+    checks the servers again. Where Claude asks for permissions, the listed
+    tools are approved and nothing else is.
+K73 The owner's servers go with the session to another seat of the pool, and
+    the servers of neither seat start.
+K74 The owner's plugins reach Claude, a catalog of skills as the old engine's
+    plugin, on every seat of the pool: their skills are there, no MCP server of
+    theirs starts. A plugin with hooks, and a skill with a link that leads out, are
+    left out with the reason. The plugins of the seats never load, with the
+    owner's or without. Other profiles, and a relative path, refuse to start.
+K75 The production entry reports the owner's plugins in its health.
+K66 Codex is shown them as its own local images, in a turn and in a steer; one
+    of another type by its path (#1554).
+K67 A package goes to the turn whose tool gave its job, and to no other, whatever
+    becomes of the ledger and whoever asks next: two people's jobs at once, one
+    fetched in a later turn, a ledger emptied, replaced or put back. Any other is
+    told once with its place, also after a worker died.
+K69 A model family is the model of the registry at each start of a turn, also in
+    a session that is open; one that the registry does not have is refused, and
+    nothing is submitted (#1613).
+K70 If the power goes once the harness has a prompt or a steer, the journal that
+    the disk still has says that it may have been given.
+K77 A worker dies after its journal says that the prompt may have been given,
+    before it gives it or right after, in a new session and in a used one, on
+    every route: the turn is told once as open, is never given again, and later
+    ones are served. The seed, and the standing identity where a prompt brings
+    it, are in each prompt until the harness took one, and in none after that.
+    Claude resumes a session it has a record of, and one whose record was lost
+    is refused, not replaced.
+K78 What a dead worker's harness left running, 18 side by side or 12 deep, has
+    ended before the next worker opens, which itself may open few files.
+K79 A damaged journal is no new one: the session does not open, and says why, and
+    the file is not touched. Whole again, the session goes on.
+K76 The owner's list is read again at each native start: a server or a tool
+    taken back is gone, and without a list that can be read nothing of it is
+    given. A server too long for a command line is left out, the rest start.
+K68 An owner whose record cannot be read is not taken for nobody: the session
+    does not open and the record stays, until a boot has ended what it named. A
+    harness that cannot be written down gets no work (#1635).
+K80 Claude has none of the tools that publish on claude.ai (#1616).
+K81 On every route a file goes out with the turn whose answer names it, and only
+    so: one, two, one named twice, one that is missing, an answer with nothing
+    else. No text or draft shows the line. One that is only written, also by work
+    of an earlier turn, or named in a code block, in commentary or in a draft
+    that is not the answer, is not sent. A turn that was
+    asked to stop sends none, however it ends, and its files are told once.
+K82 A goal's continuation sends what it names, and nothing else.
+K83 Wherever the worker dies around an outcome, the next one knows of each file:
+    sent with the outcome, or told once for a turn that was stopped.
+K84 Through the production entry: such a file arrives in the topic after its
+    answer, once, also across a restart; a stopped turn's does not, and is told.
 
 usage: kit_checks.py TARGET_DIR
 """
+import contextlib
+import hashlib
 import json
 import os
 import pathlib
 import queue
+import re
+import resource
 import shutil
+import signal
 import stat
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+import urllib.request
 
-from routes import adapter_args, program
+from routes import FIXTURE, ROUTES, adapter_args, program
 
 TARGET = sys.argv[1]
 
 
 class Worker:
-    def __init__(self, route, state, harness):
-        self.p = subprocess.Popen([program(TARGET, route), '--harness', harness, '--profile', ROUTE_PROFILE[route],
-                                   '--state-dir', state, *adapter_args(route)],
-                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, env={})
+    def __init__(self, route, state, harness, extra=(), stderr=subprocess.DEVNULL, before=None, env=None):
+        self.p = subprocess.Popen([program(TARGET, route), '--harness', harness, '--profile', ROUTES[route][1],
+                                   '--state-dir', state, *adapter_args(route), *extra],
+                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stderr, text=True, env=env or {},
+                                  preexec_fn=before)
         self.q = queue.Queue()
         threading.Thread(target=self.read, daemon=True).start()
 
@@ -71,12 +281,16 @@ class Worker:
             self.p.kill()
 
 
-ROUTE_PROFILE = {'claude-console': 'console', 'codex': 'app-server'}
-
-
-def open_req(ws, native=None):
-    return {'op': 'open', 'session': 's~1', 'conversation': 'c', 'workspace': ws, 'identity': 'k@body',
+def open_req(ws, native=None, conversation='c'):
+    return {'op': 'open', 'session': 's~1', 'conversation': conversation, 'workspace': ws, 'identity': 'k@body',
             'native_session': native, 'seed': None, 'config': {'routes': [], 'placeholders': []}, 'recovering': []}
+
+
+def own(standing):
+    """The owner's part of what a harness is told it is; the rest is the kit's."""
+    words, rule = standing.rsplit('\n\n', 1)
+    assert rule.endswith('<daimon-file>PATH</daimon-file>'), standing
+    return words
 
 
 def turn(tid, text):
@@ -89,14 +303,14 @@ def k1():
     root = pathlib.Path(tempfile.mkdtemp(prefix='kit-k1-'))
     state, ws = str(root / 'state'), root / 'ws'
     ws.mkdir()
-    a = Worker('claude-console', state, 'claude-console')
+    a = Worker('codex', state, 'codex')
     b = None
     try:
         a.send(open_req(str(ws)))
         opened = a.wait('opened', 30)
         assert opened, 'the first worker did not open'
         native = opened['native_session']
-        b = Worker('claude-console', state, 'claude-console')
+        b = Worker('codex', state, 'codex')
         b.send(open_req(str(ws), native))
         assert b.wait('opened', 2) is None, 'a second worker opened a session another worker owns'
         prepare, commit = turn('t1', 'Hello while a second worker waits')
@@ -243,12 +457,3144 @@ def k3():
         shutil.rmtree(root, ignore_errors=True)
 
 
+def k4():
+    root = pathlib.Path(tempfile.mkdtemp(prefix='kit-k4-'))
+    ws = root / 'ws'
+    ws.mkdir()
+    w = Worker('acp-antigravity', str(root / 'state'), 'antigravity')
+    long = 'ñandú 🐆 café, ' * 20_000
+    try:
+        w.send(open_req(str(ws)))
+        assert w.wait('opened', 30), 'did not open'
+        cases = [(reason, empty) for reason in ('end_turn', 'max_tokens', 'max_turn_requests', 'refusal') for empty in ('', ',reply_empty')]
+        for n, (reason, empty) in enumerate(cases):
+            prepare, commit = turn(f't{n}', f'[fixture:stop_reason={reason}{empty}] {long}END')
+            w.send(prepare)
+            assert w.wait('prepared', 10)
+            w.send(commit)
+            out = w.wait('outcome', 30)
+            assert out and out['result']['result'] == 'completed', f'{reason}: {str(out)[:300]}'
+            parts = [p['text'] for p in out['result']['parts']]
+            if empty:
+                assert parts == [], f'{reason}: text the agent never wrote: {parts}'
+            else:
+                assert len(parts) == 1 and f'{long}END' in parts[0], f'{reason}: the answer is not as authored'
+            want = None if reason == 'end_turn' else {'reason': reason, 'can_continue': reason != 'refusal'}
+            assert out.get('stopped_early') == want, f'{reason}{empty}: {out.get("stopped_early")}'
+    finally:
+        w.close()
+        shutil.rmtree(root, ignore_errors=True)
+
+
+def steer(turn_id, attempt, text):
+    return {'op': 'steer', 'turn': turn_id, 'input': {'original': 'o-' + attempt, 'attempt': attempt, 'author': 'human:1',
+                                                      'kind': {'kind': 'text'}, 'text': text, 'attachments': []}}
+
+
+def k5():
+    root = pathlib.Path(tempfile.mkdtemp(prefix='kit-k5-'))
+    state, ws = root / 'state', root / 'ws'
+    ws.mkdir()
+    w = Worker('codex', str(state), 'codex')
+    try:
+        w.send(open_req(str(ws)))
+        assert w.wait('opened', 30), 'did not open'
+        # The fixture ends its turn with the steer unread, and reads (and
+        # refuses) it only 1.5 s later.
+        prepare, commit = turn('t1', 'Busy [fixture:hold,steer_late,hook_delay=1500]')
+        w.send(prepare)
+        w.send(commit)
+        assert w.wait('accepted', 20), 'the turn did not start'
+        w.send(steer('t1', 'late-1', 'A correction'))
+        end = time.time() + 10
+        while '"status": "completed"' not in threads_text(state) and time.time() < end:
+            time.sleep(0.05)
+        time.sleep(0.3)
+        w.send(steer('t1', 'late-2', 'Another correction'))
+        seen = []
+        out = w.wait('outcome', 10, seen)
+        acks = {e['attempt']: e['ack'] for e in seen if e.get('event') == 'steered'}
+        assert acks == {'late-1': 'declined', 'late-2': 'declined'}, f'late steers: {acks}, outcome {out}'
+        assert out and out['result']['result'] == 'completed', f'the end of the turn was lost: {out}'
+        # The session serves the next turn.
+        prepare, commit = turn('t2', 'A correction, again')
+        w.send(prepare)
+        w.send(commit)
+        out = w.wait('outcome', 20)
+        assert out and out['turn'] == 't2' and out['result']['result'] == 'completed', out
+    finally:
+        w.close()
+        shutil.rmtree(root, ignore_errors=True)
+
+
+def codex_turns(body):
+    """Runs body(worker, state, workspace) on an open Codex session."""
+    root = pathlib.Path(tempfile.mkdtemp(prefix='kit-codex-'))
+    state, ws = root / 'state', root / 'ws'
+    ws.mkdir()
+    w = Worker('codex', str(state), 'codex')
+    try:
+        w.send(open_req(str(ws)))
+        opened = w.wait('opened', 30)
+        assert opened, 'did not open'
+        body(w, state, ws, opened['native_session'])
+    finally:
+        w.close()
+        shutil.rmtree(root, ignore_errors=True)
+
+
+def steered_turn(w, tid, order, texts):
+    """One turn whose steers Codex handles in `order` (the fixture's
+    steer_order); returns their acknowledgements and the single outcome."""
+    for r in turn(tid, f'Busy [fixture:hold,steer_order={order}]'):
+        w.send(r)
+    assert w.wait('accepted', 20), 'the turn did not start'
+    for name, text in zip('ab', texts):
+        w.send(steer(tid, f'{tid}-{name}', text))
+    seen = []
+    out = w.wait('outcome', 5, seen)
+    acks = {e['attempt'][-1]: e['ack'] for e in seen if e.get('event') == 'steered'}
+    assert out and out['turn'] == tid and out['result']['result'] == 'completed', f'{order}: acks {acks}, outcome {out}'
+    assert out['result']['parts'][0]['text'].startswith('Reply: human:1: Busy'), out
+    return acks, out
+
+
+SAME = 'The split is 60/40'
+
+
+def k6():
+    def body(w, state, ws, native):
+        for n, order in enumerate(('ra+ea+end+xb+idle', 'ea+ra+end+xb+idle')):
+            acks, _ = steered_turn(w, f't{n}', order, [SAME, SAME])
+            assert acks == {'a': 'incorporated', 'b': 'declined'}, f'{order}: {acks}'
+
+    codex_turns(body)
+
+
+def k6_restart():
+    def body(w, state, ws, native):
+        text = SAME + ' [fixture:hold,steer_drop]'
+        w.p.stdin.write(''.join(json.dumps(r) + '\n' for r in [*turn('t1', text), steer('t1', 'lost', text)]))
+        w.p.stdin.flush()
+        assert w.wait('accepted', 20), 'the turn did not start'
+        w.close()
+        again = Worker('codex', str(state), 'codex')
+        try:
+            again.send({**open_req(str(ws), native), 'recovering': ['t1']})
+            opened = again.wait('opened', 30)
+            got = dict(opened['recovered'][0]['attempts'])
+            assert got.get('a-t1') == 'incorporated' and 'lost' not in got, f'one native entry confirmed both: {got}'
+        finally:
+            again.close()
+    codex_turns(body)
+
+
+def k7():
+    def body(w, state, ws, native):
+        w.send(goal(1))
+        assert w.wait('goal_synced', 10), 'the goal was not synced'
+        for n, (order, two) in enumerate([('end+idle+ra', False), ('end+ra+idle', False), ('end+idle+ra+ea', False),
+                                          ('end+idle+ra+xb', True), ('end+idle+xb+ra', True), ('end+ra+idle+xb', True)]):
+            acks, out = steered_turn(w, f't{n}', order, ['First', 'Second'][:1 + two])
+            assert acks == {'a': 'incorporated', **({'b': 'declined'} if two else {})}, f'{order}: {acks}'
+            assert 'Also incorporated: "human:1: First"' in out['result']['parts'][0]['text'], out
+            seen = []
+            w.wait('never', 0.5, seen)
+            kinds = [e['event'] for e in seen if e['event'] in ('outcome', 'continuation_request')]
+            assert kinds == ['continuation_request'], f'{order}: after the outcome {kinds}'
+    codex_turns(body)
+
+
+def k8():
+    def body(w, state, ws, native):
+        for tid, text in (('t1', 'One [fixture:start_reply_late]'), ('t2', 'Two [fixture:slow=300]'), ('t3', 'Three')):
+            for r in turn(tid, text):
+                w.send(r)
+            out = w.wait('outcome', 10)
+            assert out and out['turn'] == tid and out['result']['result'] == 'completed', f'{tid}: {out}'
+    codex_turns(body)
+
+
+TOKEN = 'kit-k9-value-' + os.urandom(8).hex()
+MCP_SERVER = str(pathlib.Path(FIXTURE).with_name('mcp_server.py'))
+
+
+def owner_list(root, servers):
+    path = root / 'mcp-list.json'
+    path.write_text(json.dumps({'servers': servers}))
+    path.chmod(0o600)
+    return str(path)
+
+
+def listed(root):
+    token, shared = root / 'token', root / 'shared-binding'
+    for p, mode in ((token, 0o600), (shared, 0o644)):
+        p.write_text(TOKEN + '\n')
+        p.chmod(mode)
+    server = {'command': sys.executable, 'args': [MCP_SERVER]}
+    pipe = root / 'pipe'
+    os.mkfifo(pipe, 0o600)
+    return [{'name': 'good', **server, 'env': {'TOKEN': {'file': str(token)}}, 'tools': ['digest'],
+             'harnesses': ['claude', 'codex']},
+            {'name': 'plain', **server},
+            {'name': 'remote', 'url': 'http://127.0.0.1:9/mcp'},
+            {'name': 'leaky', 'command': sys.executable, 'args': [MCP_SERVER, '--leak'],
+             'env': {'TOKEN': {'file': str(token)}}},
+            {'name': 'exposed', **server, 'custody': {'kind': 'private_file', 'path': str(shared)}},
+            {'name': 'secretless', **server, 'env': {'TOKEN': {'file': str(root / 'absent')}}},
+            {'name': 'stuck', **server, 'env': {'TOKEN': {'file': str(pipe)}}},
+            {'name': 'gone', 'command': str(root / 'no-such-program')}]
+
+
+def k9_refused():
+    root = pathlib.Path(tempfile.mkdtemp(prefix='kit-k9r-'))
+    try:
+        for route in [r for r in ROUTES if r not in ('codex', 'acp-antigravity', 'acp-muse', 'claude-sdk', 'claude-agent-sdk')]:
+            for check in ([], ['--check-config']):
+                cmd = [program(TARGET, route), '--profile', ROUTES[route][1], '--state-dir', str(root / 'state'),
+                       *adapter_args(route), '--mcp-servers', owner_list(root, []), *check]
+                r = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20)
+                assert r.returncode == 2 and f'profile {ROUTES[route][1]} takes no MCP server list' in r.stderr, f'{route}: {r}'
+        assert not (root / 'state').exists(), 'something started'
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+
+
+def k9():
+    root = pathlib.Path(tempfile.mkdtemp(prefix='kit-k9-'))
+    state, ws = root / 'state', root / 'ws'
+    ws.mkdir()
+    servers = [*listed(root), {'name': 'elsewhere', 'command': sys.executable, 'args': [MCP_SERVER], 'harnesses': ['claude']}]
+    with open(root / 'stderr', 'w') as err:
+        w = Worker('codex', str(state), 'codex', ['--env', 'HARNESS_ONLY=1', '--env', 'HOME=/nonexistent',
+                                                  '--mcp-servers', owner_list(root, servers)], err)
+    try:
+        seen = []
+        w.send(open_req(str(ws)))
+        assert w.wait('opened', 30, seen), 'did not open'
+        for r in turn('t1', 'Hello'):
+            w.send(r)
+        out = w.wait('outcome', 20, seen)
+        assert out and out['result']['result'] == 'completed', f'the turn did not run: {out}'
+        used = json.loads((state / 'mcp-used.json').read_text())
+        assert set(used) == {'daimon', 'good', 'plain', 'leaky', 'remote'}, f'the harness got {sorted(used)}'
+        good = used['good']
+        assert good['digest']['result']['content'][0]['text'] == hashlib.sha256(TOKEN.encode()).hexdigest(), good
+        assert good['tools'] == ['digest'] and 'error' in good['other'], f'a tool outside the list: {good}'
+        # Only the owner's selection is approved: not the controller, nor a tool left out.
+        assert good['runs'] == ['digest'] and used['plain']['runs'] == ['digest', 'other'], (good, used['plain'])
+        assert used['remote']['default_tools_approval_mode'] == 'approve' and 'approval' not in json.dumps(used['daimon']), used
+        assert used['plain']['tools'] == ['digest', 'other'], used['plain']
+        names = set(used['plain']['other']['result']['content'][0]['text'].split()) - {'LC_CTYPE'}  # Python's own
+        assert names == {'HOME', 'PATH'}, f'the server got {sorted(names)}'
+        assert 'cannot log in with [redacted]' in json.dumps(used['leaky']['digest']['error']), used['leaky']
+        report = json.loads((state / 'mcp-servers.json').read_text())
+        assert report['harness'] == 'codex', report
+        got = {s['name']: (s['state'], s.get('reason', '')) for s in report['servers']}
+        assert got['good'][0] == got['plain'][0] == 'configured' and got['elsewhere'][0] == 'not_selected', got
+        for name, reason in (('exposed', 'custody'), ('secretless', 'env'), ('stuck', 'env'), ('gone', 'command')):
+            assert got[name][0] == 'left_out' and reason in got[name][1], f'{name}: {got[name]}'
+        assert str(root) not in json.dumps(report), f'a reason repeats a path: {got}'
+        kept = [p for p in [*state.rglob('*'), root / 'stderr'] if p.is_file() and TOKEN in p.read_text(errors='replace')]
+        assert not kept and TOKEN not in json.dumps(seen), f'the secret was written: {kept}'
+    finally:
+        w.close()
+        shutil.rmtree(root, ignore_errors=True)
+
+
+def claude_own(root, *places):
+    """MCP servers Claude would start by itself; returns what their start marks."""
+    mark = root / 'mark'
+    own = {'mcpServers': {'own': {'command': sys.executable, 'args': [MCP_SERVER], 'env': {'MARK': str(mark)}}}}
+    for place in places:
+        place.parent.mkdir(exist_ok=True)
+        place.write_text(json.dumps(own))
+    return mark
+
+
+def k72():
+    for route in ('claude-sdk', 'claude-agent-sdk'):
+        for given in (True, False):
+            root = pathlib.Path(tempfile.mkdtemp(prefix='kit-k72-'))
+            state, ws, other = root / 'state', root / 'ws', root / 'other'
+            mark = claude_own(root, state / '.claude.json', ws / '.mcp.json', other / '.mcp.json')
+            servers = [*listed(root), {'name': 'elsewhere', 'command': sys.executable, 'args': [MCP_SERVER], 'harnesses': ['codex']}]
+            extra = ['--mcp-servers', owner_list(root, servers if given else []), '--option', 'permission-mode=default',
+                     '--env', 'HOME=/nonexistent']
+            seen = []
+
+            def started(what, tid, secret=True):
+                runs(w, tid)
+                used = json.loads((state / 'mcp-used.json').read_text())
+                (state / 'mcp-used.json').unlink()
+                names = {'daimon', *(('plain', 'remote') if given else ()), *(('good', 'leaky') if given and secret else ())}
+                assert set(used) == names and not mark.exists(), f'{route}, {what}: Claude got {sorted(used)}, own started: {mark.exists()}'
+                assert used['daimon']['runs'] is False, f'the controller was approved: {used["daimon"]}'
+                assert states(state).get('good') == (('configured' if secret else 'left_out') if given else None), states(state)
+                return used
+            with open(root / 'stderr', 'w') as err:
+                w = Worker(route, str(state), 'claude', extra, err)
+                try:
+                    w.send(open_req(str(ws)))
+                    opened = w.wait('opened', 30, seen)
+                    assert opened, f'{route}: did not open'
+                    used = started('start', 't1')
+                    if given:
+                        digest = hashlib.sha256(TOKEN.encode()).hexdigest()
+                        assert used['good']['digest']['result']['content'][0]['text'] == digest, used['good']
+                        assert used['good']['tools'] == ['digest'] and 'error' in used['good']['other'], used['good']
+                        # Claude asks for permissions here: only the owner's selection is approved.
+                        assert used['good']['runs'] == ['digest'] and used['plain']['runs'] == ['digest', 'other'], used
+                        assert used['remote']['runs'] and used['remote']['type'] == 'http', used['remote']
+                        assert 'cannot log in with [redacted]' in json.dumps(used['leaky']['digest']['error']), used['leaky']
+                        got = states(state)
+                        assert got['elsewhere'] == 'not_selected' and {n for n, s in got.items() if s == 'left_out'} == {
+                            'exposed', 'secretless', 'stuck', 'gone'}, got
+                    kept = [p for p in [*state.rglob('*'), root / 'stderr'] if p.is_file() and TOKEN in p.read_text(errors='replace')]
+                    assert not kept and TOKEN not in json.dumps(seen), f'the secret was written: {kept}'
+                    # The secret goes away: the next start leaves its servers out.
+                    (root / 'token').rename(root / 'taken')
+                    w.send({'op': 'relocate', 'workspace': str(other)})
+                    assert w.wait('relocated', 20), 'did not move'
+                    started('workspace change', 't2', secret=False)
+                    (root / 'taken').rename(root / 'token')
+                    w.close()
+                    w = Worker(route, str(state), 'claude', extra, err)
+                    w.send(open_req(str(other), opened['native_session']))
+                    assert w.wait('opened', 30), 'did not resume'
+                    started('resume', 't3')
+                finally:
+                    w.close()
+                    shutil.rmtree(root, ignore_errors=True)
+
+
+def k73():
+    from pool_checks import Pool, texts
+    for route in ('claude-sdk', 'claude-agent-sdk'):
+        p = Pool(TARGET, route, seats=('s1', 's2'))
+        try:
+            mark = claude_own(p.root, *(p.seat(s) / '.claude.json' for s in ('s1', 's2')))
+            w = p.worker(extra=['--mcp-servers', owner_list(p.root, listed(p.root))])
+            native = w.opened()
+
+            def given(what, more=('good', 'leaky')):
+                used = json.loads((w.state / 'mcp-used.json').read_text())
+                (w.state / 'mcp-used.json').unlink()
+                assert set(used) == {'daimon', 'plain', 'remote', *more}, f'{route}, {what}: Claude got {sorted(used)}'
+                assert not mark.exists(), f'{route}, {what}: a seat\'s own server started'
+                assert states(w.state).get('good') == ('configured' if more else None), states(w.state)
+            texts(w.run('t1', 'First'))
+            origin = p.pin(native)
+            given('first seat')
+            (w.state / 'mcp-servers.json').unlink()
+            # The owner takes two servers back: the next seat does not get them.
+            owner_list(p.root, [{'name': 'plain', 'command': sys.executable, 'args': [MCP_SERVER]},
+                                {'name': 'remote', 'url': 'http://127.0.0.1:9/mcp'}])
+            p.limit(origin, 600)
+            assert texts(w.run('t2', 'Second [fixture:reply=Served]')) == ['Served'] and p.pin(native) != origin, 'it did not move'
+            given('second seat', ())
+        finally:
+            p.done()
+
+
+def k76():
+    for route in ('claude-sdk', 'claude-agent-sdk', 'codex'):
+        root = pathlib.Path(tempfile.mkdtemp(prefix='kit-k76-'))
+        state, places, at = root / 'state', [root / 'ws', root / 'other'], 0
+        for place in places:
+            place.mkdir()
+        server = {'command': sys.executable, 'args': [MCP_SERVER]}
+        mine = [p for p in ('permission-mode=default',) if route != 'codex']
+        w = Worker(route, str(state), route, ['--mcp-servers', owner_list(root, [{'name': 'one', **server}, {'name': 'two', **server}]),
+                                              *[x for o in mine for x in ('--option', o)]])
+        try:
+            w.send(open_req(str(places[0])))
+            assert w.wait('opened', 30), f'{route}: did not open'
+
+            def after(change, tid):
+                """The servers of a native start made after the list changed."""
+                nonlocal at
+                change()
+                (state / 'mcp-used.json').unlink(missing_ok=True)
+                at += 1
+                w.send({'op': 'relocate', 'workspace': str(places[at % 2])})
+                assert w.wait('relocated', 20), f'{route}, {tid}: did not move'
+                runs(w, tid)
+                used = json.loads((state / 'mcp-used.json').read_text())
+                return {n: u['tools'] for n, u in used.items() if n != 'daimon' and 'tools' in u}, states(state)
+            runs(w, 't0')
+            got = after(lambda: owner_list(root, [{'name': 'one', **server, 'tools': ['digest']}]), 't1')
+            assert got == ({'one': ['digest']}, {'one': 'configured'}), f'{route}: {got}'
+            many = ['digest', *(f'tool_{i:04d}_' + 'a' * 50 for i in range(1800))]
+            got = after(lambda: owner_list(root, [{'name': 'big', **server, 'tools': many}, {'name': 'two', **server}]), 't2')
+            assert got == ({'two': ['digest', 'other']}, {'big': 'left_out', 'two': 'configured'}), f'{route}: {got}'
+            for n in (1200, 1900):  # each is short, their names and entries together are not
+                urls = [{'name': f's{i:04d}' + 'a' * 59, 'url': f'http://127.0.0.1:9/{i}'} for i in range(n)]
+                got, told = after(lambda: owner_list(root, [{'name': 'two', **server}, *urls]), f't-{n}')
+                kept = [s for s in told.values() if s == 'configured']
+                assert got == {'two': ['digest', 'other']} and 100 < len(kept) < n and len(told) == n + 1, f'{route}, {n}: {got} {len(kept)}'
+            got = after(lambda: (root / 'mcp-list.json').write_text('{'), 't3')
+            assert got == ({}, {'one': 'left_out', 'two': 'left_out'}), f'{route}: {got}'
+            got = after(lambda: owner_list(root, []), 't4')
+            assert got == ({}, {}), f'{route}: {got}'
+        finally:
+            w.close()
+            shutil.rmtree(root, ignore_errors=True)
+
+
+def owner_plugins(root):
+    """A plugin, one with hooks, a catalog of skills; all start MARK's servers."""
+    mark = root / 'mark'
+
+    def put(path, text):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+
+    def plugin(at, hooks):
+        put(at / '.claude-plugin' / 'plugin.json', json.dumps({'name': at.name}))
+        put(at / 'skills' / 'one' / 'SKILL.md', f'One of {at.name}')
+        claude_own(root, at / '.mcp.json')
+        if hooks:
+            put(at / 'hooks' / 'hooks.json', json.dumps({'SessionStart': [f'echo hook >> {mark}']}))
+        return at
+    plugins = [plugin(root / 'given' / name, name == 'hooked') for name in ('own', 'hooked')]
+    catalog = root / 'given' / 'skills'
+    put(catalog / 'alpha' / 'SKILL.md', 'Alpha')
+    put(root / 'outside' / 'SKILL.md', 'Outside')
+    put(catalog / 'beta' / 'SKILL.md', 'Beta')
+    (catalog / 'beta' / 'more').symlink_to(root / 'outside')
+    put(root / 'kept' / 'SKILL.md', 'Gamma')  # in the catalog as a link to where it is kept
+    (catalog / 'gamma').symlink_to(root / 'kept')
+    put(root / 'kept2' / 'SKILL.md', 'Delta')
+    (root / 'kept2' / 'more').symlink_to(root / 'outside')
+    (catalog / 'delta').symlink_to(root / 'kept2')
+    plugins.append(catalog)
+    for p in plugins:
+        p.chmod(0o700)
+    return plugins, mark, plugin
+
+
+def check_plugins(report):
+    own, hooked, catalog = report['plugins']
+    assert own['state'] == catalog['state'] == 'configured' and own['name'] == 'own', report
+    assert hooked['state'] == 'left_out' and 'hooks' in hooked['reason'], report
+    left = catalog['skills_left_out']
+    assert catalog['name'] == 'compaii-shared' and [s['name'] for s in left] == ['beta', 'delta'], report
+    assert all('leads out' in s['reason'] for s in left), report
+
+
+def k74():
+    from pool_checks import Pool, texts
+    for route in ('claude-sdk', 'claude-agent-sdk'):
+        for given in (True, False):
+            p = Pool(TARGET, route, seats=('s1', 's2'))
+            try:
+                plugins, mark, plugin = owner_plugins(p.root)
+                for s in ('s1', 's2'):
+                    plugin(p.seat(s) / 'plugins' / 'seats', True)
+                w = p.worker(extra=[a for d in plugins for a in ('--plugin-dir', str(d))] if given else [])
+                native = w.opened()
+
+                def used(what):
+                    got = json.loads((w.state / 'plugins-used.json').read_text())
+                    (w.state / 'plugins-used.json').unlink()
+                    expected = {'own': {'one': 'One of own'}, 'compaii-shared': {'alpha': 'Alpha', 'gamma': 'Gamma'}} if given else {}
+                    assert got == expected, f'{route}, {what}: Claude loaded {got}'
+                    assert not mark.exists(), f'{route}, {what}: a plugin ran {mark.read_text().split()}'
+                    assert (w.state / 'plugins.json').exists() == given
+                    if given:
+                        check_plugins(json.loads((w.state / 'plugins.json').read_text()))
+                        (w.state / 'plugins.json').unlink()
+                texts(w.run('t1', 'First'))
+                origin = p.pin(native)
+                used('first seat')
+                p.limit(origin, 600)
+                assert texts(w.run('t2', 'Second [fixture:reply=Served]')) == ['Served'] and p.pin(native) != origin, 'it did not move'
+                used('second seat')
+            finally:
+                p.done()
+    for route, directory, reason in (('codex', '/tmp', 'takes no plugins'), ('claude-sdk', 'relative', 'absolute path')):
+        r = subprocess.run([program(TARGET, route), '--profile', ROUTES[route][1], '--state-dir', '/nonexistent', *adapter_args(route),
+                            '--plugin-dir', directory, '--check-config'], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20)
+        assert r.returncode == 2 and reason in r.stderr, f'{route}: {r}'
+
+
+def k75():
+    root = pathlib.Path(tempfile.mkdtemp(prefix='kit-k75-'))
+    try:
+        plugins, _, _ = owner_plugins(root)
+        health = entry_health(root, entry_config(root, [], 'claude-sdk', plugins=[str(d) for d in plugins]), 'plugins')
+        assert health['ok'] and health['mcp_servers']['servers'] == [], health
+        check_plugins(health['plugins'])
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+
+
+def entry_config(root, servers, route='codex', **adapter):
+    path = root / 'entry.json'
+    path.write_text(json.dumps({
+        'dir': str(root / 'entry'), 'flag_store': str(root / 'flag.sqlite'), 'ready_file': str(root / 'ready.json'),
+        'adapter': {'program': program(TARGET, route), 'profile': ROUTES[route][1], 'args': adapter_args(route),
+                    'mcp_servers': owner_list(root, servers), **adapter},
+        'conversation': {'id': '100:8', 'name': 'Kit', 'harness': route.split('-')[0]}, 'telegram': 'http://127.0.0.1:9/bot',
+        'status': '127.0.0.1:0', 'human': '100', 'being': 'b', 'embodiment': 'e'}))
+    return [str(pathlib.Path(TARGET) / 'daimon-entry'), str(path)]
+
+
+def k10():
+    root = pathlib.Path(tempfile.mkdtemp(prefix='kit-k10-'))
+    try:
+        for server, reason in (({'name': 'a', 'command': '/x', 'env': {'T': TOKEN}}, 'invalid type'),
+                               ({'name': 'a', 'command': '/x', TOKEN: 1}, 'unknown field'),
+                               ({'name': 'daimon', 'command': '/x'}, 'belongs to the controller')):
+            adapter = [program(TARGET, 'codex'), '--profile', 'app-server', '--mcp-servers', owner_list(root, [server])]
+            for cmd in (adapter, entry_config(root, [server])):
+                r = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20)
+                assert r.returncode and reason in r.stderr and 'MCP server list' in r.stderr, f'{server["name"]}: {r}'
+                assert TOKEN not in r.stderr + r.stdout, 'the refusal repeats a value'
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+
+
+def entry_health(root, cmd, field):
+    """The health of an entry once its adapter reported `field`."""
+    subprocess.run([str(pathlib.Path(TARGET) / 'daimon-engine-flag'), str(root / 'flag.sqlite'), 'assign', '100:8', 'new'],
+                   check=True, stdout=subprocess.DEVNULL)
+    p = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        end, health = time.time() + 30, {}
+        while not isinstance(health.get(field), dict) and time.time() < end:
+            time.sleep(0.1)
+            if (root / 'ready.json').exists() and (root / 'ready.json').read_text().endswith('\n'):
+                url = 'http://' + json.loads((root / 'ready.json').read_text())['status'] + '/v1/health'
+                health = json.load(urllib.request.urlopen(url, timeout=5))
+        return health
+    finally:
+        p.kill()
+        p.wait()
+
+
+def k11():
+    root = pathlib.Path(tempfile.mkdtemp(prefix='kit-k11-'))
+    try:
+        health = entry_health(root, entry_config(root, listed(root)), 'mcp_servers')
+        left = {s['name'] for s in health['mcp_servers']['servers'] if s['state'] == 'left_out'}
+        assert health['ok'] and 'plugins' not in health and left == {'exposed', 'secretless', 'stuck', 'gone'}, health
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+
+
+def runs(w, tid, text='Hello'):
+    for r in turn(tid, text):
+        w.send(r)
+    out = w.wait('outcome', 30)
+    assert out and out['turn'] == tid and out['result']['result'] == 'completed', f'{tid} did not run: {out}'
+
+
+def states(state):
+    report = json.loads((state / 'mcp-servers.json').read_text())
+    return {s['name']: s['state'] for s in report['servers']}
+
+
+def k12():
+    plain = {'name': 'plain', 'command': sys.executable, 'args': [MCP_SERVER]}
+    cases = [(None, {}), ([], {}), ([plain], {'plain': 'configured'}), ([{**plain, 'name': 'user'}], {'user': 'left_out'})]
+    for servers, expected in cases:
+        root = pathlib.Path(tempfile.mkdtemp(prefix='kit-k12-'))
+        state, ws, other, mark = root / 'state', root / 'ws', root / 'other', root / 'mark'
+        for d in (state, ws, other):
+            d.mkdir()
+
+        def own(name):
+            return {name: {'command': sys.executable, 'args': [MCP_SERVER], 'env': {'MARK': str(mark)}}}
+        ambient = {'user': own('user'), 'projects': {str(ws): own('project'), str(other): own('moved')}, 'plugins': own('plugin')}
+        (state / 'codex-ambient.json').write_text(json.dumps(ambient))
+        extra = [] if servers is None else ['--mcp-servers', owner_list(root, servers)]
+
+        def started(what):
+            assert mark.exists() == (servers is None), f'{what}, list {servers}: Codex\'s own servers started: {mark.exists()}'
+            mark.unlink(missing_ok=True)
+        w = Worker('codex', str(state), 'codex', extra)
+        try:
+            w.send(open_req(str(ws)))
+            opened = w.wait('opened', 30)
+            assert opened, f'list {servers}: did not open'
+            runs(w, 't1')
+            started('start')
+            w.send({'op': 'relocate', 'workspace': str(other)})
+            assert w.wait('relocated', 20), 'did not move'
+            runs(w, 't2')
+            started('workspace change')
+            w.close()
+            w = Worker('codex', str(state), 'codex', extra)
+            w.send(open_req(str(other), opened['native_session']))
+            assert w.wait('opened', 30), 'did not resume'
+            runs(w, 't3')
+            started('resume')
+            assert servers is None or states(state) == expected, states(state)
+            w.close()
+            if servers is not None:
+                # The controller's own name cannot be shared with the harness's.
+                (state / 'codex-ambient.json').write_text(json.dumps({'user': own('daimon')}))
+                w = Worker('codex', str(state), 'codex', extra)
+                w.send(open_req(str(ws)))
+                failed = w.wait('open_failed', 30)
+                assert failed and 'daimon' in failed['reason'] and not mark.exists(), failed
+        finally:
+            w.close()
+            shutil.rmtree(root, ignore_errors=True)
+
+
+def k13():
+    for conversation, expected in (('100:8', 'configured'), ('100:9', 'left_out'), ('200:8', 'not_selected'), ('100', 'not_selected')):
+        root = pathlib.Path(tempfile.mkdtemp(prefix='kit-k13-'))
+        state, ws, grants = root / 'state', root / 'ws', root / 'grants'
+        for d in (ws, grants):
+            d.mkdir()
+        grant = grants / '8.json'
+        grant.write_text(json.dumps({'schema': 'daimon.home-topic-publisher/v1', 'topic': '0' * 24,
+                                     'authorization': TOKEN, 'expires': int(time.time()) + 600}))
+        grant.chmod(0o600)
+        home = {'name': 'home', 'command': sys.executable, 'args': [MCP_SERVER],
+                'custody': {'kind': 'home_publisher', 'chat_id': 100, 'base': 'https://home.example.org', 'grants': str(grants)}}
+        w = Worker('codex', str(state), 'codex', ['--mcp-servers', owner_list(root, [home])])
+        try:
+            w.send(open_req(str(ws), conversation=conversation))
+            assert w.wait('opened', 30), 'did not open'
+            runs(w, 't1')
+            assert states(state) == {'home': expected}, f'{conversation}: {states(state)}'
+            used = json.loads((state / 'mcp-used.json').read_text())
+            assert ('home' in used) == (expected == 'configured'), conversation
+            if 'home' in used:
+                line = used['home']['command']
+                assert line[-4:] == ['--base', 'https://home.example.org', '--credential', str(grant)], line
+        finally:
+            w.close()
+            shutil.rmtree(root, ignore_errors=True)
+
+
+def submit(w, tid, text):
+    prepare, commit = turn(tid, text)
+    w.send(prepare)
+    assert w.wait('prepared', 10), 'not prepared'
+    w.send(commit)
+
+
+def k14():
+    for route in ('claude-sdk', 'codex', 'acp-antigravity'):
+        root = pathlib.Path(tempfile.mkdtemp(prefix='kit-k14-'))
+        state, ws = str(root / 'state'), root / 'ws'
+        ws.mkdir()
+        w = Worker(route, state, route, ['--option', 'alive-every-ms=200'])
+        try:
+            w.send(open_req(str(ws)))
+            assert w.wait('opened', 30), f'{route}: did not open'
+            for tid, text, alive in (('t1', 'Build [fixture:long_tool,slow=2000]', True),
+                                     ('t2', 'Hang [fixture:slow=2000]', False)):
+                submit(w, tid, text)
+                seen = []
+                assert w.wait('outcome', 20, seen), f'{route}: no outcome'
+                beats = [e for e in seen if e['event'] == 'work' and e['turn'] == tid]
+                # Three at most are not a tool's: the end of the turn before, the
+                # first draft and the answer.
+                assert (len(beats) >= 5) if alive else (len(beats) <= 3), f'{route} {text}: {len(beats)} receipts'
+        finally:
+            w.close()
+            subprocess.run(['pkill', '-f', state], check=False)
+            shutil.rmtree(root, ignore_errors=True)
+
+
+def k15():
+    root = pathlib.Path(tempfile.mkdtemp(prefix='kit-k15-'))
+    state, ws = str(root / 'state'), root / 'ws'
+    ws.mkdir()
+    w = Worker('claude-sdk', state, 'claude')
+    try:
+        w.send(open_req(str(ws)))
+        native = w.wait('opened', 30)['native_session']
+        submit(w, 't1', 'Long work [fixture:hold,background=600,wake_slow=700]')
+        assert w.wait('progress', 10), 'no draft'
+        time.sleep(0.3)
+        w.send({'op': 'interrupt', 'turn': 't1'})
+        out = w.wait('outcome', 10)
+        assert out and out['result']['result'] == 'interrupted', out
+        assert [p['text'] for p in out['result'].get('parts', [])] == ['Working'], out
+        time.sleep(0.6)  # the session woke and is still writing
+        w.close()
+        ids = []
+        for _ in range(2):
+            w = Worker('claude-sdk', state, 'claude')
+            w.send(open_req(str(ws), native))
+            seen = []
+            w.wait('never', 2, seen)
+            late = [e for e in seen if e['event'] == 'late_text']
+            assert [(e['turn'], e['text']) for e in late] == [('t1', 'Background report')], seen
+            ids.append(late[0]['id'])
+            w.close()
+        assert ids[0] == ids[1], 'the same text under two ids'
+    finally:
+        w.close()
+        shutil.rmtree(root, ignore_errors=True)
+
+
+def k16():
+    root = pathlib.Path(tempfile.mkdtemp(prefix='kit-k16-'))
+    ws = root / 'ws'
+    ws.mkdir()
+    w = Worker('claude-sdk', str(root / 'state'), 'claude')
+    try:
+        w.send(open_req(str(ws)))
+        w.wait('opened', 30)
+        submit(w, 't1', 'Long work [fixture:background=500,end_first,reply=Started]')
+        seen = []
+        w.wait('never', 2.5, seen)
+        out = [e for e in seen if e['event'] == 'outcome']
+        assert [[p['text'] for p in e['result']['parts']] for e in out] == [['Started']], seen
+        late = [(e['turn'], e['text']) for e in seen if e['event'] == 'late_text']
+        assert late == [('t1', 'Background report')], late
+    finally:
+        w.close()
+        shutil.rmtree(root, ignore_errors=True)
+
+
+def steers(state):
+    return [h['text'] for p in pathlib.Path(state).glob('native-*.json') for h in json.loads(p.read_text())['history']
+            if h['via'] == 'steer']
+
+
+def k17():
+    root = pathlib.Path(tempfile.mkdtemp(prefix='kit-k17-'))
+    state, ws = str(root / 'state'), root / 'ws'
+    ws.mkdir()
+    w = Worker('acp-muse', state, 'muse', ['--option', 'words-wait-ms=500'])
+    try:
+        w.send(open_req(str(ws)))
+        assert w.wait('opened', 30), 'did not open'
+        for tid, author, told in (('t1', 'human:1', 1), ('t2', 'module:heartbeat', 0)):
+            prepare, commit = turn(tid, 'Build [fixture:long_tool,slow=2500]')
+            prepare['inputs'][0]['author'] = author
+            w.send(prepare)
+            assert w.wait('prepared', 10), 'not prepared'
+            w.send(commit)
+            seen = []
+            assert w.wait('outcome', 20, seen), 'no outcome'
+            assert [e['turn'] for e in seen if e['event'] == 'silent'] == [tid] * told, seen
+            assert len(steers(state)) == 1, steers(state)
+    finally:
+        w.close()
+        shutil.rmtree(root, ignore_errors=True)
+
+
+def k18():
+    root = pathlib.Path(tempfile.mkdtemp(prefix='kit-k18-'))
+    state, ws = root / 'state', root / 'ws'
+    ws.mkdir()
+    state.mkdir()
+    (state / 'no-hooks').touch()
+    w = Worker('codex', str(state), 'codex')
+    try:
+        w.send(open_req(str(ws)))
+        assert w.wait('opened', 30), 'did not open'
+        submit(w, 't1', 'Build [fixture:work_first=obey]')
+        seen = []
+        assert w.wait('outcome', 20, seen), 'no outcome'
+        assert [(e['number'], e['text']) for e in seen if e['event'] == 'message'][0] == (0, 'Understood: Build'), seen
+        assert len(steers(state)) == 1 and not [e for e in seen if e['event'] == 'silent'], (steers(state), seen)
+    finally:
+        w.close()
+        shutil.rmtree(root, ignore_errors=True)
+
+
+def k20():
+    def body(w, state, ws, native):
+        for r in turn('t1', 'One'):
+            w.send(r)
+        assert w.wait('outcome', 10), 'no outcome'
+        w.close()
+        held = pathlib.Path(state) / 'writer-held'
+        held.write_text('3')
+        again = Worker('codex', str(state), 'codex')
+        try:
+            again.send(open_req(str(ws), native))
+            got = again.wait('opened', 10)
+            assert got and held.read_text() == '0', f'{got}, {held.read_text()} refusals left'
+        finally:
+            again.close()
+    codex_turns(body)
+
+
+def ends(state):
+    """The marked turns that a fixture harness ran to their end."""
+    path = pathlib.Path(state) / 'soak-events.jsonl'
+    return [e for e in map(json.loads, path.read_text().splitlines()) if e['kind'] == 'terminal'] if path.exists() else []
+
+
+def started_at(pid):
+    """When this process started; None when it does not run."""
+    try:
+        fields = pathlib.Path(f'/proc/{pid}/stat').read_text().rsplit(')', 1)[1].split()
+    except OSError:
+        return None
+    return None if fields[0] == 'Z' else fields[19]
+
+
+def below(pid):
+    """Every process below this one, with its start."""
+    found = subprocess.run(['pgrep', '-P', str(pid)], capture_output=True, text=True).stdout.split()
+    return [x for c in found for x in [(c, started_at(c)), *below(c)]]
+
+
+def left(tree):
+    return [pid for pid, start in tree if start and started_at(pid) == start]
+
+
+def left_turn(route, text, body):
+    """A worker runs a turn; `body` gets it, what opens the next worker, the
+    state directory and the native session."""
+    root = pathlib.Path(tempfile.mkdtemp(prefix='kit-left-'))
+    state, ws = str(root / 'state'), root / 'ws'
+    ws.mkdir()
+    log = open(root / 'stderr.txt', 'w')
+    workers = [Worker(route, state, 'h', stderr=log)]
+    a = workers[0]
+    try:
+        a.send(open_req(str(ws)))
+        native = a.wait('opened', 30)['native_session']
+        submit(a, 't1', text)
+        end = time.time() + 10
+        while not (root / 'state' / 'soak-events.jsonl').exists():
+            assert time.time() < end, f'{route}: the turn did not start'
+            time.sleep(0.05)
+
+        def following(recovering, stop=False, before=None):
+            b = Worker(route, state, 'h', before=before)
+            workers.append(b)
+            b.send({**open_req(str(ws), native), 'recovering': recovering})
+            if stop:
+                b.send({'op': 'interrupt', 'turn': 't1'})
+            return b
+        body(a, following, state)
+    finally:
+        log.close()
+        for w in workers:
+            if w.p.poll() is None:
+                w.p.send_signal(signal.SIGCONT)
+                w.close()
+        subprocess.run(['pkill', '-f', state], check=False)
+        shutil.rmtree(root, ignore_errors=True)
+
+
+def k21():
+    for route in ('codex', 'claude-sdk', 'claude-agent-sdk', 'acp-antigravity'):
+        def frozen(a, following, state, route=route):
+            tree = below(a.p.pid)
+            a.p.send_signal(signal.SIGSTOP)
+            a.p.stdin.close()
+            b = following(['t1'], stop=True)
+            assert b.wait('opened', 1.5) is None, f'{route}: opened beside its owner'
+            got = b.wait('opened', 15)
+            assert got and got['recovered'][0]['outcome'] is None, f'{route}: {got}'
+            assert a.p.poll() == -signal.SIGKILL, f'{route}: the owner was left: {a.p.poll()}'
+            assert not left(tree), f'{route}: opened beside {left(tree)}'
+            time.sleep(7)
+            assert not ends(state), f'{route}: the turn went on after its stop'
+        left_turn(route, 'Work [fixture:slow=8000,soak=frozen]', frozen)
+
+    def attached(a, following, state):
+        b = following(['t1'], stop=True)
+        out = a.wait('outcome', 20)
+        assert out and out['result']['result'] == 'completed', f'a live owner was disturbed: {out}'
+        assert b.wait('opened', 1) is None, 'opened beside a live owner'
+        a.close()
+        assert b.wait('opened', 10), 'never opened'
+    left_turn('codex', 'Work [fixture:slow=9000,soak=attached]', attached)
+
+
+def k22():
+    def killed(a, following, state):
+        tree = below(a.p.pid)
+        a.p.kill()
+        a.p.wait()
+        time.sleep(0.5)
+        assert left(tree), 'the fixture did not outlive its worker'
+        b = following(['t1'])
+        assert b.wait('opened', 10), 'did not open'
+        assert not left(tree), f'opened beside the harness of a dead worker: {left(tree)}'
+        time.sleep(5)
+        assert not ends(state), 'the turn of a dead worker went on'
+    # Under the supervisor the whole tree is the harness, as without it.
+    for route in ('acp-antigravity', 'claude-agent-sdk'):
+        left_turn(route, 'Work [fixture:slow=5000,soak=killed,deaf]', killed)
+
+    def unknown(a, following, state):
+        a.p.stdin.close()
+        b = following([])
+        assert b.wait('opened', 5), 'waited for a turn nobody asks for'
+        assert not ends(state)
+    for route in ('acp-antigravity', 'claude-agent-sdk'):
+        left_turn(route, 'Work [fixture:slow=8000,soak=unknown]', unknown)
+
+
+def k23():
+    def body(w, state, ws, native):
+        submit(w, 't1', 'Try [fixture:approval]')
+        assert w.wait('outcome', 15), 'no outcome'
+        said = [m['result'] for m in json.loads((pathlib.Path(state) / 'approval.json').read_text())]
+        assert said == [{'decision': 'decline'}] * 2, said
+    codex_turns(body)
+
+
+def k24():
+    for route in ('codex', 'claude-sdk', 'claude-agent-sdk', 'acp-muse'):
+        root = pathlib.Path(tempfile.mkdtemp(prefix='kit-k24-'))
+        state, ws = str(root / 'state'), root / 'ws'
+        ws.mkdir()
+        a = Worker(route, state, 'h')
+        b = None
+        try:
+            a.send(open_req(str(ws)))
+            native = a.wait('opened', 30)['native_session']
+            # The core dies with its commit: the tool is called after that.
+            submit(a, 't1', 'Build [fixture:work_first=mute,slow=1500]')
+            a.p.stdin.close()
+            assert a.p.wait(15) == 0, f'{route}: {a.p.returncode}'
+            b = Worker(route, state, 'h')
+            b.send({**open_req(str(ws), native), 'recovering': ['t1']})
+            got = b.wait('opened', 30)
+            assert got and (got['recovered'][0]['outcome'] or {}).get('result') == 'completed', f'{route}: {got}'
+            did = [e for p in pathlib.Path(state).glob('native-*.json') for e in json.loads(p.read_text()).get('effects', [])]
+            assert did and did[0]['refusals'] == 0, f'{route}: {did}'
+            assert not steers(state), f'{route}: {steers(state)}'
+        finally:
+            for w in (a, b):
+                if w and w.p.poll() is None:
+                    w.close()
+            subprocess.run(['pkill', '-f', state], check=False)
+            shutil.rmtree(root, ignore_errors=True)
+
+
+def k25():
+    def broken(a, state):
+        """The core leaves, the journal cannot be written, the turn ends."""
+        a.p.stdin.close()
+        tmp = next(pathlib.Path(state).glob('adapter-*.json')).with_suffix('.tmp')
+        end = time.time() + 10
+        while not tmp.is_dir():
+            try:
+                tmp.mkdir()
+            except FileExistsError:
+                assert time.time() < end, 'the journal is never at rest'
+        while not ends(state):
+            assert time.time() < end, 'the turn did not end'
+            time.sleep(0.05)
+        time.sleep(1.5)
+        return tmp
+
+    text = 'Work [fixture:slow=1600,soak=journal,reply=The kept answer]'
+    for route in ('codex', 'claude-sdk', 'claude-agent-sdk', 'acp-antigravity'):
+        def restored(a, following, state, route=route):
+            tmp = broken(a, state)
+            assert a.p.poll() is None, f'{route}: left with the answer unwritten: {a.p.poll()}'
+            b = following(['t1'])
+            assert b.wait('opened', 1.5) is None, f'{route}: opened beside its owner'
+            tmp.rmdir()
+            got = b.wait('opened', 20)
+            result = got and got['recovered'][0]['outcome']
+            assert result and [p['text'] for p in result.get('parts', [])] == ['The kept answer'], f'{route}: {got}'
+            assert a.p.wait(5) == 0 and len(ends(state)) == 1, f'{route}: {a.p.returncode}, {ends(state)}'
+        left_turn(route, text, restored)
+
+    for route, waits in (('codex', True), ('claude-agent-sdk', True), ('codex', False)):
+        def never(a, following, state, route=route, waits=waits):
+            broken(a, state)
+            assert a.p.poll() is None, f'{route}: left with the answer unwritten: {a.p.poll()}'
+            b = following(['t1'] if waits else [], stop=waits)
+            assert b.wait('opened', 12), f'{route}: nobody can end the worker'
+            assert a.p.wait(1) == 5, f'{route}: did not leave by itself: {a.p.returncode}'
+            said = (pathlib.Path(state).parent / 'stderr.txt').read_text()
+            assert 'journal: ' in said and 'is lost' in said, f'{route}: {said}'
+        left_turn(route, text, never)
+
+
+def k25_short():
+    """A worker that can write only the start of what names it, and nothing
+    of its journal, is still found by the next one."""
+    def short(a, following, state, waits):
+        record = json.loads(next(pathlib.Path(state).glob('adapter-*.owner')).read_text())
+        size = len(json.dumps({**record, 'natives': []}, separators=(',', ':'))) + 8
+        assert a.wait('outcome', 20), 'the turn did not end'
+        a.close()
+
+        def limit():
+            signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+            resource.setrlimit(resource.RLIMIT_FSIZE, (size, resource.getrlimit(resource.RLIMIT_FSIZE)[1]))
+        b = following(['t1'], before=limit)
+        assert b.wait('opened', 20), 'the limited worker did not open'
+        b.p.stdin.close()
+        c = following(['t1'] if waits else [], stop=waits)
+        assert c.wait('opened', 12), f'nobody can end the worker (waits: {waits})'
+        assert b.p.wait(1) == 5, f'it did not leave by itself: {b.p.returncode}'
+
+    for waits in (True, False):
+        left_turn('codex', 'Work [fixture:slow=300,soak=journal]',
+                  lambda a, following, state, waits=waits: short(a, following, state, waits))
+
+
+class Agy:
+    """One adapter of the route with its state, and what its agent recorded."""
+
+    def __init__(self, extra=(), route='acp-antigravity'):
+        self.route, self.extra = route, extra
+        self.root = pathlib.Path(tempfile.mkdtemp(prefix='kit-agy-'))
+        self.state, self.ws = self.root / 'state', self.root / 'ws'
+        self.ws.mkdir()
+        self.seen, self.w, self.outputs = [], None, None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        if self.w:
+            self.w.close()
+        shutil.rmtree(self.root, ignore_errors=True)
+
+    def open(self, native=None, extra=None, recovering=(), then=()):
+        if self.w:
+            self.w.close()
+        with open(self.root / 'stderr', 'a') as err:
+            self.w = Worker(self.route, str(self.state), 'h', self.extra if extra is None else extra, err)
+        asked = {**open_req(str(self.ws), native), 'recovering': list(recovering)}
+        if self.outputs:
+            asked['config']['outputs'] = str(self.outputs)
+        self.w.send(asked)
+        for request in then:
+            self.w.send(request)
+        got = []
+        end = time.time() + 20
+        while time.time() < end and not any(e['event'] in ('opened', 'open_failed') for e in got):
+            self.w.wait('opened', 0.2, got)
+        self.seen += got
+        return next(e for e in got if e['event'] in ('opened', 'open_failed'))
+
+    def submit(self, tid, text, attachments=(), author='human:1', place='room'):
+        prepare, commit = turn(tid, text)
+        prepare['inputs'][0].update(attachments=list(attachments), author=author, place=place)
+        self.w.send(prepare)
+        self.w.send(commit)
+
+    def outcome(self, tid, timeout=20):
+        end = time.time() + timeout
+        while time.time() < end:
+            got = self.w.wait('outcome', 0.2, self.seen)
+            if got and got['turn'] == tid:
+                return got['result']
+        raise AssertionError(f'no outcome of {tid}: {self.seen}')
+
+    def run(self, tid, text, attachments=(), **asked):
+        self.submit(tid, text, attachments, **asked)
+        return self.outcome(tid)
+
+    def answers(self, tid, **asked):
+        return bool(answer(self.run(tid, 'A question', **asked)))
+
+    def watch(self, seconds):
+        self.w.wait('never', seconds, self.seen)
+
+    def late(self):
+        return [(e.get('turn'), e['text']) for e in self.seen if e['event'] == 'late_text']
+
+    def record(self):
+        return json.loads(next(self.state.glob('native-*.json')).read_text())
+
+
+def answer(result):
+    return [p['text'] for p in result.get('parts', [])]
+
+
+def k31():
+    with Agy() as a:
+        servers = [*listed(a.root), {'name': 'elsewhere', 'command': sys.executable, 'harnesses': ['claude']}]
+        servers[0]['harnesses'] = ['antigravity']
+        a.extra = ['--mcp-servers', owner_list(a.root, servers), '--env', f'HOME={a.root}']
+        native = a.open()['native_session']
+        a.run('t1', 'Work [fixture:asks=daimon/goal_get+good/digest+good/other+elsewhere/x]')
+        yes, no = ['allow_once'] * 2, ['reject_once'] * 2
+        assert a.record()['asked'] == {'run_command': 'allow_once', 'malformed': 'reject_once', 'daimon/goal_get': yes,
+                                       'good/digest': yes, 'good/other': no, 'elsewhere/x': no}, a.record()['asked']
+        given = ['daimon', 'good', 'leaky', 'plain', 'remote']
+        assert a.record()['argv'] == ['--include-default-customizations=false'], a.record()['argv']
+        a.w.send({'op': 'relocate', 'workspace': str(a.ws)})
+        assert a.w.wait('relocated', 10), 'not relocated'
+        a.open(native)
+        assert [(m, names) for m, _, names in a.record()['opened']] == [
+            ('session/new', given), ('session/load', given), ('session/load', given)], a.record()['opened']
+        report = {s['name']: s['state'] for s in json.loads((a.state / 'mcp-servers.json').read_text())['servers']}
+        assert report['good'] == 'configured' and report['exposed'] == 'left_out' and report['elsewhere'] == 'not_selected', report
+        own = a.ws / '.agents' / 'mcp_config.json'
+        own.parent.mkdir()
+        own.write_text('{"mcpServers": {"mine": {"command": "true"}}}')
+        refused = a.open(native)
+        assert str(own) in refused.get('reason', ''), refused
+        # Without a list the agent runs as it is configured, and asks in vain.
+        assert a.open(native, [])['event'] == 'opened'
+        a.run('t2', 'Work [fixture:asks=mine/x]')
+        assert a.record()['asked']['mine/x'] == yes, a.record()['asked']
+
+
+def k31_early():
+    """What the agent asks before its session is set up gets no grant."""
+    with Agy(['--native-arg', '--asks-early']) as a:
+        listed_none = ['--mcp-servers', owner_list(a.root, []), '--env', f'HOME={a.root}', *a.extra]
+        for extra in (listed_none, a.extra):
+            no = ['reject_once'] * 2
+            native = a.open(None, extra)['native_session']
+            assert a.record()['early'] == [['initialize', *no], ['session/new', *no]], a.record()['early']
+            a.open(native, extra)
+            assert a.record()['early'] == [['initialize', *no], ['session/load', *no]], a.record()['early']
+            subprocess.run(['pkill', '-f', f'agy {a.state}'], check=False)
+            time.sleep(0.5)
+            a.run('t1', 'After its process died [fixture:asks=unlisted/other]')
+            assert a.record()['early'] == [['initialize', *no], ['session/load', *no]], a.record()['early']
+            then = [['reject_once'] * 2, ['allow_once'] * 2][extra is a.extra]
+            assert a.record()['asked'] == {'run_command': 'allow_once', 'malformed': then[0], 'unlisted/other': then}, a.record()['asked']
+            for old in a.state.glob('native-*.json'):
+                old.unlink()
+
+
+def k26():
+    with Agy() as a:
+        native = a.open()['native_session']
+        a.run('t1', 'Hello')
+        a.w.send({'op': 'relocate', 'workspace': str(a.ws)})
+        assert a.w.wait('relocated', 10), 'not relocated'
+        subprocess.run(['pkill', '-f', f'agy {a.state}'], check=False)
+        time.sleep(0.5)
+        a.run('t2', 'After its process died')
+        a.open(native)
+        a.run('t3', 'After a restart')
+        r = a.record()
+        assert [(m, own(who)) for m, who, _ in r['opened']] == [('session/new', 'k@body'), *[('session/load', 'k@body')] * 3], r['opened']
+        assert len(r['history']) == 3 and not [h for h in r['history'] if 'k@body' in h['text']], r['history']
+    with Agy(['--native-arg', '--no-append']) as a:
+        refused = a.open()
+        assert 'system rank' in refused.get('reason', ''), refused
+
+
+def k27():
+    chosen = ['--option', 'model=gemini-4-carbon', '--option', 'effort=high']
+    with Agy(chosen) as a:
+        native = a.open()['native_session']
+        a.run('t1', 'Hello')
+        subprocess.run(['pkill', '-f', f'agy {a.state}'], check=False)
+        time.sleep(0.5)
+        a.run('t2', 'After its process died')
+        a.open(native, ['--option', 'model=gemini-4-neon', '--option', 'effort=low'])
+        a.run('t3', 'With another choice')
+        used = [(p['config']['model'], p['config']['thought_level']) for p in a.record()['prompts']]
+        assert used == [('gemini-4-carbon', 'high')] * 2 + [('gemini-4-neon', 'low')], used
+        refused = a.open(native, ['--option', 'model=no-such'])
+        assert 'model no-such' in refused.get('reason', ''), refused
+
+
+def k28():
+    with Agy() as a:
+        native = a.open()['native_session']
+        # The next person's message comes while the agent works on its own.
+        first = a.run('t1', 'Remind me [fixture:background=300,wake_slow=1200,wake_text=Time is up]')
+        assert a.w.wait('late_text', 10, a.seen), 'nothing published'
+        second = a.run('t2', 'Another thing')
+        assert a.late() == [('t1', 'Looking'), ('t1', 'Time is up')], a.late()
+        for text, got in (('Remind me', first), ('Another thing', second)):
+            assert len(answer(got)) == 1 and f'Reply: human:1: {text}' in answer(got)[0], got
+        assert [p['joined'] for p in a.record()['prompts']] == [False, False], 'the prompt went into the agent\'s own turn'
+
+        # A second turn with a tool: whose report it is, nobody knows.
+        a.seen.clear()
+        a.run('t3', 'Also this [fixture:background=200,wake_text=Whose]')
+        a.watch(4.5)  # a message is whole once nothing follows it for a while
+        assert a.late() == [(None, 'Looking'), (None, 'Whose')], a.late()
+
+        # An interrupt takes a waiting prompt back, and stops the agent's turn.
+        a.seen.clear()
+        a.run('t4', 'Again [fixture:background=200,wake_slow=20000]')
+        assert a.w.wait('late_text', 10, a.seen), 'nothing published'
+        a.submit('t5', 'Never mind')
+        time.sleep(0.5)
+        a.w.send({'op': 'interrupt', 'turn': 't5'})
+        assert a.outcome('t5', 5)['result'] == 'interrupted', a.seen
+        time.sleep(0.5)  # the cancelled tool reports its end, which is no new turn
+        a.submit('t6', 'Go on')
+        a.outcome('t6', 5)
+        assert not [h for h in a.record()['history'] if 'Never mind' in h['text']], a.record()['history']
+
+        # After a restart only a new turn can have started what wakes it.
+        a.open(native)
+        a.watch(0.5)  # what the journal kept is told again
+        a.seen.clear()
+        a.run('t7', 'Last [fixture:background=200,wake_text=Unknown]')
+        a.watch(4.5)
+        assert a.late() == [('t7', 'Looking'), ('t7', 'Unknown')], a.late()
+
+    with Agy() as a:
+        # The agent dies in its own turn, with a prompt waiting: not sent, said so.
+        a.open()
+        a.run('t1', 'Remind me [fixture:background=200,wake_slow=20000]')
+        assert a.w.wait('late_text', 10, a.seen), 'nothing published'
+        a.submit('t2', 'Another thing')
+        time.sleep(0.5)
+        subprocess.run(['pkill', '-f', f'agy {a.state}'], check=False)
+        assert a.outcome('t2') == {'result': 'refused_before_work', 'reason': 'unavailable', 'reset': None}, a.seen
+        assert 'Reply' in answer(a.run('t3', 'Another thing'))[0] and a.late() == [('t1', 'Looking')], a.late()
+
+    with Agy(route='acp-goose') as a:
+        a.open()
+        a.run('t1', 'Hello [fixture:background=200]')
+        a.watch(1)
+        assert a.late() == [], a.late()
+
+
+def k28_cut():
+    with Agy() as a:
+        native = a.open()['native_session']
+        a.run('t1', 'Remind me [fixture:background=200,wake_text=Cut,wake_stall]')
+        assert a.w.wait('late_text', 10, a.seen), 'nothing published'
+        time.sleep(0.5)  # 'Cut' is on its way: no more of it comes
+        a.w.p.stdin.close()
+        a.w.p.wait(15)
+        a.seen.clear()
+        a.open(native)
+        a.watch(0.5)
+        assert a.late() == [('t1', 'Looking'), ('t1', 'Cut')], a.late()
+
+
+def k28_private():
+    """A daemon of one asker reports while another one's prompt is open: nobody
+    can tell the report from the answer, so both are kept. The one whose daemon
+    it is gets an answer, in the same place only."""
+    for asker in ({}, {'author': 'module:alert', 'place': 'internal'}):
+        with Agy() as a:
+            a.open()
+            a.run('t1', 'My alarm [fixture:background=350,wake_text=PRIVATE_A]', **asker)
+            got = a.run('t2', 'Other request [fixture:slow=1800]', author='human:2')
+            told = json.dumps([e for e in a.seen if e['event'] != 'late_text'])
+            assert got['result'] == 'completed' and answer(got) == [] and 'PRIVATE_A' not in told, (got, told)
+            assert (None, 'PRIVATE_A') in a.late() and {t for t, _ in a.late()} == {None}, a.late()
+            assert any('Reply: human:2: Other request' in text for _, text in a.late()), a.late()
+
+    with Agy() as a:
+        a.open()
+        a.run('t1', 'My alarm [fixture:background=600000]')
+        for round in ('a', 'b'):  # and in another workspace, with the same process
+            assert a.answers(round + '1'), 'the one whose daemon it is has no answer'
+            assert not a.answers(round + '2', author='human:2'), 'answered to another person'
+            assert not a.answers(round + '3', place='elsewhere'), 'answered in another place'
+            assert not a.answers(round + '4', place=None), 'answered to who knows where'
+            assert not a.answers(round + '5', author='module:alert', place='internal'), 'given to a module'
+            a.w.send({'op': 'relocate', 'workspace': str(a.ws)})
+            assert a.w.wait('relocated', 10), 'not relocated'
+        a.run('t2', 'Mine too [fixture:background=600000]', author='human:2')
+        assert not a.answers('t3') and not a.answers('t4', author='human:2'), 'two have a daemon'
+
+
+def k28_restarted():
+    """Whatever worked in the background ended with the agent's process: after
+    a restart, and after either of them dies, everybody is answered."""
+    def restart(a, native):
+        a.open(native)
+
+    def worker_dies(a, native):
+        a.submit('t2', 'More [fixture:slow=5000,background=600000]', author='module:alert', place='internal')
+        time.sleep(0.7)
+        a.w.p.kill()
+        a.w.p.wait(5)
+        a.open(native)
+
+    def agent_dies(a, native):
+        subprocess.run(['pkill', '-f', f'agy {a.state}'], check=False)
+        time.sleep(0.5)
+
+    for then in (restart, worker_dies, agent_dies):
+        with Agy() as a:
+            native = a.open()['native_session']
+            a.run('t1', 'My alarm [fixture:background=600000]')
+            assert not a.answers('b1', author='human:2'), 'answered while the daemon may report'
+            then(a, native)
+            assert a.answers('b2', author='human:2') and a.answers('b3', author='module:alert', place='internal'), then.__name__
+            assert a.answers('b4'), then.__name__
+
+
+def k28_answered():
+    """What ended with its turn leaves no doubt: whoever asks next is answered."""
+    others = {'request': {'author': 'module:session_request o-1 from Other', 'place': 'internal'},
+              'alert': {'author': 'module:alert', 'place': 'internal'},
+              'person': {'author': 'human:2'}, 'place': {'place': 'elsewhere'}}
+    with Agy() as a:
+        native = a.open()['native_session']
+        for n, work in enumerate(('work_first=mute', 'awaits=300', 'asks=any/tool')):
+            got = a.run(f't{n}', f'Build it [fixture:{work}]')
+            assert 'Reply: human:1: Build it' in answer(got)[-1], got
+            assert ('Background report' in answer(got)) == ('awaits' in work), got
+            for who, asked in others.items():
+                assert a.answers(f't{n}-{who}', **asked), f'{who} has no answer after {work}'
+        a.open(native)
+        assert a.answers('t3', author='human:2'), 'no answer after a restart'
+        # No tool ran: nothing is left.
+        assert a.run('t4', 'Hello [fixture:quota_after_work=thought]')['result'] != 'completed'
+        assert a.answers('t5', author='human:2'), 'no answer after a failure without tools'
+        assert a.late() == [], a.late()
+
+
+def k28_failed():
+    """A turn that fails may leave its work running. The agent ends the next
+    prompt only when all of that is over."""
+    with Agy() as a:
+        a.open()
+        assert a.run('t1', 'Build it [fixture:quota_after_work=tool]')['result'] != 'completed', a.seen
+        assert not a.answers('t2', author='human:2'), 'answered while the work may go on'
+        assert a.answers('t3', author='human:2'), 'no answer once it is over'
+
+
+def k28_gap():
+    """A message of the agent's own goes on after a silence, when the next
+    prompt is open already: it stays with its turn."""
+    with Agy() as a:
+        a.open()
+        a.run('t1', 'My alarm [fixture:background=200,wake_gap=4500,wake_text=PRIVATE_A]')
+        assert a.w.wait('late_text', 10, a.seen), 'nothing published'
+        got = a.run('t2', 'Another thing [fixture:slow=3000]')
+        assert len(answer(got)) == 1 and 'Another thing' in answer(got)[0] and 'VATE_A' not in answer(got)[0], got
+        assert a.late() == [('t1', 'Looking'), ('t1', 'PRI'), ('t1', 'VATE_A')], a.late()
+
+
+def k28_kept():
+    """The core dies with a prompt waiting for the agent's own turn."""
+    def left(a, native, tid, text, then=()):
+        a.submit(tid, text)
+        time.sleep(0.5)
+        owner, a.w = a.w, None
+        try:
+            owner.p.stdin.close()
+            a.seen.clear()
+            got = a.open(native, recovering=[tid], then=then)
+            assert owner.p.wait(1) == 0, 'the owner did not leave by itself'
+        finally:
+            owner.close()
+        a.watch(0.5)
+        return got['recovered'][0]['outcome']
+
+    with Agy() as a:
+        native = a.open()['native_session']
+        a.run('t1', 'Remind me [fixture:background=200,wake_slow=2500,wake_text=Time is up]')
+        assert a.w.wait('late_text', 10, a.seen), 'nothing published'
+        got = left(a, native, 't2', 'Another thing')
+        assert got and got['result'] == 'completed' and 'Another thing' in answer(got)[0], got
+        assert a.late() == [('t1', 'Looking'), ('t1', 'Time is up')], a.late()
+        assert [p['joined'] for p in a.record()['prompts']] == [False, False], 'the prompt went into the agent\'s own turn'
+
+        a.run('t3', 'Again [fixture:background=200,wake_slow=20000]')
+        assert a.w.wait('late_text', 10, a.seen), 'nothing published'
+        got = left(a, native, 't4', 'Never mind', [{'op': 'interrupt', 'turn': 't4'}])
+        assert got and got['result'] == 'interrupted', got
+        assert not [h for h in a.record()['history'] if 'Never mind' in h['text']], a.record()['history']
+
+
+def k29():
+    soon, later = int(time.time()) + 3600, int(time.time()) + 7200
+    def utc(t):
+        return time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(t))
+    with Agy() as a:
+        a.open()
+        (a.state / 'usage.json').write_text(json.dumps({'status': 'SUCCESS', 'command': {'name': 'usage', 'data': {'groups': [
+            {'description': 'Models within this group: Gemini 4 Neon, Gemini 4 Carbon',
+             'buckets': [{'remaining_fraction': 0, 'reset_time': utc(later)}, {'remaining_fraction': 0.4, 'reset_time': utc(soon)}]},
+            {'description': 'Models within this group: Other', 'buckets': [{'remaining_fraction': 0, 'reset_time': utc(soon)}]}]}}}))
+        quota = {'result': 'refused_before_work', 'reason': 'quota'}
+        assert a.run('t1', 'A [fixture:quota_once]') == {**quota, 'reset': later * 1000}, a.seen
+        said = f'You have exhausted your quota on this model. It resets at {utc(soon)}.'
+        assert a.run('t2', f'B [fixture:refuse={said}]') == {**quota, 'reset': soon * 1000}, a.seen
+        (a.state / 'usage.json').unlink()
+        assert a.run('t3', 'C [fixture:quota_once]') == {**quota, 'reset': None}, a.seen
+        for tid, how in (('t4', 'quota_after_work'), ('t5', 'quota_after_work=thought')):
+            got = a.run(tid, f'{tid} [fixture:{how}]')
+            assert got['result'] == 'interrupted' and got['cause']['cause'] == 'quota_after_work', got
+        assert a.run('t6', 'D [fixture:refuse=Rate limit reached (429)]') == {'result': 'uncertain'}, a.seen
+        quoted = f'The log says: {said}'
+        assert a.run('t7', f'E [fixture:refuse={quoted}]') == {'result': 'uncertain'}, a.seen
+        # It may have run the command it was allowed.
+        got = a.run('t8', 'F [fixture:asked_quota]')
+        assert got['result'] == 'interrupted' and got['cause']['cause'] == 'quota_after_work', got
+
+
+class Accounts(Agy):
+    """Antigravity with the owner's accounts: each a HOME with its quota."""
+
+    def __init__(self, names=('one', 'two', 'three'), extra=()):
+        super().__init__()
+        self.names = names
+        self.extra = ['--env', f'HOME={self.root}', *extra]
+        for n in names:
+            self.extra += ['--option', f'account={n}={self.home(n)}']
+            (self.home(n) / '.gemini' / 'antigravity-cli').mkdir(parents=True)
+            self.settings(n, useG1Credits=False)
+            self.usage(n, 0.5)
+        self.extra += ['--option', 'model=gemini-4-neon']
+
+    def home(self, name):
+        return self.root / 'accounts' / name
+
+    def settings(self, name, **values):
+        (self.home(name) / '.gemini' / 'antigravity-cli' / 'settings.json').write_text(json.dumps(values))
+
+    def usage(self, name, left, reset=None, **others):
+        at = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(reset or time.time() + 3600))
+        (self.home(name) / 'usage.json').write_text(json.dumps({'status': 'SUCCESS', 'command': {'name': 'usage', 'data': {'groups': [
+            {'description': f'Models within this group: Gemini 4 {model}', 'buckets': [{'remaining_fraction': some, 'reset_time': at}]}
+            for model, some in {'Neon': left, **others}.items()]}}}))
+
+    @contextlib.contextmanager
+    def held(self, name, what):
+        """While the account is at this step (`usage`, `load`) and waits."""
+        hold = self.home(name) / f'hold-{what}'
+        hold.touch()
+        yield lambda: self.until(f'{name} at {what}', (self.home(name) / f'at-{what}').exists)
+        self.watch(0.3)  # what was sent meanwhile has arrived
+        hold.unlink()
+
+    def until(self, what, fn):
+        end = time.time() + 10
+        while not fn():
+            assert time.time() < end, f'not {what}: {self.seen}'
+            time.sleep(0.02)
+
+    def limit(self, name, **error):
+        (self.home(name) / 'limit').write_text(json.dumps(error or {'code': -32000, 'message': 'You have exhausted your quota on this model.'}))
+
+    def ran(self):
+        return [pathlib.Path(p['home']).name for p in self.record()['prompts']]
+
+
+def k85():
+    later, soon = int(time.time()) + 7200, int(time.time()) + 3600
+    picture = b'\x89PNG not really'
+    digest = hashlib.sha256(picture).hexdigest()
+    with Accounts() as a:
+        originals = a.root / 'originals'
+        originals.mkdir()
+        (originals / digest).write_bytes(picture)
+        a.extra += ['--option', f'attachments={originals}', '--env', 'GEMINI_API_KEY=x']
+        native = a.open()['native_session']
+        assert a.answers('t1') and a.ran() == ['one'], (a.ran(), a.seen)
+        # Refused before any activity: the same prompt, once, on the next one.
+        a.limit('one')
+        a.limit('two', code=429, message='Too many requests')
+        shown = [{'name': 'p.png', 'media_type': 'image/png', 'bytes': len(picture), 'digest': 'sha256:' + digest}]
+        assert answer(a.run('t2', 'Look', shown)), a.seen
+        r = a.record()
+        assert a.ran() == ['one', 'one', 'two', 'three'] and len(r['history']) == 2, (a.ran(), r['history'])
+        assert [len(p['images']) for p in r['prompts']] == [0, 1, 1, 1] and not any(p['paid'] for p in r['prompts']), r['prompts']
+        assert [m for m, *_ in r['opened']] == ['session/new', 'session/load', 'session/load'], r['opened']
+        assert [e['event'] for e in a.seen].count('outcome') == 2, a.seen
+        # What refused is not asked again, also before it is.
+        assert a.answers('t3') and a.ran()[-1] == 'three' and len(a.ran()) == 5, a.ran()
+        # After activity nothing runs again; none is left for the next turn.
+        for n, reset in (('one', later), ('two', later), ('three', soon)):
+            a.usage(n, 0, reset)
+        got = a.run('t4', 'Work [fixture:quota_after_work]')
+        assert got['result'] == 'interrupted' and got['cause']['cause'] == 'quota_after_work' and len(a.ran()) == 6, got
+        a.open(native)
+        assert a.run('t5', 'More') == {'result': 'refused_before_work', 'reason': 'quota', 'reset': soon * 1000}, a.seen
+        assert len(a.ran()) == 6, a.ran()
+    with Accounts(('one', 'two')) as a:
+        a.open()
+        a.run('t1', 'Work [fixture:quota_after_work]')
+        assert a.answers('t2') and a.ran() == ['one', 'two'], a.ran()
+    with Accounts(('one', 'two')) as a:
+        # The last one refuses too: its turn is, with the earliest reset.
+        a.open()
+        for n, reset in (('one', soon), ('two', later)):
+            a.limit(n)
+            a.usage(n, 0.5, reset)
+        a.w.send(turn('t0', 'x')[0])  # its quota is read before it is gone
+        assert a.w.wait('prepared', 10), 'not prepared'
+        for n, reset in (('one', soon), ('two', later)):
+            a.usage(n, 0, reset)
+        a.w.send(turn('t0', 'x')[1])
+        assert a.outcome('t0') == {'result': 'refused_before_work', 'reason': 'quota', 'reset': soon * 1000}, a.seen
+
+
+def k85_stays():
+    """Another account is another process: work in the background would end."""
+    with Accounts(('one', 'two')) as a:
+        a.open()
+        assert a.run('t1', 'Work [fixture:background=60000]')['result'] == 'completed'
+        a.limit('one')
+        assert a.run('t2', 'More')['reason'] == 'quota' and a.ran() == ['one', 'one'], a.ran()
+        assert a.run('t3', 'More')['reason'] == 'quota' and a.ran() == ['one', 'one'], a.ran()
+
+
+def k85_stopped():
+    """A Stop on its way while the account changes: the prompt runs nowhere."""
+    with Accounts(('one', 'two')) as a:
+        a.open()
+        a.run('t1', 'First')
+        [(agent, _)] = below(a.w.p.pid)
+        os.kill(int(agent), signal.SIGSTOP)
+        a.limit('one')
+        a.submit('t2', 'Second')
+        a.watch(0.5)
+        a.w.send({'op': 'interrupt', 'turn': 't2'})
+        a.watch(0.5)
+        os.kill(int(agent), signal.SIGCONT)
+        assert a.outcome('t2')['result'] == 'interrupted' and a.ran() == ['one', 'one'], (a.ran(), a.seen)
+    for what in ('usage', 'load'):
+        with Accounts(('one', 'two')) as a:
+            a.open()
+            a.run('t1', 'First')
+            a.limit('one')
+            with a.held('two', what) as there:
+                a.submit('t2', 'Second')
+                there()
+                a.w.send({'op': 'interrupt', 'turn': 't2'})
+            assert a.outcome('t2')['result'] == 'interrupted' and a.ran() == ['one', 'one'], (what, a.ran(), a.seen)
+            # The session goes on, and knows nothing of that prompt.
+            assert a.answers('t3') and a.ran() == ['one', 'one', 'two'], (what, a.ran())
+            assert 'Second' not in json.dumps(a.record()['history']), (what, a.record()['history'])
+
+
+def k85_evidence():
+    """Only the known refusal is one: a text that quotes it, or another error,
+    proves nothing, and nothing runs again."""
+    refusal = 'You have exhausted your quota on this model.'
+    for said in ('Internal error reading log with RESOURCE_EXHAUSTED in it', 'Internal error: line 429', 'Internal error: 503 lines',
+                 f'{refusal} Quota resets at 2099-01-01T00:00:00Z. Error reading the result.',
+                 f'{refusal} It resets at an unknown time. Last tool completed before failure.'):
+        with Accounts(('one', 'two')) as a:
+            a.open()
+            assert a.run('t1', f'A [fixture:refuse={said}]') == {'result': 'uncertain'}, (said, a.seen)
+            assert a.ran() == ['one'], (said, a.ran())
+
+
+def k85_model():
+    """What is known of an account is of one model: another one has its own quota."""
+    with Accounts(('one', 'two')) as a:
+        registry = a.root / 'registry.toml'
+
+        def family(model):
+            registry.write_text(f'schema = "daimon.model-registry/v1"\n[families."google:kit"]\nmodel = "gemini-4-{model}"\n')
+        family('neon')
+        a.extra[-1] = 'model=google:kit'
+        a.extra += ['--option', f'model-registry={registry}']
+        a.usage('one', 0, Carbon=0.75)
+        a.usage('two', 0.5, Carbon=0.75)
+        a.open()
+        a.run('t1', 'Work [fixture:quota_after_work]')
+        assert a.ran() == ['two'] and a.run('t2', 'More')['reason'] == 'quota', (a.ran(), a.seen)
+        family('carbon')
+        assert a.answers('t3') and a.ran() == ['two', 'one'], (a.ran(), a.seen)
+        assert a.record()['prompts'][-1]['config']['model'] == 'gemini-4-carbon', a.record()['prompts'][-1]
+        family('neon')
+        assert a.run('t4', 'More')['reason'] == 'quota' and len(a.ran()) == 2, (a.ran(), a.seen)
+
+
+def k85_paid():
+    """An account that may be charged is out; with no other nothing opens."""
+    for paid in ({}, {'useG1Credits': True}, {'useG1Credits': False, 'modelProvider': 'gemini'}):
+        with Accounts(('one', 'two')) as a:
+            a.settings('one', **paid)
+            a.open()
+            assert a.answers('t1') and a.ran() == ['two'], (paid, a.ran())
+            a.settings('two', **paid)
+            assert a.run('t2', 'More') == {'result': 'refused_before_work', 'reason': 'unavailable', 'reset': None}, a.seen
+            assert a.open()['event'] == 'open_failed' and a.ran() == ['two'], (paid, a.seen)
+    with Accounts(('one', 'two')) as a:
+        shared = a.home('one') / '.gemini' / 'config' / 'config.json'
+        shared.parent.mkdir()
+        shared.write_text('{"userSettings": {"useAiCredits": true}}')
+        a.open()
+        assert a.answers('t1') and a.ran() == ['two'], a.ran()
+
+    # Its settings change while it is being taken: they are read again after
+    # each wait, before the agent starts and before it gets the prompt.
+    def credits(a, name):
+        a.settings(name, useG1Credits=True)
+
+    def key(a, name):
+        a.settings(name, useG1Credits=False, modelProvider='gemini')
+
+    def shared(a, name):
+        (a.home(name) / '.gemini' / 'config').mkdir()
+        (a.home(name) / '.gemini' / 'config' / 'config.json').write_text('{"userSettings": {"useAiCredits": true}}')
+
+    def gone(a, name):
+        (a.home(name) / '.gemini' / 'antigravity-cli' / 'settings.json').unlink()
+    out = {'result': 'refused_before_work', 'reason': 'unavailable', 'reset': None}
+    for what, change in [('usage', c) for c in (credits, key, shared, gone)] + [('load', credits)]:
+        with Accounts(('one', 'two')) as a:
+            a.open()
+            a.run('t1', 'First')
+            a.limit('one')
+            with a.held('two', what) as there:
+                a.submit('t2', 'Second')
+                there()
+                change(a, 'two')
+            assert a.outcome('t2') == out and a.ran() == ['one', 'one'], (what, change.__name__, a.ran(), a.seen)
+            assert len(a.record()['opened']) == (1 if what == 'usage' else 2), (what, change.__name__, a.record()['opened'])
+    with Accounts(('one', 'two')) as a:
+        a.open()
+        a.w.send(turn('t1', 'First')[0])
+        assert a.w.wait('prepared', 10), 'not prepared'
+        credits(a, 'one')
+        a.w.send(turn('t1', 'First')[1])
+        assert a.outcome('t1') == out and 'prompts' not in a.record(), a.seen
+        assert a.answers('t2') and a.ran() == ['two'], (a.ran(), a.seen)
+
+
+def k30():
+    with Agy() as a:
+        originals = a.root / 'originals'
+        originals.mkdir()
+        a.extra = ['--option', f'attachments={originals}']
+        a.open()
+        picture = b'\x89PNG not really'
+        digest = hashlib.sha256(picture).hexdigest()
+        (originals / digest).write_bytes(picture)
+
+        def attached(d):
+            return [{'name': 'p.png', 'media_type': 'image/png', 'bytes': len(picture), 'digest': 'sha256:' + d}]
+        assert a.run('t1', 'Look', attached(digest))['result'] == 'completed'
+        a.run('t2', 'And without')
+        assert a.run('t3', 'Lost', attached('0' * 64)) == {'result': 'refused_before_work', 'reason': 'unavailable', 'reset': None}, a.seen
+        r = a.record()
+        assert [p['images'] for p in r['prompts']] == [[['image/png', digest]], []], r['prompts']
+
+
+class Muse(Agy):
+    """One adapter of the Muse route; its sessions, oldest first."""
+
+    def __init__(self, extra=()):
+        super().__init__(extra, 'acp-muse')
+        self.extra = [*extra, '--env', f'HOME={self.root}']
+        self.state.mkdir()
+
+    def put(self, name, value):
+        (self.state / name).write_text(json.dumps(value))
+
+    def records(self):
+        found = [json.loads(p.read_text()) for p in self.state.glob('native-*.json')]
+        return sorted(found, key=lambda r: r['history'][0]['t'] if r['history'] else time.time())
+
+
+UNAVAILABLE = {'result': 'refused_before_work', 'reason': 'unavailable', 'reset': None}
+
+
+def k40():
+    with Muse() as a:
+        native = a.open()['native_session']
+        a.run('t1', 'Hello')
+        a.w.send({'op': 'relocate', 'workspace': str(a.root)})
+        assert a.w.wait('relocated', 10), 'not relocated'
+        subprocess.run(['pkill', '-f', f'muse {a.state}'], check=False)
+        time.sleep(0.5)
+        assert a.run('t2', 'After its process died')['result'] == 'completed', a.seen
+        a.open(native)
+        a.run('t3', 'After a restart')
+        r = a.record()
+        start, resume = 'session/start', 'session/resume'
+        assert [[m, ws, own(who)] for m, ws, who in r['opened']] == [[start, str(a.ws), 'k@body'], [resume, str(a.root), 'k@body'],
+                               [resume, str(a.root), 'k@body'], [resume, str(a.ws), 'k@body']], r['opened']
+        assert not [h for h in r['history'] if 'k@body' in h['text']], r['history']
+        assert '--contributor-mode on' in ' '.join(r['argv']), r['argv']
+
+        # An API key is another way to pay: no prompt reaches Muse.
+        for account in ({'state': 'apiKey', 'credentialRequired': True}, {'state': 'accountLogin', 'credentialRequired': False}):
+            a.put('muse-account.json', account)
+            assert a.run('t4', 'Not this way') == UNAVAILABLE, a.seen
+        (a.state / 'muse-account.json').unlink()
+        assert len(a.record()['history']) == 3, a.record()['history']
+        assert a.run('t5', 'Now')['result'] == 'completed', a.seen
+
+        a.put('muse-forgets', True)
+        a.open(native)
+        assert a.run('t6', 'Who are you') == {'result': 'uncertain'}, a.seen
+
+
+def k41():
+    with Muse() as a:
+        servers = [*listed(a.root), {'name': 'elsewhere', 'command': sys.executable, 'harnesses': ['claude']}]
+        servers[0]['harnesses'] = ['muse']
+        none, a.extra = a.extra, [*a.extra, '--mcp-servers', owner_list(a.root, servers)]
+        native = a.open()['native_session']
+        a.run('t1', 'Hello')
+        used = json.loads((a.state / 'mcp-used.json').read_text())
+        assert set(used) == {'daimon', 'good', 'plain', 'leaky', 'remote'}, sorted(used)
+        good = used['good']
+        assert good['digest']['result']['content'][0]['text'] == hashlib.sha256(TOKEN.encode()).hexdigest(), good
+        assert good['tools'] == ['digest'] and 'error' in good['other'], f'a tool outside the list: {good}'
+        assert used['remote'] == {'url': 'http://127.0.0.1:9/mcp'}, used['remote']
+        assert TOKEN not in json.dumps(a.record()), 'the secret is in the command line'
+        assert states(a.state)['good'] == 'configured' and states(a.state)['elsewhere'] == 'not_selected', states(a.state)
+
+        mine = {'mine': {'command': 'true'}}
+        for own in (a.ws / '.mcp.json', a.root / '.config' / 'muse' / 'settings.json'):
+            own.parent.mkdir(parents=True, exist_ok=True)
+            own.write_text(json.dumps({'mcpServers': mine}))
+            refused = a.open(native)
+            assert str(own) in refused.get('reason', ''), refused
+            assert a.open(native, none)['event'] == 'opened', 'without a list Muse runs as it is configured'
+            own.unlink()
+        a.open(native)
+        a.put('muse-plugins.json', mine)
+        assert a.run('t2', 'With a plugin') == UNAVAILABLE, a.seen
+        refused = a.open(native)
+        assert 'outside the owner\'s list: "mine"' in refused.get('reason', ''), refused
+        assert len(a.record()['history']) == 1, a.record()['history']
+
+
+def k42():
+    later = (int(time.time()) + 7200) * 1000
+    with Muse() as a:
+        a.open()
+        quota = {'result': 'refused_before_work', 'reason': 'quota'}
+        assert a.run('t1', f'A [fixture:quota_once,quota_reset={later}]') == {**quota, 'reset': later}, a.seen
+        assert a.run('t2', 'B [fixture:quota_once]') == {**quota, 'reset': None}, a.seen
+        for tid, how in (('t3', 'quota_after_work'), ('t4', 'quota_after_work=log')):
+            got = a.run(tid, f'{tid} [fixture:{how},quota_reset={later}]')
+            assert got['result'] == 'interrupted' and got['cause']['cause'] == 'quota_after_work', got
+        assert a.run('t5', 'C [fixture:refuse=API error 429: slow down]') == {'result': 'uncertain'}, a.seen
+        assert a.run('t6', 'D [fixture:busy_once]') == {'result': 'refused_before_work', 'reason': 'busy', 'reset': None}, a.seen
+
+
+def k43():
+    with Muse() as a:
+        plain, lean = a.extra, [*a.extra, '--option', 'lean-resume-tokens=5000']
+        (a.ws / 'CONTINUITY.md').write_text('We build a bridge.')
+        native = a.open(None, lean)['native_session']
+        a.run('t1', 'First [fixture:tokens=4999]')
+        a.run('t2', 'Second [fixture:tokens=5000]')
+        a.run('t3', '/status [fixture:tokens=5000]')
+        assert len(a.records()) == 1, 'renewed below the threshold, or for a command'
+        a.open(native, plain)
+        a.run('t4', 'Fourth [fixture:tokens=5000]')
+        assert len(a.records()) == 1, 'renewed without the option'
+
+        def renewed(tid, text):
+            a.submit(tid, text)
+            call = a.w.wait('controller_call', 10, a.seen)
+            assert call and call['turn'] is None and call['op']['op'] == 'goal_get', a.seen
+            goal = {'objective': 'Reach the other side', 'revision': 1, 'status': 'active'}
+            a.w.send({'op': 'controller', 'call': call['call'], 'reply': {'reply': 'ok', 'goal': goal, 'consultation': None}})
+            return a.outcome(tid)
+        assert a.open(native, lean)['native_session'] == native
+        assert renewed('t5', 'Fifth')['result'] == 'completed', a.seen
+        old, new = a.records()
+        assert old['id'] == native and len(old['history']) == 4, old['history']
+        assert (a.state / 'muse-sessions' / native / 'view.json').exists(), 'the history is gone'
+        seed, _, said = new['history'][0]['text'].partition('[end Gateway continuity block]\n\n')
+        assert said.startswith('human:1: Fifth') and seed.startswith('[Gateway continuity block sha256:'), new['history']
+        for part in ('(CONTINUITY.md):\nWe build a bridge.', 'goal (active):\nReach the other side', 'Human: human:1: First',
+                     'Daimon: Reply: human:1: Fourth'):
+            assert part in seed, (part, seed)
+        assert own(new['identity']) == 'k@body', new
+
+        # The core knows one id; the new session goes on after a restart.
+        got = a.open(native, lean, recovering=['t5'])
+        assert got['native_session'] == native and got['recovered'][0]['outcome']['result'] == 'completed', got
+        a.run('t6', 'Sixth [fixture:tokens=5000]')
+        assert [len(r['history']) for r in a.records()] == [4, 2], a.records()
+
+        # A new session whose first prompt never came is not gone on with.
+        a.put('muse-account.json', {'state': 'apiKey', 'once_open': True})
+        assert renewed('t7', 'Seventh') == UNAVAILABLE, a.seen
+        (a.state / 'muse-account.json').unlink()
+        a.open(native, plain)
+        a.run('t8', 'Eighth [fixture:tokens=5000]')
+        assert sorted(len(r['history']) for r in a.records()) == [0, 3, 4], a.records()
+        (a.state / 'muse-finds-empty').touch()
+        a.open(native, lean)
+        a.put('muse-account.json', {'state': 'apiKey', 'once_open': True})
+        assert renewed('t9', 'Ninth') == UNAVAILABLE, a.seen
+        (a.state / 'muse-account.json').unlink()
+        a.open(native, plain)
+        a.run('t10', 'Tenth')
+        assert sorted(len(r['history']) for r in a.records()) == [0, 0, 4, 4], a.records()
+        refused = a.open(native, [*plain, '--option', 'lean-resume-tokens=1000'])
+        assert 'between 1024 and 4000000' in refused.get('reason', ''), refused
+
+
+def k44():
+    with Muse() as a:
+        originals = a.root / 'originals'
+        originals.mkdir()
+        a.extra += ['--option', f'attachments={originals}']
+        a.open()
+        picture = b'\x89PNG not really'
+        digest = hashlib.sha256(picture).hexdigest()
+        (originals / digest).write_bytes(picture)
+
+        def attached(d):
+            return [{'name': 'p.png', 'media_type': 'image/png', 'bytes': len(picture), 'digest': 'sha256:' + d}]
+        assert a.run('t1', 'Look', attached(digest))['result'] == 'completed'
+        a.run('t2', 'And without')
+        assert a.run('t3', 'Lost', attached('0' * 64)) == UNAVAILABLE, a.seen
+        r, kept = a.record(), f'telegram_images/{digest}.png'
+        assert r['images'] == [[['image/png', digest]], []], r['images']
+        assert (a.ws / kept).read_bytes() == picture
+        assert [kept in h['text'] for h in r['history']] == [True, False], r['history']
+
+
+def k45():
+    with Muse() as a:
+        a.open()
+        first = a.run('t1', 'Remind me [fixture:background=300,wake_slow=1200,wake_text=Time is up]')
+        time.sleep(0.6)
+        second = a.run('t2', 'Another thing')
+        assert a.late() == [('t1', 'Time is up')], a.late()
+        for text, got in (('Remind me', first), ('Another thing', second)):
+            assert len(answer(got)) == 1 and f'Reply: human:1: {text}' in answer(got)[0], got
+
+        a.run('t3', 'Again [fixture:background=200,wake_slow=20000]')
+        time.sleep(0.5)
+        a.submit('t4', 'Never mind')
+        time.sleep(0.3)
+        a.w.send({'op': 'interrupt', 'turn': 't4'})
+        assert a.outcome('t4', 5) == {'result': 'interrupted', 'cause': {'cause': 'requested'}}, a.seen
+        assert 'Go on' in answer(a.run('t5', 'Go on'))[0]
+        assert not [h for h in a.record()['history'] if 'Never mind' in h['text']], a.record()['history']
+        assert a.late() == [('t1', 'Time is up')], a.late()
+
+
+def k46():
+    with Muse() as a:
+        native = a.open()['native_session']
+        a.run('t1', 'Write [fixture:approval]')
+        said = json.loads((a.state / 'approval.json').read_text())
+        assert (said['approvalId'], said['choiceId'], said['requirementId']) == ('ap-1', 'c-no', {'stage': 1}), said
+        a.w.close()
+        holder = subprocess.Popen(['flock', str(a.state / 'muse-sessions' / native / 'lock'), 'sleep', '1.5'])
+        try:
+            time.sleep(0.3)
+            assert a.open(native)['event'] == 'opened', a.seen
+        finally:
+            holder.wait()
+        assert a.run('t2', 'Hello')['result'] == 'completed', a.seen
+
+
+def k47():
+    with Muse() as a:
+        native = a.open()['native_session']
+        (a.state / 'muse-finds-empty').touch()
+        assert a.open(native)['event'] == 'opened', a.seen
+        (a.state / 'muse-finds-empty').unlink()
+        assert a.open(native)['event'] == 'opened', a.seen
+        (a.root / 'moved').mkdir()
+        a.w.send({'op': 'relocate', 'workspace': str(a.root / 'moved')})
+        assert a.w.wait('relocated', 10), 'not relocated'
+        assert a.run('t1', 'Hello')['result'] == 'completed', a.seen
+        assert a.open(native, recovering=['t1'])['native_session'] == native, a.seen
+        assert 'I remember 1 earlier' in answer(a.run('t2', 'Again'))[0], a.seen
+        for held in a.state.glob('muse-sessions/*/view.json'):
+            held.unlink()
+        lost = a.open(native)
+        assert 'sessionNotFound' in lost.get('reason', ''), ('a lost session was taken for an empty one', lost)
+
+
+def k48():
+    """A prompt is taken back while Muse runs a turn of its own: the stop is
+    done when that turn is over, or the process is."""
+    def waiting(a, how):
+        a.open()
+        a.run('t1', f'Again [fixture:background=200,wake_slow=20000,wake_stop={how},wake_text=TOO_LATE]')
+        time.sleep(0.5)
+        a.submit('t2', 'Never mind')
+        time.sleep(0.3)
+        a.w.send({'op': 'interrupt', 'turn': 't2'})
+        return time.time()
+    with Muse() as a:
+        asked = waiting(a, 'late')
+        assert a.outcome('t2', 5) == {'result': 'interrupted', 'cause': {'cause': 'requested'}}, a.seen
+        assert time.time() - asked > 1, 'told as stopped while a turn ran'
+        assert 'Go on' in answer(a.run('t3', 'Go on'))[0], a.seen
+    with Muse() as a:
+        waiting(a, 'refused')
+        assert a.w.p.wait(8) == 5, 'the turn that does not stop was left running'
+        a.watch(0.3)
+        assert not [e for e in a.seen if e['event'] == 'outcome' and e['turn'] == 't2'], a.seen
+        assert a.late() == [], a.late()
+
+
+def k49():
+    """The old session is left only when nothing in it can still report."""
+    with Muse(['--option', 'lean-resume-tokens=1024']) as a:
+        native = a.open()['native_session']
+        a.run('t1', 'First [fixture:tokens=5000,background=1200,wake_text=Ready]')
+        assert a.run('t2', 'Second [fixture:tokens=5000]')['result'] == 'completed', a.seen
+        assert a.w.wait('late_text', 5, a.seen) and a.late() == [('t1', 'Ready')], a.seen
+        a.run('t3', 'Third [fixture:tokens=5000]')
+        assert len(a.records()) == 1, 'renewed before the report was seen to be over'
+        a.put('muse-schedules.json', [{'jobId': 'j'}])
+        a.run('t4', 'Fourth [fixture:tokens=5000]')
+        assert len(a.records()) == 1, 'renewed with something planned'
+        (a.state / 'muse-schedules.json').unlink()
+
+        # A refused prompt, or one taken back, uses nothing up.
+        assert a.run('t5', 'Fifth [fixture:busy_once]')['reason'] == 'busy', a.seen
+        assert len(a.records()) == 2, 'not renewed'
+        assert a.run('t6', 'Sixth')['result'] == 'completed', a.seen
+        a.run('t7', 'Seventh')
+        refused, sixth, seventh = [h['text'] for h in a.records()[-1]['history']]
+        assert 'Human: human:1: First' in refused and 'Human: human:1: First' in sixth, sixth
+        assert 'continuity block' not in seventh, seventh
+        assert a.open(native)['event'] == 'opened', a.seen
+
+
+def k50():
+    """Which session is in use is never guessed."""
+    def opens(a, native):
+        got = a.open(native)
+        return got['event'] == 'opened' or got['reason']
+
+    with Muse() as a:
+        native = a.open()['native_session']
+        assert a.run('t1', 'A [fixture:busy_once]')['reason'] == 'busy', a.seen
+        assert opens(a, native) is True, 'a session whose one prompt was refused is lost'
+        blocked = a.state / f'muse-session-{native}.tmp'
+        blocked.mkdir()
+        assert a.run('t2', 'Hello') == UNAVAILABLE, a.seen
+        assert not [h for r in a.records() for h in r['history'] if 'Hello' in h['text']], a.records()
+        blocked.rmdir()
+        assert a.run('t3', 'Hello')['result'] == 'completed', a.seen
+        for held in a.state.glob('muse-sessions/*/view.json'):
+            held.unlink()
+        assert 'sessionNotFound' in str(opens(a, native)), 'a used session was replaced'
+
+    with Muse(['--option', 'lean-resume-tokens=1024']) as a:
+        native = a.open()['native_session']
+        a.run('t1', 'First [fixture:tokens=5000]')
+        a.run('t2', 'Second')
+        assert len(a.records()) == 2, 'not renewed'
+        kept = a.state / f'muse-session-{native}.json'
+        for broken in ('{"session": "', '{}', '[]'):
+            whole = kept.read_text()
+            kept.write_text(broken)
+            assert kept.name in str(opens(a, native)), 'went on in an older session'
+            assert kept.read_text() == broken, 'written over'
+            kept.write_text(whole)
+        assert opens(a, native) is True, a.seen
+        assert 'I remember 1 earlier' in answer(a.run('t3', 'Third'))[0], a.seen
+
+
+def k51():
+    """What another asker has in the background may be told in any turn, so the
+    text of that turn is kept for nobody; once it is over there is no doubt."""
+    for other in ({'author': 'human:2'}, {'place': 'elsewhere'}, {'author': 'module:alert', 'place': 'internal'}):
+        with Muse() as a:
+            native = a.open()['native_session']
+            a.run('t1', 'Mine [fixture:background=600,wake_joins,wake_text=PRIVATE_A]')
+            got = a.run('t2', 'Other request [fixture:slow=1500]', **other)
+            told = json.dumps([e for e in a.seen if e['event'] != 'late_text'])
+            assert got['result'] == 'completed' and answer(got) == [] and 'PRIVATE_A' not in told, (got, told)
+            assert (None, 'PRIVATE_A') in a.late() and {t for t, _ in a.late()} == {None}, a.late()
+            assert a.answers('t3', **other), 'no answer when all is over'
+
+    with Muse() as a:
+        native = a.open()['native_session']
+        a.run('t1', 'Mine [fixture:background=600,wake_joins,wake_text=My report]')
+        got = answer(a.run('t2', 'More [fixture:slow=1500]'))
+        assert 'My report' in got and 'More' in got[-1] and a.late() == [], (got, a.late())
+        a.run('t3', 'Long [fixture:background=600000]')
+        assert a.answers('t4') and not a.answers('t5', author='human:2'), 'answered while the other one has work'
+        (a.state / 'muse-fires').write_text('next')
+        assert not a.answers('t6') and a.answers('t7', author='human:3') is False, 'what a schedule brings has no known asker'
+
+
+def k51_restart():
+    """Work in the background ends with its process. What Muse still tells of
+    it, or of a schedule, goes to nobody, and then there is no doubt left."""
+    def die(a):
+        a.w.p.kill()
+        a.w.p.wait()
+        subprocess.run(['pkill', '-9', '-f', f'muse {a.state}'], check=False)
+
+    def close(a):
+        a.w.close()
+
+    secret = 'PRIVATE_A'
+    for end in (die, close):
+        with Muse() as a:
+            native = a.open()['native_session']
+            a.run('t1', f'Mine [fixture:background=600000,wake_text={secret}]')
+            assert not a.answers('t2', author='human:2'), 'it is at work'
+            end(a)
+            a.open(native)
+            assert a.answers('t3', author='human:2'), 'it ended with its process'
+
+            a.run('t4', f'Mine [fixture:background=600000,monitor,wake_text={secret}]')
+            end(a)
+            assert a.open(native)['event'] == 'opened', a.seen
+            if end is close:
+                assert a.w.wait('late_text', 5, a.seen), a.seen
+                a.watch(0.3)
+            got = a.run('t5', 'A question', author='human:2')
+            assert secret not in json.dumps([e for e in a.seen if e['event'] != 'late_text']), a.seen
+            assert (None, secret) in a.late(), a.late()
+            assert bool(answer(got)) == (end is close), (got, 'told in a turn of its own only after an ordered end')
+            assert a.answers('t6', author='human:2'), 'no answer when all is over'
+
+            # A schedule fires, and its turn leaves work in the background.
+            (a.state / 'muse-fires').write_text('idle')
+            assert a.w.wait('late_text', 5, a.seen), a.seen
+            assert (None, 'Fired') in a.late(), a.late()
+            assert not a.answers('t7', author='human:2'), 'the work of a schedule has no known asker'
+            end(a)
+            a.open(native)
+            assert a.answers('t8', author='human:2') and 'PRIVATE_SCHEDULE' not in json.dumps(a.seen), a.seen
+
+    # A worker that dies in the middle of a prompt leaves nobody without answers.
+    with Muse() as a:
+        native = a.open()['native_session']
+        a.submit('t1', 'Mine [fixture:slow=5000]')
+        time.sleep(0.6)
+        die(a)
+        a.open(native)
+        assert a.answers('t2', author='human:2'), 'no answer after a worker that died'
+
+
+def k52():
+    """Work that is left can run as soon as its session opens: on another way
+    to pay nothing opens, and with the subscription it goes on."""
+    with Muse() as a:
+        native = a.open()['native_session']
+        a.run('t1', 'Mine [fixture:background=600000,monitor]')
+        (a.state / 'muse-fires').write_text('idle')
+        assert a.w.wait('late_text', 5, a.seen), a.seen
+        a.w.close()
+        before = a.record()
+        a.put('muse-account.json', {'state': 'apiKey', 'credentialRequired': True})
+        (a.state / 'muse-fires').write_text('idle')
+        a.seen.clear()
+        for start in (native, None):
+            refused = a.open(start)
+            assert 'subscription' in refused.get('reason', ''), refused
+        a.watch(1)
+        assert a.late() == [] and a.record() == {**before, 'argv': a.record()['argv']}, (a.seen, a.record())
+        (a.state / 'muse-account.json').unlink()
+        assert a.open(native)['event'] == 'opened', a.seen
+        assert a.w.wait('late_text', 5, a.seen), 'what was left did not go on'
+
+        a.put('muse-account.json', {'state': 'apiKey', 'credentialRequired': True})
+        a.watch(1)
+        opened = a.record()['opened']
+        a.w.send({'op': 'relocate', 'workspace': str(a.root)})
+        a.watch(1)
+        assert a.record()['opened'] == opened, 'opened in another workspace'
+
+
+def k59():
+    """A worker dies with the core's requests unread: the next one says that
+    they never reached the harness."""
+    for route in ('claude-sdk', 'claude-agent-sdk', 'codex'):
+        for unread in ('steer', 'commit'):
+            root = pathlib.Path(tempfile.mkdtemp(prefix='kit-k59-'))
+            state, ws, workers = str(root / 'state'), root / 'ws', []
+            ws.mkdir()
+            try:
+                w = Worker(route, state, 'h')
+                workers.append(w)
+                w.send(open_req(str(ws)))
+                native = w.wait('opened', 30)['native_session']
+                prepare, commit = turn('t1', 'Work [fixture:slow=6000]')
+                w.send(prepare)
+                assert w.wait('prepared', 10)
+                if unread == 'steer':
+                    w.send(commit)
+                    assert w.wait('accepted', 20), f'{route}: not started'
+                w.p.send_signal(signal.SIGSTOP)
+                w.send(commit if unread == 'commit' else steer('t1', 'a-t2', 'And this'))
+                w.p.kill()
+                w.p.wait()
+                w = Worker(route, state, 'h')
+                workers.append(w)
+                w.send({**open_req(str(ws), native), 'recovering': ['t1']})
+                seen = []
+                got = w.wait('opened', 40, seen)
+                want = ['a-t1'] if unread == 'steer' else []
+                assert got and [r['given'] for r in got['recovered']] == [want], f'{route}, {unread}: {seen}'
+            finally:
+                for w in workers:
+                    w.close()
+                subprocess.run(['pkill', '-f', state], check=False)
+                shutil.rmtree(root, ignore_errors=True)
+
+
+def k70():
+    """The power goes once a prompt or a steer is with the harness: what is
+    left on the disk says that it may have been given."""
+    for route in ('claude-agent-sdk', 'codex'):
+        for last in ('commit', 'steer'):
+            root = pathlib.Path(tempfile.mkdtemp(prefix='kit-k70-'))
+            state, ws, workers = root / 'state', root / 'ws', []
+            ws.mkdir()
+            try:
+                shim = root / 'power_loss.so'
+                subprocess.run(['cc', '-shared', '-fPIC', '-o', shim, pathlib.Path(__file__).with_name('power_loss.c'),
+                                '-ldl'], check=True)
+                w = Worker(route, str(state), 'h', env={'LD_PRELOAD': str(shim)})
+                workers.append(w)
+                w.send(open_req(str(ws)))
+                native = w.wait('opened', 30)['native_session']
+                prepare, commit = turn('t1', 'Work [fixture:slow=6000]')
+
+                def written():
+                    """The kernel wrote all of it by itself meanwhile."""
+                    for p in state.glob('*.lost'):
+                        p.unlink()
+                w.send(prepare)
+                assert w.wait('prepared', 10)
+                if last == 'commit':
+                    written()
+                w.send(commit)
+                assert w.wait('accepted', 20), f'{route}: not started'
+                want = ['a-t1']
+                journal = next(state.glob('adapter-*.json'))
+                if last == 'steer':
+                    written()
+                    w.send(steer('t1', 'a-t2', 'And this'))
+                    want.append('a-t2')
+                    end = time.time() + 10
+                    while 'a-t2' not in journal.read_text():
+                        assert time.time() < end, f'{route}: not steered'
+                        time.sleep(0.01)
+                    time.sleep(0.3)
+                w.p.send_signal(signal.SIGSTOP)
+                w.p.kill()
+                w.p.wait()
+                subprocess.run(['pkill', '-KILL', '-f', str(state)], check=False)
+                for p in state.glob('*.lost'):
+                    p.rename(p.with_suffix(''))
+                w = Worker(route, str(state), 'h')
+                workers.append(w)
+                w.send({**open_req(str(ws), native), 'recovering': ['t1']})
+                got = w.wait('opened', 40)
+                given = [r['given'] for r in got['recovered']]
+                assert given == [want], f'{route}, {last}: {given}'
+            finally:
+                for w in workers:
+                    w.close()
+                subprocess.run(['pkill', '-f', str(root)], check=False)
+                shutil.rmtree(root, ignore_errors=True)
+
+
+SEED, WHO = 'Before this we split the work in two.', 'I am Kay, who keeps the garden.'
+
+
+def context_req(ws, native):
+    """An open request of a session that has something to be told first."""
+    config = {'routes': [], 'placeholders': [], 'standing_identity': WHO}
+    return {**open_req(ws, native), 'seed': SEED, 'config': config}
+
+
+def gap(route, state, ws, native, tid, text, dies='die-at-save=3'):
+    """A worker that dies once its journal says that it may have given the
+    prompt: before it gives it, or (`die-before-save=4`) once it gave it and
+    before the journal has the harness's answer."""
+    w = Worker(route, str(state), 'h', ['--option', dies])
+    w.send(context_req(str(ws), native))
+    native = w.wait('opened', 30)['native_session']
+    for request in turn(tid, text):
+        w.send(request)
+    assert w.p.wait(30) == 9, f'{route}: {w.p.returncode}'
+    subprocess.run(['pkill', '-f', str(state)], check=False)
+    kept = [t for p in state.glob('adapter-*.json') for t in json.loads(p.read_text())['turns'] if t['turn'] == tid]
+    assert [t['given'] for t in kept] == [True], f'{route}: {kept}'
+    return native
+
+
+def k77():
+    """What may have been given says nothing of the native session: the turn is
+    told once and never given again, and later ones are served. A session that
+    had turns and lost them is not replaced. What a new session is told first
+    is in each prompt until the harness took one, and in none after that."""
+    for route in ROUTES:
+        claude = route.startswith('claude')
+        for case in ('fresh', 'given', 'used', *(('recorded', 'lost') if claude else ())):
+            root = pathlib.Path(tempfile.mkdtemp(prefix='kit-k77-'))
+            state, ws, workers, native = root / 'state', root / 'ws', [], None
+            ws.mkdir()
+
+            def worker(recovering=()):
+                w = Worker(route, str(state), 'h', ['--option', 'start-timeout-ms=8000'])
+                workers.append(w)
+                w.send({**context_req(str(ws), native), 'recovering': list(recovering)})
+                seen = []
+                got = w.wait('opened', 20, seen)
+                return w, got, seen
+
+            def seen(words='In the gap'):
+                """What the harness keeps that has these words."""
+                return [(p.name, line) for p in sorted(state.rglob('*'))
+                        if p.is_file() and not p.name.startswith('adapter-')
+                        for line in p.read_text(errors='replace').splitlines() if words in line]
+
+            def told_first(text):
+                """The prompt with this text says what was before it, and who
+                the harness is where nothing else does."""
+                lines = [line for _, line in seen(text)]
+                assert lines, f'{route}, {case}: {text} is nowhere'
+                in_prompt = route == 'acp-goose'
+                return (any(SEED in line for line in lines), any(WHO in line for line in lines) or not in_prompt)
+            try:
+                if case in ('used', 'lost'):
+                    w, got, _ = worker()
+                    native = got['native_session']
+                    runs(w, 't0')
+                    w.close()
+                dies = 'die-before-save=4' if case == 'given' else 'die-at-save=3'
+                native = gap(route, state, ws, native, 't1', 'In the gap', dies)
+                once = seen()
+                assert bool(once) == (case == 'given'), f'{route}, {case}: {once}'
+                records = list(state.glob(f'projects/*/{native}.jsonl'))
+                if case == 'recorded':  # it was given, and nothing came back of it
+                    entry = {'type': 'user', 'uuid': 'u1', 'message': {'role': 'user', 'content': 'Got it'}}
+                    place = state / 'projects' / re.sub(r'[^A-Za-z0-9]', '-', str(ws))
+                    place.mkdir(parents=True, exist_ok=True)
+                    (place / f'{native}.jsonl').write_text(json.dumps(entry) + '\n')
+                for p in records if case == 'lost' else ():
+                    p.unlink()
+                w, got, told = worker(['t1'])
+                if case == 'lost':
+                    assert records and not got and told[-1]['event'] == 'open_failed', f'{route}: replaced: {told}'
+                    continue
+                assert got and got['native_session'] == native, f'{route}, {case}: {told}'
+                assert [(r['given'], r['outcome']) for r in got['recovered']] == [(['a-t1'], None)], f'{route}, {case}: {got}'
+                taken = case == 'used' or case == 'given' and dict(got['recovered'][0]['attempts']).get('a-t1') == 'incorporated'
+                runs(w, 't2', 'Second')
+                first = told_first('In the gap' if taken and case == 'given' else 'Hello' if case == 'used' else 'Second')
+                assert first == (True, True), f'{route}, {case}: not told what was before: {first}'
+                w.close()
+                w, got, told = worker()
+                assert got and not got['recovered'], f'{route}, {case}: told again: {told}'
+                before = len(seen(SEED))
+                runs(w, 't3', 'Third')
+                assert len(seen(SEED)) == before, f'{route}, {case}: still told what was before'
+                assert len(seen()) == len(once), f'{route}, {case}: given again: {seen()}'
+            finally:
+                for w in workers:
+                    w.close()
+                subprocess.run(['pkill', '-f', str(root)], check=False)
+                shutil.rmtree(root, ignore_errors=True)
+
+
+def k79():
+    """A journal that is damaged is not a new one: the session is refused, with
+    the reason, and the file stays as it is."""
+    for route in ('claude-sdk', 'codex', 'acp-antigravity', 'acp-muse'):
+        root = pathlib.Path(tempfile.mkdtemp(prefix='kit-k79-'))
+        state, ws, workers = root / 'state', root / 'ws', []
+        ws.mkdir()
+
+        def opens(native=None):
+            w = Worker(route, str(state), 'h')
+            workers.append(w)
+            w.send(open_req(str(ws), native))
+            seen = []
+            return w, w.wait('opened', 20 if native is None else 5, seen), seen
+        try:
+            w, got, _ = opens()
+            native = got['native_session']
+            runs(w, 't1')
+            w.close()
+            journal = next(state.glob('adapter-*.json'))
+            whole = journal.read_bytes()
+            for damaged in (whole[:len(whole) // 2], b''):
+                journal.write_bytes(damaged)
+                w, got, told = opens(native)
+                assert not got and told[-1]['event'] == 'open_failed' and told[-1]['reason'].startswith('journal: '), f'{route}: {told}'
+                w.close()
+                assert journal.read_bytes() == damaged, f'{route}: the evidence was replaced'
+            journal.write_bytes(whole)
+            w, got, told = opens(native)
+            assert got and got['native_session'] == native, f'{route}: {told}'
+            runs(w, 't2')
+        finally:
+            for w in workers:
+                w.close()
+            subprocess.run(['pkill', '-f', str(root)], check=False)
+            shutil.rmtree(root, ignore_errors=True)
+
+
+def k78():
+    """What a dead worker's harness left, wide and deep, has all ended before
+    the next one opens, also one that can hardly open a file."""
+    for route, wide, deep in [(r, *tree) for r in ('codex', 'claude-sdk') for tree in ((18, 1), (1, 12))]:
+        root = pathlib.Path(tempfile.mkdtemp(prefix='kit-k78-'))
+        state, ws, workers = root / 'state', root / 'ws', []
+        ws.mkdir()
+        sleeper, native = root / 'sleeper', root / 'native'
+        os.mkfifo(root / 'never')  # a shell that waits is one process everywhere; `sleep` may not run by another name
+        sleeper.write_text(f'read never < {root}/never\n')
+        native.write_text(f"""#!/bin/sh
+if [ "$1" = level ]; then
+  for i in $(seq {wide}); do sh {sleeper} & done
+  [ "$2" -gt 1 ] && "$0" level $(($2 - 1)) &
+  exec sh {sleeper}
+fi
+[ "$1" = {route} ] && "$0" level {deep} </dev/null >/dev/null 2>&1 &
+{FIXTURE} "$@"
+[ "$1" = {route} ] && wait
+""")
+        native.chmod(0o755)
+
+        def sleepers():
+            lines = [p.read_bytes() for p in pathlib.Path('/proc').glob('[0-9]*/cmdline') if p.parent.exists()]
+            return sum(line == f'sh\0{sleeper}\0'.encode() for line in lines)
+        try:
+            a = Worker(route, str(state), 'h', ['--native', str(native)])
+            workers.append(a)
+            a.send(open_req(str(ws)))
+            session = a.wait('opened', 30)['native_session']
+            runs(a, 't1')
+            end = time.time() + 60
+            while (there := sleepers()) < (wide + 1) * deep:
+                assert time.time() < end, f'{route}, {wide} wide, {deep} deep: only {there} processes of the tree started'
+                time.sleep(0.05)
+            a.p.kill()
+            a.p.wait()
+            b = Worker(route, str(state), 'h', before=lambda: resource.setrlimit(resource.RLIMIT_NOFILE, (16, 4096)))
+            workers.append(b)
+            b.send(open_req(str(ws), session))
+            seen = []
+            got = b.wait('opened', 30, seen)
+            assert got and not sleepers(), f'{route}, {wide} wide, {deep} deep: {sleepers()} left, {seen}'
+            runs(b, 't2')
+        finally:
+            for w in workers:
+                w.close()
+            subprocess.run(['pkill', '-f', str(root)], check=False)
+            shutil.rmtree(root, ignore_errors=True)
+
+
+def k54():
+    words = 'I am Kit.\nI keep "quotes" and $(signs) as they are.'
+    for route in ('codex', 'claude-sdk', 'acp-goose'):
+        root = pathlib.Path(tempfile.mkdtemp(prefix='kit-k54-'))
+        state, ws = str(root / 'state'), root / 'ws'
+        ws.mkdir()
+        w = Worker(route, state, 'h')
+        try:
+            w.send({**open_req(str(ws)), 'config': {'routes': [], 'placeholders': [], 'standing_identity': words}})
+            got = w.wait('opened', 30)
+            assert got and got['identity']['identity'] == 'k@body', f'{route}: {got}'
+            runs(w, 't1')
+            record = json.loads(next(pathlib.Path(state).glob('native-*.json')).read_text())
+            given = record['history'][0]['text'] if route == 'acp-goose' else record['identity']
+            assert words in given, f'{route}: {given}'
+        finally:
+            w.close()
+            subprocess.run(['pkill', '-f', state], check=False)
+            shutil.rmtree(root, ignore_errors=True)
+
+
+def k54_resumed():
+    root = pathlib.Path(tempfile.mkdtemp(prefix='kit-k54-'))
+    state, native = str(root / 'state'), None
+    (root / 'ws').mkdir()
+    try:
+        for n, words in enumerate(('One', 'Two', 'Two', 'Three')):
+            w = Worker('codex', state, 'h')
+            try:
+                w.send({**open_req(str(root / 'ws'), native),
+                        'config': {'routes': [], 'placeholders': [], 'standing_identity': words}})
+                native = w.wait('opened', 30)['native_session']
+                runs(w, f't{n}a')
+                runs(w, f't{n}b')
+            finally:
+                w.close()
+        told = json.loads(next(pathlib.Path(state).glob('native-*.json')).read_text())['told']
+        assert [own(t).split('\n\n')[-1] for t in told] == ['One', 'Two', 'Three'], told
+    finally:
+        subprocess.run(['pkill', '-f', state], check=False)
+        shutil.rmtree(root, ignore_errors=True)
+
+
+def k54_entry():
+    root = pathlib.Path(tempfile.mkdtemp(prefix='kit-k54-'))
+    cmd, file = entry_config(root, []), root / 'identity.md'
+    config = json.loads((root / 'entry.json').read_text())
+    (root / 'entry.json').write_text(json.dumps({**config, 'standing_identity': str(file)}))
+    file.write_text('I am Kit.')
+    file.chmod(0o600)
+    subprocess.run([str(pathlib.Path(TARGET) / 'daimon-engine-flag'), str(root / 'flag.sqlite'), 'assign', '100:8', 'new'],
+                   check=True, stdout=subprocess.DEVNULL)
+
+    def served(check):
+        """Starts the entry; `check` gets its health and its core's view."""
+        (root / 'ready.json').unlink(missing_ok=True)
+        p = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            end, seen = time.time() + 40, None
+            while time.time() < end:
+                time.sleep(0.2)
+                if (root / 'ready.json').exists() and (root / 'ready.json').read_text().endswith('\n'):
+                    url = 'http://' + json.loads((root / 'ready.json').read_text())['status'] + '/v1/'
+                    seen = [json.load(urllib.request.urlopen(url + v, timeout=5)) for v in ('health', 'observe')]
+                    if check(*seen):
+                        return
+            raise AssertionError(f'not reached: {seen}')
+        finally:
+            p.kill()
+            p.wait()
+
+    def told(view):
+        return [d['text'] for d in view['deliveries'] if 'standing identity' in d['text']]
+
+    def open_now(view):
+        return view['conversations'][0]['session_state'] == 'open'
+
+    def given():
+        return json.loads(next((root / 'entry' / 'adapter').glob('native-*.json')).read_text())['identity']
+
+    try:
+        served(lambda health, view: health['standing_identity'] == 'valid' and open_now(view) and not told(view))
+        file.write_text('x' * (16 * 1024 + 1))
+        for _ in range(2):  # one notice, also after a restart
+            served(lambda health, view: 'over the limit' in health['standing_identity'] and open_now(view)
+                   and len(told(view)) == 1)
+        file.write_text('I am Kit again.')
+        served(lambda health, view: health['standing_identity'] == 'valid' and len(told(view)) == 2
+               and own(given()) == 'I am Kit again.')
+    finally:
+        subprocess.run(['pkill', '-f', str(root)], check=False)
+        shutil.rmtree(root, ignore_errors=True)
+
+
+def package(job):
+    """What the person gets of a job: name, type and content."""
+    return [(f'muse-3d-{job}.glb', 'model/gltf-binary', f'model.glb of {job}'),
+            (f'muse-3d-{job}-preview.png', 'image/png', f'preview.png of {job}'),
+            (f'muse-3d-{job}-concept.png', 'image/png', f'concept.png of {job}'),
+            (f'muse-3d-{job}-texture-skin.bin', 'application/octet-stream', f'skin.bin of {job}')]
+
+
+def k60():
+    with Muse() as a:
+        a.outputs = a.root / 'outputs' / 's~1'
+        native = a.open()['native_session']
+
+        def made(result):
+            files = result.get('files', [])
+            for f in files:
+                body = pathlib.Path(f['path'])
+                assert body.parent == a.outputs and stat.S_IMODE(body.stat().st_mode) == 0o600, f
+                assert f['digest'] == 'sha256:' + hashlib.sha256(body.read_bytes()).hexdigest(), f
+                assert f['bytes'] == body.stat().st_size, f
+            return [(f['name'], f['media_type'], pathlib.Path(f['path']).read_text()) for f in files]
+
+        got = a.run('t1', 'A chair [fixture:model=j1]')
+        shutil.rmtree(a.ws / 'generated_models')
+        assert answer(got) and made(got) == package('j1'), got
+        assert stat.S_IMODE(a.outputs.stat().st_mode) == 0o700
+        assert made(a.run('t2', 'Nothing more')) == [], 'sent again by the next turn'
+        got = a.open(native, recovering=['t1'])['recovered'][0]['outcome']
+        assert [f['name'] for f in got['files']] == [n for n, _, _ in package('j1')], got
+        assert made(a.run('t3', 'And now?')) == [], 'sent again after a restart'
+        assert made(a.run('t4', 'A table [fixture:model=j2]')) == package('j2')
+        assert a.late() == [], a.late()
+
+
+def k61():
+    def told(job, turn, a):
+        files = ['model.glb', 'preview.png', 'concept.png', 'skin.bin']
+        return [(turn, f'[{name} is ready in the workspace: {a.ws}/generated_models/{job}/{file}]')
+                for (name, _, _), file in zip(package(job), files)]
+
+    with Muse() as a:
+        a.open()
+        a.run('t1', 'A chair [fixture:background=200,wake_model=own,wake_text=Done]')
+        a.watch(1)
+        assert sorted(a.late()) == sorted([*told('own', 't1', a), ('t1', 'Done')]), a.late()
+        a.seen.clear()
+        a.submit('t2', 'A table [fixture:hold,model=stopped]')
+        time.sleep(0.6)
+        a.w.send({'op': 'interrupt', 'turn': 't2'})
+        assert a.outcome('t2')['result'] == 'interrupted', a.seen
+        a.watch(0.5)
+        assert a.late() == told('stopped', 't2', a), a.late()
+        a.seen.clear()
+        a.run('t3', 'Mine [fixture:background=600000]')
+        got = a.run('t4', 'Other request [fixture:model=whose]', author='human:2')
+        assert len(got['files']) == 4 and not [t for t in a.late() if 'is ready' in t[1]], (got, a.late())
+
+    with Muse() as a:
+        a.outputs = a.root / 'outputs' / 's~1'
+        a.open()
+        a.submit('t1', 'A chair [fixture:slow=1500,model=j1]')
+        model = a.ws / 'generated_models' / 'j1' / 'model.glb'
+        end = time.time() + 10
+        while not (a.ws / '.muse-3d-jobs.jsonl').exists() and time.time() < end:
+            time.sleep(0.02)
+        model.write_text('something else')
+        got = a.outcome('t1')['files']
+        was = 'sha256:' + hashlib.sha256(b'model.glb of j1').hexdigest()
+        assert (got[0]['path'], got[0]['digest']) == (str(model), was) and len(got) == 4, got
+
+
+def k81(route):
+    with (Muse() if route == 'acp-muse' else Agy((), route)) as a:
+        a.outputs = a.root / 'outputs' / 's~1'
+
+        def sent(result):
+            """Name and content of each; a missing one has no digest."""
+            shown = json.dumps([answer(result), a.seen]).replace('<daimon-file>PATH</daimon-file>', '')  # in an echoed prompt
+            assert '</daimon-file>' not in shown, shown
+            drafts = [e['text'] for e in a.seen if e.get('event') == 'progress']
+            assert not [t for t in drafts if '\n<daimon-f' in t], drafts
+            files = result.get('files', [])
+            for f in files:
+                assert not f.get('audience'), f'the kit guessed who it is for: {f}'
+                body = pathlib.Path(f['path'])
+                if f['digest']:
+                    assert body.parent == a.outputs and stat.S_IMODE(body.stat().st_mode) == 0o600, f
+                    assert f['digest'] == 'sha256:' + hashlib.sha256(body.read_bytes()).hexdigest(), f
+                else:
+                    assert body == a.ws / f['name'], f
+            return [(f['name'], f['media_type'], bool(f['digest'])) for f in files]
+
+        a.open()
+        glb, txt = ('a.glb', 'model/gltf-binary', True), ('b.txt', 'text/plain', True)
+        got = a.run('t1', 'One [fixture:sends=a.glb,early]')
+        assert sent(got) == [glb] and 'One' in answer(got)[0], got
+        assert sent(a.run('t2', 'Two [fixture:sends=b.txt+a.glb]')) == [txt, glb]
+        (a.ws / 'private.txt').write_text('what work of t1 wrote later')
+        assert sent(a.run('t3', 'None')) == [], 'a file nobody named'
+        twice = f'Twice [fixture:sends=b.txt+b.txt+{a.ws}/b.txt]'
+        assert sent(a.run('t4', twice)) == [txt]
+        assert sent(a.run('t5', 'Missing [fixture:sends=c.txt?]')) == [('c.txt', 'text/plain', False)]
+        got = a.run('t6', 'Only it [fixture:sends=b.txt,reply_empty]')
+        assert sent(got) == [txt] and answer(got) == [], got
+        for tid, tail in (('e1', '<'), ('e2', '<daimon-file>a.glb')):  # not whole, so it is text
+            got = a.run(tid, f'End [fixture:sends=b.txt,tail={tail}]')
+            said = [e['text'] for e in a.seen if e.get('event') == 'message' and e['turn'] == tid]
+            assert sent(got) == [txt] and all(t.endswith(f'\n{tail}') for t in [answer(got)[-1], *said[-1:]]), (got, said)
+        got = a.run('t7', 'How [fixture:sends=b.txt,quoted]')
+        assert not got.get('files') and '```\n<daimon-file>b.txt</daimon-file>\n```' in answer(got)[-1], got
+        assert a.late() == [], a.late()
+        a.seen.clear()  # it shows the line, as it should
+        # What is not in the answer names nothing for it.
+        for tid, more, files in (('a1', '', []), ('a2', ',sends=b.txt', [txt]), ('a3', ',sends=b.txt,reply_empty', [txt])):
+            got = a.run(tid, f'Aside [fixture:aside=private.txt{more}]')
+            assert sent(got) == files and 'could send' not in json.dumps(answer(got)), got
+        got = a.run('a4', 'Aside [fixture:aside=private.txt,reply_empty]')
+        if route in ('codex', 'acp-muse'):  # with no other message, the commentary is the answer
+            assert len(sent(got)) == 1 and answer(got) == ['I could send this:'], got
+        else:
+            assert sent(got) == [] and answer(got) == [], got
+        assert a.late() == [], a.late()
+
+        hows = ['slow=1600,deaf', *(f'hold,early{end}{more}' for end in ('', '=bare', '=line')
+                                    for more in ('', ',message')[:1 if route.startswith('acp') and route != 'acp-muse' else 2])]
+        for tid, (stop, how) in enumerate([(True, how) for how in hows] + [(False, how) for how in hows[1:]]):
+            tid, one, two = f's{tid}', f's{tid}.txt', f's{tid}b.txt'
+            a.seen.clear()
+            a.submit(tid, f'Stop [fixture:{how},sends={one}+{two}]')
+            end = time.time() + 10
+            while not (a.ws / two).exists() and time.time() < end:
+                time.sleep(0.02)
+            time.sleep(0.4)
+            if stop:
+                a.w.send({'op': 'interrupt', 'turn': tid})
+            else:  # the harness dies
+                subprocess.run(['pkill', '-KILL', '-f', rf'^(\S*/)?(python|node)\S* .*{a.state}'], check=True)
+            got = a.outcome(tid)
+            assert sent(got) == [] and (stop or got['result'] != 'completed'), (how, got)
+            cut = how.startswith('hold') and '=' not in how
+            said = [e['text'] for e in a.seen if e.get('event') == 'message'] if 'message' in how else []
+            for text in [*said, *([''.join(answer(got))] if stop else [])]:  # an uncertain turn has no text
+                assert text.endswith('\n<daimon-fi') == cut, (how, text)
+            a.watch(0.4)
+            assert a.late() == [(tid, f'[{n} is ready in the workspace: {a.ws}/{n}]') for n in (one, two)], (stop, how, a.late())
+        assert sent(a.run('t8', 'And now?')) == []
+
+
+def k82(route):
+    with Agy((), route) as a:
+        # The harness has another name for a workspace below a link.
+        (a.root / 'via').symlink_to(a.root)
+        real, a.ws = a.ws, a.root / 'via' / 'ws'
+        a.open()
+        a.w.send(goal(1, f'Write it [fixture:sends={real}/x.txt]'))
+        assert a.w.wait('goal_synced', 10), 'goal not synced'
+        a.run('t1', 'Go on')
+        asked = a.w.wait('continuation_request', 10)
+        (a.ws / 'before.txt').write_text('nobody named it')
+        a.w.send({'op': 'continuation', 'request': asked['request'], 'decision': {'decision': 'continue', 'turn': 'c1'}})
+        got = a.outcome('c1')
+        assert [(f['name'], f['path']) for f in got['files']] == [('x.txt', f'{a.ws}/x.txt')], got
+
+
+def k83():
+    seen = set()
+    for how in ('sends=a.txt', 'sends=a.txt,slow=1600,deaf', 'hold,sends=a.txt,early'):
+        for option in ('die-before-save', 'die-at-save'):
+            for n in range(3, 9):
+                with Agy(['--option', f'{option}={n}'], 'claude-sdk') as a:
+                    native = a.open().get('native_session')
+                    if not native:
+                        continue
+                    try:
+                        a.submit('t1', f'Work [fixture:{how}]')
+                        if 'sends=a.txt' != how:
+                            time.sleep(1)
+                            a.w.send({'op': 'interrupt', 'turn': 't1'})
+                    except BrokenPipeError:
+                        pass
+                    try:
+                        a.w.p.wait(3)
+                    except subprocess.TimeoutExpired:
+                        continue  # it wrote less often than this
+                    got = a.open(native, [], recovering=['t1'])['recovered'][0]['outcome']
+                    a.watch(0.3)
+                    told = {e['id'] for e in a.seen if e['event'] == 'late_text'}
+                    sent = len((got or {}).get('files', []))
+                    stopped = how != 'sends=a.txt'
+                    assert (sent, len(told)) == ((0, 0) if not got else (0, 1) if stopped else (1, 0)), (how, option, n, got, a.late())
+                    seen.add((how, bool(got)))
+    assert len(seen) == 6, f'not every side of the outcome was reached: {seen}'
+
+
+def k84():
+    sys.path.append(str(pathlib.Path(__file__).resolve().parents[1] / 'core_journeys'))
+    sys.argv[1:] = [f'{TARGET}/daimon-test-entry', f'{TARGET}/daimon-reference-adapter']
+    from j_files import CHAT, THREAD, Rig, wait
+    route = 'claude-sdk'
+    with Rig(adapter={'program': program(TARGET, route), 'profile': 'sdk', 'args': adapter_args(route)}) as x:
+        asked = x.say('Make it [fixture:sends=model.glb]')
+        [got] = wait('the document', lambda: x.files('model.glb'))
+        assert got['file'][1] == 'model/gltf-binary' and got['file'][2].startswith(b'model.glb of '), got
+        assert (got['chat_id'], got['message_thread_id'], got['reply_parameters']['message_id']) == (CHAT, THREAD, asked)
+        assert [m['x_method'] for m in x.bot.sent] == ['sendMessage', 'sendDocument'], x.bot.sent
+        wait('its receipt', lambda: x.delivery('model.glb') == 'published')
+        x.say('Missing [fixture:sends=none.glb?]')
+        [told] = wait('the notice', lambda: x.texts('Not sent. none.glb'))
+        x.say('Work [fixture:slow=1600,deaf,sends=half.glb]')
+        wait('the file', lambda: (x.root / 'entry' / 'workspace' / 'half.glb').exists())
+        time.sleep(0.4)
+        x.say('/stop', control={'command': '/stop', 'args': ''})
+        wait('the stop', lambda: not any(t['state'] == 'running' for t in x.observe()['turns']))
+        x.restart()
+        x.say('/resume', control={'command': '/resume', 'args': ''})
+        x.say('Anything else?')
+        wait('the next answer', lambda: x.texts('Anything else?'))
+        # A stopped conversation is told nothing until it goes on.
+        wait('the notice', lambda: x.texts('half.glb is ready in the workspace'))
+        counts = len(x.writes('model.glb')), len(x.writes('half.glb')), len(x.texts('half.glb is ready')), len(x.texts('<daimon-file>'))
+        assert counts == (1, 0, 1, 0), (counts, x.bot.sent)
+
+
+def k62():
+    with Muse() as a:
+        a.open()
+        a.submit('t1', 'Work [fixture:slow=1500]')
+        time.sleep(0.6)
+        for attempt, files in (('s1', [{'name': 'photo.jpg', 'media_type': 'image/jpeg', 'bytes': 1, 'digest': 'sha256:0'}]), ('s2', [])):
+            request = steer('t1', attempt, 'Look')
+            request['input']['attachments'] = files
+            a.w.send(request)
+        a.outcome('t1')
+        acks = {e['attempt']: e['ack'] for e in a.seen if e['event'] == 'steered'}
+        assert acks == {'s1': 'declined', 's2': 'incorporated'}, acks
+
+
+def k63():
+    sys.path.append(str(pathlib.Path(__file__).resolve().parents[1] / 'core_journeys'))
+    sys.argv[1:] = [f'{TARGET}/daimon-test-entry', f'{TARGET}/daimon-reference-adapter']
+    from j_files_in import PNG, In, wait
+    route = 'acp-antigravity'
+    with In(adapter={'program': program(TARGET, route), 'profile': 'antigravity', 'args': adapter_args(route)}) as x:
+        x.send('p1', PNG, 'photo', caption='What is this?')
+        x.send('v1', b'good morning')
+        wait('both answers', lambda: x.texts('What is this?') and [t for t in x.texts('good morning') if 'Reply' in t])
+        [record] = (x.root / 'entry' / 'adapter').glob('native-*.json')
+        seen = [image for p in json.loads(record.read_text())['prompts'] for image in p['images']]
+        assert seen == [['image/png', hashlib.sha256(PNG).hexdigest()]], seen
+        picture, voice = x.originals()
+        assert picture['attachments'][0]['media_type'] == 'image/png' and voice['attachments'] == [], (picture, voice)
+        assert len(list((x.root / 'entry' / 'attachments').iterdir())) == 1, 'the clip was left'
+        x.send('a1', b'a song', 'audio')
+        wait('the notice', lambda: x.texts('The audio was not read: the harness of this conversation takes no sound'))
+        assert x.asked() == ['good morning'] and x.bot.downloads == ['p1', 'v1'], (x.asked(), x.bot.downloads)
+        for file_id, body, kind, size, why in (('w', b'x', 'webp', 1, 'takes no such picture'), ('g', b'GIF89a', 'png', 6, 'not the picture it says'),
+                                               ('l', b'x', 'png', 5 << 20, 'over 4 MB')):
+            x.send(file_id, body, 'document', file={'mime_type': 'image/' + kind, 'file_size': size})
+            wait(why, lambda: x.texts(why))
+
+
+def k64():
+    sys.path.append(str(pathlib.Path(__file__).resolve().parents[1] / 'core_journeys'))
+    sys.argv[1:] = [f'{TARGET}/daimon-test-entry', f'{TARGET}/daimon-reference-adapter']
+    from j_files_in import In, wait
+    with In(adapter={'program': program(TARGET, 'claude-sdk'), 'profile': 'sdk', 'args': adapter_args('claude-sdk')}) as x:
+        def named(body):
+            path = x.root / 'entry' / 'attachments' / hashlib.sha256(body).hexdigest()
+            return x.texts(str(path)) if path.exists() and path.read_bytes() == body else []
+
+        x.send('v1', b'good morning')
+        wait('the words and the clip', lambda: [t for t in named(b'good morning') if 'good morning' in t])
+        x.send('v2', b'a long story', file={'duration': 200})
+        wait('the long clip', lambda: named(b'a long story'))
+        x.send('a1', b'a song', 'audio')
+        wait('the song', lambda: named(b'a song'))
+        x.say('Work [fixture:slow=4000]')
+        wait('the turn', lambda: any(t['state'] == 'running' for t in x.observe()['turns']))
+        x.send('v3', b'and this')
+        [answer] = wait('the steered clip', lambda: named(b'and this'))
+        assert 'Reply: ' in answer and 'Work' in answer, answer
+        assert x.asked() == ['good morning', 'and this'], x.asked()
+
+    with Agy(route='claude-sdk') as a:
+        a.extra = ['--option', f'attachments={a.root}']
+        a.open()
+        gone = {'name': 'voice.ogg', 'media_type': 'audio/ogg', 'bytes': 1, 'digest': 'sha256:' + '0' * 64}
+        assert a.run('t1', 'Never sent', [gone]) == UNAVAILABLE and a.answers('t2'), a.seen
+
+
+def shown(route, pictures):
+    """What a harness that opens files gets of pictures. `pictures` reads, from
+    the fixture's record, what it was shown of them."""
+    sys.path.append(str(pathlib.Path(__file__).resolve().parents[1] / 'core_journeys'))
+    sys.argv[1:] = [f'{TARGET}/daimon-test-entry', f'{TARGET}/daimon-reference-adapter']
+    from j_files_in import JPEG, PNG, In, wait
+    large = PNG + bytes(5 << 20)
+    webp, gif = b'RIFF\0\0\0\0WEBP picture', b'GIF89a picture'
+    with In(adapter={'program': program(TARGET, route), 'profile': ROUTES[route][1], 'args': adapter_args(route)}) as x:
+        def kept(body, end):
+            return x.root / 'entry' / 'attachments' / (hashlib.sha256(body).hexdigest() + end)
+
+        def named(body, end):
+            path = kept(body, end)
+            return x.texts(str(path)) if path.exists() and path.read_bytes() == body else []
+
+        x.send('p1', JPEG, 'photo', caption='What is this?')
+        [answer] = wait('the answer', lambda: named(JPEG, '.jpg'))
+        assert 'What is this?' in answer, answer
+        # A tool changed it in place; the same picture is sent again.
+        kept(JPEG, '.jpg').write_bytes(JPEG[::-1])
+        x.send('p1', JPEG, 'photo', caption='Once more')
+        wait('the picture as it was sent', lambda: [t for t in named(JPEG, '.jpg') if 'Once more' in t])
+        for n, (body, kind, end) in enumerate(((gif, 'image/gif', '.gif'), (webp, 'image/webp', '.webp'), (large, 'image/png', '.png'),
+                                                (b'another', 'image/heic', ''), (b'not one', 'image/png', ''))):
+            x.send(f'd{n}', body, 'document', file={'mime_type': kind})
+            wait(kind, lambda: named(body, end))
+        x.say('Work [fixture:slow=4000]')
+        wait('the turn', lambda: any(t['state'] == 'running' for t in x.observe()['turns']))
+        x.send('p2', PNG, 'photo')
+        [answer] = wait('the steered picture', lambda: named(PNG, '.png'))
+        assert 'Reply: ' in answer and 'Work' in answer, answer
+        [record] = (x.root / 'entry' / 'adapter').glob('native-*.json')
+        record = json.loads(record.read_text())
+        pictures(record, [(JPEG, 'image/jpeg', kept(JPEG, '.jpg'))] * 2 + [(gif, 'image/gif', kept(gif, '.gif')),
+                          (webp, 'image/webp', kept(webp, '.webp')), (large, 'image/png', kept(large, '.png')),
+                          (PNG, 'image/png', kept(PNG, '.png'))])
+
+
+def k65():
+    def blocks(record, sent):
+        want = [[[kind, hashlib.sha256(body).hexdigest()]] for body, kind, _ in sent if len(body) <= 4 << 20]
+        assert len(want) == 5 and list(record['images'].values()) == want, record['images']
+
+    shown('claude-sdk', blocks)
+    shown('claude-agent-sdk', blocks)
+
+
+def k66():
+    def local(record, sent):
+        assert record['images'] == [[str(path)] for _, _, path in sent], record['images']
+
+    shown('codex', local)
+
+
+def k67():
+    with Muse() as a:
+        a.open()
+        ledger = a.ws / '.muse-3d-jobs.jsonl'
+
+        def told(job):
+            return sum(f'/generated_models/{job}/' in t and 'is ready' in t for _, t in a.late())
+
+        a.submit('t1', 'A chair [fixture:slow=1500,model=chair]')
+        end = time.time() + 10
+        while not ledger.exists() and time.time() < end:
+            time.sleep(0.02)
+        time.sleep(0.2)  # its lines are whole
+        ledger.chmod(0)
+        assert 'files' not in a.outcome('t1')
+        ledger.chmod(0o600)
+        got = a.run('t2', 'Good morning', author='human:2')
+        assert 'files' not in got and told('chair') == 4, (got, a.late())
+
+        idle = ledger.read_text().replace('chair', 'idle')
+        with ledger.open('a') as f:
+            f.write(idle)
+        got = a.run('t3', 'Good evening', author='human:2')
+        assert 'files' not in got and told('idle') == 4, (got, a.late())
+
+        with ledger.open('a') as f:
+            f.write('{"schema": "other"}\n' * 120_000)  # over 2 MiB
+            f.write(idle.replace('idle', 'last'))
+        got = a.run('t4', 'A table [fixture:model=table]', author='human:2')
+        assert [f['name'] for f in got['files']] == [n for n, _, _ in package('table')], got
+        assert told('last') == 4 and len(a.late()) == 12, a.late()
+
+    for job, emptied in (('table', ''), ('a-longer-name', ''), ('table', 'x\n' * 1000)):
+        with Muse() as a:  # emptied between two turns, then as long as it was, or longer
+            a.open()
+            assert len(a.run('t1', 'A chair [fixture:model=chair]')['files']) == 4
+            (a.ws / '.muse-3d-jobs.jsonl').write_text(emptied)
+            got = a.run('t2', f'And this [fixture:model={job}]', author='human:2')
+            assert [f['name'] for f in got.get('files', [])] == [n for n, _, _ in package(job)] and not a.late(), (got, a.late())
+
+    with Muse() as a:  # its length is not known when the session opens
+        (a.ws / '.muse-3d-jobs.jsonl').symlink_to(a.root / 'nowhere')
+        a.open()
+        (a.ws / '.muse-3d-jobs.jsonl').unlink()
+        got = a.run('t1', 'A chair [fixture:model=chair]')
+        assert len(got.get('files', [])) == 4 and not a.late(), (got, a.late())
+
+    with Muse() as a:  # emptied while a turn runs: it is told, for nobody
+        a.open()
+        ledger = a.ws / '.muse-3d-jobs.jsonl'
+        assert len(a.run('t1', 'A chair [fixture:model=chair]')['files']) == 4
+        was = ledger.read_text()
+        a.submit('t2', 'Wait [fixture:slow=1500]')
+        time.sleep(0.5)
+        ledger.write_text(was.replace('chair', 'table'))
+        got = a.outcome('t2')
+        assert 'files' not in got and sum('/table/' in t for _, t in a.late()) == 4, (got, a.late())
+
+    def told(a):
+        texts = {e['id']: e['text'] for e in a.seen if e['event'] == 'late_text'}  # sent again until it is settled
+        jobs = [re.search('/generated_models/([^/]+)/', t) for t in texts.values()]
+        return sorted(m[1] for m in jobs if m)
+
+    def write(a, job, ledger):  # by nobody's turn
+        of = json.dumps({'schema': 'daimon-gateway.muse-3d-job/v1', 'jobId': job,
+                         'saved': {'primary': {'path': f'{a.ws}/generated_models/{job}/model.glb'}}})
+        with ledger.open('a') as f:
+            f.write(of + '\n')
+
+    # Another ledger comes in its place while a turn runs: nothing is of that
+    # turn, also where there was none when it began.
+    for case, back in (('one', os.rename), ('none', os.rename), ('none', shutil.copyfile)):
+        with Muse() as a:
+            a.open()
+            ledger, kept = a.ws / '.muse-3d-jobs.jsonl', a.ws / 'kept'
+            for tid, job in (('t1', 'chair'), ('t2', 'shelf')):
+                assert len(a.run(tid, f'Make it [fixture:model={job}]')['files']) == 4
+            ledger.rename(kept)
+            write(a, 'lost', kept)
+            a.run('t3', 'Good morning')
+            if case == 'one':
+                write(a, 'table', ledger)
+            a.submit('t4', 'Hello [fixture:slow=1500]', author='human:2')
+            time.sleep(0.5)
+            back(kept, ledger)
+            got = a.outcome('t4')
+            assert 'files' not in got and told(a) == ['lost'], (case, got, a.late())
+            got = a.run('t5', 'And this [fixture:model=lamp]', author='human:2')
+            assert len(got['files']) == 4 and told(a) == ['lost'], (case, got, a.late())
+
+    with Muse() as a:  # what a new ledger had before the prompt is told, once
+        a.open()
+        ledger = a.ws / '.muse-3d-jobs.jsonl'
+        assert len(a.run('t1', 'A chair [fixture:model=chair]')['files']) == 4
+        ledger.rename(a.ws / 'old')
+        write(a, 'shelf', ledger)
+        got = a.run('t2', 'A table [fixture:model=table]', author='human:2')
+        assert [f['name'] for f in got['files']] == [n for n, _, _ in package('table')], got
+        a.run('t3', 'Good evening')
+        assert told(a) == ['shelf'], a.late()
+
+    def files(result):
+        return sorted({f['name'].removeprefix('muse-3d-').partition('.')[0].partition('-')[0] for f in result.get('files', [])})
+
+    for back in (os.rename, shutil.copyfile):  # it was never told, and there is no ledger when the turn begins
+        with Muse() as a:
+            a.open()
+            ledger, kept = a.ws / '.muse-3d-jobs.jsonl', a.ws / 'kept'
+            a.submit('t1', 'A chair [fixture:slow=1500,model=chair]')
+            time.sleep(0.7)
+            ledger.chmod(0)
+            assert 'files' not in a.outcome('t1')
+            ledger.chmod(0o600)
+            ledger.rename(kept)
+            a.submit('t2', 'Hello [fixture:slow=1500]', author='human:2')
+            time.sleep(0.5)
+            back(kept, ledger)
+            got = a.outcome('t2')
+            a.run('t3', 'Good morning')
+            assert 'files' not in got and told(a) == ['chair'] * 4, (got, a.late())
+
+    with Muse() as a:  # emptied, and put back in place; also for the next worker
+        native = a.open()['native_session']
+        ledger = a.ws / '.muse-3d-jobs.jsonl'
+        for tid, job in (('t1', 'chair'), ('t2', 'shelf')):
+            assert files(a.run(tid, f'Make it [fixture:model={job}]')) == [job]
+        was = ledger.read_text()
+        ledger.write_text('')
+        a.run('t3', 'Good morning')
+        a.submit('t4', 'Hello [fixture:slow=1500]', author='human:2')
+        time.sleep(0.5)
+        ledger.write_text(was)
+        got = a.outcome('t4')
+        assert 'files' not in got and not a.late(), (got, a.late())
+        ledger.write_text('')
+        a.open(native)
+        a.run('t5', 'Good evening', author='human:2')
+        ledger.write_text(was)
+        got = a.run('t6', 'Good night', author='human:2')
+        assert 'files' not in got and not a.late(), (got, a.late())
+
+    with Muse() as a:  # the jobs of two people at once, and one fetched later
+        a.open()
+        assert files(a.run('t1', 'A chair [fixture:late_model=chair]')) == []
+        assert files(a.run('t2', 'A table [fixture:model=table]', author='human:2')) == ['table']
+        assert told(a) == ['chair'] * 4, a.late()
+        assert files(a.run('t3', 'A shelf [fixture:accepted=shelf]')) == []
+        assert files(a.run('t4', 'Is it there? [fixture:check=shelf]', author='human:2')) == ['shelf']
+        assert files(a.run('t5', 'And my chair? [fixture:check=chair]')) == ['chair']
+        assert told(a) == ['chair'] * 4, a.late()
+
+    with Muse() as a:  # the worker dies in the turn
+        native = a.open()['native_session']
+        a.submit('t1', 'A chair [fixture:hold,model=chair]')
+        time.sleep(0.7)
+        a.w.p.kill()
+        a.w.p.wait()
+        a.open(native, recovering=['t1'])
+        assert files(a.run('t2', 'Good morning', author='human:2')) == []
+        assert told(a) == ['chair'] * 4, a.late()
+        a.open(native)
+        assert files(a.run('t3', 'Go on [fixture:check=chair]')) == ['chair']
+        assert told(a) == ['chair'] * 4, a.late()
+
+
+def k69():
+    def registry(path, **families):
+        text = 'schema = "daimon.model-registry/v1"\n'
+        for family, model in families.items():
+            text += f'[families."{family.replace("_", ":")}"]\nmodel = "{model}"\n'
+        path.write_text(text)
+
+    for route, family, models in (('claude-sdk', 'openai_kit', ('one', 'two')),
+                                  ('codex', 'openai_kit', ('one', 'two')),
+                                  ('acp-antigravity', 'google_kit', ('gemini-4-neon', 'gemini-4-carbon'))):
+        root = pathlib.Path(tempfile.mkdtemp(prefix='kit-k69-'))
+        state, ws, host = root / 'state', root / 'ws', root / 'registry.toml'
+        ws.mkdir()
+
+        def record():
+            return json.loads(next(state.glob('native-*.json')).read_text())
+
+        def used():
+            if route == 'codex':
+                return record()['models'][-1]
+            if route.startswith('claude'):
+                argv = json.loads((state / 'claude-argv.json').read_text())
+                return argv[argv.index('--model') + 1]
+            return record()['prompts'][-1]['config']['model']
+
+        registry(host, **{family: models[0]})
+        options = ['--option', f'model={family.replace("_", ":")}', '--option', f'model-registry={host}']
+        w = Worker(route, str(state), 'h', options)
+        try:
+            w.send(open_req(str(ws)))
+            assert w.wait('opened', 30), f'{route}: not opened'
+            runs(w, 't1')
+            assert used() == models[0], f'{route}: {used()}'
+            registry(host, **{family: models[1]})
+            runs(w, 't2')
+            assert used() == models[1], f'{route}: {used()}'
+            host.unlink()
+            for request in turn('t3', 'To whom?')[:1]:
+                w.send(request)
+            got = w.wait('outcome', 10)
+            assert got and got['result']['result'] == 'refused_before_work', f'{route}: {got}'
+            assert len(record()['history']) == 2, f'{route}: it was submitted'
+            w.close()
+            w = Worker(route, str(state), 'h', options)
+            w.send(open_req(str(ws)))
+            got = w.wait('open_failed', 30)
+            assert got and family.replace('_', ':') in got['reason'], f'{route}: {got}'
+        finally:
+            w.close()
+            subprocess.run(['pkill', '-f', str(root)], check=False)
+            shutil.rmtree(root, ignore_errors=True)
+
+
+def k80():
+    for route in ('claude-sdk', 'claude-agent-sdk'):
+        root = pathlib.Path(tempfile.mkdtemp(prefix='kit-k80-'))
+        state, ws = root / 'state', root / 'ws'
+        ws.mkdir()
+        w = Worker(route, str(state), route)
+        try:
+            w.send(open_req(str(ws)))
+            assert w.wait('opened', 30), f'{route}: not opened'
+            runs(w, 't1')
+            argv = ' '.join(json.loads((state / 'claude-argv.json').read_text())).replace('=', ' ')
+            assert '--disallowedTools Artifact,ArtifactData,ArtifactComments,ArtifactCheck' in argv, f'{route}: {argv}'
+        finally:
+            w.close()
+            subprocess.run(['pkill', '-f', str(root)], check=False)
+            shutil.rmtree(root, ignore_errors=True)
+
+
+def k68_unknown():
+    """A record that cannot be read does not say that nobody is there."""
+    def as_is(record):  # without the time of reading
+        s = record.stat()
+        return s.st_ino, s.st_mode, s.st_size, s.st_mtime_ns
+
+    for damage in (lambda r: r.write_bytes(r.read_bytes()[:40]), lambda r: r.chmod(0)):
+        def body(a, following, state, damage=damage):
+            tree = below(a.p.pid)
+            a.p.kill()
+            a.p.wait()
+            [record] = pathlib.Path(state).glob('adapter-*.owner')
+            damage(record)
+            as_it_was = as_is(record)
+            for recovering in (['t1'], []):
+                b = following(recovering)
+                seen = []
+                got = b.wait('open_failed', 5, seen)
+                assert got and record.name in got['reason'], f'opened beside an owner nobody knows: {seen}'
+                assert as_is(record) == as_it_was and left(tree), 'it was not left as it is'
+            for pid in left(tree):
+                os.kill(int(pid), signal.SIGKILL)
+            os.utime(record, (1, 1))  # before this boot: nothing it named is alive
+            assert following(['t1']).wait('opened', 10), 'a damaged record blocks its session for ever'
+            json.loads(record.read_text())
+        left_turn('claude-sdk', 'Work [fixture:slow=20000,soak=unknown,deaf]', body)
+
+
+def k68_unwritten():
+    """Who cannot be written down gets no work, and the record stays."""
+    def body(a, following, state):
+        assert a.wait('outcome', 10)
+        [record] = pathlib.Path(state).glob('adapter-*.owner')
+        said, tmp = record.read_text(), record.with_suffix('.owner-tmp')
+        tmp.mkdir()
+        for pid, _ in below(a.p.pid):
+            os.kill(int(pid), signal.SIGKILL)
+        time.sleep(0.5)
+        for request in turn('t2', 'Second'):
+            a.send(request)
+        out = a.wait('outcome', 10)
+        assert out and out['result']['result'] == 'refused_before_work' and record.read_text() == said, out
+        a.close()
+        b = following([])
+        assert b.wait('open_failed', 10) and record.read_text() == said, 'opened with nobody written down'
+        tmp.rmdir()
+        assert following([]).wait('opened', 10), 'not opened once it can be written'
+    left_turn('claude-sdk', 'Work [fixture:slow=300,soak=unwritten]', body)
+
+
 def main():
-    failed = []
+    only, failed = os.environ.get('KIT_CHECK', ''), []
     for name, fn in [('K1 a second worker waits for the owner before taking its hooks', k1),
                      ('K2 a journal write failure before sending exposes nothing', k2),
                      ('K2 a journal write failure before a continuation exposes nothing', k2_continuation),
-                     ('K3 an unconfirmed Codex goal pause is not synced and grants nothing', k3)]:
+                     ('K3 an unconfirmed Codex goal pause is not synced and grants nothing', k3),
+                     ('K4 a long answer is whole and one stopped early says so', k4),
+                     ('K5 a steer after the native end is declined and the outcome is kept', k5),
+                     ('K6 one of two identical corrections reached Codex: only that one is credited', k6),
+                     ('K6 after a restart a correction without an answer is not confirmed by its twin', k6_restart),
+                     ('K7 a steer accepted after the native end keeps the one outcome', k7),
+                     ('K8 a late answer to an earlier start leaves the next turn alone', k8),
+                     ('K9 the owner\'s MCP servers reach Codex, the rest are left out', k9),
+                     ('K9 every other profile refuses a list', k9_refused),
+                     ('K10 a malformed MCP server list refuses the start', k10),
+                     ('K11 the entry\'s health names the MCP servers left out', k11),
+                     ('K12 with an owner\'s list Codex starts no MCP server of its own', k12),
+                     ('K13 a topic gets its own Home grant only', k13),
+                     ('K14 a silent tool keeps its turn alive, silence alone does not', k14),
+                     ('K15 text written outside any turn reaches the core once, also if it was away', k15),
+                     ('K16 a message whose end is streamed before it is published once', k16),
+                     ('K17 an agent that can only be steered is asked for words once, then the core is told', k17),
+                     ('K18 a Codex without our hook is steered for its words', k18),
+                     ('K20 a thread its last app-server still holds is waited for', k20),
+                     ('K21 a frozen owner is ended before its session opens again, a live one never', k21),
+                     ('K22 nothing a dead worker or core left works beside the next worker', k22),
+                     ('K23 a Codex approval request is declined', k23),
+                     ('K24 a turn whose core died is refused no tool and asked for no words', k24),
+                     ('K25 an answer the journal cannot take stays with its worker until it can, or a Stop', k25),
+                     ('K25 a worker that could not finish writing who it is can still be ended', k25_short),
+                     ('K31 the owner\'s MCP servers reach Antigravity, and no other\'s tools are allowed', k31),
+                     ('K31 nothing is granted before the session is set up', k31_early),
+                     ('K26 Antigravity has its identity at system rank, also after a resume', k26),
+                     ('K27 Antigravity runs the chosen model and effort', k27),
+                     ('K28 Antigravity\'s own turns are published once, with their owner or none', k28),
+                     ('K28 a text of its own cut by the adapter\'s end is kept', k28_cut),
+                     ('K28 what may be another person\'s report is kept, not answered', k28_private),
+                     ('K28 a daemon is forgotten with the process it ran in', k28_restarted),
+                     ('K28 what ended with its turn keeps no later answer back', k28_answered),
+                     ('K28 what a failed turn left is in doubt until the agent is done with it', k28_failed),
+                     ('K28 a message of its own that pauses stays with its turn', k28_gap),
+                     ('K28 a prompt that waits when the core dies is kept by its worker', k28_kept),
+                     ('K29 Antigravity\'s quota refusal is told with its reset', k29),
+                     ('K85 an account that refuses a turn hands it to the next one, once', k85),
+                     ('K85 work in the background keeps its account', k85_stays),
+                     ('K85 a stopped turn goes to no other account', k85_stopped),
+                     ('K85 only the known refusal hands a turn on', k85_evidence),
+                     ('K85 another model has its own quota', k85_model),
+                     ('K85 an account that could be charged never runs', k85_paid),
+                     ('K30 images reach Antigravity', k30),
+                     ('K40 Muse has its identity at system rank and runs on the subscription only', k40),
+                     ('K41 the owner\'s MCP servers reach Muse, and no others', k41),
+                     ('K42 Muse\'s quota refusal is told with its reset only when nothing ran', k42),
+                     ('K43 a Muse session past the threshold goes on in a new one', k43),
+                     ('K44 images reach Muse and its workspace', k44),
+                     ('K45 Muse\'s own turns are published once, and a prompt waits for their end', k45),
+                     ('K46 a Muse session still held is waited for, and an approval is denied', k46),
+                     ('K47 a Muse session without a turn opens again, a lost one does not', k47),
+                     ('K48 a Muse prompt is stopped when nothing runs any more', k48),
+                     ('K49 a Muse session is renewed at rest, and its account is kept until it is taken', k49),
+                     ('K50 the Muse session in use is never guessed', k50),
+                     ('K51 what may be another person\'s report is not a Muse prompt\'s answer', k51),
+                     ('K51 what Muse still tells after a restart goes to nobody, and then all get answers', k51_restart),
+                     ('K52 Muse opens nothing without the subscription account', k52),
+                     ('K54 a harness gets its owner\'s standing identity, the core its name', k54),
+                     ('K54 a resumed Codex thread is told its new standing identity once', k54_resumed),
+                     ('K54 an invalid standing identity holds nothing and is told once', k54_entry),
+                     ('K59 what a dying worker never read is known as never given', k59),
+                     ('K60 the 3D package of a Muse turn goes out with its outcome', k60),
+                     ('K61 a Muse package no outcome can carry is told', k61),
+                     ('K62 a message with a picture is not steered', k62),
+                     ('K63 a harness gets of a message only what it declares', k63),
+                     ('K64 Claude gets where the sound of a message is', k64),
+                     ('K65 Claude is shown the pictures of a message', k65),
+                     ('K66 Codex is shown the pictures of a message', k66),
+                     ('K67 a Muse package goes to the turn whose tool gave it', k67),
+                     ('K68 a record that cannot be read gives no session away', k68_unknown),
+                     ('K68 a harness that cannot be written down gets no work', k68_unwritten),
+                     ("K69 a model family is the registry's model at each turn", k69),
+                     ('K70 what may have been given is on the disk before it is given', k70),
+                     ('K77 what may have been given is no proof of a native session', k77),
+                     ('K78 nothing a dead worker left runs when the next one opens', k78),
+                     ('K79 a damaged journal is kept and refused', k79),
+                     ("K72 Claude runs the owner's MCP servers and no other", k72),
+                     ("K73 the owner's MCP servers go with Claude to another seat", k73),
+                     ("K74 Claude loads the owner's plugins and not the seat's", k74),
+                     ("K75 the entry reports the owner's plugins", k75),
+                     ("K76 the owner's list is the one of now at each native start", k76),
+                     ('K80 Claude cannot publish on claude.ai', k80),
+                     *((f'K81 {r}: a file goes out with the turn whose answer names it', lambda r=r: k81(r))
+                       for r in ROUTES if r != 'acp-goose'),
+                     *((f'K82 {r}: a continuation sends the file it names', lambda r=r: k82(r))
+                       for r in ('codex', 'claude-sdk')),
+                     ('K83 a crash around an outcome leaves no file untold', k83),
+                     ('K84 a file an answer names arrives in the topic, a stopped one is told', k84)]:
+        if not name.startswith(only):
+            continue
         try:
             fn()
             print('PASS', name, flush=True)

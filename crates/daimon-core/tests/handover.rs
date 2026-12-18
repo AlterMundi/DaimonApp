@@ -211,7 +211,8 @@ fn import_refuses_an_id_that_belongs_to_another_conversation() {
             .receive_consultation_return(
                 t,
                 &daimon_core::ids::ConsultationId::new("none"),
-                "r".into()
+                "r".into(),
+                None
             )
             .unwrap()
             .is_none()

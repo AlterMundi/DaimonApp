@@ -837,11 +837,18 @@ async fn execute_worker_inner(
     let bounded_acp = matches!(engine, ForegroundEngine::Qwen | ForegroundEngine::MiniMax);
     let controller_closed = cancel.child_token();
     let lease = controller_closed.clone().drop_guard();
-    let allow_long_claude_turn =
-        engine == ForegroundEngine::Claude && (human_original || routed_host_access);
+    // The 130-second bound covers preparation only. A committed Claude turn
+    // of any kind (a paired original, host access, or a delegated session
+    // request) belongs to its worker from then on: the console worker closes
+    // it itself at its own turn deadline with an exact outcome, the SDK worker
+    // keeps its own bound for limited turns, and an interruption or a lost
+    // worker is still observed here. Cutting a delegated turn at 130 s while
+    // its console kept working lost the reply and left the instruction
+    // accepted without an owner (local turns 16262 and 16275, 2026-12-15).
+    let allow_long_claude_turn = engine == ForegroundEngine::Claude;
     let committed_long_turn = AtomicBool::new(false);
     let negotiated_interrupt = AtomicBool::new(false);
-    let deadline = tokio::time::sleep(Duration::from_secs(130));
+    let deadline = tokio::time::sleep(native_worker_deadline());
     let exchange = async {
         let mut start = json!({"schema":schema,"type":"start","inputId":id,
             "sessionId":session,"text":text,"body":body});
@@ -2205,6 +2212,125 @@ fn retain_complete_claude_reply(engine: ForegroundEngine, outcome: &mut Value) {
     }
 }
 
+/// Gateway's bound on a native worker's preparation (130 s). Tests shorten
+/// it for their own thread only, so a worker can outlive it in real time.
+fn native_worker_deadline() -> std::time::Duration {
+    #[cfg(test)]
+    if let Some(deadline) = NATIVE_WORKER_DEADLINE_FOR_TEST.with(std::cell::Cell::get) {
+        return deadline;
+    }
+    std::time::Duration::from_secs(130)
+}
+
+#[cfg(test)]
+thread_local! {
+    static NATIVE_WORKER_DEADLINE_FOR_TEST: std::cell::Cell<Option<std::time::Duration>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(all(test, unix))]
+async fn delegated_claude_worker_turn(worker: &str) -> Result<Value> {
+    // Two seconds stand for the 130-second bound; the current-thread test
+    // runtime keeps the whole exchange on this thread.
+    NATIVE_WORKER_DEADLINE_FOR_TEST
+        .with(|deadline| deadline.set(Some(std::time::Duration::from_secs(2))));
+    let root = tempfile::tempdir()?;
+    let script = root.path().join("worker.py");
+    std::fs::write(&script, worker)?;
+    let command = vec![
+        "/usr/bin/python3".to_owned(),
+        "-B".to_owned(),
+        script.display().to_string(),
+    ];
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let shutdown = tokio_util::sync::CancellationToken::new();
+    let id = uuid::Uuid::now_v7().to_string();
+    let session = uuid::Uuid::new_v4().to_string();
+    execute_worker(
+        &command,
+        ForegroundEngine::Claude,
+        WorkerTurn {
+            id: &id,
+            session: &session,
+            resume: &[],
+            acp_topic: None,
+            bounded_acp_resume: None,
+            // A delegated session request: neither a paired original nor host access.
+            human_original: false,
+            native_goal_command: false,
+            native_goal_rearm: None,
+            routed_human: false,
+            routed_host_access: false,
+            session_instructions: None,
+            standing_identity: None,
+            workspace: None,
+            topic_id: None,
+            selection: None,
+            selected_profile: None,
+            output_directory: None,
+            history_seed: None,
+            continuity_seed: None,
+            continuity_history: false,
+            interruption: None,
+            project_checkpoint: None,
+            project_checkpoint_required: false,
+            relocation: None,
+            text: "Delegated synthetic request",
+            attachments: &[],
+            body: json!({"text":"Delegated synthetic request"}),
+            cancel: &cancel,
+            shutdown: &shutdown,
+            controller: None,
+            steering: None,
+            acceptance: None,
+            progress: None,
+            resident: None,
+        },
+        |_| Ok(true),
+    )
+    .await
+}
+
+/// The worker commits within the (shortened) preparation bound and then keeps
+/// working past it, as a delegated console turn longer than 130 s did.
+#[cfg(all(test, unix))]
+#[tokio::test]
+async fn committed_delegated_claude_turn_outlives_the_preparation_deadline() {
+    let outcome = delegated_claude_worker_turn(
+        r#"
+import json, sys, time
+first = json.loads(sys.stdin.readline())
+ids = {key: first[key] for key in ("schema", "inputId", "sessionId")}
+native = first["freshNativeSessionId"]
+assert first["humanOriginal"] is False and "routedHostAccess" not in first
+print(json.dumps(dict(ids, type="prepare_submission", nativeSessionId=native, sessionScope="a"*64)), flush=True)
+assert json.loads(sys.stdin.readline())["committed"] is True
+time.sleep(4.5)
+print(json.dumps(dict(ids, type="outcome", outcome=dict(phase="completed", sessionId=native,
+                                                         text="Delegated reply."))), flush=True)
+"#,
+    )
+    .await
+    .expect("a committed delegated Claude turn keeps its worker past 130 s");
+    assert_eq!(outcome["phase"], "completed");
+    assert_eq!(outcome["text"], "Delegated reply.");
+}
+
+#[cfg(all(test, unix))]
+#[tokio::test]
+async fn uncommitted_claude_preparation_keeps_its_deadline() {
+    let error = delegated_claude_worker_turn(
+        r#"
+import sys, time
+sys.stdin.readline()
+time.sleep(5)
+"#,
+    )
+    .await
+    .expect_err("preparation stays bounded");
+    assert_eq!(error.to_string(), "native worker deadline");
+}
+
 #[cfg(test)]
 #[test]
 fn claude_completed_reply_prefers_the_bounded_complete_text() {
@@ -2341,6 +2467,37 @@ fn muse_replies_require_the_selected_identity_readback() {
 }
 
 #[cfg(unix)]
+fn claude_loop_guard_stop(engine: ForegroundEngine, outcome: &Value) -> bool {
+    engine == ForegroundEngine::Claude && outcome["reason"] == "console_loop_guard_stopped"
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn a_claude_loop_guard_stop_closes_the_turn_as_an_interrupt() {
+    let native = "0a767c53-7740-4b98-8bab-f00b473602bb";
+    let stopped = json!({"phase":"interrupted","sessionId":native,"cancelled":[],
+        "reason":"console_loop_guard_stopped"});
+    let matches = |engine, interrupt_sent, outcome: &Value| {
+        submitted_worker_outcome_matches(engine, Some(native), None, interrupt_sent, false, outcome)
+    };
+    assert!(matches(ForegroundEngine::Claude, false, &stopped));
+    // Without the guard's reason an interrupt Gateway never sent stays unconfirmed.
+    let mut other = stopped.clone();
+    other["reason"] = json!("console_exited");
+    assert!(!matches(ForegroundEngine::Claude, false, &other));
+    other.as_object_mut().unwrap().remove("reason");
+    assert!(!matches(ForegroundEngine::Claude, false, &other));
+    assert!(matches(ForegroundEngine::Claude, true, &other));
+    // Another session, a missing receipt or another engine never qualifies.
+    let mut elsewhere = stopped.clone();
+    elsewhere["sessionId"] = json!("other");
+    assert!(!matches(ForegroundEngine::Claude, false, &elsewhere));
+    let mut unreceipted = stopped.clone();
+    unreceipted.as_object_mut().unwrap().remove("cancelled");
+    assert!(!matches(ForegroundEngine::Claude, false, &unreceipted));
+    assert!(!matches(ForegroundEngine::Qwen, false, &stopped));
+}
+
 fn submitted_worker_outcome_matches(
     engine: ForegroundEngine,
     native: Option<&str>,
@@ -2413,16 +2570,21 @@ fn submitted_worker_outcome_matches(
                     _ => false,
                 }
         }
-        Some("interrupted") if interrupt_sent => match engine {
-            ForegroundEngine::Claude => outcome["cancelled"].is_array(),
-            ForegroundEngine::Muse => false,
-            ForegroundEngine::Antigravity | ForegroundEngine::Goose => {
-                acp_topic && outcome.get("cancelled").is_none()
+        // The loop guard's own stop (PostToolUse continue:false) ends a Claude
+        // console turn without a Stop hook: the worker closes it from the
+        // guard's record, as an interrupt Gateway did not send.
+        Some("interrupted") if interrupt_sent || claude_loop_guard_stop(engine, outcome) => {
+            match engine {
+                ForegroundEngine::Claude => outcome["cancelled"].is_array(),
+                ForegroundEngine::Muse => false,
+                ForegroundEngine::Antigravity | ForegroundEngine::Goose => {
+                    acp_topic && outcome.get("cancelled").is_none()
+                }
+                ForegroundEngine::Qwen | ForegroundEngine::MiniMax => {
+                    outcome.get("cancelled").is_none()
+                }
             }
-            ForegroundEngine::Qwen | ForegroundEngine::MiniMax => {
-                outcome.get("cancelled").is_none()
-            }
-        },
+        }
         _ => false,
     }
 }

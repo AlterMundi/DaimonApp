@@ -77,7 +77,8 @@ struct Config {
     /// a draft taking the chat's write first.
     #[serde(default = "draft_settle")]
     telegram_draft_settle_ms: u64,
-    /// Project running turns' drafts to Telegram (on unless false).
+    /// Project running turns' drafts to the groups of Telegram (on unless
+    /// false).
     #[serde(default = "default_true")]
     telegram_drafts: bool,
     /// The attention module (heartbeat, alerts, inbox, mailbox; J6).
@@ -155,6 +156,7 @@ struct ConversationConfig {
 #[allow(clippy::struct_field_names)] // every tunable is a duration in milliseconds
 struct CoreTunables {
     turn_deadline_ms: Option<u64>,
+    turn_max_ms: Option<u64>,
     interrupt_grace_ms: Option<u64>,
     retry_backoff_ms: Option<u64>,
     retry_backoff_max_ms: Option<u64>,
@@ -228,6 +230,7 @@ fn run(config: &Config) -> Result<(), String> {
             .core
             .turn_deadline_ms
             .unwrap_or(defaults.turn_deadline_ms),
+        turn_max_ms: config.core.turn_max_ms.unwrap_or(defaults.turn_max_ms),
         interrupt_grace_ms: config
             .core
             .interrupt_grace_ms
@@ -249,6 +252,7 @@ fn run(config: &Config) -> Result<(), String> {
         adapter: daimon_core::contract::AdapterConfig {
             routes: Vec::new(),
             placeholders: config.placeholders.clone(),
+            ..Default::default()
         },
         ..defaults
     };
@@ -385,7 +389,7 @@ fn embodiment() -> Embodiment {
     }
 }
 
-fn human() -> Author {
+pub(crate) fn human() -> Author {
     Author::Human {
         id: HumanId::new(HUMAN),
     }
@@ -590,7 +594,7 @@ fn web(
             flag::handover(handle, op, &json!({ "conversation": conv }))
         }
         ("GET", ["v1", "conversations", id, "messages"]) => {
-            let list: Vec<WebMessage> = history
+            let mut list: Vec<WebMessage> = history
                 .lock()
                 .map(|h| {
                     h.iter()
@@ -599,6 +603,16 @@ fn web(
                         .collect()
                 })
                 .unwrap_or_default();
+            // What was told while the turn ran became (part of) the answer
+            // at its end (#1687): the client reads it as it is now.
+            if list.iter().any(|m| m.kind == "progress") {
+                let now = call(handle, |core, _| core.observe().deliveries).unwrap_or_default();
+                for m in list.iter_mut().filter(|m| m.kind == "progress") {
+                    if let Some(d) = now.iter().find(|d| d.id.0 == m.delivery) {
+                        *m = web_message(d);
+                    }
+                }
+            }
             ok(&json!({ "messages": list }))
         }
         ("POST", ["v1", "conversations", id, "control"]) => {
@@ -777,7 +791,24 @@ fn web_incoming(id: &str, body: &Value) -> Incoming {
         },
         audience,
         dedup: client.map(|c| format!("web:{c}")),
+        envelope: None,
     }
+}
+
+/// A control whose sender gets no answer (Telegram, the journal): a resume that
+/// is refused is told in the conversation.
+pub(crate) fn unanswered_control(
+    core: &mut Core,
+    now: Timestamp,
+    id: &ConversationId,
+    op: &str,
+    arg: String,
+    seed: Option<String>,
+) -> Result<(), CoreError> {
+    if op == "resume" {
+        return crate::flag::stop_settling(id).and_then(|()| core.resume_or_tell(now, id));
+    }
+    control_core(core, now, id, op, arg, seed)
 }
 
 /// One implementation of a conversation control, for a request accepted
@@ -791,10 +822,10 @@ pub(crate) fn control_core(
     seed: Option<String>,
 ) -> Result<(), CoreError> {
     match op {
-        // The withdrawal of its requests is durable first (review r11).
-        "stop" => crate::flag::withdraw_requested_by(id.as_str())
-            .and_then(|()| core.stop(now, id, &human())),
-        "resume" => core.resume(now, id),
+        // Its intent and the withdrawal of its requests first (review r11,
+        // crosscheck 6); a resume never overtakes a stop still settling.
+        "stop" => crate::flag::stop_conversation(core, now, id),
+        "resume" => crate::flag::stop_settling(id).and_then(|()| core.resume(now, id)),
         "pause_goal" | "pause" => core.pause_goal(now, id, &human()),
         "resume_goal" => core.resume_goal(now, id, human()),
         "set_goal" | "goal" => core.set_goal(now, id, arg, human()).map(|_| ()),
@@ -834,8 +865,10 @@ fn web_delivery_loop(handle: &HostHandle, history: &Mutex<Vec<WebMessage>>, dir:
         };
         for d in pending {
             let id = d.id.clone();
-            if call(handle, move |core, now| core.delivery_sending(now, &id)).is_none() {
-                return;
+            match call(handle, move |core, now| core.delivery_sending(now, &id)) {
+                Some(Ok(())) => {}
+                Some(Err(_)) => continue,
+                None => return,
             }
             let message = web_message(&d);
             let line = serde_json::to_string(&message).unwrap_or_default();
@@ -864,6 +897,7 @@ fn kind_name(d: &Delivery) -> &'static str {
         daimon_core::model::DeliveryKind::Answer => "answer",
         daimon_core::model::DeliveryKind::Progress => "progress",
         daimon_core::model::DeliveryKind::Notice => "notice",
+        daimon_core::model::DeliveryKind::File => "file",
     }
 }
 
@@ -918,7 +952,9 @@ pub(crate) fn telegram_item(config: &Config, u: &Value) -> Option<(String, Teleg
             InputKind::VoiceTranscript,
             voice["transcript"].as_str().unwrap_or_default().to_string(),
         )
-    } else if m.get("document").is_some_and(|d| !d.is_null()) {
+    } else if m.get("document").is_some_and(|d| !d.is_null())
+        || m["photo"].as_array().is_some_and(|p| !p.is_empty())
+    {
         (InputKind::File, text)
     } else if let Some(quoted) = m["reply_to_message"]["text"].as_str() {
         (
@@ -944,6 +980,9 @@ pub(crate) fn telegram_item(config: &Config, u: &Value) -> Option<(String, Teleg
         },
         audience: Audience::Everyone,
         dedup: Some(format!("tg:{update_id}")),
+        // The update as received: chat type, forum topic, file references
+        // (crosscheck 7f), so a move back hands the original over whole.
+        envelope: Some(daimon_core::model::SurfaceEnvelope::telegram(u)),
     };
     Some((conv, TelegramItem::Original(Box::new(incoming))))
 }
@@ -1047,7 +1086,7 @@ pub(crate) fn telegram_command_core(
                 core.resolve(now, &OriginalId::new(target), action)
             }
         }
-        other => control_core(core, now, id, other, arg, None),
+        other => unanswered_control(core, now, id, other, arg, None),
     }
 }
 
@@ -1267,8 +1306,10 @@ fn telegram_send(
                 break;
             }
             let id = d.id.clone();
-            if call(handle, move |core, now| core.delivery_sending(now, &id)).is_none() {
-                return;
+            match call(handle, move |core, now| core.delivery_sending(now, &id)) {
+                Some(Ok(())) => {}
+                Some(Err(_)) => continue,
+                None => return,
             }
             let (chat, thread) = d
                 .destination
@@ -1317,7 +1358,11 @@ fn telegram_send(
                 core.drafts(Surface::Telegram)
                     .into_iter()
                     .filter_map(|d| {
-                        let (chat, thread) = homes.get(d.conversation.as_str())?;
+                        // Not in a private chat: there a message for another
+                        // topic would land on it (#1601).
+                        let (chat, thread) = homes
+                            .get(d.conversation.as_str())
+                            .filter(|(chat, _)| *chat < 0)?;
                         Some((d.turn.0, format!("{chat}:{thread}"), d.text))
                     })
                     .collect::<Vec<_>>()

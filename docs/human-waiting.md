@@ -148,12 +148,13 @@ answer before the main conversation runs another tool.
   Refusals are logged as `owed_reply` or `subagent_poll_stop` in
   `human-waiting-decisions.jsonl`. Existing consoles pick up the dedicated
   matcher when they next load their console settings.
-- **Same message, one retry.** Interactive Claude Code 2.1.332 records the
-  message that calls a tool only after PreToolUse returns (observed with a
-  hook that waited five seconds; `claude -p` records it within about 0.1 s,
-  and the hook waits up to 0.3 s for that). A reply written in the same message
-  as the tool call is therefore seen at the next call: at most one extra
-  refusal, whose reason says to call the tool again unchanged. Refusals log
+- **Same message, one retry.** Claude Code keeps the text written beside a
+  tool call. Interactive 2.1.346 records it while PreToolUse runs, about 0.1 s
+  after it starts, and the hook waits up to 0.3 s for that; 2.1.332 was
+  observed to record the message only after PreToolUse returned. There a reply
+  written in the same message as the tool call is seen at the next call: at
+  most one extra refusal, whose reason says to call the tool again unchanged.
+  When the refused message held no text at all, the next refusal says that. Refusals log
   the refused call's `tool_use_id`; once that call's message is in the
   transcript and still holds no answer that counts, the next refusal says so
   and asks for the answer instead of another unchanged retry, so a malformed
@@ -173,8 +174,84 @@ answer before the main conversation runs another tool.
   (narration) is not published, and update blocks are never the turn's text.
   The steer's delivery instructions name both markers.
 - **Rollout.** A console reads its hook command when it starts; a console
-  started before this release gets the owed-reply shell test at its next
+  started before the owed-reply release gets its shell test at its next
   start, and until then runs the hook only while a waiting marker exists.
+  First words use the same record and test, so every later console has them
+  from its next Gateway turn, without a restart.
+
+## A turn a human opens starts with words
+
+After a paired human's message no turn goes to work in silence (#1687): the
+first thing the human sees is what was understood and what will be done.
+
+- **Record.** For a turn opened by a paired human original (`humanOriginal`, or
+  a routed original whose provenance names the human and no session author) the
+  console worker writes, before it types the message, `steers-owed.json` with
+  `"opening":"<turn>"` and, when the words go where the turn's answer goes, the
+  opening itself: `first-words-<turn>.json`. From then on only the forwarder
+  writes it; it outlives the worker and the turn. It holds three facts:
+  `answered` (`words`, `reply`, `answer`), `audience` (`human` or `withheld`,
+  with the `pieces` or `replies` still to post) and `notice` (`owed`, then
+  `told`). Goal continuations, session requests and results, notifications and
+  heartbeats write no opening. An original submitted again keeps its opening as
+  it is; the worker removes one only when it created it for an original that was
+  provably not submitted.
+- **Publish at once (forwarder).** While an opening has no answer the forwarder
+  follows the transcript every 0.3 s, row by row whatever their size. The first
+  visible text beside a tool call is posted as its own message, with the native
+  message uuid as source. Each part is done only with Gateway's receipt;
+  otherwise it is offered again under the same source. `topics console-output`
+  answers `receipt`: `new`, `same` (already retained under that source),
+  `suppressed`, `empty` (only protocol metadata) or `none` (not retained). An
+  exit status alone is no receipt. Nothing depends on the worker, so its death
+  or a forwarder restart neither loses nor repeats the words, and the turn's
+  answer does not contain them.
+- **A steer's marked reply** is sent by the worker (`steer_reply`), and its text
+  in the transcript does not prove that it was. The forwarder offers it to
+  Gateway as that steer's reply (`topics console-output` with
+  `steer=<id>,session=<native session>`). Gateway answers `same` when it holds
+  that steer's reply, `running` while the turn runs and its worker can still
+  hand it over, and otherwise publishes it as the worker's frame would have been,
+  under the same identity, so the two can never both publish. Until Gateway
+  holds it the opening is not answered and an owed notice stays owed (it is not
+  sent while Gateway says `running`). A reply Gateway refuses for over a minute
+  is offered once a minute.
+- **Enforce (PreToolUse).** A main-conversation tool is refused until the human
+  has the words, the answer or the system notice; where the words are not posted
+  on their own, until the transcript holds visible text after the original. An
+  original the transcript does not show yet is still owed. Without text the
+  refusal asks for what was understood and what will be done, in the human's
+  language; text in the same message as the tool call works. The hook waits up
+  to 1 s for that message to be recorded and up to 5 s for the receipt (normally
+  well under a second); without it the refusal says that the words are written
+  and only asks to call the tool again. After two refusals (parallel calls of
+  one message count once) tools run, so neither a silent model nor a stalled
+  sender holds the turn longer. Refusals are logged as `first_words`. Subagents
+  are exempt.
+- **No silence.** When the tools then run the hook leaves
+  `first-words-<turn>.unheard`, which the forwarder moves into the record as an
+  owed notice; words that Gateway suppressed owe it too. The forwarder posts one
+  short system notice under one source: the message arrived and has no answer
+  yet. It is offered until Gateway's receipt, also after the worker died, or
+  until the session answered the human, which makes it obsolete. Words written
+  later are still posted.
+- **Retire.** A record goes once it owes nothing and its turn is no longer the
+  running one. Unposted pieces and replies and an owed notice never expire. An
+  opening that holds none is given up after a day, only when its turn is over
+  and the transcript was read to its very end: one that is missing, unreadable,
+  shorter than before or ends in an unfinished row keeps the opening and its
+  offset.
+- **Audience.** An original written in another conversation writes no opening
+  record: its words stay in the console, and the answer goes where it always
+  went. A session's input the model read before its first words leaves their
+  audience undecided (`withheld`): they stay in the console, also when they are
+  recovered later, and they answer nothing. The refusal then asks for a
+  `[Gateway update]` block, which is explicitly for the human.
+
+Every reader of `[Gateway original <id>]` (guard, forwarder, worker and
+receipts) uses `gateway_packets` in `human-waiting-hook.py`: the first line of a
+prompt, or of each `<pasted_content>` block when Claude Code submitted several
+pastes as one prompt, names the packet. A marker that a body quotes never does.
 
 ## The session's own goal, in any circumstance
 
@@ -191,7 +268,28 @@ continuation, a restart, a hook). For the own topic (no `selector`):
   every continuation of the held goal from the next Stop on.
 - Automatic re-arm checks for a hold before requesting another Gateway turn
   and rechecks before writing to the console. A stale request must not
-  replace a held or superseded goal; active background work defers re-arm.
+  replace a held or superseded goal. Active background work holds ordinary
+  continuations, but not a re-arm: a step the goal asked for and Gateway
+  refused for lack of a turn gets its turn while that work runs. A human
+  prompt queued since the request supersedes it too; attributed inputs and
+  notifications do not. Right before typing, the worker checks again that
+  Claude is idle and its whole composer is on screen and empty (the forwarder
+  uses the same `empty_composer`); on any text or an unclear screen it types
+  nothing, leaves the draft alone and requests the re-arm again for later.
+- Background work can report at any moment of a re-armed turn. Once the goal's
+  own terminal is confirmed the turn reads no further, and it leaves the
+  forwarder every row it did not read, so the goal's answer and an independent
+  report each reach the topic once, in either order. The worker keeps each
+  turn's rows apart in `turn-rows` until the forwarder's cursor passed them, with
+  no limit on their number, so however many turns close before its next pass
+  hide nothing between them; two become one entry only when no row lies between.
+  The verdicts in `interim-replies` are trimmed only once that cursor passed
+  their rows. A record that cannot be read passes over nothing: the forwarder
+  tries again. A worker that died closes no turn: the next turn closes it where it starts,
+  because Gateway recovers that answer from the transcript.
+- A goal's step that the guard ended counts as the turn's terminal like a met
+  goal does: a human steer that arrives then is answered and closes the turn.
+  The native goal's own status does not change.
 - `clear`, `complete` and `set` go to Gateway when a turn is open. When
   Gateway admits them it records, types and announces them as before, and the
   hold applies at once. When Gateway refuses (a Coordinated Stop holds the
@@ -234,7 +332,8 @@ next stop.
   must set distinct `human_waiting_dir` values.
 - A goal waiting for the human's answer while nobody has written yet is not
   covered here (see the repetition guard).
-- Codex and the other harnesses read no marker yet; Codex steers natively
+- A turn opened by a slash command, also a human's `/goal`, owes no first words.
+- Codex and the other harnesses read no marker and refuse no tool yet; Codex steers natively
   through `turn/steer`. The SDK worker keeps its Bash wait guard
   (`wait-guard.mjs`).
 - A single long non-wait foreground tool (a build) runs until it returns; the
@@ -250,6 +349,6 @@ next stop.
 `cargo test human_waiting waiting_marker` (store query, marker write, refresh,
 removal) and `python3 -B adapters/claude/human-waiting-test.py` (hook
 decisions, owed replies, installed shell fast path, guard Stop terminal, own
-goal without a Gateway turn, forwarder typing rules). Owed-reply publication
-and progress updates: `code-mode-worker-test.py` (`CompleteRepliesInsideATurn`
-and the owed-reply turn fixture) and `console-forwarder-test.py`.
+goal without a Gateway turn, forwarder typing rules). Owed-reply publication,
+first words and progress updates: `code-mode-worker-test.py` (`CompleteRepliesInsideATurn`,
+`FirstWords` and the owed-reply turn fixture) and `console-forwarder-test.py`.

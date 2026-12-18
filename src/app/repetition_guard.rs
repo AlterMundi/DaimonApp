@@ -92,6 +92,10 @@ pub(super) struct ConsoleMeta {
     pub prompt: bool,
     /// A Gateway guard's own notice, not a model reply: never observed.
     pub notice: bool,
+    /// The correction whose marked reply this is, and the console's native
+    /// session: it goes the way of the turn's own `steer_reply`.
+    pub steer: Option<uuid::Uuid>,
+    pub session: Option<uuid::Uuid>,
 }
 
 impl ConsoleMeta {
@@ -106,6 +110,8 @@ impl ConsoleMeta {
                 }
                 Some(("prompt", "1")) => parsed.prompt = true,
                 Some(("notice", "1")) => parsed.notice = true,
+                Some(("steer", value)) => parsed.steer = Some(value.parse()?),
+                Some(("session", value)) => parsed.session = Some(value.parse()?),
                 _ => bail!("Unknown console output field"),
             }
         }
@@ -451,6 +457,25 @@ mod tests {
             "topics console-output 100 7 {source} {} {meta}",
             base64::engine::general_purpose::STANDARD.encode(text)
         )
+    }
+
+    /// A correction's marked reply never becomes a message of its own: without
+    /// that correction's record Gateway retains nothing.
+    #[tokio::test]
+    async fn a_correction_s_reply_is_not_ordinary_console_output() {
+        let (app, _db, _key) = console_app().await;
+        let offer = async |meta: String| {
+            let source = uuid::Uuid::new_v4().to_string();
+            let command = post_meta("Sí.", &source, &meta);
+            super::super::stopping::command(&app, 100, &command, None).await
+        };
+        let steer = format!("steer={}", uuid::Uuid::new_v4());
+        assert!(offer(steer.clone()).await.is_err());
+        let reply = offer(format!("{steer},session={}", uuid::Uuid::new_v4()))
+            .await
+            .unwrap();
+        assert_eq!(reply, json!({"queued":false,"receipt":"none"}));
+        assert_eq!(offer(String::new()).await.unwrap()["receipt"], "new");
     }
 
     #[tokio::test]

@@ -1,19 +1,25 @@
 #!/usr/bin/env python3
 """M3 parity journeys on each production adapter's route, through the test
 entry and the new core (core-spec §2.1, M3 gate): J4 in both directions
-between Claude and Codex, and J8 to J15 per route (J6 needs the attention
+between Claude and Codex, and J8 to J18 per route (J6 needs the attention
 module, M4). Outcomes only, observed on the fake surfaces, the fixture
 harnesses' native records and the core's observation view.
 
 usage: journeys.py TARGET_DIR [route...]
 """
 import json
+import os
 import pathlib
+import shutil
+import signal
+import subprocess
 import sys
+import tempfile
 import time
+import urllib.request
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / 'core_journeys'))
-from harness import GENERAL, OTHER, TOPIC, Entry, answers, check_j1_invariants  # noqa: E402
+from harness import GENERAL, OTHER, TOPIC, WAIT_SCALE, Entry, FakeBot, answers, check_j1_invariants  # noqa: E402
 from routes import ROUTES, entry_adapter  # noqa: E402
 
 TARGET = sys.argv[1]
@@ -110,17 +116,24 @@ def j4_cross(a, b):
 def j4_audiences(route):
     e = entry(route)
     try:
-        u0, _ = e.bot.send(*TOPIC, 'Busy for a while [fixture:slow=800]')
+        u0, _ = e.bot.send(*TOPIC, 'Busy for a while [fixture:slow=800,sends=ours.txt]')
         e.wait('running', lambda o: any(t['state'] == 'running' for t in o['turns']))
-        private = e.web_send('topic', 'For human 200 only', 'w1', audience='200')
+        private = e.web_send('topic', 'For human 200 only [fixture:sends=theirs.txt]', 'w1', audience='200')
         u1, _ = e.bot.send(*TOPIC, 'A public question')
         for u in (u0, u1):
             tg_settled(e, u)
         obs = e.wait_outcome(lambda o: e.web_original(o, 'w1'), 'settled', timeout=30)
+        heard = [h['text'] for r in records(e) for h in r['history']]
+        for said, where in (('A public question', 'Telegram'), ('For human 200 only', 'DaimonApp web')):
+            assert any(f' (from {where}): {said}' in h for h in heard), f'{said}: not said where from: {heard}'
         pub = e.telegram_original(obs, u1)['id']
         for t in obs['turns']:
             assert not (private in t['originals'] and pub in t['originals']), 'two audiences in one turn'
         mine = [d for d in obs['deliveries'] if private in d['covers'] and d['kind'] == 'answer']
+        busy = e.telegram_original(obs, u0)['id']
+        files = {d['file']['name']: (d['audience'].get('id'), private in d['covers'], busy in d['covers'])
+                 for d in obs['deliveries'] if d.get('file')}
+        assert files == {'theirs.txt': ('200', True, False), 'ours.txt': (None, False, True)}, files
         assert mine and all(d['audience'] == {'kind': 'human', 'id': '200'} for d in mine), mine
         assert not any(private in d['covers'] for d in obs['deliveries'] if d['audience'] == {'kind': 'everyone'})
         assert not any('For human 200 only' in m.get('text', '') for m in e.bot.messages(*TOPIC)), 'private text on Telegram'
@@ -129,6 +142,10 @@ def j4_audiences(route):
         empty = e.telegram_original(obs, u2)['id']
         assert not answers(obs, empty), 'an empty result was delivered as an answer'
         assert not any('(no text)' in m.get('text', '') for m in e.bot.sent), 'a made-up answer'
+        silent = e.web_send('topic', 'Private, say nothing [fixture:reply_empty]', 'w2', audience='200')
+        obs = e.wait_outcome(lambda o: e.web_original(o, 'w2'), 'unanswered', timeout=30)
+        about = [(d['kind'], d['audience']) for d in obs['deliveries'] if silent in d['covers']]
+        assert about == [('notice', {'kind': 'human', 'id': '200'})], about
     finally:
         e.close()
 
@@ -141,15 +158,49 @@ def j5_codex_runner():
         e.control('topic', 'pause_goal')
         u, _ = e.bot.send(*TOPIC, 'Work on it [fixture:native_goal_active]')
         tg_settled(e, u)
-        time.sleep(2.0)
+
+        def runner_turns():
+            turns = []
+            for p in (e.root / 'state' / 'adapter' / 'codex-threads').glob('*.json'):
+                try:
+                    turns += [t for t in json.loads(p.read_text())['turns'] if t.get('automatic')]
+                except ValueError:
+                    return None  # being written: read it again
+            return turns
+        # The runner's turn has ended (interrupted, or completed if nobody
+        # stopped it), not a fixed sleep: a loaded runner is slower.
+        try:
+            e.wait('the native runner tried and its turn ended',
+                   lambda _: (a := runner_turns()) and all(t['status'] != 'inProgress' for t in a), timeout=15)
+        except AssertionError:
+            pass  # the assertions below say what is missing
+        time.sleep(0.5)
         obs = e.observe()
         goal = next(g for g in obs['goals'] if g['conversation'] == 'topic')
         assert goal['status'] == 'paused', f'the pause did not hold: {goal["status"]}'
         assert not any(t['continuation'] for t in obs['turns']), 'a continuation ran without the core'
-        threads = list((e.root / 'state' / 'adapter' / 'codex-threads').glob('*.json'))
-        auto = [t for p in threads for t in json.loads(p.read_text())['turns'] if t.get('automatic')]
+        auto = runner_turns()
         assert auto, 'the native runner never tried: the case proved nothing'
         assert all(t['status'] == 'interrupted' for t in auto), [t['status'] for t in auto]
+    finally:
+        e.close()
+
+
+# ---- J3 on Codex: two identical corrections, one of them too late ------------
+def j3_codex_identical():
+    e = entry('codex')
+    try:
+        u, _ = e.bot.send(*TOPIC, 'Busy [fixture:hold,steer_order=ra+ea+end+xb+idle]')
+        e.wait('running', lambda o: any(t['state'] == 'running' for t in o['turns']))
+        ups = [e.bot.send(*TOPIC, 'The split is 60/40')[0] for _ in range(2)]
+        for x in (u, *ups):
+            obs = tg_settled(e, x)
+        a, b = (e.telegram_original(obs, x) for x in ups)
+        assert a['answers'] == 1 and b['answers'] == 1, (a['answers'], b['answers'])
+        assert [[(t['via'], t['state']) for t in o['attempts']] for o in (a, b)] == [
+            [('steer', 'incorporated')], [('steer', 'not_sent'), ('submit', 'incorporated')]], (a['attempts'], b['attempts'])
+        assert received(e, 'The split is 60/40') == 2, 'Codex did not receive each correction once'
+        check_j1_invariants(e, obs)
     finally:
         e.close()
 
@@ -201,6 +252,38 @@ def j8(route, other):
         e.close()
 
 
+# ---- J7: a Stop of a turn whose session can never open again --------------
+def j7_lost(route, other):
+    """The worker dies in a turn and its journal is damaged: the session does
+    not open, and what ran has ended. So the Stop is confirmed, and another
+    harness takes the conversation on."""
+    e = entry(route, other=other)
+    try:
+        u, _ = e.bot.send(*TOPIC, 'Work that is lost [fixture:slow=20000]')
+        e.wait('at work', lambda o: received(e, 'Work that is lost') or any(t['state'] == 'running' for t in o['turns']), 20)
+        time.sleep(0.5)
+        native = next(c['native_session'] for c in e.observe()['conversations'] if c['id'] == 'topic')
+        e.kill()
+        subprocess.run(['pkill', '-KILL', '-f', f'^[^ ]*/daimon-[a-z]*-adapter .*{e.root}'], check=False)
+        journal = next(p for p in e.root.rglob('adapter-*.json') if native in p.name)
+        damaged = journal.read_text()[:40]
+        journal.write_text(damaged)
+        e.start()
+        e.bot.send(*TOPIC, '/stop')
+        told = lambda what: [m['text'] for m in e.bot.messages(*TOPIC) if m['text'].startswith(what)]
+        e.wait('stopped', lambda o: told('Stopped'), 30)
+        assert journal.read_text() == damaged, 'the journal was replaced'
+        assert e.control('topic', 'select_harness', harness=other).get('ok')
+        assert e.control('topic', 'resume').get('ok')
+        u2, _ = e.bot.send(*TOPIC, 'Fresh work')
+        obs = tg_settled(e, u2)
+        assert e.telegram_original(obs, u)['outcome'] in ('interrupted', 'uncertain')
+        assert received(e, 'Work that is lost') <= 1, 'given again'
+        assert len(told('Stopped')) == 1, told('Stopped')
+    finally:
+        e.close()
+
+
 # ---- J9: a slow or silent Matrix host does not stop a turn -----------------
 def j9(route):
     e = entry(route, matrix=True)
@@ -230,7 +313,7 @@ def j10(route):
         mine = [r for r in records(e) if any('Who are you?' in h['text'] for h in r['history'])]
         assert mine, 'no native record'
         r = mine[0]
-        at_rank = r.get('identity') == IDENTITY
+        at_rank = (r.get('identity') or '').split('\n')[0] == IDENTITY
         in_prompt = IDENTITY in r['history'][0]['text'] and '[Standing identity]' in r['history'][0]['text']
         assert at_rank or in_prompt, f'the harness never received the standing identity: {r.get("identity")!r}'
     finally:
@@ -257,7 +340,8 @@ def j11(route):
 
 # ---- J12: quota refuses before work and never changes provider -------------
 def j12(route):
-    e = entry(route)
+    # The retry waits long enough for the refused state to be observed.
+    e = entry(route, core={'turn_deadline_ms': 15000, 'interrupt_grace_ms': 1000, 'retry_backoff_ms': 1500})
     try:
         before = None
         u, _ = e.bot.send(*TOPIC, 'Needs quota [fixture:quota_once]')
@@ -291,6 +375,101 @@ def j13(route):
         e.close()
 
 
+# ---- J2 on the production entry: a killed worker never stops its topic -------
+class Production:
+    """The production entry with a route's adapter. It has no action to settle
+    anything: what is lost has to let the conversation go on by itself."""
+
+    def __init__(self, route):
+        self.root = pathlib.Path(tempfile.mkdtemp(prefix='core-production-'))
+        self.store, self.key, self.n, self.bot = str(self.root / 'flag.sqlite'), '-1001:8', 0, FakeBot()
+        self.flag('assign', self.key, 'new')
+        ready = self.root / 'ready.json'
+        (self.root / 'entry.json').write_text(json.dumps({
+            'dir': str(self.root / 'entry'), 'adapter': entry_adapter(TARGET, route),
+            'conversation': {'id': self.key, 'name': 'Killed', 'harness': route},
+            'flag_store': self.store, 'telegram': self.bot.api, 'telegram_pacing_ms': 0,
+            'status': '127.0.0.1:0', 'ready_file': str(ready),
+            'human': '100', 'being': 'test-being', 'embodiment': 'test-body'}))
+        self.log = open(self.root / 'entry.log', 'ab')
+        self.proc = subprocess.Popen([str(pathlib.Path(TARGET) / 'daimon-entry'), str(self.root / 'entry.json')],
+                                     stdout=self.log, stderr=self.log)
+        self.wait('the entry', lambda: ready.exists() and ready.read_text().strip())
+        self.status = 'http://' + json.loads(ready.read_text())['status']
+
+    def flag(self, *args):
+        subprocess.run([str(pathlib.Path(TARGET) / 'daimon-engine-flag'), self.store, *args], check=True,
+                       capture_output=True, timeout=20)
+
+    def say(self, text):
+        self.n += 1
+        self.flag('admit', self.key, 'old', 'telegram', 'human', f'tg:{self.n}', json.dumps({
+            'update_id': self.n, 'message': {'message_id': self.n, 'chat': {'id': -1001}, 'message_thread_id': 8,
+                                             'from': {'id': 100}, 'text': text}}))
+        return f'tg:{self.n}'
+
+    def outcome(self, dedup):
+        with urllib.request.urlopen(self.status + '/v1/observe', timeout=10) as r:
+            return next((o['outcome'] for o in json.loads(r.read())['originals'] if o['dedup'] == dedup), None)
+
+    def kill_worker(self, unread=None):
+        """`unread` is said while the worker does not read, and dies with it."""
+        mine = subprocess.run(['pgrep', '-f', f'^[^ ]*/daimon-[a-z]*-adapter .*{self.root}'], capture_output=True, text=True).stdout
+        # Not the helpers it started: a worker is the entry's own child.
+        workers = [p for p in map(int, mine.split())
+                   if pathlib.Path(f'/proc/{p}/stat').read_text().rsplit(')', 1)[1].split()[1] == str(self.proc.pid)]
+        assert len(workers) == 1, workers
+        if unread:
+            os.kill(workers[0], signal.SIGSTOP)
+            said = self.say(unread)
+            self.wait('it on its way', lambda: self.outcome(said) in ('in_flight', 'queued'))
+        os.kill(workers[0], signal.SIGKILL)
+        return unread and said
+
+    def native_records(self):
+        return [json.loads(p.read_text()) for p in (self.root / 'entry' / 'adapter').glob('native-*.json')]
+
+    def wait(self, what, pred, timeout=40):
+        end = time.time() + timeout * WAIT_SCALE
+        while time.time() < end:
+            if got := pred():
+                return got
+            time.sleep(0.05)
+        self.log.flush()
+        raise AssertionError(f'timed out waiting for {what}: {[m.get("text") for m in self.bot.sent]}\n'
+                             + (self.root / 'entry.log').read_text()[-3000:])
+
+    def close(self):
+        self.proc.kill()
+        self.proc.wait(10)
+        subprocess.run(['pkill', '-f', str(self.root)], check=False)
+        self.bot.close()
+        self.log.close()
+        shutil.rmtree(self.root, ignore_errors=True)
+
+
+def j2_killed(route):
+    e = Production(route)
+    try:
+        for what, how in (('In a tool', 'work_first=speak,tool_ms=6000'), ('Thinking', 'slow=6000')):
+            lost = e.say(f'{what} [fixture:{how}]')
+            e.wait('the turn at work', lambda: received(e, what) and (
+                'slow' in how or any(f'Understood: {what}' in m['text'] for m in e.bot.sent)))
+            time.sleep(0.5)
+            following = e.kill_worker(unread=f'After: {what}' if what == 'Thinking' else None) or e.say(f'After: {what}')
+            e.wait('the next message served', lambda: e.outcome(following) == 'settled')
+            # It is settled in the core before it is sent.
+            e.wait('its answer shown', lambda: any(f'After: {what}' in m['text'] for m in list(e.bot.sent)))
+            assert (received(e, what), received(e, f'After: {what}')) == (2, 1), 'sent again'
+            told = sum('cannot confirm' in m['text'] for m in e.bot.sent)
+            assert (e.outcome(lost), told) == ('uncertain', 1), (e.outcome(lost), told)
+            with e.bot.lock:
+                assert not any('esolve' in m['text'] for m in e.bot.sent), e.bot.sent
+                e.bot.sent.clear()
+    finally:
+        e.close()
+
+
 # ---- J14: a record that never settles does not exhaust a shared budget -----
 def j14(route):
     e = entry(route)
@@ -300,7 +479,11 @@ def j14(route):
         for i in range(3):
             v, _ = e.bot.send(*OTHER, f'Meanwhile {i}')
             tg_settled(e, v)
+        # Its own topic goes on too; a human may still send it again.
+        v, _ = e.bot.send(*TOPIC, 'Here as well')
+        tg_settled(e, v)
         o = e.telegram_original(e.observe(), u)
+        assert o['outcome'] == 'uncertain', o['outcome']
         e.resolve(original=o['id'], action='send_again')
         tg_settled(e, u)
     finally:
@@ -318,139 +501,212 @@ def j15(route):
         e.close()
 
 
-# ---- M4: the console's evidence that its external writer yielded ------------
-def console_socket(e, conv):
-    """The conversation's console tmux socket, named as the adapter kit
-    names it (bridge::socket_path: FNV-1a of the key and the state
-    directory; in the temporary directory when the path is too long)."""
-    import tempfile
-    native = next(c['native_session'] for c in e.observe()['conversations'] if c['id'] == conv)
-    state = str(e.adapter_state)
-    h = 0xcbf29ce484222325
-    for b in (f'tmux:{native}' + state).encode():
-        h ^= b
-        h = (h * 0x100000001b3) & 0xFFFFFFFFFFFFFFFF
-    name = f'b-{h:016x}.sock'
-    local = pathlib.Path(state) / name
-    return local if len(str(local)) < 100 else pathlib.Path(tempfile.gettempdir()) / f'daimon-adapter-{name}'
+# ---- J16: the deadline measures silence; nothing written is lost (#1680) -----
+def j16(route):
+    def notices(text):
+        return [m for m in e.bot.messages(*TOPIC) if text in m.get('text', '')]
 
-
-class attach:
-    """A person attaching to the console: a tmux client on its own
-    pseudo-terminal (its screen output drained so it never blocks)."""
-
-    def __init__(self, socket):
-        import os
-        import pty
-        import subprocess
-        import threading
-        self.master, slave = pty.openpty()
-        env = dict(os.environ, TERM='xterm-256color')
-        env.pop('TMUX', None)
-        self.proc = subprocess.Popen(['tmux', '-S', str(socket), 'attach', '-t', 'main'], stdin=slave, stdout=slave,
-                                     stderr=slave, env=env, start_new_session=True)
-        os.close(slave)
-        threading.Thread(target=self.drain, daemon=True).start()
-
-    def drain(self):
-        import os
-        try:
-            while os.read(self.master, 4096):
-                pass
-        except OSError:
-            pass
-
-    def kill(self):
-        import os
-        self.proc.kill()
-        try:
-            os.close(self.master)
-        except OSError:
-            pass
-
-
-def clients(socket):
-    import subprocess
-    out = subprocess.run(['tmux', '-S', str(socket), 'list-clients', '-t', 'main', '-F', '#{client_name}'],
-                         capture_output=True, text=True)
-    return [line for line in out.stdout.splitlines() if line]
-
-
-def console_writer_yields():
-    """The Claude console declares an external writer (a human can type into
-    its tmux console). A health probe (a version check) is read-only: the
-    person stays attached. For one handover the adapter detaches every
-    client and refuses new attachments until the handover ends (contract
-    1.3, YieldWriter); a probe is never evidence. An aborted handover lets
-    people attach again."""
-    e = entry('claude-console')
-    people = []
+    adapter = entry_adapter(TARGET, route)
+    adapter['args'] += ['--option', 'alive-every-ms=300']
+    e = Entry(str(pathlib.Path(TARGET) / 'daimon-test-entry'), adapter['program'], profile=adapter['profile'],
+              adapter_args=adapter['args'], adapters={route: adapter}, conversations=conversations(route),
+              core={'turn_deadline_ms': 3000, 'interrupt_grace_ms': 1000, 'retry_backoff_ms': 400})
     try:
-        u, _ = e.bot.send(*TOPIC, 'Open the console')
+        u, _ = e.bot.send(*TOPIC, 'Build it [fixture:long_tool,slow=7000]')
         tg_settled(e, u)
-        socket = console_socket(e, 'topic')
-        assert socket.is_socket(), socket
-        people.append(attach(socket))
-        deadline = time.time() + 15
-        while time.time() < deadline and len(clients(socket)) != 1:
-            time.sleep(0.1)
-        assert len(clients(socket)) == 1, f'no person attached (tmux client exit {people[-1].proc.poll()})'
-        # A version check: the person stays attached; no evidence.
-        e.request('GET', '/v1/handover/probe/topic')
-        time.sleep(1.0)
-        assert len(clients(socket)) == 1, 'a probe detached the person'
-        assert e.request('GET', '/v1/handover/rest/topic')['writer'] is None
-        # A hold that names no handover (with the flag on, a hold naming a
-        # handover that is not in progress is released as an orphan).
-        e.request('POST', '/v1/handover/hold', {'conversation': 'topic'})
-        e.request('GET', '/v1/handover/probe/topic')
-        time.sleep(0.5)
-        assert e.request('GET', '/v1/handover/rest/topic')['writer'] is None, 'a probe is never evidence'
-        e.request('POST', '/v1/handover/yield-writer', {'conversation': 'topic', 'handover': 'h-test'})
-        deadline = time.time() + 10
-        while time.time() < deadline and e.request('GET', '/v1/handover/rest/topic')['writer'] is None:
-            time.sleep(0.1)
-        writer = e.request('GET', '/v1/handover/rest/topic')['writer']
-        assert writer and writer['writer'] == 'yielded' and 'h-test' in writer['evidence'], writer
-        assert clients(socket) == [], 'a client stayed attached'
-        # While the hold lasts, attaching again is refused.
-        people.append(attach(socket))
-        time.sleep(1.5)
-        assert clients(socket) == [], 'a person reattached during the handover'
-        # Aborted: people may attach again.
-        e.request('POST', '/v1/handover/release', {'conversation': 'topic'})
-        time.sleep(0.5)
-        people.append(attach(socket))
-        e.wait('attached again', lambda _: len(clients(socket)) == 1, timeout=10)
+        assert not notices('no sign of work'), 'a working turn was cut'
+        background = route == 'claude-sdk'
+        hang = 'Hang [fixture:hold' + (',background=4500]' if background else ']')
+        u, m = e.bot.send(*TOPIC, hang)
+        e.wait_outcome(lambda o: e.telegram_original(o, u), 'interrupted', timeout=20)
+        assert shown(e, TOPIC, 'no sign of work for 3 seconds'), 'the human was not told'
+        if background:
+            assert shown(e, TOPIC, 'Background report'), 'the late text is lost'
+            e.restart()
+            e.bot.send(*TOPIC, 'Stop me [fixture:hold,background=1500]')
+            e.wait('running', lambda o: any(t['state'] == 'running' for t in o['turns']), timeout=20)
+            time.sleep(0.5)
+            e.bot.send(*TOPIC, '/stop')
+            time.sleep(3)
+            assert len(notices('Background report')) == 1, 'late text while stopped'
+            e.bot.send(*TOPIC, '/resume')
+            deadline = time.time() + 10
+            while len(notices('Background report')) < 2 and time.time() < deadline:
+                time.sleep(0.1)
+            assert len(notices('Background report')) == 2, 'the late text of a stopped turn is lost'
+        v, _ = e.bot.send(*TOPIC, 'Continue')
+        tg_settled(e, v)
+        told = notices('no sign of work')
+        assert len(told) == 1, f'{len(told)} notices'
+        assert told[0]['reply_parameters']['message_id'] == m, told
+        check_j1_invariants(e, e.observe())
     finally:
-        for p in people:
-            p.kill()
+        e.close()
+
+
+def j16_wakes(route):
+    """Two people's background work wakes the session: its report reaches the
+    one it is certain to be of, or is kept and shown to nobody."""
+    for first, second, certain in (('wake=silent', 'wake_anon', False), ('wake=silent,wake_anon', '', True),
+                                   ('wake=notice', 'wake_anon', False), ('wake=notice,wake_anon', '', False),
+                                   ('wake=early', '', False)):
+        e = entry(route)
+        try:
+            for i, (who, how) in enumerate((('200', first), ('300', second))):
+                how = ',' + how if how else ''
+                e.web_send('topic', f'Job [fixture:background=1500,wake_text=Only B{how}]', f'w{i}', audience=who)
+                e.wait_outcome(lambda o, c=f'w{i}': e.web_original(o, c), 'settled')
+
+            def found(obs):
+                late = [(d['text'], d['audience'].get('id')) for d in obs['deliveries'] if d.get('late')]
+                kept = [k['text'] for c in obs['conversations'] for k in c['kept_texts']]
+                return (late, kept) if late or kept else None
+
+            e.wait('the report', found)
+            time.sleep(0.5)
+            expected = ([('Only B', '300')], []) if certain else ([], ['Only B'])
+            assert found(e.observe()) == expected, f'{first} then {second}: {found(e.observe())}'
+        finally:
+            e.close()
+
+
+def j16_goes_on(route):
+    """A goal that waits for background work by asking again and again pauses,
+    and goes on by itself when that work ends (#1636): whether its turns run a
+    tool (twenty quick ones) or none (five, the same answer each time)."""
+    for how, limit in ((',repeat_continuations', 5), (',tool_steps', 21)):
+        e = entry(route)
+        try:
+            e.bot.send(*TOPIC, f'Go [fixture:goal=Wait for it{how},background=12000]')
+
+            def state(obs):
+                return (next(c['loop_paused'] for c in obs['conversations'] if c['id'] == 'topic'),
+                        sum(t['continuation'] for t in obs['turns']))
+
+            e.wait('the pause', lambda o: state(o)[0], timeout=12)
+            assert state(e.observe())[1] == limit, state(e.observe())
+            e.wait('the goal goes on', lambda o: state(o)[1] > limit, timeout=20)
+            assert shown(e, TOPIC, 'Background report'), 'the report was held'
+        finally:
+            e.close()
+
+
+# ---- J18: after a person's message, words before work (#1687) ---------------
+REFUSES = ('claude-sdk', 'claude-agent-sdk', 'codex')
+STEERS = ('claude-sdk', 'claude-agent-sdk', 'codex', 'acp-muse')
+NO_ANSWER_YET = 'there is no answer to it yet'
+RULE = '[Before any tool call'
+
+
+def j18(route):
+    """What the person sees, and when: the fake bot's clock against the
+    native record of when each tool had its effect."""
+    e = entry(route, attention={'heartbeat': [], 'heartbeat_ms': 0})
+    clock = time.time() - time.monotonic()
+
+    def effects(name):
+        return [x for r in records(e) for x in r.get('effects', []) if x['for'] == name]
+
+    def seen(needle, place=TOPIC):
+        return [m for m in e.bot.messages(*place) if needle in m.get('text', '')]
+
+    def ask(name, mode, place=TOPIC, more=''):
+        u, m = e.bot.send(*place, f'{name} [fixture:work_first={mode},tool_ms=1200{more}]')
+        obs = tg_settled(e, u)
+        e.wait('the answer published', lambda _: [m for m in seen(name, place) if 'Reply:' in m['text']])
+        assert e.telegram_original(obs, u)['answers'] == 1, name
+        return m, effects(name), seen(f'Understood: {name}', place), seen(NO_ANSWER_YET, place)
+
+    try:
+        # A model that says what it will do: the person reads it before the
+        # work has any effect, at the place they wrote.
+        m, did, words, told = ask('Paint it', 'speak')
+        assert len(words) == 1 and words[0]['reply_parameters']['message_id'] == m, words
+        assert did and words[0]['t'] + clock < did[0]['t'], f'the words came after the work: {words} {did}'
+        assert did[0]['refusals'] == 0 and not told, (did, told)
+
+        # One that goes straight to its tools speaks first once it is refused
+        # (two tools at once are one refusal), or once it is steered.
+        for name, mode, tools in (('Build it', 'obey', 1), ('Test it', 'parallel', 2)):
+            m, did, words, told = ask(name, mode, OTHER)
+            if route in REFUSES:
+                assert len(words) == 1 and words[0]['reply_parameters']['message_id'] == m, words
+                assert len(did) == tools and all(x['refusals'] == 1 for x in did), did
+                assert words[0]['t'] + clock < did[0]['t'], f'the words came after the work: {words} {did}'
+                assert not told, told
+            elif route in STEERS:
+                assert len(words) == 1 and words[0]['t'] + clock < did[-1]['t'], (words, did)
+                assert not told, told
+
+        # One that never speaks is not held for ever: the system says so.
+        m, did, words, told = ask('Say nothing', 'mute', GENERAL)
+        assert did and did[0]['refusals'] == (2 if route in REFUSES else 0), did
+        assert not words and len(told) == 1, (words, told)
+        assert told[0]['reply_parameters']['message_id'] == m, told
+
+        # A turn nobody asked for works as before.
+        item = e.attention('topic', 'alert', 'a1', 'Look around [fixture:work_first=mute]')['original']
+        e.wait_outcome(lambda o: next((x for x in o['originals'] if x['id'] == item), None), 'settled', 20)
+        did = effects('[alert] Look around')
+        assert len(did) == 1 or route not in REFUSES, did
+        assert did and all(x['refusals'] == 0 for x in did) and not seen(NO_ANSWER_YET), did
+        inputs = [h['text'] for r in records(e) for h in r['history']]
+        assert all((RULE in t) == ('Look around' not in t) for t in inputs if 'fixture:' in t), inputs
+
+        # A correction that enters the running turn is owed its own words.
+        if route in STEERS:
+            u, _ = e.bot.send(*TOPIC, 'Long job [fixture:work_first=speak,tool_ms=100,slow=3000]')
+            assert shown(e, TOPIC, 'Understood: Long job'), 'no words for the first message'
+            time.sleep(0.5)
+            m, did, words, told = ask('In red', 'obey')
+            assert [(t['via'], t['state']) for t in e.telegram_original(e.observe(), u + 1)['attempts']] == [('steer', 'incorporated')]
+            assert len(words) == 1 and words[0]['reply_parameters']['message_id'] == m, words
+            assert words[0]['t'] + clock < did[-1]['t'], (words, did)
+            if route in REFUSES:
+                assert did[0]['refusals'] == 1, did
+            assert not told, told
+        check_j1_invariants(e, e.observe())
+
+        # What was told is not told again after the Gateway process dies.
+        u, _ = e.bot.send(*TOPIC, 'Then restart [fixture:work_first=speak,tool_ms=1500]')
+        assert shown(e, TOPIC, 'Understood: Then restart', 20)
+        e.restart()
+        e.wait('an end', lambda o: e.telegram_original(o, u)['outcome'] in ('settled', 'interrupted', 'uncertain'), 25)
+        time.sleep(1)
+        assert len(seen('Understood: Then restart')) == 1, 'told twice across a restart'
+    finally:
         e.close()
 
 
 def main():
     cases = []
-    if 'claude-console' in SELECTED:
-        cases.append(('M4 claude-console: a probe keeps the person attached; the writer yields for one handover and stays yielded until it ends', console_writer_yields))
-    if 'claude-sdk' in SELECTED and 'codex' in SELECTED:
-        cases += [('J4 claude-sdk -> codex', lambda: j4_cross('claude-sdk', 'codex')),
-                  ('J4 codex -> claude-sdk', lambda: j4_cross('codex', 'claude-sdk'))]
-    if 'claude-console' in SELECTED and 'codex' in SELECTED:
-        cases += [('J4 claude-console -> codex', lambda: j4_cross('claude-console', 'codex')),
-                  ('J4 codex -> claude-console', lambda: j4_cross('codex', 'claude-console'))]
+    for claude in ('claude-sdk', 'claude-agent-sdk'):
+        if claude in SELECTED and 'codex' in SELECTED:
+            cases += [(f'J4 {claude} -> codex', lambda c=claude: j4_cross(c, 'codex')),
+                      (f'J4 codex -> {claude}', lambda c=claude: j4_cross('codex', c))]
     if 'codex' in SELECTED:
         cases.append(('J5 codex: the native goal runner is held by the core', j5_codex_runner))
-    for r in ('claude-sdk', 'claude-console', 'codex'):
+        cases.append(('J3 codex: of two identical corrections, the one sent too late is submitted once next', j3_codex_identical))
+    for r in ('claude-sdk', 'claude-agent-sdk'):
+        if r in SELECTED:
+            cases.append((f'J16 {r}: a background report goes to a certain request or is kept', lambda r=r: j16_wakes(r)))
+            cases.append((f'J16 {r}: a paused goal goes on when its background work ends', lambda r=r: j16_goes_on(r)))
+    for r in ('claude-sdk', 'claude-agent-sdk', 'codex'):
         if r in SELECTED:
             cases.append((f'J4 {r}: audiences kept apart, an empty result answers nobody', lambda r=r: j4_audiences(r)))
     for r in SELECTED:
         target = 'codex' if r != 'codex' else 'claude-sdk'
-        cases += [(f'J6 {r}', lambda r=r: j6(r)),
+        cases += [(f'J2 {r}: the production entry goes on after its worker is killed', lambda r=r: j2_killed(r)),
+                  (f'J6 {r}', lambda r=r: j6(r)),
+                  (f'J7 {r}: a Stop is confirmed though the session cannot open', lambda r=r, t=target: j7_lost(r, t)),
                   (f'J8 {r} (relocate, then -> {target})', lambda r=r, t=target: j8(r, t)),
                   (f'J9 {r}', lambda r=r: j9(r)), (f'J10 {r}', lambda r=r: j10(r)),
                   (f'J11 {r}', lambda r=r: j11(r)), (f'J12 {r}', lambda r=r: j12(r)),
                   (f'J13 {r}', lambda r=r: j13(r)), (f'J14 {r}', lambda r=r: j14(r)),
-                  (f'J15 {r}', lambda r=r: j15(r))]
+                  (f'J15 {r}', lambda r=r: j15(r)), (f'J16 {r}', lambda r=r: j16(r)),
+                  (f'J18 {r}', lambda r=r: j18(r))]
+    only = os.environ.get('CORE_JOURNEY_CASE')
+    cases = [c for c in cases if not only or only in c[0]]
     failed = []
     results = {}
     for name, fn in cases:

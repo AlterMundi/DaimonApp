@@ -5,36 +5,51 @@ harness in CI. A route is what the parity soak and the M3 journeys run.
 
   python3 -B tests/core_routes/routes.py TARGET_DIR    # list the routes
 """
+import os
 import pathlib
+import shutil
 import sys
 
 HERE = pathlib.Path(__file__).resolve().parent
 FIXTURE = str(HERE.parent / 'native_fixtures' / 'native_fixture.py')
+FIXTURES = HERE.parent / 'native_fixtures'
+BRIDGE = str(HERE.parent.parent / 'adapters' / 'claude-contract' / 'agent-sdk-bridge.mjs')
+
+# The Agent SDK the `agent-sdk` profile runs: the stand-in, or the official
+# one (its sdk.mjs) when this names it. Claude is the fixture either way.
+AGENT_SDK = os.environ.get('CLAUDE_AGENT_SDK_MODULE') or str(FIXTURES / 'fake_agent_sdk.mjs')
 
 # name: (adapter executable, profile, fixture face)
 ROUTES = {
     'claude-sdk': ('daimon-claude-adapter', 'sdk', 'claude-sdk'),
-    'claude-console': ('daimon-claude-adapter', 'console', 'claude-console'),
+    # The Agent SDK profile (#1628): Node runs the bridge, the Agent SDK
+    # stand-in runs the same fixture face as the Claude executable.
+    'claude-agent-sdk': ('daimon-claude-adapter', 'agent-sdk', 'claude-sdk'),
     'codex': ('daimon-codex-adapter', 'app-server', 'codex'),
-    'acp-qwen': ('daimon-acp-adapter', 'qwen', 'acp'),
     'acp-goose': ('daimon-acp-adapter', 'goose', 'acp'),
-    'acp-antigravity': ('daimon-acp-adapter', 'antigravity', 'acp'),
-    'acp-muse': ('daimon-acp-adapter', 'muse', 'acp'),
-    'acp-minimax': ('daimon-acp-adapter', 'minimax', 'acp'),
+    'acp-antigravity': ('daimon-acp-adapter', 'antigravity', 'agy'),
+    'acp-muse': ('daimon-acp-adapter', 'muse', 'muse'),
 }
-
-# Options per route: a surviving console's running turn is awaited no
-# longer than the journeys' turn deadline before the console is restarted.
-OPTIONS = {'claude-console': ['recover-wait-ms=2000']}
-
 
 def adapter_args(route, test_faults=True):
     """The adapter's own configuration for a route: the fixture harness."""
-    _, _, face = ROUTES[route]
-    args = ['--native', FIXTURE, '--native-arg', face, '--native-arg', '{state_dir}',
-            '--version-arg', 'version', '--version-arg', '{state_dir}']
-    for o in OPTIONS.get(route, []):
-        args += ['--option', o]
+    _, profile, face = ROUTES[route]
+    if profile == 'agent-sdk':
+        cli = str(FIXTURES / 'claude_sdk_cli')
+        args = ['--native', shutil.which('node') or 'node', '--native-arg', BRIDGE,
+                '--version-arg', BRIDGE, '--version-arg', '--version',
+                '--version-arg', '--claude-executable', '--version-arg', cli,
+                '--version-arg', '--version-key', '--version-arg', '{state_dir}',
+                '--env', 'DAIMON_FIXTURE_STATE={state_dir}',
+                '--option', f'agent-sdk={AGENT_SDK}',
+                '--option', f'claude={cli}']
+    else:
+        args = ['--native', FIXTURE, '--native-arg', face, '--native-arg', '{state_dir}',
+                '--version-arg', 'version', '--version-arg', '{state_dir}']
+    if face.startswith('claude'):
+        args += ['--env', 'CLAUDE_CONFIG_DIR={state_dir}']
+    if face == 'agy':
+        args += ['--env', 'DAIMON_FIXTURE_STATE={state_dir}']
     if test_faults:
         args.append('--test-faults')
     return args
