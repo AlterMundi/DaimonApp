@@ -319,7 +319,9 @@ while the agent runs. Where
 `agy` asks for permission, only the tools of the list are granted, whether
 called as `mcp_SERVER_TOOL` or through `call_mcp_tool`.
 The options of this profile: `model` and `effort` (selected in every native
-session and read back; a change is a new start of the adapter), and
+session and read back; a change is a new start of the adapter; a name as
+`agy models` gives it, `gemini-4-neon-high`, is the model and its effort, and
+one agy does not offer refuses the session at once), and
 `attachments`, a directory where each original is named by its SHA-256, from
 which the images of a message are read; the entry fills it and names it in the
 adapter's command line (#1554); and `account`, for several accounts (#1691, below).

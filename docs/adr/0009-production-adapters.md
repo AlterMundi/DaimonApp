@@ -89,7 +89,10 @@ cannot act out.
    ends the turn: the steer stays unknown and its prompt is cancelled. Text
    steers only; a picture waits for the next turn. The kit's own steer for
    words before work (#1687) is not written to agy: a prompt that comes after
-   its turn ended is a turn of its own, which would run unasked. (Qwen Code and MiniMax Code are dropped from the
+   its turn ended is a turn of its own, which would run unasked. ACP marks
+   no end of a message either: agy ends each model step with its
+   `usage_update`, and what the step wrote is delivered then, also while
+   the turn waits on a command or a subagent. (Qwen Code and MiniMax Code are dropped from the
    rewrite: #1721.) Antigravity (#1629) takes the identity at system rank
    (`_meta.antigravity.systemPrompt.append`), the model and the effort by
    `session/set_config_option` and images, and it also wakes by itself between

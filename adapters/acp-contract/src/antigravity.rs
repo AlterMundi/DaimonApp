@@ -216,6 +216,26 @@ pub(crate) fn usage(args: &Args) -> Option<Value> {
     serde_json::from_slice(&bytes).ok()
 }
 
+/// The efforts `agy models` names after a model (agy 1.6.0).
+const LEVELS: [&str; 4] = ["low", "medium", "high", "xhigh"];
+
+/// The model and the effort of the configuration. `agy models` names both at
+/// once (`gemini-4-neon-high`), ACP selects them apart: such a name is the
+/// model and its effort, which `effort` may only repeat.
+pub(crate) fn chosen(args: &Args) -> Result<(Option<String>, Option<String>), String> {
+    let effort = args.option("effort").map(String::from);
+    let Some(model) = args.option("model") else {
+        return Ok((None, effort));
+    };
+    let Some((base, level)) = model.rsplit_once('-').filter(|(_, l)| LEVELS.contains(l)) else {
+        return Ok((Some(model.into()), effort));
+    };
+    if let Some(e) = effort.filter(|e| e != level) {
+        return Err(format!("model {model} names effort {level}, effort is {e}"));
+    }
+    Ok((Some(base.into()), Some(level.into())))
+}
+
 fn key(model: &str) -> String {
     let words: Vec<String> = model
         .split(|c: char| !c.is_ascii_alphanumeric())

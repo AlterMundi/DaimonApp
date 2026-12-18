@@ -335,9 +335,10 @@ impl Acp {
             values
         }
         let mut state = self.state.clone();
-        let wanted: Vec<(&str, String)> = [("model", "model"), ("thought_level", "effort")]
+        let (model, effort) = antigravity::chosen(&kit.args)?;
+        let wanted: Vec<(&str, String)> = [("model", model), ("thought_level", effort)]
             .into_iter()
-            .filter_map(|(category, key)| Some((category, kit.args.option(key)?.to_string())))
+            .filter_map(|(category, value)| Some((category, value?)))
             .collect();
         for (category, value) in &wanted {
             let option = selected(&state, category)
@@ -459,7 +460,10 @@ impl Acp {
         let Some(accounts) = self.accounts.as_mut() else {
             return Ok(());
         };
-        let model = kit.args.option("model").unwrap_or(&self.model);
+        let model = antigravity::chosen(&kit.args)?
+            .0
+            .unwrap_or_else(|| self.model.clone());
+        let model = model.as_str();
         // What a failed turn left is only in doubt: that keeps no account.
         let at_work = self.outside.is_some() || self.left.iter().any(|l| !l.daemons.is_empty());
         match accounts.take(&kit.args, model, self.proc.is_some() && at_work) {
@@ -598,6 +602,9 @@ impl Acp {
                 }
             }
             "agent_thought_chunk" | "plan" => out.push(Native::Busy),
+            // agy ends each model step with its usage: what the step wrote
+            // is whole, also while the turn waits on a command or a subagent.
+            "usage_update" if self.antigravity => self.end_message(out),
             _ => {}
         }
     }
@@ -775,8 +782,8 @@ impl Backend for Acp {
             self.accounts = Accounts::configured(&mut kit.args)?;
         }
         if let Some(accounts) = self.accounts.as_mut() {
-            let model = kit.args.option("model").unwrap_or_default();
-            let home = accounts.open(&kit.args, model);
+            let model = antigravity::chosen(&kit.args)?.0.unwrap_or_default();
+            let home = accounts.open(&kit.args, &model);
             kit.native_home = Some(home.map_err(|_| "no Antigravity account is on its plan only")?);
         }
         let ws = self.workspace.clone();
@@ -805,7 +812,9 @@ impl Backend for Acp {
     fn revive(&mut self, kit: &mut Kit) -> Result<(), String> {
         self.choose_account(kit)?;
         if self.proc.as_mut().is_some_and(Proc::alive) {
-            let other = kit.args.option("model").is_some_and(|m| m != self.model);
+            let other = antigravity::chosen(&kit.args)?
+                .0
+                .is_some_and(|m| m != self.model);
             return if self.antigravity && other {
                 self.configure(kit)
             } else {

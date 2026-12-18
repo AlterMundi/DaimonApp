@@ -94,6 +94,8 @@ K85 With the owner's accounts Antigravity runs a turn on the first one with quot
     an API key never runs, also when that changes while it is being taken.
     What is known of an account is of one model. Only the agent's HOME changes
     (#1691).
+K86 What Antigravity wrote in a model step reaches the person when the step
+    ends, while the turn still waits on its work (#1749).
 K30 The images of a message reach Antigravity; one that is not at hand refuses
     the turn before work (#1629).
 K31 With an owner's list Antigravity gets the servers of it, and permission for
@@ -1594,6 +1596,23 @@ def k27():
         assert used == [('gemini-4-carbon', 'high')] * 2 + [('gemini-4-neon', 'low')], used
         refused = a.open(native, ['--option', 'model=no-such'])
         assert 'model no-such' in refused.get('reason', ''), refused
+        # As `agy models` names them: the model and its effort at once.
+        a.open(native, ['--option', 'model=gemini-4-carbon-low'])
+        a.run('t4', 'Named by agy models')
+        last = a.record()['prompts'][-1]['config']
+        assert (last['model'], last['thought_level']) == ('gemini-4-carbon', 'low'), last
+        refused = a.open(native, ['--option', 'model=gemini-4-neon-high', '--option', 'effort=low'])
+        assert 'names effort high' in refused.get('reason', ''), refused
+
+
+def k86():
+    with Agy() as a:
+        a.open()
+        a.submit('t1', 'Long job [fixture:step_words,slow=2500]')
+        said = a.w.wait('message', 2, a.seen)
+        assert said and said['text'].startswith('Understood: ') and 'Long job' in said['text'], a.seen
+        assert not [e for e in a.seen if e.get('event') == 'outcome'], 'held until the end'
+        assert answer(a.outcome('t1')), a.seen
 
 
 def k28():
@@ -3547,6 +3566,7 @@ def main():
                      ('K85 only the known refusal hands a turn on', k85_evidence),
                      ('K85 another model has its own quota', k85_model),
                      ('K85 an account that could be charged never runs', k85_paid),
+                     ('K86 Antigravity\'s words reach the person when its step ends', k86),
                      ('K30 images reach Antigravity', k30),
                      ('K40 Muse has its identity at system rank and runs on the subscription only', k40),
                      ('K41 the owner\'s MCP servers reach Muse, and no others', k41),

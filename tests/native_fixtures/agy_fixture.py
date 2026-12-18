@@ -47,6 +47,7 @@ def usage():
 class Agy(Agent):
     QUOTA = 'You have exhausted your quota on this model.'
     JOINS = True
+    STEPS = True
 
     def __init__(self, state, argv):
         super().__init__(state, argv)
