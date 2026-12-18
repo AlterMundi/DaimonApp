@@ -970,11 +970,16 @@ async fn take(app: &App, r: &daimon_engine_flag::Request) -> Result<Option<Strin
         None,
         across,
     );
+    // Decided unless the store failed; no row: the topic has no session.
     let (call, i, fresh) = match admitted {
-        Err(e) if !e.chain().any(|c| c.is::<rusqlite::Error>()) => {
-            return refused(&e.to_string());
+        Err(e) => {
+            return match e.chain().find_map(|c| c.downcast_ref::<rusqlite::Error>()) {
+                Some(rusqlite::Error::QueryReturnedNoRows) => refused("No session in that topic."),
+                Some(_) => Err(e),
+                None => refused(&e.to_string()),
+            };
         }
-        admitted => admitted?,
+        Ok(admitted) => admitted,
     };
     flag.register_obligation(&call.obligation(i.target, &i.id))?;
     if fresh && let Err(error) = super::routing::dispatch(app, &i.id, human).await {

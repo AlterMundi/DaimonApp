@@ -405,17 +405,25 @@ fn a_request_of_the_new_engine_is_ordered_against_its_stop() {
     };
     let state = |s: &FlagStore, id: &str| s.obligation(id).unwrap().unwrap().state;
     let listed = |s: &FlagStore, state: &str| -> Vec<String> {
-        let all = s.requests_in(state).unwrap();
+        let all = s.requests(Some(state), None).unwrap();
         all.into_iter().map(|r| r.consultation).collect()
     };
     let mut s = FlagStore::memory().unwrap();
     for c in ["c1", "c2", "c3", "c4"] {
-        assert!(s.request(&asked(c), 1).unwrap());
-        assert!(s.request(&asked(c), 2).unwrap(), "the same again");
+        assert_eq!(s.request(&asked(c), 1).unwrap()[0].body, asked(c).body);
+        assert_eq!(
+            s.request(&asked(c), 2).unwrap()[0].body,
+            asked(c).body,
+            "the same again"
+        );
     }
     let mut other = asked("c1");
     other.body["text"] = json!("!");
-    assert!(!s.request(&other, 2).unwrap(), "another under its key");
+    assert_ne!(
+        s.request(&other, 2).unwrap()[0].body,
+        other.body,
+        "another under its key"
+    );
     s.register_obligation(&taken("c1"), 3).unwrap();
     assert_eq!(state(&s, "req-c1"), "open");
     assert!(

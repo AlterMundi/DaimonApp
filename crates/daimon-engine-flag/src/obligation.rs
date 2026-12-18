@@ -445,40 +445,32 @@ impl FlagStore {
     }
 
     /// Publishes a consultation the new engine asks the old one (#1728),
-    /// pending. Its key binds one request: the same again changes nothing;
-    /// another under its key is refused (false).
-    pub fn request(&mut self, r: &Request, now: u64) -> Result<bool, FlagError> {
-        let tx = self.tx()?;
-        let held: Option<String> = tx
-            .query_row(
-                "SELECT body FROM requests WHERE requester = ?1 AND consultation = ?2",
-                params![r.requester.as_str(), r.consultation],
-                |row| row.get(0),
-            )
-            .optional()?;
+    /// pending, once: the request its key holds, this one or the one held
+    /// before (the requester compares them).
+    pub fn request(&mut self, r: &Request, now: u64) -> Result<Vec<Request>, FlagError> {
         let (who, body) = (r.requester.as_str(), r.body.to_string());
-        let same = if let Some(held) = held {
-            serde_json::from_str::<Value>(&held)? == r.body
-        } else {
-            tx.execute(
-                "INSERT INTO requests(requester, consultation, body, state, at)
-                 VALUES(?1, ?2, ?3, 'pending', ?4)",
-                params![who, r.consultation, body, i(now)],
-            )?;
-            true
-        };
-        tx.commit()?;
-        Ok(same)
+        self.conn.execute(
+            "INSERT INTO requests(requester, consultation, body, state, at)
+             VALUES(?1, ?2, ?3, 'pending', ?4) ON CONFLICT DO NOTHING",
+            params![who, r.consultation, body, i(now)],
+        )?;
+        self.requests(None, Some((&r.requester, &r.consultation)))
     }
 
-    /// The requests in one state, oldest first.
-    pub fn requests_in(&self, state: &str) -> Result<Vec<Request>, FlagError> {
+    /// The requests in one state, or the one a key holds, oldest first.
+    pub fn requests(
+        &self,
+        state: Option<&str>,
+        key: Option<(&ConversationKey, &str)>,
+    ) -> Result<Vec<Request>, FlagError> {
         let mut q = self.conn.prepare(
             "SELECT json_object('requester', requester, 'consultation', consultation,
                 'body', json(body), 'reason', reason)
-             FROM requests WHERE state = ?1 ORDER BY at, rowid",
+             FROM requests WHERE (?1 IS NULL OR state = ?1) AND (?2 IS NULL OR requester = ?2)
+                AND (?3 IS NULL OR consultation = ?3) ORDER BY at, rowid",
         )?;
-        let rows = q.query_map(params![state], |r| r.get::<_, String>(0))?;
+        let (who, consultation) = key.map(|(k, c)| (k.as_str(), c)).unzip();
+        let rows = q.query_map(params![state, who, consultation], |r| r.get::<_, String>(0))?;
         rows.map(|s| Ok(serde_json::from_str(&s?)?)).collect()
     }
 

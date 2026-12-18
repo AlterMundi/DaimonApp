@@ -562,13 +562,21 @@ items wait (order kept).
   request in the ledger keyed by the requester and the consultation id:
   only a committed consultation is published, and one a Stop revoked never
   is, also after a restart and /resume (a Stop withdraws in the ledger
-  first, on the same thread). The key binds one request: the same again
-  changes nothing, another under it refuses the consultation. The old
+  first, on the same thread). Publication takes a direct admission, as the
+  door does, so it waits behind any journal item of the conversation not
+  applied yet (a Stop whose core commit failed), also after a restart. The
+  request is one identity built from the committed consultation (requester,
+  id, selector, text, parent, audience): the same again changes nothing,
+  another under the key refuses the consultation, and only a request equal
+  to it brings back an answer or a refusal for it (another's is kept
+  unread, and only its own receipt closes it). The answers the entry emits
+  as executor and its publications are attempted independently; the
+  outbox cursor moves only when both wrote. The old
   Gateway takes pending requests on its engine-flag pass through its own
   `session_request`, with the consultation's audience (private: no topic
   report, on any route): it resolves the selector and decides as for any
-  session. What it decides (no such topic, itself, an arbiter, the limit)
-  is final: the request is `refused` in the ledger. An admitted request's
+  session. What it decides (no such topic, a topic with no session,
+  itself, an arbiter, the limit) is final: the request is `refused` in the ledger. An admitted request's
   obligation (`author.consultation`) takes the request in the same ledger
   transaction; a store failure leaves it pending. A Stop withdraws the
   requester's requests (pending, taken, or refused and not read) with its
@@ -624,7 +632,11 @@ stalled-queue recovery), each never starting the work, with a fresh request
 answered after /resume; a Stop after the notice; a refusal after the
 deadline; a consultation the core cannot commit, one published after a
 restart, a Stop before publication across a restart and /resume, a
-conflicting key, and a lost closing of a refusal.
+conflicting key, and a lost closing of a refusal; a configured topic with
+no session refused; a Stop whose core commit fails, released before and
+after the publication fault, never published; another request's waiting
+refusal and its answer across a failed conflict notice, neither read by
+the consultation; an unwritten publication not holding a door answer.
 `tests/core_journeys/j_rewrite_entry.py` (CI, with the release build of the
 old engine): the door (rows D1-D6: once across retries and each side down,
 forgeries, Stop and the human first, a private request, a Stop still in the

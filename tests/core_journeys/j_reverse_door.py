@@ -3,7 +3,7 @@
 the new core asks another session by its ordinary selector. With
 `ask_outside` in the entry's configuration, each consultation for a
 conversation the core does not serve is a request in the shared ledger,
-written in the core step that opens it; the old Gateway takes it on its
+published after the core commits it; the old Gateway takes it on its
 pass through its own session_request, and the answer returns through the
 obligation ledger as the consultation's return. A Stop withdraws the
 request in the ledger, taken or not.
@@ -44,6 +44,11 @@ C1-C3, K, A (review r3): only a committed consultation is published (the
    published after a restart; a Stop before publication holds across a
    restart and /resume; a key held by another request refuses it; a lost
    closing of a refusal delivers it again under the same receipt.
+G, S3, K2, K3, B (review r4): a configured topic with no session is refused;
+   a Stop whose core commit fails holds publication back, whichever fault
+   clears first and across a restart; another request's refusal or answer
+   under the key never reaches this consultation; an unwritten publication
+   does not hold an answer through the door.
 Every consultation of the reference adapter is private: no bot of either
 engine posts its question (R1, R2, R7).
 
@@ -251,6 +256,24 @@ def refused(x):
     once = {'returned': 1, 'obligations': 0, 'request': ['closed']}
     assert counts == {'Nobody': once, 'Beta': once}, counts
     report('R5 the Gateway refuses (no such topic, itself): the refusal is the return', counts)
+
+    # G. A configured topic with no session: a decided refusal (review r4).
+    j = x.j
+    j.process.kill()
+    j.process.wait(10)
+    j.process = None
+    with open(j.config, 'a') as fh:
+        fh.write('\n[[interaction.targets]]\nname="Gamma"\ntopic_id=9\n')
+    j.start()
+    time.sleep(3)
+    m = f'reverse-sessionless-{time.time_ns()}'
+    c = ask(x, m, to='Gamma')
+    wait('#Rewrite read the refusal', lambda: x.harness_read('The Gateway refused the request to Gamma'), 40)
+    time.sleep(3)
+    counts = {'returned': len(returned(x, m)), 'request': requests(x, c['id']), 'old_requests': old_requests(x, c['id']),
+              'no_session': x.harness_read('No session in that topic')}
+    assert counts == {'returned': 1, 'request': ['closed'], 'old_requests': [], 'no_session': 1}, counts
+    report('G a configured topic with no session: refused, never pending', counts)
 
 
 def portable(x):
@@ -530,6 +553,95 @@ def commits(x):
               'refusals': len(x.originals(lambda o: o.get('dedup') == f'refused:{c["id"]}'))}
     assert counts == {'receipt_is_the_return': True, 'returned': 1, 'refusals': 1}, counts
     report('A a lost closing of the refusal: delivered again, one return, closed against it', counts)
+
+    # S3. A Stop whose core commit fails, before and after publication is
+    # possible again (review r4): never published, also across a restart.
+    for released in ('the request first', 'the Stop first'):
+        trigger(x.store, 'unpublished', 'BEFORE INSERT ON requests')
+        m = f'reverse-stop-uncommitted-{time.time_ns()}'
+        c = ask(x, m)
+        trigger(core, 'unstopped', "BEFORE INSERT ON docs WHEN NEW.kind = 'consultation'")
+        x.say('/stop')
+        time.sleep(3)
+        waiting = any(v['stopped'] for v in x.observe()['conversations'] if v['id'] == x.rewrite)
+        for fault in (x.store, core) if released == 'the request first' else (core, x.store):
+            trigger(fault, 'unpublished' if fault == x.store else 'unstopped')
+            if fault == x.store:
+                x.kill()
+                x.start()
+            time.sleep(4)
+        wait('#Rewrite stopped', lambda: any(v['stopped'] for v in x.observe()['conversations'] if v['id'] == x.rewrite))
+        time.sleep(3)
+        stopped(x, False)
+        time.sleep(3)
+        counts = {'stopped_while_failing': waiting, 'request': requests(x, c['id']), 'requests_in_alpha': x.old_read(m),
+                  'fresh_read': answered_after_resume(x)}
+        assert counts == {'stopped_while_failing': False, 'request': [], 'requests_in_alpha': 0, 'fresh_read': 1}, counts
+        report(f'S3 a Stop whose commit fails, {released}: never published; a fresh one is answered', counts)
+
+    # K2. Another request's refusal waits under the key: not this one's.
+    trigger(x.store, 'unpublished', "BEFORE INSERT ON requests WHEN NEW.body NOT LIKE '%planted%'")
+    m = f'reverse-conflict-refused-{time.time_ns()}'
+    c = ask(x, m)
+    plant(x, c['id'], 'refused', 'Beta')
+    trigger(x.store, 'unpublished')
+    wait('the consultation is refused', lambda: returned(x, m), 30)
+    time.sleep(3)
+    counts = {'told': x.harness_read(f'another request holds {c["id"]}'), 'request': requests(x, c['id']),
+              'their_refusal': x.harness_read('The Gateway refused the request to Beta: planted')}
+    assert counts == {'told': 1, 'request': ['refused'], 'their_refusal': 0}, counts
+    report('K2 a waiting refusal of another request: never this one\'s return, never closed by it', counts)
+
+    # K3. Another request is answered while this one's conflict notice cannot
+    # be committed: the answer is not this consultation's.
+    trigger(x.store, 'unpublished', "BEFORE INSERT ON requests WHEN NEW.body NOT LIKE '%planted%'")
+    m, other = f'reverse-conflict-answered-{time.time_ns()}', f'reverse-planted-{time.time_ns()}'
+    c = ask(x, m, to='Nobody')
+    trigger(core, 'untold', f"BEFORE INSERT ON docs WHEN NEW.body LIKE '%conflict:{c['id']}%'")
+    plant(x, c['id'], 'pending', 'Alpha', other)
+    trigger(x.store, 'unpublished')
+    alpha_answers(x, c['id'], other, f'Alpha answers {other}')
+    wait('the answer is kept, not read', lambda: [
+        e for e in x.events(x.rewrite) if other in json.dumps(e['body']) and e['receipt'] == 'suppressed:another request'])
+    trigger(core, 'untold')
+    wait('the consultation is refused', lambda: returned(x, m), 30)
+    time.sleep(3)
+    [con] = consultations(x, m)
+    [back] = x.originals(lambda o: o['id'] == con['state']['original'])
+    counts = {'returned_with': back['text'][:10], 'read': x.harness_read(f'Alpha answers {other}')}
+    assert counts == {'returned_with': 'Not asked:', 'read': 0}, counts
+    report('K3 another request\'s answer across a failed conflict notice: never this one\'s', counts)
+
+    # B. One publication that cannot be written does not hold an answer of
+    # #Rewrite through its door (review r4).
+    m, n = f'reverse-unwritten-{time.time_ns()}', f'door-unheld-{time.time_ns()}'
+    trigger(x.store, 'unpublished', f"BEFORE INSERT ON requests WHEN NEW.body LIKE '%{m}%'")
+    ask(x, m)
+    j = x.j
+    j.admit(f'/self#Alpha {n}', topic=1)
+    wait('Alpha serves the human', lambda: n in j.instructions(7)[-1][2] and j.instructions(7)[-1][1] == 'accepted')
+    args = {'parent_instruction': j.instructions(7)[-1][0], 'request_id': n, 'selector': '/self#Beta', 'text': n}
+    ok, result = j.tool(7, 'session_request', args)
+    assert ok, result
+    request = result['request']['id']
+    wait('the answer is in the ledger', lambda: [e for e in x.events(x.alpha) if e['obligation']['id'] == request], 60)
+    counts = {'still_unpublished': len(ledger_rows(x, m))}
+    trigger(x.store, 'unpublished')
+    wait('published after', lambda: ledger_rows(x, m), 30)
+    assert counts == {'still_unpublished': 0}, counts
+    report('B an unwritten publication does not hold a door answer', counts)
+
+
+def plant(x, cid, state, to, text='planted'):
+    """Another request under the consultation's key."""
+    with sqlite3.connect(x.store, timeout=20) as db:
+        # On a message of the human an earlier request stood on.
+        [(parent,)] = db.execute("SELECT json_extract(body, '$.parent') FROM requests WHERE requester = ?"
+                                 " AND json_extract(body, '$.parent') IS NOT NULL ORDER BY at DESC LIMIT 1",
+                                 (x.rewrite,)).fetchall()
+        body = json.dumps({'selector': to, 'text': text, 'parent': parent, 'private': True})
+        db.execute('INSERT INTO requests(requester, consultation, body, state, reason, at) VALUES(?, ?, ?, ?, ?, 0)',
+                   (x.rewrite, cid, body, state, state == 'refused' and 'planted' or None))
 
 
 def main():

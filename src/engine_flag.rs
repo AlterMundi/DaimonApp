@@ -482,7 +482,9 @@ impl EngineFlag {
     /// The requests conversations of the new engine asked and this engine
     /// has not taken yet (#1728), and its refusal of one.
     pub(crate) fn new_engine_requests(&self) -> Result<Vec<daimon_engine_flag::Request>> {
-        Ok(self.with(|s| s.requests_in("pending"))?.unwrap_or_default())
+        Ok(self
+            .with(|s| s.requests(Some("pending"), None))?
+            .unwrap_or_default())
     }
 
     pub(crate) fn refuse(&self, r: &daimon_engine_flag::Request, reason: &str) -> Result<()> {

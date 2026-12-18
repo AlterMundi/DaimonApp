@@ -21,7 +21,8 @@ use daimon_core::engine::Incoming;
 use daimon_core::host::HostHandle;
 use daimon_core::ids::{ConsultationId, ConversationId, Timestamp};
 use daimon_core::model::{
-    Audience, Author, ConsultationState, InputKind, ReturnAddress, Surface, Visibility,
+    Audience, Author, Consultation, ConsultationState, InputKind, ReturnAddress, Surface,
+    Visibility,
 };
 use daimon_core::observe::{LogicalAnswer, Observation};
 use daimon_core::{Core, CoreError};
@@ -69,92 +70,110 @@ pub(crate) fn pass(handle: &HostHandle, config: &Config, flag: &Flag, read: &mut
         let published = asking.is_none_or(|f| publish(core, now, &view, &home, &f));
         Some((at, view, published))
     });
-    if let Some((at, view, true)) = news.flatten()
+    // Both are attempted; the history is read again until both wrote.
+    if let Some((at, view, published)) = news.flatten()
         && emit_answers(&view, flag)
+        && published
     {
         *read = Some(at);
     }
     deliver(handle, config, flag);
 }
 
+/// The request a consultation is in the ledger (#1728): its one identity,
+/// built from the core's committed record for publishing it and for
+/// checking what comes back for it.
+fn request_of(c: &Consultation, view: &Observation) -> Request {
+    let parent = view
+        .originals
+        .iter()
+        .find(|o| c.original.as_ref() == Some(&o.id));
+    let private = c.visibility == Visibility::Private;
+    let body = json!({"selector": c.to.as_str(), "text": c.question,
+        "parent": parent.and_then(|o| o.dedup.clone()), "private": private});
+    let (requester, consultation) = (ConversationKey::new(c.from.as_str()), c.id.0.clone());
+    Request {
+        requester,
+        consultation,
+        body,
+        reason: None,
+    }
+}
+
+/// Whether the ledger's request is this core's consultation: only then does
+/// what comes back for it reach it, and only its receipt settles it.
+fn ours(held: &Request, view: &Observation) -> bool {
+    let id = |r: &Request| (r.requester.clone(), r.consultation.clone(), r.body.clone());
+    let all = view.consultations.iter().map(|c| request_of(c, view));
+    all.map(|r| id(&r)).any(|r| r == id(held))
+}
+
 /// Requester (#1728): each committed consultation of `home` for a
 /// conversation this core does not serve, and not revoked by a Stop, is a
 /// request in the ledger for the old Gateway. Published on the core's thread
-/// after the commit, so a Stop (which withdraws there first) is ordered
-/// against it, also across a restart and /resume. A key the ledger holds
-/// for another request refuses it. False when one is still to be written.
+/// after the commit and only under a direct admission, so behind any item of
+/// the journal not applied yet (a Stop whose commit failed, also after a
+/// restart). A key the ledger holds for another request refuses it. False
+/// when one is still to be written.
 fn publish(core: &mut Core, now: Timestamp, view: &Observation, home: &str, flag: &Flag) -> bool {
+    let key = ConversationKey::new(home);
+    let Some(Ok(Some(admission))) = flag.with(|s| s.try_direct(&key, Engine::New, crate::now()))
+    else {
+        return false;
+    };
     let mut all = true;
     for c in &view.consultations {
-        let asked = !matches!(c.state, ConsultationState::Returned { .. });
-        if c.from.as_str() != home
-            || c.chain_revoked
-            || !asked
-            || view.conversations.iter().any(|v| v.id == c.to)
-        {
+        let asked = !c.chain_revoked && !matches!(c.state, ConsultationState::Returned { .. });
+        if c.from.as_str() != home || !asked || view.conversations.iter().any(|v| v.id == c.to) {
             continue;
         }
-        let parent = view
-            .originals
-            .iter()
-            .find(|o| c.original.as_ref() == Some(&o.id));
-        let private = c.visibility == Visibility::Private;
-        let body = json!({"selector": c.to.as_str(), "text": c.question,
-            "parent": parent.and_then(|o| o.dedup.clone()), "private": private});
-        let request = Request {
-            requester: ConversationKey::new(home),
-            consultation: c.id.0.clone(),
-            body,
-            reason: None,
-        };
-        all &= match flag.with(|s| s.request(&request, crate::now())) {
-            Some(Ok(true)) => true,
-            Some(Ok(false)) => {
+        all &= match flag.with(|s| s.request(&request_of(c, view), crate::now())) {
+            Some(Ok(held)) if held.first().is_some_and(|h| ours(h, view)) => true,
+            Some(Ok(_)) => {
                 let text = format!("Not asked: another request holds {} in the ledger.", c.id);
-                let told = internal(
-                    home,
-                    "session_request".into(),
-                    text,
-                    format!("conflict:{}", c.id),
-                );
-                receive(core, now, told, Some(&c.id), None, false).is_ok()
+                let told = internal(home, "session_request", text, format!("conflict:{}", c.id));
+                receive(core, now, told, Some(&c.id), None, None).is_ok()
             }
             _ => false,
         };
     }
+    let _ = flag.with(|s| s.release_direct(admission));
     all
 }
 
-/// Requester: a refusal is received by the rule an answer is (`receive`),
-/// and closed in the ledger against its receipt. On the core's thread: a
-/// Stop withdraws a refusal not read yet.
+/// Requester: a refusal of its own request is received by the rule an
+/// answer is (`receive`) and closed in the ledger against that receipt. On
+/// the core's thread: a Stop withdraws a refusal not read yet.
 fn refusals(core: &mut Core, now: Timestamp, home: &str, flag: &Flag) {
-    let refused = flag.with(|s| s.requests_in("refused")).and_then(Result::ok);
-    for r in refused.unwrap_or_default() {
-        if r.requester.as_str() != home {
-            continue;
-        }
+    let all = flag
+        .with(|s| s.requests(Some("refused"), None))
+        .and_then(Result::ok);
+    let refused: Vec<_> = all
+        .into_iter()
+        .flatten()
+        .filter(|r| r.requester.as_str() == home)
+        .collect();
+    if refused.is_empty() {
+        return;
+    }
+    let view = core.observe();
+    for r in refused.into_iter().filter(|r| ours(r, &view)) {
         let why = r.reason.as_deref().unwrap_or("refused");
         let to = r.body["selector"].as_str().unwrap_or_default();
         let text = format!("The Gateway refused the request to {to}: {why}");
         let cid = ConsultationId::new(&r.consultation);
-        let told = internal(
-            home,
-            "session_request".into(),
-            text,
-            format!("refused:{cid}"),
-        );
-        if let Ok(receipt) = receive(core, now, told, Some(&cid), None, false) {
+        let told = internal(home, "session_request", text, format!("refused:{cid}"));
+        if let Ok(receipt) = receive(core, now, told, Some(&cid), None, None) {
             let _ = flag.with(|s| s.settle_request(&r, false, &receipt));
         }
     }
 }
 
 /// An internal original by a module, once under its dedup.
-fn internal(conversation: &str, name: String, text: String, dedup: String) -> Incoming {
+fn internal(conversation: &str, name: &str, text: String, dedup: String) -> Incoming {
     Incoming {
         conversation: ConversationId::new(conversation),
-        author: Author::Module { name },
+        author: Author::Module { name: name.into() },
         surface: Surface::Internal,
         kind: InputKind::Text,
         text,
@@ -327,9 +346,17 @@ fn apply_event(handle: &HostHandle, flag: &Flag, e: &ObligationEvent) -> Applied
         Some(Err(err)) => return Applied::Pending(err.to_string()),
         None => return Applied::Pending("engine flag store poisoned".into()),
     };
+    // The request it answers, when it answers a consultation (#1728).
+    let cid = e.obligation.author["consultation"].as_str();
+    let key = cid.map(|c| (&e.obligation.requester, c));
+    let held = match key.map(|k| flag.with(|s| s.requests(None, Some(k)))) {
+        Some(Some(Ok(held))) => Some(held),
+        Some(_) => return Applied::Pending("the request cannot be read".into()),
+        None => None,
+    };
     let e = e.clone();
     let r = call(handle, move |core, now| {
-        receive_event(core, now, &e, withdrawn)
+        receive_event(core, now, &e, withdrawn, held.as_deref())
     });
     match r {
         Some(Ok(receipt)) => Applied::Receipt(receipt),
@@ -346,7 +373,11 @@ fn receive_event(
     now: Timestamp,
     e: &ObligationEvent,
     withdrawn: bool,
+    held: Option<&[Request]>,
 ) -> Result<String, CoreError> {
+    // An answer to a consultation reaches only the request it was made for.
+    let foreign = held.is_some_and(|h| !h.first().is_some_and(|h| ours(h, &core.observe())));
+    let why = (withdrawn.then_some("request withdrawn")).or(foreign.then_some("another request"));
     let text = e.body["text"].as_str().unwrap_or_default().to_string();
     let last = matches!(e.kind, EventKind::Completed | EventKind::FinalUnconfirmed);
     let of = e.obligation.author["consultation"]
@@ -355,8 +386,8 @@ fn receive_event(
         .map(ConsultationId::new);
     let name = format!("session_result from {}", e.obligation.executor);
     let dedup = format!("event:{}", e.event_id);
-    let incoming = internal(e.obligation.requester.as_str(), name, text.clone(), dedup);
-    receive(core, now, incoming, of.as_ref(), Some(text), withdrawn)
+    let incoming = internal(e.obligation.requester.as_str(), &name, text.clone(), dedup);
+    receive(core, now, incoming, of.as_ref(), Some(text), why)
 }
 
 /// The one delivery rule of a result under its key (`incoming.dedup`):
@@ -369,7 +400,7 @@ fn receive(
     incoming: Incoming,
     of: Option<&ConsultationId>,
     answer: Option<String>,
-    withdrawn: bool,
+    suppressed: Option<&str>,
 ) -> Result<String, CoreError> {
     let view = core.observe();
     let before = view
@@ -379,8 +410,8 @@ fn receive(
     if let Some(o) = before {
         return Ok(o.id.0);
     }
-    if withdrawn {
-        return Ok("suppressed:request withdrawn".into());
+    if let Some(why) = suppressed {
+        return Ok(format!("suppressed:{why}"));
     }
     let open = |cid: &&ConsultationId| {
         view.consultations
@@ -656,9 +687,12 @@ mod tests {
     fn the_final_answer_closes_the_consultation_and_progress_does_not() {
         let store = daimon_core::Store::memory().unwrap_or_else(|e| panic!("{e}"));
         let (mut s, cid) = asking(store);
+        let view = s.obs();
+        let held = [request_of(&view.consultations[0], &view)];
         let take = |s: &mut sim::Sim, e: &ObligationEvent, withdrawn: bool| {
             let t = s.t();
-            let r = receive_event(&mut s.core, t, e, withdrawn).unwrap_or_else(|e| panic!("{e}"));
+            let r = receive_event(&mut s.core, t, e, withdrawn, Some(&held));
+            let r = r.unwrap_or_else(|e| panic!("{e}"));
             s.drain();
             (r, s.obs().consultations[0].state.clone())
         };
@@ -686,6 +720,13 @@ mod tests {
             take(&mut s, &withdrawn, true).0,
             "suppressed:request withdrawn"
         );
+        // An answer to another request under the same key is not read.
+        let mut other = held[0].clone();
+        other.body["text"] = json!("another question");
+        let t = s.t();
+        let foreign = answer(&cid, 5, EventKind::Completed, "not for you");
+        let r = receive_event(&mut s.core, t, &foreign, false, Some(&[other]));
+        assert_eq!(r.ok().as_deref(), Some("suppressed:another request"));
     }
 
     /// A committed consultation is published once, as one request; another
@@ -702,7 +743,15 @@ mod tests {
             s.drain();
             all
         };
-        let pending = |flag: &Flag| flag.with(|s| s.requests_in("pending")).and_then(Result::ok);
+        let pending = |flag: &Flag| {
+            flag.with(|s| s.requests(Some("pending"), None))
+                .and_then(Result::ok)
+        };
+        let flag = || {
+            let f = flag();
+            f.with(|s| s.assign(&ConversationKey::new("100:8"), Engine::New, 1));
+            f
+        };
         let ledger = flag();
         let (mut s, cid) = asking(memory());
         assert!(publishes(&mut s, &ledger) && publishes(&mut s, &ledger));
@@ -731,6 +780,16 @@ mod tests {
             pending(&conflicting).map(|p| p[0].body["text"].clone()),
             Some(json!("something else"))
         );
+        // Its refusal is not this consultation's, and stays as it is.
+        let (mut third, _) = asking(memory());
+        conflicting.with(|s| s.settle_request(&planted, true, "no such topic"));
+        let t = third.t();
+        refusals(&mut third.core, t, "100:8", &conflicting);
+        assert_eq!(third.obs().consultations[0].state, ConsultationState::Open);
+        let still = conflicting
+            .with(|s| s.requests(Some("refused"), None))
+            .and_then(Result::ok);
+        assert_eq!(still.map(|r| r.len()), Some(1));
         // Revoked by a Stop before it was published.
         let (mut stopped, _) = asking(memory());
         let t = stopped.t();
@@ -771,7 +830,7 @@ mod tests {
         // Delivered again (its closing was lost): the same receipt.
         let again = internal(
             "100:8",
-            "session_request".into(),
+            "session_request",
             "again".into(),
             format!("refused:{cid}"),
         );
@@ -781,7 +840,7 @@ mod tests {
             .originals
             .into_iter()
             .find(|o| o.dedup == again.dedup);
-        let receipt = receive(&mut late.core, t, again, Some(&cid), None, false).ok();
+        let receipt = receive(&mut late.core, t, again, Some(&cid), None, None).ok();
         assert_eq!(receipt, first.map(|o| o.id.0));
     }
 }
