@@ -2756,7 +2756,11 @@ impl Store {
                   -- A failed turn whose original never settled past 'accepted'
                   -- (its worker died before an outcome) has no boundary of its
                   -- own: it never shadows the scope's last completed turn.
+                  -- Only the turn's root: a correction recovered as accepted
+                  -- after its turn failed leaves the root's boundary in force.
                   AND NOT (p.status='failed' AND EXISTS(SELECT 1 FROM interaction_instructions a
+                        JOIN bot_state root ON root.key='execution_root:'||p.id
+                          AND root.value=json_quote(a.id)
                         WHERE a.session_id=p.session_id AND a.phase='accepted'
                           AND json_extract(a.doc,'$.local_turn')=p.id))
                   AND NOT EXISTS(SELECT 1 FROM bot_state WHERE key='claude_console_unreleased:'||p.id
@@ -8981,6 +8985,12 @@ mod tests {
                 ],
             )
             .unwrap();
+            // Each is its turn's root, as Gateway binds every routed turn.
+            conn.execute(
+                "INSERT INTO bot_state(key,value) VALUES(?1,json_quote(?2))",
+                params![format!("execution_root:{turn}"), id],
+            )
+            .unwrap();
         };
         let (done, native) = record("completed", &scope, None);
         instruction("done", done, "accepted");
@@ -9012,11 +9022,6 @@ mod tests {
         instruction("refused", refused, "rejected");
         {
             let conn = store.conn.lock().unwrap();
-            conn.execute(
-                "INSERT INTO bot_state(key,value) VALUES(?1,json_quote('refused'))",
-                [format!("execution_root:{refused}")],
-            )
-            .unwrap();
             conn.execute(
                 "UPDATE interaction_instructions SET doc=json_set(doc,'$.native_thread',?1)
                  WHERE id='refused'",
@@ -9177,6 +9182,105 @@ mod tests {
             assert_eq!(resumed(), [native.as_str()]);
             let correction = store.interaction_instruction(&ids[1], 100).unwrap();
             assert_eq!(correction.unwrap().phase, Phase::Uncertain);
+        }
+    }
+
+    /// Eko topic 69921, 2026-12-18: a correction whose lost answer was
+    /// recovered as accepted after its turn failed hid that turn from the
+    /// candidates although its root had a boundary. Only the root decides.
+    #[test]
+    fn an_accepted_correction_never_hides_a_failed_turn_with_a_root_boundary() {
+        for root_accepted in [false, true] {
+            let file = tempfile::NamedTempFile::new().unwrap();
+            let defaults = super::super::tests::defaults();
+            let store = Store::open(file.path(), &[100], &defaults).unwrap();
+            let key = SessionKey::new(100, Some(7));
+            let session = store.ensure_session(key, 100, &defaults).unwrap();
+            let body = json!({"beingRef":"same","embodimentId":"same","incarnationId":"same"});
+            let scope = "a".repeat(64);
+            let (earlier, cut_native) = (Uuid::new_v4().to_string(), Uuid::new_v4().to_string());
+            let (root, correction) = (Uuid::new_v4().to_string(), Uuid::new_v4().to_string());
+            let conn = store.conn.lock().unwrap();
+            conn.execute(
+                "INSERT OR REPLACE INTO conversation_entry_generations(session_id,generation)
+                 VALUES(?1,'same')",
+                [session.id],
+            )
+            .unwrap();
+            let turn = |status: &str, native: Option<&str>| -> i64 {
+                conn.query_row(
+                    "INSERT INTO turns (session_id,from_user_id,prompt,status,started_at,native_thread_id,
+                         execution_harness,execution_generation,execution_native_scope,execution_body)
+                     VALUES (?1,100,'x',?2,'2026-12-18',?3,'claude','same',?4,?5) RETURNING id",
+                    params![session.id, status, native, native.map(|_| &scope), body.to_string()],
+                    |r| r.get(0),
+                )
+                .unwrap()
+            };
+            turn("completed", Some(&earlier));
+            let cut = turn("failed", Some(&cut_native));
+            conn.execute(
+                "INSERT INTO bot_state(key,value) VALUES(?1,json_quote(?2))",
+                params![format!("execution_root:{cut}"), root],
+            )
+            .unwrap();
+            let boundary = json!({"native":cut_native,"turn":cut});
+            for (sequence, id, phase) in [
+                (
+                    0,
+                    &root,
+                    if root_accepted {
+                        "accepted"
+                    } else {
+                        "uncertain"
+                    },
+                ),
+                (1, &correction, "accepted"),
+            ] {
+                conn.execute(
+                    "INSERT INTO interaction_sources
+                    (id,human_id,channel,event_id,origin_chat,origin_thread,doc,created_at)
+                    VALUES(?1,100,'conversation',?1,100,7,'{}','2026-12-18')",
+                    [id],
+                )
+                .unwrap();
+                let mut doc = json!({
+                    "id":id,"input_id":id,"human_id":100,"target_session":session.id,
+                    "target":{"chat_id":100,"thread_id":7},
+                    "origin":{"chat_id":100,"thread_id":7,"message_id":null},
+                    "sequence":sequence,"relation":{"kind":"new"},"requests":[],
+                    "text":"x","phase":phase,"local_turn":cut,"native_thread":cut_native,
+                    "native_turn":format!("gateway:claude:{root}"),
+                });
+                if sequence == 0 && !root_accepted {
+                    doc["native_input_accepted"] = json!(true);
+                    doc["native_turn"] = Value::Null;
+                    doc["native_claude_sdk_abort_observed"] = boundary.clone();
+                }
+                conn.execute(
+                    "INSERT INTO interaction_instructions
+                    (id,input_id,session_id,sequence,phase,doc,instance_id)
+                    VALUES(?1,?1,?2,?3,?4,?5,'test')",
+                    params![id, session.id, sequence, phase, doc.to_string()],
+                )
+                .unwrap();
+            }
+            let next = turn("running", None);
+            drop(conn);
+            let resumed: Vec<_> = store
+                .routed_claude_continuations(next, &body, false)
+                .unwrap()
+                .into_iter()
+                .map(|c| c.session_id)
+                .collect();
+            // A root still accepted with no outcome has no boundary of its own:
+            // the failed turn is no candidate and the earlier session is.
+            let expected = if root_accepted { &earlier } else { &cut_native };
+            assert_eq!(
+                resumed,
+                [expected.as_str()],
+                "root accepted: {root_accepted}"
+            );
         }
     }
 
