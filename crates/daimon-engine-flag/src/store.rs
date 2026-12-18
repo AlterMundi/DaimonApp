@@ -504,11 +504,13 @@ impl FlagStore {
     /// nothing of it waits in its owner's journal and no handover is in
     /// progress (the order a direct admission keeps), and its obligation is
     /// still open.
+    /// One read transaction: one snapshot of the ledger (review r6).
     pub fn on_behalf(&self, key: &ConversationKey, obligation: &str) -> Result<bool, FlagError> {
+        let tx = self.conn.unchecked_transaction()?;
         let open = self
             .obligation(obligation)?
             .is_some_and(|o| o.state == "open");
-        Ok(open && quiet_in(&self.conn, key, owner_in(&self.conn, key)?.engine)?)
+        Ok(open && quiet_in(&tx, key, owner_in(&tx, key)?.engine)?)
     }
 
     /// A human stop received by `receiving`, in one transaction: a handover
@@ -1121,4 +1123,72 @@ fn a_store_without_foreign_keys_does_not_open() -> Result<(), FlagError> {
     conn.execute_batch("PRAGMA foreign_keys = OFF; BEGIN;")?;
     assert!(matches!(FlagStore::init(conn), Err(FlagError::Corrupt(_))));
     Ok(())
+}
+
+#[cfg(test)]
+mod snapshot {
+    use super::*;
+
+    /// Review r6 (#1728): whether a request may be handed on is read in one
+    /// snapshot. Another connection applies the requester's Stop (its
+    /// withdrawal, then the journal item) while the decision is being read: it
+    /// never combines the open obligation from before with the quiet journal
+    /// from after.
+    #[test]
+    fn a_request_is_handed_on_from_one_snapshot() -> Result<(), FlagError> {
+        use std::sync::{Arc, Mutex};
+        let dir = tempfile::tempdir().map_err(|e| FlagError::Corrupt(e.to_string()))?;
+        let path = dir.path().join("flag.sqlite");
+        let (mut gateway, mut entry) = (FlagStore::open(&path)?, FlagStore::open(&path)?);
+        let alpha = ConversationKey::topic(100, 8);
+        entry.assign(&alpha, Engine::New, 1)?;
+        entry.register_obligation(
+            &crate::Obligation {
+                id: "req-1".into(),
+                requester: alpha.clone(),
+                executor: ConversationKey::topic(100, 7),
+                instruction: "in-1".into(),
+                author: json!({"kind": "session_request", "consultation": "c-1"}),
+                state: "open".into(),
+                epoch: "e1".into(),
+            },
+            1,
+        )?;
+        entry.stop_admit(
+            &alpha,
+            Engine::Old,
+            EntryPoint::Telegram,
+            "tg:stop",
+            &json!({}),
+            2,
+        )?;
+        assert!(!gateway.on_behalf(&alpha, "req-1")?, "behind the Stop");
+        // The entry applies the Stop while the Gateway reads.
+        let applying = Arc::new(Mutex::new(Some((entry, alpha.clone()))));
+        let slot = Arc::clone(&applying);
+        gateway.conn.progress_handler(
+            10,
+            Some(move || {
+                if let Some((mut entry, alpha)) = slot.lock().ok().and_then(|mut s| s.take()) {
+                    let stop = entry
+                        .claim_conversation(Engine::New, &alpha, 3, 10)
+                        .unwrap_or_default();
+                    let _ = entry.withdraw(&alpha, None, 3);
+                    for e in &stop {
+                        drop(entry.ack(Engine::New, e.seq));
+                    }
+                }
+                false
+            }),
+        )?;
+        let handed = gateway.on_behalf(&alpha, "req-1")?;
+        gateway.conn.progress_handler(10, None::<fn() -> bool>)?;
+        assert!(
+            applying.lock().is_ok_and(|s| s.is_none()),
+            "the Stop was applied meanwhile"
+        );
+        assert!(!handed, "a withdrawn request handed on");
+        assert!(!gateway.on_behalf(&alpha, "req-1")?, "withdrawn");
+        Ok(())
+    }
 }

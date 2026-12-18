@@ -66,6 +66,10 @@ pub(crate) fn pass(handle: &HostHandle, config: &Config, flag: &Flag, read: &mut
         let news = news(core, after);
         // What `home` asks and the refusals it reads, behind its journal.
         let asked = asking.as_ref().is_none_or(|f| {
+            // An idle pass takes no admission.
+            if news.is_none() && refused(f, &home).is_empty() {
+                return true;
+            }
             let asks = ordered(f, &home, || {
                 refusals(core, now, &home, f);
                 news.as_ref()
@@ -159,14 +163,7 @@ fn ordered<T>(flag: &Flag, conversation: &str, f: impl FnOnce() -> T) -> Option<
 /// answer is (`receive`) and closed in the ledger against that receipt. On
 /// the core's thread: a Stop withdraws a refusal not read yet.
 fn refusals(core: &mut Core, now: Timestamp, home: &str, flag: &Flag) {
-    let all = flag
-        .with(|s| s.requests(Some("refused"), None))
-        .and_then(Result::ok);
-    let refused: Vec<_> = all
-        .into_iter()
-        .flatten()
-        .filter(|r| r.requester.as_str() == home)
-        .collect();
+    let refused = refused(flag, home);
     if refused.is_empty() {
         return;
     }
@@ -181,6 +178,14 @@ fn refusals(core: &mut Core, now: Timestamp, home: &str, flag: &Flag) {
             let _ = flag.with(|s| s.settle_request(&r, false, &receipt));
         }
     }
+}
+
+/// The refusals of `home`'s requests waiting to be read.
+fn refused(flag: &Flag, home: &str) -> Vec<Request> {
+    let all = flag.with(|s| s.requests(Some("refused"), None));
+    let mut all = all.and_then(Result::ok).unwrap_or_default();
+    all.retain(|r| r.requester.as_str() == home);
+    all
 }
 
 /// An internal original by a module, once under its dedup.

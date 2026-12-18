@@ -517,6 +517,18 @@ def commits(x):
     /resume; a refusal is closed only against its receipt."""
     core = x.root / 'entry' / 'core.sqlite'
 
+    # I. An idle pass takes no admission (review r6).
+    time.sleep(3)
+    with sqlite3.connect(x.store, timeout=20) as db:
+        db.executescript('CREATE TABLE counted(n); CREATE TRIGGER counting AFTER INSERT ON admissions'
+                         ' BEGIN INSERT INTO counted VALUES(1); END;')
+    time.sleep(3)
+    with sqlite3.connect(x.store, timeout=20) as db:
+        [(n,)] = db.execute('SELECT COUNT(*) FROM counted').fetchall()
+        db.executescript('DROP TRIGGER counting; DROP TABLE counted;')
+    assert n == 0, n
+    report('I an idle pass takes no admission', {'admissions': n})
+
     # C1. The asking core cannot commit the consultation.
     trigger(core, 'rollback', "BEFORE INSERT ON docs WHEN NEW.kind = 'consultation'")
     m = f'reverse-rolled-back-{time.time_ns()}'

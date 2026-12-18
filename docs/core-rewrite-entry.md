@@ -563,7 +563,7 @@ items wait (order kept).
   only a committed consultation is published, and one a Stop revoked never
   is, also after a restart and /resume (a Stop withdraws in the ledger
   first, on the same thread). Publication, and the reading of refusals, take a direct
-  admission, as the door does, so it waits behind any journal item of the conversation not
+  admission, as the door does (a pass with neither takes none), so it waits behind any journal item of the conversation not
   applied yet (a Stop whose core commit failed), also after a restart. The
   request is one identity built from the committed consultation (requester,
   id, selector, text, parent, audience): the same again changes nothing,
@@ -585,7 +585,7 @@ items wait (order kept).
   recovery) only while nothing of the requester waits in its journal (the
   order `try_direct` keeps: a Stop journaled while the requester's entry is
   down, or one whose withdrawal failed) and the ledger holds its obligation
-  open, so stopped work never starts, through live admission or
+  open, read in one snapshot of the ledger, so stopped work never starts, through live admission or
   recovery. Answers and refusals follow one keyed rule: received before (a
   lost acknowledgement), the same receipt; withdrawn, nothing; an open
   consultation, its return (an answer only when final); otherwise one late
