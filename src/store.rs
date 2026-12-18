@@ -2708,6 +2708,9 @@ impl Store {
              WHERE id = ?1",
             params![turn_id, status, assistant_text, now],
         )?;
+        if status == "failed" {
+            turn_failure_guard::retain_missing_failure_evidence_on(conn, turn_id)?;
+        }
         if status != "completed" {
             topic_publications::handoff_turn_failed_on(conn, turn_id)?;
         } else {
