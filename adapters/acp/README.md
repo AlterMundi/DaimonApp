@@ -207,6 +207,20 @@ the `home_publisher` stdio MCP server to the native session and allows its
 `read`, `publish` and `set-visibility` tools. Without a grant the session
 opens exactly as before.
 
+## DMK in an Antigravity topic
+
+When the owner profile selects `sharedMemory` (`command`, `bindingFile`,
+`bodyRef`), the worker checks that the binding names this being and body and
+adds the DMK stdio server itself to the native session as `hmk`, the way
+Claude consoles mount it, and allows its `dmk_recall` and `hmk_recall`. The
+server answers with its own errors and time. It only reads; DMK writes go
+through the `dmk` command and the daimon-memory-kit skill, which an
+`unrestricted` profile reaches. A binding of another body fails the turn
+before agy opens. Qwen and MiniMax keep the `dmk_recall` of the `matrix`
+server: it takes a missing `action` as search (read with a `record_uid`),
+ignores fields it does not know, returns its validation message to the model,
+and gives the search 30 s after the 8 s body check.
+
 ## Declined tools in an Antigravity topic
 
 Antigravity defaults to sandboxed tools. An owner-selected topic profile can set

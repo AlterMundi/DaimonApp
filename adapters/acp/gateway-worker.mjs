@@ -16,7 +16,7 @@ import { runGooseTurn } from './goose-turn.mjs';
 import { retainedImages } from './images.mjs';
 import { sharedSkill } from './shared-skills.mjs';
 import { validateSessionId } from './turn.mjs';
-import { recallProperties, sharedMemory, validSharedMemory } from './shared-memory.mjs';
+import { DMK_SERVER, DmkRequestError, RECALL_TIMEOUT_MS, recallProperties, sharedMemory, sharedMemoryRegistration, validSharedMemory } from './shared-memory.mjs';
 import { HOME_PUBLISHER_SERVER, HOME_PUBLISHER_TOOLS, homePublisherRegistration, validHomePublisherSelection } from '../home/registration.mjs';
 import { MATRIX_CHAT_SERVER, matrixMessagingRegistration, validMatrixMessagingSelection } from './matrix-messaging.mjs';
 import { selectedWorkspace, validTopicWorkspaceRoot } from './topic-workspace.mjs';
@@ -199,15 +199,12 @@ async function serveMcp(binding) {
         }
         if (params?.name === RECALL && binding.sharedMemory) {
           try {
-            const signal = AbortSignal.timeout(8000);
-            await observe(binding, signal);
-            // agy may attach an explanation for its permission prompt.
-            const args = { ...params.arguments };
-            delete args.toolSummary;
-            const value = await sharedMemory(binding, args, signal);
+            await observe(binding, AbortSignal.timeout(8000));
+            const value = await sharedMemory(binding, params.arguments, AbortSignal.timeout(RECALL_TIMEOUT_MS));
             response.result = { content: [{ type: 'text', text: JSON.stringify(value) }] };
-          } catch {
-            response.result = { isError: true, content: [{ type: 'text', text: 'Shared memory unavailable for this request.' }] };
+          } catch (error) {
+            const text = error instanceof DmkRequestError ? error.message : 'Shared memory unavailable for this request.';
+            response.result = { isError: true, content: [{ type: 'text', text }] };
           }
           break;
         }
@@ -398,7 +395,7 @@ async function main(path) {
     const selectedMemory = profile.selectedMemory?.inputId === first.inputId ? profile.selectedMemory : undefined;
     const { sharedSkillsDirectory } = profile;
     const binding = { body: profile.body, matrixStatusCommand: profile.matrixStatusCommand,
-      selectedMemory, sharedSkillsDirectory, sharedMemory: profile.sharedMemory,
+      selectedMemory, sharedSkillsDirectory,
       ...(acknowledgement ? { acknowledgementWorkspace: topicWorkspace } : {}) };
     if (first.controller === true) {
       bridge = await controllerBridge(correlation, process.stdout, stop);
@@ -413,6 +410,9 @@ async function main(path) {
       ? await matrixMessagingRegistration(profile) : undefined;
     const matrixChatTools = matrixMessaging
       ? matrixMessaging.tools.map(name => `mcp_${MATRIX_CHAT_SERVER}_${name}`) : [];
+    // The body's own DMK server, as Claude consoles mount it.
+    const dmk = agy && !acknowledgement ? await sharedMemoryRegistration(profile) : undefined;
+    const dmkTools = dmk ? dmk.tools.map(name => `mcp_${DMK_SERVER}_${name}`) : [];
     let instructions;
     if (acknowledgement) {
       instructions = '[Read-only acknowledgement requested by Gateway]\n'
@@ -425,7 +425,7 @@ async function main(path) {
       if (!document || document.includes('\0')) throw new Error('Invalid Antigravity receiving guidance');
       instructions = '[Receiving body instructions from your signed Gateway profile]\n' + document
         + (developmentTools ? '\nThe current owner profile enables native shell commands and includes the owner’s local executables. Verify tool availability from this turn’s actual command results.' : '')
-        + (profile.sharedMemory ? '\nUse dmk_recall when past experience or decisions matter.' : '')
+        + (dmk ? '\nUse dmk_recall when past experience or decisions matter.' : '')
         + (sharedSkillsDirectory ? '\nFor any installed skill or SKILL.md path mentioned in the body instructions, load it with the MCP tool shared_skill using the skill name. Use that tool for skills instead of read_file, shell commands or absolute paths.' : '')
         + (homePublisher ? '\nTo publish an artifact or link in this topic\u2019s Home, use the home_publisher MCP tools (read, publish, set-visibility).' : '')
         + (matrixMessaging ? '\nFor Matrix messaging requested by the human, use the matrix_chat MCP tools (messaging_inbox, messaging_send, messaging_reply, messaging_delivery) following the daimon-chat skill.' : '')
@@ -473,7 +473,7 @@ async function main(path) {
         },
         allowedTools: ['mcp_matrix_' + STATUS, ...(bridge ? ['mcp_matrix_' + CONTROLLER, 'mcp_matrix_' + SESSION_GOAL.name] : []), ...(selectedMemory ? ['mcp_matrix_' + MEMORY] : []),
           ...(sharedSkillsDirectory ? ['mcp_matrix_' + SKILL] : []),
-          ...(profile.sharedMemory ? ['mcp_matrix_' + RECALL] : []), ...homeTools, ...matrixChatTools,
+          ...dmkTools, ...homeTools, ...matrixChatTools,
           ...(profile.approvedMcpTools ?? [])],
       } : {}),
       mcpServers: [{ name: 'matrix', command: process.execPath,
@@ -481,7 +481,7 @@ async function main(path) {
         env: [{ name: 'DAIMON_OBSERVATION', value: JSON.stringify(binding) }],
       }, ...(homePublisher ? [{ name: HOME_PUBLISHER_SERVER, command: homePublisher.server.command,
         args: homePublisher.server.args, env: [] }] : []),
-      ...(matrixMessaging ? [matrixMessaging.server] : [])],
+      ...(matrixMessaging ? [matrixMessaging.server] : []), ...(dmk ? [dmk.server] : [])],
       toolNames: acknowledgement ? ['matrix__' + READ_WORKSPACE]
         : ['matrix__' + STATUS, ...(selectedMemory ? ['matrix__' + MEMORY] : [])],
       text: first.text,
