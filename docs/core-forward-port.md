@@ -114,6 +114,8 @@ issue). Rows from #1560 on are added by each change's own PR (gate).
 | `59be6c35` | #1747 | Claude: only a failed turn's root hides it from the resume candidates; a correction recovered as accepted after its turn failed no longer keeps the topic off its native session | n/a | The new core keeps the session of a conversation by itself, not from the outcome of its turns | |
 | `2c4ed940` | #1750 | ACP dmk_recall (Antigravity, Qwen, MiniMax): a missing action means search (read with a record_uid), unknown fields are ignored, the model gets the validation message, the search gets 30 s after the 8 s body check, and the reader gets a private per-call copy of the checked binding bytes instead of the owner's path | covered | The new core has no recall proxy: the kit mounts the owner's DMK server with `dmk_recall` custody for every harness, Antigravity included, and the server answers its own calls (`adapters/kit/src/servers.rs`, `adapters/acp-contract/src/main.rs`). Its custody passes the binding path after checking it; that gap is tracked separately | |
 
+| `1bd4367b` | #1752 | The legacy failure guard stores which receipt is missing when a failed turn has no typed cause; a specific worker reason remains authoritative | n/a | The fallback concerns missing evidence in the legacy resident writer and its turn-failure incident ledger. The new core records submission, native events and terminal outcomes directly; it does not read this ledger. | |
+
 Not listed (the rewrite's own crates, scripts and docs only): #1533 (M2),
 #1536 (M3), #1537 (M5 test move), #1545 (M5 re-run). Also not listed: #1553
 (`deploy/` only: the release tool repoints idle consoles' adapter links; no
