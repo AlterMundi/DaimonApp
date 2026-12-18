@@ -213,6 +213,14 @@ impl EngineFlag {
         Ok(!self.cross_engine && self.door(k)?.is_none() && self.foreign(k)?)
     }
 
+    /// Whether a request of `caller` may be handed on now: always for this
+    /// engine's own; for the new engine's (#1728) only behind its journal (a
+    /// Stop not applied yet) and while the ledger holds it open.
+    pub(crate) fn may_hand(&self, caller: SessionKey, obligation: &str) -> Result<bool> {
+        let behalf = |s: &mut FlagStore| s.on_behalf(&key(caller), obligation);
+        Ok(!self.foreign(caller)? || self.with(behalf)?.unwrap_or(true))
+    }
+
     /// The door of a conversation another engine owns, when it has one.
     pub(crate) fn door(&self, k: SessionKey) -> Result<Option<&Path>> {
         match self.doors.get(key(k).as_str()) {

@@ -562,8 +562,8 @@ items wait (order kept).
   request in the ledger keyed by the requester and the consultation id:
   only a committed consultation is published, and one a Stop revoked never
   is, also after a restart and /resume (a Stop withdraws in the ledger
-  first, on the same thread). Publication takes a direct admission, as the
-  door does, so it waits behind any journal item of the conversation not
+  first, on the same thread). Publication, and the reading of refusals, take a direct
+  admission, as the door does, so it waits behind any journal item of the conversation not
   applied yet (a Stop whose core commit failed), also after a restart. The
   request is one identity built from the committed consultation (requester,
   id, selector, text, parent, audience): the same again changes nothing,
@@ -581,8 +581,11 @@ items wait (order kept).
   transaction; a store failure leaves it pending. A Stop withdraws the
   requester's requests (pending, taken, or refused and not read) with its
   obligations: one taken after the Stop is withdrawn from the start, and the
-  Gateway dispatches such a request only while the ledger holds its
-  obligation open, so stopped work never starts, through live admission or
+  Gateway dispatches such a request (first handoff, door resend, queue
+  recovery) only while nothing of the requester waits in its journal (the
+  order `try_direct` keeps: a Stop journaled while the requester's entry is
+  down, or one whose withdrawal failed) and the ledger holds its obligation
+  open, so stopped work never starts, through live admission or
   recovery. Answers and refusals follow one keyed rule: received before (a
   lost acknowledgement), the same receipt; withdrawn, nothing; an open
   consultation, its return (an answer only when final); otherwise one late
@@ -636,7 +639,10 @@ conflicting key, and a lost closing of a refusal; a configured topic with
 no session refused; a Stop whose core commit fails, released before and
 after the publication fault, never published; another request's waiting
 refusal and its answer across a failed conflict notice, neither read by
-the consultation; an unwritten publication not holding a door answer.
+the consultation; an unwritten publication not holding a door answer; a
+Stop of a moved requester journaled while its entry is down, with either
+entry back first, and a Stop whose withdrawal fails, each holding the
+handoff and a waiting refusal behind it.
 `tests/core_journeys/j_rewrite_entry.py` (CI, with the release build of the
 old engine): the door (rows D1-D6: once across retries and each side down,
 forgeries, Stop and the human first, a private request, a Stop still in the

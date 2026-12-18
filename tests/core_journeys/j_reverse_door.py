@@ -49,6 +49,10 @@ G, S3, K2, K3, B (review r4): a configured topic with no session is refused;
    clears first and across a restart; another request's refusal or answer
    under the key never reaches this consultation; an unwritten publication
    does not hold an answer through the door.
+O, W (review r5): the Gateway hands a request on, and the asker reads a
+   refusal, only behind the asker's journal: a Stop journaled while Alpha's
+   entry is down, whichever entry comes back first, and a Stop whose
+   withdrawal fails.
 Every consultation of the reference adapter is private: no bot of either
 engine posts its question (R1, R2, R7).
 
@@ -299,25 +303,37 @@ def portable(x):
     report('R6 #Rewrite asks a portable topic: one request, one answer', counts)
 
 
-def moved(x):
-    """R7: Alpha moves to the new core and asks #Rewrite through its door."""
+def alpha_entry(x):
+    """Alpha's own entry, once Alpha moved to the new core: its process and
+    its observation."""
     import subprocess
-    assert cli(x.store, 'assign', x.alpha, 'new')['engine'] == 'new'
+    import urllib.request
     config = dict(x.config, dir=str(x.root / 'alpha-entry'), ready_file=str(x.root / 'alpha-ready.json'),
                   conversation={'id': x.alpha, 'name': 'Alpha', 'harness': 'reference'})
     config.pop('door', None)
     (x.root / 'alpha.json').write_text(json.dumps(config))
-    log = open(x.root / 'alpha.log', 'ab')
-    proc = subprocess.Popen([base.ENTRY, str(x.root / 'alpha.json')], stdout=log, stderr=log)
-    try:
-        ready = pathlib.Path(config['ready_file'])
-        wait('Alpha\'s entry is ready', lambda: ready.exists() and ready.read_text().strip(), 20)
-        status = 'http://' + json.loads(ready.read_text())['status']
+    ready = pathlib.Path(config['ready_file'])
+    ready.unlink(missing_ok=True)
+    proc = subprocess.Popen([base.ENTRY, str(x.root / 'alpha.json')], stdout=x.log, stderr=x.log)
+    wait('Alpha\'s entry is ready', lambda: ready.exists() and ready.read_text().strip(), 20)
+    status = 'http://' + json.loads(ready.read_text())['status']
 
-        def observe():
-            import urllib.request
-            with urllib.request.urlopen(status + '/v1/observe', timeout=10) as r:
-                return json.loads(r.read())
+    def observe():
+        with urllib.request.urlopen(status + '/v1/observe', timeout=10) as r:
+            return json.loads(r.read())
+    return proc, observe
+
+
+def down(proc):
+    proc.kill()
+    proc.wait(10)
+
+
+def moved(x):
+    """R7: Alpha moves to the new core and asks #Rewrite through its door."""
+    assert cli(x.store, 'assign', x.alpha, 'new')['engine'] == 'new'
+    proc, observe = alpha_entry(x)
+    try:
         m = f'reverse-moved-{time.time_ns()}'
         x.j.admit(f'{m} [fixture:consult=Beta]', topic=7)
         wait('#Rewrite got the request', lambda: x.originals(lambda o: m in o['text']), 60)
@@ -335,9 +351,49 @@ def moved(x):
                           'obligations': 1, 'returned': True, 'private_question_posted': []}, counts
         report('R7 a moved topic asks another through its door: the session asks, one answer', counts)
     finally:
-        proc.kill()
-        proc.wait(10)
-        log.close()
+        down(proc)
+
+
+def offline(x):
+    """O1, O2 (review r5): Alpha (moved) asks #Rewrite while #Rewrite is
+    down; Alpha's entry goes down and the human stops Alpha through the
+    Gateway; then either entry comes back first. #Rewrite never reads the
+    stopped question; a fresh one after /resume is answered."""
+    def alphas(cid):
+        with sqlite3.connect(x.store, timeout=20) as db:
+            return [s for (s,) in db.execute('SELECT state FROM requests WHERE consultation = ? AND requester = ?',
+                                             (cid, x.alpha))]
+    for first in ('#Rewrite', 'Alpha'):
+        proc, observe = alpha_entry(x)
+        x.kill()
+        m = f'reverse-offline-{time.time_ns()}'
+        x.j.admit(f'{m} [fixture:consult=Beta]', topic=7)
+        [c] = wait('Alpha asked', lambda: [c for c in observe()['consultations'] if m in c['question']], 40)
+        wait('the Gateway took it', lambda: alphas(c['id']) == ['taken'], 30)
+        down(proc)
+        x.j.admit('/stop', topic=7)
+        wait('the Stop is journaled', lambda: [e for e in cli(x.store, 'journal', x.alpha) if 'stop' in json.dumps(e)], 20)
+        if first == '#Rewrite':
+            x.start()
+            time.sleep(6)
+            proc, observe = alpha_entry(x)
+        else:
+            proc, observe = alpha_entry(x)
+            time.sleep(3)
+            x.start()
+        wait('the request is withdrawn', lambda: alphas(c['id']) == ['withdrawn'], 30)
+        time.sleep(4)
+        read = len(x.originals(lambda o: m in o['text']))
+        x.j.admit('/resume', topic=7)
+        time.sleep(2)
+        fresh = f'reverse-offline-fresh-{time.time_ns()}'
+        x.j.admit(f'{fresh} [fixture:consult=Beta]', topic=7)
+        wait('the fresh answer returned to Alpha', lambda: [c for c in observe()['consultations']
+                                                           if fresh in c['question'] and 'returned' in json.dumps(c['state'])], 60)
+        counts = {'read': read, 'fresh_read': len(x.originals(lambda o: fresh in o['text']))}
+        down(proc)
+        assert counts == {'read': 0, 'fresh_read': 1}, counts
+        report(f'O {first} back first after a Stop of the offline requester: never read; a fresh one is', counts)
 
 
 def late(x):
@@ -554,6 +610,33 @@ def commits(x):
     assert counts == {'receipt_is_the_return': True, 'returned': 1, 'refusals': 1}, counts
     report('A a lost closing of the refusal: delivered again, one return, closed against it', counts)
 
+    # W. The Stop's withdrawal in the ledger fails (review r5): it is claimed
+    # and not applied; neither the held admission nor a waiting refusal goes
+    # on for #Rewrite meanwhile.
+    held(x, True)
+    trigger(core, 'unread', "BEFORE INSERT ON docs WHEN NEW.body LIKE '%refused:%'")
+    m, n = f'reverse-unwithdrawn-{time.time_ns()}', f'reverse-unwithdrawn-refused-{time.time_ns()}'
+    c, d = ask(x, m), ask(x, n, to='Nobody')
+    wait('the Gateway refused one', lambda: requests(x, d['id']) == ['refused'], 30)
+    trigger(x.store, 'unwithdrawn', "BEFORE UPDATE ON requests WHEN NEW.state = 'withdrawn'")
+    x.say('/stop')
+    time.sleep(3)
+    waiting = any(v['stopped'] for v in x.observe()['conversations'] if v['id'] == x.rewrite)
+    held(x, False)
+    trigger(core, 'unread')
+    time.sleep(8)
+    counts = {'stopped_while_failing': waiting, 'requests_in_alpha': x.old_read(m),
+              'refusal_read': len(x.originals(lambda o: o.get('dedup') == f'refused:{d["id"]}'))}
+    trigger(x.store, 'unwithdrawn')
+    wait('#Rewrite stopped', lambda: any(v['stopped'] for v in x.observe()['conversations'] if v['id'] == x.rewrite))
+    time.sleep(3)
+    counts['requests'] = requests(x, c['id']) + requests(x, d['id'])
+    stopped(x, False)
+    counts['fresh_read'] = answered_after_resume(x)
+    assert counts == {'stopped_while_failing': False, 'requests_in_alpha': 0, 'refusal_read': 0,
+                      'requests': ['withdrawn', 'withdrawn'], 'fresh_read': 1}, counts
+    report('W a Stop whose withdrawal fails: the held request and a waiting refusal wait behind it', counts)
+
     # S3. A Stop whose core commit fails, before and after publication is
     # possible again (review r4): never published, also across a restart.
     for released in ('the request first', 'the Stop first'):
@@ -647,7 +730,7 @@ def plant(x, cid, state, to, text='planted'):
 def main():
     # Alpha moves in R7 and is served by a portable session in R6; the late
     # rows have a short deadline: three rigs.
-    for rows, deadline in (('native,gateway_down,refused,moved', None), ('portable', None), ('late', 8000),
+    for rows, deadline in (('native,gateway_down,refused,moved,offline', None), ('portable', None), ('late', 8000),
                            ('commits', None)):
         x = base.Rig(cross_engine=False, door=True)
         try:

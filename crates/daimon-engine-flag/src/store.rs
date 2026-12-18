@@ -239,6 +239,12 @@ fn pending_direct(conn: &Connection, key: &ConversationKey) -> Result<u64, FlagE
     )?))
 }
 
+fn quiet_in(conn: &Connection, key: &ConversationKey, engine: Engine) -> Result<bool, FlagError> {
+    Ok(handover_of(conn, key)?.is_none()
+        && unclaimed_in(conn, key, engine)? == 0
+        && unapplied_in(conn, key, engine)? == 0)
+}
+
 fn unapplied_in(
     conn: &Connection,
     key: &ConversationKey,
@@ -485,17 +491,24 @@ impl FlagStore {
         let tx = self.tx()?;
         expire_in(&tx, now)?;
         let owner = owner_in(&tx, key)?;
-        let granted = if owner.engine == receiving
-            && handover_of(&tx, key)?.is_none()
-            && unclaimed_in(&tx, key, receiving)? == 0
-            && unapplied_in(&tx, key, receiving)? == 0
-        {
+        let granted = if owner.engine == receiving && quiet_in(&tx, key, receiving)? {
             Some(grant_direct(&tx, key, receiving, now)?)
         } else {
             None
         };
         tx.commit()?;
         Ok(granted)
+    }
+
+    /// Whether a request of the conversation may be handed on now (#1728):
+    /// nothing of it waits in its owner's journal and no handover is in
+    /// progress (the order a direct admission keeps), and its obligation is
+    /// still open.
+    pub fn on_behalf(&self, key: &ConversationKey, obligation: &str) -> Result<bool, FlagError> {
+        let open = self
+            .obligation(obligation)?
+            .is_some_and(|o| o.state == "open");
+        Ok(open && quiet_in(&self.conn, key, owner_in(&self.conn, key)?.engine)?)
     }
 
     /// A human stop received by `receiving`, in one transaction: a handover

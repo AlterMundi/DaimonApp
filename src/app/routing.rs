@@ -2474,10 +2474,9 @@ pub(super) async fn dispatch(app: &App, id: &str, human: i64) -> Result<()> {
         if !app.shared.store.engine_flag_request_open(obligation)? {
             return Ok(());
         }
-        // A request of the new engine (#1728) starts only once the ledger
-        // holds it open: it is ordered there against its requester's Stop.
-        let open = app.shared.engine_flag.obligation(obligation)?;
-        if app.shared.engine_flag.foreign(*caller)? && open.is_none_or(|o| o.state != "open") {
+        // A request of the new engine (#1728) is ordered in the ledger
+        // against its requester's Stop.
+        if !app.shared.engine_flag.may_hand(*caller, obligation)? {
             return Ok(());
         }
     }

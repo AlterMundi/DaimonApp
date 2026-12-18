@@ -63,12 +63,17 @@ pub(crate) fn pass(handle: &HostHandle, config: &Config, flag: &Flag, read: &mut
     let asking = LEDGER.get().filter(|_| config.ask_outside).cloned();
     let home = config.conversation.id.clone();
     let news = call(handle, move |core, now| {
-        if let Some(f) = &asking {
-            refusals(core, now, &home, f);
-        }
-        let (at, view) = news(core, after)?;
-        let published = asking.is_none_or(|f| publish(core, now, &view, &home, &f));
-        Some((at, view, published))
+        let news = news(core, after);
+        // What `home` asks and the refusals it reads, behind its journal.
+        let asked = asking.as_ref().is_none_or(|f| {
+            let asks = ordered(f, &home, || {
+                refusals(core, now, &home, f);
+                news.as_ref()
+                    .is_none_or(|(_, view)| publish(core, now, view, &home, f))
+            });
+            asks == Some(true)
+        });
+        news.map(|(at, view)| (at, view, asked))
     });
     // Both are attempted; the history is read again until both wrote.
     if let Some((at, view, published)) = news.flatten()
@@ -103,9 +108,11 @@ fn request_of(c: &Consultation, view: &Observation) -> Request {
 /// Whether the ledger's request is this core's consultation: only then does
 /// what comes back for it reach it, and only its receipt settles it.
 fn ours(held: &Request, view: &Observation) -> bool {
-    let id = |r: &Request| (r.requester.clone(), r.consultation.clone(), r.body.clone());
-    let all = view.consultations.iter().map(|c| request_of(c, view));
-    all.map(|r| id(&r)).any(|r| r == id(held))
+    let key = |c: &&Consultation| {
+        c.id.as_str() == held.consultation && c.from.as_str() == held.requester.as_str()
+    };
+    let c = view.consultations.iter().find(key);
+    c.is_some_and(|c| request_of(c, view).body == held.body)
 }
 
 /// Requester (#1728): each committed consultation of `home` for a
@@ -116,11 +123,6 @@ fn ours(held: &Request, view: &Observation) -> bool {
 /// restart). A key the ledger holds for another request refuses it. False
 /// when one is still to be written.
 fn publish(core: &mut Core, now: Timestamp, view: &Observation, home: &str, flag: &Flag) -> bool {
-    let key = ConversationKey::new(home);
-    let Some(Ok(Some(admission))) = flag.with(|s| s.try_direct(&key, Engine::New, crate::now()))
-    else {
-        return false;
-    };
     let mut all = true;
     for c in &view.consultations {
         let asked = !c.chain_revoked && !matches!(c.state, ConsultationState::Returned { .. });
@@ -137,8 +139,20 @@ fn publish(core: &mut Core, now: Timestamp, view: &Observation, home: &str, flag
             _ => false,
         };
     }
-    let _ = flag.with(|s| s.release_direct(admission));
     all
+}
+
+/// `f` under a direct admission of the conversation: behind every item of
+/// its journal not applied yet (a Stop), also after a restart; `None` when
+/// it is not admitted now.
+fn ordered<T>(flag: &Flag, conversation: &str, f: impl FnOnce() -> T) -> Option<T> {
+    let key = ConversationKey::new(conversation);
+    let Some(Ok(Some(admission))) = flag.with(|s| s.try_direct(&key, Engine::New, now())) else {
+        return None;
+    };
+    let done = f();
+    let _ = flag.with(|s| s.release_direct(admission));
+    Some(done)
 }
 
 /// Requester: a refusal of its own request is received by the rule an
@@ -316,11 +330,10 @@ fn deliver(handle: &HostHandle, config: &Config, flag: &Flag) {
         if requester.as_str() != config.conversation.id {
             continue;
         }
-        let Some(Ok(Some(admission))) = flag.with(|s| s.try_direct(&requester, Engine::New, now()))
+        let Some(applied) = ordered(flag, requester.as_str(), || apply_event(handle, flag, &e))
         else {
             continue;
         };
-        let applied = apply_event(handle, flag, &e);
         if let Applied::Receipt(receipt) = &applied {
             if let Some(Err(err)) =
                 flag.with(|s| s.deliver(&e.event_id, Engine::New, receipt, now()))
@@ -333,7 +346,6 @@ fn deliver(handle: &HostHandle, config: &Config, flag: &Flag) {
         } else if let Applied::Pending(why) = &applied {
             eprintln!("daimon-entry: event {} left pending: {why}", e.event_id);
         }
-        let _ = flag.with(|s| s.release_direct(admission));
     }
 }
 
