@@ -1,0 +1,548 @@
+# Ecosystem capability catalog (Rewrite acceptance list)
+
+**Stable id:** `ecosystem-capability-catalog`. It was first published in
+CompAII's Home under that id on 2026-12-13 (#1586). This file is the same
+catalog in the repository, and from this revision on it is the source: a Home
+copy is republished from it, under the same id with `--expected-current`,
+for the same five recipients.
+
+**Revision:** 2026-12-18, the lean v1 list frozen (#1638, Part of #1586).
+Rows come from the catalogs of 2026-12-13 (DaimonGateway core, satellites;
+operations receipts `capability-catalog-gateway-20261213.md` and
+`capability-catalog-satellites-20261213.md`), reclassified with the decisions
+below. Their evidence columns (code, store counts, last use) stay in those
+receipts; this file keeps the scenario, the owner and the class.
+
+## How to read it
+
+- **class**: `keep` the Rewrite must have it; `drop` not migrated;
+  `transition` kept until cutover, deleted at M6 (#1596); `next-stage` after
+  this migration (Goose, #1632, with Freehand, #1719); `out-of-scope` an
+  external product, not part of this gate; `doubt` not decided.
+- **basis**: `N` Nicolás's decision (#1586, 2026-12-14 03:33 and 05:28 UTC;
+  #1638, 2026-12-17); `R` both reviewers (SabioGPT, SabioClaude) agreed,
+  Antigravity concurred and Nicolás accepted the rest of that pass ("lo demás
+  me parece ok"); `P` the catalog's own pre-class, not decided by anyone.
+- **gate**: `core` the new core in this repository must show it;
+  `ecosystem` owned outside the core (its own repository or service) and
+  watched by the live probes where one exists.
+- **The v1 list** is every row with class `keep` and gate `core`, for the
+  harnesses of this migration: Claude (Agent SDK, standard mode, #1628), Codex
+  (stock upstream, #1633), Antigravity and Muse (ACP, #1629, #1631).
+- **scenarios**: the executable scenarios that show the row on the new core,
+  as `path::case`; **open**: what they do not show yet. A v1 row has at
+  least one of the two.
+
+## Release gate
+
+The executable scenarios are the release gate; they need no model and no
+quota (native fixtures stand in for every harness). In CI, the `core` job runs
+`scripts/v1_acceptance.py`: every row is well formed, every named scenario
+exists, and every named scenario runs in CI. The same job runs the scenarios
+themselves (core journeys, route conformance, route journeys, Claude, pool and
+kit checks, the crates' tests). A release is built only from a commit whose CI
+passed. A row leaves the list only by a recorded retirement: a commit that
+changes its class and cites the decision.
+
+In production only a few model-free probes run, every 15 minutes
+(`scripts/live_probes.py`, runbook
+[rewrite-live-probes](runbooks/rewrite-live-probes.md)). No full model run of
+the scenarios across the bodies.
+
+## Decisions applied
+
+- Every `tr-*` row → **transition** (N).
+- `h-codex` → **keep** (N): stock upstream Codex, no fork (N 12-14 05:28)
+- `adapter-codex` → **keep** (N): stock upstream Codex, no fork
+- `h-codex-goals` → **keep** (N): follows the Codex decision (both reviewers: every Codex row follows it); goals are Gateway-owned
+- `h-codex-session-profiles` → **drop** (N): explicit config instead (N 12-14 03:33)
+- `codex-currency` → **transition** (N): 0.177.4-compaii fork frozen for the old engine, retired after cutover
+- `h-claude-sdk` → **keep** (N): one Claude adapter: Agent SDK, standard mode (#1628)
+- `adapter-claude` → **keep** (N): one Claude adapter: Agent SDK, standard mode (#1628)
+- `h-claude-console` → **transition** (N): console adapter is transition only, until cutover
+- `h-claude-code-mode` → **drop** (N): no native Code Mode; a later cross-harness layer
+- `h-antigravity` → **keep** (N): served by adapters/acp (antigravity-turn.mjs)
+- `adapter-acp` → **keep** (N): live Antigravity and Muse run on adapters/acp
+- `adapter-antigravity` → **drop** (N): adapters/antigravity is unused legacy
+- `h-antigravity-matrix` → **drop** (N): adapters/antigravity is unused legacy
+- `h-muse` → **keep** (N): Muse keeps its 3D generation (#1631)
+- `adapter-muse` → **keep** (N): Muse keeps its 3D generation (#1631)
+- `orig-lean-resume` → **keep** (N): Muse-adapter-only option, never in daimon-core (#1631)
+- `h-qwen` → **drop** (N): Qwen dropped
+- `h-minimax` → **drop** (N): MiniMax dropped
+- `h-goose` → **next-stage** (N): Goose leaves this migration; next stage with Freehand (#1632, #1719)
+- `orig-repetition-guard` → **drop** (N): old repetition.rs dropped; replaced by the harness-agnostic loop brake (row loop-brake)
+- `h-loop-guard-alerts` → **transition** (N): Claude-console only; consoles are transition; the brake is harness-agnostic (loop-brake)
+- `loop-guard-alerts` → **transition** (N): Claude-console only; consoles are transition; the brake is harness-agnostic (loop-brake)
+- `s-stop-global` → **keep** (R): human only, as a fan-out of per-topic interrupts; a human Stop also ends that human's chain eligibility (N)
+- `c-goal-delegation` → **keep** (R): both reviewers: keep (J5 protects it)
+- `reso-net` → **out-of-scope** (N): external product: out of the acceptance gate
+- `vital-observatory` → **out-of-scope** (N): external product: out of the acceptance gate
+- `wiggle-stash` → **out-of-scope** (N): external product: out of the acceptance gate
+- `holodeck` → **out-of-scope** (N): external product: out of the acceptance gate
+- `daimoncraft` → **out-of-scope** (N): external product: out of the acceptance gate
+- `beacon-outreach` → **out-of-scope** (N): external product: out of the acceptance gate
+- `collective-research` → **out-of-scope** (N): external product: out of the acceptance gate
+- `daimon-mesh` → **out-of-scope** (N): external product: out of the acceptance gate
+- `homemaker` → **out-of-scope** (N): external product: out of the acceptance gate
+- `shared-work-graph` → **out-of-scope** (N): external product: out of the acceptance gate
+- Added rows (section C): the identity `.last-valid` fallback (N), the
+  harness-agnostic loop brake (N), the zero-quota canary adapter (N), chained
+  handoffs keep their human authority (#1586, 2026-12-14 01:03), process
+  ownership (#1586, 2026-12-14 00:59), one-way continuity and audience up to
+  visible delivery (both reviewers: missing), and the two sign-in scenarios
+  of daimon-cluster (#1586, 2026-12-14 02:06).
+
+## Not decided (for Nicolás)
+
+60 rows are still `doubt`; none of them is in the v1 list.
+- Core (29): `tg-stickers`, `tg-callback-buttons`, `cmd-fork`, `cmd-cd-pwd`, `cmd-codex-passthrough`, `cmd-history-sessions`, `cmd-retry-pending`, `cmd-limits-lane-restart`, `orig-human-tasks`, `orig-handoff-ack`, `route-semantic`, `route-private-projection`, `h-claude-native-renewal`, `h-native-account`, `c-conversation-requests`, `c-coordination-graph`, `c-dialogue`, `g-goal-recovery`, `hb-lane-session-progress`, `hb-readiness-resources`, `hb-sysops-window`, `al-alerts-repair`, `al-supervision-projection`, `ob-observer`, `ob-cards-activity`, `ob-presentation`, `ob-ascii`, `web-voice-live`, `adapter-home-kit`.
+- Ecosystem (31): `app-coordination-graph`, `app-heartbeat-view`, `app-traffic-meter`, `app-session-brief`, `app-school-mission`, `td-reactions`, `voice-live-openai`, `voice-native`, `voice-codex`, `voice-qwen-dialogue`, `voice-studio`, `voice-sonic`, `avatar-mission`, `companion`, `visual-reference`, `nexus-operator`, `client-android`, `client-ios`, `model-registry`, `parity-soak`, `matrix-operator-script`, `routing-eval`, `deploy-teledaimon`, `alerts-hosted-runtime`, `dmk-embedding-health`, `matrix-tribu-human`, `home-browser-desktop`, `bitacora-desk`, `cluster-codex-renewal`, `desktop-x11`, `integrators-activity`.
+
+Counts: keep 185, doubt 60, drop 33, transition 18, next-stage 1, out-of-scope 10; v1 109 rows, 78 with scenarios, 31 with none yet.
+
+## A. DaimonGateway core
+
+### 1. Telegram ingress and egress
+
+| id | scenario (Given / When / Then) | owner | class | basis | gate | scenarios | open |
+|---|---|---|---|---|---|---|---|
+| tg-poll-ingress | Given a human writes in a topic, when TeleDaimon polls, then the Gateway admits the update durably before the cursor advances | Integradora | keep | P | core | `tests/core_journeys/j_flip.py::M4 Telegram: a core failure after admission keeps the update`<br>`tests/core_journeys/j_flip.py::M4 a flag that cannot record is never a received stop` | — |
+| tg-topic-conversation | Given a forum topic, when its first message arrives, then it maps to one conversation/session with its own title and facts | Integradora | keep | P | core | `crates/daimon-entry/src/ingress.rs::another_thread_is_refused`<br>`crates/daimon-engine-flag/tests/scoped.rs::a_host_of_one_conversation_never_takes_another_conversations_items`<br>`crates/daimon-engine-flag/tests/handover.rs::assign_names_the_owner_of_a_new_conversation_only` | Only thread scoping and owner assignment are tested; no test creates a conversation with its own title and facts from a new forum topic first message. |
+| tg-reaction-received-accepted | Given an original, when the Gateway receives it then the harness accepts it, then the bot sets reaction stage 1 then stage 2 | Integradora | keep | P | core | `tests/core_journeys/j01_originals.py::J1 every original kept, answered once, complete reply visible`<br>`tests/core_journeys/j17_rate_limit.py::J17 a 429 stops every writer` | Only that some acceptance reaction is set (test entry) is asserted; no received-then-accepted two-stage check, and the production daimon-entry sets no reactions. |
+| tg-drafts-streaming | Given a running turn, when partial text exists, then it is streamed with sendMessageDraft and replaced by the final answer | Integradora | keep | P | core | `tests/core_journeys/j17_rate_limit.py::J17 a private chat gets no draft, and its answer once`<br>`tests/core_journeys/j17_rate_limit.py::J17 a draft refused for good is tried once`<br>`crates/daimon-core/tests/words_first.rs::a_stopped_turn_shows_no_draft` | Drafts are exercised only on the test entry; no assertion that the draft is replaced by the final answer, and the production daimon-entry sends no drafts. |
+| tg-final-answer | Given a turn completes, when its final text is ready, then one answer is published in the topic (split into parts if long) | Integradora | keep | P | core | `tests/core_journeys/j01_originals.py::J1 every original kept, answered once, complete reply visible`<br>`crates/daimon-core/tests/long_answers.rs::a_long_answer_is_written_as_ordered_parts_within_the_limit`<br>`crates/daimon-core/tests/words_first.rs::a_long_message_is_told_once_in_its_pieces` | — |
+| tg-media-ingress | Given a photo, document, video or media group, when sent, then it becomes an original attachment collected into the topic workspace | Integradora | keep | P | core | `tests/core_journeys/j_files_in.py::N9 the members of an album arrive`<br>`tests/core_journeys/j_files_in.py::N6 a long clip and other sound go as they are`<br>`tests/core_routes/kit_checks.py::K44 images reach Muse and its workspace` | Photos, albums and sound are covered; videos and non-image documents are told unread (N5 "only pictures") rather than kept as attachments. |
+| tg-forward-context | Given a forwarded message, when admitted, then its origin is kept with the original | Integradora | keep | P | core | — | No new-core test admits a forwarded message or checks that its origin is kept. |
+| tg-voice-ingress | Given a voice note, when received, then ASR produces an attributed transcript input without blocking dispatch | Voice | keep | P | core | `tests/core_journeys/j_files_in.py::N2 a voice message is written down once, in its place`<br>`tests/core_journeys/j_files_in.py::N4 a Stop does not wait for a clip`<br>`crates/daimon-entry/src/ingress.rs::what_was_said_is_the_message_and_is_shown` | — |
+| tg-file-egress | Given a turn produced files, when it completes, then they are sent as document/photo/audio/video to the topic audience | Integradora | keep | P | core | `tests/core_journeys/j_files.py::F1 a file and a picture arrive once, as the turn made them`<br>`tests/core_journeys/j_files.py::F2 a picture refused as a photo goes as a document`<br>`tests/core_routes/kit_checks.py::K84 a file an answer names arrives in the topic` | Only photo and document sends are covered; audio and video egress (sendAudio/sendVideo) are not tested. |
+| tg-stickers | Given the daimon chooses a sticker, when it replies, then a sticker is sent | Integradora | doubt | P | core | — | — |
+| tg-typing-action | Given a turn runs, when time passes, then the bot shows typing | Integradora | keep | P | core | — | No new-core test checks a typing chat action (sendChatAction) during a turn. |
+| tg-rename-icon | Given a session title or icon changes, when the owner or daimon renames, then editForumTopic updates the topic | Integradora | keep | P | core | — | No new-core test renames a session or icon via editForumTopic. |
+| tg-bot-traffic-cooldown | Given many sends, when the bot nears Telegram limits, then traffic is coalesced with a bot-wide cooldown | Integradora | keep | P | core | `tests/core_journeys/j17_rate_limit.py::J17 a 429 stops every writer; the final reply goes first when it lifts`<br>`crates/daimon-core/tests/classes.rs::f15_replies_before_projections`<br>`tests/core_journeys/j_files.py::F4 a rate limit holds a file` | — |
+| tg-owner-recovery | Given an original whose owner is uncertain after restart, when recovery runs, then the original is re-bound once, never replayed | Integradora | keep | P | core | `tests/core_journeys/j16_first_delivery.py::J16 first delivery with a lost acknowledgement (restart)`<br>`tests/adapter_conformance/src/cases.rs::restart_recovers_late_outcome`<br>`tests/core_journeys/j02_faults.py::J2 gateway_restart` | — |
+| tg-callback-buttons | Given a native question or approval, when the human taps an inline button, then the answer goes to the live responder | Integradora | doubt | P | core | — | — |
+| tg-set-commands | Given startup, when the bot registers, then the command menu is set | Integradora | keep | P | core | — | No new-core test registers the bot command menu (setMyCommands). |
+
+### 2. Telegram commands
+
+| id | scenario (Given / When / Then) | owner | class | basis | gate | scenarios | open |
+|---|---|---|---|---|---|---|---|
+| cmd-stop-topic | Given a running turn, when the human sends /stop or a stop phrase (pará, stop, basta, frená), then only that topic's turn is interrupted | Integradora | keep | P | core | `tests/core_journeys/j05_j07_goals_stop.py::J7 stop one conversation; pause survives restart`<br>`crates/daimon-entry/src/ingress.rs::stops_from_a_command_or_a_typed_stop_order_are_controls`<br>`tests/adapter_conformance/src/cases.rs::interrupt_affects_one_turn` | Of the stop phrases only "pará" is exercised, via the old engine's x_control recognition; stop/basta/frená are not tested. |
+| cmd-resume | Given a stopped topic, when the human resumes, then it serves again with retained originals | Integradora | keep | P | core | `tests/core_journeys/j05_j07_goals_stop.py::J7 stop one conversation; pause survives restart`<br>`crates/daimon-core/tests/invariants.rs::a_resume_before_the_stop_is_confirmed_is_refused`<br>`crates/daimon-entry/src/ledger.rs::an_early_resume_is_told_to_the_human` | — |
+| cmd-goal | Given a topic, when the human types /goal <objective>, then the harness native goal (or Gateway loop) is set, paused or cleared | Integradora | keep | P | core | `tests/core_journeys/j05_j07_goals_stop.py::J5 goals inside and outside a turn`<br>`tests/core_routes/journeys.py::J5 codex: the native goal runner is held by the core`<br>`crates/daimon-core/tests/loop_brake.rs::resuming_the_goal_lifts_the_pause` | /goal works only on the test entry (production daimon-entry answers it "not available"); no /goal pause or clear command is tested. |
+| cmd-status | Given a topic, when /status, then mode, model, pool slot, usage and running state are shown | Integradora | keep | P | core | — | No test shows mode/model/pool/usage on /status; the production entry answers /status as not available. |
+| cmd-model-effort | Given a topic, when /model or /effort, then the selection applies to next turns of that harness only | Integradora | keep | P | core | `tests/core_routes/kit_checks.py::K27 Antigravity runs the chosen model and effort`<br>`tests/core_routes/kit_checks.py::K69 a model family is the registry's model at each turn` | Model/effort are set only as adapter options; no /model or /effort command applying to next turns of one harness is tested. |
+| cmd-new-topic | Given a request, when /new_topic or a creation is asked, then one topic with its own session and workspace is created | Integradora | keep | P | core | — | No new-core test creates a topic with its own session and workspace via /new_topic or a request. |
+| cmd-new-clear | Given a topic, when /new or /clear, then a fresh native session starts in the same topic | Integradora | keep | P | core | — | No new-core test starts a fresh native session in the same topic via /new or /clear. |
+| cmd-fork | Given a quoted message, when /fork, then a new topic with a forked native session is created | Integradora | doubt | P | core | — | — |
+| cmd-cd-pwd | Given a topic, when /cd or /pwd, then the working directory is changed or shown | Integradora | doubt | P | core | — | — |
+| cmd-codex-passthrough | Given a Codex topic, when /approval /sandbox /add_dir /diff /review /init /compact /fast /plan /think /search /memory /agents /prompts /environments /login /logout /doctor, then Codex CLI settings change | Integradora | doubt | P | core | — | — |
+| cmd-tui-cosmetic | Given a topic, when /theme /vim /ide /statusline /bug /copy /notifications /mentions, then nothing useful happens on Telegram | Integradora | drop | P | core | — | — |
+| cmd-history-sessions | Given a topic, when /history /sessions /use /topic /prompt /role, then past sessions are listed or rebound | Integradora | doubt | P | core | — | — |
+| cmd-retry-pending | Given a failed or held turn, when /retry, /retry_turn or /pending, then it is retried or the queue shown | Integradora | doubt | P | core | — | — |
+| cmd-questions | Given open native questions, when /questions, then they are listed | Integradora | drop | P | core | — | — |
+| cmd-merge | Given two conversations, when /merge, then a context packet is exchanged | Integradora | drop | P | core | — | — |
+| cmd-nexus | Given a Nexus table, when /nexus, then a Mini App launch is offered | Integradora | drop | P | core | — | — |
+| cmd-limits-lane-restart | Given the owner, when /limits /lane_check /restart_bot /login, then quota, heartbeat lane or bot process is inspected/restarted | SysOps | doubt | P | core | — | — |
+
+### 3. Conversations and originals
+
+| id | scenario (Given / When / Then) | owner | class | basis | gate | scenarios | open |
+|---|---|---|---|---|---|---|---|
+| orig-capture | Given a text or voice original from Telegram or web, when received, then it is stored with author, surface and order before any work | Integradora | keep | P | core | `tests/core_journeys/j01_originals.py::J1 every original kept, answered once, complete reply visible`<br>`tests/core_journeys/j_files_in.py::N2 a voice message is written down once, in its place`<br>`tests/core_routes/journeys.py::j11(r)` | — |
+| orig-three-stage-delivery | Given an original, when submitted, accepted and answered, then each stage has a durable receipt and uncertain transport is never replayed | Integradora | keep | P | core | `tests/adapter_conformance/src/cases.rs::two_phase_submit`<br>`crates/daimon-core/tests/invariants.rs::exposure_recorded_before_commit`<br>`tests/core_journeys/j02_faults.py::J2 lost_outcome` | — |
+| orig-late-packets | Given originals that arrived too late for the live turn, when the turn ends, then they are delivered once as a late packet | Integradora | keep | P | core | `tests/core_journeys/j04_answers.py::J4 F14(b) late packet of web-only originals`<br>`crates/daimon-core/tests/classes.rs::f14_answer_from_the_originals` | Each late original is asserted answered once, but delivery as a single late packet is not asserted. |
+| orig-steer | Given a running turn, when the human sends more text or media, then it steers the live turn instead of queueing | Integradora | keep | P | core | `tests/core_journeys/j03_steer.py::J3 every input kind reaches the running turn`<br>`tests/adapter_conformance/src/cases.rs::steer_offered_for_every_input_kind`<br>`crates/daimon-core/tests/classes.rs::f13_one_steer_rule` | — |
+| orig-client-surface | Given an original, when the prompt is built, then one line says Telegram, web, Holodeck or voice and device class | Integradora | keep | P | core | `crates/daimon-core/tests/turn_deadline.rs::an_input_names_the_surface_where_a_person_wrote_it` | Only Telegram vs web surface on the input is asserted; no Holodeck/voice surface or device class line in the prompt is tested. |
+| general-original-surface | Given an original arrives for the Integradora from any surface, when it reaches the general's console, then its "From:" client-surface line is present | Integradora | keep | P | core | `crates/daimon-core/tests/turn_deadline.rs::an_input_names_the_surface_where_a_person_wrote_it` | No test checks the From: client-surface line at the general (Integradora) console. |
+| orig-visual | Given images, when attached, then ordered immutable images (optionally cropped) are retained for the turn | Integradora | keep | P | core | `tests/core_routes/kit_checks.py::K65 Claude is shown the pictures of a message`<br>`tests/core_routes/kit_checks.py::K66 Codex is shown the pictures of a message`<br>`tests/core_routes/kit_checks.py::K30 images reach Antigravity` | Ordered images are shown to harnesses, but optional cropping is not tested. |
+| orig-paired-human | Given a body, when originals arrive, then exactly one paired human authors them | Integradora | keep | P | core | `tests/core_journeys/j_files_in.py::N10 only the paired human\'s files are read`<br>`crates/daimon-entry/src/door.rs::only_this_user_reaches_the_door`<br>`crates/daimon-entry/src/door.rs::nothing_a_caller_says_makes_it_human_or_anothers` | — |
+| orig-integrator-stream | Given anything reaches a topic, when ingested, then one per-human stream row is written for the integrating conversation | Integradora | keep | P | core | — | No new-core test writes a per-human stream row for the integrating conversation. |
+| orig-human-tasks | Given a native turn asks the human to do something, when recorded, then a durable human task is tracked until answered/cancelled | Integradora | doubt | P | core | — | — |
+| orig-questions | Given a native question, when asked, then it is posted and the answer routed back without a new turn | Integradora | drop | P | core | — | — |
+| orig-repetition-guard | Given a topic that keeps sending the same reply, when detected, then loops stop, human is told once and an alert raised | Integradora | drop | N | core | — | — |
+| orig-lean-resume | Given a session past the context threshold, when the next turn starts, then a fresh native session gets continuity text | Integradora | keep | N | core | `tests/core_routes/kit_checks.py::K43 a Muse session past the threshold goes on in a new one`<br>`adapters/acp-contract/tests/unit/muse.rs::the_seed_holds_the_checkpoint_the_goal_and_six_exchanges`<br>`adapters/acp-contract/tests/unit/muse.rs::a_lean_resume_is_remembered_under_the_id_the_core_knows` | Lean resume is tested only on the Muse route, not on other harnesses. |
+| orig-native-recovery | Given a turn cut by a crash, when the Gateway restarts, then native output is collected once and no input is replayed | Integradora | keep | P | core | `tests/core_journeys/j02_faults.py::J2 gateway_restart`<br>`tests/adapter_conformance/src/cases.rs::restart_recovers_late_outcome`<br>`crates/daimon-core/tests/turn_recovery.rs::the_conversation_goes_on_after_its_worker_died_in_a_turn` | — |
+| orig-rollout-continuation | Given a portable turn cut by a Gateway replacement, when the new release starts, then one continuation is dispatched | #Refactor | keep | P | core | `tests/adapter_conformance/src/cases.rs::restart_keeps_a_healthy_turn` | Only a turn kept across a core restart is tested; no test dispatches exactly one continuation for a portable turn cut by a release replacement. |
+| orig-handoff-ack | Given a handoff topic, when work arrives, then the first turn does the work (legacy preliminary ack resumes once) | Integradora | doubt | P | core | — | — |
+
+### 4. Routing and foreground
+
+| id | scenario (Given / When / Then) | owner | class | basis | gate | scenarios | open |
+|---|---|---|---|---|---|---|---|
+| route-integrator-general | Given the general conversation, when it decides, then it routes human originals to topics as an owner-local integrator | Integradora | keep | P | core | — | No new-core test has the general conversation route human originals to topics as an integrator. |
+| route-general-delivery-claude | Given a Claude-served general, when integrator duties arrive (returns, heartbeat), then they enter as attributed next-turn inputs | Integradora | keep | P | core | `tests/core_routes/journeys.py::j6(r)`<br>`tests/core_journeys/j06_attention.py::J6 heartbeat offered on schedule, settled once, never piled` | Returns and heartbeats are asserted as module-authored inputs to a topic; no test targets a Claude-served general conversation. |
+| route-direct-topic | Given a topic with interaction_direct, when the human writes, then the topic worker answers directly | Integradora | keep | P | core | `tests/core_journeys/j01_originals.py::J1 every original kept, answered once, complete reply visible`<br>`tests/core_routes/journeys.py::j11(r)` | — |
+| route-explicit-selection | Given the human picks a destination, when routing, then immutable routing instructions are reused | Integradora | keep | P | core | — | No new-core test reuses immutable routing instructions for a human-picked destination. |
+| route-semantic | Given an untargeted original, when routing, then a semantic model proposes the topic | Integradora | doubt | P | core | — | — |
+| route-static-targets | Given config interaction.targets / matrix_targets, when started, then destinations are listed | Integradora | drop | P | core | — | — |
+| route-new-topic-harness | Given a topic seen for the first time, when it starts, then the owner default harness (claude) serves it | #Refactor | keep | P | core | — | No test serves a first-seen topic with the owner default harness (claude); the new core requires an explicit harness (f9_no_default_harness). |
+| route-attention-bound | Given many worker turns, when the integrator is busy, then top-level turns are bounded (max_active_workers=20) | Integradora | keep | P | core | — | No new-core test bounds concurrent top-level worker turns (max_active_workers). |
+| route-foreground-resident | Given a portable harness, when a turn runs, then the worker runs as a supervised resident (systemd-run) over JSONL | #Refactor | keep | P | core | `tests/core_routes/claude_checks.py::8 a killed supervisor leaves nothing`<br>`tests/core_routes/kit_checks.py::K22 nothing a dead worker or core left works beside the next worker`<br>`tests/core_journeys/j_leases.py::L what a worker left is ended` | Supervised worker lifetime over JSONL is covered, but running it as a systemd-run resident is not tested. |
+| route-topic-workspace | Given a topic, when it runs, then it works in its own permanent folder; migration moves idle topics | #Refactor | keep | P | core | `tests/core_routes/journeys.py::j8(r, t)`<br>`tests/adapter_conformance/src/cases.rs::relocate_settles_only_when_confirmed`<br>`crates/daimon-core/tests/classes.rs::f8_relocation_needs_confirmation` | — |
+| route-private-projection | Given the Reports purpose, when invoked, then a fixed owner command (bitacora refresh) runs with exact revisions | Reports | doubt | P | core | — | — |
+| route-topic-publications-secondary | Given an answer, when published, then a secondary projection exists for other surfaces without admitting input | Integradora | keep | P | core | `tests/core_routes/journeys.py::j11(r)`<br>`crates/daimon-core/tests/classes.rs::f15_replies_before_projections`<br>`tests/core_routes/journeys.py::j13(r)` | No test asserts explicitly that a secondary projection is never admitted as input. |
+
+### 5. Harness workers per kind
+
+| id | scenario (Given / When / Then) | owner | class | basis | gate | scenarios | open |
+|---|---|---|---|---|---|---|---|
+| h-codex | Given a Codex-served topic, when a turn runs, then codex app-server executes it in the native thread | #Refactor | keep | N | core | `tests/core_routes/journeys.py::J3 codex: of two identical corrections`<br>`tests/core_routes/kit_checks.py::K6 one of two identical corrections reached Codex`<br>`tests/core_routes/kit_checks.py::K66 Codex is shown the pictures of a message` | — |
+| h-codex-goals | Given a Codex topic, when /goal, then the native Codex goal loop runs | #Refactor | keep | N | core | `tests/core_routes/journeys.py::J5 codex: the native goal runner is held by the core`<br>`tests/core_routes/kit_checks.py::K3 an unconfirmed Codex goal pause is not synced and grants nothing` | — |
+| h-codex-session-profiles | Given config codex.session_profiles, when a topic starts, then its profile applies | #Refactor | drop | N | core | — | — |
+| h-claude-sdk | Given a Claude topic, when a turn runs, then adapters/claude/gateway-worker.mjs (Agent SDK) runs it as a resident | #Refactor | keep | N | core | `tests/core_routes/claude_checks.py::3 the final answer after an intermediate text, once`<br>`tests/core_routes/claude_checks.py::3 the answer in the result only, once`<br>`tests/core_routes/kit_checks.py::K72 Claude runs the owner's MCP servers and no other` | — |
+| h-claude-console | Given a console-mode Claude topic, when a turn runs, then the resident Claude console runs it with hooks and statusline | #Refactor | transition | N | core | — | — |
+| h-claude-code-mode | Given code-mode, when a Claude turn uses tools, then code-mode MCP worker runs them | #Refactor | drop | N | core | — | — |
+| h-claude-seat-proxy | Given a Claude session, when it calls the provider, then the seat proxy enforces the selected slot even with stripped env | #Refactor | keep | P | core | `tests/core_routes/journeys.py::j15(r)`<br>`tests/adapter_conformance/src/cases.rs::stripped_environment_and_version_change`<br>`tests/core_routes/pool_checks.py::no other way to pay reaches Claude` | — |
+| h-claude-pool-rotation | Given several Claude subscriptions, when a slot nears its window, then the broker selects another slot and can move the transcript so the same session resumes | SysOps | keep | P | core | `tests/core_routes/pool_checks.py::a turn refused before work runs once on another seat`<br>`tests/core_routes/pool_checks.py::a session keeps its seat, also across a restart`<br>`tests/core_routes/pool_checks.py::a goal goes on on another seat` | — |
+| h-antigravity | Given an Antigravity topic, when a turn runs, then the Antigravity worker (with provider gate) runs it | #Refactor | keep | N | core | `tests/core_routes/kit_checks.py::K26 Antigravity has its identity at system rank`<br>`tests/core_routes/kit_checks.py::K28 Antigravity\'s own turns are published once`<br>`tests/core_routes/journeys.py::J19 acp-antigravity: background work survives an incoming turn` | — |
+| h-antigravity-matrix | Given an Antigravity body over Matrix, when routed, then antigravity_matrix_foreground serves | #Refactor | drop | N | core | — | — |
+| h-muse | Given a Muse topic, when a turn runs, then the Muse worker answers | #Refactor | keep | N | core | `tests/core_routes/kit_checks.py::K40 Muse has its identity at system rank`<br>`tests/core_routes/kit_checks.py::K45 Muse\'s own turns are published once`<br>`tests/core_routes/kit_checks.py::K44 images reach Muse and its workspace` | — |
+| h-qwen | Given a Qwen topic, when a turn runs, then the ACP Qwen worker answers | #Refactor | drop | N | core | — | — |
+| h-minimax | Given a MiniMax topic, when a turn runs, then the ACP MiniMax worker answers | #Refactor | drop | N | core | — | — |
+| h-goose | Given a Goose topic, when a turn runs, then the ACP Goose worker answers; today the slot serves the deploy canary echo worker | SysOps | next-stage | N | core | — | — |
+| h-acp-generic | Given any ACP agent, when configured, then gateway-worker.mjs bridges ACP frames, images, skills and memory | #Refactor | keep | P | core | `tests/core_routes/kit_checks.py::K30 images reach Antigravity`<br>`tests/core_routes/kit_checks.py::K31 the owner\'s MCP servers reach Antigravity`<br>`tests/core_routes/journeys.py::audiences kept apart` | Frames and images are covered on ACP routes, but shared skills and memory bridging for a generic ACP agent are not tested. |
+| h-standing-identity | Given a topic, when a turn starts, then the owner standing identity file is injected independent of history | #Refactor | keep | P | core | `tests/core_routes/journeys.py::j10(r)`<br>`tests/core_routes/kit_checks.py::K54 a harness gets its owner\'s standing identity`<br>`tests/core_routes/kit_checks.py::K54 a resumed Codex thread is told its new standing identity once` | — |
+| h-continuity-seed | Given a topic moved to Claude from another harness, when its first Claude turn runs, then one continuity seed is given once | #Refactor | keep | P | core | `tests/core_routes/journeys.py::j8(r, t)`<br>`crates/daimon-core/tests/invariants.rs::harness_change_keeps_continuity` | The seed is asserted present after a harness change, but "given once" across later turns is not asserted. |
+| h-model-activation-lineage | Given temporary Claude model / Codex project lineage, when used, then recorded | #Refactor | drop | P | core | — | — |
+| h-claude-native-renewal | Given a Claude session to renew, when renewed, then predecessor turn and original are linked | #Refactor | doubt | P | core | — | — |
+| h-native-account | Given a turn with a financial capability, when needed, then one host child owns it; model cannot choose account | #Refactor | doubt | P | core | — | — |
+| h-home-publisher | Given a Codex thread, when it publishes, then a scoped Home publisher MCP tool is registered per topic | Homes | keep | P | core | `tests/core_routes/kit_checks.py::K13 a topic gets its own Home grant only`<br>`adapters/kit/tests/unit/servers.rs::memory_and_home_custody_check_the_binding` | — |
+| h-harness-admission | Given a turn, when dispatched, then the harness is resolved from the session binding, never a default | #Refactor | keep | P | core | `crates/daimon-core/tests/classes.rs::f9_no_default_harness`<br>`crates/daimon-core/tests/invariants.rs::identity_and_harness_are_checked_at_open`<br>`tests/adapter_conformance/src/cases.rs::stale_capability_after_select_harness` | — |
+| h-loop-guard-alerts | Given a Claude loop, when detected in the adapter, then an alert is raised | Alerts | transition | N | core | — | — |
+
+### 6. Session requests, consultations, arbiter, topic creation
+
+| id | scenario (Given / When / Then) | owner | class | basis | gate | scenarios | open |
+|---|---|---|---|---|---|---|---|
+| c-session-request | Given a topic needs another, when it calls session_request, then the target gets an attributed instruction and the result returns as context | Integradora | keep | P | core | `crates/daimon-entry/src/ingress.rs::a_session_request_is_attributed_to_the_asking_conversation`<br>`crates/daimon-entry/src/ledger.rs::an_answer_reaches_only_the_conversation_that_asked`<br>`tests/core_journeys/j_rewrite_entry.py::def exchange(x):` | — |
+| c-withdrawals | Given a request, when withdrawn or the caller stops, then the return is suppressed | Integradora | keep | P | core | `tests/core_journeys/j_reverse_door.py::R4 a Stop while the answer is pending: kept, never read`<br>`crates/daimon-engine-flag/tests/crosscheck.rs::a_withdrawal_before_the_first_admission_suppresses_the_effect`<br>`tests/core_journeys/j_flip_old.py::Alpha moves, then stops on the new core; Beta answers: suppressed` | — |
+| c-holds | Given a retained handoff, when conditions are typed, then it is decided atomically without a model | Integradora | keep | P | core | — | No new-core test of a retained handoff decided atomically on typed conditions without a model (session_hold has no counterpart in the new suites). |
+| c-arbiter | Given a consult-only arbiter topic (SabioGPT/SabioClaude), when consulted, then it answers once with quota accounting | Integradora | keep | P | core | `tests/core_journeys/j04_answers.py::J4 arbiter limited to one answer`<br>`crates/daimon-core/tests/chain_authority.rs::an_arbiter_request_limits_every_call_of_the_session`<br>`tests/core_journeys/j16_first_delivery.py::the arbiter returns before the consulting turn ends (return steered)` | Answer-once and scope limits are tested; arbiter quota accounting is not. |
+| c-consult-directions | Given two topics, when they consult both ways, then each gets exactly one return | Integradora | keep | P | core | `tests/core_routes/journeys.py::J4 {claude} -> codex`<br>`tests/core_routes/journeys.py::J4 codex -> {claude}`<br>`tests/adapter_conformance/src/cases.rs::consultation_one_owner_one_answer` | Each direction is a separate case; no single test has two topics consulting each other both ways. |
+| c-creation-enrollment | Given a justified need, when the integrator creates a topic, then it is enrolled with its session | Integradora | keep | P | core | — | No new-core test of the integrator creating a topic and enrolling it with its session. |
+| c-goal-delegation | Given an owner grant, when a session changes another's goal, then grant scope and revision are checked | Integradora | keep | R | core | — | No new-core test of owner grants letting one session change another's goal with scope/revision checks. |
+| c-conversation-requests | Given owner controls on native questions/approvals, when used, then exact decision receipts are kept | Integradora | doubt | P | core | — | — |
+| c-agreements | Given a project work record, when work is handed, then open agreements are shown and record_add writes one | Integradora | keep | P | core | — | No new-core test of project work records, open agreements or record_add. |
+| c-team-board | Given sessions of one human, when they claim tasks, then a team board records it | Integradora | drop | P | core | — | — |
+| c-coordination-graph | Given retained coordination receipts, when read, then a graph projection is returned | Integradora | doubt | P | core | — | — |
+| c-dialogue | Given conversational decisions, when the controller dispatches, then the retained original is selected | Integradora | doubt | P | core | — | — |
+
+### 7. Goals, Stop, quota, pool
+
+| id | scenario (Given / When / Then) | owner | class | basis | gate | scenarios | open |
+|---|---|---|---|---|---|---|---|
+| g-claude-native-goal | Given a Claude topic, when /goal or session_goal, then Claude's native /goal is used | Integradora | keep | P | core | `tests/adapter_conformance/src/cases.rs::goal_continues_while_progressing`<br>`tests/core_routes/journeys.py::a paused goal goes on when its background work ends`<br>`tests/core_routes/pool_checks.py::a goal goes on on another seat` | Goals are synced through the Claude adapter's native-goal capability, but no test asserts that the human /goal command reaches Claude's native /goal. |
+| g-gateway-goal-loop | Given a portable harness without native goals, when a goal is set, then Gateway admits one continuation per completed turn until done | Integradora | keep | P | core | `tests/core_journeys/j05_j07_goals_stop.py::J5 goals inside and outside a turn`<br>`tests/adapter_conformance/src/cases.rs::goal_continues_while_progressing`<br>`crates/daimon-core/tests/loop_brake.rs::a_chain_that_feeds_itself_is_paused_on_a_harness_without_goals` | — |
+| g-session-self-goal | Given a session, when it calls session_goal, then it sets/pauses/completes its own or (scoped) another topic's goal | Integradora | keep | P | core | `tests/core_journeys/j05_j07_goals_stop.py::J5 goals inside and outside a turn`<br>`tests/adapter_conformance/src/cases.rs::name: "controller_outside_turn"`<br>`crates/daimon-core/tests/classes.rs::f6_controller_outside_turns` | Covers a session's own goal only; setting another topic's goal (scoped) is not tested. |
+| g-integrator-goal-controls | Given the integrator, when it interprets a goal request, then control intents with receipts are retained | Integradora | keep | P | core | `tests/core_journeys/j_flip.py::M4 journal controls: same implementation as direct`<br>`tests/core_journeys/j_flip.py::M4 a /goal applied from the journal is not applied again` | Journaled controls are applied once with receipts, but there is no test of the integrator turning a goal request into control intents. |
+| g-goal-recovery | Given native goal failures, when observed, then evidence is recorded and alerts sent after 600 s | Alerts | doubt | P | core | — | — |
+| g-goal-retries | Given a failed goal control, when scheduled, then it is retried | Integradora | drop | P | core | — | — |
+| s-stop-global | Given the human orders a global Stop, when issued, then every conversation stops for a window | Integradora | keep | R | core | — | Only per-conversation Stop is tested (f4_stop_is_per_conversation asserts that); there is no global Stop of every conversation for a window. |
+| s-stop-epochs | Given a stop, when admitting originals, then a global epoch is captured per input | Integradora | drop | P | core | — | — |
+| q-quota-notice | Given a provider refuses for quota, when the turn fails, then the topic shows a plain quota notice and waits | Integradora | keep | P | core | `tests/core_journeys/j02_faults.py::J2 quota_refusal`<br>`crates/daimon-core/tests/forward_port.rs::the_notice_of_a_refusal_names_the_reset_for_a_person`<br>`tests/core_routes/pool_checks.py::the person hears once and the message waits` | — |
+| q-quota-resume | Given topics listed in *_quota_resume_topics, when quota returns, then they resume | Integradora | keep | P | core | `crates/daimon-core/tests/forward_port.rs::a_refusal_with_a_reset_time_waits_for_it`<br>`tests/core_routes/pool_checks.py::no seat left: the earliest reset, then it runs`<br>`tests/core_routes/journeys.py::def j12(` | Resume after the reset is tested; the *_quota_resume_topics configured list has no counterpart. |
+| q-general-quota-codex | Given a Codex general refused at usage limit, when refused, then it waits for Codex | Integradora | drop | P | core | — | — |
+| q-provider-fallback | Given quota, when exhausted, then the topic moves to another provider | Integradora | drop | P | core | — | — |
+
+### 8. Heartbeat, lanes, alerts, supervision
+
+| id | scenario (Given / When / Then) | owner | class | basis | gate | scenarios | open |
+|---|---|---|---|---|---|---|---|
+| hb-producer | Given the heartbeat window, when it fires, then a model-free producer collects attention items into the native-return journal | Integradora | keep | P | core | `tests/core_journeys/j06_attention.py::J6 heartbeat offered on schedule, settled once, never piled`<br>`tests/core_journeys/j06_attention.py::J6 F1: a stop holds heartbeats without piling them`<br>`tests/core_routes/journeys.py::def j6(` | Heartbeats are produced on schedule and settled once; collecting attention items from real sources is not tested. |
+| hb-lane-messaging | Given Matrix inbox/mailbox items, when the messaging lane is active, then they reach the integrator | Integradora | keep | P | core | `tests/core_journeys/j06_attention.py::J6 alert, inbox and mailbox each settled once` | Inbox/mailbox items are injected through the test entry's attention API; no Matrix messaging lane feeding the integrator is tested. |
+| hb-lane-reports | Given selected owner reports, when the reports lane runs, then report sources join the producer | Reports | keep | P | core | — | No new-core test of a reports lane or owner report sources joining the producer. |
+| hb-lane-workflow-returns | Given workflow returns, when the lane runs, then they are delivered | Integradora | drop | P | core | — | — |
+| hb-lane-session-progress | Given session progress, when the lane runs, then progress items are surfaced | Integradora | doubt | P | core | — | — |
+| hb-lanes-unimplemented | Given lanes sensory/issues/tasks/bitacora, when activated, then they report unsupported | Integradora | drop | P | core | — | — |
+| hb-readiness-resources | Given a heartbeat, when it checks readiness and resources, then conserved allocation is kept | Integradora | doubt | P | core | — | — |
+| hb-sysops-window | Given ITACA, when sysops and window renewal run, then host checks feed attention | SysOps | doubt | P | core | — | — |
+| al-silence-circuit | Given a topic failing repeatedly, when the streak passes threshold, then its circuit opens and automatic rounds are withheld | Alerts | keep | P | core | `crates/daimon-core/tests/turn_recovery.rs::a_session_that_does_not_open_is_tried_again_and_told_once` | Only open-failure backoff is tested; there is no failure-streak circuit that holds back automatic rounds. |
+| al-turn-failure-guard | Given consecutive failed turns, when an episode opens, then one Alerts incident and one notice to the human | Alerts | keep | P | core | `crates/daimon-core/tests/turn_recovery.rs::a_worker_that_ends_before_it_opens_counts_as_a_failure`<br>`crates/daimon-core/tests/turn_recovery.rs::a_session_that_does_not_open_is_tried_again_and_told_once` | One notice per failure episode is tested; no Alerts incident is opened. |
+| al-topic-failure-to-general | Given a topic whose console cannot start, when it fails, then the general conversation is told once per episode and on resolution | Integradora | keep | P | core | `crates/daimon-core/tests/turn_recovery.rs::an_adapter_that_does_not_start_is_told`<br>`crates/daimon-core/tests/turn_recovery.rs::a_session_that_does_not_open_is_tried_again_and_told_once` | The failure is told once in the topic itself; the general conversation is not told, and nothing is said on resolution. |
+| al-identity-alerts | Given an invalid standing identity file, when a turn reads it, then Alerts and the general are told, and again when valid | Alerts | keep | P | core | `crates/daimon-entry/src/identity.rs::an_invalid_revision_serves_the_last_valid_one_and_is_told_once`<br>`tests/core_routes/kit_checks.py::K54 an invalid standing identity holds nothing and is told once` | Told once when invalid and once when valid again; no Alerts incident and no notice to the general conversation. |
+| al-alerts-repair | Given a Matrix alerts repair task, when invoked, then the owner repair command runs with exact revisions | Alerts | doubt | P | core | — | — |
+| al-scoped-maintenance | Given owner maintenance, when paused/restored, then a finite attributed journal guards it | SysOps | keep | P | core | — | No new-core test of owner maintenance pause/restore with a finite attributed journal. |
+| al-supervision-projection | Given supervision, when written, then a JSON projection is exported for dashboards | SysOps | doubt | P | core | — | — |
+
+### 9. Workflows, Nexus, observer, summaries, live context
+
+| id | scenario (Given / When / Then) | owner | class | basis | gate | scenarios | open |
+|---|---|---|---|---|---|---|---|
+| wf-workflows | Given the integrator fans work to topics, when returns arrive, then a workflow tracks progression | Integradora | drop | P | core | — | — |
+| wf-native-returns | Given routed/foreground/context returns, when collected, then they return as attributed native context | Integradora | keep | P | core | `tests/core_journeys/j04_answers.py::J4 consultation return after the initial turn closed`<br>`tests/core_journeys/j06_attention.py::J6 terminal recovery: a return in flight survives a restart`<br>`crates/daimon-core/tests/invariants.rs::return_carries_corrections_but_no_private_message` | Consultation and attention returns are covered; routed/foreground/context workflow returns as such are not. |
+| nx-nexus-route | Given a Nexus table, when launched, then a Mini App request runs in the topic worker | Integradora | drop | P | core | — | — |
+| nx-input-perspective | Given an original, when queued and dispatched later, then its captured speaker/topic is rechecked | Integradora | keep | P | core | — | No new-core test that a queued original's captured speaker/topic is checked again when it is dispatched later. |
+| ob-observer | Given a source-scoped observation, when run, then a bounded semantic snapshot is committed | Integradora | doubt | P | core | — | — |
+| ob-cards-activity | Given activity, when it changes, then observer cards / activity summaries are updated | Integradora | doubt | P | core | — | — |
+| ob-live-context | Given a voice dialogue, when spoken, then a bounded language projection is kept and can return context | Voice | keep | P | core | — | No new-core test of voice-dialogue live context or a bounded language projection. |
+| ob-presentation | Given text/audio presentation, when requested, then canonical read-only sources are served | Integradora | doubt | P | core | — | — |
+| ob-ascii | Given a receiver selects it, when rendering, then per-being ASCII vocabulary is used | Integradora | doubt | P | core | — | — |
+| ob-tribu-socket | Given the old Tribu attention socket, when a client connects, then admission per message | Matrix | drop | P | core | — | — |
+
+### 10. Matrix, web and owner API
+
+| id | scenario (Given / When / Then) | owner | class | basis | gate | scenarios | open |
+|---|---|---|---|---|---|---|---|
+| mx-inbox | Given peers write to the daimon, when the owner host inbox page is read, then items are retained before the cursor advances | Matrix | keep | P | core | `tests/core_journeys/j06_attention.py::J6 alert, inbox and mailbox each settled once`<br>`crates/daimon-entry/src/ingress.rs::no_answer_from_the_host_leaves_the_item_pending` | Items are deduplicated and kept pending until applied; reading the owner host inbox page and its cursor is not tested on the new core. |
+| mx-response | Given a peer original, when the native SDK decides, then one bounded disposition/response per original | Matrix | keep | P | core | — | No new-core test of peer originals getting one bounded disposition/response. |
+| mx-requests | Given cross-body /we requests, when submitted, then they are retained with correlation | Matrix | keep | P | core | — | No new-core test of cross-body /we requests kept with correlation. |
+| mx-publication | Given a conversation publication, when committed, then it is signed and published to the tribe | Matrix | keep | P | core | — | No new-core test of signed conversation publications to the tribe. |
+| mx-distribution | Given peer mail or replies, when queued, then distribution jobs deliver them | Matrix | keep | P | core | — | No new-core test of distribution jobs for peer mail or replies. |
+| mx-members | Given signed tribe membership, when resolving destinations, then live admissions are used | Matrix | keep | P | core | — | Reachability comes from configured set_reachable (f7), not signed tribe membership; there is no membership test. |
+| mx-body-status | Given a turn start, when the Matrix body is checked, then the turn proceeds with a verified binding | Matrix | keep | P | core | `tests/core_routes/journeys.py::def j9(`<br>`crates/daimon-core/tests/m3_findings.rs::f11_renewed_binding_serves_again`<br>`crates/daimon-core/tests/classes.rs::f11_module_never_on_the_critical_path` | — |
+| web-conversation-api | Given the DaimonApp web client, when the human writes, reads history or uploads files, then authenticated HTTP endpoints serve it | DaimonApp | keep | P | core | `tests/core_journeys/j16_first_delivery.py::J16 first delivery through DaimonApp, Telegram disabled`<br>`tests/core_routes/journeys.py::def j11(`<br>`tests/core_journeys/j_flip_old.py::M4 a real DaimonApp send while the new core owns the entry conversation` | Web send and history go through the test entry or the old engine's socket; authentication and web file upload are not tested, and the production entry serves no web API. |
+| web-voice-live | Given web live voice, when the human speaks, then a single live voice session yields attributed originals | Voice | doubt | P | core | — | — |
+| owner-socket | Given the owner, when using the owner socket / session_control, then sessions are listed, bound, repaired, cd-ed | SysOps | keep | P | core | `tests/core_routes/journeys.py::def j8(` | Only relocate (cd) and select_harness controls are tested; listing, binding and repairing sessions are not. |
+| owner-controller-tools | Given a native session, when it calls interaction_controller / session_request / session_goal tools, then owner-scoped operations run | Integradora | keep | P | core | `tests/adapter_conformance/src/cases.rs::name: "controller_outside_turn"`<br>`crates/daimon-core/tests/classes.rs::f6_controller_outside_turns`<br>`tests/core_journeys/j_rewrite_entry.py::D1 a request through the door, its answer whole and once` | — |
+| owner-instance-lease | Given two Gateway processes, when starting, then one writer holds the store; takeover is fast on departure | SysOps | keep | P | core | `tests/core_journeys/j_rewrite_entry.py::3 one writer per key; another topic untouched`<br>`crates/daimon-core/tests/lease.rs::the_reaper_never_ends_what_a_takeover_just_started`<br>`tests/core_routes/kit_checks.py::K1 a second worker waits for the owner` | A single writer is enforced; fast takeover when the writer leaves is only tested for adapter workers (K1), not for entry processes. |
+| owner-audit-log | Given owner-visible actions, when they happen, then an audit row is written | SysOps | keep | P | core | — | No new-core test that owner-visible actions write an audit row. |
+
+### 11. Transition-only items (engine flag, R2/R3, M5 tools, one-shot migrations)
+
+| id | scenario (Given / When / Then) | owner | class | basis | gate | scenarios | open |
+|---|---|---|---|---|---|---|---|
+| tr-engine-flag | Given [engine_flag], when any entry point admits, then the owning engine is resolved per conversation and foreign items go to the journal | #Rewrite | transition | N | core | — | — |
+| tr-flag-obligations | Given a consultation from the new core, when the old turn answers, then one ledger event is emitted | #Rewrite | transition | N | core | — | — |
+| tr-r2-move | Given a conversation on old, when R2 runs, then export/verify, hold and flip to new | #Rewrite | transition | N | core | — | — |
+| tr-r3-rollback | Given a moved conversation, when R3 runs, then it flips back to the old engine | #Rewrite | transition | N | core | — | — |
+| tr-continuity-export | Given a conversation, when export/verify/restore, then C1-C12 state is bundled and checked | #Rewrite | transition | N | core | — | — |
+| tr-continuity-bridge | Given exported state, when bridged, then the new core imports it | #Rewrite | transition | N | core | — | — |
+| tr-test-entry | Given M4/M5 journeys, when run, then a test entry hosts the new core | #Rewrite | transition | N | core | — | — |
+| tr-telegram-relay | Given the #Rewrite entry, when it answers, then scripts/m5/telegram_relay.py posts on Telegram | #Rewrite | transition | N | core | — | — |
+| tr-engine-history-seed | Given a flip, when the engine changes, then an engine_history continuity seed is written | #Rewrite | transition | N | core | — | — |
+| tr-workspace-migration-oneshot | Given legacy topics without own folders, when migrated, then they get a permanent workspace | #Refactor | transition | N | core | — | — |
+| tr-retired-fallback-closeout | Given open provider fallbacks, when closed out, then topics return to their provider | #Refactor | transition | N | core | — | — |
+| tr-handoff-ack-legacy | Given a preliminary acknowledgement from older releases, when resumed, then it resumes once | #Refactor | transition | N | core | — | — |
+| tr-project-checkpoint-shadow | Given shadow project links, when recorded, then checkpoints are stored in Gateway | #Refactor | transition | N | core | — | — |
+| tr-m5-preflight-tools | Given an M5 move, when preflight/prepare-r2/status run, then ledger and holds are checked | #Rewrite | transition | N | core | — | — |
+
+## B. Satellites around the Gateway
+
+### 1. DaimonApp web app (dashboard) and Telegram Mini App
+
+| id | scenario (Given / When / Then) | owner | class | basis | gate | scenarios | open |
+|---|---|---|---|---|---|---|---|
+| app-sessions-miniapp | Given an owner in Telegram, when they open the sessions Mini App, then they see and pick their conversations | DaimonApp | keep | P | ecosystem | — | — |
+| app-conversation-surface | Given a session, when the human types in DaimonApp, then the message reaches the native conversation and the reply streams back | DaimonApp | keep | P | ecosystem | — | — |
+| app-home-auth | Given a paired human, when they sign in through the Home, then owner access is granted only to their pair | Homes / access | keep | P | ecosystem | — | — |
+| app-files | Given a conversation, when files are attached or produced, then they are listed and downloadable | DaimonApp | keep | P | ecosystem | — | — |
+| app-alert-cards | Given open incidents, when the human opens the app, then alert cards and notices show with ack | Alerts | keep | P | ecosystem | — | — |
+| app-coordination-graph | Given encargos between conversations, when viewed, then the coordination graph shows task lifecycle | Gateway coordination | doubt | P | ecosystem | — | — |
+| app-session-workspace | Given a project topic, when opened, then its workspace binding and files show | DaimonApp | keep | P | ecosystem | — | — |
+| app-heartbeat-view | Given heartbeat reports, when viewed, then live status shows | DaimonApp | doubt | P | ecosystem | — | — |
+| app-computer-health | Given an authorized host, when the human asks, then CPU, disk and service health report | SysOps | keep | P | ecosystem | — | — |
+| app-traffic-meter | Given the local Bot API, when traffic flows, then a private metadata meter counts it | Telegram ops | doubt | P | ecosystem | — | — |
+| app-integrator-stream | Given the Integradora, when it starts, then its stream and controls show in the app | Integradora | keep | P | ecosystem | — | — |
+| app-menu-attention | Given pending human requests, when the human opens the menu, then attention items are counted | DaimonApp | keep | P | ecosystem | — | — |
+| app-session-brief | Given a long session, when opened, then a brief summary shows | DaimonApp | doubt | P | ecosystem | — | — |
+| app-telegram-split | Given a long reply, when sent to Telegram, then it is split into valid messages | Telegram | keep | P | ecosystem | — | — |
+| app-school-mission | Given the children school, when a mission is hosted, then progress views update | Children | doubt | P | ecosystem | — | — |
+| app-media-retention | Given stored media, when it ages out, then it is removed under policy | Storage | keep | P | ecosystem | — | — |
+| app-client-build | Given a new release, when built, then web client assets are packaged | Release | keep | P | ecosystem | — | — |
+| app-gateway-client-api | Given the Gateway, when the app calls it, then it uses the client API v1 | Gateway | keep | P | ecosystem | — | — |
+
+### 2. TeleDaimon (Telegram bot side)
+
+| id | scenario (Given / When / Then) | owner | class | basis | gate | scenarios | open |
+|---|---|---|---|---|---|---|---|
+| td-transport | Given a Telegram update, when it arrives, then TeleDaimon passes it to the Gateway and posts replies | TeleDaimon | keep | P | ecosystem | — | — |
+| td-gateway-unit | Given a Telegram human conversation, when served, then the Gateway runs it on its native harness | Gateway | keep | P | ecosystem | — | — |
+| td-activity | Given running native turns, when active, then a compact typing/activity indicator shows in Telegram | TeleDaimon | keep | P | ecosystem | — | — |
+| td-local-bot-api | Given a large attachment, when sent, then the local Bot API receives it beyond the cloud limit | Telegram ops | keep | P | ecosystem | — | — |
+| td-voice-intake | Given a voice note, when it arrives, then ASR (Groq profile "previous") transcribes it, or clips over 120 s pass through as an attachment to Claude | Voice | keep | P | ecosystem | — | — |
+| td-reactions | Given a reaction on a message, when captured, then it is recorded for the turn | TeleDaimon | doubt | P | ecosystem | — | — |
+| td-dm132-mirror | Given an approved Matrix thread, when mirrored, then it posts to Tribu | Matrix | drop | P | ecosystem | — | — |
+| td-hermes-gateway | Given the old Hermes agent, when started, then it bridges messaging | legacy | drop | P | ecosystem | — | — |
+
+### 3. Voice, speech, live and sonic
+
+| id | scenario (Given / When / Then) | owner | class | basis | gate | scenarios | open |
+|---|---|---|---|---|---|---|---|
+| voice-live-openai | Given DaimonApp voice mode, when the human speaks, then OpenAI realtime runs the live dialogue tied to the native session | Voice | doubt | P | ecosystem | — | — |
+| voice-native | Given a native harness, when voice is on, then native voice, captions and foreground run | Voice | doubt | P | ecosystem | — | — |
+| voice-codex | Given a Codex session, when voice is used, then Codex voice with history runs | Voice | doubt | P | ecosystem | — | — |
+| voice-qwen-dialogue | Given Qwen, when used for dialogue, then responses are spoken | Voice | doubt | P | ecosystem | — | — |
+| voice-speech-tts | Given a reply, when the human asks to listen, then TTS renders it | Voice | keep | P | ecosystem | — | — |
+| voice-turn-detection | Given continuous voice, when the human stops, then the turn end is detected (Silero VAD) | Voice | keep | P | ecosystem | — | — |
+| voice-transcription | Given audio, when transcribed, then live or file transcription returns text | Voice | keep | P | ecosystem | — | — |
+| voice-admission | Given a voice request, when admitted, then quota and policy are checked | Voice | keep | P | ecosystem | — | — |
+| voice-studio | Given an avatar, when the voice studio runs, then batches render and preview | Avatar | doubt | P | ecosystem | — | — |
+| voice-sonic | Given an expression, when played, then sonic cues sound | Avatar | doubt | P | ecosystem | — | — |
+| voice-stable-qualify | Given voice qualification, when run, then stable815 is qualified | Voice | drop | P | ecosystem | — | — |
+
+### 4. Avatar, companion and visual
+
+| id | scenario (Given / When / Then) | owner | class | basis | gate | scenarios | open |
+|---|---|---|---|---|---|---|---|
+| avatar-workshop | Given an avatar, when the workshop is opened, then ASCII/raster avatars are authored with provenance | Avatar | keep | P | ecosystem | — | — |
+| avatar-shared-updates | Given the selected maintainer, when a new workshop release is qualified, then it propagates | Avatar | keep | P | ecosystem | — | — |
+| avatar-mission | Given an avatar mission, when started, then the avatar acts in the app | Avatar | doubt | P | ecosystem | — | — |
+| companion | Given a companion device, when connected, then it speaks for the daimon | Companion | doubt | P | ecosystem | — | — |
+| visual-reference | Given an image, when sent, then the visual receiver stores and shows it | DaimonApp | doubt | P | ecosystem | — | — |
+| nexus-operator | Given Telegram encounters, when Nexus is used, then narrated reports and a living record are built | Nexus | doubt | P | ecosystem | — | — |
+
+### 5. Clients and modules
+
+| id | scenario (Given / When / Then) | owner | class | basis | gate | scenarios | open |
+|---|---|---|---|---|---|---|---|
+| client-android | Given an Android phone, when the native app runs, then it reaches Interaction | Clients | doubt | P | ecosystem | — | — |
+| client-ios | Given an iPhone, when the native app runs, then it reaches Interaction | Clients | doubt | P | ecosystem | — | — |
+| module-attention | Given requests and waits, when computed, then the attention module exposes counts | DaimonApp | keep | P | ecosystem | — | — |
+
+### 6. Adapters, identity-first and Claude pool
+
+| id | scenario (Given / When / Then) | owner | class | basis | gate | scenarios | open |
+|---|---|---|---|---|---|---|---|
+| adapter-claude | Given a Claude topic, when a turn runs, then the Claude Code adapter drives it | Gateway harness | keep | N | core | `tests/core_routes/claude_checks.py::3 the answer in the result only, once`<br>`tests/core_routes/claude_checks.py::1 a Stop written with its prompt`<br>`tests/core_routes/kit_checks.py::K72 Claude runs the owner's MCP servers and no other` | — |
+| adapter-codex | Given a Codex topic, when a turn runs, then the Codex adapter drives it | Gateway harness | keep | N | core | `tests/core_routes/journeys.py::J5 codex: the native goal runner is held by the core`<br>`tests/core_routes/kit_checks.py::K5 a steer after the native end is declined`<br>`tests/core_routes/kit_checks.py::MCP servers reach Codex, the rest are left out` | — |
+| adapter-acp | Given Goose, Qwen or MiniMax via ACP, when a turn runs, then ACP drives it, with shared skills | Gateway harness | keep | N | core | `tests/core_routes/kit_checks.py::Agy(route='acp-goose')`<br>`tests/core_routes/journeys.py::the production entry goes on after its worker is killed` | Only Goose is an ACP route (in the journeys run on every route); Qwen and MiniMax are not, and shared skills are only tested for Claude (K74). |
+| adapter-antigravity | Given Antigravity, when a turn runs, then the adapter drives it | Gateway harness | drop | N | core | — | — |
+| adapter-muse | Given Muse, when a turn runs, then the adapter drives it | Gateway harness | keep | N | core | `tests/core_routes/kit_checks.py::K40 Muse has its identity at system rank`<br>`tests/core_routes/kit_checks.py::own turns are published once, and a prompt waits for their end`<br>`tests/core_routes/kit_checks.py::quota refusal is told with its reset only when nothing ran` | — |
+| adapter-home-kit | Given Home and kit adapters, when used, then the harness reaches the Home and shared kit | Homes | doubt | P | core | — | — |
+| adapter-reference | Given tests, when journeys run, then the reference adapter simulates a harness | Core | keep | P | core | `tests/core_journeys/j01_originals.py::J1 every original kept, answered once, complete reply visible`<br>`tests/adapter_conformance/src/cases.rs::name: "two_phase_submit"`<br>`tests/core_journeys/j_rewrite_entry.py::D1 a request through the door, its answer whole and once` | — |
+| adapter-goal-owner | Given a native goal, when observed, then session-goal and owner observation report it | Goals | keep | P | core | `crates/daimon-continuity-bridge/tests/bridge.rs::an_observed_native_goal_is_reconciled_or_stops_the_translation`<br>`tests/core_routes/kit_checks.py::K3 an unconfirmed Codex goal pause is not synced` | The native goal state is read and synced; no session-goal or owner-observation report of it is tested. |
+| identity-first | Given any harness, when it boots, then the identity-first files render the daimon identity before the task | Identity | keep | P | core | `tests/core_routes/journeys.py::def j10(`<br>`tests/core_routes/kit_checks.py::K54 a harness gets its owner`<br>`tests/core_routes/kit_checks.py::K26 Antigravity has its identity at system rank` | — |
+| claude-pool-call | Given owner components (DMK Decisions), when they need Claude, then pool-call serves them | Claude pool | keep | P | core | — | No new-core test of pool-call serving owner components such as DMK Decisions. |
+| claude-seat-proxy | Given bodies outside ITACA, when they need Claude, then the seat proxy lends a pool seat | Claude pool | keep | P | core | — | No test of the seat proxy lending a pool seat to bodies outside ITACA (seat_proxy appears only as an environment placeholder). |
+| claude-pool-refresh | Given idle pool slots, when the timer fires, then logins are refreshed | Claude pool | keep | P | core | — | No test of idle pool-slot login refresh. |
+| loop-guard-alerts | Given a Claude console pausing in a loop, when drained, then an alert is raised | Alerts | transition | N | core | — | — |
+
+### 7. Scripts: model migration, registry, release tools
+
+| id | scenario (Given / When / Then) | owner | class | basis | gate | scenarios | open |
+|---|---|---|---|---|---|---|---|
+| model-registry | Given new model releases, when the daily pass runs, then each family moves to its newest usable model and propagates | Models | doubt | P | ecosystem | — | — |
+| model-migration | Given a model change, when run, then sessions migrate to the new model | Models | keep | P | ecosystem | — | — |
+| topic-harness-migration | Given a topic, when its harness changes, then continuity moves with it | Migration | keep | P | ecosystem | — | — |
+| release-tools | Given a release, when built, then boundary, size budget and forward-port gates pass | Release | keep | P | ecosystem | — | — |
+| parity-soak | Given two engines, when soaked 72 h, then parity is measured | Core | doubt | P | ecosystem | — | — |
+| matrix-operator-script | Given Matrix execution, when the operator runs, then tribe actions execute | Matrix | doubt | P | ecosystem | — | — |
+| resident-worker | Given a resident worker, when selected, then it serves topics | Gateway | keep | P | ecosystem | — | — |
+| boot-qualification | Given a new body, when booted, then a qualification checklist runs | Fleet | keep | P | ecosystem | — | — |
+| routing-eval | Given routing changes, when evaluated, then the routing quality is scored | Gateway | doubt | P | ecosystem | — | — |
+| goal-recovery-alerts | Given failed turns or goals, when detected, then telecodex-compaii-goals alerts open | Alerts | keep | P | ecosystem | — | — |
+| m5-relay | Given the #Rewrite entry, when replies are due, then they relay to Telegram | Rewrite | keep | P | ecosystem | — | — |
+
+### 8. deploy: daimon-deploy, gateway, fleet
+
+| id | scenario (Given / When / Then) | owner | class | basis | gate | scenarios | open |
+|---|---|---|---|---|---|---|---|
+| deploy-gateway | Given a tagged release, when deployed, then a canary is verified and rollback is retained | Release | keep | P | ecosystem | — | — |
+| deploy-fleet | Given the serving release, when the 15-min timer runs, then each body is checked and lag alerts open | Fleet | keep | P | ecosystem | — | — |
+| deploy-teledaimon | Given a TeleDaimon change, when deployed, then the transport restarts from the release | TeleDaimon | doubt | P | ecosystem | — | — |
+| deploy-preventive-sysops | Given the preventive SysOps timer, when installed, then it is in the repo | SysOps | keep | P | ecosystem | — | — |
+
+### 9. daimon-alerts
+
+| id | scenario (Given / When / Then) | owner | class | basis | gate | scenarios | open |
+|---|---|---|---|---|---|---|---|
+| alerts-service | Given producers, when they post incidents, then the durable service stores, dedupes and serves them | Alerts | keep | P | ecosystem | — | — |
+| alerts-telegram-delivery | Given an open incident, when delivered, then the human gets a Telegram notice and can ack | Alerts | keep | P | ecosystem | — | — |
+| alerts-service-monitor | Given critical services, when the 30-s monitor runs, then a dead unit or a stale job opens service_unavailable | Alerts | keep | P | ecosystem | — | — |
+| alerts-storage | Given filesystems, when nearly full, then an incident opens | Alerts | keep | P | ecosystem | — | — |
+| alerts-hmk-observer | Given HMK capture, when broken, then hmk-compaii opens | Alerts | keep | P | ecosystem | — | — |
+| alerts-hosted-runtime | Given Eko, when under pressure, then hosted-enrollments alerts | Alerts | doubt | P | ecosystem | — | — |
+| alerts-beacon | Given Harmonic Beacon, when unhealthy, then beacon alerts route to CompAII | Beacon | keep | P | ecosystem | — | — |
+| alerts-children-daily | Given children bodies, when daily packages fail, then incidents open | Children | keep | P | ecosystem | — | — |
+| alerts-legacy-observers | Given fictional or controlled workers, when observed, then fixtures report | Alerts | drop | P | ecosystem | — | — |
+
+### 10. DMK / hmk memory and continuity
+
+| id | scenario (Given / When / Then) | owner | class | basis | gate | scenarios | open |
+|---|---|---|---|---|---|---|---|
+| dmk-recall | Given past work, when a daimon asks, then dmk_recall returns sourced memories | DMK | keep | P | ecosystem | — | — |
+| hmk-memory-worker | Given conversations, when the daily worker runs, then capture, reconciliation and index update | DMK | keep | P | ecosystem | — | — |
+| dmk-session-harvest | Given sessions, when the harvest timer runs, then a sleep-harvest plan is produced (model-free) | DMK | keep | P | ecosystem | — | — |
+| dmk-review | Given each body, when DMK review is due, then a dmk-review alert opens | DMK | keep | P | ecosystem | — | — |
+| dmk-embedding-health | Given Emma, when checked, then embedding health is recorded | DMK | doubt | P | ecosystem | — | — |
+| continuity-bridge | Given an old to new engine move, when exported, then continuity seeds transfer | Rewrite | keep | P | ecosystem | — | — |
+
+### 11. daimon-matrix (tribe)
+
+| id | scenario (Given / When / Then) | owner | class | basis | gate | scenarios | open |
+|---|---|---|---|---|---|---|---|
+| matrix-embodiments | Given CompAII on ITACA, when per-harness Matrix embodiments run, then each harness is a tribe member | Matrix | keep | P | ecosystem | — | — |
+| matrix-messaging | Given a daimon, when it sends to another, then delivery is evidenced | Matrix | keep | P | ecosystem | — | — |
+| matrix-tribu-human | Given a paired human, when they send a Source request via Tribu, then admission is explicit | Matrix | doubt | P | ecosystem | — | — |
+| matrix-steward-recovery | Given a lost passkey, when a steward recovers it, then the signing page works again | Matrix | keep | P | ecosystem | — | — |
+| matrix-vpn-peer | Given the dedicated VPN, when used, then the Matrix carrier is proxied | Matrix | keep | P | ecosystem | — | — |
+| matrix-operator | Given owner capabilities, when the operator acts, then tribe operations run under profiles | Matrix | keep | P | ecosystem | — | — |
+| matrix-legacy-runtimes | Given older SDK runtimes, when started, then second embodiments run | Matrix | drop | P | ecosystem | — | — |
+| matrix-tribe-bridge | Given the old tribe substrate, when used, then messages bridge | legacy | drop | P | ecosystem | — | — |
+
+### 12. daimon-home: Homes, web edge, publishing
+
+| id | scenario (Given / When / Then) | owner | class | basis | gate | scenarios | open |
+|---|---|---|---|---|---|---|---|
+| home-pair-catalog | Given a pair, when a visitor opens the Home, then the catalog follows visitor authorization | Homes | keep | P | ecosystem | — | — |
+| home-dac-bodies | Given each body, when its Home is served, then its DAC v0 page is up | Homes | keep | P | ecosystem | — | — |
+| home-archives | Given past publications, when browsed, then read-only archives show | Homes | keep | P | ecosystem | — | — |
+| home-publisher | Given an artifact, when a daimon publishes, then it lands in the Home with rollback | Homes | keep | P | ecosystem | — | — |
+| home-web-edge | Given dmn.homes, when a visitor connects, then the edge routes to the right house | Homes | keep | P | ecosystem | — | — |
+| home-browser-desktop | Given a shared-auth receiving desktop, when requested, then it opens for the human | Homes | doubt | P | ecosystem | — | — |
+| homemaker | Given a pair, when designing its Home, then templates are mixed | Homes | out-of-scope | N | ecosystem | — | — |
+| external-deliverables | Given selected project work, when the timer runs, then link-only shares rebuild | Publishing | keep | P | ecosystem | — | — |
+
+### 13. Bitácora, work-story, institutional Drive, Wiggle Stash, seed bank
+
+| id | scenario (Given / When / Then) | owner | class | basis | gate | scenarios | open |
+|---|---|---|---|---|---|---|---|
+| work-story-capture | Given meaningful work, when captured, then a story packet goes to the Bitácora Drive inbox | Bitácora | keep | P | ecosystem | — | — |
+| bitacora-desk | Given story packets, when refreshed, then the desk view builds | Bitácora | doubt | P | ecosystem | — | — |
+| institutional-drive | Given an artifact, when uploaded, then it goes to the institutional Drive with SHA verification | Drive | keep | P | ecosystem | — | — |
+| wiggle-stash | Given idea bags, when browsed, then seeds and playback show on the public surface | Wiggle Stash | out-of-scope | N | ecosystem | — | — |
+| audio-seed-bank | Given a selected recording, when banked, then a master, a timed transcript and search are kept | Seed bank | keep | P | ecosystem | — | — |
+| groq-asr | Given audio, when transcribed, then Groq whisper-large-v3 returns a timed draft | Voice | keep | P | ecosystem | — | — |
+
+### 14. SysOps, security, cluster admission, fleet
+
+| id | scenario (Given / When / Then) | owner | class | basis | gate | scenarios | open |
+|---|---|---|---|---|---|---|---|
+| sysops-preventive | Given the fleet, when the daily pass runs, then package, auth and harness currency are assessed | SysOps | keep | P | ecosystem | — | — |
+| harness-release-watch | Given 6 harnesses, when the 4-h watch runs, then new releases are staged and qualified | SysOps | keep | P | ecosystem | — | — |
+| codex-currency | Given Codex on 8 bodies, when checked, then lag over 14 days alerts | SysOps | transition | N | ecosystem | — | — |
+| security-intake | Given the fleet and children, when the daily intake runs, then debsecan and KEV report fixable CVEs | Security | keep | P | ecosystem | — | — |
+| children-inventory | Given children bodies, when the daily inventory runs, then apps and packages are observed | Children | keep | P | ecosystem | — | — |
+| cluster-runtime-health | Given enrolled resources, when the system timer runs, then availability is observed without model turns | Cluster | keep | P | ecosystem | — | — |
+| cluster-codex-renewal | Given hosted Codex logins, when renewed every 15 min, then source login is refreshed | Cluster | doubt | P | ecosystem | — | — |
+| cluster-admission | Given a new body, when admitted, then signed membership and native code are selected | Cluster | keep | P | ecosystem | — | — |
+| children-progress | Given child plans, when watched, then native goal metadata is observed | Children | drop | P | ecosystem | — | — |
+| source-review | Given selected Sources, when reviewed, then metadata is checked | Matrix | drop | P | ecosystem | — | — |
+| direct-drill | Given native emergency conversations, when drilled, then they respond | SysOps | keep | P | ecosystem | — | — |
+| storage-hygiene | Given caches and worktrees, when hourly, then disposable data is removed | SysOps | keep | P | ecosystem | — | — |
+| kimi-webbridge | Given a browser task, when requested, then the managed Chromium is driven | Tools | keep | P | ecosystem | — | — |
+| desktop-x11 | Given a GUI need, when started, then a private X11 desktop runs | Tools | doubt | P | ecosystem | — | — |
+| hbc-holodeck-failed-transients | Given old build or qualification jobs, when listed, then about 60 failed transient units (hbc-*, holodeck-*, matrix437-*, heartbeat-*) remain | SysOps | drop | P | ecosystem | — | — |
+
+### 15. Skills distribution and ecosystem repos
+
+| id | scenario (Given / When / Then) | owner | class | basis | gate | scenarios | open |
+|---|---|---|---|---|---|---|---|
+| skills-distribution | Given a shared skill, when released, then bodies install it via cohort install | Skills | keep | P | ecosystem | — | — |
+| integrators-activity | Given Telecodex activity, when aggregated, then the local integrator gets activity | Integrators | doubt | P | ecosystem | — | — |
+| daimon-a2a | Given encargos, when exchanged, then the A2A v1.0.1 lifecycle governs them | Gateway coordination | keep | P | ecosystem | — | — |
+| daimon-mesh | Given an image or a prompt, when run, then a cleaned low-poly GLB is produced | 3D | out-of-scope | N | ecosystem | — | — |
+| holodeck | Given humans and companions, when they enter Holodeck, then they share a playable place | Holodeck | out-of-scope | N | ecosystem | — | — |
+| reso-net | Given ordered samples, when trained, then a resonant harmonic network represents them | Research | out-of-scope | N | ecosystem | — | — |
+| vital-observatory | Given wearable records, when queried, then health summaries return | Health | out-of-scope | N | ecosystem | — | — |
+| beacon-outreach | Given the outreach portal, when visited, then Multiverso Investigativo is served | Beacon | out-of-scope | N | ecosystem | — | — |
+| mona-tunnel | Given Mona (Harmonic Beacon host), when reached, then the API tunnel is up | Beacon | keep | P | ecosystem | — | — |
+| collective-research | Given a shared question, when researched, then the corpus keeps evidence | Research | out-of-scope | N | ecosystem | — | — |
+| shared-work-graph | Given a portfolio, when viewed, then the work graph shows | UI | out-of-scope | N | ecosystem | — | — |
+| daimoncraft | Given the Minecraft-like world, when played, then the dev server runs | Games | out-of-scope | N | ecosystem | — | — |
+
+## C. Rows added after the review (2026-12-14 to 2026-12-17)
+
+| id | scenario (Given / When / Then) | owner | class | basis | gate | scenarios | open |
+|---|---|---|---|---|---|---|---|
+| id-last-valid | Given an owner standing identity whose latest revision is invalid, when a turn starts, then the last valid revision (.last-valid) is served and the owner is told once | #Rewrite | keep | N | core | `crates/daimon-entry/src/identity.rs::an_invalid_revision_serves_the_last_valid_one_and_is_told_once`<br>`tests/core_routes/kit_checks.py::K54 an invalid standing identity holds nothing and is told once`<br>`crates/daimon-entry/src/identity.rs::a_file_others_can_write_is_not_taken_and_the_old_engine_s_copy_serves` | — |
+| loop-brake | Given any harness repeating itself or continuing with empty output, when the core sees it, then the continuation pauses and the goal stays open | #Rewrite | keep | N | core | `tests/adapter_conformance/src/cases.rs::goal_pauses_on_repetition_and_stays_open`<br>`tests/adapter_conformance/src/cases.rs::goal_pauses_on_empty_continuations`<br>`crates/daimon-core/tests/loop_brake.rs::a_chain_that_feeds_itself_is_paused_on_a_harness_without_goals` | — |
+| canary-adapter | Given the zero-quota canary adapter, when a canary original is sent, then exactly one answer comes back with no model and no quota used | SysOps | keep | N | core | — | No new-core zero-quota canary adapter or canary-original test exists. |
+| chain-authority | Given Nicolás orders a chain A→B→C, when B's result arrives, then the daimon can send to C without a new human message, attributed to the original order; the human's Stop ends that eligibility | #Rewrite | keep | N | core | `crates/daimon-core/tests/chain_authority.rs::a_result_turn_sends_the_next_hop_under_the_human_order`<br>`crates/daimon-core/tests/chain_authority.rs::the_human_stop_ends_the_chain_also_after_resume`<br>`crates/daimon-core/tests/chain_authority.rs::a_stop_after_the_result_arrived_ends_the_chain` | — |
+| process-owner-expiry | Given a long-running process started by the engine or a daimon, when it runs, then it has an owner topic, a purpose and an expiry, and none survives its expiry without renewal (the reaper warns, stops after grace, with a receipt) | SysOps | keep | N | core | `scripts/process_lease_test.py::test_a_lease_needs_an_owner_a_purpose_a_command_and_a_bounded_expiry`<br>`scripts/process_lease_test.py::test_an_expired_lease_ends_only_after_the_grace_period`<br>`tests/core_journeys/j_leases.py::L what a worker left is ended` | The lease launcher and reaper (scripts/process_lease.py) are not installed on any body: the example timer in deploy/process-leases/ is not enabled; reaper_health watches it once it is |
+| continuity-one-way | Given a topic moved to the new core, when it next runs, then it resumes the same native thread, provider and account, and its Stop and obligations survive a restart | #Rewrite | keep | R | core | `crates/daimon-core/tests/handover.rs::a_held_conversation_with_a_queued_original_and_a_goal_moves_and_runs_once_on_the_incoming_core`<br>`crates/daimon-continuity-bridge/tests/bridge.rs::an_empty_stopped_topic_stays_stopped_across_the_move_and_a_restart_both_ways`<br>`tests/core_journeys/j_flip_old.py::M4 flip of a real old-engine conversation` | Stop and obligations survive the move; no test asserts the same native thread, provider and account are resumed (the bridge archives the old native session and seeds a new one). |
+| audience-destination | Given a question from DaimonApp or Telegram, when it is answered, then the answer is visible at that origin only, and no other topic's draft shows up | #Rewrite | keep | R | core | `tests/core_routes/journeys.py::audiences kept apart, an empty result answers nobody`<br>`tests/core_journeys/j04_answers.py::J4 each surface and audience`<br>`crates/daimon-core/tests/words_first.rs::text_that_waits_for_its_audience_is_shown_to_nobody` | — |
+| signin-session-renewal | Given a person who signed in last month, when they return, then they are still signed in | Cluster | keep | N | ecosystem | — | Watched by the live probe `signin_reachability`; the executable scenario belongs in daimon-cluster |
+| signin-recovery-path | Given a person locked out, when they ask their daimon or the operator, then there is a path that does not need them to be signed in first, and every refusal tells them the next step | Cluster | keep | N | ecosystem | — | Watched by the live probe `signin_reachability`; the executable scenario belongs in daimon-cluster |
