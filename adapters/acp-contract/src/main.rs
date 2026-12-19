@@ -33,7 +33,9 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use daimon_adapter_kit::{Backend, End, Kit, Msg, Native, Offer, OpenReq, Proc, Server, Transport};
+use daimon_adapter_kit::{
+    Backend, End, Kit, Msg, Native, Offer, OpenReq, Proc, Server, Transport, Waited,
+};
 use daimon_core::contract::{Capabilities, InterruptSupport, TurnInput};
 use daimon_core::ids::ConversationId;
 use daimon_core::model::{EarlyStop, RefusalReason, Spend};
@@ -200,8 +202,8 @@ impl Acp {
     }
 
     /// A request to the live agent: only its answer is taken. What else the
-    /// agent sends meanwhile stays in order for `translate`, with its owner
-    /// (see `drain`).
+    /// agent sends meanwhile, its end included, stays in order in the stream
+    /// for the main loop (`Kit::wait_msg`), with its owner.
     fn ask(
         &mut self,
         kit: &mut Kit,
@@ -216,7 +218,7 @@ impl Acp {
         }
         let generation = self.proc.as_ref().map_or(0, |p| p.generation);
         let deadline = Instant::now() + timeout;
-        let ours = |m: &Msg| match m {
+        let take = |m: &Msg| match m {
             Msg::Native {
                 generation: g,
                 value,
@@ -224,14 +226,13 @@ impl Acp {
                 *g == generation
                     && (!live || (value["id"] == json!(id) && value.get("method").is_none()))
             }
-            Msg::NativeExit { generation: g } => *g == generation,
             _ => false,
         };
+        let ends = |m: &Msg| matches!(m, Msg::NativeExit { generation: g } if *g == generation);
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
-            let got = kit.wait_msg(left, ours);
-            match got {
-                Some(Msg::Native { value, .. }) => {
+            match kit.wait_msg(left, take, ends) {
+                Waited::Took(Msg::Native { value, .. }) => {
                     if value["id"] == json!(id) && value.get("method").is_none() {
                         return value
                             .get("error")
@@ -241,8 +242,11 @@ impl Acp {
                         self.answer_request(&value);
                     }
                 }
-                Some(_) => return Err(json!({ "message": "the agent exited" })),
-                None => return Err(json!({ "message": format!("no answer to {method}") })),
+                Waited::Took(_) => {}
+                Waited::Ended => return Err(json!({ "message": "the agent exited" })),
+                Waited::Timeout => {
+                    return Err(json!({ "message": format!("no answer to {method}") }));
+                }
             }
         }
     }
@@ -388,25 +392,6 @@ impl Acp {
         }
         self.unsure = false;
         Ok(())
-    }
-
-    /// What the live agent sent while a request of ours waited for its answer
-    /// (`ask`), handled in order before a new prompt takes it over: it is
-    /// still of whoever owned it then.
-    fn drain(&mut self, kit: &mut Kit, out: &mut Vec<Native>) {
-        let Some(generation) = self.proc.as_ref().map(|p| p.generation) else {
-            return;
-        };
-        let ours = |m: &Msg| matches!(m, Msg::Native { generation: g, .. } | Msg::NativeExit { generation: g } if *g == generation);
-        while let Some(m) = kit.wait_msg(Duration::ZERO, ours) {
-            match m {
-                Msg::Native { generation, value } => {
-                    out.extend(self.translate(kit, generation, value));
-                }
-                Msg::NativeExit { generation } => out.extend(self.exited(kit, generation)),
-                _ => {}
-            }
-        }
     }
 
     /// The model in use, as the agent last confirmed it.
@@ -971,11 +956,8 @@ impl Backend for Acp {
         Vec::new()
     }
 
-    fn tick(&mut self, kit: &mut Kit) -> Vec<Native> {
+    fn tick(&mut self, _kit: &mut Kit) -> Vec<Native> {
         let mut out = Vec::new();
-        if self.held.is_some() {
-            self.drain(kit, &mut out);
-        }
         let over = self
             .outside
             .as_ref()

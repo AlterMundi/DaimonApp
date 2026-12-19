@@ -67,6 +67,16 @@ pub enum Msg {
     },
 }
 
+/// How a wait outside the main loop ended ([`Kit::wait_msg`]).
+pub enum Waited {
+    /// The message the caller takes.
+    Took(Msg),
+    /// A message that ends the wait, left in the stream.
+    Ended,
+    /// Nothing in time.
+    Timeout,
+}
+
 /// How a native turn ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum End {
@@ -449,61 +459,66 @@ impl Kit {
         }
     }
 
-    /// Waits for a message `pick` accepts; other messages keep their order.
+    /// The one rule of order for a wait outside the main loop: the caller
+    /// takes only the message `take` accepts. Every other message, the end of
+    /// a process included, stays where it was in the one stream the main loop
+    /// reads, once. A message `ends` accepts stops the wait and stays there
+    /// too, behind what came before it.
     pub fn wait_msg(
         &mut self,
         timeout: Duration,
-        mut pick: impl FnMut(&Msg) -> bool,
-    ) -> Option<Msg> {
+        mut take: impl FnMut(&Msg) -> bool,
+        mut ends: impl FnMut(&Msg) -> bool,
+    ) -> Waited {
         let deadline = Instant::now() + timeout;
         let mut kept: VecDeque<Msg> = VecDeque::new();
-        let mut found = None;
+        let (mut got, mut ended) = (None, false);
         for m in std::mem::take(&mut self.backlog) {
-            if found.is_none() && pick(&m) {
-                found = Some(m);
+            if got.is_none() && !ended && take(&m) {
+                got = Some(m);
             } else {
+                ended |= got.is_none() && ends(&m);
                 kept.push_back(m);
             }
         }
-        while found.is_none() {
+        while got.is_none() && !ended {
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
                 break;
             }
             match self.rx.recv_timeout(left) {
-                Ok(m) if pick(&m) => found = Some(m),
-                Ok(m) => kept.push_back(m),
+                Ok(m) if take(&m) => got = Some(m),
+                Ok(m) => {
+                    ended = ends(&m);
+                    kept.push_back(m);
+                }
                 Err(_) => break,
             }
         }
         self.backlog = kept;
-        found
+        match got {
+            Some(m) => Waited::Took(m),
+            None if ended => Waited::Ended,
+            None => Waited::Timeout,
+        }
     }
 
-    /// Waits for a native frame of `generation` that `pick` accepts; other
-    /// messages keep their order for the main loop. `None` on timeout or
-    /// when the process ends (its end stays queued).
+    /// Waits for a native frame of `generation` that `pick` accepts. `None`
+    /// on timeout or when the process ends (its end stays in the stream).
     pub fn wait_for(
         &mut self,
         generation: u64,
         timeout: Duration,
         mut pick: impl FnMut(&Value) -> bool,
     ) -> Option<Value> {
-        let got = self.wait_msg(timeout, |m| match m {
-            Msg::Native {
-                generation: g,
-                value,
-            } => *g == generation && pick(value),
-            Msg::NativeExit { generation: g } => *g == generation,
-            _ => false,
-        });
+        let got = self.wait_msg(
+            timeout,
+            |m| matches!(m, Msg::Native { generation: g, value } if *g == generation && pick(value)),
+            |m| matches!(m, Msg::NativeExit { generation: g } if *g == generation),
+        );
         match got {
-            Some(Msg::Native { value, .. }) => Some(value),
-            Some(exit) => {
-                self.backlog.push_front(exit);
-                None
-            }
-            None => None,
+            Waited::Took(Msg::Native { value, .. }) => Some(value),
+            _ => None,
         }
     }
 
@@ -1413,7 +1428,12 @@ impl<B: Backend> Driver<B> {
     fn ready(&mut self, inputs: &mut [TurnInput]) -> Result<String, String> {
         let pictures = self.name_files(inputs)?;
         self.kit.choose_model()?;
-        self.b.revive(&mut self.kit)?;
+        // What waits left in the stream is the old process's, and so before
+        // a replacement, as after the calls `revive` makes.
+        self.dispatch_left();
+        let revived = self.b.revive(&mut self.kit);
+        self.dispatch_left();
+        revived?;
         self.b.attach(&mut self.kit, inputs)?;
         let owed = !self.journal.taken();
         let seed = self.seed.as_deref().filter(|_| owed);
@@ -1837,6 +1857,26 @@ impl<B: Backend> Driver<B> {
                 worked: false,
             },
             _ => End::Unavailable,
+        }
+    }
+
+    /// Dispatches, in order, the native messages a wait outside the main loop
+    /// left in the stream; other messages stay for the main loop.
+    fn dispatch_left(&mut self) {
+        let native = |m: &Msg| matches!(m, Msg::Native { .. } | Msg::NativeExit { .. });
+        while let Waited::Took(m) = self.kit.wait_msg(Duration::ZERO, native, |_| false) {
+            match m {
+                Msg::Native { generation, value } => {
+                    self.trace(&value);
+                    let events = self.b.translate(&mut self.kit, generation, value);
+                    self.natives(events);
+                }
+                Msg::NativeExit { generation } => {
+                    let events = self.b.exited(&mut self.kit, generation);
+                    self.natives(events);
+                }
+                _ => {}
+            }
         }
     }
 

@@ -93,7 +93,11 @@ cannot act out.
    rewrite: #1721.) Antigravity (#1629) takes the identity at system rank
    (`_meta.antigravity.systemPrompt.append`), the model and the effort by
    `session/set_config_option` and images, and it also wakes by itself between
-   prompts. ACP marks no end for such a turn: it is over after 3 s without
+   prompts. A request that waits outside the adapter's main loop, as a setter
+   to the running agent, takes only its own answer: all else, the process's
+   exit included, stays once and in order in the one stream the main loop
+   reads, and what an old process left is handled before a new one replaces it
+   (`Kit::wait_msg`, the kit's one rule of order). ACP marks no end for such a turn: it is over after 3 s without
    anything (20 s after a tool or a thought), and a prompt committed meanwhile
    waits, as a live turn of its worker (point 9). Its text belongs to the one
    turn that ran tools since the process started; with none or several it is

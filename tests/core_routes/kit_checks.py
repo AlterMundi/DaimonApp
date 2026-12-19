@@ -195,7 +195,9 @@ K88 While a live Antigravity setter waits for its answer, what the agent sends
     meanwhile (an earlier turn's work reporting in the background) is kept in
     order and published once with its own turn, before the next prompt takes
     the agent over; also when the setter fails or is confirmed again (#1758
-    review r5).
+    review r5). When the agent dies while the setter waits, its exit comes
+    after those reports, once, and the next turn, sent at once or later, and
+    with a report of its own, gets only what is its own (#1758 review r6).
 K70 If the power goes once the harness has a prompt or a steer, the journal that
     the disk still has says that it may have been given.
 K77 A worker dies after its journal says that the prompt may have been given,
@@ -1671,6 +1673,31 @@ def k88():
                 a.watch(0.2)
             a.watch(1)
             assert a.late() == [('t1', 'Looking'), ('t1', 'Time is up')], (case, a.late(), a.seen)
+
+    # The agent dies while the setter waits, after t1's work reported.
+    for case in ('at_once', 'later', 'own_report'):
+        with Agy() as a:
+            host = a.root / 'registry.toml'
+            host.write_text('schema = "daimon.model-registry/v1"\n[families."google:kit"]\nmodel = "gemini-4-neon-high"\n')
+            a.extra = ['--option', 'model=google:kit', '--option', f'model-registry={host}']
+            a.open()
+            assert a.run('t1', 'Remind me [fixture:background=500,wake_text=Time is up]')['result'] == 'completed', (case, a.seen)
+            host.write_text('schema = "daimon.model-registry/v1"\n[families."google:kit"]\nmodel = "gemini-4-neon-low"\n')
+            (a.state / 'config-answer-slow-once').write_text('1.35')
+            (a.state / 'config-exit-once').touch()
+            assert a.run('t2', 'Another thing')['result'] == 'refused_before_work', (case, a.seen)
+            if case == 'later':
+                a.watch(4)
+            text = 'Last [fixture:background=500,wake_text=Fresh report]' if case == 'own_report' else 'Last'
+            assert a.run('t3', text)['result'] == 'completed', (case, a.seen)
+            want = [('t1', 'Looking'), ('t1', 'Time is up')]
+            if case == 'own_report':
+                want += [('t3', 'Looking'), ('t3', 'Fresh report')]
+            end = time.time() + 6
+            while len(a.late()) < len(want) and time.time() < end:
+                a.watch(0.2)
+            a.watch(1)
+            assert a.late() == want, (case, a.late(), a.seen)
 
 
 def k86():

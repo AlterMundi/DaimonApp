@@ -96,6 +96,11 @@ class Agy(Agent):
             wait = float(slow.read_text() or 1)
             slow.unlink()
             time.sleep(wait)
+        gone = self.state / 'config-exit-once'
+        if gone.exists():  # dies before it answers
+            gone.unlink()
+            self.native.save()
+            os._exit(0)
         lost = self.state / 'config-answer-lost-once'
         if lost.exists():  # applied, but its answer says otherwise
             lost.unlink()

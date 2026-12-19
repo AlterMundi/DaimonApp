@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 
 use daimon_adapter_kit::journal::safe;
 use daimon_adapter_kit::{
-    Backend, End, Kit, Msg, Native, Offer, OpenReq, Proc, SteerAnswer, Transport,
+    Backend, End, Kit, Msg, Native, Offer, OpenReq, Proc, SteerAnswer, Transport, Waited,
 };
 use daimon_core::contract::{
     AdapterEvent, Capabilities, ControllerOp, ControllerReply, GoalView, InterruptSupport, Request,
@@ -917,8 +917,9 @@ fn ask_goal(kit: &mut Kit) -> Option<GoalView> {
     match kit.wait_msg(
         GOAL_WAIT,
         |m| matches!(m, Msg::Request(Request::Controller { call: c, .. }) if *c == call),
+        |_| false,
     ) {
-        Some(Msg::Request(Request::Controller {
+        Waited::Took(Msg::Request(Request::Controller {
             reply: ControllerReply::Ok { goal, .. },
             ..
         })) => goal,
