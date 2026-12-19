@@ -453,7 +453,13 @@ keeps only a kind, hashes and counts:
   body's own proxy channel. Peer messages and session requests are declared
   `automatic`. An undeclared typed turn counts as automatic. A body whose
   proxy entry sets `"humanSignal": "heuristic"` explicitly falls back to
-  the text: a typed turn without an `automatic` declaration counts as human;
+  the text: a typed turn without an `automatic` declaration counts as human.
+  The proxy matches the declared hash against the whole last message and
+  against each typed message and text block that starts the turn (the user
+  messages after the last answer, up to a tool result). Claude Code adds
+  its own plain text next to a typed prompt, such as "The date has
+  changed..." on the first prompt of a new day. Without this match a
+  declared human prompt would count as automatic;
 - a turn start counts once per hash of message count and text, so a retried
   request is the same turn.
 

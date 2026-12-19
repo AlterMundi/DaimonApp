@@ -1281,10 +1281,16 @@ def declare_origin(pool, *, key, digest, origin, now=None):
                       DO UPDATE SET origin=excluded.origin, at=excluded.at""", (key, digest, origin, now))
 
 
-def declared_origin(pool, *, key, digest):
+def declared_origin(pool, *, key, digest=None, digests=()):
+    """The declared origin of a typed turn: 'human' when any candidate digest was declared human."""
+    candidates = [d for d in (digest, *digests) if isinstance(d, str)]
+    if not candidates:
+        return None
     with closing(database(pool)) as db:
-        found = db.execute("SELECT origin FROM breaker_origins WHERE key=? AND digest=?", (key, digest)).fetchone()
-    return found[0] if found else None
+        found = {row[0] for row in db.execute(
+            "SELECT origin FROM breaker_origins WHERE key=? AND digest IN (%s)" % ",".join("?" * len(candidates)),
+            (key, *candidates))}
+    return "human" if "human" in found else ("automatic" if "automatic" in found else None)
 
 
 def breaker_observe(pool, *, key, kind, fingerprint=None, context=None, now=None):
