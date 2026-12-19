@@ -1060,6 +1060,137 @@ fn telegram_album_matches_on(
     Ok(album_text(captions.iter().map(String::as_str)) == source.text)
 }
 
+/// Antigravity has no safe point to take a message into a running turn, so
+/// the paired human's direct Telegram messages that queued behind it join the
+/// next turn's prompt together, in capture order, as Codex and Claude take
+/// them by steering at that turn's start. The budget bounds that prompt.
+const AGY_BATCH_BUDGET: usize = 12 * 1024;
+
+/// A plain direct Telegram text original of the paired human in its own
+/// Antigravity topic: no files, album, voice, forward, Tribu source, command
+/// or session author. Only such originals go together in one prompt.
+fn agy_batch_member_on(conn: &Connection, input: &Instruction) -> Result<bool> {
+    if !input
+        .target_execution
+        .as_ref()
+        .is_some_and(|binding| binding.harness == Harness::Antigravity)
+        || input.text.trim().is_empty()
+        || input.text.trim_start().starts_with('/')
+    {
+        return Ok(false);
+    }
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM interaction_instructions i
+         JOIN interaction_sources s ON s.id=i.input_id AND s.human_id=?2
+         JOIN incoming_updates tg ON tg.update_id=s.update_id
+         WHERE i.id=?1 AND s.channel LIKE 'telegram:%'
+           AND s.origin_chat=?3 AND s.origin_thread=?4 AND s.origin_message IS NOT NULL
+           AND NOT EXISTS(SELECT 1 FROM interaction_session_authors a WHERE a.input_id=s.id)
+           AND json_type(s.doc,'$.tribu_source') IS NULL
+           AND json_type(s.doc,'$.transcription') IS NULL
+           AND coalesce(json_array_length(s.doc,'$.telegram_files'),0)=0
+           AND coalesce(json_array_length(s.doc,'$.telegram_album_members'),0)=0
+           AND tg.forwarded_origin_json IS NULL AND tg.legacy_forward_context_json IS NULL
+           AND json_valid(tg.payload_json)
+           AND json_extract(tg.payload_json,'$.message.from.id')=?2
+           AND coalesce(json_extract(tg.payload_json,'$.message.from.is_bot'),0)=0)",
+        params![
+            input.id,
+            input.human_id,
+            input.target.chat_id,
+            input.target.thread_id
+        ],
+        |row| row.get(0),
+    )?)
+}
+
+/// Bind to the Antigravity turn `local` of `root` the paired human's later
+/// queued originals of the same topic, route and Stop generation, in capture
+/// order. The first one that cannot join (a file, a command, another route)
+/// ends the batch so no message overtakes an earlier one.
+fn bind_agy_batch_on(tx: &Connection, root: &Instruction, local: i64, writer: &str) -> Result<()> {
+    if !agy_batch_member_on(tx, root)? {
+        return Ok(());
+    }
+    let ids = tx
+        .prepare(
+            "SELECT i.id FROM interaction_instructions i
+             JOIN interaction_sources s ON s.id=i.input_id AND s.human_id=?2
+             WHERE i.session_id=?1 AND i.phase='queued' AND i.id<>?3
+               AND json_extract(i.doc,'$.local_turn') IS NULL
+               AND i.sequence>(SELECT sequence FROM interaction_instructions WHERE id=?3)
+             ORDER BY i.sequence",
+        )?
+        .query_map(
+            params![root.target_session, root.human_id, root.id],
+            |row| row.get::<_, String>(0),
+        )?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut size = root.text.len();
+    for id in ids {
+        let Some(next) = super::interaction::instruction_on(tx, &id, root.human_id)? else {
+            break;
+        };
+        size += next.text.len();
+        if size > AGY_BATCH_BUDGET
+            || next.target != root.target
+            || next.target_execution != root.target_execution
+            || next.admission_epoch.is_none()
+            || next.admission_epoch != root.admission_epoch
+            || !agy_batch_member_on(tx, &next)?
+            || !current_on(tx, &next, writer)?
+            || super::session_requests::acknowledgements::exists_on(tx, &next.id)?
+        {
+            break;
+        }
+        super::interaction::transport_on(tx, &next.id, root.human_id, local, Phase::Queued, None)?;
+    }
+    Ok(())
+}
+
+/// The originals that joined `root`'s Antigravity turn `local`, in capture
+/// order, whatever their phase.
+fn agy_batch_on(conn: &Connection, root: &Instruction, local: i64) -> Result<Vec<Instruction>> {
+    if !root
+        .target_execution
+        .as_ref()
+        .is_some_and(|binding| binding.harness == Harness::Antigravity)
+    {
+        return Ok(Vec::new());
+    }
+    let ids = conn
+        .prepare(
+            "SELECT i.id FROM interaction_instructions i
+             JOIN interaction_sources s ON s.id=i.input_id AND s.human_id=?2
+             WHERE i.session_id=?1 AND i.id<>?3 AND json_extract(i.doc,'$.local_turn')=?4
+             ORDER BY i.sequence",
+        )?
+        .query_map(
+            params![root.target_session, root.human_id, root.id, local],
+            |row| row.get::<_, String>(0),
+        )?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    ids.into_iter()
+        .map(|id| {
+            super::interaction::instruction_on(conn, &id, root.human_id)?
+                .context("Joined original missing")
+        })
+        .collect()
+}
+
+/// Whether a joined original can follow its root from `joined` to `root`.
+fn joins_settlement(joined: Phase, root: Phase) -> bool {
+    joined != root
+        && matches!(
+            (joined, root),
+            (Phase::Queued, Phase::RetainedUnsent | Phase::Cancelled)
+                | (
+                    Phase::Submitting,
+                    Phase::Accepted | Phase::Rejected | Phase::Uncertain | Phase::Cancelled
+                )
+        )
+}
+
 fn telegram_forward_on(conn: &Connection, source: &SourceInput) -> Result<Option<Value>> {
     let Some(update) = source
         .update_id
@@ -2620,6 +2751,9 @@ impl Store {
             Phase::Queued,
             None,
         )?;
+        if !handoff_acknowledgement && harness == Harness::Antigravity {
+            bind_agy_batch_on(&tx, &current, local, &self.instance_id)?;
+        }
         tx.execute(
             "UPDATE sessions SET busy=1 WHERE id=?1",
             [current.target_session],
@@ -3517,6 +3651,21 @@ impl Store {
             Phase::Submitting,
             None,
         )?;
+        // The messages that joined this turn's prompt are submitted with it,
+        // or the prompt is not submitted at all.
+        for joined in agy_batch_on(&tx, &current, local)? {
+            if joined.phase != Phase::Queued || !current_on(&tx, &joined, &self.instance_id)? {
+                return Ok(false);
+            }
+            super::interaction::transport_on(
+                &tx,
+                &joined.id,
+                input.human_id,
+                local,
+                Phase::Submitting,
+                None,
+            )?;
+        }
 
         if let Some(resume) = evidence.claude_goal_resume {
             tx.execute(
@@ -3562,6 +3711,20 @@ impl Store {
             params![path, now_string(), key.chat_id, key.thread_id, human],
         )? == 1, "Selected topic workspace owner changed");
         Ok(())
+    }
+
+    /// The originals that joined the Antigravity turn `local` of `root`
+    /// and still wait for its submission, in capture order.
+    pub(crate) fn routed_portable_batch(
+        &self,
+        root: &Instruction,
+        local: i64,
+    ) -> Result<Vec<Instruction>> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        Ok(agy_batch_on(&conn, root, local)?
+            .into_iter()
+            .filter(|joined| joined.phase == Phase::Queued)
+            .collect())
     }
 
     pub(crate) fn routed_telegram_forward(&self, source: &SourceInput) -> Result<Option<Value>> {
@@ -4024,6 +4187,19 @@ impl Store {
             super::topic_publications::handoff_running_on(&tx, input, local)?;
             if let Some(entry) = projection_entry {
                 super::topic_publications::accepted_portable_original_on(&tx, input, local, entry)?;
+            }
+            for joined in agy_batch_on(&tx, &current, local)? {
+                tx.execute(
+                    "UPDATE interaction_instructions SET doc=json_set(doc,'$.native_input_accepted',json('true'))
+                     WHERE id=?1 AND phase='submitting'
+                     AND coalesce(json_extract(doc,'$.native_input_accepted'),0)=0",
+                    [&joined.id],
+                )?;
+                if let Some(entry) = projection_entry {
+                    super::topic_publications::accepted_portable_original_on(
+                        &tx, &joined, local, entry,
+                    )?;
+                }
             }
         }
         tx.commit()?;
@@ -5261,6 +5437,34 @@ impl Store {
                         )?;
                     }
                 }
+            }
+        }
+        // The messages that joined this turn's prompt settle as the root did:
+        // answered together, interrupted, unsent or uncertain together.
+        let settled = super::interaction::instruction_on(&tx, &input.id, input.human_id)?
+            .context("Routed input missing")?;
+        for joined in agy_batch_on(&tx, &settled, local)? {
+            if !joins_settlement(joined.phase, settled.phase) {
+                continue;
+            }
+            let anchor = settled
+                .native_turn
+                .as_deref()
+                .filter(|_| settled.phase == Phase::Accepted);
+            let joined = super::interaction::transport_on(
+                &tx,
+                &joined.id,
+                input.human_id,
+                local,
+                settled.phase,
+                anchor,
+            )?;
+            if settled.phase == Phase::Accepted
+                && let Some(entry) = projection_entry
+            {
+                super::topic_publications::accepted_portable_original_on(
+                    &tx, &joined, local, entry,
+                )?;
             }
         }
         // Gateway's own account of a turn it could not finish: the stage and
@@ -6912,6 +7116,169 @@ mod tests {
                 "{outcome}"
             );
         }
+    }
+
+    #[test]
+    fn antigravity_messages_queued_behind_a_turn_join_the_next_turn_together() {
+        // 2026-12-19, #Antigravity: messages the human sent while an agy turn
+        // ran were answered one turn each. Antigravity cannot be steered, so
+        // the ones queued behind a turn join the next turn's prompt together,
+        // in order, and each settles with that turn.
+        use crate::interaction::{ForegroundEngine, InteractionConfig, ReturnRoute};
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let defaults = super::super::tests::defaults();
+        let store = Store::open(file.path(), &[100], &defaults).unwrap();
+        let being = format!("dm:being:v1:{}", "A".repeat(43));
+        let cfg: InteractionConfig = serde_json::from_value(json!({
+            "human_id":100,"chat_id":100,"topic_id":1,
+            "targets":[{"topic_id":7,"name":"Antigravity","harness":"antigravity"}],
+            "antigravity_foreground":{"interaction_direct":true,"agy_cli":true,
+                "worker_command":["/fixture/agy"],
+                "transport":{"command":["/fixture/matrix"],"timeout_seconds":5,
+                    "source":{"kind":"body","being_ref":being,"embodiment_id":"embodiment:fixture"}}}
+        }))
+        .unwrap();
+        cfg.validate().unwrap();
+        let key = SessionKey::new(100, Some(7));
+        let (_, worker) = cfg.portable_route(key).unwrap();
+        let owner =
+            json!({"beingRef":being,"embodimentId":"embodiment:fixture","incarnationId":"current"});
+        let session = store.ensure_session(key, 100, &defaults).unwrap();
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT OR IGNORE INTO bot_state(key,value) VALUES('telegram_identity',?1)",
+                [json!({"id":123}).to_string()],
+            )
+            .unwrap();
+        let admit = |update: i64, text: &str| {
+            let source = SourceInput {
+                channel: "telegram:123".into(),
+                event_id: update.to_string(),
+                update_id: Some(update),
+                human_id: 100,
+                target_sessions: vec![session.id],
+                origin: ReturnRoute {
+                    chat_id: 100,
+                    thread_id: 7,
+                    message_id: Some(update + 1),
+                },
+                text: text.into(),
+                telegram_files: vec![],
+                telegram_album_members: vec![],
+                tribu_source: None,
+                transcription: None,
+            };
+            let raw = json!({"update_id":update,"direct_human_text":true,"message":{
+                "date":0,"message_id":update + 1,"message_thread_id":7,
+                "from":{"id":100,"is_bot":false,"first_name":"Human"},
+                "chat":{"id":100,"type":"supergroup"},"text":text}});
+            let conn = store.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO bot_state(key,value) VALUES('stop_input_epoch:'||?1,'initial')",
+                [update],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO incoming_updates(update_id,payload_json,status,instance_id,updated_at)
+                VALUES(?1,?2,'processing',?3,?4)",
+                params![update, raw.to_string(), store.instance_id, now_string()],
+            )
+            .unwrap();
+            drop(conn);
+            store
+                .interaction_admit_portable_topic(
+                    &source,
+                    key,
+                    (
+                        ForegroundEngine::Antigravity,
+                        &worker.transport.source,
+                        false,
+                    ),
+                    None,
+                )
+                .unwrap()
+                .0
+        };
+        let request = |text: &str| TurnRequest {
+            session_key: key,
+            from_user_id: 100,
+            prompt: text.into(),
+            runtime_instructions: None,
+            attachments: vec![],
+            review_mode: None,
+            override_search_mode: None,
+        };
+        // One message runs; three more arrive while it runs.
+        let first = admit(61, "First message.");
+        let (local, _) = store
+            .begin_routed_portable(&first, &request("First message."))
+            .unwrap()
+            .unwrap();
+        let second = admit(63, "Second message.");
+        let third = admit(65, "Third message.");
+        let fourth = admit(67, "/new");
+        let native = "3d0a8f86-0a73-4e0b-9b51-2e7a6f1c0a11";
+        let answer = |root: &Instruction, local: i64| {
+            assert!(
+                store
+                    .expose_routed_portable(
+                        root,
+                        local,
+                        &owner,
+                        &json!({"native_session_id":native}),
+                        false,
+                        Default::default()
+                    )
+                    .unwrap()
+            );
+            store
+                .finish_routed_portable(
+                    root,
+                    local,
+                    &json!({"phase":"completed","sessionId":native,"text":"Answer.",
+                        "terminalObserved":true,"workObserved":true}),
+                    None,
+                    None,
+                )
+                .unwrap();
+        };
+        answer(&first, local);
+        // The next turn takes the second message and the third one with it,
+        // in order; a command still keeps a turn of its own.
+        let (next, _) = store
+            .begin_routed_portable(&second, &request("Second message."))
+            .unwrap()
+            .unwrap();
+        let joined = store.routed_portable_batch(&second, next).unwrap();
+        assert_eq!(
+            joined.iter().map(|i| i.id.as_str()).collect::<Vec<_>>(),
+            [third.id.as_str()]
+        );
+        answer(&second, next);
+        let read = |i: &Instruction| store.interaction_instruction(&i.id, 100).unwrap().unwrap();
+        let (second, third, fourth) = (read(&second), read(&third), read(&fourth));
+        assert_eq!(second.phase, Phase::Accepted);
+        assert_eq!(
+            third.phase,
+            Phase::Accepted,
+            "the third message joined the turn"
+        );
+        assert_eq!(third.local_turn, Some(next));
+        assert_eq!(third.native_turn, second.native_turn);
+        assert_eq!(fourth.phase, Phase::Queued);
+        assert_eq!(fourth.local_turn, None);
+        assert_eq!(
+            store
+                .interaction_turn_inputs(next, 100)
+                .unwrap()
+                .iter()
+                .map(|i| i.id.as_str())
+                .collect::<Vec<_>>(),
+            [second.id.as_str(), third.id.as_str()]
+        );
     }
 
     #[test]

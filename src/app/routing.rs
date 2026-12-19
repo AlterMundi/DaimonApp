@@ -3534,6 +3534,22 @@ pub(super) fn finish_execution(
         }
     };
     let _ = app.shared.store.interaction_unfinished(root, human);
+    // Messages that joined an Antigravity root's turn end with it when the
+    // turn could not settle them, before the queue below is offered again.
+    if let Ok(Some(i)) = app.shared.store.interaction_instruction(root, human)
+        && i.target_execution
+            .as_ref()
+            .is_some_and(|binding| binding.harness == crate::execution::Harness::Antigravity)
+        && let Some(local) = i.local_turn
+        && let Ok(inputs) = app.shared.store.interaction_turn_inputs(local, human)
+    {
+        for joined in inputs.iter().filter(|joined| joined.id != root) {
+            let _ = app
+                .shared
+                .store
+                .interaction_unfinished_for_turn(&joined.id, human, local);
+        }
+    }
     let mut reported_root = false;
     if let Some(run) = run {
         if let Some(active) = &run.active
