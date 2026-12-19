@@ -1297,6 +1297,24 @@ impl Store {
         Ok(())
     }
 
+    /// Whether the root of an execution that just ended was returned to the
+    /// queue unexposed by its own attempt (an Antigravity batch proposal that
+    /// changed before exposure): queued and unbound after a turn it rooted.
+    pub(crate) fn interaction_returned_unexposed(&self, id: &str, human: i64) -> Result<bool> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        Ok(conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM interaction_instructions i
+             JOIN interaction_sources s ON s.id=i.input_id AND s.human_id=?2
+             WHERE i.id=?1 AND i.phase='queued' AND json_extract(i.doc,'$.local_turn') IS NULL
+               AND json_extract(i.doc,'$.target_execution.harness')='antigravity'
+               AND EXISTS(SELECT 1 FROM turns t JOIN bot_state b ON b.key='execution_root:'||t.id
+                   WHERE t.session_id=i.session_id AND t.status<>'running'
+                     AND json_extract(b.value,'$')=i.id))",
+            params![id, human],
+            |row| row.get(0),
+        )?)
+    }
+
     pub fn interaction_source(
         &self,
         id: &str,

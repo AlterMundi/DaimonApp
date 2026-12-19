@@ -1925,28 +1925,19 @@ impl Store {
         let tx = conn.transaction()?;
         let p = instruction_on(&tx, parent, human)?;
         let caller_owned = if let Some(local) = portable_local {
-            let root = instruction_on(&tx, turn, human)?;
-            let matches_root = p.id == root.id
-                || (p.phase == crate::interaction::TransportPhase::Accepted
-                    && p.local_turn == Some(local)
-                    && p.native_turn.as_deref() == Some(format!("gateway:claude:{turn}").as_str())
-                    && p.target_execution == root.target_execution
-                    && super::routed_portable::controller_parent_eligible_steer_on(
-                        &tx,
-                        &p,
-                        &self.instance_id,
-                    )?);
-            matches_root
-                && super::routed_portable::controller_parent_on(
-                    &tx,
-                    &root,
-                    caller,
-                    human,
-                    native,
-                    turn,
-                    local,
-                    &self.instance_id,
-                )?
+            // The parent is the request's own input, a current member of
+            // this execution under the rule its turn lists inputs by.
+            super::routed_portable::controller_turn_inputs_on(
+                &tx,
+                caller,
+                human,
+                native,
+                turn,
+                local,
+                &self.instance_id,
+            )?
+            .iter()
+            .any(|input| input.id == p.id)
         } else if native == crate::engine_flag::NEW_ENGINE {
             // A conversation of the new engine (#1728) has no native turn here:
             // its parent is the human original retained for it.

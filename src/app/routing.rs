@@ -109,7 +109,12 @@ pub(super) fn steers_settled(
 /// Reserve every enrolled owner execution before asynchronous preparation. A
 /// native control keeps its original return path; this marker is not human text
 /// or a fabricated application request.
-pub(super) fn begin(shared: &Arc<AppShared>, queued: &QueuedTurn) -> Result<Option<String>> {
+pub(super) fn begin(
+    app: &App,
+    queued: &QueuedTurn,
+    sender: &mpsc::UnboundedSender<QueuedTurn>,
+) -> Result<Option<String>> {
+    let shared = &app.shared;
     let pinned = queued.interaction.as_ref().is_some_and(|id| {
         shared
             .store
@@ -134,11 +139,14 @@ pub(super) fn begin(shared: &Arc<AppShared>, queued: &QueuedTurn) -> Result<Opti
             .interaction_instruction(id, queued.request.from_user_id)?
             .is_some_and(|i| i.phase == P::Queued)
     {
-        finished(
-            shared,
+        // The root left the queue while it waited (for worker capacity):
+        // only its reservation ends; what queued behind it is offered again.
+        release_unstarted(
+            app,
             queued.request.session_key,
             id,
             queued.request.from_user_id,
+            sender,
         );
         return Ok(None);
     }
@@ -2237,6 +2245,22 @@ pub(super) fn dispatch_admission_allowed(
     i: &Instruction,
     local_started: bool,
 ) -> Result<bool> {
+    admission_checked(shared, i, local_started, false)
+}
+
+/// The worker's check of the root it is about to run. A refusal retires that
+/// root's attempt alone: the inputs that queued behind it stay in its run for
+/// the end-of-turn pass that follows, each checked against its own admission.
+pub(super) fn worker_dispatch_allowed(shared: &Arc<AppShared>, i: &Instruction) -> Result<bool> {
+    admission_checked(shared, i, false, true)
+}
+
+fn admission_checked(
+    shared: &Arc<AppShared>,
+    i: &Instruction,
+    local_started: bool,
+    own_attempt_only: bool,
+) -> Result<bool> {
     let current = shared.store.stop_admission_epoch(i.target)?;
     let cfg = profile(shared)?;
     let route = cfg
@@ -2269,7 +2293,11 @@ pub(super) fn dispatch_admission_allowed(
             .get_user(i.human_id)?
             .is_some_and(|u| u.allowed)
     {
-        finished(shared, i.target, &i.id, i.human_id);
+        if own_attempt_only {
+            let _ = shared.store.interaction_unfinished(&i.id, i.human_id);
+        } else {
+            finished(shared, i.target, &i.id, i.human_id);
+        }
         if retained_silently(shared, i)? {
             return Ok(false);
         }
@@ -3533,7 +3561,32 @@ pub(super) fn finish_execution(
             None
         }
     };
-    let _ = app.shared.store.interaction_unfinished(root, human);
+    // A root its own attempt returned to the queue unexposed (its batch
+    // proposal changed) is not unfinished: it is offered again below.
+    let returned = app
+        .shared
+        .store
+        .interaction_returned_unexposed(root, human)
+        .unwrap_or(false);
+    if !returned {
+        let _ = app.shared.store.interaction_unfinished(root, human);
+    }
+    // Messages that joined an Antigravity root's turn end with it when the
+    // turn could not settle them, before the queue below is offered again.
+    if let Ok(Some(i)) = app.shared.store.interaction_instruction(root, human)
+        && i.target_execution
+            .as_ref()
+            .is_some_and(|binding| binding.harness == crate::execution::Harness::Antigravity)
+        && let Some(local) = i.local_turn
+        && let Ok(inputs) = app.shared.store.interaction_turn_inputs(local, human)
+    {
+        for joined in inputs.iter().filter(|joined| joined.id != root) {
+            let _ = app
+                .shared
+                .store
+                .interaction_unfinished_for_turn(&joined.id, human, local);
+        }
+    }
     let mut reported_root = false;
     if let Some(run) = run {
         if let Some(active) = &run.active
@@ -3553,28 +3606,14 @@ pub(super) fn finish_execution(
                 }
             }
         }
-        for id in app
-            .shared
-            .store
-            .interaction_priority_order(&run.pending, human)
-            .unwrap_or(run.pending)
-        {
-            if let Ok(Some(i)) = app.shared.store.interaction_instruction(&id, human)
-                && i.phase == P::Queued
-                && dispatch_allowed(&app.shared, &i).unwrap_or(false)
-            {
-                match reserve_run(&app.shared, &i) {
-                    Some(Some(active)) => {
-                        let _ = steer(app.clone(), i, active);
-                    }
-                    Some(None) if queue_root(&app.shared, &i, sender).is_err() => {
-                        finished(&app.shared, key, &i.id, human);
-                        failure(app.shared.clone(), &i.id, human, "continuation unavailable");
-                    }
-                    Some(None) | None => {}
-                }
-            }
+        // A root returned unexposed is placed before the inputs that queued
+        // behind it; offer_pending keeps that order within its rank.
+        let mut pending = run.pending;
+        if returned {
+            pending.retain(|id| id != root);
+            pending.insert(0, root.to_owned());
         }
+        offer_pending(app, key, human, pending, sender);
     }
     if let Some(error) = error
         && !reported_root
@@ -3615,11 +3654,26 @@ pub(super) fn release_unstarted(
         ?key,
         "Released a topic reservation whose head was no longer queued"
     );
+    offer_pending(app, key, human, run.pending, sender);
+}
+
+/// The one handoff of a topic's queue when its reservation ends, after a
+/// turn or with no turn at all. The store's priority order offers the paired
+/// human's own originals before attributed work (session-authored or Tribu inputs),
+/// each rank in the order it queued; each input is checked against its own
+/// admission, then steered into a running turn or queued as a new root.
+fn offer_pending(
+    app: &App,
+    key: SessionKey,
+    human: i64,
+    pending: Vec<String>,
+    sender: &mpsc::UnboundedSender<QueuedTurn>,
+) {
     for id in app
         .shared
         .store
-        .interaction_priority_order(&run.pending, human)
-        .unwrap_or(run.pending)
+        .interaction_priority_order(&pending, human)
+        .unwrap_or(pending)
     {
         if let Ok(Some(i)) = app.shared.store.interaction_instruction(&id, human)
             && i.phase == P::Queued
@@ -4433,5 +4487,307 @@ mod steer_gate_tests {
                 .get(&target)
                 .is_none()
         );
+    }
+}
+
+#[cfg(test)]
+mod worker_refusal_tests {
+    use super::*;
+    use crate::interaction::{RequestRelation, ReturnRoute, SourceInput};
+
+    fn session(app: &App, topic: i64) -> crate::models::SessionRecord {
+        let store = &app.shared.store;
+        let key = SessionKey::new(100, Some(topic));
+        store
+            .ensure_session(key, 100, &super::super::tests::sample_defaults())
+            .unwrap();
+        store
+            .set_session_codex_thread(key, &format!("native-{topic}"))
+            .unwrap();
+        store.get_session(key).unwrap().unwrap()
+    }
+
+    /// A human original captured in `topic` through Conversation, admitted
+    /// in the current Stop generation.
+    fn original(app: &App, topic: &crate::models::SessionRecord, text: &str) -> Instruction {
+        let store = &app.shared.store;
+        let event = uuid::Uuid::now_v7().to_string();
+        let binding = store
+            .interaction_presentation_list(100, topic.key, 0, 0)
+            .unwrap()["binding"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        store
+            .conversation_input_capture_files(
+                100,
+                topic.key,
+                &binding,
+                &event,
+                text,
+                None,
+                None,
+                None,
+                vec![],
+                true,
+            )
+            .unwrap();
+        let (instruction, _) = store
+            .interaction_admit(
+                &SourceInput {
+                    telegram_files: vec![],
+                    telegram_album_members: Vec::new(),
+                    tribu_source: None,
+                    transcription: None,
+                    channel: "conversation".into(),
+                    event_id: event,
+                    update_id: None,
+                    human_id: 100,
+                    target_sessions: vec![topic.id],
+                    origin: ReturnRoute {
+                        chat_id: 100,
+                        thread_id: topic.key.thread_id,
+                        message_id: None,
+                    },
+                    text: text.into(),
+                },
+                topic.key,
+                RequestRelation::New,
+            )
+            .unwrap();
+        let epoch = store.stop_admission_epoch(topic.key).unwrap();
+        store
+            .interaction_bind_epoch(&instruction.id, 100, &epoch)
+            .unwrap();
+        store
+            .interaction_instruction(&instruction.id, 100)
+            .unwrap()
+            .unwrap()
+    }
+
+    /// The instruction runs in its own native turn of `topic` and is accepted.
+    fn accept(app: &App, topic: &crate::models::SessionRecord, i: &Instruction, turn: &str) {
+        let store = &app.shared.store;
+        let local = store
+            .record_turn_started(
+                topic.id,
+                &crate::models::TurnRequest {
+                    session_key: topic.key,
+                    from_user_id: 100,
+                    prompt: i.text.clone(),
+                    runtime_instructions: None,
+                    attachments: vec![],
+                    review_mode: None,
+                    override_search_mode: None,
+                },
+            )
+            .unwrap();
+        store
+            .record_turn_native_thread(local, topic.codex_thread_id.as_deref().unwrap())
+            .unwrap();
+        store
+            .interaction_transport(&i.id, 100, local, P::Submitting, None)
+            .unwrap();
+        store
+            .interaction_transport(&i.id, 100, local, P::Accepted, Some(turn))
+            .unwrap();
+    }
+
+    fn phase(app: &App, i: &Instruction) -> P {
+        app.shared
+            .store
+            .interaction_instruction(&i.id, 100)
+            .unwrap()
+            .unwrap()
+            .phase
+    }
+
+    #[tokio::test]
+    async fn a_refused_stale_root_leaves_a_fresh_request_behind_it_for_the_end_of_turn_pass() {
+        // Review of #1772, round 6: a stale root waits in its worker while a
+        // fresh session request is admitted behind it. The worker's refusal
+        // retires that root's attempt alone; the request is checked against
+        // its own admission at the end of the turn and runs exactly once.
+        let (mut app, _db) = super::super::tests::sample_app();
+        Arc::get_mut(&mut app.shared).unwrap().config.interaction = Some(
+            serde_json::from_value(
+                serde_json::json!({"human_id":100,"chat_id":100,"topic_id":1,
+                "targets":[{"topic_id":8,"name":"Caller"},{"topic_id":9,"name":"Target"}]}),
+            )
+            .unwrap(),
+        );
+        let store = &app.shared.store;
+        let caller = session(&app, 8);
+        let target = session(&app, 9);
+        let stale = original(&app, &target, "Old direction.");
+        assert!(dispatch_allowed(&app.shared, &stale).unwrap());
+        assert_eq!(
+            reserve_run(&app.shared, &stale).map(|a| a.is_some()),
+            Some(false)
+        );
+        // A Stop and its release retire the stale root's generation while it
+        // waits in the worker queue.
+        let (mut stop, _) = store.stop_begin(100, "fixture-stop").unwrap();
+        stop.phase = "released".into();
+        store.stop_save(&stop, "stopping").unwrap();
+        assert!(!store.stop_fenced(target.key).unwrap());
+        // A fresh session request to the topic, from an accepted original.
+        let parent = original(&app, &caller, "Ask the other topic.");
+        accept(&app, &caller, &parent, "turn-8");
+        let (_, fresh, created) = store
+            .interaction_session_request(
+                caller.key,
+                100,
+                "native-8",
+                "turn-8",
+                &parent.id,
+                "fixture",
+                target.key,
+                "A fresh request.",
+                &Default::default(),
+            )
+            .unwrap();
+        assert!(created && phase(&app, &fresh) == P::Queued);
+        assert!(dispatch_allowed(&app.shared, &fresh).unwrap());
+        assert!(
+            reserve_run(&app.shared, &fresh).is_none(),
+            "it waits behind the stale root"
+        );
+        // The worker refuses the stale root.
+        assert!(!worker_dispatch_allowed(&app.shared, &stale).unwrap());
+        assert_eq!(
+            phase(&app, &stale),
+            P::RetainedUnsent,
+            "the old generation stays unsent"
+        );
+        assert_eq!(phase(&app, &fresh), P::Queued);
+        let (sender, mut receiver) = mpsc::unbounded_channel();
+        finish_execution(&app, target.key, &stale.id, 100, None, &sender);
+        let queued = receiver.try_recv().expect("the fresh request is offered");
+        assert_eq!(queued.interaction.as_deref(), Some(fresh.id.as_str()));
+        assert!(receiver.try_recv().is_err(), "offered exactly once");
+        accept(&app, &target, &fresh, "turn-9");
+        assert_eq!(phase(&app, &fresh), P::Accepted);
+        assert_eq!(phase(&app, &stale), P::RetainedUnsent);
+        finish_execution(&app, target.key, &fresh.id, 100, None, &sender);
+        assert!(receiver.try_recv().is_err(), "nothing is replayed");
+    }
+
+    /// Root A of topic 9 reserved and handed to its worker; a fresh session
+    /// request from topic 8 is admitted behind it.
+    fn reserved_root_with_fresh_request(
+        app: &App,
+    ) -> (
+        SessionKey,
+        Instruction,
+        Instruction,
+        QueuedTurn,
+        mpsc::UnboundedSender<QueuedTurn>,
+        mpsc::UnboundedReceiver<QueuedTurn>,
+    ) {
+        let store = &app.shared.store;
+        let caller = session(app, 8);
+        let target = session(app, 9);
+        let a = original(app, &target, "A.");
+        assert_eq!(
+            reserve_run(&app.shared, &a).map(|a| a.is_some()),
+            Some(false)
+        );
+        let (sender, mut receiver) = mpsc::unbounded_channel();
+        queue_root(&app.shared, &a, &sender).unwrap();
+        let queued = receiver.try_recv().expect("A is handed to its worker");
+        let parent = original(app, &caller, "Ask the other topic.");
+        accept(app, &caller, &parent, "turn-8");
+        let (_, fresh, created) = store
+            .interaction_session_request(
+                caller.key,
+                100,
+                "native-8",
+                "turn-8",
+                &parent.id,
+                "fixture",
+                target.key,
+                "A fresh request.",
+                &Default::default(),
+            )
+            .unwrap();
+        assert!(created && phase(app, &fresh) == P::Queued);
+        assert!(dispatch_allowed(&app.shared, &fresh).unwrap());
+        assert!(
+            reserve_run(&app.shared, &fresh).is_none(),
+            "it waits behind A"
+        );
+        (target.key, a, fresh, queued, sender, receiver)
+    }
+
+    fn retire(app: &App, a: &Instruction) {
+        assert!(
+            app.shared
+                .store
+                .interaction_cancel_unsent(&a.id, 100)
+                .unwrap()
+        );
+    }
+
+    /// The fresh request is offered exactly once and accepted once; A stays
+    /// cancelled.
+    fn fresh_runs_once(
+        app: &App,
+        a: &Instruction,
+        fresh: &Instruction,
+        receiver: &mut mpsc::UnboundedReceiver<QueuedTurn>,
+    ) {
+        let queued = receiver.try_recv().expect("the fresh request is offered");
+        assert_eq!(queued.interaction.as_deref(), Some(fresh.id.as_str()));
+        assert!(receiver.try_recv().is_err(), "offered exactly once");
+        let target = session(app, 9);
+        accept(app, &target, fresh, "turn-9");
+        assert_eq!(phase(app, fresh), P::Accepted);
+        assert_eq!(phase(app, a), P::Cancelled);
+    }
+
+    fn interaction_app() -> (App, tempfile::NamedTempFile) {
+        let (mut app, db) = super::super::tests::sample_app();
+        Arc::get_mut(&mut app.shared).unwrap().config.interaction = Some(
+            serde_json::from_value(
+                serde_json::json!({"human_id":100,"chat_id":100,"topic_id":1,
+                "targets":[{"topic_id":8,"name":"Caller"},{"topic_id":9,"name":"Target"}]}),
+            )
+            .unwrap(),
+        );
+        (app, db)
+    }
+
+    #[tokio::test]
+    async fn a_root_retired_before_the_worker_phase_check_hands_its_queue_on() {
+        // Review of #1772, round 7: an unstarted root that disappears ends
+        // only its reservation; the request behind it runs on its own.
+        let (app, _db) = interaction_app();
+        let (key, a, fresh, _, sender, mut receiver) = reserved_root_with_fresh_request(&app);
+        retire(&app, &a);
+        // The worker finds A no longer queued before any capacity wait.
+        release_unstarted(&app, key, &a.id, 100, &sender);
+        fresh_runs_once(&app, &a, &fresh, &mut receiver);
+    }
+
+    #[tokio::test]
+    async fn a_root_retired_during_the_capacity_wait_hands_its_queue_on() {
+        let (app, _db) = interaction_app();
+        let (_, a, fresh, queued, sender, mut receiver) = reserved_root_with_fresh_request(&app);
+        // Retired while its worker waits for capacity: begin sees it.
+        retire(&app, &a);
+        assert_eq!(begin(&app, &queued, &sender).unwrap(), None);
+        fresh_runs_once(&app, &a, &fresh, &mut receiver);
+    }
+
+    #[tokio::test]
+    async fn a_root_retired_just_after_begin_hands_its_queue_on() {
+        let (app, _db) = interaction_app();
+        let (key, a, fresh, queued, sender, mut receiver) = reserved_root_with_fresh_request(&app);
+        assert_eq!(begin(&app, &queued, &sender).unwrap(), Some(a.id.clone()));
+        retire(&app, &a);
+        // Its preparation finds it gone; the execution ends unstarted.
+        finish_execution(&app, key, &a.id, 100, None, &sender);
+        fresh_runs_once(&app, &a, &fresh, &mut receiver);
     }
 }

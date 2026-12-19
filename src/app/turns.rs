@@ -176,7 +176,7 @@ pub(super) async fn process_turn(
         if instruction.phase != crate::interaction::TransportPhase::Queued {
             return Ok(());
         }
-        if !super::routing::dispatch_allowed(&shared, &instruction)? {
+        if !super::routing::worker_dispatch_allowed(&shared, &instruction)? {
             return Ok(());
         }
         acknowledged_codex_work = shared

@@ -29,6 +29,23 @@ pub(crate) struct ConsoleUnansweredReceipt {
     pub root_id: Uuid,
 }
 
+/// The outcome reason of an Antigravity prompt refused at exposure only
+/// because one of the messages proposed to join it changed meanwhile.
+pub(crate) const AGY_PROPOSAL_CHANGED: &str = "agy_batch_proposal_changed";
+
+/// An Antigravity exposure refused because a proposed message changed: the
+/// proposal alone is cancelled, and its root goes back to the queue.
+#[derive(Debug)]
+pub(crate) struct AgyProposalChanged;
+
+impl std::fmt::Display for AgyProposalChanged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("A message proposed to join this prompt changed before exposure")
+    }
+}
+
+impl std::error::Error for AgyProposalChanged {}
+
 #[derive(Debug)]
 pub(crate) struct ClaudeContextUnavailable;
 
@@ -1060,6 +1077,9 @@ fn telegram_album_matches_on(
     Ok(album_text(captions.iter().map(String::as_str)) == source.text)
 }
 
+mod agy_batch;
+use agy_batch::*;
+
 fn telegram_forward_on(conn: &Connection, source: &SourceInput) -> Result<Option<Value>> {
     let Some(update) = source
         .update_id
@@ -1376,6 +1396,76 @@ pub(super) fn controller_parent_eligible_steer_on(
             && paired_host_access_on(conn, input)?
             && current_on(conn, input, instance)?,
     )
+}
+
+/// The inputs of one routed portable controller turn, root first: the one
+/// rule for what the turn's tools list as its inputs and for what a session
+/// request may name as its parent. Beside the verified root, an input counts
+/// only as a current, accepted member of this very execution: the paired
+/// human's own input, bound by the same writer to the same local turn,
+/// native thread and route binding, and either a Claude steer accepted into
+/// the root's native turn or an Antigravity message that joined the root's
+/// prompt in its Stop generation and whose submission the native input
+/// confirmed. A proposed, unaccepted, stale or other-turn input is not one,
+/// and no input stands in for another.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn controller_turn_inputs_on(
+    conn: &Connection,
+    caller: SessionKey,
+    human: i64,
+    native: &str,
+    turn: &str,
+    local: i64,
+    instance: &str,
+) -> Result<Vec<Instruction>> {
+    let Some(root) = super::interaction::instruction_on(conn, turn, human)? else {
+        return Ok(Vec::new());
+    };
+    if !controller_parent_on(conn, &root, caller, human, native, turn, local, instance)? {
+        return Ok(Vec::new());
+    }
+    let ids = conn
+        .prepare(
+            "SELECT i.id FROM interaction_instructions i
+             JOIN interaction_sources s ON s.id=i.input_id AND s.human_id=?2
+             WHERE i.session_id=?1 AND i.id<>?3 AND i.instance_id=?5
+               AND json_extract(i.doc,'$.local_turn')=?4
+             ORDER BY i.sequence",
+        )?
+        .query_map(
+            params![root.target_session, human, root.id, local, instance],
+            |row| row.get::<_, String>(0),
+        )?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let anchor = format!("gateway:claude:{turn}");
+    let mut inputs = vec![root.clone()];
+    for id in ids {
+        let Some(input) = super::interaction::instruction_on(conn, &id, human)? else {
+            continue;
+        };
+        let same_execution = input.human_id == human
+            && input.target == root.target
+            && input.local_turn == Some(local)
+            && input.native_thread == root.native_thread
+            && input.target_execution == root.target_execution;
+        let steer =
+            input.phase == Phase::Accepted && input.native_turn.as_deref() == Some(anchor.as_str());
+        let joined = input
+            .target_execution
+            .as_ref()
+            .is_some_and(|binding| binding.harness == Harness::Antigravity)
+            && input.phase == Phase::Submitting
+            && input.native_input_accepted
+            && input.admission_epoch.is_some()
+            && input.admission_epoch == root.admission_epoch;
+        if same_execution
+            && (steer || (joined && agy_batch_member_on(conn, &input)?))
+            && controller_parent_eligible_steer_on(conn, &input, instance)?
+        {
+            inputs.push(input);
+        }
+    }
+    Ok(inputs)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2266,7 +2356,10 @@ impl Store {
                     t.resident_output_anchor
              FROM turns t JOIN interaction_instructions i ON json_extract(i.doc,'$.local_turn')=t.id
              WHERE t.status='running' AND t.resident_attempt IS NOT NULL AND i.phase='submitting'
-               AND t.session_id=i.session_id ORDER BY t.id",
+               AND t.session_id=i.session_id
+               AND NOT EXISTS(SELECT 1 FROM bot_state root WHERE root.key='execution_root:'||t.id
+                   AND json_extract(root.value,'$') IS NOT NULL AND json_extract(root.value,'$')<>i.id)
+             ORDER BY t.id",
         )?;
         let rows = statement.query_map([], |r| {
             Ok((
@@ -2311,6 +2404,14 @@ impl Store {
         if !receiving_binding_current_on(&tx, input, &self.instance_id)? {
             return Ok(false);
         }
+        let previous: Option<String> = tx
+            .query_row(
+                "SELECT instance_id FROM interaction_instructions WHERE id=?1",
+                [&input.id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .flatten();
         let adopted = tx.execute(
             "UPDATE interaction_instructions SET instance_id=?1
              WHERE id=?2 AND phase='submitting' AND EXISTS(SELECT 1 FROM turns t
@@ -2349,6 +2450,27 @@ impl Store {
                     "UPDATE interaction_instructions SET instance_id=?2 WHERE id=?1",
                     params![id, self.instance_id],
                 )?;
+            }
+            // One collector owns the attempt and every message submitted in
+            // it: the originals that joined the root's prompt move with it.
+            if let Some(local) = input.local_turn {
+                for joined in agy_batch_on(&tx, input, local)? {
+                    anyhow::ensure!(
+                        joined.phase == Phase::Submitting
+                            && joined.target_execution == input.target_execution
+                            && joined.native_thread == input.native_thread
+                            && joined.admission_epoch == input.admission_epoch,
+                        "Joined original changed its owner, turn or execution binding"
+                    );
+                    anyhow::ensure!(
+                        tx.execute(
+                            "UPDATE interaction_instructions SET instance_id=?2
+                             WHERE id=?1 AND phase='submitting' AND instance_id IS ?3",
+                            params![joined.id, self.instance_id, previous],
+                        )? == 1,
+                        "Joined original is owned by another writer"
+                    );
+                }
             }
         }
         tx.commit()?;
@@ -2437,6 +2559,9 @@ pub(crate) struct RoutedStartupEvidence<'a> {
     pub project: Option<(&'a ProjectStartup, SessionKey)>,
     /// The pending migration continuity seed this Claude turn carries.
     pub continuity: Option<&'a super::ContinuitySeed>,
+    /// The ids of the Antigravity messages proposed to join this prompt, in
+    /// capture order (`propose_routed_portable_batch`).
+    pub joined: &'a [String],
 }
 
 impl Store {
@@ -3517,6 +3642,36 @@ impl Store {
             Phase::Submitting,
             None,
         )?;
+        // The messages proposed for this prompt join the turn only here, with
+        // its root: each exact one still queued, unbound, admitted and in this
+        // Stop generation, in capture order. Otherwise the prompt is not
+        // submitted, and nothing was bound that a restart could strand.
+        if !evidence.joined.is_empty() && harness != Harness::Antigravity {
+            anyhow::bail!("Only an Antigravity prompt takes joined messages");
+        }
+        let mut after = current.sequence;
+        let mut proposal_changed = false;
+        for id in evidence.joined {
+            let joined = super::interaction::instruction_on(&tx, id, input.human_id)?
+                .filter(|joined| joined.sequence > after);
+            let Some(joined) = joined else {
+                proposal_changed = true;
+                break;
+            };
+            if !agy_batch_member_current_on(&tx, &current, &joined, &self.instance_id)? {
+                proposal_changed = true;
+                break;
+            }
+            after = joined.sequence;
+            for phase in [Phase::Queued, Phase::Submitting] {
+                super::interaction::transport_on(&tx, id, input.human_id, local, phase, None)?;
+            }
+        }
+        if proposal_changed {
+            // An invalid proposal cancels only itself: nothing of this
+            // exposure is written, and the prompt that carries it is not sent.
+            return Err(AgyProposalChanged.into());
+        }
 
         if let Some(resume) = evidence.claude_goal_resume {
             tx.execute(
@@ -3562,6 +3717,39 @@ impl Store {
             params![path, now_string(), key.chat_id, key.thread_id, human],
         )? == 1, "Selected topic workspace owner changed");
         Ok(())
+    }
+
+    /// The prompt of `root`'s Antigravity turn with the human's messages
+    /// that queued behind it, each with its header and client-surface line,
+    /// within the rendered budget; and the ids of those messages, which join
+    /// the turn only when it is exposed.
+    pub(crate) fn propose_routed_portable_batch(
+        &self,
+        root: &Instruction,
+        prompt: &str,
+    ) -> Result<(String, Vec<String>)> {
+        let proposal = propose_agy_batch_on(
+            &self.conn.lock().expect("store mutex poisoned"),
+            root,
+            &self.instance_id,
+        )?;
+        let mut rendered = prompt.to_owned();
+        let mut joined = Vec::new();
+        for next in proposal {
+            let segment = format!(
+                "\n\n{AGY_JOINED_MESSAGE}\n{}",
+                crate::client_surface::prefixed(
+                    self.interaction_client_surface(&next.id, next.human_id)?,
+                    &next.text,
+                )
+            );
+            if rendered.len() + segment.len() > AGY_BATCH_BUDGET {
+                break;
+            }
+            rendered.push_str(&segment);
+            joined.push(next.id);
+        }
+        Ok((rendered, joined))
     }
 
     pub(crate) fn routed_telegram_forward(&self, source: &SourceInput) -> Result<Option<Value>> {
@@ -3981,6 +4169,20 @@ impl Store {
 
     /// Record incorporation separately from result settlement. Preparation and
     /// transport commitment alone supply no native acceptance evidence.
+    /// The inputs of a routed portable controller turn, root first, under
+    /// the one membership rule its session requests are admitted by.
+    pub(crate) fn routed_portable_controller_inputs(
+        &self,
+        caller: SessionKey,
+        human: i64,
+        native: &str,
+        turn: &str,
+        local: i64,
+    ) -> Result<Vec<Instruction>> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        controller_turn_inputs_on(&conn, caller, human, native, turn, local, &self.instance_id)
+    }
+
     pub(crate) fn record_routed_input_acceptance(
         &self,
         input: &Instruction,
@@ -4024,6 +4226,19 @@ impl Store {
             super::topic_publications::handoff_running_on(&tx, input, local)?;
             if let Some(entry) = projection_entry {
                 super::topic_publications::accepted_portable_original_on(&tx, input, local, entry)?;
+            }
+            for joined in agy_batch_on(&tx, &current, local)? {
+                tx.execute(
+                    "UPDATE interaction_instructions SET doc=json_set(doc,'$.native_input_accepted',json('true'))
+                     WHERE id=?1 AND phase='submitting'
+                     AND coalesce(json_extract(doc,'$.native_input_accepted'),0)=0",
+                    [&joined.id],
+                )?;
+                if let Some(entry) = projection_entry {
+                    super::topic_publications::accepted_portable_original_on(
+                        &tx, &joined, local, entry,
+                    )?;
+                }
             }
         }
         tx.commit()?;
@@ -4780,6 +4995,12 @@ impl Store {
             current.local_turn == Some(local),
             "Retained routed attempt changed"
         );
+        // A root never exposed only because its batch proposal changed, and
+        // still authorized on its own, goes back to the queue.
+        let proposal_changed = current.phase == Phase::Queued
+            && outcome["phase"] == "not_submitted"
+            && outcome["reason"] == AGY_PROPOSAL_CHANGED
+            && current_on(&tx, &current, &self.instance_id)?;
         if closed_resident {
             let attempt = outcome["residentAttempt"]
                 .as_str()
@@ -4975,6 +5196,12 @@ impl Store {
                 Phase::Accepted,
                 Some(&anchor),
             )?;
+            // The messages that joined this turn's prompt were answered with
+            // it: they are accepted before the result's returns are reserved,
+            // so the answer reaches each request it covers.
+            let accepted = super::interaction::instruction_on(&tx, &input.id, input.human_id)?
+                .context("Routed input missing")?;
+            settle_batch_on(&tx, &accepted, local, projection_entry)?;
             let mut followups = Vec::new();
             let mut covered_steers = 0;
             if let Some(results) = outcome["steerResults"].as_array() {
@@ -5263,6 +5490,25 @@ impl Store {
                 }
             }
         }
+        // The messages that joined this turn's prompt settle as the root did
+        // when the turn took it (answered, interrupted or uncertain). Any
+        // other joined message goes back to the queue as if it never joined.
+        let mut settled = super::interaction::instruction_on(&tx, &input.id, input.human_id)?
+            .context("Routed input missing")?;
+        // It is restored exactly as a joined message is: queued, unbound,
+        // with its own document and place in the order. The ordinary pass
+        // at the end of the turn offers it again, oldest first, with a
+        // fresh proposal. A fenced (stopped) root stays retained.
+        if proposal_changed && settled.phase == Phase::RetainedUnsent {
+            tx.execute(
+                "UPDATE interaction_instructions SET phase='queued' WHERE id=?1 AND phase='retained_unsent'",
+                [&input.id],
+            )?;
+            requeue_joined_on(&tx, &current)?;
+            settled = super::interaction::instruction_on(&tx, &input.id, input.human_id)?
+                .context("Routed input missing")?;
+        }
+        settle_batch_on(&tx, &settled, local, projection_entry)?;
         // Gateway's own account of a turn it could not finish: the stage and
         // certainty come from the exposure receipt this transaction reads.
         if let Some(failure) = outcome.get(crate::interaction::delivery_failure::OUTCOME_KEY) {
@@ -5442,6 +5688,9 @@ impl Store {
         Ok(deliveries)
     }
 }
+
+#[cfg(test)]
+mod agy_batch_tests;
 
 #[cfg(test)]
 mod tests {

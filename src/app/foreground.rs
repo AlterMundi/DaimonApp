@@ -4305,6 +4305,25 @@ pub(super) async fn run_routed_portable(
     let Some((local, routed_host_access)) = store.begin_routed_portable(input, request)? else {
         return Ok(());
     };
+    // Antigravity cannot take a message into its running turn: the human's
+    // messages that queued behind it are proposed for this turn's prompt, each
+    // with its own surface line, as Codex and Claude take them at a turn's
+    // start. They join the turn only when it is exposed.
+    let joined = if engine == ForegroundEngine::Antigravity {
+        store.propose_routed_portable_batch(input, &request.prompt)?
+    } else {
+        (request.prompt.clone(), Vec::new())
+    };
+    let batched_request;
+    let request = if joined.1.is_empty() {
+        request
+    } else {
+        batched_request = crate::models::TurnRequest {
+            prompt: joined.0.clone(),
+            ..request.clone()
+        };
+        &batched_request
+    };
     let human_authored = author.is_none();
     let original_source = store.interaction_source(&input.id, input.human_id)?;
     let forwarded = store.routed_telegram_forward(&original_source)?.is_some();
@@ -4707,6 +4726,7 @@ pub(super) async fn run_routed_portable(
             let mut exposed = false;
             let mut quote_unavailable = false;
             let mut session_changed = false;
+            let mut proposal_changed = false;
             let controller = ((engine == ForegroundEngine::Claude || config.agy_cli || bounded_acp) && routed_host_access && paired_work)
                 .then_some(WorkerController {
                     app,
@@ -4896,12 +4916,17 @@ pub(super) async fn run_routed_portable(
                         interruption: interruption.as_ref(),
                         project: verified_checkpoint.as_ref().map(|startup| (startup, cfg.entry())),
                         continuity: continuity.as_ref(),
+                        joined: &joined.1,
                         ..Default::default()
                     };
                     exposed = match store.expose_routed_portable(input, local, &body, &prepared, routed_host_access, evidence) {
                         Ok(exposed) => exposed,
                         Err(error) if error.is::<crate::store::ClaudeContextUnavailable>() => {
                             quote_unavailable = true;
+                            false
+                        }
+                        Err(error) if error.is::<crate::store::AgyProposalChanged>() => {
+                            proposal_changed = true;
                             false
                         }
                         Err(error) => return Err(error),
@@ -4921,6 +4946,9 @@ pub(super) async fn run_routed_portable(
             }
             if session_changed {
                 return Ok(json!({"phase":"not_submitted","reason":"topic_native_session_unavailable"}));
+            }
+            if proposal_changed {
+                return Ok(json!({"phase":"not_submitted","reason":crate::store::AGY_PROPOSAL_CHANGED}));
             }
             reaped_exposed_writer = exposed && result.is_err() && config.resident_worker.is_none();
             if result.as_ref().is_err_and(|error| error.is::<crate::store::ClaudeGoalResumeUnavailable>()) {

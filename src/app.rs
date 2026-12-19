@@ -4059,7 +4059,7 @@ impl App {
                         .ok()
                         .map(|r| (id.clone(), r.attempts))
                 });
-                let (registration, result) = match routing::begin(&shared, &turn) {
+                let (registration, result) = match routing::begin(&app, &turn, &tx) {
                     Ok(registration) => {
                         let result = match capacity {
                             Ok(lease) => {
