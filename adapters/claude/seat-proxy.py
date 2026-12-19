@@ -163,8 +163,13 @@ def classify_request(headers, payload):
     compaction and auxiliary requests (titles, memory passes) are not counted;
     otherwise the last message decides. The fingerprint (message count and
     text, hashed) makes a retried request the same turn and a human repeating
-    the same words a new one. `digest` (account-pool.py turn_digest) is what a
-    body declares for a typed turn. The context has counts and flags only.
+    the same words a new one. `digests` (account-pool.py turn_digest) are the
+    candidates for what a body declared for a typed turn: the whole last message
+    first, then each typed message and text block of the user messages that
+    start the turn. Claude Code adds its own plain text next to the typed
+    prompt (2.1.325: "The date has changed..." after a day boundary), so the
+    whole message alone no longer equals what the body typed and declared.
+    The context has counts and flags only.
     """
     lowered = {key.lower(): value for key, value in headers.items()}
     if (lowered.get("x-claude-code-auxiliary-type") or lowered.get("x-claude-code-compaction")
@@ -198,12 +203,40 @@ def classify_request(headers, payload):
     if kind not in ("human", "continuation", "automatic"):
         return ("tool" if kind == "tool" else "unknown"), None, context, None
     content = last.get("content")
-    typed = content if isinstance(content, str) else "".join(
-        block["text"] for block in content if isinstance(block, dict) and block.get("type") == "text"
-        and isinstance(block.get("text"), str))
     text = json.dumps(content, sort_keys=True)
     return (kind, hashlib.sha256(f"{len(messages)}:{text}".encode()).hexdigest(), context,
-            pooler.turn_digest(typed))
+            typed_digests(messages))
+
+
+def typed_texts(content):
+    """The typed text blocks of one message's content (a string is one block)."""
+    if isinstance(content, str):
+        return [content]
+    return [block["text"] for block in content if isinstance(block, dict) and block.get("type") == "text"
+            and isinstance(block.get("text"), str)] if isinstance(content, list) else []
+
+
+def typed_digests(messages):
+    """Candidate turn digests, whole last message first, then each typed message and block of the turn's start.
+
+    The turn's start is the run of user messages after the last assistant
+    message (Claude Code may send its own notices as separate or merged user
+    messages); a message carrying a tool result ends the run.
+    """
+    found = [pooler.turn_digest("".join(typed_texts(messages[-1].get("content"))))]
+    for message in reversed(messages):
+        if not isinstance(message, dict) or message.get("role") != "user":
+            break
+        content = message.get("content")
+        if isinstance(content, list) and any(isinstance(block, dict) and block.get("type") == "tool_result"
+                                             for block in content):
+            break
+        blocks = typed_texts(content)
+        for text in ["".join(blocks), *blocks]:
+            digest = pooler.turn_digest(text)
+            if text.strip() and digest not in found:
+                found.append(digest)
+    return tuple(found)
 
 
 class UsageMeter:
@@ -519,11 +552,11 @@ def make_handler(body_name, cap, pool_path, allowance, per_slot, upstream, log, 
             # The breaker guards native sessions' inference; token counting is free work.
             guard = session != "none" and self.path.split("?")[0] == "/v1/messages"
             if guard:
-                kind, fingerprint, context, digest = classify_request(self.headers, payload)
+                kind, fingerprint, context, digests = classify_request(self.headers, payload)
                 if kind == "human":
                     # Human only when the body declared it (Gateway's marker), or by the
                     # text heuristic for a body explicitly configured with it.
-                    declared = pooler.declared_origin(pool, key=key, digest=digest)
+                    declared = pooler.declared_origin(pool, key=key, digests=digests)
                     if declared != "human" and (declared == "automatic" or human_signal != "heuristic"):
                         kind = "automatic"
                 observed = pooler.breaker_observe(pool, key=key, kind=kind, fingerprint=fingerprint,

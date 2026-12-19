@@ -12,6 +12,7 @@ import sys
 import threading
 import time
 import unittest
+from unittest.mock import patch
 
 console_spec = importlib.util.spec_from_file_location("console_worker", Path(__file__).with_name("console-worker.py"))
 console = importlib.util.module_from_spec(console_spec)
@@ -200,7 +201,7 @@ class SeatProxyTest(unittest.TestCase):
         self.assertEqual(proxy.classify_request({"x-claude-code-auxiliary-type": "generate_session_title"},
                                                 self.turn(1, "title"))[0], "auxiliary")
         self.assertEqual(proxy.classify_request({}, b'{"model":"x"}')[0], "unknown")
-        self.assertEqual(human[3], pooler.turn_digest("please fix it"))
+        self.assertEqual(human[3][0], pooler.turn_digest("please fix it"))
         errors = {"model": "x", "messages": [{"role": "user", "content": [
             {"type": "tool_result", "tool_use_id": str(i), "is_error": True, "content": "same failure"}]}
             for i in range(3)]}
@@ -427,6 +428,56 @@ class SeatProxyTest(unittest.TestCase):
         self.assertEqual(self.send(session, body=self.turn(7, "please continue"), **other)[0], 200)
         self.assertNotEqual(Provider.seen[-1]["auth"], pinned)
         self.assertEqual(self.declare(session, "x", "peer", self.other), 400)
+
+    def human_at(self, key):
+        db = pooler.database(pooler.load_pool(str(self.pool)))
+        try:
+            found = db.execute("SELECT human_at, reset_at FROM breaker WHERE key=?", (key,)).fetchone()
+        finally:
+            db.close()
+        return tuple(found) if found else (None, None)
+
+    def test_a_declared_human_turn_counts_with_claude_codes_own_text_next_to_it(self):
+        # Claude Code 2.1.325 adds a plain "The date has changed..." block (no
+        # system-reminder) after the first prompt of a new day, merged into the
+        # prompt's message or as its own message. The typed prompt is still the
+        # declared human message, so the pool records it as the last human message.
+        session = "66666666-2222-3333-4444-555555555555"
+        key = "body-b:" + session
+        other = dict(socket_path=self.other)
+        notice = "The date has changed. Today's date is now 2026-12-19. No need to announce the new date."
+        prompt = "[Gateway original x]\n[paired-human text]\nFrom: Telegram\nsolo tengo el audio"
+        history = [{"role": "user" if i % 2 == 0 else "assistant", "content": f"m{i}"} for i in range(2)]
+        self.assertEqual(self.declare(session, prompt, "human", self.other), 204)
+        merged = history + [{"role": "user", "content": [{"type": "text", "text": prompt},
+                                                          {"type": "text", "text": notice}]}]
+        self.assertEqual(self.send(session, body=json.dumps({"model": "x", "messages": merged}).encode(),
+                                   **other)[0], 200)
+        first = self.human_at(key)[0]
+        self.assertIsNotNone(first)
+        # Separate messages: the notice is the last message, the prompt starts the turn.
+        later = "[Gateway original y]\n[paired-human text]\nFrom: Telegram\notra cosa"
+        self.assertEqual(self.declare(session, later, "human", self.other), 204)
+        with patch("time.time", return_value=time.time() + 120):
+            separate = merged + [{"role": "assistant", "content": "ok"}, {"role": "user", "content": later},
+                                 {"role": "user", "content": [{"type": "text", "text": notice}]}]
+            self.assertEqual(self.send(session, body=json.dumps({"model": "x", "messages": separate}).encode(),
+                                       **other)[0], 200)
+        self.assertGreater(self.human_at(key)[0], first)
+        # Undeclared text with the same notice stays automatic: the human time does not move.
+        before = self.human_at(key)
+        stray = separate + [{"role": "assistant", "content": "ok"}, {"role": "user", "content": [
+            {"type": "text", "text": "a peer typed this"}, {"type": "text", "text": notice}]}]
+        with patch("time.time", return_value=time.time() + 240):
+            self.assertEqual(self.send(session, body=json.dumps({"model": "x", "messages": stray}).encode(),
+                                       **other)[0], 200)
+        self.assertEqual(self.human_at(key), before)
+        # A tool result ends the turn's start: an earlier declared prompt is not this turn's.
+        digests = proxy.classify_request({}, json.dumps({"model": "x", "messages": [
+            {"role": "user", "content": prompt},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t", "content": "r"}]},
+            {"role": "user", "content": notice}]}).encode())[3]
+        self.assertNotIn(pooler.turn_digest(prompt), digests)
 
     def test_sustained_velocity_holds_the_session_and_volume_never_does(self):
         self.breaker(perMinute=2, tokens=1)
