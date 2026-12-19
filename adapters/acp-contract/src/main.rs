@@ -187,7 +187,8 @@ impl Acp {
     }
 
     /// A request answered synchronously; notifications of the same process
-    /// that arrive meanwhile (a session/load replay) go to `replay`.
+    /// that arrive meanwhile (a session/load replay) are not the session's
+    /// news, and the agent's requests are answered.
     fn call(
         &mut self,
         kit: &mut Kit,
@@ -195,15 +196,40 @@ impl Acp {
         params: &Value,
         timeout: Duration,
     ) -> Result<Value, Value> {
+        self.ask(kit, method, params, timeout, false)
+    }
+
+    /// A request to the live agent: only its answer is taken. What else the
+    /// agent sends meanwhile stays in order for `translate`, with its owner
+    /// (see `drain`).
+    fn ask(
+        &mut self,
+        kit: &mut Kit,
+        method: &str,
+        params: &Value,
+        timeout: Duration,
+        live: bool,
+    ) -> Result<Value, Value> {
         let id = self.next("o");
         if !self.send(&json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params })) {
             return Err(json!({ "message": "the agent does not read" }));
         }
         let generation = self.proc.as_ref().map_or(0, |p| p.generation);
         let deadline = Instant::now() + timeout;
+        let ours = |m: &Msg| match m {
+            Msg::Native {
+                generation: g,
+                value,
+            } => {
+                *g == generation
+                    && (!live || (value["id"] == json!(id) && value.get("method").is_none()))
+            }
+            Msg::NativeExit { generation: g } => *g == generation,
+            _ => false,
+        };
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
-            let got = kit.wait_msg(left, |m| matches!(m, Msg::Native { generation: g, .. } | Msg::NativeExit { generation: g } if *g == generation));
+            let got = kit.wait_msg(left, ours);
             match got {
                 Some(Msg::Native { value, .. }) => {
                     if value["id"] == json!(id) && value.get("method").is_none() {
@@ -344,7 +370,7 @@ impl Acp {
             if self.unsure || option["currentValue"] != json!(value) {
                 let params =
                     json!({ "sessionId": self.session, "configId": option["id"], "value": value });
-                match self.call(kit, "session/set_config_option", &params, START) {
+                match self.ask(kit, "session/set_config_option", &params, START, true) {
                     // Applied at once: what it confirms is what runs now.
                     Ok(state) => self.state = state,
                     Err(e) => {
@@ -362,6 +388,25 @@ impl Acp {
         }
         self.unsure = false;
         Ok(())
+    }
+
+    /// What the live agent sent while a request of ours waited for its answer
+    /// (`ask`), handled in order before a new prompt takes it over: it is
+    /// still of whoever owned it then.
+    fn drain(&mut self, kit: &mut Kit, out: &mut Vec<Native>) {
+        let Some(generation) = self.proc.as_ref().map(|p| p.generation) else {
+            return;
+        };
+        let ours = |m: &Msg| matches!(m, Msg::Native { generation: g, .. } | Msg::NativeExit { generation: g } if *g == generation);
+        while let Some(m) = kit.wait_msg(Duration::ZERO, ours) {
+            match m {
+                Msg::Native { generation, value } => {
+                    out.extend(self.translate(kit, generation, value));
+                }
+                Msg::NativeExit { generation } => out.extend(self.exited(kit, generation)),
+                _ => {}
+            }
+        }
     }
 
     /// The model in use, as the agent last confirmed it.
@@ -926,8 +971,11 @@ impl Backend for Acp {
         Vec::new()
     }
 
-    fn tick(&mut self, _kit: &mut Kit) -> Vec<Native> {
+    fn tick(&mut self, kit: &mut Kit) -> Vec<Native> {
         let mut out = Vec::new();
+        if self.held.is_some() {
+            self.drain(kit, &mut out);
+        }
         let over = self
             .outside
             .as_ref()

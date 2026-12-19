@@ -91,6 +91,11 @@ class Agy(Agent):
         category = params['configId'].removesuffix('-option')
         if params['value'] in VALUES[category]:
             self.config[category] = params['value']
+        slow = self.state / 'config-answer-slow-once'
+        if slow.exists():  # applied at once, answered later
+            wait = float(slow.read_text() or 1)
+            slow.unlink()
+            time.sleep(wait)
         lost = self.state / 'config-answer-lost-once'
         if lost.exists():  # applied, but its answer says otherwise
             lost.unlink()
@@ -100,7 +105,7 @@ class Agy(Agent):
     def prompt(self, msg, text):
         blocks = msg['params']['prompt']
         self.native.record.setdefault('prompts', []).append(
-            {'config': self.config, 'joined': self.awake, 'home': os.environ.get('HOME'),
+            {'config': dict(self.config), 'joined': self.awake, 'home': os.environ.get('HOME'),
              'paid': sorted(k for k in os.environ if 'API_KEY' in k),
              'images': [[b['mimeType'], hashlib.sha256(base64.b64decode(b['data'])).hexdigest()]
                         for b in blocks if b['type'] == 'image']})

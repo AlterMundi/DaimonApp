@@ -191,6 +191,11 @@ K69 A model family is the model of the registry at each start of a turn, also in
     nothing is submitted (#1613). With Antigravity the effort a name carries
     (`gemini-4-neon-low`) holds too, in the agent already running, and one it
     does not offer submits nothing (#1758 review).
+K88 While a live Antigravity setter waits for its answer, what the agent sends
+    meanwhile (an earlier turn's work reporting in the background) is kept in
+    order and published once with its own turn, before the next prompt takes
+    the agent over; also when the setter fails or is confirmed again (#1758
+    review r5).
 K70 If the power goes once the harness has a prompt or a steer, the journal that
     the disk still has says that it may have been given.
 K77 A worker dies after its journal says that the prompt may have been given,
@@ -1631,6 +1636,41 @@ def k87():
                 assert len(said) == steps and bool(answer(got)) == (steps > 0 or not empty), (case, got)
                 assert len(a.record()['prompts']) == 1, 'a prompt reached agy while it worked'
                 assert 'Include the cost' in answer(a.run('t2', 'Include the cost please'))[0], a.seen
+
+
+def k88():
+    for case in ('slow', 'slow_lost', 'lost_then_slow'):
+        with Agy() as a:
+            host = a.root / 'registry.toml'
+
+            def family(model):
+                host.write_text(f'schema = "daimon.model-registry/v1"\n[families."google:kit"]\nmodel = "{model}"\n')
+            family('gemini-4-neon-high')
+            a.extra = ['--option', 'model=google:kit', '--option', f'model-registry={host}']
+            a.open()
+            got = a.run('t1', 'Remind me [fixture:background=500,wake_text=Time is up]')
+            assert got['result'] == 'completed', (case, got)
+            family('gemini-4-neon-low')
+            if case == 'lost_then_slow':
+                (a.state / 'config-answer-lost-once').touch()
+                assert a.run('t2', 'Another thing')['result'] == 'refused_before_work', (case, a.seen)
+                family('gemini-4-neon-high')
+                (a.state / 'config-answer-slow-once').write_text('1.35')
+                tid = 't3'
+            else:
+                (a.state / 'config-answer-slow-once').write_text('1.35')
+                if case == 'slow_lost':
+                    (a.state / 'config-answer-lost-once').touch()
+                tid = 't2'
+            a.submit(tid, 'Another thing')  # prepare and commit at once
+            got = a.outcome(tid)
+            want = 'refused_before_work' if case == 'slow_lost' else 'completed'
+            assert got['result'] == want, (case, got)
+            end = time.time() + 5
+            while len(a.late()) < 2 and time.time() < end:
+                a.watch(0.2)
+            a.watch(1)
+            assert a.late() == [('t1', 'Looking'), ('t1', 'Time is up')], (case, a.late(), a.seen)
 
 
 def k86():
@@ -3651,6 +3691,7 @@ def main():
                      ('K85 an account that could be charged never runs', k85_paid),
                      ('K86 Antigravity\'s words reach the person when its step ends', k86),
                      ('K87 a correction for Antigravity waits for the next turn', k87),
+                     ('K88 what agy sends while a setter waits keeps its turn', k88),
                      ('K30 images reach Antigravity', k30),
                      ('K40 Muse has its identity at system rank and runs on the subscription only', k40),
                      ('K41 the owner\'s MCP servers reach Muse, and no others', k41),
