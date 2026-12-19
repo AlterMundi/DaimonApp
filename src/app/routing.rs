@@ -3569,11 +3569,21 @@ pub(super) fn finish_execution(
                 }
             }
         }
+        // An Antigravity root sent back to the queue unbound (its batch
+        // proposal changed before exposure) has the next attempt, alone.
+        let mut pending = run.pending;
+        if let Ok(Some(i)) = app.shared.store.interaction_instruction(root, human)
+            && i.phase == P::Queued
+            && i.local_turn.is_none()
+        {
+            pending.retain(|id| id != root);
+            pending.insert(0, root.to_owned());
+        }
         for id in app
             .shared
             .store
-            .interaction_priority_order(&run.pending, human)
-            .unwrap_or(run.pending)
+            .interaction_priority_order(&pending, human)
+            .unwrap_or(pending)
         {
             if let Ok(Some(i)) = app.shared.store.interaction_instruction(&id, human)
                 && i.phase == P::Queued

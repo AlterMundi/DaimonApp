@@ -1134,6 +1134,18 @@ fn agy_batch_member_current_on(
         && !super::session_requests::acknowledgements::exists_on(conn, &next.id)?)
 }
 
+/// The turn whose proposal was refused at exposure, when the original `id`
+/// is to be prepared again alone.
+fn agy_alone_turn_on(conn: &Connection, id: &str) -> Result<Option<i64>> {
+    Ok(conn
+        .query_row(
+            "SELECT CAST(value AS INTEGER) FROM bot_state WHERE key='agy_batch_alone:'||?1",
+            [id],
+            |row| row.get(0),
+        )
+        .optional()?)
+}
+
 /// The paired human's later queued originals that may join `root`'s
 /// Antigravity prompt, in capture order. The first one that cannot join (a
 /// file, a command, another route) ends the batch so no message overtakes an
@@ -1145,6 +1157,7 @@ fn propose_agy_batch_on(
 ) -> Result<Vec<Instruction>> {
     if !agy_batch_member_on(conn, root)?
         || super::session_requests::acknowledgements::exists_on(conn, &root.id)?
+        || agy_alone_turn_on(conn, &root.id)?.is_some()
     {
         return Ok(Vec::new());
     }
@@ -2488,6 +2501,14 @@ impl Store {
         if !receiving_binding_current_on(&tx, input, &self.instance_id)? {
             return Ok(false);
         }
+        let previous: Option<String> = tx
+            .query_row(
+                "SELECT instance_id FROM interaction_instructions WHERE id=?1",
+                [&input.id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .flatten();
         let adopted = tx.execute(
             "UPDATE interaction_instructions SET instance_id=?1
              WHERE id=?2 AND phase='submitting' AND EXISTS(SELECT 1 FROM turns t
@@ -2526,6 +2547,27 @@ impl Store {
                     "UPDATE interaction_instructions SET instance_id=?2 WHERE id=?1",
                     params![id, self.instance_id],
                 )?;
+            }
+            // One collector owns the attempt and every message submitted in
+            // it: the originals that joined the root's prompt move with it.
+            if let Some(local) = input.local_turn {
+                for joined in agy_batch_on(&tx, input, local)? {
+                    anyhow::ensure!(
+                        joined.phase == Phase::Submitting
+                            && joined.target_execution == input.target_execution
+                            && joined.native_thread == input.native_thread
+                            && joined.admission_epoch == input.admission_epoch,
+                        "Joined original changed its owner, turn or execution binding"
+                    );
+                    anyhow::ensure!(
+                        tx.execute(
+                            "UPDATE interaction_instructions SET instance_id=?2
+                             WHERE id=?1 AND phase='submitting' AND instance_id IS ?3",
+                            params![joined.id, self.instance_id, previous],
+                        )? == 1,
+                        "Joined original is owned by another writer"
+                    );
+                }
             }
         }
         tx.commit()?;
@@ -3705,19 +3747,40 @@ impl Store {
             anyhow::bail!("Only an Antigravity prompt takes joined messages");
         }
         let mut after = current.sequence;
+        let mut proposal_changed = false;
         for id in evidence.joined {
-            let Some(joined) = super::interaction::instruction_on(&tx, id, input.human_id)? else {
-                return Ok(false);
+            let joined = super::interaction::instruction_on(&tx, id, input.human_id)?
+                .filter(|joined| joined.sequence > after);
+            let Some(joined) = joined else {
+                proposal_changed = true;
+                break;
             };
-            if joined.sequence <= after
-                || !agy_batch_member_current_on(&tx, &current, &joined, &self.instance_id)?
-            {
-                return Ok(false);
+            if !agy_batch_member_current_on(&tx, &current, &joined, &self.instance_id)? {
+                proposal_changed = true;
+                break;
             }
             after = joined.sequence;
             for phase in [Phase::Queued, Phase::Submitting] {
                 super::interaction::transport_on(&tx, id, input.human_id, local, phase, None)?;
             }
+        }
+        if proposal_changed {
+            // An invalid proposal cancels only itself: nothing of this
+            // exposure is written, and the root, still authorized on its own
+            // and never exposed, is prepared again alone before the rest.
+            drop(tx);
+            conn.execute(
+                "INSERT INTO bot_state(key,value) VALUES('agy_batch_alone:'||?1,?2)
+                 ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                params![input.id, local],
+            )?;
+            return Ok(false);
+        }
+        if harness == Harness::Antigravity {
+            tx.execute(
+                "DELETE FROM bot_state WHERE key='agy_batch_alone:'||?1",
+                [&input.id],
+            )?;
         }
 
         if let Some(resume) = evidence.claude_goal_resume {
@@ -5028,6 +5091,11 @@ impl Store {
             current.local_turn == Some(local),
             "Retained routed attempt changed"
         );
+        // A root never exposed only because its batch proposal changed, and
+        // still authorized on its own, is prepared again alone.
+        let prepare_alone = current.phase == Phase::Queued
+            && agy_alone_turn_on(&tx, &input.id)? == Some(local)
+            && current_on(&tx, &current, &self.instance_id)?;
         if closed_resident {
             let attempt = outcome["residentAttempt"]
                 .as_str()
@@ -5514,8 +5582,20 @@ impl Store {
         // The messages that joined this turn's prompt settle as the root did
         // when the turn took it (answered, interrupted or uncertain). Any
         // other joined message goes back to the queue as if it never joined.
-        let settled = super::interaction::instruction_on(&tx, &input.id, input.human_id)?
+        let mut settled = super::interaction::instruction_on(&tx, &input.id, input.human_id)?
             .context("Routed input missing")?;
+        // A root never exposed only because its proposal changed, and still
+        // authorized on its own, goes back to the queue unbound, to be
+        // prepared again alone. A fenced (stopped) root stays retained.
+        if prepare_alone && settled.phase == Phase::RetainedUnsent {
+            tx.execute(
+                "UPDATE interaction_instructions SET phase='queued' WHERE id=?1 AND phase='retained_unsent'",
+                [&input.id],
+            )?;
+            requeue_joined_on(&tx, &current)?;
+            settled = super::interaction::instruction_on(&tx, &input.id, input.human_id)?
+                .context("Routed input missing")?;
+        }
         for joined in agy_batch_on(&tx, &settled, local)? {
             if !joins_settlement(joined.phase, settled.phase) {
                 if matches!(joined.phase, Phase::Queued | Phase::Submitting)

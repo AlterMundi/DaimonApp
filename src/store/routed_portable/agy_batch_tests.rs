@@ -671,30 +671,73 @@ fn antigravity_exposure_binds_exactly_the_proposed_messages() {
     assert_eq!(agy.stalled(), ids([&c]));
 }
 
-#[test]
-fn antigravity_proposed_message_retired_before_exposure_submits_nothing() {
-    let agy = Agy::new();
+/// A, B and C admitted; A's turn begins with B and C proposed, and the human
+/// retires one of them (`input retire-unsent`) before the exposure.
+fn proposal_with_a_retired_message(
+    agy: &Agy,
+    retire: usize,
+) -> (Instruction, Vec<Instruction>, i64) {
     let a = agy.admit(61, "A.");
-    let b = agy.admit(63, "B.");
-    let c = agy.admit(65, "C.");
+    let rest = vec![agy.admit(63, "B."), agy.admit(65, "C.")];
     let local = agy.begin(&a);
-    assert_eq!(agy.batch(&a, local), ids([&b, &c]));
+    assert_eq!(agy.batch(&a, local), ids(&rest));
     agy.store
-        .conn
-        .lock()
-        .unwrap()
-        .execute(
-            "UPDATE interaction_instructions SET phase='cancelled' WHERE id=?1",
-            [&c.id],
-        )
+        .original_owner_retire_unsent(&rest[retire].id, 100)
         .unwrap();
-    // The prompt that carries C is not sent, and nothing was bound.
+    (a, rest, local)
+}
+
+#[test]
+fn antigravity_retired_proposed_message_cancels_only_the_proposal() {
+    // Review of #1772, round 4: the stale prompt is not sent, the retired
+    // message stays retired, and A, still authorized and never exposed, is
+    // prepared again alone and accepted before the surviving message.
+    for retire in [0, 1] {
+        let agy = Agy::new();
+        let (a, rest, local) = proposal_with_a_retired_message(&agy, retire);
+        let retired = agy.row(&rest[retire]);
+        assert!(
+            !agy.expose(&a, local),
+            "the prompt that carries it is not sent"
+        );
+        agy.not_submitted(&a, local);
+        // As finish_execution does for its root after the outcome.
+        agy.store.interaction_unfinished(&a.id, 100).unwrap();
+        let queued = agy.read(&a);
+        assert_eq!((queued.phase, queued.local_turn), (Phase::Queued, None));
+        assert_eq!(agy.stalled(), ids([&a]), "A has the next attempt");
+        let again = agy.begin(&a);
+        assert!(agy.batch(&a, again).is_empty(), "prepared again alone");
+        assert!(agy.expose(&a, again));
+        agy.answer(&a, again);
+        assert_eq!(agy.read(&a).phase, Phase::Accepted);
+        assert_eq!(
+            agy.row(&rest[retire]),
+            retired,
+            "the retired message stays retired"
+        );
+        let survivor = &rest[1 - retire];
+        assert_eq!(agy.stalled(), ids([survivor]));
+        agy.run(survivor);
+        assert_eq!(agy.read(survivor).phase, Phase::Accepted);
+        assert_eq!(agy.read(&a).local_turn, Some(again), "A ran once");
+        assert!(agy.stalled().is_empty());
+    }
+}
+
+#[test]
+fn antigravity_stopped_root_of_a_changed_proposal_is_never_revived() {
+    let agy = Agy::new();
+    let (a, _, local) = proposal_with_a_retired_message(&agy, 1);
+    agy.store.stop_begin(100, "fixture-stop").unwrap();
     assert!(!agy.expose(&a, local));
     agy.not_submitted(&a, local);
-    assert_eq!(agy.read(&a).phase, Phase::RetainedUnsent);
-    let b = agy.read(&b);
-    assert_eq!((b.phase, b.local_turn), (Phase::Queued, None));
-    assert_eq!(agy.read(&c).local_turn, None);
+    agy.store.interaction_unfinished(&a.id, 100).unwrap();
+    let a = agy.read(&a);
+    assert_eq!(
+        (a.phase, a.local_turn),
+        (Phase::RetainedUnsent, Some(local))
+    );
 }
 
 #[test]
@@ -723,4 +766,149 @@ fn antigravity_resident_recovery_selects_the_recorded_execution_root() {
             .collect::<Vec<_>>(),
         ids([&a])
     );
+}
+
+/// A and B exposed together as one resident attempt; the Gateway restarts and
+/// its successor adopts the attempt's one recorded root.
+fn adopted_resident_batch() -> (Agy, Instruction, Instruction, i64) {
+    let agy = Agy::new();
+    let a = agy.admit(61, "A.");
+    let b = agy.admit(63, "B.");
+    let local = agy.begin(&a);
+    assert!(agy.expose(&a, local));
+    agy.store
+        .conn
+        .lock()
+        .unwrap()
+        .execute(
+            "UPDATE turns SET resident_attempt='attempt',resident_output_cursor=0,
+             execution_body=coalesce(execution_body,?2) WHERE id=?1",
+            params![local, agy.owner.to_string()],
+        )
+        .unwrap();
+    let agy = agy.restart();
+    let recoveries = agy.store.resident_recoveries().unwrap();
+    assert_eq!(
+        recoveries
+            .iter()
+            .map(|r| r.instruction.id.clone())
+            .collect::<Vec<_>>(),
+        ids([&a])
+    );
+    assert!(
+        agy.store
+            .adopt_resident_recovery(&recoveries[0], &[], &[])
+            .unwrap()
+    );
+    (agy, a, b, local)
+}
+
+fn writer(agy: &Agy, i: &Instruction) -> Option<String> {
+    agy.store
+        .conn
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT instance_id FROM interaction_instructions WHERE id=?1",
+            [&i.id],
+            |row| row.get(0),
+        )
+        .unwrap()
+}
+
+#[test]
+fn antigravity_adoption_moves_the_joined_messages_with_their_root() {
+    // Review of #1772, round 4: one collector owns the resident attempt and
+    // every message submitted in it.
+    let (agy, a, b, local) = adopted_resident_batch();
+    let current = Some(agy.store.instance_id.clone());
+    assert_eq!(
+        (writer(&agy, &a), writer(&agy, &b)),
+        (current.clone(), current.clone())
+    );
+    // Refused before any work: B returns to the queue owned by the
+    // collector, and its next turn records its receipt and may start a
+    // controller operation of its own.
+    agy.refuse(&a, local);
+    let b = agy.read(&b);
+    assert_eq!((b.phase, b.local_turn), (Phase::Queued, None));
+    assert_eq!(writer(&agy, &b), current);
+    let next = agy.begin(&b);
+    assert!(agy.expose(&b, next));
+    let b = agy.read(&b);
+    assert!(
+        agy.store
+            .record_routed_input_acceptance(&b, next, AGY_NATIVE, None, None)
+            .unwrap()
+    );
+    assert!(agy.read(&b).native_input_accepted);
+    // An agy CLI turn records its native scope at preparation.
+    agy.store
+        .conn
+        .lock()
+        .unwrap()
+        .execute(
+            "UPDATE turns SET execution_native_scope='agy-cli/fixture' WHERE id=?1",
+            [next],
+        )
+        .unwrap();
+    let target = SessionKey::new(100, Some(9));
+    agy.store
+        .ensure_session(target, 100, &super::super::tests::defaults())
+        .unwrap();
+    agy.store
+        .conn
+        .lock()
+        .unwrap()
+        .execute(
+            "UPDATE sessions SET codex_thread_id='native-9' WHERE chat_id=100 AND thread_id=9",
+            [],
+        )
+        .unwrap();
+    agy.store
+        .interaction_session_request_scoped(
+            agy.key,
+            100,
+            AGY_NATIVE,
+            &b.id,
+            &b.id,
+            "fixture",
+            target,
+            "A scoped request.",
+            &Default::default(),
+            Some(next),
+            None,
+            Some(false),
+            None,
+            false,
+        )
+        .expect("B is the current accepted parent");
+    agy.answer(&b, next);
+    assert_eq!(agy.read(&b).phase, Phase::Accepted);
+}
+
+#[test]
+fn antigravity_adopted_batch_settles_with_its_root_without_replay() {
+    for (outcome, phase) in [
+        (
+            json!({"phase":"completed","sessionId":AGY_NATIVE,"text":"Answer.",
+            "terminalObserved":true,"workObserved":true}),
+            Phase::Accepted,
+        ),
+        (
+            json!({"phase":"interrupted","sessionId":AGY_NATIVE}),
+            Phase::Cancelled,
+        ),
+        (
+            json!({"phase":"uncertain","sessionId":AGY_NATIVE}),
+            Phase::Uncertain,
+        ),
+    ] {
+        let (agy, a, b, local) = adopted_resident_batch();
+        agy.finish(&a, local, outcome.clone());
+        assert_eq!(agy.read(&a).phase, phase, "{outcome}");
+        let b = agy.read(&b);
+        assert_eq!((b.phase, b.local_turn), (phase, Some(local)), "{outcome}");
+        assert!(agy.stalled().is_empty(), "nothing is replayed: {outcome}");
+    }
 }
