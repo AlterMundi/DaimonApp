@@ -137,13 +137,9 @@ pub(crate) type DueClaudeQuota = (String, String, i64, i64, String);
 /// Instruction, reset, Gateway session and pinned native session of a due Muse quota refusal.
 pub(crate) type DueMuseQuota = (String, i64, i64, String);
 
-fn newer_quota_original_on(conn: &Connection, id: &str, joined_turn: Option<i64>) -> Result<bool> {
-    // A message waiting for this refusal's continuation, or one that joined
-    // the continuation's own turn, does not supersede it.
-    let waiting = format!(
-        "({} OR coalesce(json_extract(w.doc,'$.local_turn'),-1)=coalesce(?2,-2))",
-        agy_quota_waiting("w")
-    );
+fn newer_quota_original_on(conn: &Connection, id: &str) -> Result<bool> {
+    // A message still waiting behind this refusal is not new direction.
+    let waiting = agy_behind_refusal("w", "prior");
     Ok(conn.query_row(
         &format!(
             "SELECT EXISTS(SELECT 1 FROM interaction_instructions prior
@@ -165,7 +161,7 @@ fn newer_quota_original_on(conn: &Connection, id: &str, joined_turn: Option<i64>
                 JOIN interaction_instructions w ON w.input_id=nw.id AND w.session_id=s.id
                 WHERE nw.channel='conversation' AND nw.event_id=newer.id AND {waiting}))))"
         ),
-        params![id, joined_turn],
+        [id],
         |r| r.get(0),
     )?)
 }
@@ -185,10 +181,10 @@ pub(super) fn quota_continuation_allowed_on(
         return Ok(false);
     };
     let exposed = input.phase == Phase::Submitting;
-    if !exposed && newer_quota_original_on(conn, prior, input.local_turn)? {
+    if !exposed && newer_quota_original_on(conn, prior)? {
         return Ok(false);
     }
-    let waiting = agy_quota_waiting("newer");
+    let waiting = agy_behind_refusal("newer", "prior");
     Ok(conn.query_row(
         &format!("SELECT EXISTS(SELECT 1 FROM interaction_instructions prior
          JOIN turns cut ON cut.id=json_extract(prior.doc,'$.local_turn')
@@ -209,8 +205,7 @@ pub(super) fn quota_continuation_allowed_on(
              JOIN interaction_sources original ON original.id=newer.input_id
              WHERE newer.session_id=prior.session_id AND newer.sequence>prior.sequence
                AND (original.channel='conversation' OR original.channel LIKE 'telegram:%')
-               AND NOT {waiting}
-               AND coalesce(json_extract(newer.doc,'$.local_turn'),-1)<>coalesce(?7,-2))))"),
+               AND NOT {waiting})))"),
         params![
             author["original_instruction"].as_str(),
             input.target_session,
@@ -218,7 +213,6 @@ pub(super) fn quota_continuation_allowed_on(
             input.id,
             author["pinned_native_scope"].as_str(),
             exposed,
-            input.local_turn,
         ],
         |row| row.get(0),
     )?)
@@ -246,7 +240,7 @@ fn quota_arm_candidate_on(
             && cfg
                 .portable_route(prior.target)
                 .is_some_and(|(engine, _)| engine == crate::interaction::ForegroundEngine::Claude)
-            && !newer_quota_original_on(conn, id, None)?
+            && !newer_quota_original_on(conn, id)?
             && current_on(conn, &prior, writer)?,
         "Quota evidence superseded, held, or outside the selected Claude topic"
     );
@@ -502,7 +496,7 @@ impl Store {
             |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?)),
         ).optional()?;
         if let Some((id, _, _, _, _)) = &candidate {
-            if newer_quota_original_on(&tx, id, None)? {
+            if newer_quota_original_on(&tx, id)? {
                 return Ok(None);
             }
             tx.execute(
@@ -599,7 +593,7 @@ impl Store {
         };
         if prior.target != key
             || !cfg.claude_quota_resume(key.thread_id)
-            || newer_quota_original_on(&tx, id, None)?
+            || newer_quota_original_on(&tx, id)?
             || !current_on(&tx, &prior, &self.instance_id)?
         {
             return Ok(None);
@@ -749,7 +743,7 @@ impl Store {
             return Ok(None);
         }
         let now = Utc::now().timestamp();
-        let waiting = agy_quota_waiting("newer");
+        let waiting = agy_behind_refusal("newer", "i");
         let candidate: Option<DueMuseQuota> = tx
             .query_row(
                 &format!("SELECT i.id,json_extract(i.doc,'$.subscription_limit.resets_at'),s.id,t.native_thread_id
@@ -779,7 +773,7 @@ impl Store {
             )
             .optional()?;
         if let Some((id, _, _, _)) = &candidate {
-            if newer_quota_original_on(&tx, id, None)? {
+            if newer_quota_original_on(&tx, id)? {
                 return Ok(None);
             }
             tx.execute(
@@ -827,13 +821,13 @@ impl Store {
             || !cfg.provider_quota_resume(selected, key.thread_id)
             || super::stopping::fenced_on(&tx, key)?
             || super::maintenance_writer_held_on(&tx, key)?
-            || newer_quota_original_on(&tx, id, None)?
+            || newer_quota_original_on(&tx, id)?
             || !current_on(&tx, &prior, &self.instance_id)?
         {
             return Ok(None);
         }
         let now = Utc::now().timestamp();
-        let waiting = agy_quota_waiting("newer");
+        let waiting = agy_behind_refusal("newer", "i");
         let eligible = tx.query_row(
             &format!("SELECT EXISTS(SELECT 1 FROM interaction_instructions i JOIN turns t ON t.id=?2
              JOIN sessions s ON s.id=i.session_id AND t.session_id=s.id
@@ -1082,13 +1076,61 @@ fn telegram_album_matches_on(
     Ok(album_text(captions.iter().map(String::as_str)) == source.text)
 }
 
-/// SQL condition: the queued instruction `w` is a paired human original of an
-/// Antigravity topic that waits for the continuation of the topic's latest
-/// quota refusal before work (one not yet continued, within its window, with
-/// nothing sent to the topic since). It is held from dispatch so the refused
-/// prompt's messages, and any sent meanwhile, go together in the
-/// continuation turn instead of each being refused on its own.
-pub(super) fn agy_quota_waiting(w: &str) -> String {
+/// SQL condition: the original `w`, captured after the Antigravity quota
+/// refusal `r`, still waits behind it: it is queued (bound to a turn being
+/// prepared or not), or it joined `r`'s own continuation turn. Such a message
+/// was never acted on apart from that continuation, so it is not direction
+/// that supersedes the refusal. This one decision holds through the claim,
+/// the continuation's preparation and its exposure; which waiting texts fit a
+/// prompt is decided only by batch membership and its budget.
+pub(super) fn agy_behind_refusal(w: &str, r: &str) -> String {
+    format!(
+        "(json_extract({r}.doc,'$.target_execution.harness')='antigravity'
+          AND json_extract({w}.doc,'$.target_execution.harness')='antigravity'
+          AND {w}.sequence>{r}.sequence
+          AND ({w}.phase='queued'
+            OR json_extract({w}.doc,'$.local_turn')=(SELECT json_extract(wc.doc,'$.local_turn')
+                FROM interaction_instructions wc
+                WHERE wc.id=json_extract({r}.doc,'$.quota_recovery.claim'))))"
+    )
+}
+
+/// SQL condition: the Antigravity quota refusal `r` still owes its one
+/// continuation. Before the claim, while another capacity check may be
+/// scheduled (fewer than 24) or the last check may still finish and claim
+/// (its 30-second claim window); after the claim, until the continuation turn
+/// settles. A Stop, a retired continuation or an original sent apart from it
+/// ends it.
+fn agy_refusal_pending(r: &str) -> String {
+    let behind = agy_behind_refusal("rx", r);
+    format!(
+        "({r}.phase='rejected'
+          AND json_extract({r}.doc,'$.target_execution.harness')='antigravity'
+          AND json_extract({r}.doc,'$.quota_recovery.profile') IS NOT NULL
+          AND coalesce(json_extract({r}.doc,'$.subscription_limit.resets_at'),0)
+              >CAST(strftime('%s','now') AS INTEGER)-86400
+          AND ((json_extract({r}.doc,'$.quota_recovery.claim') IS NULL
+                AND (coalesce(json_extract({r}.doc,'$.quota_recovery.probes'),0)<24
+                  OR coalesce(json_extract({r}.doc,'$.quota_recovery.last_probe'),0)
+                     >=CAST(strftime('%s','now') AS INTEGER)-30))
+            OR EXISTS(SELECT 1 FROM interaction_instructions rc
+                WHERE rc.id=json_extract({r}.doc,'$.quota_recovery.claim')
+                  AND rc.phase IN ('queued','submitting','steering')))
+          AND NOT EXISTS(SELECT 1 FROM interaction_instructions rx
+              JOIN interaction_sources rs ON rs.id=rx.input_id
+              WHERE rx.session_id={r}.session_id AND rx.sequence>{r}.sequence
+                AND (rs.channel='conversation' OR rs.channel LIKE 'telegram:%')
+                AND NOT EXISTS(SELECT 1 FROM interaction_session_authors ra WHERE ra.input_id=rs.id)
+                AND rx.phase IN ('submitting','steering','accepted','uncertain')
+                AND NOT {behind}))"
+    )
+}
+
+/// SQL condition: the queued, unbound instruction `w` is a paired human
+/// original of an Antigravity topic whose quota refusal still owes its
+/// continuation. It is held from dispatch so it joins that continuation (or,
+/// past the budget, the turn after it) instead of being refused on its own.
+pub(super) fn agy_quota_held(w: &str) -> String {
     format!(
         "({w}.phase='queued' AND json_extract({w}.doc,'$.local_turn') IS NULL
          AND json_extract({w}.doc,'$.target_execution.harness')='antigravity'
@@ -1096,19 +1138,9 @@ pub(super) fn agy_quota_waiting(w: &str) -> String {
              AND (ws.channel='conversation' OR ws.channel LIKE 'telegram:%')
              AND NOT EXISTS(SELECT 1 FROM interaction_session_authors wa WHERE wa.input_id=ws.id))
          AND EXISTS(SELECT 1 FROM interaction_instructions wr
-             WHERE wr.session_id={w}.session_id AND wr.sequence<{w}.sequence AND wr.phase='rejected'
-               AND json_extract(wr.doc,'$.target_execution.harness')='antigravity'
-               AND json_extract(wr.doc,'$.quota_recovery.profile') IS NOT NULL
-               AND coalesce(json_extract(wr.doc,'$.quota_recovery.probes'),0)<24
-               AND coalesce(json_extract(wr.doc,'$.subscription_limit.resets_at'),0)
-                   >CAST(strftime('%s','now') AS INTEGER)-86400
-               AND (json_extract(wr.doc,'$.quota_recovery.claim') IS NULL
-                 OR EXISTS(SELECT 1 FROM interaction_instructions wc
-                     WHERE wc.id=json_extract(wr.doc,'$.quota_recovery.claim')
-                       AND wc.phase='queued' AND json_extract(wc.doc,'$.local_turn') IS NULL))
-               AND NOT EXISTS(SELECT 1 FROM interaction_instructions wx
-                   WHERE wx.session_id=wr.session_id AND wx.sequence>wr.sequence
-                     AND wx.phase IN ('submitting','steering','accepted','uncertain'))))"
+             WHERE wr.session_id={w}.session_id AND wr.sequence<{w}.sequence
+               AND {pending}))",
+        pending = agy_refusal_pending("wr")
     )
 }
 
@@ -3821,18 +3853,37 @@ impl Store {
 
     /// The originals that joined the Antigravity turn `local` of `root`
     /// and still wait for its submission, in capture order.
-    /// Whether the queued instruction `id` waits for the continuation of
-    /// its Antigravity topic's quota refusal (`agy_quota_waiting`).
-    pub(crate) fn interaction_quota_waiting(&self, id: &str) -> Result<bool> {
+    /// Whether the queued instruction `id` is held behind its Antigravity
+    /// topic's quota refusal (`agy_quota_held`).
+    pub(crate) fn interaction_quota_held(&self, id: &str) -> Result<bool> {
         let conn = self.conn.lock().expect("store mutex poisoned");
         Ok(conn.query_row(
             &format!(
                 "SELECT EXISTS(SELECT 1 FROM interaction_instructions i WHERE i.id=?1 AND {})",
-                agy_quota_waiting("i")
+                agy_quota_held("i")
             ),
             [id],
             |row| row.get(0),
         )?)
+    }
+
+    /// The paired human's queued, unbound originals of an Antigravity topic,
+    /// in capture order: what the topic's next turn starts from.
+    pub(crate) fn agy_queued_originals(&self, session: i64, human: i64) -> Result<Vec<String>> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let mut query = conn.prepare(
+            "SELECT i.id FROM interaction_instructions i
+             JOIN interaction_sources s ON s.id=i.input_id AND s.human_id=?2
+             WHERE i.session_id=?1 AND i.phase='queued'
+               AND json_extract(i.doc,'$.local_turn') IS NULL
+               AND json_extract(i.doc,'$.target_execution.harness')='antigravity'
+               AND (s.channel='conversation' OR s.channel LIKE 'telegram:%')
+               AND NOT EXISTS(SELECT 1 FROM interaction_session_authors a WHERE a.input_id=s.id)
+             ORDER BY i.sequence",
+        )?;
+        Ok(query
+            .query_map(params![session, human], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?)
     }
 
     pub(crate) fn routed_portable_batch(
@@ -7246,49 +7297,68 @@ mod tests {
         }
     }
 
-    #[test]
-    fn antigravity_messages_queued_behind_a_turn_join_the_next_turn_together() {
-        // 2026-12-19, #Antigravity: messages the human sent while an agy turn
-        // ran were answered one turn each. Antigravity cannot be steered, so
-        // the ones queued behind a turn join the next turn's prompt together,
-        // in order, and each settles with that turn.
-        use crate::interaction::{ForegroundEngine, InteractionConfig, ReturnRoute};
-        let file = tempfile::NamedTempFile::new().unwrap();
-        let defaults = super::super::tests::defaults();
-        let store = Store::open(file.path(), &[100], &defaults).unwrap();
-        let being = format!("dm:being:v1:{}", "A".repeat(43));
-        let cfg: InteractionConfig = serde_json::from_value(json!({
-            "human_id":100,"chat_id":100,"topic_id":1,
-            "targets":[{"topic_id":7,"name":"Antigravity","harness":"antigravity"}],
-            "antigravity_foreground":{"interaction_direct":true,"agy_cli":true,
-                "worker_command":["/fixture/agy"],
-                "transport":{"command":["/fixture/matrix"],"timeout_seconds":5,
-                    "source":{"kind":"body","being_ref":being,"embodiment_id":"embodiment:fixture"}}}
-        }))
-        .unwrap();
-        cfg.validate().unwrap();
-        let key = SessionKey::new(100, Some(7));
-        let (_, worker) = cfg.portable_route(key).unwrap();
-        let owner =
-            json!({"beingRef":being,"embodimentId":"embodiment:fixture","incarnationId":"current"});
-        let session = store.ensure_session(key, 100, &defaults).unwrap();
-        store
-            .conn
-            .lock()
-            .unwrap()
-            .execute(
-                "INSERT OR IGNORE INTO bot_state(key,value) VALUES('telegram_identity',?1)",
-                [json!({"id":123}).to_string()],
-            )
+    /// One Antigravity topic (7) of the paired human 100 with agy quota
+    /// continuation selected: the admission, turn and quota steps the
+    /// batching tests share.
+    struct Agy {
+        _file: tempfile::NamedTempFile,
+        store: Store,
+        cfg: crate::interaction::InteractionConfig,
+        key: SessionKey,
+        session: i64,
+        owner: Value,
+    }
+
+    const AGY_NATIVE: &str = "4e1b9f97-1b84-4f1c-8c62-3f8b7d2d1b22";
+
+    impl Agy {
+        fn new() -> Self {
+            let file = tempfile::NamedTempFile::new().unwrap();
+            let defaults = super::super::tests::defaults();
+            let store = Store::open(file.path(), &[100], &defaults).unwrap();
+            let being = format!("dm:being:v1:{}", "A".repeat(43));
+            let cfg: crate::interaction::InteractionConfig = serde_json::from_value(json!({
+                "human_id":100,"chat_id":100,"topic_id":1,"antigravity_quota_resume_topics":[7],
+                "targets":[{"topic_id":7,"name":"Antigravity","harness":"antigravity"}],
+                "antigravity_foreground":{"interaction_direct":true,"agy_cli":true,
+                    "worker_command":["/fixture/agy"],
+                    "transport":{"command":["/fixture/matrix"],"timeout_seconds":5,
+                        "source":{"kind":"body","being_ref":being,"embodiment_id":"embodiment:fixture"}}}
+            }))
             .unwrap();
-        let admit = |update: i64, text: &str| {
+            cfg.validate().unwrap();
+            let key = SessionKey::new(100, Some(7));
+            let session = store.ensure_session(key, 100, &defaults).unwrap().id;
+            store
+                .conn
+                .lock()
+                .unwrap()
+                .execute(
+                    "INSERT OR IGNORE INTO bot_state(key,value) VALUES('telegram_identity',?1)",
+                    [json!({"id":123}).to_string()],
+                )
+                .unwrap();
+            let owner = json!({"beingRef":being,"embodimentId":"embodiment:fixture",
+                "incarnationId":"current"});
+            Self {
+                _file: file,
+                store,
+                cfg,
+                key,
+                session,
+                owner,
+            }
+        }
+
+        /// A direct Telegram text of the human, admitted and queued.
+        fn admit(&self, update: i64, text: &str) -> Instruction {
             let source = SourceInput {
                 channel: "telegram:123".into(),
                 event_id: update.to_string(),
                 update_id: Some(update),
                 human_id: 100,
-                target_sessions: vec![session.id],
-                origin: ReturnRoute {
+                target_sessions: vec![self.session],
+                origin: crate::interaction::ReturnRoute {
                     chat_id: 100,
                     thread_id: 7,
                     message_id: Some(update + 1),
@@ -7303,91 +7373,213 @@ mod tests {
                 "date":0,"message_id":update + 1,"message_thread_id":7,
                 "from":{"id":100,"is_bot":false,"first_name":"Human"},
                 "chat":{"id":100,"type":"supergroup"},"text":text}});
-            let conn = store.conn.lock().unwrap();
-            conn.execute(
-                "INSERT INTO bot_state(key,value) VALUES('stop_input_epoch:'||?1,'initial')",
-                [update],
-            )
-            .unwrap();
-            conn.execute(
-                "INSERT INTO incoming_updates(update_id,payload_json,status,instance_id,updated_at)
-                VALUES(?1,?2,'processing',?3,?4)",
-                params![update, raw.to_string(), store.instance_id, now_string()],
-            )
-            .unwrap();
-            drop(conn);
-            store
+            {
+                let conn = self.store.conn.lock().unwrap();
+                conn.execute(
+                    "INSERT INTO bot_state(key,value) VALUES('stop_input_epoch:'||?1,'initial')",
+                    [update],
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO incoming_updates(update_id,payload_json,status,instance_id,updated_at)
+                    VALUES(?1,?2,'processing',?3,?4)",
+                    params![update, raw.to_string(), self.store.instance_id, now_string()],
+                )
+                .unwrap();
+            }
+            let (_, worker) = self.cfg.portable_route(self.key).unwrap();
+            self.store
                 .interaction_admit_portable_topic(
                     &source,
-                    key,
+                    self.key,
                     (
-                        ForegroundEngine::Antigravity,
+                        crate::interaction::ForegroundEngine::Antigravity,
                         &worker.transport.source,
-                        false,
+                        true,
                     ),
                     None,
                 )
                 .unwrap()
                 .0
-        };
-        let request = |text: &str| TurnRequest {
-            session_key: key,
-            from_user_id: 100,
-            prompt: text.into(),
-            runtime_instructions: None,
-            attachments: vec![],
-            review_mode: None,
-            override_search_mode: None,
-        };
-        // One message runs; three more arrive while it runs.
-        let first = admit(61, "First message.");
-        let (local, _) = store
-            .begin_routed_portable(&first, &request("First message."))
-            .unwrap()
-            .unwrap();
-        let second = admit(63, "Second message.");
-        let third = admit(65, "Third message.");
-        let fourth = admit(67, "/new");
-        let native = "3d0a8f86-0a73-4e0b-9b51-2e7a6f1c0a11";
-        let answer = |root: &Instruction, local: i64| {
-            assert!(
-                store
-                    .expose_routed_portable(
-                        root,
-                        local,
-                        &owner,
-                        &json!({"native_session_id":native}),
-                        false,
-                        Default::default()
-                    )
-                    .unwrap()
-            );
-            store
-                .finish_routed_portable(
+        }
+
+        fn begin(&self, root: &Instruction) -> i64 {
+            let request = TurnRequest {
+                session_key: self.key,
+                from_user_id: 100,
+                prompt: root.text.clone(),
+                runtime_instructions: None,
+                attachments: vec![],
+                review_mode: None,
+                override_search_mode: None,
+            };
+            self.store
+                .begin_routed_portable(root, &request)
+                .unwrap()
+                .unwrap()
+                .0
+        }
+
+        fn expose(&self, root: &Instruction, local: i64) -> bool {
+            self.store
+                .expose_routed_portable(
                     root,
                     local,
-                    &json!({"phase":"completed","sessionId":native,"text":"Answer.",
-                        "terminalObserved":true,"workObserved":true}),
-                    None,
-                    None,
+                    &self.owner,
+                    &json!({"native_session_id":AGY_NATIVE}),
+                    false,
+                    Default::default(),
+                )
+                .unwrap()
+        }
+
+        fn finish(&self, root: &Instruction, local: i64, outcome: Value) {
+            self.store
+                .finish_routed_portable(root, local, &outcome, None, None)
+                .unwrap();
+        }
+
+        fn answer(&self, root: &Instruction, local: i64) {
+            self.finish(
+                root,
+                local,
+                json!({"phase":"completed","sessionId":AGY_NATIVE,"text":"Answer.",
+                    "terminalObserved":true,"workObserved":true}),
+            );
+        }
+
+        /// agy refuses the submitted prompt for its quota before any work.
+        fn refuse(&self, root: &Instruction, local: i64) {
+            self.finish(
+                root,
+                local,
+                json!({"phase":"subscription_limited","sessionId":AGY_NATIVE,
+                    "terminalObserved":true,"workObserved":false,"quotaResumeBound":true,
+                    "steerSubmitted":[],"gatewayQuotaRecoveryProfile":"agy:fixture",
+                    "limit":{"window":"provider_tier","resets_at":Utc::now().timestamp() + 3600}}),
+            );
+        }
+
+        fn read(&self, i: &Instruction) -> Instruction {
+            self.store
+                .interaction_instruction(&i.id, 100)
+                .unwrap()
+                .unwrap()
+        }
+
+        fn set(&self, i: &Instruction, path: &str, value: i64) {
+            self.store
+                .conn
+                .lock()
+                .unwrap()
+                .execute(
+                    "UPDATE interaction_instructions SET doc=json_set(doc,?2,?3) WHERE id=?1",
+                    params![i.id, path, value],
                 )
                 .unwrap();
-        };
-        answer(&first, local);
+        }
+
+        fn pass_reset(&self, refused: &Instruction) {
+            self.set(
+                refused,
+                "$.subscription_limit.resets_at",
+                Utc::now().timestamp() - 60,
+            );
+        }
+
+        /// The refusal whose capacity check is due, after counting the check.
+        fn due(&self) -> Option<String> {
+            self.store
+                .due_portable_quota(self.key, 100, "agy:fixture", Harness::Antigravity)
+                .unwrap()
+                .map(|due| due.0)
+        }
+
+        /// The capacity check found room: claim the one continuation.
+        fn claim(&self, refused: &Instruction) -> Option<Instruction> {
+            let reset: i64 = self
+                .store
+                .conn
+                .lock()
+                .unwrap()
+                .query_row(
+                    "SELECT json_extract(doc,'$.subscription_limit.resets_at')
+                     FROM interaction_instructions WHERE id=?1",
+                    [&refused.id],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            self.store
+                .claim_portable_quota(
+                    &self.cfg,
+                    self.key,
+                    &refused.id,
+                    "agy:fixture",
+                    reset,
+                    crate::interaction::ForegroundEngine::Antigravity,
+                )
+                .unwrap()
+        }
+
+        fn batch(&self, root: &Instruction, local: i64) -> Vec<String> {
+            ids(&self.store.routed_portable_batch(root, local).unwrap())
+        }
+
+        fn held(&self, i: &Instruction) -> bool {
+            self.store.interaction_quota_held(&i.id).unwrap()
+        }
+
+        fn queued(&self) -> Vec<String> {
+            self.store.agy_queued_originals(self.session, 100).unwrap()
+        }
+
+        fn stalled(&self) -> Vec<String> {
+            self.store
+                .interaction_stalled_queued(-1)
+                .unwrap()
+                .into_iter()
+                .map(|(id, _)| id)
+                .collect()
+        }
+
+        /// The first message refused with `joined` in its prompt.
+        fn refused_batch(&self, joined: &[(i64, &str)]) -> (Instruction, Vec<Instruction>) {
+            let first = self.admit(81, "First message.");
+            let joined: Vec<_> = joined.iter().map(|(u, t)| self.admit(*u, t)).collect();
+            let local = self.begin(&first);
+            assert_eq!(self.batch(&first, local), ids(&joined));
+            assert!(self.expose(&first, local));
+            self.refuse(&first, local);
+            assert_eq!(self.read(&first).phase, Phase::Rejected);
+            (first, joined)
+        }
+    }
+
+    fn ids<'a>(list: impl IntoIterator<Item = &'a Instruction>) -> Vec<String> {
+        list.into_iter().map(|i| i.id.clone()).collect()
+    }
+
+    #[test]
+    fn antigravity_messages_queued_behind_a_turn_join_the_next_turn_together() {
+        // 2026-12-19, #Antigravity: messages the human sent while an agy turn
+        // ran were answered one turn each. Antigravity cannot be steered, so
+        // the ones queued behind a turn join the next turn's prompt together,
+        // in order, and each settles with that turn.
+        let agy = Agy::new();
+        let first = agy.admit(61, "First message.");
+        let local = agy.begin(&first);
+        let second = agy.admit(63, "Second message.");
+        let third = agy.admit(65, "Third message.");
+        let fourth = agy.admit(67, "/new");
+        assert!(agy.expose(&first, local));
+        agy.answer(&first, local);
         // The next turn takes the second message and the third one with it,
         // in order; a command still keeps a turn of its own.
-        let (next, _) = store
-            .begin_routed_portable(&second, &request("Second message."))
-            .unwrap()
-            .unwrap();
-        let joined = store.routed_portable_batch(&second, next).unwrap();
-        assert_eq!(
-            joined.iter().map(|i| i.id.as_str()).collect::<Vec<_>>(),
-            [third.id.as_str()]
-        );
-        answer(&second, next);
-        let read = |i: &Instruction| store.interaction_instruction(&i.id, 100).unwrap().unwrap();
-        let (second, third, fourth) = (read(&second), read(&third), read(&fourth));
+        let next = agy.begin(&second);
+        assert_eq!(agy.batch(&second, next), ids([&third]));
+        assert!(agy.expose(&second, next));
+        agy.answer(&second, next);
+        let (second, third, fourth) = (agy.read(&second), agy.read(&third), agy.read(&fourth));
         assert_eq!(second.phase, Phase::Accepted);
         assert_eq!(
             third.phase,
@@ -7399,13 +7591,8 @@ mod tests {
         assert_eq!(fourth.phase, Phase::Queued);
         assert_eq!(fourth.local_turn, None);
         assert_eq!(
-            store
-                .interaction_turn_inputs(next, 100)
-                .unwrap()
-                .iter()
-                .map(|i| i.id.as_str())
-                .collect::<Vec<_>>(),
-            [second.id.as_str(), third.id.as_str()]
+            ids(&agy.store.interaction_turn_inputs(next, 100).unwrap()),
+            ids([&second, &third])
         );
     }
 
@@ -7415,133 +7602,10 @@ mod tests {
         // joined rejects only the root (which the continuation carries). The
         // joined messages return to the queue in order, unbound, wait for the
         // reset without being refused one by one, and join the continuation.
-        use crate::interaction::{ForegroundEngine, InteractionConfig, ReturnRoute};
-        let file = tempfile::NamedTempFile::new().unwrap();
-        let defaults = super::super::tests::defaults();
-        let store = Store::open(file.path(), &[100], &defaults).unwrap();
-        let being = format!("dm:being:v1:{}", "A".repeat(43));
-        let cfg: InteractionConfig = serde_json::from_value(json!({
-            "human_id":100,"chat_id":100,"topic_id":1,"antigravity_quota_resume_topics":[7],
-            "targets":[{"topic_id":7,"name":"Antigravity","harness":"antigravity"}],
-            "antigravity_foreground":{"interaction_direct":true,"agy_cli":true,
-                "worker_command":["/fixture/agy"],
-                "transport":{"command":["/fixture/matrix"],"timeout_seconds":5,
-                    "source":{"kind":"body","being_ref":being,"embodiment_id":"embodiment:fixture"}}}
-        }))
-        .unwrap();
-        cfg.validate().unwrap();
-        let key = SessionKey::new(100, Some(7));
-        let (_, worker) = cfg.portable_route(key).unwrap();
-        let owner =
-            json!({"beingRef":being,"embodimentId":"embodiment:fixture","incarnationId":"current"});
-        let session = store.ensure_session(key, 100, &defaults).unwrap();
-        store
-            .conn
-            .lock()
-            .unwrap()
-            .execute(
-                "INSERT OR IGNORE INTO bot_state(key,value) VALUES('telegram_identity',?1)",
-                [json!({"id":123}).to_string()],
-            )
-            .unwrap();
-        let admit = |update: i64, text: &str| {
-            let source = SourceInput {
-                channel: "telegram:123".into(),
-                event_id: update.to_string(),
-                update_id: Some(update),
-                human_id: 100,
-                target_sessions: vec![session.id],
-                origin: ReturnRoute {
-                    chat_id: 100,
-                    thread_id: 7,
-                    message_id: Some(update + 1),
-                },
-                text: text.into(),
-                telegram_files: vec![],
-                telegram_album_members: vec![],
-                tribu_source: None,
-                transcription: None,
-            };
-            let raw = json!({"update_id":update,"direct_human_text":true,"message":{
-                "date":0,"message_id":update + 1,"message_thread_id":7,
-                "from":{"id":100,"is_bot":false,"first_name":"Human"},
-                "chat":{"id":100,"type":"supergroup"},"text":text}});
-            let conn = store.conn.lock().unwrap();
-            conn.execute(
-                "INSERT INTO bot_state(key,value) VALUES('stop_input_epoch:'||?1,'initial')",
-                [update],
-            )
-            .unwrap();
-            conn.execute(
-                "INSERT INTO incoming_updates(update_id,payload_json,status,instance_id,updated_at)
-                VALUES(?1,?2,'processing',?3,?4)",
-                params![update, raw.to_string(), store.instance_id, now_string()],
-            )
-            .unwrap();
-            drop(conn);
-            store
-                .interaction_admit_portable_topic(
-                    &source,
-                    key,
-                    (
-                        ForegroundEngine::Antigravity,
-                        &worker.transport.source,
-                        true,
-                    ),
-                    None,
-                )
-                .unwrap()
-                .0
-        };
-        let request = |text: &str| TurnRequest {
-            session_key: key,
-            from_user_id: 100,
-            prompt: text.into(),
-            runtime_instructions: None,
-            attachments: vec![],
-            review_mode: None,
-            override_search_mode: None,
-        };
-        let native = "4e1b9f97-1b84-4f1c-8c62-3f8b7d2d1b22";
-        let expose = |root: &Instruction, local: i64| {
-            assert!(
-                store
-                    .expose_routed_portable(
-                        root,
-                        local,
-                        &owner,
-                        &json!({"native_session_id":native}),
-                        false,
-                        Default::default()
-                    )
-                    .unwrap()
-            );
-        };
-        let first = admit(81, "First message.");
-        let second = admit(83, "Second message.");
-        let third = admit(85, "Third message.");
-        let (local, _) = store
-            .begin_routed_portable(&first, &request("First message."))
-            .unwrap()
-            .unwrap();
-        expose(&first, local);
-        let reset = Utc::now().timestamp() + 3600;
-        store
-            .finish_routed_portable(
-                &first,
-                local,
-                &json!({"phase":"subscription_limited","sessionId":native,
-                    "terminalObserved":true,"workObserved":false,"quotaResumeBound":true,
-                    "steerSubmitted":[],"gatewayQuotaRecoveryProfile":"agy:fixture",
-                    "limit":{"window":"provider_tier","resets_at":reset}}),
-                None,
-                None,
-            )
-            .unwrap();
-        let read = |i: &Instruction| store.interaction_instruction(&i.id, 100).unwrap().unwrap();
-        assert_eq!(read(&first).phase, Phase::Rejected);
-        for (joined, text) in [(&second, "Second message."), (&third, "Third message.")] {
-            let joined = read(joined);
+        let agy = Agy::new();
+        let (first, joined) = agy.refused_batch(&[(83, "Second message."), (85, "Third message.")]);
+        for (joined, text) in joined.iter().zip(["Second message.", "Third message."]) {
+            let joined = agy.read(joined);
             assert_eq!(
                 joined.phase,
                 Phase::Queued,
@@ -7556,71 +7620,179 @@ mod tests {
                 (None, None, text)
             );
             assert!(!joined.native_input_accepted);
-            assert!(store.interaction_quota_waiting(&joined.id).unwrap());
+            assert!(agy.held(&joined));
         }
-        assert!(read(&second).sequence < read(&third).sequence);
-        assert!(
-            store.interaction_stalled_queued(-1).unwrap().is_empty(),
-            "waiting is not stalled"
-        );
-        // After the reset the one continuation carries the root and takes the
-        // waiting messages with it, in order.
-        let passed = Utc::now().timestamp() - 60;
-        store
-            .conn
-            .lock()
-            .unwrap()
-            .execute(
-                "UPDATE interaction_instructions SET doc=json_set(doc,'$.subscription_limit.resets_at',?1)
-                 WHERE id=?2",
-                params![passed, first.id],
-            )
-            .unwrap();
-        let (due, _, _, _) = store
-            .due_portable_quota(key, 100, "agy:fixture", Harness::Antigravity)
-            .unwrap()
-            .expect("the waiting messages do not supersede the refused one");
-        assert_eq!(due, first.id);
-        let next = store
-            .claim_portable_quota(
-                &cfg,
-                key,
-                &first.id,
-                "agy:fixture",
-                passed,
-                ForegroundEngine::Antigravity,
-            )
-            .unwrap()
-            .unwrap();
-        assert!(store.interaction_quota_waiting(&second.id).unwrap());
-        let (continued, _) = store
-            .begin_routed_portable(&next, &request(&next.text))
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            store
-                .routed_portable_batch(&next, continued)
-                .unwrap()
-                .iter()
-                .map(|i| i.id.as_str())
-                .collect::<Vec<_>>(),
-            [second.id.as_str(), third.id.as_str()]
-        );
-        expose(&next, continued);
-        store
-            .finish_routed_portable(
-                &next,
-                continued,
-                &json!({"phase":"completed","sessionId":native,"text":"Answer.",
-                    "terminalObserved":true,"workObserved":true}),
-                None,
-                None,
-            )
-            .unwrap();
-        for joined in [&second, &third] {
-            let joined = read(joined);
+        assert_eq!(agy.queued(), ids(&joined));
+        assert!(agy.stalled().is_empty(), "held is not stalled");
+        agy.pass_reset(&first);
+        assert_eq!(agy.due(), Some(first.id.clone()));
+        let next = agy.claim(&first).unwrap();
+        let continued = agy.begin(&next);
+        assert_eq!(agy.batch(&next, continued), ids(&joined));
+        assert!(agy.expose(&next, continued));
+        agy.answer(&next, continued);
+        for joined in &joined {
+            let joined = agy.read(joined);
             assert_eq!(joined.phase, Phase::Accepted);
             assert_eq!(joined.local_turn, Some(continued));
+        }
+        assert_eq!(agy.read(&first).phase, Phase::Rejected);
+        assert!(agy.due().is_none() && agy.claim(&first).is_none());
+        assert!(agy.queued().is_empty());
+    }
+
+    /// The refused original runs once, in its one continuation; the joined
+    /// prefix is accepted once with it; the unbound tail stays queued in
+    /// order, released for the topic's next turn.
+    fn assert_continued_once(
+        agy: &Agy,
+        first: &Instruction,
+        next: &Instruction,
+        continued: i64,
+        prefix: &[Instruction],
+        tail: &[Instruction],
+    ) {
+        assert_eq!(agy.read(first).phase, Phase::Rejected);
+        assert_eq!(agy.read(next).phase, Phase::Accepted);
+        assert!(agy.due().is_none() && agy.claim(first).is_none());
+        for joined in prefix {
+            let joined = agy.read(joined);
+            assert_eq!(
+                (joined.phase, joined.local_turn),
+                (Phase::Accepted, Some(continued))
+            );
+        }
+        assert_eq!(agy.queued(), ids(tail));
+        for queued in tail {
+            assert_eq!(agy.read(queued).local_turn, None);
+            assert!(!agy.held(queued), "released once the continuation settled");
+        }
+    }
+
+    #[test]
+    fn antigravity_quota_tail_past_the_budget_never_cancels_its_continuation() {
+        // Review of #1772 round 1: texts admitted while a quota refusal waits
+        // for its reset, beyond what fits the continuation's prompt, and one
+        // admitted between its preparation and exposure, must not cancel it.
+        let agy = Agy::new();
+        let (first, mut joined) =
+            agy.refused_batch(&[(83, "Second message."), (85, "Third message.")]);
+        let long = "x".repeat(3500);
+        for update in [87, 89, 91, 93] {
+            let text = agy.admit(update, &long);
+            assert!(agy.held(&text));
+            joined.push(text);
+        }
+        agy.pass_reset(&first);
+        assert_eq!(agy.due(), Some(first.id.clone()));
+        let next = agy
+            .claim(&first)
+            .expect("the waiting texts are not new direction");
+        let continued = agy.begin(&next);
+        let tail = joined.split_off(5);
+        assert_eq!(
+            agy.batch(&next, continued),
+            ids(&joined),
+            "the 12 KiB bound holds"
+        );
+        let late = agy.admit(95, "Written while the continuation is prepared.");
+        assert!(agy.held(&late) && agy.held(&tail[0]));
+        assert!(
+            agy.expose(&next, continued),
+            "the tail never cancels its continuation"
+        );
+        agy.answer(&next, continued);
+        let tail = [tail, vec![late]].concat();
+        assert_continued_once(&agy, &first, &next, continued, &joined, &tail);
+        // The released tail is the topic's next turn, together and in order.
+        assert_eq!(agy.stalled(), ids([&tail[0]]));
+        let after = agy.begin(&tail[0]);
+        assert_eq!(agy.batch(&tail[0], after), ids([&tail[1]]));
+    }
+
+    #[test]
+    fn antigravity_quota_command_boundary_never_cancels_its_continuation() {
+        let agy = Agy::new();
+        let (first, joined) = agy.refused_batch(&[(83, "Second message."), (85, "Third message.")]);
+        let tail = [agy.admit(87, "/new"), agy.admit(89, "After the command.")];
+        agy.pass_reset(&first);
+        assert_eq!(agy.due(), Some(first.id.clone()));
+        let next = agy
+            .claim(&first)
+            .expect("a waiting command is not new direction");
+        let continued = agy.begin(&next);
+        assert_eq!(
+            agy.batch(&next, continued),
+            ids(&joined),
+            "the command ends the batch"
+        );
+        assert!(agy.expose(&next, continued));
+        agy.answer(&next, continued);
+        assert_continued_once(&agy, &first, &next, continued, &joined, &tail);
+    }
+
+    #[test]
+    fn antigravity_final_quota_check_with_capacity_claims_its_continuation() {
+        let agy = Agy::new();
+        let (first, joined) = agy.refused_batch(&[(83, "Second message.")]);
+        agy.set(&first, "$.quota_recovery.probes", 23);
+        agy.pass_reset(&first);
+        assert_eq!(agy.due(), Some(first.id.clone()), "the 24th check");
+        assert!(agy.held(&joined[0]), "the last check may still finish");
+        let next = agy
+            .claim(&first)
+            .expect("the last check finishes with its continuation");
+        let continued = agy.begin(&next);
+        assert_eq!(agy.batch(&next, continued), ids(&joined));
+        assert!(agy.expose(&next, continued));
+        agy.answer(&next, continued);
+        assert_continued_once(&agy, &first, &next, continued, &joined, &[]);
+    }
+
+    #[test]
+    fn antigravity_final_quota_check_without_capacity_releases_the_waiting_messages() {
+        let agy = Agy::new();
+        let (first, joined) = agy.refused_batch(&[(83, "Second message.")]);
+        agy.set(&first, "$.quota_recovery.probes", 23);
+        agy.pass_reset(&first);
+        assert_eq!(agy.due(), Some(first.id.clone()), "the 24th check");
+        assert!(agy.held(&joined[0]));
+        // No room at the last check: its claim window closes, no further check
+        // is scheduled, and the waiting message is the topic's next turn.
+        let closed = Utc::now().timestamp() - 60;
+        agy.set(&first, "$.quota_recovery.last_probe", closed);
+        assert!(!agy.held(&joined[0]));
+        assert!(agy.due().is_none() && agy.claim(&first).is_none());
+        assert_eq!(agy.read(&first).phase, Phase::Rejected);
+        assert_eq!(agy.queued(), ids(&joined));
+        assert_eq!(agy.stalled(), ids(&joined));
+    }
+
+    #[test]
+    fn antigravity_stop_before_continuation_exposure_submits_nothing_and_keeps_the_messages() {
+        let agy = Agy::new();
+        let (first, joined) = agy.refused_batch(&[(83, "Second message."), (85, "Third message.")]);
+        agy.pass_reset(&first);
+        assert_eq!(agy.due(), Some(first.id.clone()));
+        let next = agy.claim(&first).unwrap();
+        let continued = agy.begin(&next);
+        assert_eq!(agy.batch(&next, continued), ids(&joined));
+        agy.store.stop_begin(100, "fixture-stop").unwrap();
+        assert!(
+            !agy.expose(&next, continued),
+            "a Stop fences the continuation"
+        );
+        agy.finish(
+            &next,
+            continued,
+            json!({"phase":"not_submitted","reason":"fixture"}),
+        );
+        assert_eq!(agy.read(&next).phase, Phase::RetainedUnsent);
+        assert_eq!(agy.read(&first).phase, Phase::Rejected);
+        assert!(agy.due().is_none() && agy.claim(&first).is_none());
+        assert_eq!(agy.queued(), ids(&joined), "nothing the human sent is lost");
+        for joined in &joined {
+            assert_eq!(agy.read(joined).local_turn, None);
         }
     }
 

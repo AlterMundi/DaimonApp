@@ -1288,8 +1288,8 @@ impl Store {
                  AND o.phase='queued' AND o.sequence < i.sequence AND NOT {o_waiting})
              AND NOT {i_waiting}
              LIMIT 64",
-            o_waiting = super::routed_portable::agy_quota_waiting("o"),
-            i_waiting = super::routed_portable::agy_quota_waiting("i"),
+            o_waiting = super::routed_portable::agy_quota_held("o"),
+            i_waiting = super::routed_portable::agy_quota_held("i"),
         ))?;
         Ok(stmt
             .query_map(params![age_secs], |r| Ok((r.get(0)?, r.get(1)?)))?

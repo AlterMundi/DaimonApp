@@ -2239,7 +2239,7 @@ pub(super) fn dispatch_admission_allowed(
 ) -> Result<bool> {
     // Held, not refused: it joins the continuation of its Antigravity
     // topic's quota refusal after the reset.
-    if !local_started && shared.store.interaction_quota_waiting(&i.id)? {
+    if !local_started && shared.store.interaction_quota_held(&i.id)? {
         return Ok(false);
     }
     let current = shared.store.stop_admission_epoch(i.target)?;
@@ -3541,19 +3541,29 @@ pub(super) fn finish_execution(
     let _ = app.shared.store.interaction_unfinished(root, human);
     // Messages that joined an Antigravity root's turn end with it when the
     // turn could not settle them, before the queue below is offered again.
+    // The topic's queued originals (a tail past the batch budget, or ones
+    // held behind a quota refusal this turn continued) are offered after it.
+    let mut queued_tail = Vec::new();
     if let Ok(Some(i)) = app.shared.store.interaction_instruction(root, human)
         && i.target_execution
             .as_ref()
             .is_some_and(|binding| binding.harness == crate::execution::Harness::Antigravity)
-        && let Some(local) = i.local_turn
-        && let Ok(inputs) = app.shared.store.interaction_turn_inputs(local, human)
     {
-        for joined in inputs.iter().filter(|joined| joined.id != root) {
-            let _ = app
-                .shared
-                .store
-                .interaction_unfinished_for_turn(&joined.id, human, local);
+        if let Some(local) = i.local_turn
+            && let Ok(inputs) = app.shared.store.interaction_turn_inputs(local, human)
+        {
+            for joined in inputs.iter().filter(|joined| joined.id != root) {
+                let _ = app
+                    .shared
+                    .store
+                    .interaction_unfinished_for_turn(&joined.id, human, local);
+            }
         }
+        queued_tail = app
+            .shared
+            .store
+            .agy_queued_originals(i.target_session, human)
+            .unwrap_or_default();
     }
     let mut reported_root = false;
     if let Some(run) = run {
@@ -3574,11 +3584,17 @@ pub(super) fn finish_execution(
                 }
             }
         }
+        let mut pending = run.pending;
+        for id in queued_tail {
+            if !pending.contains(&id) {
+                pending.push(id);
+            }
+        }
         for id in app
             .shared
             .store
-            .interaction_priority_order(&run.pending, human)
-            .unwrap_or(run.pending)
+            .interaction_priority_order(&pending, human)
+            .unwrap_or(pending)
         {
             if let Ok(Some(i)) = app.shared.store.interaction_instruction(&id, human)
                 && i.phase == P::Queued
