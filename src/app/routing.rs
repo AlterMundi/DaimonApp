@@ -723,6 +723,24 @@ pub(super) fn notice_original(shared: Arc<AppShared>, origin: ReturnRoute, text:
     notice_with(shared, origin, text, None, true);
 }
 
+pub(super) fn notice_supervised_original(
+    shared: Arc<AppShared>,
+    instruction: crate::interaction::Instruction,
+    text: String,
+) {
+    notice_when(
+        shared,
+        instruction.origin,
+        text,
+        Some(ExpectedNotice {
+            instruction: instruction.id,
+            human: instruction.human_id,
+            phase: instruction.phase,
+            failure: None,
+        }),
+    );
+}
+
 /// A visible status in a topic itself, not in reply to any message: its web
 /// view reads it from the integrator stream and its Telegram topic receives
 /// it as a message. Used when the original was written elsewhere (the general
@@ -1150,11 +1168,21 @@ fn notice_with(
             .ok()
             .flatten()
             .and_then(|s| s.codex_thread_id);
-        let _ = shared.store.audit(
+        let recorded = shared.store.audit(
             None,
             "canonical_routing_notice",
             serde_json::json!({"origin":origin,"native":native,"text":text,"visible":visible}),
         );
+        if visible
+            && recorded.is_ok()
+            && let Some(expected) = expected
+        {
+            let _ = shared.store.original_web_status_confirm(
+                &expected.instruction,
+                expected.human,
+                Utc::now().timestamp(),
+            );
+        }
         return;
     }
     tokio::spawn(async move {
