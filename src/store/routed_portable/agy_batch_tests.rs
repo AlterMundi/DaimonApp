@@ -1056,3 +1056,170 @@ fn antigravity_stop_and_release_retire_the_stale_solo_retry() {
     refused_dispatch(&agy, &a);
     new_work_runs_after(&agy, &a);
 }
+
+/// The agy CLI turn `local` records its native scope at preparation, and
+/// topic 9 is a native session a request can address.
+fn controller_turn(agy: &Agy, local: i64) {
+    agy.store
+        .conn
+        .lock()
+        .unwrap()
+        .execute(
+            "UPDATE turns SET execution_native_scope='agy-cli/fixture' WHERE id=?1",
+            [local],
+        )
+        .unwrap();
+    agy.store
+        .ensure_session(
+            SessionKey::new(100, Some(9)),
+            100,
+            &super::super::tests::defaults(),
+        )
+        .unwrap();
+    agy.store
+        .conn
+        .lock()
+        .unwrap()
+        .execute(
+            "UPDATE sessions SET codex_thread_id='native-9' WHERE chat_id=100 AND thread_id=9",
+            [],
+        )
+        .unwrap();
+}
+
+/// One session request of `root`'s turn `local`, attributed to `parent`.
+fn scoped_request(
+    agy: &Agy,
+    root: &Instruction,
+    parent: &Instruction,
+    local: i64,
+    client: &str,
+) -> Result<super::super::session_requests::SessionRequest> {
+    agy.store
+        .interaction_session_request_scoped(
+            agy.key,
+            100,
+            AGY_NATIVE,
+            &root.id,
+            &parent.id,
+            client,
+            SessionKey::new(100, Some(9)),
+            "A scoped request.",
+            &Default::default(),
+            Some(local),
+            None,
+            Some(false),
+            None,
+            false,
+        )
+        .map(|(request, _, _)| request)
+}
+
+/// What the controller of `root`'s turn `local` lists as its inputs.
+fn controller_inputs(agy: &Agy, root: &Instruction, local: i64) -> Vec<String> {
+    ids(&agy
+        .store
+        .routed_portable_controller_inputs(agy.key, 100, AGY_NATIVE, &root.id, local)
+        .unwrap())
+}
+
+fn accept_input(agy: &Agy, root: &Instruction, local: i64) {
+    let root = agy.read(root);
+    assert!(
+        agy.store
+            .record_routed_input_acceptance(&root, local, AGY_NATIVE, None, None)
+            .unwrap()
+    );
+}
+
+#[test]
+fn antigravity_message_alone_is_the_parent_of_its_own_request() {
+    // Review of #1772, round 7: B in a turn of its own.
+    let agy = Agy::new();
+    let b = agy.admit(63, "B.");
+    let local = agy.begin(&b);
+    assert!(agy.expose(&b, local));
+    controller_turn(&agy, local);
+    accept_input(&agy, &b, local);
+    assert_eq!(controller_inputs(&agy, &b, local), ids([&b]));
+    let request = scoped_request(&agy, &b, &b, local, "alone").expect("B is its turn's parent");
+    assert_eq!(
+        (request.parent_instruction, request.caller_turn),
+        (b.id.clone(), b.id.clone())
+    );
+}
+
+/// A's turn begins with B proposed to join it.
+fn joined_turn() -> (Agy, Instruction, Instruction, i64) {
+    let agy = Agy::new();
+    let a = agy.admit(61, "A.");
+    let b = agy.admit(63, "B.");
+    let local = agy.begin(&a);
+    (agy, a, b, local)
+}
+
+/// A and B exposed together; the agy CLI records the turn's scope.
+fn expose_joined(agy: &Agy, a: &Instruction, local: i64) {
+    assert!(agy.expose(a, local));
+    controller_turn(agy, local);
+}
+
+#[test]
+fn antigravity_joined_message_is_the_parent_of_its_own_request() {
+    // Review of #1772, round 7: B joined A's turn keeps its own authority
+    // once the native input took it, and A never stands in for it.
+    let (agy, a, b, local) = joined_turn();
+    // Only proposed: B is no member of the turn yet.
+    controller_turn(&agy, local);
+    assert!(scoped_request(&agy, &a, &b, local, "proposed").is_err());
+    expose_joined(&agy, &a, local);
+    // Submitted, not yet accepted by the native input.
+    assert!(controller_inputs(&agy, &a, local).is_empty());
+    assert!(scoped_request(&agy, &a, &b, local, "submitted").is_err());
+    accept_input(&agy, &a, local);
+    assert_eq!(controller_inputs(&agy, &a, local), ids([&a, &b]));
+    let request = scoped_request(&agy, &a, &b, local, "joined").expect("B is a current member");
+    assert_eq!(
+        (request.parent_instruction, request.caller_turn),
+        (b.id.clone(), a.id.clone())
+    );
+}
+
+#[test]
+fn antigravity_only_a_current_accepted_member_of_the_execution_is_a_parent() {
+    // Unaccepted, stale, other-turn, other-writer and other-binding inputs
+    // are neither listed nor admitted; the root stays the only parent.
+    for (case, change) in [
+        (
+            "unaccepted",
+            "doc=json_set(doc,'$.native_input_accepted',json('false'))",
+        ),
+        ("stale", "doc=json_set(doc,'$.admission_epoch','stale')"),
+        (
+            "other-turn",
+            "doc=json_set(doc,'$.local_turn',json_extract(doc,'$.local_turn')+1000)",
+        ),
+        ("other-writer", "instance_id='other-writer'"),
+        (
+            "other-binding",
+            "doc=json_set(doc,'$.native_thread','other-native')",
+        ),
+    ] {
+        let (agy, a, b, local) = joined_turn();
+        expose_joined(&agy, &a, local);
+        accept_input(&agy, &a, local);
+        agy.store
+            .conn
+            .lock()
+            .unwrap()
+            .execute(
+                &format!("UPDATE interaction_instructions SET {change} WHERE id=?1"),
+                [&b.id],
+            )
+            .unwrap();
+        assert_eq!(controller_inputs(&agy, &a, local), ids([&a]), "{case}");
+        assert!(scoped_request(&agy, &a, &b, local, case).is_err(), "{case}");
+        let request = scoped_request(&agy, &a, &a, local, "root").expect("A stays its parent");
+        assert_eq!(request.parent_instruction, a.id, "{case}");
+    }
+}

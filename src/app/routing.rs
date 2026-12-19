@@ -109,7 +109,12 @@ pub(super) fn steers_settled(
 /// Reserve every enrolled owner execution before asynchronous preparation. A
 /// native control keeps its original return path; this marker is not human text
 /// or a fabricated application request.
-pub(super) fn begin(shared: &Arc<AppShared>, queued: &QueuedTurn) -> Result<Option<String>> {
+pub(super) fn begin(
+    app: &App,
+    queued: &QueuedTurn,
+    sender: &mpsc::UnboundedSender<QueuedTurn>,
+) -> Result<Option<String>> {
+    let shared = &app.shared;
     let pinned = queued.interaction.as_ref().is_some_and(|id| {
         shared
             .store
@@ -134,11 +139,14 @@ pub(super) fn begin(shared: &Arc<AppShared>, queued: &QueuedTurn) -> Result<Opti
             .interaction_instruction(id, queued.request.from_user_id)?
             .is_some_and(|i| i.phase == P::Queued)
     {
-        finished(
-            shared,
+        // The root left the queue while it waited (for worker capacity):
+        // only its reservation ends; what queued behind it is offered again.
+        release_unstarted(
+            app,
             queued.request.session_key,
             id,
             queued.request.from_user_id,
+            sender,
         );
         return Ok(None);
     }
@@ -3606,28 +3614,7 @@ pub(super) fn finish_execution(
             pending.retain(|id| id != root);
             pending.insert(0, root.to_owned());
         }
-        for id in app
-            .shared
-            .store
-            .interaction_priority_order(&pending, human)
-            .unwrap_or(pending)
-        {
-            if let Ok(Some(i)) = app.shared.store.interaction_instruction(&id, human)
-                && i.phase == P::Queued
-                && dispatch_allowed(&app.shared, &i).unwrap_or(false)
-            {
-                match reserve_run(&app.shared, &i) {
-                    Some(Some(active)) => {
-                        let _ = steer(app.clone(), i, active);
-                    }
-                    Some(None) if queue_root(&app.shared, &i, sender).is_err() => {
-                        finished(&app.shared, key, &i.id, human);
-                        failure(app.shared.clone(), &i.id, human, "continuation unavailable");
-                    }
-                    Some(None) | None => {}
-                }
-            }
-        }
+        offer_pending(app, key, human, pending, sender);
     }
     if let Some(error) = error
         && !reported_root
@@ -3668,11 +3655,24 @@ pub(super) fn release_unstarted(
         ?key,
         "Released a topic reservation whose head was no longer queued"
     );
+    offer_pending(app, key, human, run.pending, sender);
+}
+
+/// The one handoff of a topic's queue when its reservation ends, after a
+/// turn or with no turn at all: oldest first, each input checked against its
+/// own admission, then steered into a running turn or queued as a new root.
+fn offer_pending(
+    app: &App,
+    key: SessionKey,
+    human: i64,
+    pending: Vec<String>,
+    sender: &mpsc::UnboundedSender<QueuedTurn>,
+) {
     for id in app
         .shared
         .store
-        .interaction_priority_order(&run.pending, human)
-        .unwrap_or(run.pending)
+        .interaction_priority_order(&pending, human)
+        .unwrap_or(pending)
     {
         if let Ok(Some(i)) = app.shared.store.interaction_instruction(&id, human)
             && i.phase == P::Queued
@@ -4670,5 +4670,123 @@ mod worker_refusal_tests {
         assert_eq!(phase(&app, &stale), P::RetainedUnsent);
         finish_execution(&app, target.key, &fresh.id, 100, None, &sender);
         assert!(receiver.try_recv().is_err(), "nothing is replayed");
+    }
+
+    /// Root A of topic 9 reserved and handed to its worker; a fresh session
+    /// request from topic 8 is admitted behind it.
+    fn reserved_root_with_fresh_request(
+        app: &App,
+    ) -> (
+        SessionKey,
+        Instruction,
+        Instruction,
+        QueuedTurn,
+        mpsc::UnboundedSender<QueuedTurn>,
+        mpsc::UnboundedReceiver<QueuedTurn>,
+    ) {
+        let store = &app.shared.store;
+        let caller = session(app, 8);
+        let target = session(app, 9);
+        let a = original(app, &target, "A.");
+        assert_eq!(
+            reserve_run(&app.shared, &a).map(|a| a.is_some()),
+            Some(false)
+        );
+        let (sender, mut receiver) = mpsc::unbounded_channel();
+        queue_root(&app.shared, &a, &sender).unwrap();
+        let queued = receiver.try_recv().expect("A is handed to its worker");
+        let parent = original(app, &caller, "Ask the other topic.");
+        accept(app, &caller, &parent, "turn-8");
+        let (_, fresh, created) = store
+            .interaction_session_request(
+                caller.key,
+                100,
+                "native-8",
+                "turn-8",
+                &parent.id,
+                "fixture",
+                target.key,
+                "A fresh request.",
+                &Default::default(),
+            )
+            .unwrap();
+        assert!(created && phase(app, &fresh) == P::Queued);
+        assert!(dispatch_allowed(&app.shared, &fresh).unwrap());
+        assert!(
+            reserve_run(&app.shared, &fresh).is_none(),
+            "it waits behind A"
+        );
+        (target.key, a, fresh, queued, sender, receiver)
+    }
+
+    fn retire(app: &App, a: &Instruction) {
+        assert!(
+            app.shared
+                .store
+                .interaction_cancel_unsent(&a.id, 100)
+                .unwrap()
+        );
+    }
+
+    /// The fresh request is offered exactly once and accepted once; A stays
+    /// cancelled.
+    fn fresh_runs_once(
+        app: &App,
+        a: &Instruction,
+        fresh: &Instruction,
+        receiver: &mut mpsc::UnboundedReceiver<QueuedTurn>,
+    ) {
+        let queued = receiver.try_recv().expect("the fresh request is offered");
+        assert_eq!(queued.interaction.as_deref(), Some(fresh.id.as_str()));
+        assert!(receiver.try_recv().is_err(), "offered exactly once");
+        let target = session(app, 9);
+        accept(app, &target, fresh, "turn-9");
+        assert_eq!(phase(app, fresh), P::Accepted);
+        assert_eq!(phase(app, a), P::Cancelled);
+    }
+
+    fn interaction_app() -> (App, tempfile::NamedTempFile) {
+        let (mut app, db) = super::super::tests::sample_app();
+        Arc::get_mut(&mut app.shared).unwrap().config.interaction = Some(
+            serde_json::from_value(
+                serde_json::json!({"human_id":100,"chat_id":100,"topic_id":1,
+                "targets":[{"topic_id":8,"name":"Caller"},{"topic_id":9,"name":"Target"}]}),
+            )
+            .unwrap(),
+        );
+        (app, db)
+    }
+
+    #[tokio::test]
+    async fn a_root_retired_before_the_worker_phase_check_hands_its_queue_on() {
+        // Review of #1772, round 7: an unstarted root that disappears ends
+        // only its reservation; the request behind it runs on its own.
+        let (app, _db) = interaction_app();
+        let (key, a, fresh, _, sender, mut receiver) = reserved_root_with_fresh_request(&app);
+        retire(&app, &a);
+        // The worker finds A no longer queued before any capacity wait.
+        release_unstarted(&app, key, &a.id, 100, &sender);
+        fresh_runs_once(&app, &a, &fresh, &mut receiver);
+    }
+
+    #[tokio::test]
+    async fn a_root_retired_during_the_capacity_wait_hands_its_queue_on() {
+        let (app, _db) = interaction_app();
+        let (_, a, fresh, queued, sender, mut receiver) = reserved_root_with_fresh_request(&app);
+        // Retired while its worker waits for capacity: begin sees it.
+        retire(&app, &a);
+        assert_eq!(begin(&app, &queued, &sender).unwrap(), None);
+        fresh_runs_once(&app, &a, &fresh, &mut receiver);
+    }
+
+    #[tokio::test]
+    async fn a_root_retired_just_after_begin_hands_its_queue_on() {
+        let (app, _db) = interaction_app();
+        let (key, a, fresh, queued, sender, mut receiver) = reserved_root_with_fresh_request(&app);
+        assert_eq!(begin(&app, &queued, &sender).unwrap(), Some(a.id.clone()));
+        retire(&app, &a);
+        // Its preparation finds it gone; the execution ends unstarted.
+        finish_execution(&app, key, &a.id, 100, None, &sender);
+        fresh_runs_once(&app, &a, &fresh, &mut receiver);
     }
 }
