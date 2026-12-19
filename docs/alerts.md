@@ -1,10 +1,13 @@
 # Daimon Alerts receiving adapter
 
 Telecodex consumes `daimon-alerts/v1` from
-[AlterMundi/daimon-alerts](https://github.com/AlterMundi/daimon-alerts), pinned for
-qualification to `8a7d66977d2efdfc954f8a7fad2d499e01da6973`. The vendored schema
-is `dashboard/contracts/daimon-alerts-v1.json`, SHA256
-`d1a2f3773cfcbbbaccc98e9490647b0e35f0ad4233b235bce223058d06b58602`.
+[AlterMundi/daimon-alerts](https://github.com/AlterMundi/daimon-alerts). The vendored
+schema `dashboard/contracts/daimon-alerts-v1.json` is contract revision 1.1
+(AlterMundi/daimon-alerts#79, `24dbea9`), SHA256
+`d2554157fd61715375dbf342dc723e310549183de8f9d18d5c803ec90f7b9be9`. CI still
+qualifies against the pre-1.1 runtime `8a7d66977d2efdfc954f8a7fad2d499e01da6973`,
+which exercises the v1 fallback below; repin it to the 1.1 merge commit once that
+lands so the `withheld` path runs in CI too.
 Schema origin is that repository's MIT-licensed consumer contract. Keep the pin,
 schema and integration fixtures coherent when extending the protocol.
 
@@ -78,10 +81,17 @@ the incident simply leaves the human's Telegram notices and the Sessions view, a
 resolution reason stays in the service record and the daimon report. A notice not sent for these reasons is *withheld*:
 the receiver records the withholding intent before its claim, as for a send,
 and then a final non-delivery, so it can never
-be sent late or twice. v1 has no withheld outcome, so the service receipt is
-`failed` without a message reference; the local journal keeps the actual reason
+be sent late or twice. When the service's `GET /v1/contract` lists the revision 1.1
+`withheld` outcome, the service receipt is
+`{"request_id", "outcome": "withheld", "withheld_reason"}` with the reason code below,
+so delivery health never counts a deliberate hold as a failed send. A pre-1.1 service
+answers that route with 404; the receipt is then v1 `failed` without a message
+reference, so a mixed deployment keeps working. Discovery runs once per tick, before
+any claim; any other discovery error stops the tick with nothing claimed. Either way
+the local journal keeps the actual reason
 (`resolved_within_grace`, `already_resolved`, `daimon_handles`, `resolution_silent`), and
-Sessions shows it as `withheld`, not as a failed send.
+Sessions shows it as `withheld`, not as a failed send. Earlier `failed` receipts are
+not rewritten.
 
 ## Questbook cards for the responsible human
 
