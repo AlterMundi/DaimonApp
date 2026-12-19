@@ -587,6 +587,100 @@ class ActivityIO(unittest.TestCase):
         self.assertIn('Connection unavailable', self.calls[1][1]['text'])
         self.assertEqual(self.calls[2][1]['text'], 'Working')
 
+    def observe_sweeps(self, schedule):
+        """Run the real observer loop over loopback Telegram; each schedule item is
+        one sweep ('ok' or 'timeout'), 8 s of observer time apart."""
+        from types import SimpleNamespace
+        bridge = self.root / 'bridge.sqlite'
+        with closing(sqlite3.connect(bridge)) as database:
+            database.executescript('''CREATE TABLE users(tg_user_id INTEGER,allowed INTEGER);
+                INSERT INTO users VALUES(100,1);
+                CREATE TABLE sessions(id INTEGER,chat_id INTEGER,thread_id INTEGER,
+                    creator_user_id INTEGER,codex_thread_id TEXT,force_fresh_thread INTEGER,session_title TEXT);
+                INSERT INTO sessions VALUES(1,100,7,100,'one',0,NULL);
+                CREATE TABLE turns(id INTEGER,session_id INTEGER,from_user_id INTEGER,started_at TEXT,status TEXT);
+                CREATE TABLE bot_state(key TEXT,value TEXT);
+                CREATE TABLE incoming_updates(update_id INTEGER,payload_json TEXT,updated_at TEXT);''')
+        home = self.root / 'native'
+        (home / 'sessions').mkdir(parents=True)
+        rollout = home / 'sessions' / 'one.jsonl'
+        started = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(time.time() - 3600))
+        rollout.write_text(json.dumps({'type': 'session_meta', 'payload': {'id': 'one'}}) + '\n' +
+                           json.dumps({'timestamp': started, 'type': 'event_msg',
+                                       'payload': {'type': 'task_started', 'turn_id': 'turn-a'}}) + '\n')
+        with closing(sqlite3.connect(home / 'state_5.sqlite')) as database, database:
+            database.execute('CREATE TABLE threads(id TEXT,archived INTEGER,rollout_path TEXT,source TEXT)')
+            database.execute('INSERT INTO threads VALUES(?,0,?,NULL)', ('one', str(rollout)))
+        config = self.root / 'config.toml'
+        config.write_text(f'db_path = {json.dumps(str(bridge))}\n[codex]\n[telegram]\n'
+                          f'bot_token_file = {json.dumps(str(self.root / "bot.token"))}\n'
+                          f'api_base = "http://127.0.0.1:{self.server.server_port}"\n')
+        clock = [1000.0]
+        sweep = [0]
+
+        class Native:
+            def __init__(self, binary):
+                pass
+            def rpc(self, method, params):
+                return None
+            def status(self, thread):
+                if schedule[sweep[0]] == 'timeout':
+                    raise TimeoutError()
+                return {'type': 'active'}
+            def goal_observation(self, thread):
+                return {'state': 'absent', 'goal': None}
+            def close(self):
+                pass
+
+        class Stopped:
+            """Observer time advances only between sweeps."""
+            def __init__(self):
+                self.flag = False
+            def is_set(self):
+                return self.flag
+            def set(self):
+                self.flag = True
+            def wait(self, seconds):
+                clock[0] += seconds
+                sweep[0] += 1
+                self.flag = sweep[0] >= len(schedule)
+
+        real = activity.NativeOutage if hasattr(activity, 'NativeOutage') else None
+        args = SimpleNamespace(config=config, state_dir=self.root / 'observer', inventory=False,
+            restore_topic_markers=False, probe=False, topic_markers=False,
+            status_requests=False, pending_update_record=None, activity_days=7,
+            claude_console_state=self.root / 'consoles', retain_projections=True,
+            telegram_budget_dir=None)
+        threads = SimpleNamespace(Event=Stopped, Thread=threading.Thread,
+                                  Lock=threading.Lock, RLock=threading.RLock)
+        with (mock.patch.object(activity, 'threading', threads),
+              mock.patch.object(activity, 'NativeOutage', create=True,
+                                new=lambda: real(clock=lambda: clock[0])),
+              mock.patch.object(activity, 'Native', Native),
+              mock.patch.object(activity.signal, 'signal'),
+              mock.patch.dict(os.environ, {'CODEX_HOME': str(home)})):
+            activity.run(args)
+        return [payload['text'] for method, payload in self.calls
+                if method in ('sendMessage', 'editMessageText')]
+
+    def test_one_slow_native_read_keeps_the_card_without_a_warning(self):
+        texts = self.observe_sweeps(['ok', 'timeout', 'ok'])
+        self.assertTrue(texts and texts[0].startswith('⏳ Working'), texts)
+        self.assertFalse([text for text in texts if 'unavailable' in text], texts)
+
+    def test_native_failure_beyond_grace_is_published_once(self):
+        # First failure at 8 s; 45 s of continuous failure is reached at 56 s.
+        texts = self.observe_sweeps(['ok'] + ['timeout'] * 9)
+        warnings = [text for text in texts if 'Native connection unavailable' in text]
+        self.assertEqual(len(warnings), 1, texts)
+        self.assertEqual(texts[-1], warnings[0])
+        self.assertTrue(texts[0].startswith('⏳ Working'), texts)
+
+    def test_recovery_after_the_warning_restores_the_normal_card(self):
+        texts = self.observe_sweeps(['ok'] + ['timeout'] * 7 + ['ok'])
+        self.assertIn('Native connection unavailable', texts[-2])
+        self.assertTrue(texts[-1].startswith('⏳ Working'), texts)
+
     def test_wrong_topic_receipt_never_becomes_an_edit_target(self):
         self.answers = [{'ok': True, 'result': {'message_id': 900, 'chat': {'id': 100}, 'message_thread_id': 8}}]
         self.publisher.update('100:7', 100, 7, 'turn-a', 'Working', 100)

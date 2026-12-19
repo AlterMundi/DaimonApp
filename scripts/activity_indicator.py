@@ -25,6 +25,12 @@ import tomllib
 import urllib.error
 import urllib.request
 
+# The observer only reads; a loaded host can answer slowly without being down.
+NATIVE_RPC_TIMEOUT_SECONDS = 10
+# A native connection must keep failing this long, measured from the first
+# failure since the last successful sweep, before cards say it is unavailable.
+NATIVE_UNAVAILABLE_GRACE_SECONDS = 45
+
 
 def atomic_json(path, value):
     temporary = path.with_suffix('.tmp')
@@ -138,7 +144,7 @@ class Native:
             raise ValueError('observer method forbidden')
         self.sequence += 1
         self.send({'id': self.sequence, 'method': method, 'params': params})
-        deadline = time.monotonic() + 4
+        deadline = time.monotonic() + NATIVE_RPC_TIMEOUT_SECONDS
         while time.monotonic() < deadline:
             value = self.messages.get(timeout=max(.01, deadline - time.monotonic()))
             if value.get('id') == self.sequence:
@@ -183,6 +189,24 @@ class Native:
                 self.process.wait()
         self.process.stdin.close()
         self.process.stdout.close()
+
+
+class NativeOutage:
+    """Separate a transient native failure from a connection that stays unavailable."""
+    def __init__(self, grace=None, clock=None):
+        self.grace = NATIVE_UNAVAILABLE_GRACE_SECONDS if grace is None else grace
+        self.clock = clock or time.monotonic
+        self.since = None
+
+    def failed(self):
+        """Record a failure; true once failures have lasted the whole grace."""
+        now = self.clock()
+        if self.since is None:
+            self.since = now
+        return now - self.since >= self.grace
+
+    def recovered(self):
+        self.since = None
 
 
 class Rollout:
@@ -1630,6 +1654,7 @@ def run(args):
         signal.signal(signum, lambda *_: stopped.set())
     readers, native = {}, None
     weekly = WeeklyLimit()
+    outage = NativeOutage()
     cache = StatusCache()
     status_worker = None
     topic_snapshot = {'schema': 'telecodex.topic-observations/v1',
@@ -1836,6 +1861,7 @@ def run(args):
                             'weekly_resets_at': weekly.resets_at,
                             'status_requests_alive': status_worker.is_alive() if status_worker else False,
                             'published': sum(bool(x.get('message_id')) for x in publisher.snapshot().values()) if publisher else 0})
+                outage.recovered()
                 if args.probe:
                     print(json.dumps({'connected': True, 'topics': observations, 'weekly_available': weekly.available}))
                     return
@@ -1843,18 +1869,22 @@ def run(args):
                 if native:
                     native.close()
                 native = None
-                # Keep routing, but never answer with an old live claim after disconnect.
-                if cache.value is not None:
-                    previous_reports, previous_bindings, *_ = cache.value
-                    unavailable = {key: '⚠️ Native connection unavailable · state unconfirmed'
-                                   for key in previous_reports}
-                    weekly.available = weekly.resets_at = None
-                    cache.update(unavailable, previous_bindings, weekly)
-                if publisher:
-                    for key, entry in publisher.snapshot().items():
-                        publisher.update(key, entry['chat_id'], entry['topic'], entry['turn'],
-                                         '⚠️ Native connection unavailable · activity unconfirmed', time.time(),
-                                         native_thread=entry.get('native_thread'))
+                # A transient failure leaves cards as last published: no edit, so
+                # no refreshed claim. /status still ages its snapshot out after
+                # 20 s (StatusCache.respond). Only a sustained outage is announced.
+                if outage.failed():
+                    # Keep routing, but never answer with an old live claim after disconnect.
+                    if cache.value is not None:
+                        previous_reports, previous_bindings, *_ = cache.value
+                        unavailable = {key: '⚠️ Native connection unavailable · state unconfirmed'
+                                       for key in previous_reports}
+                        weekly.available = weekly.resets_at = None
+                        cache.update(unavailable, previous_bindings, weekly)
+                    if publisher:
+                        for key, entry in publisher.snapshot().items():
+                            publisher.update(key, entry['chat_id'], entry['topic'], entry['turn'],
+                                             '⚠️ Native connection unavailable · activity unconfirmed', time.time(),
+                                             native_thread=entry.get('native_thread'))
                 atomic_json(state / 'health.json', {'updated_at': time.time(), 'connected': False})
                 topic_snapshot['connected'] = False
                 atomic_json(state / 'topics.json', topic_snapshot)
