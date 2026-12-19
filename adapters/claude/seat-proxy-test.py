@@ -430,7 +430,7 @@ class SeatProxyTest(unittest.TestCase):
         self.assertEqual(self.declare(session, "x", "peer", self.other), 400)
 
     def human_at(self, key):
-        db = pooler.database(pooler.load_pool(str(self.pool)), read_only=True)
+        db = pooler.database(pooler.load_pool(str(self.pool)))
         try:
             found = db.execute("SELECT human_at, reset_at FROM breaker WHERE key=?", (key,)).fetchone()
         finally:
