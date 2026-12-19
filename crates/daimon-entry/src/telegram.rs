@@ -1,20 +1,31 @@
 //! Replies on the conversation's Telegram home, through the loopback Bot
 //! API relay (it holds the token and lets through only this chat and
-//! thread). One write per chat per `telegram_pacing_ms`; a 429 holds every
-//! write until it lifts. No drafts and no reactions: the projection of a
-//! running turn is not part of this entry yet.
+//! thread), and what the person sees of their own messages meanwhile
+//! (#1776): a reaction on each one for each stage the core has evidence of,
+//! and "typing" while a turn works on them.
 //!
 //! A long answer arrives here already split: the core writes it as ordered
 //! parts within Telegram's 4,096-unit limit, each a delivery with its own
 //! receipt (`daimon_core::segment`), so this loop posts one part per write
 //! and never a text over the limit. A file of an answer (#1555) is a delivery
 //! of its own after the text, with the same receipts; the core keeps its bytes.
+//!
+//! One loop owns the bot's writes for this chat (F15, J13). Replies go first:
+//! a reaction or "typing" is written only in a pass that leaves no reply
+//! owed, only with a full allowance (so the next reply never waits for it)
+//! and only within a bounded share of the account's writes. A reaction is
+//! coalesced: only the latest stage of a message is written. A 429 from any
+//! write holds every write until it lifts.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write as _;
 use std::time::{Duration, Instant};
 
+use daimon_core::budget::{Permit, SurfaceBudget, WriteKind};
 use daimon_core::host::HostHandle;
+use daimon_core::ids::{OriginalId, Timestamp};
 use daimon_core::model::{Delivery, Surface, TurnFile};
+use daimon_core::observe::{ReceiptStage, SurfaceReceipt};
 use serde_json::{Value, json};
 
 use crate::http::{self, Sent};
@@ -23,27 +34,129 @@ use crate::{Config, call};
 const TEXT_WAIT: Duration = Duration::from_secs(10);
 /// How long an upload may take, through the relay and to Telegram.
 const FILE_WAIT: Duration = Duration::from_secs(150);
+/// How long a reaction or a chat action may take.
+const PROJECTION_WAIT: Duration = Duration::from_secs(5);
 /// The largest picture Telegram takes as a photo; a larger one is a document.
 const MAX_PHOTO: u64 = 10_000_000;
+/// Telegram shows "typing" for five seconds; the old engine renews it every
+/// four.
+const TYPING_EVERY: Duration = Duration::from_secs(4);
+
+/// The reaction for a stage: the old engine's vocabulary
+/// (`src/app/acceptance_reactions.rs`). `None` takes the reaction away.
+fn emoji(stage: ReceiptStage) -> Option<&'static str> {
+    match stage {
+        ReceiptStage::Received => Some("👀"),
+        ReceiptStage::Incorporated => Some("✍"),
+        ReceiptStage::Answered => Some("👌"),
+        ReceiptStage::Failed => Some("😱"),
+        ReceiptStage::Held => Some("😴"),
+        ReceiptStage::Withdrawn => None,
+    }
+}
+
+/// A stage after which nothing changes on the message.
+fn last(stage: ReceiptStage) -> bool {
+    matches!(
+        stage,
+        ReceiptStage::Answered | ReceiptStage::Failed | ReceiptStage::Withdrawn
+    )
+}
+
+/// The chat's write allowance: a bucket of two writes refilled at one per
+/// `telegram_pacing_ms`. A reply takes one; a projection needs the whole
+/// bucket and takes one, so it never takes the write a reply needs next.
+struct Pace {
+    every: Duration,
+    tokens: f64,
+    at: Instant,
+}
+
+impl Pace {
+    const CAPACITY: f64 = 2.0;
+
+    fn new(every: Duration) -> Self {
+        Self {
+            every,
+            tokens: Self::CAPACITY,
+            at: Instant::now(),
+        }
+    }
+
+    fn take(&mut self, need: f64) -> bool {
+        if self.every.is_zero() {
+            return true;
+        }
+        let now = Instant::now();
+        let refill = now.duration_since(self.at).as_secs_f64() / self.every.as_secs_f64();
+        self.tokens = (self.tokens + refill).min(Self::CAPACITY);
+        self.at = now;
+        if self.tokens + 1e-9 < need {
+            return false;
+        }
+        self.tokens -= 1.0;
+        true
+    }
+
+    fn reply(&mut self) -> bool {
+        self.take(1.0)
+    }
+
+    fn projection(&mut self) -> bool {
+        self.take(Self::CAPACITY)
+    }
+}
+
+/// What the person has been shown of their messages, and what may change.
+#[derive(Default)]
+struct Shown {
+    /// The stage last written on each message still followed.
+    stage: BTreeMap<OriginalId, ReceiptStage>,
+    /// Messages whose stage may still change.
+    follow: BTreeSet<OriginalId>,
+    /// The outbox position read up to (a1).
+    cursor: u64,
+    /// When "typing" was last written.
+    typing: Option<Instant>,
+}
 
 /// The send loop: woken by every core change.
+#[allow(clippy::too_many_lines)]
 pub(crate) fn run(handle: &HostHandle, config: &Config) {
-    let Some(wake) = call(handle, |core, _| core.wake()) else {
+    let Some((wake, cursor, owed)) = call(handle, |core, _| {
+        (
+            core.wake(),
+            core.store().outbox_bounds().map_or(0, |b| b.1),
+            core.surface_receipts_in_progress(Surface::Telegram),
+        )
+    }) else {
         return;
     };
     let pacing = Duration::from_millis(config.telegram_pacing_ms);
-    let mut last: Option<Instant> = None;
+    let mut pace = Pace::new(pacing);
+    // 40 writes a minute for this account, at most 24 of them projections.
+    let mut budget = SurfaceBudget::new(60_000, 40, 24);
     let mut blocked_until: Option<Instant> = None;
+    // On a start, the messages still in progress are shown their stage once
+    // more (a reaction replaces the bot's earlier one); the history needs none.
+    let mut shown = Shown {
+        follow: owed.into_iter().map(|r| r.original).collect(),
+        cursor,
+        ..Shown::default()
+    };
     let mut seen = wake.seen();
     loop {
         let pending =
             call(handle, |core, _| core.pending_deliveries(Surface::Telegram)).unwrap_or_default();
         let mut held = false;
+        let replies_owed = !pending.is_empty();
         for d in pending {
             let now = Instant::now();
-            if blocked_until.is_some_and(|u| now < u)
-                || last.is_some_and(|l| now.duration_since(l) < pacing)
-            {
+            if blocked_until.is_some_and(|u| now < u) || !pace.reply() {
+                held = true;
+                break;
+            }
+            if let Permit::NotBefore(_) = budget.request(Timestamp::now(), &WriteKind::Reply) {
                 held = true;
                 break;
             }
@@ -72,12 +185,7 @@ pub(crate) fn run(handle: &HostHandle, config: &Config) {
                     TEXT_WAIT,
                 )
             };
-            last = Some(Instant::now());
-            if let Sent::Answered { status: 429, body } = &sent {
-                let v: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
-                let secs = v["parameters"]["retry_after"].as_u64().unwrap_or(1).max(1);
-                blocked_until = Some(Instant::now() + Duration::from_secs(secs));
-            }
+            limit(&mut blocked_until, &mut budget, &sent);
             let id = d.id.clone();
             // Known not written: no connection, or a refusal for the rate limit.
             let unsent = matches!(sent, Sent::Refused | Sent::Answered { status: 429, .. });
@@ -99,13 +207,183 @@ pub(crate) fn run(handle: &HostHandle, config: &Config) {
                 break;
             }
         }
+        // What the person sees of their own messages: never while a reply is
+        // owed, never in a rate limit.
+        if !replies_owed && blocked_until.is_none_or(|u| Instant::now() >= u) {
+            held |= project(
+                handle,
+                config,
+                &mut shown,
+                &mut pace,
+                &mut budget,
+                &mut blocked_until,
+            );
+        }
         let timeout = if held {
             Duration::from_millis(100)
+        } else if shown.typing.is_some() {
+            TYPING_EVERY
+                .saturating_sub(shown.typing.map_or(TYPING_EVERY, |t| t.elapsed()))
+                .max(Duration::from_millis(100))
         } else {
             Duration::from_secs(1)
         };
         seen = wake.wait(seen, timeout);
     }
+}
+
+/// A 429 holds every write of the account until it lifts (F15).
+fn limit(blocked_until: &mut Option<Instant>, budget: &mut SurfaceBudget, sent: &Sent) {
+    if let Sent::Answered { status: 429, body } = sent {
+        let v: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+        let secs = v["parameters"]["retry_after"].as_u64().unwrap_or(1).max(1);
+        *blocked_until = Some(Instant::now() + Duration::from_secs(secs));
+        budget.rate_limited(Timestamp::now().plus(secs * 1_000));
+    }
+}
+
+/// Asks for one projection write: a full allowance and the account's share.
+fn may_project(pace: &mut Pace, budget: &mut SurfaceBudget, key: String) -> bool {
+    pace.projection()
+        && budget.request(Timestamp::now(), &WriteKind::Projection { key }) == Permit::Now
+}
+
+/// Writes what changed in the stages of the person's messages, then "typing"
+/// while a turn works on them. True when something is held for later.
+fn project(
+    handle: &HostHandle,
+    config: &Config,
+    shown: &mut Shown,
+    pace: &mut Pace,
+    budget: &mut SurfaceBudget,
+    blocked_until: &mut Option<Instant>,
+) -> bool {
+    // New messages, and changes the outbox names, since the last pass.
+    let after = shown.cursor;
+    let follow: Vec<OriginalId> = shown.follow.iter().cloned().collect();
+    let Some((next, receipts, working)) = call(handle, move |core, _| {
+        let (first, last) = core.store().outbox_bounds().unwrap_or((0, 0));
+        let mut ids = follow;
+        let next = if first > after + 1 {
+            // Compacted past the cursor: rebuild from what is in progress.
+            ids.extend(
+                core.surface_receipts_in_progress(Surface::Telegram)
+                    .into_iter()
+                    .map(|r| r.original),
+            );
+            last
+        } else {
+            let events = core.store().events_after(after, 1_000).unwrap_or_default();
+            let next = events.last().map_or(after, |(seq, _)| *seq);
+            ids.extend(events.into_iter().filter_map(|(_, e)| match e.kind {
+                daimon_core::events::EventKind::OriginalReceived { original, .. }
+                | daimon_core::events::EventKind::PhaseChanged { original, .. } => Some(original),
+                _ => None,
+            }));
+            next
+        };
+        ids.sort();
+        ids.dedup();
+        (
+            next,
+            core.surface_receipts(&ids, Surface::Telegram),
+            core.working(Surface::Telegram),
+        )
+    }) else {
+        return false;
+    };
+    shown.cursor = next;
+    let home = &config.conversation.id;
+    let mut held = false;
+    for r in receipts.into_iter().filter(|r| r.conversation.0 == *home) {
+        shown.follow.insert(r.original.clone());
+        if shown.stage.get(&r.original) == Some(&r.stage) {
+            continue;
+        }
+        if held || !may_project(pace, budget, format!("reaction:{}", r.original.0)) {
+            held = true;
+            continue;
+        }
+        let sent = react(config, &r);
+        limit(blocked_until, budget, &sent);
+        match sent {
+            // Written; or refused for good (the message is gone, or not one
+            // the relay lets this entry touch): never tried again.
+            Sent::Answered { status, .. } if status != 429 && status < 500 => {
+                if status != 200 {
+                    eprintln!(
+                        "daimon-entry: reaction on {} refused ({status})",
+                        r.original.0
+                    );
+                }
+                if last(r.stage) {
+                    shown.follow.remove(&r.original);
+                    shown.stage.remove(&r.original);
+                } else {
+                    shown.stage.insert(r.original.clone(), r.stage);
+                }
+            }
+            // A rate limit (it holds every write), or no answer: tried again.
+            _ => held = true,
+        }
+    }
+    let at_work = working.iter().any(|c| c.0 == *home);
+    if !at_work {
+        shown.typing = None;
+    } else if !held
+        && shown.typing.is_none_or(|t| t.elapsed() >= TYPING_EVERY)
+        && may_project(pace, budget, "typing".into())
+    {
+        let (chat, thread) = home.split_once(':').unwrap_or(("0", "0"));
+        let body = json!({
+            "chat_id": chat.parse::<i64>().unwrap_or(0),
+            "message_thread_id": thread.parse::<i64>().unwrap_or(0),
+            "action": "typing",
+        });
+        let sent = post(
+            config,
+            "sendChatAction",
+            "application/json",
+            body.to_string().as_bytes(),
+            PROJECTION_WAIT,
+        );
+        limit(blocked_until, budget, &sent);
+        // Shown or not, the next one is due a full period later: "typing"
+        // is never worth a retry storm.
+        shown.typing = Some(Instant::now());
+    } else if shown.typing.is_none() {
+        // At work, and not shown yet: try again soon.
+        held = true;
+    }
+    held
+}
+
+/// Sets (or takes away) the bot's reaction on a person's message.
+fn react(config: &Config, r: &SurfaceReceipt) -> Sent {
+    let (chat, _) = r.conversation.0.split_once(':').unwrap_or(("0", "0"));
+    let Some(message) = r.message.as_ref().and_then(|m| m.parse::<i64>().ok()) else {
+        // Nothing on Telegram to react on: done with it.
+        return Sent::Answered {
+            status: 400,
+            body: Vec::new(),
+        };
+    };
+    let reaction: Vec<Value> = emoji(r.stage)
+        .map(|e| json!({ "type": "emoji", "emoji": e }))
+        .into_iter()
+        .collect();
+    let body = json!({
+        "chat_id": chat.parse::<i64>().unwrap_or(0),
+        "message_id": message,
+        "reaction": reaction,
+    });
+    post(
+        config,
+        "setMessageReaction",
+        "application/json",
+        body.to_string().as_bytes(),
+        PROJECTION_WAIT,
+    )
 }
 
 fn post(config: &Config, method: &str, kind: &str, body: &[u8], wait: Duration) -> Sent {

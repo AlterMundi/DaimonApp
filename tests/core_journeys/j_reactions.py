@@ -1,0 +1,124 @@
+#!/usr/bin/env python3
+"""What the person sees of their own message while the core works on it
+(#1776), through the production entry and its Telegram relay, with the
+reference adapter and a fake Bot API. The old engine's vocabulary: 👀
+received, ✍ incorporated, 👌 answered, 😴 held, 😱 failed, none withdrawn.
+
+R1. a message shows received, then incorporated, then answered, in that
+    order, on that message; "typing" is shown in the topic while the turn
+    works and stops after it.
+R2. a turn the harness refuses for its quota shows held.
+R3. a stopped turn takes the reaction away.
+R4. a 429 on the answer holds every write; the answer goes before any
+    reaction or "typing" once it lifts.
+R5. the relay lets a reaction only on a message of the person in its topic,
+    and only with a stage emoji.
+
+usage: j_reactions.py <daimon-test-entry> <daimon-reference-adapter>
+(daimon-entry and daimon-engine-flag are taken from beside them)
+"""
+import json
+import time
+import urllib.error
+import urllib.request
+
+from harness import run
+from j_files import CHAT, THREAD, Rig, wait
+
+
+def shown(x, message):
+    """The reactions on a message, in order: an emoji, or None for none."""
+    with x.bot.lock:
+        return [(r['reaction'][0]['emoji'] if r['reaction'] else None)
+                for r in x.bot.reactions if r['message_id'] == message]
+
+
+def typing(x):
+    with x.bot.lock:
+        return [a for a in x.bot.actions if a['action'] == 'typing']
+
+
+def stages():
+    with Rig() as x:
+        asked = x.say('Think [fixture:slow_prepare=800,slow=2500]')
+        wait('answered', lambda: '👌' in shown(x, asked))
+        got = shown(x, asked)
+        assert got == ['👀', '✍', '👌'], got
+        acts = typing(x)
+        assert acts and all((a['chat_id'], a['message_thread_id']) == (CHAT, THREAD) for a in acts), acts
+        with x.bot.lock:
+            done = next(r['t'] for r in x.bot.reactions if r['reaction'] and r['reaction'][0]['emoji'] == '👌')
+            answer = next(m['t'] for m in x.bot.sent if 'Think' in m.get('text', ''))
+        assert answer < done, 'answered shown before the answer arrived'
+        before = len(typing(x))
+        time.sleep(5)
+        assert len(typing(x)) == before, 'typing after the turn'
+        assert shown(x, asked) == got, 'a reaction after the last stage'
+
+
+def held():
+    with Rig() as x:
+        asked = x.say('Needs quota [fixture:quota_once]')
+        wait('held', lambda: '😴' in shown(x, asked))
+
+
+def stopped():
+    with Rig() as x:
+        asked = x.say('Work [fixture:hold]')
+        wait('working', lambda: '✍' in shown(x, asked) and typing(x))
+        x.say('/stop', control={'command': '/stop', 'args': ''})
+        wait('taken away', lambda: shown(x, asked)[-1:] == [None])
+        before = len(typing(x))
+        time.sleep(5)
+        assert len(typing(x)) == before, 'typing after the stop'
+
+
+def rate_limited():
+    with Rig() as x:
+        x.bot.retry_after = 2
+        x.bot.limit_when = lambda method, body: method == 'sendMessage'
+        asked = x.say('Hello')
+        wait('answered', lambda: '👌' in shown(x, asked))
+        with x.bot.lock:
+            writes = list(x.bot.writes)
+        at = next(i for i, w in enumerate(writes) if w['x_limited'])
+        after = writes[at + 1:]
+        assert after and after[0]['x_method'] == 'sendMessage', [w['x_method'] for w in after]
+        assert after[0]['t'] - writes[at]['t'] >= 1.9, 'a write inside the rate limit'
+
+
+def relay_filter():
+    with Rig() as x:
+        asked = x.say('Hello')
+        wait('answered', lambda: '👌' in shown(x, asked))
+
+        def react(body):
+            req = urllib.request.Request(x.relay + '/setMessageReaction', data=json.dumps(body).encode(),
+                                         headers={'Content-Type': 'application/json'}, method='POST')
+            try:
+                with urllib.request.urlopen(req, timeout=10) as r:
+                    return r.status
+            except urllib.error.HTTPError as e:
+                return e.code
+
+        def body(message=asked, emoji='👀', chat=CHAT, **extra):
+            return {'chat_id': chat, 'message_id': message,
+                    'reaction': [{'type': 'emoji', 'emoji': emoji}] if emoji else [], **extra}
+
+        assert react(body()) == 200
+        assert react(body(emoji=None)) == 200
+        # The bot's own answer, a message not in the journal, another chat,
+        # another emoji, two of them, or anything more: refused.
+        refused = [body(message=1000), body(message=999), body(chat=CHAT - 1), body(emoji='🔥'),
+                   dict(body(), reaction=[{'type': 'emoji', 'emoji': '👀'}] * 2), body(is_big=True),
+                   body(message=True)]
+        got = [react(b) for b in refused]
+        assert got == [403] * len(refused), got
+
+
+if __name__ == '__main__':
+    run([('R1 received, incorporated, answered; typing while it works', stages),
+         ('R2 a quota refusal shows held', held),
+         ('R3 a stop takes the reaction away', stopped),
+         ('R4 a 429 holds every write; the answer goes first', rate_limited),
+         ('R5 the relay reacts only on the person\'s messages here', relay_filter)])

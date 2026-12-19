@@ -4,8 +4,10 @@
 The test entry (the new core's host) speaks plain HTTP only. This relay listens
 on loopback, adds the bot token read from a file (it never appears in a
 command line or in the core's configuration) and forwards only the writes the
-entry makes (messages and drafts, never reactions), only to the one test
-conversation. A file goes as multipart/form-data, with the same filter.
+entry makes (messages, drafts and "typing"), only to the one test
+conversation. A reaction (#1776) goes only on a message of --human in this
+conversation that the engine flag's journal holds for the new engine, and only
+with one of the stage emojis (or none, to take it away). A file goes as multipart/form-data, with the same filter.
 `downloadFile` gives the bytes of a file, by its file id (getFile and the
 download in one; only the bytes come back), only to who sends the secret of
 --secret-file (a file of 0600 that the entry reads too), and only of one that a
@@ -36,9 +38,12 @@ import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-# No reactions (M5 review r1): a reaction carries no topic, so the per-topic
-# filter below could not keep it inside the test topic.
-ALLOWED = {'sendMessage', 'sendMessageDraft'}
+ALLOWED = {'sendMessage', 'sendMessageDraft', 'sendChatAction'}
+# A reaction carries no topic (M5 review r1), so the per-topic filter cannot
+# keep it inside the conversation: it is let through only on a message the
+# journal holds for this conversation (`reacts`), and only with these.
+REACTION = 'setMessageReaction'
+STAGE_EMOJIS = {'👀', '✍', '👌', '😱', '😴'}
 # The methods that upload a file, and the field that carries it.
 UPLOADS = {'sendPhoto': 'photo', 'sendDocument': 'document'}
 # The largest file a bot may download.
@@ -84,6 +89,34 @@ def waits(journal, conversation, human, file_id):
         found = db.execute("SELECT payload FROM journal WHERE conversation = ? AND entry = 'telegram'"
                            " AND taken_by = 'new' AND applied = 0", (conversation,))
         return any(brings(json.loads(payload), human, file_id) for payload, in found)
+
+
+def reacts(journal, conversation, chat, thread, human, payload):
+    """Whether a reaction may go on this message: one stage emoji or none, on
+    a message of this person in this chat and thread that the journal holds
+    for the new engine, settled or not."""
+    message_id, reaction = payload.get('message_id'), payload.get('reaction')
+    if not journal or human is None or payload.get('chat_id') != chat:
+        return False
+    if not isinstance(message_id, int) or isinstance(message_id, bool) or not isinstance(reaction, list):
+        return False
+    if len(reaction) > 1 or set(payload) - {'chat_id', 'message_id', 'reaction'}:
+        return False
+    for r in reaction:
+        if not isinstance(r, dict) or set(r) != {'type', 'emoji'} or r['type'] != 'emoji' \
+                or r['emoji'] not in STAGE_EMOJIS:
+            return False
+    with contextlib.closing(sqlite3.connect(pathlib.Path(journal).resolve().as_uri() + '?mode=ro', uri=True, timeout=10)) as db:
+        found = db.execute("SELECT payload FROM journal WHERE conversation = ? AND entry = 'telegram'"
+                           " AND taken_by = 'new'", (conversation,))
+        for payload_json, in found:
+            message = (json.loads(payload_json) or {}).get('message') or {}
+            if (message.get('message_id') == message_id
+                    and (message.get('from') or {}).get('id') == human
+                    and (message.get('chat') or {}).get('id') == chat
+                    and message.get('message_thread_id') == thread):
+                return True
+    return False
 
 
 def shared(path):
@@ -191,10 +224,15 @@ def main():
                     payload = json.loads(body or b'{}')
             except (TypeError, ValueError):
                 return self.reply(400, {'ok': False, 'description': 'relay: bad request'})
-            if method not in ALLOWED | set(UPLOADS) or not self.path.startswith('/bot/'):
+            if method == REACTION and self.path == '/bot/' + REACTION:
+                if not isinstance(payload, dict) or not reacts(a.journal, f'{a.chat}:{a.thread}', a.chat,
+                                                                a.thread, a.human, payload):
+                    note({'refused': method, 'reason': 'not a message of this conversation'})
+                    return self.reply(403, {'ok': False, 'description': 'relay: not a message of this conversation'})
+            elif method not in ALLOWED | set(UPLOADS) or not self.path.startswith('/bot/'):
                 note({'refused': method})
                 return self.reply(403, {'ok': False, 'description': f'relay: {method} not allowed'})
-            if payload.get('chat_id') != a.chat or payload.get('message_thread_id') != a.thread:
+            elif payload.get('chat_id') != a.chat or payload.get('message_thread_id') != a.thread:
                 note({'refused': method, 'reason': 'not the test conversation'})
                 return self.reply(403, {'ok': False, 'description': 'relay: not the test conversation'})
             req = urllib.request.Request(f'{a.api}/bot{token}/{method}', data=body,

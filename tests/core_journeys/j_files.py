@@ -148,7 +148,9 @@ def arrive():
         x.bot.retry_after = 1
         asked = x.say('Make it [fixture:file=modelo ñ.glb]')
         made = x.root / 'entry' / 'workspace' / 'modelo ñ.glb'
-        wait('the turn made it and its answer was held', lambda: made.exists() and x.bot.writes)
+        # The held answer, not a reaction on the message (#1776).
+        wait('the turn made it and its answer was held',
+             lambda: made.exists() and any(w['x_limited'] for w in x.bot.writes))
         made.write_text('something else')
         [got] = wait('the document', lambda: x.files('modelo ñ.glb'))
         assert got['x_method'] == 'sendDocument', got
