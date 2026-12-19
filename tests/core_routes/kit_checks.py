@@ -3489,23 +3489,43 @@ def k69():
         registry(host, google_kit='gemini-4-neon-high')
         w.send(open_req(str(ws)))
         assert w.wait('opened', 30), 'antigravity: not opened'
-        for tid, model, want in (('t1', 'gemini-4-neon-high', ('gemini-4-neon', 'high')),
-                                 ('t2', 'gemini-4-neon-low', ('gemini-4-neon', 'low')),
-                                 ('t3', 'gemini-4-neon-xhigh', None),
-                                 ('t4', 'gemini-4-carbon-low', ('gemini-4-carbon', 'low'))):
+        lost = None  # the agent applies a setter but answers with an error
+        sequence = (('t1', 'gemini-4-neon-high', ('gemini-4-neon', 'high')),
+                    ('t2', 'gemini-4-neon-low', ('gemini-4-neon', 'low')),
+                    ('t3', 'gemini-4-neon-xhigh', None),
+                    ('t4', 'gemini-4-carbon-low', ('gemini-4-carbon', 'low')),
+                    # Refused across models (the model is set at once), then
+                    # back: with the same effort and with another.
+                    ('t5', 'gemini-4-neon-xhigh', None),
+                    ('t6', 'gemini-4-carbon-low', ('gemini-4-carbon', 'low')),
+                    ('t7', 'gemini-4-neon-xhigh', None),
+                    ('t8', 'gemini-4-carbon-high', ('gemini-4-carbon', 'high')),
+                    ('t9', 'gemini-4-neon-high', ('gemini-4-neon', 'high')),
+                    ('ta', 'gemini-4-carbon-xhigh', None),
+                    ('tb', 'gemini-4-neon-high', ('gemini-4-neon', 'high')),
+                    # A setter whose effect is not known: confirmed again.
+                    ('tc', 'gemini-4-neon-low', 'lost'),
+                    ('td', 'gemini-4-neon-high', ('gemini-4-neon', 'high')))
+        ran = 0
+        for tid, model, want in sequence:
             registry(host, google_kit=model)
+            if want == 'lost':
+                lost = state / 'config-answer-lost-once'
+                lost.touch()
             for r in turn(tid, 'Hello'):
                 w.send(r)
             got = w.wait('outcome', 30)
             assert got and got['turn'] == tid, f'{tid}: {got}'
-            if want is None:
+            if want in (None, 'lost'):
                 assert got['result']['result'] == 'refused_before_work', f'{tid}: {got}'
-                assert len(prompts()) == 2, f'{tid}: it was submitted'
+                assert len(prompts()) == ran, f'{tid}: it was submitted'
                 continue
+            ran += 1
             assert got['result']['result'] == 'completed', f'{tid}: {got}'
+            assert len(prompts()) == ran, f'{tid}: {len(prompts())} prompts'
             config = prompts()[-1]['config']
             assert (config['model'], config['thought_level']) == want, f'{tid}: {config}'
-        assert len(prompts()) == 3, prompts()
+        assert lost and not lost.exists(), 'the lost answer never happened'
     finally:
         w.close()
         subprocess.run(['pkill', '-f', str(root)], check=False)

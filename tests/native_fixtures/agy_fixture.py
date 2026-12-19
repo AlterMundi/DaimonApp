@@ -91,6 +91,10 @@ class Agy(Agent):
         category = params['configId'].removesuffix('-option')
         if params['value'] in VALUES[category]:
             self.config[category] = params['value']
+        lost = self.state / 'config-answer-lost-once'
+        if lost.exists():  # applied, but its answer says otherwise
+            lost.unlink()
+            return self.fail(msg, 'Internal error')
         self.ok(msg, self.options())
 
     def prompt(self, msg, text):

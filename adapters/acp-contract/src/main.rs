@@ -108,10 +108,12 @@ struct Acp {
     conversation: String,
     /// The `_meta` that carries the standing identity.
     meta: Value,
-    /// The model in use, by the agent's own configuration.
-    model: String,
-    /// What the agent last said of its options (Antigravity).
+    /// What the agent last confirmed of its options (Antigravity): the one
+    /// record of the model and effort in use. Each setter applies at once.
     state: Value,
+    /// A setter's effect is not known: no selection is trusted until the
+    /// agent confirms it again.
+    unsure: bool,
     grants: Grants,
     /// The owner's servers the agent starts from its own configuration: they
     /// are not given again in the session.
@@ -295,6 +297,7 @@ impl Acp {
         };
         if self.antigravity {
             self.state = state;
+            self.unsure = false;
             self.configure(kit)?;
         }
         Ok(())
@@ -321,14 +324,13 @@ impl Acp {
             }
             values
         }
-        let mut state = self.state.clone();
         let (model, effort) = antigravity::chosen(&kit.args)?;
         let wanted: Vec<(&str, String)> = [("model", model), ("thought_level", effort)]
             .into_iter()
             .filter_map(|(category, value)| Some((category, value?)))
             .collect();
         for (category, value) in &wanted {
-            let option = selected(&state, category)
+            let option = selected(&self.state, category)
                 .ok_or_else(|| format!("the agent names no {category} to select"))?;
             // agy 1.6.0 never answers a value it does not offer.
             let offered = offered(option);
@@ -338,26 +340,38 @@ impl Acp {
                     offered.join(", ")
                 ));
             }
-            if option["currentValue"] != json!(value) {
+            // Unsure, the agent says again what it runs, even if unchanged.
+            if self.unsure || option["currentValue"] != json!(value) {
                 let params =
                     json!({ "sessionId": self.session, "configId": option["id"], "value": value });
-                state = self
-                    .call(kit, "session/set_config_option", &params, START)
-                    .map_err(|e| format!("session/set_config_option {category}={value}: {e}"))?;
+                match self.call(kit, "session/set_config_option", &params, START) {
+                    // Applied at once: what it confirms is what runs now.
+                    Ok(state) => self.state = state,
+                    Err(e) => {
+                        self.unsure = true;
+                        return Err(format!("session/set_config_option {category}={value}: {e}"));
+                    }
+                }
             }
         }
         for (category, value) in &wanted {
-            let now = selected(&state, category).map(|o| &o["currentValue"]);
+            let now = selected(&self.state, category).map(|o| &o["currentValue"]);
             if now != Some(&json!(value)) {
                 return Err(format!("the agent did not select {category} {value}"));
             }
         }
-        self.model = selected(&state, "model")
-            .and_then(|o| o["currentValue"].as_str())
-            .unwrap_or_default()
-            .into();
-        self.state = state;
+        self.unsure = false;
         Ok(())
+    }
+
+    /// The model in use, as the agent last confirmed it.
+    fn model(&self) -> String {
+        let model = self.state["configOptions"].as_array().and_then(|o| {
+            o.iter()
+                .find(|o| o["category"] == "model")
+                .and_then(|o| o["currentValue"].as_str())
+        });
+        model.unwrap_or_default().to_string()
     }
 
     fn start(&mut self, kit: &mut Kit, cwd: &Path, identity: Option<&str>) -> Result<(), String> {
@@ -444,13 +458,13 @@ impl Acp {
     /// if it runs on another one; with work of its own it stays.
     fn choose_account(&mut self, kit: &mut Kit) -> Result<(), String> {
         self.refusal = None;
+        let model = antigravity::chosen(&kit.args)?
+            .0
+            .unwrap_or_else(|| self.model());
+        let model = model.as_str();
         let Some(accounts) = self.accounts.as_mut() else {
             return Ok(());
         };
-        let model = antigravity::chosen(&kit.args)?
-            .0
-            .unwrap_or_else(|| self.model.clone());
-        let model = model.as_str();
         // What a failed turn left is only in doubt: that keeps no account.
         let at_work = self.outside.is_some() || self.left.iter().any(|l| !l.daemons.is_empty());
         match accounts.take(&kit.args, model, self.proc.is_some() && at_work) {
@@ -842,14 +856,15 @@ impl Backend for Acp {
             if let Some(e) = v.get("error") {
                 let end = if self.antigravity {
                     let some = self.accounts.is_some();
-                    antigravity::refusal(e, worked, &kit.native_args(), &self.model, some)
+                    antigravity::refusal(e, worked, &kit.native_args(), &self.model(), some)
                 } else {
                     // Refused: the kit reports it before work only when no text or
                     // tool came first, uncertain otherwise.
                     quota(e).unwrap_or(End::Unavailable)
                 };
+                let model = self.model();
                 if let (End::Quota { reset, .. }, Some(accounts)) = (&end, &mut self.accounts) {
-                    accounts.refused(&self.model, *reset);
+                    accounts.refused(&model, *reset);
                     if !worked {
                         self.prompt = None;
                         out.push(Native::Refused(end));
