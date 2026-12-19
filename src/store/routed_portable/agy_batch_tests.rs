@@ -1,0 +1,726 @@
+//! The Antigravity batch of queued messages: one shared store fixture and
+//! the cases each review of #1772 asked for, through settlement.
+
+use super::*;
+use std::cell::RefCell;
+use std::collections::HashMap;
+
+/// One Antigravity topic (7) of the paired human 100 with agy quota
+/// continuation selected: the admission, turn and quota steps that the
+/// batching tests share.
+struct Agy {
+    file: tempfile::NamedTempFile,
+    store: Store,
+    /// The messages proposed for each turn's prompt when it began.
+    proposals: RefCell<HashMap<i64, Vec<String>>>,
+    cfg: crate::interaction::InteractionConfig,
+    key: SessionKey,
+    session: i64,
+    owner: Value,
+}
+
+const AGY_NATIVE: &str = "4e1b9f97-1b84-4f1c-8c62-3f8b7d2d1b22";
+
+impl Agy {
+    fn new() -> Self {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let defaults = super::super::tests::defaults();
+        let store = Store::open(file.path(), &[100], &defaults).unwrap();
+        let being = format!("dm:being:v1:{}", "A".repeat(43));
+        let cfg: crate::interaction::InteractionConfig = serde_json::from_value(json!({
+            "human_id":100,"chat_id":100,"topic_id":1,"antigravity_quota_resume_topics":[7],
+            "targets":[{"topic_id":7,"name":"Antigravity","harness":"antigravity"}],
+            "antigravity_foreground":{"interaction_direct":true,"agy_cli":true,
+                "worker_command":["/fixture/agy"],
+                "transport":{"command":["/fixture/matrix"],"timeout_seconds":5,
+                    "source":{"kind":"body","being_ref":being,"embodiment_id":"embodiment:fixture"}}}
+        }))
+        .unwrap();
+        cfg.validate().unwrap();
+        let key = SessionKey::new(100, Some(7));
+        let session = store.ensure_session(key, 100, &defaults).unwrap().id;
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT OR IGNORE INTO bot_state(key,value) VALUES('telegram_identity',?1)",
+                [json!({"id":123}).to_string()],
+            )
+            .unwrap();
+        let owner = json!({"beingRef":being,"embodimentId":"embodiment:fixture",
+            "incarnationId":"current"});
+        Self {
+            file,
+            store,
+            proposals: RefCell::default(),
+            cfg,
+            key,
+            session,
+            owner,
+        }
+    }
+
+    fn raw(update: i64, thread: i64, text: &str) -> Value {
+        json!({"update_id":update,"message":{
+            "date":0,"message_id":update + 1,"message_thread_id":thread,
+            "from":{"id":100,"is_bot":false,"first_name":"Human"},
+            "chat":{"id":100,"type":"supergroup"},"text":text}})
+    }
+
+    /// A Telegram update journaled by ingress and not yet classified.
+    fn receive(&self, update: i64, thread: i64, text: &str) {
+        let update: crate::telegram::Update =
+            serde_json::from_value(Self::raw(update, thread, text)).unwrap();
+        self.store.admit_telegram_update(&update).unwrap();
+    }
+
+    /// A read-only command (`/status`) that the Gateway handled itself:
+    /// it never becomes an instruction.
+    fn handled_command(&self, update: i64, thread: i64, text: &str) {
+        self.receive(update, thread, text);
+        self.store.begin_update(update).unwrap();
+        self.store.finish_update_dispatch(update, true).unwrap();
+    }
+
+    /// A direct Telegram text of the human, admitted and queued in the
+    /// current Stop generation (journaled first unless it already was).
+    fn admit(&self, update: i64, text: &str) -> Instruction {
+        let source = SourceInput {
+            channel: "telegram:123".into(),
+            event_id: update.to_string(),
+            update_id: Some(update),
+            human_id: 100,
+            target_sessions: vec![self.session],
+            origin: crate::interaction::ReturnRoute {
+                chat_id: 100,
+                thread_id: 7,
+                message_id: Some(update + 1),
+            },
+            text: text.into(),
+            telegram_files: vec![],
+            telegram_album_members: vec![],
+            tribu_source: None,
+            transcription: None,
+        };
+        {
+            let conn = self.store.conn.lock().unwrap();
+            conn.execute(
+                "INSERT OR IGNORE INTO bot_state(key,value)
+                 SELECT 'stop_input_epoch:'||?1,coalesce((SELECT value FROM bot_state
+                   WHERE key='stop_admission_epoch:100'),'initial')",
+                [update],
+            )
+            .unwrap();
+            let mut raw = Self::raw(update, 7, text);
+            raw["direct_human_text"] = json!(true);
+            conn.execute(
+                "INSERT INTO incoming_updates(update_id,payload_json,status,instance_id,updated_at)
+                VALUES(?1,?2,'processing',?3,?4)
+                ON CONFLICT(update_id) DO UPDATE SET status='processing',payload_json=excluded.payload_json",
+                params![update, raw.to_string(), self.store.instance_id, now_string()],
+            )
+            .unwrap();
+        }
+        let (_, worker) = self.cfg.portable_route(self.key).unwrap();
+        self.store
+            .interaction_admit_portable_topic(
+                &source,
+                self.key,
+                (
+                    crate::interaction::ForegroundEngine::Antigravity,
+                    &worker.transport.source,
+                    true,
+                ),
+                None,
+            )
+            .unwrap()
+            .0
+    }
+
+    fn begin(&self, root: &Instruction) -> i64 {
+        let request = TurnRequest {
+            session_key: self.key,
+            from_user_id: 100,
+            prompt: root.text.clone(),
+            runtime_instructions: None,
+            attachments: vec![],
+            review_mode: None,
+            override_search_mode: None,
+        };
+        let local = self
+            .store
+            .begin_routed_portable(root, &request)
+            .unwrap()
+            .unwrap()
+            .0;
+        let (_, joined) = self.propose(root);
+        self.proposals.borrow_mut().insert(local, joined);
+        local
+    }
+
+    /// The prompt of `root`'s turn and the messages proposed to join it.
+    fn propose(&self, root: &Instruction) -> (String, Vec<String>) {
+        self.store
+            .propose_routed_portable_batch(root, &root.text)
+            .unwrap()
+    }
+
+    /// The Gateway restarts: the store is opened again by a resident-enabled
+    /// successor, which requeues the originals it finds unbound.
+    fn restart(self) -> Self {
+        let Self {
+            file,
+            store,
+            cfg,
+            key,
+            session,
+            owner,
+            ..
+        } = self;
+        drop(store);
+        let store = Store::open_with_external_bot(
+            file.path(),
+            &[100],
+            &super::super::tests::defaults(),
+            None,
+            true,
+        )
+        .unwrap();
+        store.requeue_rollout_originals(100, 16).unwrap();
+        Self {
+            file,
+            store,
+            proposals: RefCell::default(),
+            cfg,
+            key,
+            session,
+            owner,
+        }
+    }
+
+    fn expose(&self, root: &Instruction, local: i64) -> bool {
+        self.store
+            .expose_routed_portable(
+                root,
+                local,
+                &self.owner,
+                &json!({"native_session_id":AGY_NATIVE}),
+                false,
+                RoutedStartupEvidence {
+                    joined: &self.batch(root, local),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+    }
+
+    fn finish(&self, root: &Instruction, local: i64, outcome: Value) {
+        self.store
+            .finish_routed_portable(root, local, &outcome, None, None)
+            .unwrap();
+    }
+
+    fn answer(&self, root: &Instruction, local: i64) {
+        self.finish(
+            root,
+            local,
+            json!({"phase":"completed","sessionId":AGY_NATIVE,"text":"Answer.",
+                "terminalObserved":true,"workObserved":true}),
+        );
+    }
+
+    fn not_submitted(&self, root: &Instruction, local: i64) {
+        self.finish(
+            root,
+            local,
+            json!({"phase":"not_submitted","reason":"fixture"}),
+        );
+    }
+
+    /// agy refuses the submitted prompt for its quota before any work.
+    fn refuse(&self, root: &Instruction, local: i64) {
+        self.finish(
+            root,
+            local,
+            json!({"phase":"subscription_limited","sessionId":AGY_NATIVE,
+                "terminalObserved":true,"workObserved":false,"quotaResumeBound":true,
+                "steerSubmitted":[],"gatewayQuotaRecoveryProfile":"agy:fixture",
+                "limit":{"window":"provider_tier","resets_at":Utc::now().timestamp() + 3600}}),
+        );
+    }
+
+    /// A whole turn of `root` that the provider answers.
+    fn run(&self, root: &Instruction) -> i64 {
+        let local = self.begin(root);
+        assert!(self.expose(root, local));
+        self.answer(root, local);
+        local
+    }
+
+    fn read(&self, i: &Instruction) -> Instruction {
+        self.store
+            .interaction_instruction(&i.id, 100)
+            .unwrap()
+            .unwrap()
+    }
+
+    /// The stored row of an instruction: its phase and whole document.
+    fn row(&self, i: &Instruction) -> (String, Value) {
+        let (phase, doc): (String, String) = self
+            .store
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT phase,doc FROM interaction_instructions WHERE id=?1",
+                [&i.id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        (phase, serde_json::from_str(&doc).unwrap())
+    }
+
+    fn pass_reset(&self, refused: &Instruction) {
+        self.store
+            .conn
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE interaction_instructions
+                 SET doc=json_set(doc,'$.subscription_limit.resets_at',?2) WHERE id=?1",
+                params![refused.id, Utc::now().timestamp() - 60],
+            )
+            .unwrap();
+    }
+
+    /// The refusal whose capacity check is due, after counting the check.
+    fn due(&self) -> Option<String> {
+        self.store
+            .due_portable_quota(self.key, 100, "agy:fixture", Harness::Antigravity)
+            .unwrap()
+            .map(|due| due.0)
+    }
+
+    /// The capacity check found room: claim the one continuation.
+    fn claim(&self, refused: &Instruction) -> Option<Instruction> {
+        let reset: i64 = self
+            .store
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT json_extract(doc,'$.subscription_limit.resets_at')
+                 FROM interaction_instructions WHERE id=?1",
+                [&refused.id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        self.store
+            .claim_portable_quota(
+                &self.cfg,
+                self.key,
+                &refused.id,
+                "agy:fixture",
+                reset,
+                crate::interaction::ForegroundEngine::Antigravity,
+            )
+            .unwrap()
+    }
+
+    fn batch(&self, _root: &Instruction, local: i64) -> Vec<String> {
+        self.proposals
+            .borrow()
+            .get(&local)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// The queued originals the stall watchdog would dispatch.
+    fn stalled(&self) -> Vec<String> {
+        self.store
+            .interaction_stalled_queued(-1)
+            .unwrap()
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect()
+    }
+
+    /// The first message (81), refused for quota before any work with
+    /// `joined` in its prompt. Returns each joined message as it was
+    /// stored before it joined.
+    fn refused_batch(
+        &self,
+        joined: &[(i64, &str)],
+    ) -> (Instruction, Vec<Instruction>, Vec<(String, Value)>) {
+        let first = self.admit(81, "First message.");
+        let joined: Vec<_> = joined.iter().map(|(u, t)| self.admit(*u, t)).collect();
+        let before = joined.iter().map(|i| self.row(i)).collect();
+        let local = self.begin(&first);
+        assert_eq!(self.batch(&first, local), ids(&joined));
+        assert!(self.expose(&first, local));
+        self.refuse(&first, local);
+        assert_eq!(self.read(&first).phase, Phase::Rejected);
+        (first, joined, before)
+    }
+
+    /// The one quota continuation of `refused`, claimed after its reset.
+    fn continuation(&self, refused: &Instruction) -> Instruction {
+        self.pass_reset(refused);
+        assert_eq!(self.due(), Some(refused.id.clone()));
+        self.claim(refused).expect("the refusal is continued")
+    }
+
+    /// The refused original ran once, through its continuation, and is
+    /// never continued again.
+    fn continued_once(&self, refused: &Instruction, next: &Instruction) {
+        assert_eq!(self.read(refused).phase, Phase::Rejected);
+        assert_eq!(self.read(next).phase, Phase::Accepted);
+        assert!(self.due().is_none() && self.claim(refused).is_none());
+    }
+}
+
+fn ids<'a>(list: impl IntoIterator<Item = &'a Instruction>) -> Vec<String> {
+    list.into_iter().map(|i| i.id.clone()).collect()
+}
+
+#[test]
+fn antigravity_messages_queued_behind_a_turn_join_the_next_turn_together() {
+    // 2026-12-19, #Antigravity: messages the human sent while an agy turn
+    // ran were answered one turn each. Antigravity cannot be steered, so
+    // the ones queued behind a turn join the next turn's prompt together,
+    // in order, and each settles with that turn.
+    let agy = Agy::new();
+    let first = agy.admit(61, "First message.");
+    let local = agy.begin(&first);
+    let second = agy.admit(63, "Second message.");
+    let third = agy.admit(65, "Third message.");
+    let fourth = agy.admit(67, "/new");
+    assert!(agy.expose(&first, local));
+    agy.answer(&first, local);
+    // The next turn takes the second message and the third one with it,
+    // in order; a command still keeps a turn of its own.
+    let next = agy.begin(&second);
+    assert_eq!(agy.batch(&second, next), ids([&third]));
+    assert!(agy.expose(&second, next));
+    agy.answer(&second, next);
+    let (second, third, fourth) = (agy.read(&second), agy.read(&third), agy.read(&fourth));
+    assert_eq!(second.phase, Phase::Accepted);
+    assert_eq!(
+        third.phase,
+        Phase::Accepted,
+        "the third message joined the turn"
+    );
+    assert_eq!(third.local_turn, Some(next));
+    assert_eq!(third.native_turn, second.native_turn);
+    assert_eq!(fourth.phase, Phase::Queued);
+    assert_eq!(fourth.local_turn, None);
+    assert_eq!(
+        ids(&agy.store.interaction_turn_inputs(next, 100).unwrap()),
+        ids([&second, &third])
+    );
+}
+
+#[test]
+fn antigravity_batch_stays_within_its_budget_and_the_rest_is_the_next_turn() {
+    let agy = Agy::new();
+    let first = agy.admit(81, "First message.");
+    let local = agy.begin(&first);
+    let long = "x".repeat(3500);
+    let queued: Vec<_> = (0..5).map(|n| agy.admit(83 + 2 * n, &long)).collect();
+    assert!(agy.expose(&first, local));
+    agy.answer(&first, local);
+    // 4 × 3,500 bytes exceed the 12 KiB prompt: three go together, and
+    // the last two stay queued, in order, for the turn after.
+    let next = agy.begin(&queued[0]);
+    assert_eq!(agy.batch(&queued[0], next), ids(&queued[1..3]));
+    assert!(agy.expose(&queued[0], next));
+    agy.answer(&queued[0], next);
+    for i in &queued[..3] {
+        assert_eq!(agy.read(i).phase, Phase::Accepted);
+    }
+    for i in &queued[3..] {
+        assert_eq!(
+            (agy.read(i).phase, agy.read(i).local_turn),
+            (Phase::Queued, None)
+        );
+    }
+    let after = agy.begin(&queued[3]);
+    assert_eq!(agy.batch(&queued[3], after), ids([&queued[4]]));
+}
+
+#[test]
+fn antigravity_refused_turn_returns_joined_messages_exactly_as_if_they_never_joined() {
+    // Batching never reaches the quota recovery. A turn refused before any
+    // work (or never submitted) rejects or retains only its root, as on
+    // master; each message that joined it is stored again exactly as
+    // before it joined, so recovery sees the queue master would have seen
+    // and nothing is lost that master did not already lose.
+    let agy = Agy::new();
+    let (first, joined, before) =
+        agy.refused_batch(&[(83, "Second message."), (85, "Third message.")]);
+    for (joined, before) in joined.iter().zip(&before) {
+        assert_eq!(&agy.row(joined), before, "as if it never joined");
+    }
+    // As on master, the later originals supersede the refused one: no
+    // retry is due, and the queue goes on without waiting for the reset.
+    agy.pass_reset(&first);
+    assert!(agy.due().is_none() && agy.claim(&first).is_none());
+    assert_eq!(agy.stalled(), ids([&joined[0]]));
+    let next = agy.begin(&joined[0]);
+    assert_eq!(agy.batch(&joined[0], next), ids([&joined[1]]));
+    assert!(agy.expose(&joined[0], next));
+    agy.answer(&joined[0], next);
+    for joined in &joined {
+        assert_eq!(agy.read(joined).phase, Phase::Accepted);
+    }
+    assert_eq!(agy.read(&first).phase, Phase::Rejected);
+    // A turn whose prompt was never submitted returns its joined
+    // message the same way.
+    let root = agy.admit(87, "Fourth message.");
+    let later = agy.admit(89, "Fifth message.");
+    let stored = agy.row(&later);
+    let local = agy.begin(&root);
+    assert_eq!(agy.batch(&root, local), ids([&later]));
+    agy.not_submitted(&root, local);
+    assert_eq!(agy.read(&root).phase, Phase::RetainedUnsent);
+    assert_eq!(agy.row(&later), stored);
+}
+
+// Review of #1772, round 2: the four cases of one update 85 sent while
+// the first message's quota refusal waits for its reset, and a Stop
+// released before the retry. Batching takes no part in any of them, so
+// each settles as it does on master.
+
+#[test]
+fn antigravity_status_after_a_refusal_never_stalls_the_queue() {
+    let agy = Agy::new();
+    let (first, joined, _) = agy.refused_batch(&[(83, "Second message.")]);
+    agy.handled_command(85, 7, "/status");
+    let plain = agy.admit(87, "Another message.");
+    agy.pass_reset(&first);
+    // The queued originals supersede the refusal (as on master); nothing
+    // holds the queue, and the next turn takes both messages together.
+    assert!(agy.due().is_none() && agy.claim(&first).is_none());
+    assert_eq!(agy.stalled(), ids([&joined[0]]));
+    let next = agy.begin(&joined[0]);
+    assert_eq!(agy.batch(&joined[0], next), ids([&plain]));
+    assert!(agy.expose(&joined[0], next));
+    agy.answer(&joined[0], next);
+    assert_eq!(agy.read(&joined[0]).phase, Phase::Accepted);
+    assert_eq!(agy.read(&plain).phase, Phase::Accepted);
+    assert_eq!(agy.read(&first).phase, Phase::Rejected);
+    assert!(agy.stalled().is_empty());
+}
+
+#[test]
+fn antigravity_status_between_retry_begin_and_exposure_settles_as_on_master() {
+    let agy = Agy::new();
+    let (first, _, _) = agy.refused_batch(&[]);
+    let next = agy.continuation(&first);
+    let local = agy.begin(&next);
+    assert!(agy.batch(&next, local).is_empty(), "a retry takes no batch");
+    agy.handled_command(85, 7, "/status");
+    // Master's supersession rule, unchanged: a newer update of the human
+    // in the topic retires the one-shot retry before it is submitted.
+    assert!(!agy.expose(&next, local));
+    agy.not_submitted(&next, local);
+    assert_eq!(agy.read(&next).phase, Phase::RetainedUnsent);
+    assert_eq!(agy.read(&first).phase, Phase::Rejected);
+    assert!(agy.due().is_none() && agy.claim(&first).is_none());
+    assert!(agy.stalled().is_empty());
+}
+
+#[test]
+fn antigravity_text_received_between_retry_begin_and_exposure_runs_once_after_it() {
+    let agy = Agy::new();
+    let (first, _, _) = agy.refused_batch(&[]);
+    let next = agy.continuation(&first);
+    let local = agy.begin(&next);
+    agy.receive(85, 7, "One last thought.");
+    // As on master, the human's new direction retires the unsent retry.
+    assert!(!agy.expose(&next, local));
+    agy.not_submitted(&next, local);
+    assert_eq!(agy.read(&next).phase, Phase::RetainedUnsent);
+    assert_eq!(agy.read(&first).phase, Phase::Rejected);
+    assert!(agy.due().is_none() && agy.claim(&first).is_none());
+    // The delayed text is admitted and runs once, on its own.
+    let late = agy.admit(85, "One last thought.");
+    assert_eq!(agy.stalled(), ids([&late]));
+    let turn = agy.begin(&late);
+    assert!(agy.batch(&late, turn).is_empty());
+    assert!(agy.expose(&late, turn));
+    agy.answer(&late, turn);
+    assert_eq!(agy.read(&late).phase, Phase::Accepted);
+    assert!(agy.stalled().is_empty());
+}
+
+#[test]
+fn antigravity_status_in_another_topic_leaves_the_retry_alone() {
+    let agy = Agy::new();
+    let (first, _, _) = agy.refused_batch(&[]);
+    let next = agy.continuation(&first);
+    let local = agy.begin(&next);
+    agy.handled_command(85, 8, "/status");
+    assert!(agy.expose(&next, local));
+    agy.answer(&next, local);
+    agy.continued_once(&first, &next);
+}
+
+#[test]
+fn antigravity_new_work_after_a_released_stop_runs_once_without_the_old_retry() {
+    let agy = Agy::new();
+    let (first, _, _) = agy.refused_batch(&[]);
+    let before = agy.store.stop_admission_epoch(agy.key).unwrap();
+    let (mut stop, fresh) = agy.store.stop_begin(100, "fixture-stop").unwrap();
+    assert!(fresh && agy.store.stop_fenced(agy.key).unwrap());
+    stop.phase = "released".into();
+    agy.store.stop_save(&stop, "stopping").unwrap();
+    assert!(!agy.store.stop_fenced(agy.key).unwrap());
+    assert_ne!(before, agy.store.stop_admission_epoch(agy.key).unwrap());
+    let fresh = agy.admit(87, "After the Stop.");
+    agy.pass_reset(&first);
+    assert!(agy.claim(&first).is_none(), "the old retry is not revived");
+    assert_eq!(agy.stalled(), ids([&fresh]));
+    agy.run(&fresh);
+    assert_eq!(agy.read(&fresh).phase, Phase::Accepted);
+    assert_eq!(agy.read(&first).phase, Phase::Rejected);
+    assert!(agy.due().is_none() && agy.claim(&first).is_none());
+    assert!(agy.stalled().is_empty());
+}
+
+#[test]
+fn joined_messages_keep_their_order_and_each_its_own_header() {
+    let agy = Agy::new();
+    let first = agy.admit(61, "one");
+    let (prompt, joined) = agy.propose(&first);
+    assert_eq!((prompt.as_str(), joined.len()), ("one", 0));
+    let second = agy.admit(63, "two");
+    let third = agy.admit(65, "three");
+    assert_eq!(
+        agy.propose(&first),
+        (
+            format!(
+                "one\n\n{AGY_JOINED_MESSAGE}\nFrom: Telegram\ntwo\n\n{AGY_JOINED_MESSAGE}\nFrom: Telegram\nthree"
+            ),
+            ids([&second, &third])
+        )
+    );
+}
+
+#[test]
+fn antigravity_batch_budget_counts_the_rendered_prompt() {
+    // The joined texts alone fit 12 KiB; with their headers they do not.
+    let agy = Agy::new();
+    let first = agy.admit(61, &"a".repeat(4000));
+    let second = agy.admit(63, &"b".repeat(4100));
+    agy.admit(65, &"c".repeat(4100));
+    let (prompt, joined) = agy.propose(&first);
+    assert_eq!(joined, ids([&second]));
+    assert!(prompt.len() <= 12 * 1024);
+}
+
+#[test]
+fn antigravity_restart_before_exposure_leaves_the_proposed_messages_in_the_queue() {
+    // Review of #1772, round 3: a batch is only a proposed prompt until it is
+    // exposed. The Gateway stops while A's turn is prepared; B and C were
+    // proposed with it and D arrived after that selection.
+    let agy = Agy::new();
+    let a = agy.admit(61, "A.");
+    let b = agy.admit(63, "B.");
+    let c = agy.admit(65, "C.");
+    let local = agy.begin(&a);
+    assert_eq!(agy.batch(&a, local), ids([&b, &c]));
+    let d = agy.admit(67, "D.");
+    let agy = agy.restart();
+    for i in [&b, &c, &d] {
+        let i = agy.read(i);
+        assert_eq!(
+            (i.phase, i.local_turn),
+            (Phase::Queued, None),
+            "nothing to undo"
+        );
+    }
+    assert_eq!(agy.stalled(), ids([&b]));
+    // The next successful turn takes B with C and D together, once.
+    let next = agy.begin(&b);
+    assert_eq!(agy.batch(&b, next), ids([&c, &d]));
+    assert!(agy.expose(&b, next));
+    agy.answer(&b, next);
+    for i in [&b, &c, &d] {
+        let i = agy.read(i);
+        assert_eq!((i.phase, i.local_turn), (Phase::Accepted, Some(next)));
+    }
+    assert!(agy.stalled().is_empty());
+}
+
+#[test]
+fn antigravity_exposure_binds_exactly_the_proposed_messages() {
+    let agy = Agy::new();
+    let a = agy.admit(61, "A.");
+    let b = agy.admit(63, "B.");
+    let local = agy.begin(&a);
+    // Nothing is bound while the turn is prepared.
+    assert_eq!(agy.read(&b).local_turn, None);
+    let c = agy.admit(65, "C, after the selection.");
+    assert!(agy.expose(&a, local));
+    agy.answer(&a, local);
+    assert_eq!(agy.read(&b).phase, Phase::Accepted);
+    let c = agy.read(&c);
+    assert_eq!((c.phase, c.local_turn), (Phase::Queued, None));
+    assert_eq!(agy.stalled(), ids([&c]));
+}
+
+#[test]
+fn antigravity_proposed_message_retired_before_exposure_submits_nothing() {
+    let agy = Agy::new();
+    let a = agy.admit(61, "A.");
+    let b = agy.admit(63, "B.");
+    let c = agy.admit(65, "C.");
+    let local = agy.begin(&a);
+    assert_eq!(agy.batch(&a, local), ids([&b, &c]));
+    agy.store
+        .conn
+        .lock()
+        .unwrap()
+        .execute(
+            "UPDATE interaction_instructions SET phase='cancelled' WHERE id=?1",
+            [&c.id],
+        )
+        .unwrap();
+    // The prompt that carries C is not sent, and nothing was bound.
+    assert!(!agy.expose(&a, local));
+    agy.not_submitted(&a, local);
+    assert_eq!(agy.read(&a).phase, Phase::RetainedUnsent);
+    let b = agy.read(&b);
+    assert_eq!((b.phase, b.local_turn), (Phase::Queued, None));
+    assert_eq!(agy.read(&c).local_turn, None);
+}
+
+#[test]
+fn antigravity_resident_recovery_selects_the_recorded_execution_root() {
+    let agy = Agy::new();
+    let a = agy.admit(61, "A.");
+    let b = agy.admit(63, "B.");
+    let local = agy.begin(&a);
+    assert!(agy.expose(&a, local));
+    assert_eq!(agy.read(&b).phase, Phase::Submitting);
+    agy.store
+        .conn
+        .lock()
+        .unwrap()
+        .execute(
+            "UPDATE turns SET resident_attempt='attempt',resident_output_cursor=0,
+             execution_body=coalesce(execution_body,?2) WHERE id=?1",
+            params![local, agy.owner.to_string()],
+        )
+        .unwrap();
+    let recoveries = agy.store.resident_recoveries().unwrap();
+    assert_eq!(
+        recoveries
+            .iter()
+            .map(|r| r.instruction.id.clone())
+            .collect::<Vec<_>>(),
+        ids([&a])
+    );
+}

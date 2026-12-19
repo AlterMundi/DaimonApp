@@ -4226,31 +4226,6 @@ fn routed_artifact_job(
     }
 }
 
-/// Header of each message that joined a turn after its first one.
-const JOINED_MESSAGE: &str = "[Next message, sent while the previous turn was running]";
-
-/// One prompt for several messages of the human, in capture order.
-fn joined_prompt(first: &str, joined: &[String]) -> String {
-    let mut prompt = first.to_owned();
-    for next in joined {
-        prompt.push_str("\n\n");
-        prompt.push_str(JOINED_MESSAGE);
-        prompt.push('\n');
-        prompt.push_str(next);
-    }
-    prompt
-}
-
-#[cfg(test)]
-#[test]
-fn joined_messages_keep_their_order_and_each_its_own_header() {
-    assert_eq!(joined_prompt("one", &[]), "one");
-    assert_eq!(
-        joined_prompt("one", &["two".into(), "three".into()]),
-        format!("one\n\n{JOINED_MESSAGE}\ntwo\n\n{JOINED_MESSAGE}\nthree")
-    );
-}
-
 pub(super) async fn run_routed_portable(
     app: &super::App,
     request: &crate::models::TurnRequest,
@@ -4331,24 +4306,20 @@ pub(super) async fn run_routed_portable(
         return Ok(());
     };
     // Antigravity cannot take a message into its running turn: the human's
-    // messages that queued behind it join this turn's prompt, each with its
-    // own surface line, as Codex and Claude take them at a turn's start.
-    let joined = store
-        .routed_portable_batch(input, local)?
-        .iter()
-        .map(|next| {
-            Ok(crate::client_surface::prefixed(
-                store.interaction_client_surface(&next.id, next.human_id)?,
-                &next.text,
-            ))
-        })
-        .collect::<Result<Vec<_>>>()?;
+    // messages that queued behind it are proposed for this turn's prompt, each
+    // with its own surface line, as Codex and Claude take them at a turn's
+    // start. They join the turn only when it is exposed.
+    let joined = if engine == ForegroundEngine::Antigravity {
+        store.propose_routed_portable_batch(input, &request.prompt)?
+    } else {
+        (request.prompt.clone(), Vec::new())
+    };
     let batched_request;
-    let request = if joined.is_empty() {
+    let request = if joined.1.is_empty() {
         request
     } else {
         batched_request = crate::models::TurnRequest {
-            prompt: joined_prompt(&request.prompt, &joined),
+            prompt: joined.0.clone(),
             ..request.clone()
         };
         &batched_request
@@ -4944,6 +4915,7 @@ pub(super) async fn run_routed_portable(
                         interruption: interruption.as_ref(),
                         project: verified_checkpoint.as_ref().map(|startup| (startup, cfg.entry())),
                         continuity: continuity.as_ref(),
+                        joined: &joined.1,
                         ..Default::default()
                     };
                     exposed = match store.expose_routed_portable(input, local, &body, &prepared, routed_host_access, evidence) {
