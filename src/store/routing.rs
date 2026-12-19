@@ -1275,9 +1275,7 @@ impl Store {
     /// and not busy, oldest first per topic: (instruction id, human).
     pub fn interaction_stalled_queued(&self, age_secs: i64) -> Result<Vec<(String, i64)>> {
         let conn = self.conn.lock().expect("store mutex poisoned");
-        // An original waiting for its Antigravity topic's quota continuation
-        // is held on purpose, not stalled.
-        let mut stmt = conn.prepare(&format!(
+        let mut stmt = conn.prepare(
             "SELECT i.id, s.human_id FROM interaction_instructions i
              JOIN interaction_sources s ON s.id=i.input_id
              JOIN sessions t ON t.id=i.session_id
@@ -1285,12 +1283,9 @@ impl Store {
              AND julianday('now') - julianday(s.created_at) > ?1/86400.0
              AND NOT EXISTS (SELECT 1 FROM turns r WHERE r.session_id=i.session_id AND r.status='running')
              AND NOT EXISTS (SELECT 1 FROM interaction_instructions o WHERE o.session_id=i.session_id
-                 AND o.phase='queued' AND o.sequence < i.sequence AND NOT {o_waiting})
-             AND NOT {i_waiting}
+                 AND o.phase='queued' AND o.sequence < i.sequence)
              LIMIT 64",
-            o_waiting = super::routed_portable::agy_quota_held("o"),
-            i_waiting = super::routed_portable::agy_quota_held("i"),
-        ))?;
+        )?;
         Ok(stmt
             .query_map(params![age_secs], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<rusqlite::Result<_>>()?)
