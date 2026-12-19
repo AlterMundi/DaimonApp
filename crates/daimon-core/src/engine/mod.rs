@@ -17,6 +17,7 @@ mod deadline;
 mod files;
 mod handover;
 mod queue;
+mod topics;
 mod turns;
 mod words;
 
@@ -31,11 +32,11 @@ use crate::events::{CoreEvent, EventKind};
 use crate::files::Root;
 use crate::ids::{
     AttemptId, ConsultationId, ConversationId, DeliveryId, HarnessName, HoldId, OriginalId,
-    SessionId, Timestamp, TurnId,
+    SessionId, Timestamp, TopicCreationId, TurnId,
 };
 use crate::model::{
     Attempt, BindingState, Consultation, Conversation, Delivery, DeliveryState, Goal, Hold,
-    Original, Phase, Session, Turn,
+    Original, Phase, Session, TopicCreation, Turn,
 };
 use crate::store::{DocWrite, Store};
 use crate::wake::Wake;
@@ -198,6 +199,8 @@ pub(crate) struct State {
     pub consultations: BTreeMap<ConsultationId, Consultation>,
     pub goals: BTreeMap<ConversationId, Goal>,
     pub holds: BTreeMap<HoldId, Hold>,
+    /// Topics conversations asked to create (#1778).
+    pub topics: BTreeMap<TopicCreationId, TopicCreation>,
     pub bindings: BTreeMap<String, BindingState>,
     pub conformance: BTreeMap<String, ConformanceRecord>,
     pub counter: u64,
@@ -440,6 +443,9 @@ impl State {
         for h in decode::<Hold>(store, "hold")? {
             state.holds.insert(h.id.clone(), h);
         }
+        for t in decode::<TopicCreation>(store, "topic")? {
+            state.topics.insert(t.id.clone(), t);
+        }
         for b in decode::<Keyed<BindingState>>(store, "binding")? {
             state.bindings.insert(b.key, b.value);
         }
@@ -467,6 +473,7 @@ impl State {
             "consultation" => enc(self.consultations.get(&ConsultationId::new(id))),
             "goal" => enc(self.goals.get(&ConversationId::new(id))),
             "hold" => enc(self.holds.get(&HoldId::new(id))),
+            "topic" => enc(self.topics.get(&TopicCreationId::new(id))),
             "binding" => enc(self
                 .bindings
                 .get(id)
@@ -778,6 +785,10 @@ impl Core {
     pub(crate) fn put_hold(&mut self, v: Hold) {
         self.dirty.insert(("hold", v.id.0.clone()));
         self.state.holds.insert(v.id.clone(), v);
+    }
+    pub(crate) fn put_topic(&mut self, v: TopicCreation) {
+        self.dirty.insert(("topic", v.id.0.clone()));
+        self.state.topics.insert(v.id.clone(), v);
     }
     pub(crate) fn drop_hold(&mut self, id: &HoldId) {
         self.dirty.insert(("hold", id.0.clone()));

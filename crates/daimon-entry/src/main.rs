@@ -510,8 +510,8 @@ fn run(config: Config) -> Result<(), String> {
         std::thread::spawn(move || reap(&handle, &config));
     }
     {
-        let (handle, config) = (handle.clone(), config.clone());
-        std::thread::spawn(move || telegram::run(&handle, &config));
+        let (handle, config, flag) = (handle.clone(), config.clone(), flag.clone());
+        std::thread::spawn(move || telegram::run(&handle, &config, &flag));
     }
     if let Some(identity) = standing.clone() {
         let (handle, config) = (handle.clone(), config.clone());

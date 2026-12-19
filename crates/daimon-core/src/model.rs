@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::ids::{
     AttemptId, ConsultationId, ConversationId, DeliveryId, HarnessName, HoldId, HumanId,
-    OriginalId, SessionId, Timestamp, TurnId,
+    OriginalId, SessionId, Timestamp, TopicCreationId, TurnId,
 };
 
 /// Where an original came from and where its answer goes.
@@ -813,6 +813,73 @@ pub struct Delivery {
     /// (#1687).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub said: Option<u32>,
+}
+
+/// Where a topic creation stands (#1778). It follows a delivery's rule: it
+/// is marked `creating` before it is posted, and one that was posted
+/// without an answer is never posted again.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum TopicCreationState {
+    /// Asked; not yet posted.
+    Requested,
+    /// Posted to the surface; no answer yet.
+    Creating {
+        /// Since when.
+        since: Timestamp,
+    },
+    /// Created, and owned by this core.
+    Created {
+        /// The new topic (its thread on Telegram).
+        thread: String,
+        /// When.
+        at: Timestamp,
+    },
+    /// The surface refused it; nothing was created.
+    Failed {
+        /// Why, as the surface said it.
+        reason: String,
+    },
+    /// Posted and the answer was lost: it may exist. Never posted again.
+    Uncertain {
+        /// Since when.
+        since: Timestamp,
+    },
+}
+
+impl TopicCreationState {
+    /// True once nothing more happens to it.
+    pub fn is_terminal(&self) -> bool {
+        matches!(
+            self,
+            Self::Created { .. } | Self::Failed { .. } | Self::Uncertain { .. }
+        )
+    }
+}
+
+/// A topic a conversation asked the core to create on its own surface.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct TopicCreation {
+    /// Identifier.
+    pub id: TopicCreationId,
+    /// The conversation that asked.
+    pub conversation: ConversationId,
+    /// The surface it is created on (the asking conversation's).
+    pub surface: Surface,
+    /// The topic's name.
+    pub name: String,
+    /// The call that asked, within its turn or session: the same call
+    /// asked again is the same creation.
+    pub call: String,
+    /// The turn that asked, if one ran.
+    pub turn: Option<TurnId>,
+    /// State.
+    pub state: TopicCreationState,
+    /// When it was asked.
+    pub created_at: Timestamp,
+    /// The conversation was told how it ended.
+    #[serde(default)]
+    pub told: bool,
 }
 
 /// The consulted side's scope.

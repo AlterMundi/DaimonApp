@@ -45,6 +45,9 @@ pub enum CoreError {
     /// refuses (an unknown control).
     #[error("refused: {0}")]
     Rejected(String),
+    /// A topic creation that cannot take that step (#1778).
+    #[error("topic creation {0} cannot take that step")]
+    TopicTransition(crate::ids::TopicCreationId),
     /// The external writer gave no evidence that it yielded (M4 handover):
     /// the conversation stays on its engine.
     #[error("conversation {0}: no evidence that the external writer yielded")]

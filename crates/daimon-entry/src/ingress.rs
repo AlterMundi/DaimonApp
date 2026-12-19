@@ -449,14 +449,8 @@ fn telegram(config: &Config, u: &Value, control: bool) -> Item {
     // The surface's envelope (crosscheck 7f, #1580), as the test entry keeps it.
     incoming.envelope = Some(daimon_core::model::SurfaceEnvelope::telegram(u));
     match brought {
-        // As the old engine: only what the paired human sends is fetched.
-        Some(brought)
-            if m["from"]["id"].as_i64().map(|id| id.to_string()) != Some(config.human.clone()) =>
-        {
-            let why = "only what this conversation's human sends is".into();
-            let (message, told) = media::finish(incoming, &brought, media::Got::Nothing(why));
-            Item::Read(Box::new(message), told)
-        }
+        // What anyone sends in this conversation's own chat and thread is
+        // read (Nicolás, 2026-12-19); the old engine read only its human's.
         Some(brought) => Item::Media(Box::new(incoming), brought),
         None => Item::Original(Box::new(incoming)),
     }

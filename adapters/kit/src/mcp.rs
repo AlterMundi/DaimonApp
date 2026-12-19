@@ -29,6 +29,8 @@ fn tools() -> Value {
               "to": { "type": "string" }, "question": { "type": "string" },
               "scope": { "type": "string", "enum": ["conversation", "arbiter"] },
               "visibility": { "type": "string", "enum": ["private", "shared"] } }), &["to", "question"]) },
+        { "name": "create_topic", "description": "Create a topic on this conversation's surface (a Telegram forum topic in its chat), owned by the new core from its first moment. No human message is needed. The reply names the creation; how it ended (the new topic's thread, a refusal, or an unknown outcome) comes back to this conversation as a message of the core. Provisioning its entry is a separate host step.", "annotations": writes,
+          "inputSchema": obj(json!({ "name": { "type": "string", "maxLength": 128 } }), &["name"]) },
         { "name": "status", "description": "Check that this session's adapter is reachable.", "annotations": reads,
           "inputSchema": obj(json!({}), &[]) },
     ])

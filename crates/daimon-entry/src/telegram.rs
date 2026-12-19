@@ -4,6 +4,13 @@
 //! write until it lifts. No drafts and no reactions: the projection of a
 //! running turn is not part of this entry yet.
 //!
+//! The same loop creates the topics this conversation asked for (#1778),
+//! after every reply owed: `createForumTopic` in this chat, then the new
+//! topic recorded as the new engine's in the flag store before the
+//! conversation hears of it, so the old engine never serves it. A creation
+//! is marked before it is posted; one posted without an answer is never
+//! posted again.
+//!
 //! A long answer arrives here already split: the core writes it as ordered
 //! parts within Telegram's 4,096-unit limit, each a delivery with its own
 //! receipt (`daimon_core::segment`), so this loop posts one part per write
@@ -14,11 +21,12 @@ use std::io::Write as _;
 use std::time::{Duration, Instant};
 
 use daimon_core::host::HostHandle;
-use daimon_core::model::{Delivery, Surface, TurnFile};
+use daimon_core::model::{Delivery, Surface, TopicCreation, TurnFile};
+use daimon_engine_flag::{ConversationKey, Engine};
 use serde_json::{Value, json};
 
 use crate::http::{self, Sent};
-use crate::{Config, call};
+use crate::{Config, Flag, call, now};
 
 const TEXT_WAIT: Duration = Duration::from_secs(10);
 /// How long an upload may take, through the relay and to Telegram.
@@ -27,7 +35,7 @@ const FILE_WAIT: Duration = Duration::from_secs(150);
 const MAX_PHOTO: u64 = 10_000_000;
 
 /// The send loop: woken by every core change.
-pub(crate) fn run(handle: &HostHandle, config: &Config) {
+pub(crate) fn run(handle: &HostHandle, config: &Config, flag: &Flag) {
     let Some(wake) = call(handle, |core, _| core.wake()) else {
         return;
     };
@@ -39,6 +47,7 @@ pub(crate) fn run(handle: &HostHandle, config: &Config) {
         let pending =
             call(handle, |core, _| core.pending_deliveries(Surface::Telegram)).unwrap_or_default();
         let mut held = false;
+        let replies_owed = !pending.is_empty();
         for d in pending {
             let now = Instant::now();
             if blocked_until.is_some_and(|u| now < u)
@@ -99,12 +108,122 @@ pub(crate) fn run(handle: &HostHandle, config: &Config) {
                 break;
             }
         }
+        // Topics, only once no reply is owed and within the same pace.
+        if !replies_owed && !held {
+            let topics = call(handle, |core, _| {
+                core.pending_topic_creations(Surface::Telegram)
+            })
+            .unwrap_or_default();
+            if let Some(t) = topics.into_iter().next() {
+                let now_i = Instant::now();
+                if blocked_until.is_some_and(|u| now_i < u)
+                    || last.is_some_and(|l| now_i.duration_since(l) < pacing)
+                {
+                    held = true;
+                } else {
+                    held |= create_topic(handle, config, flag, &t, &mut blocked_until);
+                    last = Some(Instant::now());
+                }
+            }
+        }
         let timeout = if held {
             Duration::from_millis(100)
         } else {
             Duration::from_secs(1)
         };
         seen = wake.wait(seen, timeout);
+    }
+}
+
+/// Creates one topic this conversation asked for. True when it waits for
+/// a later pass (a rate limit, no connection).
+fn create_topic(
+    handle: &HostHandle,
+    config: &Config,
+    flag: &Flag,
+    t: &TopicCreation,
+    blocked_until: &mut Option<Instant>,
+) -> bool {
+    let id = t.id.clone();
+    match call(handle, move |core, now| core.topic_creating(now, &id)) {
+        Some(Ok(())) => {}
+        Some(Err(e)) => {
+            eprintln!("daimon-entry: topic {} not marked creating: {e}", t.id.0);
+            return false;
+        }
+        None => return false,
+    }
+    let chat = config
+        .conversation
+        .id
+        .split_once(':')
+        .map_or("0", |(c, _)| c);
+    let body = json!({ "chat_id": chat.parse::<i64>().unwrap_or(0), "name": t.name });
+    let sent = post(
+        config,
+        "createForumTopic",
+        "application/json",
+        body.to_string().as_bytes(),
+        TEXT_WAIT,
+    );
+    let id = t.id.clone();
+    match sent {
+        Sent::Answered { status: 200, body } => {
+            let v: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+            let Some(thread) = v["result"]["message_thread_id"].as_i64() else {
+                let _ = call(handle, move |core, now| core.topic_unacknowledged(now, &id));
+                return false;
+            };
+            // The new topic is the new engine's before anyone hears of it.
+            let key = ConversationKey::new(format!("{chat}:{thread}"));
+            let owned = flag.with(|s| s.assign(&key, Engine::New, now()));
+            let thread = thread.to_string();
+            let _ = call(handle, move |core, now| match owned {
+                Some(Ok(_)) => core.topic_created(now, &id, thread),
+                Some(Err(e)) => core.topic_failed(
+                    now,
+                    &id,
+                    format!(
+                        "the topic was created (thread {thread}) but its owner could not be \
+                         recorded as the new engine ({e}); the old engine may serve it"
+                    ),
+                ),
+                None => core.topic_failed(
+                    now,
+                    &id,
+                    format!(
+                        "the topic was created (thread {thread}) but the flag store could not \
+                         be read to record its owner; the old engine may serve it"
+                    ),
+                ),
+            });
+            false
+        }
+        Sent::Answered { status: 429, body } => {
+            let v: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+            let secs = v["parameters"]["retry_after"].as_u64().unwrap_or(1).max(1);
+            *blocked_until = Some(Instant::now() + Duration::from_secs(secs));
+            let _ = call(handle, move |core, now| core.topic_unsent(now, &id));
+            true
+        }
+        Sent::Refused => {
+            let _ = call(handle, move |core, now| core.topic_unsent(now, &id));
+            true
+        }
+        // Refused by Telegram or the relay: nothing was created.
+        Sent::Answered { status, body } if (400..500).contains(&status) => {
+            let v: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+            let reason = v["description"]
+                .as_str()
+                .map_or_else(|| format!("status {status}"), str::to_string);
+            let _ = call(handle, move |core, now| core.topic_failed(now, &id, reason));
+            false
+        }
+        // It may exist: never posted again.
+        _ => {
+            let _ = call(handle, move |core, now| core.topic_unacknowledged(now, &id));
+            false
+        }
     }
 }
 

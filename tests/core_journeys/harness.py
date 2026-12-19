@@ -62,7 +62,7 @@ def upload(content_type, body):
 
 class FakeBot:
     """A fake Telegram Bot API: getUpdates, sendMessage, sendPhoto,
-    sendDocument, setMessageReaction."""
+    sendDocument, setMessageReaction, createForumTopic."""
 
     def __init__(self):
         self.lock = threading.Condition()
@@ -72,6 +72,8 @@ class FakeBot:
         self.sent = []            # messages the bot published (what the human saw)
         self.drafts = []          # drafts shown while a turn runs
         self.reactions = []
+        self.topics = []          # topics created (createForumTopic)
+        self.next_thread = 500
         self.writes = []          # every write attempt, answered or refused
         self.limit_when = None    # predicate (method, body): answer 429 once
         self.refuse_when = None   # predicate (method, body) -> status: refuse every time
@@ -103,7 +105,8 @@ class FakeBot:
                 kind = self.headers.get('Content-Type') or ''
                 body = upload(kind, body) if kind.startswith('multipart/') else json.loads(body)
                 method = self.path.rsplit('/', 1)[-1]
-                if method in ('sendMessage', 'sendPhoto', 'sendDocument', 'sendMessageDraft', 'setMessageReaction'):
+                if method in ('sendMessage', 'sendPhoto', 'sendDocument', 'sendMessageDraft', 'setMessageReaction',
+                              'createForumTopic'):
                     with bot.lock:
                         limited = bool(bot.limit_when and bot.limit_when(method, body))
                         if limited:
@@ -160,6 +163,21 @@ class FakeBot:
                     with bot.lock:
                         bot.drafts.append(dict(body, t=time.monotonic()))
                     return self.reply({'ok': True, 'result': True})
+                if method == 'createForumTopic':
+                    with bot.lock:
+                        thread = bot.next_thread
+                        bot.next_thread += 1
+                        bot.topics.append(dict(body, message_thread_id=thread, t=time.monotonic()))
+                        drop = bool(bot.drop_when and bot.drop_when(body))
+                        if drop:
+                            bot.drop_when = None
+                        bot.lock.notify_all()
+                    if drop:
+                        self.close_connection = True
+                        self.connection.close()
+                        return
+                    return self.reply({'ok': True, 'result': {'message_thread_id': thread, 'name': body.get('name'),
+                                                              'icon_color': 7322096}})
                 if method == 'setMessageReaction':
                     bot.reactions.append(body)
                     return self.reply({'ok': True, 'result': True})

@@ -2270,6 +2270,7 @@ impl<B: Backend> Driver<B> {
                 objective: s("objective"),
             },
             "goal_clear" => ControllerOp::GoalClear,
+            "create_topic" => ControllerOp::CreateTopic { name: s("name") },
             "consult" => ControllerOp::Consult {
                 to: ConversationId::new(s("to")),
                 question: s("question"),

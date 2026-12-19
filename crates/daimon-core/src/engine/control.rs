@@ -584,7 +584,7 @@ impl Core {
                     reason: ControllerRefusal::StaleCapability,
                 });
             }
-            Ok(core.controller_op(&token.session, None, op))
+            Ok(core.controller_op(&token.session, None, None, op))
         })
     }
 
@@ -592,6 +592,7 @@ impl Core {
         &mut self,
         sid: &SessionId,
         turn: Option<&TurnId>,
+        call: Option<&str>,
         op: ControllerOp,
     ) -> ControllerReply {
         let refused = |reason| ControllerReply::Refused { reason };
@@ -644,9 +645,12 @@ impl Core {
             .goals
             .get(&conv.id)
             .is_some_and(|g| g.status == GoalStatus::Paused);
-        let ok = |goal: Option<GoalView>, consultation: Option<ConsultationId>| {
-            ControllerReply::Ok { goal, consultation }
-        };
+        let ok =
+            |goal: Option<GoalView>, consultation: Option<ConsultationId>| ControllerReply::Ok {
+                goal,
+                consultation,
+                topic: None,
+            };
         match op {
             ControllerOp::GoalGet => ok(Some(goal_view(self.state.goals.get(&conv.id))), None),
             ControllerOp::GoalSet { objective } => {
@@ -696,21 +700,16 @@ impl Core {
                     Some(Authority::Revoked) => {
                         return refused(ControllerRefusal::ChainRevoked);
                     }
-                    Some(Authority::None) => {
-                        if named.is_some_and(|t| t.kind == TurnKind::Originals) {
-                            return refused(ControllerRefusal::NoOriginal);
-                        }
-                        (None, None)
-                    }
+                    // No human authority is needed to consult (Nicolás,
+                    // 2026-12-19): a turn of a session request or of a
+                    // core's message consults too.
+                    Some(Authority::None) | None => (None, None),
                     Some(Authority::Human(o)) => (Some(o), None),
                     Some(Authority::Goal(revision, author)) => (None, Some((revision, author))),
-                    None => (None, None),
                 };
-                // The other engine needs the human original the turn stands on,
-                // fixed now: a goal's authority alone is not pinned (#1728).
-                if outside && original.is_none() {
-                    return refused(ControllerRefusal::NoOriginal);
-                }
+                // An outside consultation names the human original the turn
+                // stands on when it has one; it is published without one
+                // too (#1728, the gate removed on 2026-12-19).
                 if self.consult_depth(live.as_ref()) >= self.config.consult_chain_limit {
                     return refused(ControllerRefusal::ConsultationChainTooLong);
                 }
@@ -731,6 +730,10 @@ impl Core {
                     visibility,
                 );
                 ok(None, Some(cid))
+            }
+            // No human original is needed (Nicolás, 2026-12-19, #1778).
+            ControllerOp::CreateTopic { name } => {
+                self.request_topic(&conv, named.map(|t| &t.id), call, name)
             }
         }
     }
