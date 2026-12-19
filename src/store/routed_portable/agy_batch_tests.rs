@@ -701,8 +701,10 @@ fn antigravity_retired_proposed_message_cancels_only_the_proposal() {
             "the prompt that carries it is not sent"
         );
         agy.not_submitted(&a, local);
-        // As finish_execution does for its root after the outcome.
-        agy.store.interaction_unfinished(&a.id, 100).unwrap();
+        // As finish_execution does for the root of the attempt that ended.
+        agy.store
+            .interaction_unfinished_after_execution(&a.id, 100)
+            .unwrap();
         let queued = agy.read(&a);
         assert_eq!((queued.phase, queued.local_turn), (Phase::Queued, None));
         assert_eq!(agy.stalled(), ids([&a]), "A has the next attempt");
@@ -732,7 +734,9 @@ fn antigravity_stopped_root_of_a_changed_proposal_is_never_revived() {
     agy.store.stop_begin(100, "fixture-stop").unwrap();
     assert!(!agy.expose(&a, local));
     agy.not_submitted(&a, local);
-    agy.store.interaction_unfinished(&a.id, 100).unwrap();
+    agy.store
+        .interaction_unfinished_after_execution(&a.id, 100)
+        .unwrap();
     let a = agy.read(&a);
     assert_eq!(
         (a.phase, a.local_turn),
@@ -911,4 +915,116 @@ fn antigravity_adopted_batch_settles_with_its_root_without_replay() {
         assert_eq!((b.phase, b.local_turn), (phase, Some(local)), "{outcome}");
         assert!(agy.stalled().is_empty(), "nothing is replayed: {outcome}");
     }
+}
+
+/// A and B admitted; A's turn begins with B proposed, the human retires B
+/// before the exposure, and the changed proposal is refused unsent.
+fn changed_proposal(agy: &Agy) -> (Instruction, i64) {
+    let a = agy.admit(61, "A.");
+    let b = agy.admit(63, "B.");
+    let local = agy.begin(&a);
+    assert_eq!(agy.batch(&a, local), ids([&b]));
+    agy.store.original_owner_retire_unsent(&b.id, 100).unwrap();
+    assert!(!agy.expose(&a, local));
+    agy.not_submitted(&a, local);
+    (a, local)
+}
+
+/// The cleanup of the attempt that ended keeps A for its solo retry.
+fn attempt_cleanup(agy: &Agy, a: &Instruction) {
+    agy.store
+        .interaction_unfinished_after_execution(&a.id, 100)
+        .unwrap();
+}
+
+/// A dispatch refusal of the stale A, as `finished` retires any input.
+fn refused_dispatch(agy: &Agy, a: &Instruction) {
+    agy.store.interaction_unfinished(&a.id, 100).unwrap();
+    let a = agy.read(a);
+    assert_eq!(
+        a.phase,
+        Phase::RetainedUnsent,
+        "a refused stale A is retired"
+    );
+}
+
+/// D, E, F and G, sent in the new conversation, each 3,500 bytes: D takes E
+/// and F within the budget, and G is the next turn. A is never exposed.
+fn new_work_runs_after(agy: &Agy, a: &Instruction) {
+    let long = "x".repeat(3500);
+    let work: Vec<_> = [71, 73, 75, 77]
+        .into_iter()
+        .map(|update| agy.admit(update, &long))
+        .collect();
+    assert_eq!(agy.stalled(), ids([&work[0]]));
+    let turn = agy.begin(&work[0]);
+    assert_eq!(agy.batch(&work[0], turn), ids(&work[1..3]));
+    assert!(agy.expose(&work[0], turn));
+    agy.answer(&work[0], turn);
+    assert_eq!(agy.stalled(), ids([&work[3]]));
+    agy.run(&work[3]);
+    for i in &work {
+        assert_eq!(agy.read(i).phase, Phase::Accepted);
+    }
+    let a = agy.read(a);
+    assert_eq!((a.phase, a.local_turn), (Phase::RetainedUnsent, None));
+    assert!(!a.native_input_accepted, "A was never exposed");
+    assert!(agy.stalled().is_empty());
+}
+
+#[test]
+fn antigravity_reset_before_the_solo_retry_is_offered_retires_the_stale_attempt() {
+    // Review of #1772, round 5: /new before finish_execution offers A again.
+    let agy = Agy::new();
+    let (a, _) = changed_proposal(&agy);
+    assert!(
+        agy.store
+            .clear_idle_portable_conversation(agy.key, 100)
+            .unwrap()
+    );
+    attempt_cleanup(&agy, &a);
+    assert!(
+        !agy.store
+            .interaction_target_execution_allowed(&agy.read(&a))
+            .unwrap()
+    );
+    refused_dispatch(&agy, &a);
+    new_work_runs_after(&agy, &a);
+}
+
+#[test]
+fn antigravity_reset_after_the_solo_retry_is_queued_retires_the_stale_attempt() {
+    // /new after the solo retry reached the worker queue, before its dispatch.
+    let agy = Agy::new();
+    let (a, _) = changed_proposal(&agy);
+    attempt_cleanup(&agy, &a);
+    assert_eq!(agy.read(&a).phase, Phase::Queued, "kept for its solo retry");
+    assert!(
+        agy.store
+            .clear_idle_portable_conversation(agy.key, 100)
+            .unwrap()
+    );
+    assert!(
+        !agy.store
+            .interaction_target_execution_allowed(&agy.read(&a))
+            .unwrap()
+    );
+    refused_dispatch(&agy, &a);
+    new_work_runs_after(&agy, &a);
+}
+
+#[test]
+fn antigravity_stop_and_release_retire_the_stale_solo_retry() {
+    let agy = Agy::new();
+    let (a, _) = changed_proposal(&agy);
+    attempt_cleanup(&agy, &a);
+    let (mut stop, _) = agy.store.stop_begin(100, "fixture-stop").unwrap();
+    stop.phase = "released".into();
+    agy.store.stop_save(&stop, "stopping").unwrap();
+    assert_ne!(
+        agy.read(&a).admission_epoch.as_deref(),
+        Some(agy.store.stop_admission_epoch(agy.key).unwrap().as_str())
+    );
+    refused_dispatch(&agy, &a);
+    new_work_runs_after(&agy, &a);
 }

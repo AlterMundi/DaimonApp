@@ -3533,7 +3533,10 @@ pub(super) fn finish_execution(
             None
         }
     };
-    let _ = app.shared.store.interaction_unfinished(root, human);
+    let _ = app
+        .shared
+        .store
+        .interaction_unfinished_after_execution(root, human);
     // Messages that joined an Antigravity root's turn end with it when the
     // turn could not settle them, before the queue below is offered again.
     if let Ok(Some(i)) = app.shared.store.interaction_instruction(root, human)
@@ -3571,13 +3574,19 @@ pub(super) fn finish_execution(
         }
         // An Antigravity root sent back to the queue unbound (its batch
         // proposal changed before exposure) has the next attempt, alone.
+        // If it may no longer be dispatched (a reset or Stop meanwhile), it is
+        // retired now as any refused input is.
         let mut pending = run.pending;
         if let Ok(Some(i)) = app.shared.store.interaction_instruction(root, human)
             && i.phase == P::Queued
             && i.local_turn.is_none()
         {
             pending.retain(|id| id != root);
-            pending.insert(0, root.to_owned());
+            if dispatch_allowed(&app.shared, &i).unwrap_or(false) {
+                pending.insert(0, root.to_owned());
+            } else {
+                let _ = app.shared.store.interaction_unfinished(root, human);
+            }
         }
         for id in app
             .shared

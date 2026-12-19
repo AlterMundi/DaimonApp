@@ -1293,11 +1293,25 @@ impl Store {
 
     pub fn interaction_unfinished(&self, id: &str, human: i64) -> Result<()> {
         let conn = self.conn.lock().expect("store mutex poisoned");
-        // An Antigravity root returned unbound to be prepared again alone
-        // (its proposal changed before exposure) is not unfinished.
+        conn.execute("UPDATE interaction_instructions SET phase=CASE WHEN phase='queued' THEN 'retained_unsent' ELSE 'uncertain' END WHERE id=?1 AND input_id IN (SELECT id FROM interaction_sources WHERE human_id=?2) AND phase IN ('queued','submitting','steering')",params![id,human])?;
+        Ok(())
+    }
+
+    /// `interaction_unfinished` for the root of the execution that just
+    /// ended. Only an Antigravity root sent back unbound by that very attempt
+    /// (its batch proposal changed before exposure, `agy_batch_alone:` names
+    /// the session's latest turn) stays queued to be prepared again alone.
+    /// Every other cleanup, and any later refusal, retires it as usual.
+    pub(crate) fn interaction_unfinished_after_execution(
+        &self,
+        id: &str,
+        human: i64,
+    ) -> Result<()> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
         conn.execute("UPDATE interaction_instructions SET phase=CASE WHEN phase='queued' THEN 'retained_unsent' ELSE 'uncertain' END WHERE id=?1 AND input_id IN (SELECT id FROM interaction_sources WHERE human_id=?2) AND phase IN ('queued','submitting','steering')
             AND NOT (phase='queued' AND json_extract(doc,'$.local_turn') IS NULL
-              AND EXISTS(SELECT 1 FROM bot_state WHERE key='agy_batch_alone:'||interaction_instructions.id))",params![id,human])?;
+              AND EXISTS(SELECT 1 FROM bot_state b WHERE b.key='agy_batch_alone:'||interaction_instructions.id
+                AND CAST(b.value AS INTEGER)=(SELECT max(t.id) FROM turns t WHERE t.session_id=interaction_instructions.session_id)))",params![id,human])?;
         Ok(())
     }
 
