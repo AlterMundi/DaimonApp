@@ -2237,6 +2237,11 @@ pub(super) fn dispatch_admission_allowed(
     i: &Instruction,
     local_started: bool,
 ) -> Result<bool> {
+    // Held, not refused: it joins the continuation of its Antigravity
+    // topic's quota refusal after the reset.
+    if !local_started && shared.store.interaction_quota_waiting(&i.id)? {
+        return Ok(false);
+    }
     let current = shared.store.stop_admission_epoch(i.target)?;
     let cfg = profile(shared)?;
     let route = cfg
