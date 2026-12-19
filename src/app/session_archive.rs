@@ -6,7 +6,7 @@ use super::*;
 use crate::store::{ArchiveAction, ArchiveScope};
 use serde_json::{Value, json};
 
-pub(super) const OWNER_USAGE: &str = "Use: topics archive --chat CHAT --request-id ID --reason TEXT [--] THREAD [THREAD...] | topics restore --chat CHAT --request-id ID [--reason TEXT] [--] THREAD [THREAD...] | topics archived [--chat CHAT]";
+pub(super) const OWNER_USAGE: &str = "Use: topics archive --chat CHAT --request-id ID [--dismiss-unknown-attempt INSTRUCTION_UUID] --reason TEXT [--] THREAD [THREAD...] | topics restore --chat CHAT --request-id ID [--reason TEXT] [--] THREAD [THREAD...] | topics archived [--chat CHAT]";
 
 static ARCHIVE_WRITER: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
@@ -42,6 +42,7 @@ pub(super) async fn owner_command(app: &App, human: i64, args: &str) -> Result<V
         bail!(OWNER_USAGE)
     };
     let (mut chat, mut request_id) = (None, None);
+    let mut dismiss = None;
     let (mut reason, mut threads): (Vec<&str>, Vec<i64>) = (vec![], vec![]);
     let (mut in_reason, mut separated) = (false, false);
     let mut index = 0;
@@ -60,6 +61,14 @@ pub(super) async fn owner_command(app: &App, human: i64, args: &str) -> Result<V
             "--reason" => {
                 in_reason = true;
                 index += 1;
+            }
+            "--dismiss-unknown-attempt" => {
+                anyhow::ensure!(dismiss.is_none(), "{OWNER_USAGE}");
+                dismiss = Some(uuid::Uuid::parse_str(
+                    rest.get(index + 1).context(OWNER_USAGE)?,
+                )?);
+                index += 2;
+                in_reason = false;
             }
             "--" => {
                 separated = true;
@@ -90,7 +99,7 @@ pub(super) async fn owner_command(app: &App, human: i64, args: &str) -> Result<V
     match *verb {
         "archived" => {
             anyhow::ensure!(
-                request_id.is_none() && reason.is_none() && threads.is_empty(),
+                request_id.is_none() && reason.is_none() && threads.is_empty() && dismiss.is_none(),
                 "{OWNER_USAGE}"
             );
             app.shared.store.session_archive_list(human, chat)
@@ -99,7 +108,7 @@ pub(super) async fn owner_command(app: &App, human: i64, args: &str) -> Result<V
             let action = ArchiveAction::parse(verb).context(OWNER_USAGE)?;
             let chat = chat.context(OWNER_USAGE)?;
             let request_id = request_id.context(OWNER_USAGE)?;
-            apply(
+            apply_with_dismissal(
                 app,
                 &owner_scope(app, human),
                 action,
@@ -107,6 +116,7 @@ pub(super) async fn owner_command(app: &App, human: i64, args: &str) -> Result<V
                 reason.as_deref(),
                 chat,
                 &threads,
+                dismiss,
             )
             .await
         }
@@ -122,10 +132,52 @@ async fn apply(
     chat: i64,
     threads: &[i64],
 ) -> Result<Value> {
+    apply_with_dismissal(app, scope, action, request_id, reason, chat, threads, None).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn apply_with_dismissal(
+    app: &App,
+    scope: &ArchiveScope,
+    action: ArchiveAction,
+    request_id: &str,
+    reason: Option<&str>,
+    chat: i64,
+    threads: &[i64],
+    dismiss: Option<uuid::Uuid>,
+) -> Result<Value> {
     let _writer = ARCHIVE_WRITER.lock().await;
+    let _direct = if let Some(selected) = threads.first().filter(|_| dismiss.is_some()) {
+        let key = SessionKey {
+            chat_id: chat,
+            thread_id: *selected,
+        };
+        if threads.len() == 1
+            && action == ArchiveAction::Archive
+            && *selected >= 0
+            && scope.chats.contains(&chat)
+            && !scope.protected.contains(&key)
+        {
+            let route = app.shared.engine_flag.try_direct(key)?;
+            anyhow::ensure!(
+                route != crate::engine_flag::Route::Journaled,
+                "This conversation is served by the other engine or is being handed over"
+            );
+            Some(app.shared.engine_flag.confirm_on_drop(route))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     let store = &app.shared.store;
-    let mut document =
-        store.session_archive_apply(scope, action, request_id, reason, chat, threads)?;
+    let mut document = if dismiss.is_some() {
+        store.session_archive_apply_with_dismissal(
+            scope, action, request_id, reason, chat, threads, dismiss,
+        )?
+    } else {
+        store.session_archive_apply(scope, action, request_id, reason, chat, threads)?
+    };
     if action != ArchiveAction::Archive {
         return Ok(document);
     }
