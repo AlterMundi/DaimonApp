@@ -362,10 +362,17 @@ lists `stuckSessions`.
 
 | Tier | Severity | Opens when | Resolves |
 |---|---|---|---|
-| `spend` | warning | `alertRequests` (60) requests or `alertTokens` (5,000,000) weighted tokens in the `alertWindow` (600 s), counted from the last human message | by itself when the window falls below half of both, or on a human message |
+| `spend` | warning | `alertRequests` (60) requests or `alertTokens` (5,000,000) weighted tokens in the `alertWindow` (600 s), counted from the end of the `humanGrace` (900 s) after the last human message; never within that grace | by itself when the window falls below half of both (`fell_back`) or while the last human message is within the grace (`human_recent`), or on a human message |
 | `volume` | error | `requests` (300) requests or `tokens` (25,000,000) weighted tokens since the last human message | human message or owner release |
 | `failover` | error | a seat move of a stuck session was refused | human message or owner release |
 | `hold` | error | the velocity hold | human message or owner release |
+
+The `humanGrace` keeps the turn a human just asked for, subagents included,
+from raising a spend alert: within the grace the tier never opens, and an
+open one resolves with `human_recent`. After the grace the window counts
+from `max(now - alertWindow, human message + humanGrace)`, so the burst
+right after the human message is never counted later. The `volume` tier,
+the velocity hold and seat pinning do not use the grace.
 
 Weighted tokens count input, cache writes and output in full, and cache reads
 at one tenth. Each tier has at most one open alert per session. Every bound

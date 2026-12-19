@@ -914,7 +914,8 @@ class PoolBreakerTest(unittest.TestCase):
             slots.pool["breaker"] = {"alertRequests": 4, "alertTokens": 50_000, "alertWindow": 600,
                                      "requests": 1000, "tokens": 10 ** 9, "perMinute": 1000}
             now = int(time.time())
-            pooler.breaker_observe(slots.pool, key=self.KEY, kind="human", fingerprint="h", now=now - 30,
+            # The human message is past the grace (900 s); the window counts from its end.
+            pooler.breaker_observe(slots.pool, key=self.KEY, kind="human", fingerprint="h", now=now - 1000,
                                    context={"harness": "claude-code", "repeatedToolError": 3})
             for index in range(6):
                 pooler.breaker_observe(slots.pool, key=self.KEY, kind="tool", now=now + index)
@@ -923,7 +924,7 @@ class PoolBreakerTest(unittest.TestCase):
             self.assertEqual(len(spend), 1)  # one incident per session and window
             detail = spend[0]["detail"]
             self.assertEqual((detail["windowRequests"], detail["slot"], detail["repeatedToolError"],
-                              detail["harness"], detail["minutesSinceHuman"]), (4, "ai002", 3, "claude-code", 0))
+                              detail["harness"], detail["minutesSinceHuman"]), (4, "ai002", 3, "claude-code", 16))
             self.assertEqual(pooler.report(slots.pool, now=now)["openBreakerAlerts"][0]["tier"], "spend")
             pooler.breaker_sweep(slots.pool, now=now + 700)
             records = pooler.breaker_alerts(slots.pool, **self.BINDING)
@@ -935,6 +936,98 @@ class PoolBreakerTest(unittest.TestCase):
                 pooler.breaker_observe(slots.pool, key=self.KEY, kind="tool", now=now + 800 + index)
             self.assertEqual(len([r for r in pooler.breaker_alerts(slots.pool, after=spend[1]["id"])
                                   if r["tier"] == "spend"]), 1)
+
+    GRACE = {"alertRequests": 60, "alertTokens": 10 ** 9, "alertWindow": 600, "humanGrace": 900,
+             "requests": 10 ** 6, "tokens": 10 ** 12, "perMinute": 10 ** 6}
+
+    def spend_records(self, pool):
+        return [(r["state"], r["reason"]) for r in pooler.breaker_alerts(pool) if r["tier"] == "spend"]
+
+    def test_no_spend_alert_within_the_human_grace_even_at_a_high_rate(self):
+        with tempfile.TemporaryDirectory() as directory:
+            slots = FakeSlots(directory)
+            slots.pool["breaker"] = dict(self.GRACE)
+            now = int(time.time())
+            pooler.breaker_observe(slots.pool, key=self.KEY, kind="human", fingerprint="h", now=now)
+            # 32 requests a minute for 14 minutes: a human-asked turn with subagents.
+            for second in range(0, 840, 2):
+                pooler.breaker_observe(slots.pool, key=self.KEY, kind="tool", now=now + second)
+                pooler.breaker_spend(slots.pool, key=self.KEY, tokens=10_000, slot="ai001", now=now + second)
+            pooler.breaker_sweep(slots.pool, now=now + 899)
+            self.assertEqual(self.spend_records(slots.pool), [])
+
+    def test_spend_alert_after_the_grace_counts_only_requests_after_it(self):
+        with tempfile.TemporaryDirectory() as directory:
+            slots = FakeSlots(directory)
+            slots.pool["breaker"] = dict(self.GRACE)
+            # breaker_alerts sweeps at the wall clock: the sequence ends now.
+            now = int(time.time()) - 1500
+            pooler.breaker_observe(slots.pool, key=self.KEY, kind="human", fingerprint="h", now=now)
+            # A burst right after the human message (more than alertRequests in the
+            # last window before the grace ends), then a sustained 12 a minute.
+            for second in range(300, 900):
+                pooler.breaker_observe(slots.pool, key=self.KEY, kind="tool", now=now + second)
+            self.assertEqual(self.spend_records(slots.pool), [])
+            pooler.breaker_observe(slots.pool, key=self.KEY, kind="tool", now=now + 900)
+            self.assertEqual(self.spend_records(slots.pool), [])  # the burst is not counted after the grace
+            opened = None
+            for second in range(905, 1500, 5):
+                pooler.breaker_observe(slots.pool, key=self.KEY, kind="tool", now=now + second)
+                if opened is None and self.spend_records(slots.pool):
+                    opened = second
+            self.assertEqual(opened, 900 + 60 * 5)  # the 60th request after the grace
+            spend = [r for r in pooler.breaker_alerts(slots.pool) if r["tier"] == "spend"]
+            self.assertEqual([(r["state"], r["reason"]) for r in spend], [("open", "spend")])
+            self.assertEqual((spend[0]["detail"]["windowRequests"], spend[0]["detail"]["minutesSinceHuman"]),
+                             (60, 20))
+
+    def test_open_spend_alert_resolves_on_a_human_message_or_within_the_grace(self):
+        with tempfile.TemporaryDirectory() as directory:
+            slots = FakeSlots(directory)
+            slots.pool["breaker"] = dict(self.GRACE)
+            # breaker_alerts sweeps at the wall clock: the sequence ends now.
+            now = int(time.time()) - 400
+            pooler.breaker_observe(slots.pool, key=self.KEY, kind="human", fingerprint="h", now=now - 2000)
+            for index in range(60):
+                pooler.breaker_observe(slots.pool, key=self.KEY, kind="tool", now=now + index)
+            self.assertEqual(self.spend_records(slots.pool), [("open", "spend")])
+            # A human message resolves it, and its turn opens nothing within the grace.
+            pooler.breaker_observe(slots.pool, key=self.KEY, kind="human", fingerprint="h2", now=now + 100)
+            for index in range(100):
+                pooler.breaker_observe(slots.pool, key=self.KEY, kind="tool", now=now + 100 + index)
+            self.assertEqual(self.spend_records(slots.pool), [("open", "spend"), ("resolved", "human")])
+            # An alert opened under the older rule (no grace) inside a human's grace
+            # resolves as human_recent: on the session's next request ...
+            slots.pool["breaker"] = {**self.GRACE, "humanGrace": 1}
+            pooler.breaker_observe(slots.pool, key=self.KEY, kind="tool", now=now + 300)
+            self.assertEqual(self.spend_records(slots.pool)[-1], ("open", "spend"))
+            slots.pool["breaker"] = dict(self.GRACE)
+            pooler.breaker_observe(slots.pool, key=self.KEY, kind="tool", now=now + 301)
+            self.assertEqual(self.spend_records(slots.pool)[-1], ("resolved", "human_recent"))
+            # ... or on the sweep, while the session sends nothing.
+            slots.pool["breaker"] = {**self.GRACE, "humanGrace": 1}
+            pooler.breaker_observe(slots.pool, key=self.KEY, kind="tool", now=now + 302)
+            self.assertEqual(self.spend_records(slots.pool)[-1], ("open", "spend"))
+            slots.pool["breaker"] = dict(self.GRACE)
+            pooler.breaker_sweep(slots.pool, now=now + 303)
+            self.assertEqual(self.spend_records(slots.pool)[-1], ("resolved", "human_recent"))
+            self.assertEqual(len(self.spend_records(slots.pool)), 6)
+
+    def test_volume_tier_is_unchanged_by_the_human_grace(self):
+        with tempfile.TemporaryDirectory() as directory:
+            slots = FakeSlots(directory)
+            slots.pool["breaker"] = {**self.GRACE, "requests": 100, "alertRequests": 1000}
+            now = int(time.time())
+            pooler.breaker_observe(slots.pool, key=self.KEY, kind="human", fingerprint="h", now=now)
+            for index in range(100):
+                pooler.breaker_observe(slots.pool, key=self.KEY, kind="tool", now=now + index)
+            volume = [r for r in pooler.breaker_alerts(slots.pool) if r["tier"] == "volume"]
+            self.assertEqual([(r["state"], r["reason"]) for r in volume], [("open", "requests")])
+            self.assertEqual(volume[0]["detail"]["minutesSinceHuman"], 1)
+            pooler.breaker_sweep(slots.pool, now=now + 200)
+            pooler.breaker_observe(slots.pool, key=self.KEY, kind="human", fingerprint="h2", now=now + 200)
+            self.assertEqual([r["state"] for r in pooler.breaker_alerts(slots.pool) if r["tier"] == "volume"],
+                             ["open", "resolved"])
 
     def test_broker_refuses_the_move_of_an_automatic_session_but_never_its_turns_on_its_seat(self):
         with tempfile.TemporaryDirectory() as directory:

@@ -111,6 +111,11 @@ BREAKER_DEFAULTS = {
     "alertRequests": 60,
     "alertTokens": 5_000_000,
     "alertWindow": 600,
+    # Seconds after a human message in which the first tier never opens (and an
+    # open one resolves as "human_recent"): the turn a human just asked for,
+    # subagents included, is legitimate work. After it, the window counts from
+    # the end of the grace, so that burst is never counted against them.
+    "humanGrace": 900,
     # Loop-aware pinning (docs/claude-credential-pool.md#pool-breaker): only a
     # session the loop guard judged stuck or repeating keeps its seat; a valid
     # loop changes seats like any session. False restores the counters above
@@ -1173,9 +1178,16 @@ def refuse_move(db, key, reason, now, settings, resets=None):
     return refusal
 
 
+def human_recent(row, settings, now):
+    """Whether the last human message is within the first tier's grace."""
+    return row["human_at"] is not None and now - row["human_at"] < settings["humanGrace"]
+
+
 def window_spend(db, key, row, settings, now):
-    """(requests, weighted tokens) in the alert window, counted from the last human message only."""
-    since = max(now - settings["alertWindow"], row["human_at"] or 0)
+    """(requests, weighted tokens) in the alert window, counted from the end of the human grace only."""
+    since = now - settings["alertWindow"]
+    if row["human_at"] is not None:
+        since = max(since, row["human_at"] + settings["humanGrace"])
     found = db.execute("SELECT COALESCE(SUM(requests),0), COALESCE(SUM(tokens),0) FROM breaker_requests "
                        "WHERE key=? AND at>?", (key, since)).fetchone()
     return found[0], found[1]
@@ -1185,7 +1197,9 @@ def spend_alerts_on(db, key, settings, now):
     """The alert tiers: high spend in the window (resolves when it falls back) and volume since the human."""
     row = breaker_row(db, key, now)
     requests, tokens = window_spend(db, key, row, settings, now)
-    if requests >= settings["alertRequests"] or tokens >= settings["alertTokens"]:
+    if human_recent(row, settings, now):
+        resolve_alert(db, key, "spend", "human_recent", now)
+    elif requests >= settings["alertRequests"] or tokens >= settings["alertTokens"]:
         open_alert(db, key, "spend", "spend", now, settings)
     elif requests * 2 < settings["alertRequests"] and tokens * 2 < settings["alertTokens"]:
         resolve_alert(db, key, "spend", "fell_back", now)
@@ -1195,14 +1209,16 @@ def spend_alerts_on(db, key, settings, now):
 
 
 def breaker_sweep(pool, now=None):
-    """Resolve high-spend alerts whose window fell back while their session sent nothing."""
+    """Resolve high-spend alerts whose window fell back or whose human message is recent."""
     now = int(time.time()) if now is None else now
     settings = breaker_settings(pool)
     with Transaction(pool) as db:
         for (key,) in db.execute("SELECT key FROM breaker_open WHERE tier='spend'").fetchall():
             row = breaker_row(db, key, now)
             requests, tokens = window_spend(db, key, row, settings, now)
-            if requests * 2 < settings["alertRequests"] and tokens * 2 < settings["alertTokens"]:
+            if human_recent(row, settings, now):
+                resolve_alert(db, key, "spend", "human_recent", now)
+            elif requests * 2 < settings["alertRequests"] and tokens * 2 < settings["alertTokens"]:
                 resolve_alert(db, key, "spend", "fell_back", now)
         db.execute("DELETE FROM breaker_requests WHERE at<=?", (now - max(60, settings["alertWindow"]),))
         db.execute("DELETE FROM breaker_origins WHERE at<=?", (now - 2 * 86400,))
