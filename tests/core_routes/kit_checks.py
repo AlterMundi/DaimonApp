@@ -94,6 +94,12 @@ K85 With the owner's accounts Antigravity runs a turn on the first one with quot
     an API key never runs, also when that changes while it is being taken.
     What is known of an account is of one model. Only the agent's HOME changes
     (#1691).
+K86 What Antigravity wrote in a model step reaches the person when the step
+    ends, while the turn still waits on its work (#1749).
+K87 A correction for Antigravity while it works is declined at once and
+    runs as the next turn: agy gives nothing that tells its takeover apart
+    from an empty end of its own. The running turn keeps its answer, its
+    words sent before published once (#1758 review).
 K30 The images of a message reach Antigravity; one that is not at hand refuses
     the turn before work (#1629).
 K31 With an owner's list Antigravity gets the servers of it, and permission for
@@ -182,7 +188,16 @@ K67 A package goes to the turn whose tool gave its job, and to no other, whateve
     told once with its place, also after a worker died.
 K69 A model family is the model of the registry at each start of a turn, also in
     a session that is open; one that the registry does not have is refused, and
-    nothing is submitted (#1613).
+    nothing is submitted (#1613). With Antigravity the effort a name carries
+    (`gemini-4-neon-low`) holds too, in the agent already running, and one it
+    does not offer submits nothing (#1758 review).
+K88 While a live Antigravity setter waits for its answer, what the agent sends
+    meanwhile (an earlier turn's work reporting in the background) is kept in
+    order and published once with its own turn, before the next prompt takes
+    the agent over; also when the setter fails or is confirmed again (#1758
+    review r5). When the agent dies while the setter waits, its exit comes
+    after those reports, once, and the next turn, sent at once or later, and
+    with a report of its own, gets only what is its own (#1758 review r6).
 K70 If the power goes once the harness has a prompt or a steer, the journal that
     the disk still has says that it may have been given.
 K77 A worker dies after its journal says that the prompt may have been given,
@@ -1594,6 +1609,105 @@ def k27():
         assert used == [('gemini-4-carbon', 'high')] * 2 + [('gemini-4-neon', 'low')], used
         refused = a.open(native, ['--option', 'model=no-such'])
         assert 'model no-such' in refused.get('reason', ''), refused
+        # As `agy models` names them: the model and its effort at once.
+        a.open(native, ['--option', 'model=gemini-4-carbon-low'])
+        a.run('t4', 'Named by agy models')
+        last = a.record()['prompts'][-1]['config']
+        assert (last['model'], last['thought_level']) == ('gemini-4-carbon', 'low'), last
+        refused = a.open(native, ['--option', 'model=gemini-4-neon-high', '--option', 'effort=low'])
+        assert 'names effort high' in refused.get('reason', ''), refused
+
+
+def k87():
+    def steered(a, attempt):
+        return [e['ack'] for e in a.seen if e.get('event') == 'steered' and e['attempt'] == attempt]
+
+    for steps in (0, 1, 2):
+        for empty in (False, True):
+            with Agy() as a:
+                a.open()
+                more = (f',step_words={steps}' if steps else '') + (',reply_empty' if empty else '')
+                a.submit('t1', f'Job [fixture:slow=1500{more}]')
+                a.watch(0.4)  # at work; it accepts only with its first text
+                a.w.send(steer('t1', 'a-s', 'Include the cost please'))
+                a.watch(0.3)
+                case = (steps, empty)
+                assert steered(a, 'a-s') == ['declined'], (case, a.seen)
+                got = a.outcome('t1')
+                said = [p for p in answer(got) if p.startswith('Understood')]
+                assert len(said) == steps and bool(answer(got)) == (steps > 0 or not empty), (case, got)
+                assert len(a.record()['prompts']) == 1, 'a prompt reached agy while it worked'
+                assert 'Include the cost' in answer(a.run('t2', 'Include the cost please'))[0], a.seen
+
+
+def k88():
+    for case in ('slow', 'slow_lost', 'lost_then_slow'):
+        with Agy() as a:
+            host = a.root / 'registry.toml'
+
+            def family(model):
+                host.write_text(f'schema = "daimon.model-registry/v1"\n[families."google:kit"]\nmodel = "{model}"\n')
+            family('gemini-4-neon-high')
+            a.extra = ['--option', 'model=google:kit', '--option', f'model-registry={host}']
+            a.open()
+            got = a.run('t1', 'Remind me [fixture:background=500,wake_text=Time is up]')
+            assert got['result'] == 'completed', (case, got)
+            family('gemini-4-neon-low')
+            if case == 'lost_then_slow':
+                (a.state / 'config-answer-lost-once').touch()
+                assert a.run('t2', 'Another thing')['result'] == 'refused_before_work', (case, a.seen)
+                family('gemini-4-neon-high')
+                (a.state / 'config-answer-slow-once').write_text('1.35')
+                tid = 't3'
+            else:
+                (a.state / 'config-answer-slow-once').write_text('1.35')
+                if case == 'slow_lost':
+                    (a.state / 'config-answer-lost-once').touch()
+                tid = 't2'
+            a.submit(tid, 'Another thing')  # prepare and commit at once
+            got = a.outcome(tid)
+            want = 'refused_before_work' if case == 'slow_lost' else 'completed'
+            assert got['result'] == want, (case, got)
+            end = time.time() + 5
+            while len(a.late()) < 2 and time.time() < end:
+                a.watch(0.2)
+            a.watch(1)
+            assert a.late() == [('t1', 'Looking'), ('t1', 'Time is up')], (case, a.late(), a.seen)
+
+    # The agent dies while the setter waits, after t1's work reported.
+    for case in ('at_once', 'later', 'own_report'):
+        with Agy() as a:
+            host = a.root / 'registry.toml'
+            host.write_text('schema = "daimon.model-registry/v1"\n[families."google:kit"]\nmodel = "gemini-4-neon-high"\n')
+            a.extra = ['--option', 'model=google:kit', '--option', f'model-registry={host}']
+            a.open()
+            assert a.run('t1', 'Remind me [fixture:background=500,wake_text=Time is up]')['result'] == 'completed', (case, a.seen)
+            host.write_text('schema = "daimon.model-registry/v1"\n[families."google:kit"]\nmodel = "gemini-4-neon-low"\n')
+            (a.state / 'config-answer-slow-once').write_text('1.35')
+            (a.state / 'config-exit-once').touch()
+            assert a.run('t2', 'Another thing')['result'] == 'refused_before_work', (case, a.seen)
+            if case == 'later':
+                a.watch(4)
+            text = 'Last [fixture:background=500,wake_text=Fresh report]' if case == 'own_report' else 'Last'
+            assert a.run('t3', text)['result'] == 'completed', (case, a.seen)
+            want = [('t1', 'Looking'), ('t1', 'Time is up')]
+            if case == 'own_report':
+                want += [('t3', 'Looking'), ('t3', 'Fresh report')]
+            end = time.time() + 6
+            while len(a.late()) < len(want) and time.time() < end:
+                a.watch(0.2)
+            a.watch(1)
+            assert a.late() == want, (case, a.late(), a.seen)
+
+
+def k86():
+    with Agy() as a:
+        a.open()
+        a.submit('t1', 'Long job [fixture:step_words,slow=2500]')
+        said = a.w.wait('message', 2, a.seen)
+        assert said and said['text'].startswith('Understood: ') and 'Long job' in said['text'], a.seen
+        assert not [e for e in a.seen if e.get('event') == 'outcome'], 'held until the end'
+        assert answer(a.outcome('t1')), a.seen
 
 
 def k28():
@@ -3428,6 +3542,61 @@ def k69():
             w.close()
             subprocess.run(['pkill', '-f', str(root)], check=False)
             shutil.rmtree(root, ignore_errors=True)
+    # Antigravity, one adapter open: the model and its effort as `agy models`
+    # names them hold before each prompt; one agy does not offer runs nothing.
+    root = pathlib.Path(tempfile.mkdtemp(prefix='kit-k69-'))
+    state, ws, host = root / 'state', root / 'ws', root / 'registry.toml'
+    ws.mkdir()
+    options = ['--option', 'model=google:kit', '--option', f'model-registry={host}']
+    w = Worker('acp-antigravity', str(state), 'h', options)
+    try:
+        def prompts():
+            return json.loads(next(state.glob('native-*.json')).read_text())['prompts']
+
+        registry(host, google_kit='gemini-4-neon-high')
+        w.send(open_req(str(ws)))
+        assert w.wait('opened', 30), 'antigravity: not opened'
+        lost = None  # the agent applies a setter but answers with an error
+        sequence = (('t1', 'gemini-4-neon-high', ('gemini-4-neon', 'high')),
+                    ('t2', 'gemini-4-neon-low', ('gemini-4-neon', 'low')),
+                    ('t3', 'gemini-4-neon-xhigh', None),
+                    ('t4', 'gemini-4-carbon-low', ('gemini-4-carbon', 'low')),
+                    # Refused across models (the model is set at once), then
+                    # back: with the same effort and with another.
+                    ('t5', 'gemini-4-neon-xhigh', None),
+                    ('t6', 'gemini-4-carbon-low', ('gemini-4-carbon', 'low')),
+                    ('t7', 'gemini-4-neon-xhigh', None),
+                    ('t8', 'gemini-4-carbon-high', ('gemini-4-carbon', 'high')),
+                    ('t9', 'gemini-4-neon-high', ('gemini-4-neon', 'high')),
+                    ('ta', 'gemini-4-carbon-xhigh', None),
+                    ('tb', 'gemini-4-neon-high', ('gemini-4-neon', 'high')),
+                    # A setter whose effect is not known: confirmed again.
+                    ('tc', 'gemini-4-neon-low', 'lost'),
+                    ('td', 'gemini-4-neon-high', ('gemini-4-neon', 'high')))
+        ran = 0
+        for tid, model, want in sequence:
+            registry(host, google_kit=model)
+            if want == 'lost':
+                lost = state / 'config-answer-lost-once'
+                lost.touch()
+            for r in turn(tid, 'Hello'):
+                w.send(r)
+            got = w.wait('outcome', 30)
+            assert got and got['turn'] == tid, f'{tid}: {got}'
+            if want in (None, 'lost'):
+                assert got['result']['result'] == 'refused_before_work', f'{tid}: {got}'
+                assert len(prompts()) == ran, f'{tid}: it was submitted'
+                continue
+            ran += 1
+            assert got['result']['result'] == 'completed', f'{tid}: {got}'
+            assert len(prompts()) == ran, f'{tid}: {len(prompts())} prompts'
+            config = prompts()[-1]['config']
+            assert (config['model'], config['thought_level']) == want, f'{tid}: {config}'
+        assert lost and not lost.exists(), 'the lost answer never happened'
+    finally:
+        w.close()
+        subprocess.run(['pkill', '-f', str(root)], check=False)
+        shutil.rmtree(root, ignore_errors=True)
 
 
 def k80():
@@ -3547,6 +3716,9 @@ def main():
                      ('K85 only the known refusal hands a turn on', k85_evidence),
                      ('K85 another model has its own quota', k85_model),
                      ('K85 an account that could be charged never runs', k85_paid),
+                     ('K86 Antigravity\'s words reach the person when its step ends', k86),
+                     ('K87 a correction for Antigravity waits for the next turn', k87),
+                     ('K88 what agy sends while a setter waits keeps its turn', k88),
                      ('K30 images reach Antigravity', k30),
                      ('K40 Muse has its identity at system rank and runs on the subscription only', k40),
                      ('K41 the owner\'s MCP servers reach Muse, and no others', k41),

@@ -16,6 +16,8 @@ from directives import Native, aside, compose, controller, first_work, parse, so
 
 class Agent:
     QUOTA = 'Quota exceeded: your token plan limit was reached (429)'
+    # Each model step ends with its usage (agy 1.6.0).
+    STEPS = False
 
     def __init__(self, state, argv):
         self.state = pathlib.Path(state)
@@ -172,6 +174,12 @@ class Agent:
             self.update(sessionUpdate='agent_thought_chunk', content={'type': 'text', 'text': aside(d)})
         if d.get('early') and hold:  # otherwise its chunks would be the answer's
             self.update(sessionUpdate='agent_message_chunk', messageId='m', content={'type': 'text', 'text': working(d)})
+        steps = d.get('step_words')
+        for n in range(1 if steps is True else int(steps or 0)):
+            # Words, then a step that waits (a command, a subagent) without a tool call.
+            self.update(sessionUpdate='agent_message_chunk', messageId=f'w{n}', content={'type': 'text', 'text': f'Understood: {text}'})
+            if self.STEPS:
+                self.update(sessionUpdate='usage_update', used=1, size=2)
         self.first_work(d, text)
         self.at_work(d)
         if d.get('long_tool'):

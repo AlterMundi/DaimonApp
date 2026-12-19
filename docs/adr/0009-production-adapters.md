@@ -81,11 +81,23 @@ cannot act out.
 5. **One ACP adapter for the family**: the profile names the agent, the
    command is configuration. ACP has no instruction channel, so the standing
    identity leads the first prompt of each native session. None
-   steers. (Qwen Code and MiniMax Code are dropped from the
+   steers. agy 1.6.0 takes a `session/prompt` written while one runs into
+   the running work, ending the running one at once with `end_turn` and
+   nothing more; but that end is the same as an empty end of its own, and a
+   cancelled answer to the later prompt says nothing of a Stop. With no
+   evidence that names the steer, a message written while agy works waits
+   for the next turn (#1758 review). ACP marks no end of a message either:
+   agy ends each model step with its `usage_update`, and what the step
+   wrote is delivered then, also while the turn waits on a command or a
+   subagent. (Qwen Code and MiniMax Code are dropped from the
    rewrite: #1721.) Antigravity (#1629) takes the identity at system rank
    (`_meta.antigravity.systemPrompt.append`), the model and the effort by
    `session/set_config_option` and images, and it also wakes by itself between
-   prompts. ACP marks no end for such a turn: it is over after 3 s without
+   prompts. A request that waits outside the adapter's main loop, as a setter
+   to the running agent, takes only its own answer: all else, the process's
+   exit included, stays once and in order in the one stream the main loop
+   reads, and what an old process left is handled before a new one replaces it
+   (`Kit::wait_msg`, the kit's one rule of order). ACP marks no end for such a turn: it is over after 3 s without
    anything (20 s after a tool or a thought), and a prompt committed meanwhile
    waits, as a live turn of its worker (point 9). Its text belongs to the one
    turn that ran tools since the process started; with none or several it is
@@ -141,7 +153,9 @@ cannot act out.
 8. **One list of extra MCP servers** (#1630): the owner's, read by the kit with
    its custody checks; an adapter only writes it in its harness's format. A
    profile whose harness may also start servers of its own refuses the list
-   (Antigravity and Muse: refuse to start where they would find any; Muse is
+   (Antigravity and Muse: refuse to start where they would find any, but
+   Antigravity accepts its own servers that the list names, and does not give
+   those again in the session; Muse is
    also asked what it runs; Claude has a switch that leaves
    its own out)
    ([core-rewrite-entry](../core-rewrite-entry.md)).
