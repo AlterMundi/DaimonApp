@@ -3606,9 +3606,8 @@ pub(super) fn finish_execution(
                 }
             }
         }
-        // The queue is offered oldest first, each input checked against its
-        // own admission; a root returned unexposed comes before the inputs
-        // that queued behind it.
+        // A root returned unexposed is placed before the inputs that queued
+        // behind it; offer_pending keeps that order within its rank.
         let mut pending = run.pending;
         if returned {
             pending.retain(|id| id != root);
@@ -3659,8 +3658,10 @@ pub(super) fn release_unstarted(
 }
 
 /// The one handoff of a topic's queue when its reservation ends, after a
-/// turn or with no turn at all: oldest first, each input checked against its
-/// own admission, then steered into a running turn or queued as a new root.
+/// turn or with no turn at all. The store's priority order offers the paired
+/// human's own originals before attributed work (session-authored or Tribu inputs),
+/// each rank in the order it queued; each input is checked against its own
+/// admission, then steered into a running turn or queued as a new root.
 fn offer_pending(
     app: &App,
     key: SessionKey,

@@ -181,3 +181,45 @@ pub(super) fn requeue_joined_on(tx: &Connection, joined: &Instruction) -> Result
     )?;
     Ok(())
 }
+
+/// The originals that joined `settled`'s turn `local` settle as their root
+/// did when the turn took the prompt (answered, interrupted or uncertain).
+/// Any other joined original goes back to the queue as if it never joined.
+/// Settling again changes nothing: a settled original stays as it is.
+pub(super) fn settle_batch_on(
+    tx: &Connection,
+    settled: &Instruction,
+    local: i64,
+    projection_entry: Option<SessionKey>,
+) -> Result<()> {
+    for joined in agy_batch_on(tx, settled, local)? {
+        if !joins_settlement(joined.phase, settled.phase) {
+            if matches!(joined.phase, Phase::Queued | Phase::Submitting)
+                && !matches!(settled.phase, Phase::Queued | Phase::Submitting)
+            {
+                requeue_joined_on(tx, &joined)?;
+            }
+            continue;
+        }
+        let anchor = settled
+            .native_turn
+            .as_deref()
+            .filter(|_| settled.phase == Phase::Accepted);
+        let joined = super::super::interaction::transport_on(
+            tx,
+            &joined.id,
+            settled.human_id,
+            local,
+            settled.phase,
+            anchor,
+        )?;
+        if settled.phase == Phase::Accepted
+            && let Some(entry) = projection_entry
+        {
+            super::super::topic_publications::accepted_portable_original_on(
+                tx, &joined, local, entry,
+            )?;
+        }
+    }
+    Ok(())
+}

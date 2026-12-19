@@ -5196,6 +5196,12 @@ impl Store {
                 Phase::Accepted,
                 Some(&anchor),
             )?;
+            // The messages that joined this turn's prompt were answered with
+            // it: they are accepted before the result's returns are reserved,
+            // so the answer reaches each request it covers.
+            let accepted = super::interaction::instruction_on(&tx, &input.id, input.human_id)?
+                .context("Routed input missing")?;
+            settle_batch_on(&tx, &accepted, local, projection_entry)?;
             let mut followups = Vec::new();
             let mut covered_steers = 0;
             if let Some(results) = outcome["steerResults"].as_array() {
@@ -5502,35 +5508,7 @@ impl Store {
             settled = super::interaction::instruction_on(&tx, &input.id, input.human_id)?
                 .context("Routed input missing")?;
         }
-        for joined in agy_batch_on(&tx, &settled, local)? {
-            if !joins_settlement(joined.phase, settled.phase) {
-                if matches!(joined.phase, Phase::Queued | Phase::Submitting)
-                    && !matches!(settled.phase, Phase::Queued | Phase::Submitting)
-                {
-                    requeue_joined_on(&tx, &joined)?;
-                }
-                continue;
-            }
-            let anchor = settled
-                .native_turn
-                .as_deref()
-                .filter(|_| settled.phase == Phase::Accepted);
-            let joined = super::interaction::transport_on(
-                &tx,
-                &joined.id,
-                input.human_id,
-                local,
-                settled.phase,
-                anchor,
-            )?;
-            if settled.phase == Phase::Accepted
-                && let Some(entry) = projection_entry
-            {
-                super::topic_publications::accepted_portable_original_on(
-                    &tx, &joined, local, entry,
-                )?;
-            }
-        }
+        settle_batch_on(&tx, &settled, local, projection_entry)?;
         // Gateway's own account of a turn it could not finish: the stage and
         // certainty come from the exposure receipt this transaction reads.
         if let Some(failure) = outcome.get(crate::interaction::delivery_failure::OUTCOME_KEY) {

@@ -1223,3 +1223,169 @@ fn antigravity_only_a_current_accepted_member_of_the_execution_is_a_parent() {
         assert_eq!(request.parent_instruction, a.id, "{case}");
     }
 }
+
+/// The returns reserved for turn `local`'s answer: the request IDs each
+/// stored delivery is associated with, sorted.
+fn returns(agy: &Agy, local: i64) -> Vec<Vec<String>> {
+    let conn = agy.store.conn.lock().unwrap();
+    let mut stmt = conn
+        .prepare(
+            "SELECT d.id FROM interaction_deliveries d
+             JOIN interaction_results r ON r.id=d.result_id
+             WHERE r.local_turn=?1 ORDER BY d.id",
+        )
+        .unwrap();
+    let deliveries: Vec<String> = stmt
+        .query_map([local], |row| row.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    deliveries
+        .iter()
+        .map(|id| {
+            let mut requests: Vec<String> = conn
+                .prepare(
+                    "SELECT request_id FROM interaction_delivery_requests WHERE delivery_id=?1",
+                )
+                .unwrap()
+                .query_map([id], |row| row.get(0))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap();
+            requests.sort();
+            requests
+        })
+        .collect()
+}
+
+/// `root`'s turn answers, declaring the requests of `covered` addressed and
+/// complete and `deferred` unaddressed (no declaration when `None`).
+fn answer_covering(
+    agy: &Agy,
+    root: &Instruction,
+    local: i64,
+    declared: Option<(&[&Instruction], &[&Instruction])>,
+) {
+    let mut text = "Answer.".to_owned();
+    if let Some((covered, deferred)) = declared {
+        let requests: Vec<String> = covered.iter().flat_map(|i| i.requests.clone()).collect();
+        text.push_str(&format!(
+            "\n<daimon-result>{}</daimon-result>",
+            json!({"requests":requests,"covered":ids(covered.iter().copied()),
+                "completed":requests,"deferred":ids(deferred.iter().copied())})
+        ));
+    }
+    agy.finish(
+        root,
+        local,
+        json!({"phase":"completed","sessionId":AGY_NATIVE,"text":text,
+            "terminalObserved":true,"workObserved":true}),
+    );
+}
+
+fn requests_of(inputs: &[&Instruction]) -> Vec<String> {
+    let mut requests: Vec<String> = inputs.iter().flat_map(|i| i.requests.clone()).collect();
+    requests.sort();
+    requests
+}
+
+#[test]
+fn antigravity_answer_for_a_message_alone_returns_to_it_once() {
+    // Review of #1772, round 8.
+    let agy = Agy::new();
+    let b = agy.admit(63, "B.");
+    let local = agy.begin(&b);
+    assert!(agy.expose(&b, local));
+    accept_input(&agy, &b, local);
+    answer_covering(&agy, &b, local, Some((&[&b], &[])));
+    assert_eq!(returns(&agy, local), vec![requests_of(&[&b])]);
+}
+
+#[test]
+fn antigravity_answer_returns_to_each_joined_message_it_covers() {
+    // Review of #1772, round 8: the joined messages are accepted with their
+    // root before the answer's returns are reserved, once.
+    type Case = fn(
+        &Instruction,
+        &Instruction,
+    ) -> (
+        Option<(Vec<Instruction>, Vec<Instruction>)>,
+        Vec<Instruction>,
+    );
+    let cases: [(&str, Case); 5] = [
+        ("plain answer", |a, _| (None, vec![a.clone()])),
+        ("covers A", |a, _| {
+            (Some((vec![a.clone()], vec![])), vec![a.clone()])
+        }),
+        ("covers both", |a, b| {
+            (
+                Some((vec![a.clone(), b.clone()], vec![])),
+                vec![a.clone(), b.clone()],
+            )
+        }),
+        ("covers B", |_, b| {
+            (Some((vec![b.clone()], vec![])), vec![b.clone()])
+        }),
+        ("covers B, defers A", |a, b| {
+            (Some((vec![b.clone()], vec![a.clone()])), vec![b.clone()])
+        }),
+    ];
+    for (case, select) in cases {
+        let agy = Agy::new();
+        let a = agy.admit(61, "A.");
+        let b = agy.admit(63, "B.");
+        let local = agy.begin(&a);
+        // C arrives after the selection: it is not in this turn.
+        let c = agy.admit(65, "C.");
+        assert!(agy.expose(&a, local));
+        accept_input(&agy, &a, local);
+        let (declared, expected) = select(&a, &b);
+        let declared = declared.as_ref().map(|(covered, deferred)| {
+            (
+                covered.iter().collect::<Vec<_>>(),
+                deferred.iter().collect::<Vec<_>>(),
+            )
+        });
+        answer_covering(
+            &agy,
+            &a,
+            local,
+            declared
+                .as_ref()
+                .map(|(covered, deferred)| (covered.as_slice(), deferred.as_slice())),
+        );
+        assert_eq!(
+            returns(&agy, local),
+            vec![requests_of(&expected.iter().collect::<Vec<_>>())],
+            "{case}: one delivery, bound to each covered request"
+        );
+        assert_eq!(
+            (agy.read(&a).phase, agy.read(&b).phase),
+            (Phase::Accepted, Phase::Accepted),
+            "{case}"
+        );
+        let c = agy.read(&c);
+        assert_eq!(
+            (c.phase, c.local_turn),
+            (Phase::Queued, None),
+            "{case}: C waits"
+        );
+    }
+}
+
+#[test]
+fn antigravity_answer_naming_a_late_message_does_not_return_to_it() {
+    // C arrived after the selection; an answer that names it anyway returns
+    // only to the messages of its turn.
+    let agy = Agy::new();
+    let a = agy.admit(61, "A.");
+    let b = agy.admit(63, "B.");
+    let local = agy.begin(&a);
+    let c = agy.admit(65, "C.");
+    assert!(agy.expose(&a, local));
+    accept_input(&agy, &a, local);
+    answer_covering(&agy, &a, local, Some((&[&a, &b, &c], &[])));
+    assert_eq!(returns(&agy, local), vec![requests_of(&[&a, &b])]);
+    let c = agy.read(&c);
+    assert_eq!((c.phase, c.local_turn), (Phase::Queued, None));
+}
