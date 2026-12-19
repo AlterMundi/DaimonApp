@@ -101,8 +101,8 @@ mod rollout_continuation;
 mod routed_portable;
 pub(crate) use routed_portable::ClaudeQuotaArm;
 pub(crate) use routed_portable::{
-    ClaudeContextUnavailable, ClaudeGoalResumeUnavailable, RoutedOutputAnchor,
-    RoutedStartupEvidence, album_text,
+    AGY_PROPOSAL_CHANGED, AgyProposalChanged, ClaudeContextUnavailable,
+    ClaudeGoalResumeUnavailable, RoutedOutputAnchor, RoutedStartupEvidence, album_text,
 };
 #[cfg(target_os = "linux")]
 pub(crate) use routed_portable::{ConsoleTerminalReceipt, ConsoleUnansweredReceipt};

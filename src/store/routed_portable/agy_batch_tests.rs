@@ -258,6 +258,44 @@ impl Agy {
         local
     }
 
+    /// A proposed message changed before the exposure: the exposure is
+    /// refused, and the attempt ends with that reason (the foreground's
+    /// outcome for it).
+    fn proposal_changed(&self, root: &Instruction, local: i64) {
+        let refused = self
+            .store
+            .expose_routed_portable(
+                root,
+                local,
+                &self.owner,
+                &json!({"native_session_id":AGY_NATIVE}),
+                false,
+                RoutedStartupEvidence {
+                    joined: &self.batch(root, local),
+                    ..Default::default()
+                },
+            )
+            .unwrap_err();
+        assert!(refused.is::<AgyProposalChanged>());
+        self.finish(
+            root,
+            local,
+            json!({"phase":"not_submitted","reason":AGY_PROPOSAL_CHANGED}),
+        );
+    }
+
+    /// `finish_execution`'s cleanup of its root: a root its own attempt
+    /// returned unexposed stays queued; any other is unfinished.
+    fn end_of_turn(&self, root: &Instruction) {
+        if !self
+            .store
+            .interaction_returned_unexposed(&root.id, 100)
+            .unwrap()
+        {
+            self.store.interaction_unfinished(&root.id, 100).unwrap();
+        }
+    }
+
     fn read(&self, i: &Instruction) -> Instruction {
         self.store
             .interaction_instruction(&i.id, 100)
@@ -676,53 +714,46 @@ fn antigravity_exposure_binds_exactly_the_proposed_messages() {
 fn proposal_with_a_retired_message(
     agy: &Agy,
     retire: usize,
-) -> (Instruction, Vec<Instruction>, i64) {
+) -> (Instruction, Vec<Instruction>, i64, (String, Value)) {
     let a = agy.admit(61, "A.");
     let rest = vec![agy.admit(63, "B."), agy.admit(65, "C.")];
+    let before = agy.row(&a);
     let local = agy.begin(&a);
     assert_eq!(agy.batch(&a, local), ids(&rest));
     agy.store
         .original_owner_retire_unsent(&rest[retire].id, 100)
         .unwrap();
-    (a, rest, local)
+    (a, rest, local, before)
 }
 
 #[test]
 fn antigravity_retired_proposed_message_cancels_only_the_proposal() {
-    // Review of #1772, round 4: the stale prompt is not sent, the retired
-    // message stays retired, and A, still authorized and never exposed, is
-    // prepared again alone and accepted before the surviving message.
+    // Review of #1772, rounds 4 and 6: the stale prompt is not sent and the
+    // retired message stays retired. A, still authorized and never exposed,
+    // is restored as a joined message is, and the ordinary pass takes it
+    // first with the surviving message, both accepted once.
     for retire in [0, 1] {
         let agy = Agy::new();
-        let (a, rest, local) = proposal_with_a_retired_message(&agy, retire);
+        let (a, rest, local, before) = proposal_with_a_retired_message(&agy, retire);
         let retired = agy.row(&rest[retire]);
-        assert!(
-            !agy.expose(&a, local),
-            "the prompt that carries it is not sent"
-        );
-        agy.not_submitted(&a, local);
-        // As finish_execution does for the root of the attempt that ended.
-        agy.store
-            .interaction_unfinished_after_execution(&a.id, 100)
-            .unwrap();
-        let queued = agy.read(&a);
-        assert_eq!((queued.phase, queued.local_turn), (Phase::Queued, None));
-        assert_eq!(agy.stalled(), ids([&a]), "A has the next attempt");
+        agy.proposal_changed(&a, local);
+        assert_eq!(agy.row(&a), before, "restored exactly as it was before");
+        agy.end_of_turn(&a);
+        let survivor = &rest[1 - retire];
+        assert_eq!(agy.stalled(), ids([&a]), "A is the oldest");
         let again = agy.begin(&a);
-        assert!(agy.batch(&a, again).is_empty(), "prepared again alone");
+        assert_eq!(agy.batch(&a, again), ids([survivor]));
         assert!(agy.expose(&a, again));
         agy.answer(&a, again);
-        assert_eq!(agy.read(&a).phase, Phase::Accepted);
+        for i in [&a, survivor] {
+            let i = agy.read(i);
+            assert_eq!((i.phase, i.local_turn), (Phase::Accepted, Some(again)));
+        }
         assert_eq!(
             agy.row(&rest[retire]),
             retired,
             "the retired message stays retired"
         );
-        let survivor = &rest[1 - retire];
-        assert_eq!(agy.stalled(), ids([survivor]));
-        agy.run(survivor);
-        assert_eq!(agy.read(survivor).phase, Phase::Accepted);
-        assert_eq!(agy.read(&a).local_turn, Some(again), "A ran once");
         assert!(agy.stalled().is_empty());
     }
 }
@@ -730,13 +761,11 @@ fn antigravity_retired_proposed_message_cancels_only_the_proposal() {
 #[test]
 fn antigravity_stopped_root_of_a_changed_proposal_is_never_revived() {
     let agy = Agy::new();
-    let (a, _, local) = proposal_with_a_retired_message(&agy, 1);
+    let (a, _, local, _) = proposal_with_a_retired_message(&agy, 1);
     agy.store.stop_begin(100, "fixture-stop").unwrap();
-    assert!(!agy.expose(&a, local));
+    assert!(!agy.expose(&a, local), "a Stop fences the root itself");
     agy.not_submitted(&a, local);
-    agy.store
-        .interaction_unfinished_after_execution(&a.id, 100)
-        .unwrap();
+    agy.end_of_turn(&a);
     let a = agy.read(&a);
     assert_eq!(
         (a.phase, a.local_turn),
@@ -925,19 +954,18 @@ fn changed_proposal(agy: &Agy) -> (Instruction, i64) {
     let local = agy.begin(&a);
     assert_eq!(agy.batch(&a, local), ids([&b]));
     agy.store.original_owner_retire_unsent(&b.id, 100).unwrap();
-    assert!(!agy.expose(&a, local));
-    agy.not_submitted(&a, local);
+    agy.proposal_changed(&a, local);
     (a, local)
 }
 
-/// The cleanup of the attempt that ended keeps A for its solo retry.
+/// The end of the attempt (`finish_execution`): A was returned unexposed and
+/// stays queued for the ordinary pass.
 fn attempt_cleanup(agy: &Agy, a: &Instruction) {
-    agy.store
-        .interaction_unfinished_after_execution(&a.id, 100)
-        .unwrap();
+    agy.end_of_turn(a);
 }
 
-/// A dispatch refusal of the stale A, as `finished` retires any input.
+/// The ordinary admission check refuses the old-generation A, which retires
+/// that attempt alone.
 fn refused_dispatch(agy: &Agy, a: &Instruction) {
     agy.store.interaction_unfinished(&a.id, 100).unwrap();
     let a = agy.read(a);

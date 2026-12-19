@@ -29,6 +29,23 @@ pub(crate) struct ConsoleUnansweredReceipt {
     pub root_id: Uuid,
 }
 
+/// The outcome reason of an Antigravity prompt refused at exposure only
+/// because one of the messages proposed to join it changed meanwhile.
+pub(crate) const AGY_PROPOSAL_CHANGED: &str = "agy_batch_proposal_changed";
+
+/// An Antigravity exposure refused because a proposed message changed: the
+/// proposal alone is cancelled, and its root goes back to the queue.
+#[derive(Debug)]
+pub(crate) struct AgyProposalChanged;
+
+impl std::fmt::Display for AgyProposalChanged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("A message proposed to join this prompt changed before exposure")
+    }
+}
+
+impl std::error::Error for AgyProposalChanged {}
+
 #[derive(Debug)]
 pub(crate) struct ClaudeContextUnavailable;
 
@@ -1134,18 +1151,6 @@ fn agy_batch_member_current_on(
         && !super::session_requests::acknowledgements::exists_on(conn, &next.id)?)
 }
 
-/// The turn whose proposal was refused at exposure, when the original `id`
-/// is to be prepared again alone.
-fn agy_alone_turn_on(conn: &Connection, id: &str) -> Result<Option<i64>> {
-    Ok(conn
-        .query_row(
-            "SELECT CAST(value AS INTEGER) FROM bot_state WHERE key='agy_batch_alone:'||?1",
-            [id],
-            |row| row.get(0),
-        )
-        .optional()?)
-}
-
 /// The paired human's later queued originals that may join `root`'s
 /// Antigravity prompt, in capture order. The first one that cannot join (a
 /// file, a command, another route) ends the batch so no message overtakes an
@@ -1157,7 +1162,6 @@ fn propose_agy_batch_on(
 ) -> Result<Vec<Instruction>> {
     if !agy_batch_member_on(conn, root)?
         || super::session_requests::acknowledgements::exists_on(conn, &root.id)?
-        || agy_alone_turn_on(conn, &root.id)?.is_some()
     {
         return Ok(Vec::new());
     }
@@ -3766,21 +3770,8 @@ impl Store {
         }
         if proposal_changed {
             // An invalid proposal cancels only itself: nothing of this
-            // exposure is written, and the root, still authorized on its own
-            // and never exposed, is prepared again alone before the rest.
-            drop(tx);
-            conn.execute(
-                "INSERT INTO bot_state(key,value) VALUES('agy_batch_alone:'||?1,?2)
-                 ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-                params![input.id, local],
-            )?;
-            return Ok(false);
-        }
-        if harness == Harness::Antigravity {
-            tx.execute(
-                "DELETE FROM bot_state WHERE key='agy_batch_alone:'||?1",
-                [&input.id],
-            )?;
+            // exposure is written, and the prompt that carries it is not sent.
+            return Err(AgyProposalChanged.into());
         }
 
         if let Some(resume) = evidence.claude_goal_resume {
@@ -5092,9 +5083,10 @@ impl Store {
             "Retained routed attempt changed"
         );
         // A root never exposed only because its batch proposal changed, and
-        // still authorized on its own, is prepared again alone.
-        let prepare_alone = current.phase == Phase::Queued
-            && agy_alone_turn_on(&tx, &input.id)? == Some(local)
+        // still authorized on its own, goes back to the queue.
+        let proposal_changed = current.phase == Phase::Queued
+            && outcome["phase"] == "not_submitted"
+            && outcome["reason"] == AGY_PROPOSAL_CHANGED
             && current_on(&tx, &current, &self.instance_id)?;
         if closed_resident {
             let attempt = outcome["residentAttempt"]
@@ -5584,10 +5576,11 @@ impl Store {
         // other joined message goes back to the queue as if it never joined.
         let mut settled = super::interaction::instruction_on(&tx, &input.id, input.human_id)?
             .context("Routed input missing")?;
-        // A root never exposed only because its proposal changed, and still
-        // authorized on its own, goes back to the queue unbound, to be
-        // prepared again alone. A fenced (stopped) root stays retained.
-        if prepare_alone && settled.phase == Phase::RetainedUnsent {
+        // It is restored exactly as a joined message is: queued, unbound,
+        // with its own document and place in the order. The ordinary pass
+        // at the end of the turn offers it again, oldest first, with a
+        // fresh proposal. A fenced (stopped) root stays retained.
+        if proposal_changed && settled.phase == Phase::RetainedUnsent {
             tx.execute(
                 "UPDATE interaction_instructions SET phase='queued' WHERE id=?1 AND phase='retained_unsent'",
                 [&input.id],

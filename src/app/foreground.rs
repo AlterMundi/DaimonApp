@@ -4726,6 +4726,7 @@ pub(super) async fn run_routed_portable(
             let mut exposed = false;
             let mut quote_unavailable = false;
             let mut session_changed = false;
+            let mut proposal_changed = false;
             let controller = ((engine == ForegroundEngine::Claude || config.agy_cli || bounded_acp) && routed_host_access && paired_work)
                 .then_some(WorkerController {
                     app,
@@ -4924,6 +4925,10 @@ pub(super) async fn run_routed_portable(
                             quote_unavailable = true;
                             false
                         }
+                        Err(error) if error.is::<crate::store::AgyProposalChanged>() => {
+                            proposal_changed = true;
+                            false
+                        }
                         Err(error) => return Err(error),
                     };
                     Ok(exposed)
@@ -4941,6 +4946,9 @@ pub(super) async fn run_routed_portable(
             }
             if session_changed {
                 return Ok(json!({"phase":"not_submitted","reason":"topic_native_session_unavailable"}));
+            }
+            if proposal_changed {
+                return Ok(json!({"phase":"not_submitted","reason":crate::store::AGY_PROPOSAL_CHANGED}));
             }
             reaped_exposed_writer = exposed && result.is_err() && config.resident_worker.is_none();
             if result.as_ref().is_err_and(|error| error.is::<crate::store::ClaudeGoalResumeUnavailable>()) {
