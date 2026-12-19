@@ -569,6 +569,10 @@ mod tests {
                 params![format!("execution_root:{attempt}"), instruction.to_string()],
             )?;
             conn.execute(
+                "INSERT INTO incoming_updates(update_id,payload_json) VALUES(198,'{}')",
+                [],
+            )?;
+            conn.execute(
                 "INSERT INTO native_input_receipts(update_id,native_thread,native_turn,observed_at)
                  VALUES(198,?1,'accepted','test')",
                 [native.to_string()],
