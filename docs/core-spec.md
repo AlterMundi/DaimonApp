@@ -862,7 +862,16 @@ model only at its next step (Codex) says when the model reads it: the human
 is owed words from that read, whether it comes before or after the harness's
 answer to the steer; a tool called before the read is not refused for it, a
 message completed before the read is not that human's words, and an answer
-that comes after the read and after those words owes nothing more.
+that comes after the read and after those words owes nothing more. The
+adapter tells the core of the read (1.11): `steered {attempt, ack, unread}`
+with `unread` says the harness took the steer and its model has not read it,
+and `steer_read {attempt}` that the model read it now, before or after that
+answer. The words and notices of the turn answer the steer's original only
+from its read: a message completed before it replies to the others, one after
+it replies to the first original no words answered yet (a notice is no
+answer). Each human message read anew has its own right to words, to the two
+refusals and to its notice, whatever the one before it used up; an answer that
+comes after the read gives none of them again.
 After that the tool runs and the adapter reports
 `silent {turn}`: the core tells the human, as the system, that the message
 arrived and has no answer yet, once per original. The only delay is 60 seconds
@@ -906,7 +915,8 @@ or the adapter's configuration, never from the harness's ambient environment
 **Events, adapter → Gateway:** `accepted(original)`, `progress(text|draft)`,
 `work(spend)`, `controller_call(op, args)`, `outcome(result)`,
 `late_text(id, turn?, text)` (1.6), `message(turn, number, text)` and
-`silent(turn)` (1.7, optional). A
+`silent(turn)` (1.7, optional), `steer_read(attempt)` and the `unread` flag
+of a steer's answer (1.11, optional, *Words before work* above). A
 completed `outcome` may carry `files` (1.9, *Files* above). `outcome` is the only terminal
 event; a missing outcome after exposure is `uncertain`. Quota is an `outcome` of
 kind `refused_before_work` or a `probe` field; the adapter never chooses another

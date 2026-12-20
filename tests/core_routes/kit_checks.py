@@ -202,6 +202,13 @@ K89 A person's correction reaches the running Codex turn (`turn/steer`, joined)
     and is owed its own words: the model's next tool is refused until it writes
     them, also when it completed a message after Codex took the steer and
     before it read it; a module's steer is owed nothing (#1687).
+K92 Codex tells the core which correction its model read (`steer_read`), and
+    whether its answer came before that read (`unread`), in either order: the
+    words and notices of the turn answer a correction only from its read
+    (#1795 review r5).
+K93 Two corrections to Codex in a row with no words between each have their
+    own refusals and their own notice; a late answer of one read before gives
+    neither again (#1795 review r5).
 K70 If the power goes once the harness has a prompt or a steer, the journal that
     the disk still has says that it may have been given.
 K77 A worker dies after its journal says that the prompt may have been given,
@@ -1264,6 +1271,74 @@ def k89():
     finally:
         w.close()
         shutil.rmtree(root, ignore_errors=True)
+
+
+def k92_worker(body):
+    root = pathlib.Path(tempfile.mkdtemp(prefix='kit-k92-'))
+    state, ws = root / 'state', root / 'ws'
+    ws.mkdir()
+    w = Worker('codex', str(state), 'codex')
+
+    def effects(name):
+        return [x for p in state.glob('native-*.json') for x in json.loads(p.read_text()).get('effects', [])
+                if x['for'] == name]
+
+    def run(tid, steers):
+        submit(w, tid, 'Long job [fixture:work_first=speak,tool_ms=100,slow=6000]')
+        seen = []
+        assert w.wait('message', 10, seen), 'no words for the first message'
+        for name, more in steers:
+            w.send(steer(tid, f'a-{tid}-{name}', f'{name} [fixture:work_first=mute,tool_ms=100{more}]'))
+        assert w.wait('outcome', 30, seen), 'no outcome'
+        return seen
+    try:
+        w.send(open_req(str(ws)))
+        assert w.wait('opened', 30), 'did not open'
+        body(run, effects)
+    finally:
+        w.close()
+        shutil.rmtree(root, ignore_errors=True)
+
+
+def k92_order(seen):
+    out = []
+    for e in seen:
+        if e['event'] == 'steered':
+            out.append('ack-unread' if e.get('unread') else 'ack')
+        elif e['event'] == 'steer_read':
+            out.append('read')
+        elif e['event'] == 'message' and e['text'] == 'Still on it':
+            out.append('said')
+        elif e['event'] == 'silent':
+            out.append('silent')
+    return out
+
+
+def k92():
+    def body(run, effects):
+        # ACK, earlier words, read, a silent tool.
+        seen = run('t1', [('In red', ',steer_seq=ack+said+read')])
+        assert k92_order(seen) == ['ack-unread', 'said', 'read', 'silent'], k92_order(seen)
+        assert [e['attempt'] for e in seen if e['event'] == 'steer_read'] == ['a-t1-In red'], seen
+        # Read, words, ACK: the answer says nothing is unread, and nothing
+        # is left without words.
+        seen = run('t2', [('In gold', ',steer_seq=read+said+ack')])
+        assert k92_order(seen) == ['read', 'said', 'ack'], k92_order(seen)
+    k92_worker(body)
+
+
+def k93():
+    def body(run, effects):
+        # Two corrections in a row, no words between.
+        seen = run('t1', [('Red', ''), ('Blue', '')])
+        assert [x['refusals'] for x in effects('Red')] == [2], effects('Red')
+        assert [x['refusals'] for x in effects('Blue')] == [2], effects('Blue')
+        assert len([e for e in seen if e['event'] == 'silent']) == 2, k92_order(seen)
+        # A late answer of a correction read and told before it.
+        seen = run('t2', [('Rose', ''), ('Navy', ',steer_seq=read+tool+tool+tool+ack')])
+        assert [x['early'] for x in effects('Navy') if 'early' in x] == [False, False, True], effects('Navy')
+        assert [e['event'] for e in seen if e['event'] in ('silent', 'steered')] == ['steered', 'silent', 'silent', 'steered'], seen
+    k92_worker(body)
 
 
 def k20():
@@ -3766,6 +3841,8 @@ def main():
                      ('K87 a correction for Antigravity waits for the next turn', k87),
                      ('K88 what agy sends while a setter waits keeps its turn', k88),
                      ('K89 a person\'s correction to Codex is owed its own words', k89),
+                     ('K92 the core learns which correction Codex read, in either order', k92),
+                     ('K93 each correction Codex read has its own refusals and notice', k93),
                      ('K30 images reach Antigravity', k30),
                      ('K40 Muse has its identity at system rank and runs on the subscription only', k40),
                      ('K41 the owner\'s MCP servers reach Muse, and no others', k41),

@@ -131,7 +131,18 @@ impl Core {
             AdapterEvent::Accepted { turn, attempt } => {
                 self.acknowledge(sid, Some(&turn), &attempt, SteerAck::Incorporated);
             }
-            AdapterEvent::Steered { attempt, ack } => self.acknowledge(sid, None, &attempt, ack),
+            AdapterEvent::Steered {
+                attempt,
+                ack,
+                unread,
+            } => {
+                let unread = unread && self.unread_after(&attempt, ack);
+                self.acknowledge(sid, None, &attempt, ack);
+                if unread {
+                    self.taken_unread(sid, &attempt);
+                }
+            }
+            AdapterEvent::SteerRead { attempt } => self.steer_read(sid, &attempt),
             AdapterEvent::Progress { turn, text } => self.draft(sid, &turn, text),
             AdapterEvent::Message { turn, number, text } => {
                 self.message(sid, &turn, number, text);
@@ -460,9 +471,13 @@ impl Core {
             o.receipts.incorporation = Some(self.now);
         }
         self.put_original(o.clone());
-        if !turn.originals.contains(&oid) {
+        if !turn.originals.contains(&oid) || turn.read.contains(&oid) {
             let mut t = turn.clone();
-            t.originals.push(oid.clone());
+            if !t.originals.contains(&oid) {
+                t.originals.push(oid.clone());
+            }
+            // Read before this answer: it is one of the turn's like any other.
+            t.read.retain(|o| o != &oid);
             self.put_turn(t);
         }
         if !late {

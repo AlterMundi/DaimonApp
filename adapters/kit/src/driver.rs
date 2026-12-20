@@ -894,6 +894,7 @@ fn decline(attempt: AttemptId) {
     Kit::emit(&AdapterEvent::Steered {
         attempt,
         ack: SteerAck::Declined,
+        unread: false,
     });
 }
 
@@ -1963,9 +1964,10 @@ impl<B: Backend> Driver<B> {
             return;
         };
         let steer = a.steers.remove(i);
-        if answer != SteerAnswer::Declined && render::from_person(&steer) {
-            a.words.steered(render::steer(&steer), at_read);
-        }
+        let unread = answer != SteerAnswer::Declined
+            && render::from_person(&steer)
+            && a.words
+                .steered(render::steer(&steer), attempt.clone(), at_read);
         if answer == SteerAnswer::Queued {
             a.ended = false; // it runs next: another end follows
         }
@@ -1981,6 +1983,7 @@ impl<B: Backend> Driver<B> {
         Kit::emit(&AdapterEvent::Steered {
             attempt: attempt.clone(),
             ack,
+            unread,
         });
         if let Some(token) = stop {
             self.stop_hook(token);

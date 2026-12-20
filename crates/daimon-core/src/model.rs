@@ -537,6 +537,14 @@ pub struct Turn {
     /// outcome.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub refused: Vec<Option<String>>,
+    /// Steers it took whose model has not read them yet (1.11, #1795): its
+    /// words and notices do not answer them yet.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unread: Vec<OriginalId>,
+    /// Steers its model read before the harness acknowledged them: its words
+    /// and notices answer them from that read.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub read: Vec<OriginalId>,
 }
 
 impl Turn {

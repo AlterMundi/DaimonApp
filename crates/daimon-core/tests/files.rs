@@ -322,7 +322,14 @@ fn a_turn_takes_the_files_that_fit() {
             p.s.take_request(&sid, |r| matches!(r, Request::Steer { .. }))
         {
             let (attempt, ack) = (input.attempt, SteerAck::Declined);
-            p.s.event(&sid, AdapterEvent::Steered { attempt, ack });
+            p.s.event(
+                &sid,
+                AdapterEvent::Steered {
+                    attempt,
+                    ack,
+                    unread: false,
+                },
+            );
         }
         p.s.complete(&sid, &turn, "ok");
         let (next, inputs) = p.s.start(&sid);

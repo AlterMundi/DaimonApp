@@ -28,7 +28,7 @@ pub struct ContractVersion {
 /// The contract version this core implements.
 pub const CONTRACT_VERSION: ContractVersion = ContractVersion {
     major: 1,
-    minor: 10,
+    minor: 11,
 };
 
 impl ContractVersion {
@@ -573,6 +573,19 @@ pub enum AdapterEvent {
         attempt: AttemptId,
         /// Answer.
         ack: SteerAck,
+        /// The harness took it, and its model has not read it yet (1.11,
+        /// optional, #1795): until [`AdapterEvent::SteerRead`] says it did,
+        /// no words or notice of the turn answer its original. Absent: read
+        /// when it is incorporated.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        unread: bool,
+    },
+    /// The model read this steer (1.11, optional, #1795), before or after
+    /// its answer: from now the words and notices of its turn answer its
+    /// original, and nothing the turn said before.
+    SteerRead {
+        /// Attempt.
+        attempt: AttemptId,
     },
     /// The goal was mirrored.
     GoalSynced {
