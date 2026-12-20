@@ -28,8 +28,9 @@ K8  Codex's answer to an earlier turn/start, late, does not touch the next turn.
 K9  One owner's list of MCP servers (#1630) reaches Codex: a listed server is
     started by the harness with its secret and only its allowed tools, which
     run without an approval; one that fails custody, lacks its secret or its
-    program, or is for another harness is not there, the reason is reported by
-    name, the turn runs, and the secret is in no file, output or command line.
+    program, or is for another harness is not there (so is a DMK binding of
+    another harness's body), the reason is reported by name, the turn runs,
+    and the secret is in no file, output or command line.
     A server gets none of the harness's environment, one that repeats its secret
     in its errors and diagnostics does not expose it, and a reference to a pipe
     nobody writes to holds no turn. Every profile but Codex's, Antigravity's
@@ -711,7 +712,16 @@ def k9():
     root = pathlib.Path(tempfile.mkdtemp(prefix='kit-k9-'))
     state, ws = root / 'state', root / 'ws'
     ws.mkdir()
-    servers = [*listed(root), {'name': 'elsewhere', 'command': sys.executable, 'args': [MCP_SERVER], 'harnesses': ['claude']}]
+    claude_body = {'schema': 'hmk.deep-recall.binding/v1', 'being_ref': 'b', 'body_ref': 'claude:host:being',
+                   'pools': [{'name': 'main', 'database': '/nonexistent/library.db'}]}
+    (root / 'claude-dmk.json').write_text(json.dumps(claude_body))
+    (root / 'claude-dmk.json').chmod(0o600)
+    # A DMK entry copied from a Claude topic: Codex would read as Claude's body.
+    copied = {'name': 'copied', 'command': sys.executable, 'args': [MCP_SERVER],
+              'custody': {'kind': 'dmk_recall', 'binding': str(root / 'claude-dmk.json'), 'being_ref': 'b',
+                          'body_ref': 'claude:host:being'}}
+    servers = [*listed(root), {'name': 'elsewhere', 'command': sys.executable, 'args': [MCP_SERVER], 'harnesses': ['claude']},
+               copied]
     with open(root / 'stderr', 'w') as err:
         w = Worker('codex', str(state), 'codex', ['--env', 'HARNESS_ONLY=1', '--env', 'HOME=/nonexistent',
                                                   '--mcp-servers', owner_list(root, servers)], err)
@@ -739,7 +749,8 @@ def k9():
         assert report['harness'] == 'codex', report
         got = {s['name']: (s['state'], s.get('reason', '')) for s in report['servers']}
         assert got['good'][0] == got['plain'][0] == 'configured' and got['elsewhere'][0] == 'not_selected', got
-        for name, reason in (('exposed', 'custody'), ('secretless', 'env'), ('stuck', 'env'), ('gone', 'command')):
+        for name, reason in (('exposed', 'custody'), ('secretless', 'env'), ('stuck', 'env'), ('gone', 'command'),
+                             ('copied', 'body of another harness')):
             assert got[name][0] == 'left_out' and reason in got[name][1], f'{name}: {got[name]}'
         assert str(root) not in json.dumps(report), f'a reason repeats a path: {got}'
         kept = [p for p in [*state.rglob('*'), root / 'stderr'] if p.is_file() and TOKEN in p.read_text(errors='replace')]
