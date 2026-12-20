@@ -141,7 +141,10 @@ class LocalHarness(Harness):
     def call_hook(self, kind, args_key, args):
         """Asks the client and waits for its answer (a halt meanwhile is kept)."""
         rid = f'hook_request_{uuid.uuid4().hex[:16]}'
-        self.emit(callHookRequest={'requestId': rid, 'name': kind, 'type': f'LIFECYCLE_HOOK_{kind.upper()}',
+        # localharness's own names (LifecycleHookType): PreTool is LIFECYCLE_HOOK_PRE_TOOL.
+        kind_type = 'LIFECYCLE_HOOK_' + ''.join('_' + c if c.isupper() and i else c
+                                                for i, c in enumerate(kind)).upper()
+        self.emit(callHookRequest={'requestId': rid, 'name': kind, 'type': kind_type,
                                    args_key: args})
         while True:
             ev = self.events.get()

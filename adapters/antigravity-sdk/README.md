@@ -107,8 +107,8 @@ daimon-agy-sdk-adapter --harness antigravity --profile sdk --state-dir STATE \
 | Capability | How |
 |---|---|
 | `resume` | `sessionContinuationMode` RESUME of the same cascade id in the same storage. A new session uses CREATE_ONLY with an id the adapter picks |
-| `steer` | a mid-turn message is plain `userInput` with no framing. localharness takes it after the running step, in the same trajectory (acknowledged `incorporated`). After the run is idle it is `queued` |
-| `interrupt: native` | `haltRequest` |
+| `steer` | a mid-turn message is plain `userInput` with no framing. localharness takes it after the running step, in the same trajectory (acknowledged `incorporated`). After the run is idle it is `queued`. Its user step carries only its text, so a steer is answered by the step with its text: an unanswered steer with the same text is declined, and steers written before the one taken and still unanswered were passed over (`declined`). Step indices are each localharness process's own |
+| `interrupt: native` | `haltRequest`. From then on until the run is idle every tool is refused: the PRE_TOOL hook is denied (also an answer the kit gives for a hook asked before), and a tool confirmation is `accepted: false` |
 | `native_goal {set, clear}` | the blocking STOP hook. The core's continuation is `CONTINUE` with the objective as reason |
 | `controller_tools`, receipts, image attachments | the kit, `media` parts |
 

@@ -42,6 +42,9 @@ const ACTIONS: [&str; 17] = [
 /// What localharness writes in the step of a tool call its hook denied.
 const HELD: &str = "denied by pre-tool hook";
 
+/// Why a tool is refused once the turn is being stopped.
+const STOPPED: &str = "The person stopped this turn.";
+
 /// A new native session id, as localharness names its own (32 hexadecimal digits).
 pub fn new_id() -> String {
     let mut b = [0u8; 16];
@@ -104,9 +107,10 @@ pub struct Session {
     /// The committed prompt, and whether localharness took it.
     prompt: Option<String>,
     echoed: bool,
-    /// Steers written and not yet taken, in order: localharness takes them
-    /// in that order, each as a user step.
-    steers: VecDeque<AttemptId>,
+    /// Steers written and not yet taken, in order, with their texts:
+    /// localharness takes them in that order, each as a user step with the
+    /// steer's text. No two have the same text, so a step names its steer.
+    steers: VecDeque<(AttemptId, String)>,
     /// The turn's native run went idle once: what is taken after that runs
     /// on its own (a queued prompt).
     idle_seen: bool,
@@ -117,6 +121,9 @@ pub struct Session {
     interrupting: bool,
     error: Option<String>,
     upstream: Option<Value>,
+    /// The process whose steps the keys below name: a new one (a revival,
+    /// a move) numbers its trajectory again, so its keys are its own.
+    incarnation: Option<u64>,
     users: HashSet<String>,
     tools: HashSet<String>,
     started_tools: HashSet<String>,
@@ -373,12 +380,17 @@ impl Session {
         if self.interrupting {
             return Err("the turn is being stopped".into());
         }
+        // localharness's step of a user input carries its text and nothing
+        // else: two unanswered steers with one text could not be told apart.
+        if self.steers.iter().any(|(_, t)| t == text) {
+            return Err("an equal steer is still unanswered".into());
+        }
         // A real user input: no framing, the model reads it as it reads a prompt.
         let input = self.input(text);
         if !self.send(&input) {
             return Err("localharness does not read".into());
         }
-        self.steers.push_back(attempt.clone());
+        self.steers.push_back((attempt.clone(), text.to_string()));
         Ok(())
     }
 
@@ -405,7 +417,9 @@ impl Session {
     }
 
     pub fn answer_tool(&mut self, token: &str, refuse: Option<&str>) {
-        self.held |= refuse.is_some();
+        // After a Stop nothing is authorized, whatever was decided before it.
+        let refuse = refuse.or_else(|| self.interrupting.then_some(STOPPED));
+        self.held |= refuse.is_some() && !self.interrupting;
         let result = match refuse {
             Some(r) => json!({ "decision": "DENY", "reason": r }),
             None => json!({ "decision": "ALLOW" }),
@@ -501,7 +515,49 @@ impl Session {
         Vec::new()
     }
 
+    /// The steps seen are those of the process that runs now: a new one
+    /// numbers its steps from wherever it starts, and its steps are new.
+    fn incarnation(&mut self) {
+        let now = self.proc.as_ref().map(|p| p.generation);
+        if self.incarnation != now {
+            self.incarnation = now;
+            self.users.clear();
+            self.started_tools.clear();
+            self.tools.clear();
+            self.texts.clear();
+            self.parted.clear();
+            self.step = None;
+        }
+    }
+
+    /// A user step with this text: the steer it names is taken. Those
+    /// written before it and still unanswered were passed over
+    /// (localharness takes user inputs in order): they never ran.
+    fn steer_taken(&mut self, text: &str) -> Vec<Native> {
+        let Some(at) = self.steers.iter().position(|(_, t)| t == text) else {
+            return Vec::new(); // no steer of ours: nothing is answered by it
+        };
+        let mut out: Vec<Native> = self
+            .steers
+            .drain(..at)
+            .map(|(attempt, _)| Native::SteerAck {
+                attempt,
+                answer: SteerAnswer::Declined,
+            })
+            .collect();
+        if let Some((attempt, _)) = self.steers.pop_front() {
+            let answer = if self.idle_seen {
+                SteerAnswer::Queued
+            } else {
+                SteerAnswer::Joined
+            };
+            out.push(Native::SteerAck { attempt, answer });
+        }
+        out
+    }
+
     fn step_update(&mut self, s: &Value) -> Vec<Native> {
+        self.incarnation();
         let str_of = |k: &str| s[k].as_str().unwrap_or_default().to_string();
         let (trajectory, state, source) =
             (str_of("trajectoryId"), str_of("state"), str_of("source"));
@@ -514,8 +570,10 @@ impl Session {
             self.users.insert(format!("wait-{key}"));
             let (t, i) = (s["trajectoryId"].clone(), s["stepIndex"].clone());
             if s.get("toolConfirmationRequest").is_some() {
-                // The PRE_TOOL hook is the gate; confirmations follow it.
-                let c = json!({ "trajectoryId": t, "stepIndex": i, "accepted": true });
+                // The PRE_TOOL hook is the gate; confirmations follow it,
+                // within a turn that is not being stopped.
+                let accepted = self.prompt.is_some() && !self.interrupting;
+                let c = json!({ "trajectoryId": t, "stepIndex": i, "accepted": accepted });
                 self.send(&json!({ "toolConfirmation": c }));
             }
             if s.get("questionsRequest").is_some() {
@@ -529,13 +587,8 @@ impl Session {
                     self.echoed = true;
                     self.started = true;
                     out.push(Native::Echoed);
-                } else if let Some(attempt) = self.steers.pop_front() {
-                    let answer = if self.idle_seen {
-                        SteerAnswer::Queued
-                    } else {
-                        SteerAnswer::Joined
-                    };
-                    out.push(Native::SteerAck { attempt, answer });
+                } else {
+                    out.extend(self.steer_taken(&str_of("text")));
                 }
             }
             "SOURCE_SYSTEM" if state == "STATE_ERROR" => {
@@ -600,6 +653,12 @@ impl Session {
                 if !self.main(trajectory, "") {
                     // A subagent speaks to nobody: its tools are not held.
                     self.hook_reply(&id, &json!({ "preToolResult": { "decision": "ALLOW" } }));
+                    return Vec::new();
+                }
+                if self.interrupting {
+                    // The turn is being stopped: no tool of it runs.
+                    let deny = json!({ "decision": "DENY", "reason": STOPPED });
+                    self.hook_reply(&id, &json!({ "preToolResult": deny }));
                     return Vec::new();
                 }
                 let mut out = self.flush();
