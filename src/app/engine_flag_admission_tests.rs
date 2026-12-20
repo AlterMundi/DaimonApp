@@ -1705,3 +1705,42 @@ async fn a_control_with_a_selection_that_names_nothing_changes_nothing() {
     assert_eq!(journal[0].payload["op"], "stop");
     assert!(driver.journal(&key(B)).unwrap().is_empty());
 }
+
+/// SabioAstra r7 #1797-1: with Bee selected in the app, `#Bee /stop` stops
+/// Bee; then, the selection kept, `#BeeTypo /resume` is refused: a typed
+/// selection that names nothing is never replaced by the kept one, and Bee
+/// stays stopped.
+#[tokio::test]
+async fn a_typo_selector_with_a_kept_selection_changes_nothing() {
+    let (app, _db, _dir, driver) = general_with_bee(Engine::New);
+    let destinations = app
+        .shared
+        .store
+        .conversation_workspace_destinations(100, A)
+        .unwrap();
+    let bee = destinations["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["audio_key"] == "100:8")
+        .unwrap_or_else(|| panic!("{destinations}"))["destination"]
+        .clone();
+    let answer =
+        conversation_inputs::command_input(&app, 100, &web_submit("#Bee /stop", bee.clone()))
+            .await
+            .unwrap();
+    assert_eq!(answer["phase"], "journaled", "{answer}");
+    let refused =
+        conversation_inputs::command_input(&app, 100, &web_submit("#BeeTypo /resume", bee))
+            .await
+            .unwrap_err()
+            .to_string();
+    assert!(
+        refused.contains("#BeeTypo") && refused.contains("nothing was stopped or resumed"),
+        "{refused}"
+    );
+    let journal = driver.journal(&key(B)).unwrap();
+    let ops: Vec<_> = journal.iter().map(|i| i.payload["op"].clone()).collect();
+    assert_eq!(ops, vec![json!("stop")], "{journal:?}");
+    assert!(driver.journal(&key(A)).unwrap().is_empty());
+}

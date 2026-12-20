@@ -1083,30 +1083,45 @@ async fn command_input_inner(app: &App, human: i64, args: &str) -> Result<Value>
         selector.map_or(request.text.as_str(), |(_, body)| body),
         plain,
     );
-    let selected = match (&control, &request.reply, selector) {
-        (None, _, _) => None,
-        (Some(_), Some(reply), _) if selects => {
+    // Every target indication is resolved, together, before any control is
+    // emitted (SabioAstra r6 and r7 #1797-1): a typed `#Name` must name
+    // exactly one conversation, and must agree with the conversation a kept
+    // reply selects. An invalid or contradictory selection changes no
+    // conversation, and the person is told.
+    let typed = match (&control, selector) {
+        (Some(_), Some((name, _))) => {
+            let found = cfg.resolve(name);
+            anyhow::ensure!(
+                found.len() == 1,
+                "#{name} names no single conversation: nothing was stopped or resumed. Select the conversation again"
+            );
+            Some(found[0])
+        }
+        _ => None,
+    };
+    let replied = match (&control, &request.reply) {
+        (Some(_), Some(reply)) if selects => {
             app.shared
                 .store
                 .conversation_reply_target(human, cfg.entry(), reply)?
         }
-        (Some(_), _, Some((name, _))) => {
-            let found = cfg.resolve(name);
-            (found.len() == 1).then(|| found[0])
-        }
         _ => None,
     };
-    // A control with a selection acts only on what the selection names,
-    // unambiguously (SabioAstra r6 #1797-1): a selection that names nothing,
-    // or more than one, changes no conversation and the person is told.
-    let tried = selects || selector.is_some();
+    let selected = match (typed, replied) {
+        (Some(t), Some(r)) => {
+            anyhow::ensure!(
+                t == r,
+                "#{} and the selected conversation disagree: nothing was stopped or resumed. Select one conversation",
+                selector.map_or("", |(name, _)| name)
+            );
+            Some(t)
+        }
+        (Some(t), None) => Some(t),
+        (None, r) => r,
+    };
     anyhow::ensure!(
-        control.is_none() || !tried || selected.is_some(),
-        "{} names no single conversation: nothing was stopped or resumed. Select the conversation again",
-        selector.map_or_else(
-            || "This selection".to_owned(),
-            |(name, _)| format!("#{name}")
-        )
+        control.is_none() || !selects || selected.is_some(),
+        "This selection names no single conversation: nothing was stopped or resumed. Select the conversation again"
     );
     let target = selected.unwrap_or(cfg.entry());
     let route = if control == Some("resume") {
