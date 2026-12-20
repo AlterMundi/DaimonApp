@@ -955,8 +955,8 @@ mod tests {
     }
 
     #[test]
-    fn a_file_wakes_once_it_is_there_after_the_wait_began() {
-        let dir = tempfile::tempdir().unwrap();
+    fn a_file_wakes_once_it_is_there_after_the_wait_began() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
         let path = dir.path().join("done").display().to_string();
         let since = Timestamp::now();
         let go = AtomicBool::new(false);
@@ -965,8 +965,8 @@ mod tests {
             since,
         };
         assert_eq!(look(&watch, &go), Ok(None));
-        std::fs::write(&path, "x").unwrap();
-        assert!(look(&watch, &go).unwrap().is_some());
+        std::fs::write(&path, "x")?;
+        assert!(matches!(look(&watch, &go), Ok(Some(_))));
         // One that was there long before the wait did not change.
         let later = Watch::File {
             path,
@@ -978,6 +978,7 @@ mod tests {
             look(&watch, &AtomicBool::new(true)),
             Err("cancelled".into())
         );
+        Ok(())
     }
 
     #[test]
