@@ -304,8 +304,15 @@ def open_req(ws, native=None, conversation='c'):
             'native_session': native, 'seed': None, 'config': {'routes': [], 'placeholders': []}, 'recovering': []}
 
 
+SHORT_FIRST = ('Before you start a long process or tool, first write a short message the person can read while you work: '
+               'what you understood and what you will do.')
+
+
 def own(standing):
-    """The owner's part of what a harness is told it is; the rest is the kit's."""
+    """The owner's part of what a harness is told it is; the rest is the kit's
+    (and the rule a profile adds after it, as ACP's short message first)."""
+    if standing.endswith(SHORT_FIRST):
+        standing = standing[:-len(SHORT_FIRST)].rstrip('\n')
     words, rule = standing.rsplit('\n\n', 1)
     assert rule.endswith('<daimon-file>PATH</daimon-file>'), standing
     return words
