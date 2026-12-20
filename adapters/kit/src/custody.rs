@@ -194,6 +194,20 @@ impl Custody {
         )
     }
 
+    /// A memory binding whose body is a harness's (`codex:itaca:compaii`) is
+    /// given to that harness only: DMK names that body as the reader, so a
+    /// list copied from another harness's topic would read as the other body.
+    pub(crate) fn serves(&self, harness: &str) -> Result<(), String> {
+        let Self::DmkRecall { body_ref, .. } = self else {
+            return Ok(());
+        };
+        let named = body_ref.split(':').next().unwrap_or_default();
+        require(
+            named == harness || !crate::servers::HARNESSES.contains(&named),
+            "custody: body_ref names the body of another harness",
+        )
+    }
+
     /// Checks custody and returns the server's whole command line, built here
     /// from what was checked; none when the conversation has no such server.
     pub(crate) fn command_line(

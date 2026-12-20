@@ -28,7 +28,7 @@ pub struct ContractVersion {
 /// The contract version this core implements.
 pub const CONTRACT_VERSION: ContractVersion = ContractVersion {
     major: 1,
-    minor: 10,
+    minor: 13,
 };
 
 impl ContractVersion {
@@ -94,6 +94,14 @@ pub struct Capabilities {
     /// was not written for (J4).
     #[serde(default)]
     pub part_audiences: bool,
+    /// The adapter can stop a turn at rest (1.11): once nothing that the turn
+    /// started still runs, so that no command, tool or work in the background
+    /// is cut ([`Request::InterruptAtRest`]). Without `steer`, the core
+    /// emulates a steer with it: a person's message that comes while a turn
+    /// runs ends that turn at rest, and runs at once in the next one, led by
+    /// [`DURING_TURN`].
+    #[serde(default)]
+    pub interrupt_at_rest: bool,
 }
 
 /// Returned by the adapter when it starts, versioned.
@@ -165,6 +173,10 @@ pub struct GoalView {
     pub revision: u64,
     /// Status; `None` when there is no goal.
     pub status: Option<GoalStatus>,
+    /// The goal is active and waits: `goal waiting: <reason>, wakes on
+    /// <condition>` ([`crate::model::GoalWait::describe`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiting: Option<String>,
 }
 
 /// The prompt of a goal continuation: what the harness reads when the core
@@ -172,6 +184,17 @@ pub struct GoalView {
 /// (after a restart) in a turn of its own.
 pub fn continuation_prompt(objective: &str) -> String {
     format!("Continue working on the goal: {objective}")
+}
+
+/// What leads a person's message that came while a turn ran, where the
+/// harness cannot take it into that turn: the core ended the turn at rest
+/// ([`Request::InterruptAtRest`]), with nothing it started cut, and runs the
+/// message in the next turn at once (1.11).
+pub const DURING_TURN: &str = "Este mensaje llegó durante un turno activo; el trabajo en curso no se interrumpió. Evaluálo y seguí según tus instrucciones previas y lo que te dice el mensaje.";
+
+/// A person's message as the harness reads it after [`DURING_TURN`].
+pub fn during_turn(text: &str) -> String {
+    format!("{DURING_TURN}\n\n{text}")
 }
 
 /// Why a continuation was refused.
@@ -193,6 +216,10 @@ pub enum ContinuationRefusal {
     /// The loop brake paused the conversation until a human message or a new
     /// external result (1.2, #1636).
     Braked,
+    /// The goal waits for a wake (background work of the harness, a timer or
+    /// a watch of the core, any inbound item): ending the native turn is
+    /// right, and something deterministic reopens it.
+    Waiting,
 }
 
 /// The core's answer to a continuation request.
@@ -203,6 +230,11 @@ pub enum ContinuationDecision {
     Continue {
         /// The continuation turn.
         turn: TurnId,
+        /// What the harness lost when it compacted its context, from the
+        /// core's record: given first in the continuation's prompt (1.13,
+        /// #1802). Absent: nothing to give.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        continuity: Option<String>,
     },
     /// Do not continue.
     Refuse {
@@ -224,6 +256,21 @@ pub enum ControllerOp {
     GoalClear,
     /// Read the goal.
     GoalGet,
+    /// Park the active goal as waiting until a deterministic wake: no
+    /// continuation becomes a turn meanwhile (core `goal_wait`, #1790).
+    GoalWait {
+        /// Why, as shown to the human.
+        reason: String,
+        /// What wakes it, besides any inbound item.
+        #[serde(default)]
+        on: WaitCondition,
+        /// Wake anyway after this long (milliseconds).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        deadline_ms: Option<u64>,
+        /// How often a polled condition is checked (milliseconds).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        every_ms: Option<u64>,
+    },
     /// Consult another conversation on behalf of the turn's original.
     Consult {
         /// The consulted conversation.
@@ -241,6 +288,34 @@ pub enum ControllerOp {
     CreateTopic {
         /// The topic's name.
         name: String,
+    },
+}
+
+/// What wakes a goal parked by `goal_wait`, relative to the call; the core
+/// stores it as a [`crate::model::WakeOn`].
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum WaitCondition {
+    /// Only an inbound item or the deadline.
+    #[default]
+    Message,
+    /// After this long.
+    Time {
+        /// Milliseconds.
+        after_ms: u64,
+    },
+    /// A systemd unit that is no longer active.
+    Unit {
+        /// Unit name.
+        unit: String,
+        /// The user's manager.
+        #[serde(default)]
+        user: bool,
+    },
+    /// A file that appears or changes (absolute path).
+    File {
+        /// Path.
+        path: String,
     },
 }
 
@@ -295,6 +370,12 @@ pub enum ControllerRefusal {
     /// The call's arguments are not acceptable (for example a topic name
     /// that is empty, too long or has control characters).
     InvalidArguments,
+    /// The call needs an active goal and there is none.
+    NoGoal,
+    /// The call comes from a continuation of a goal revision that is no
+    /// longer current: the goal was replaced or cleared while the turn ran.
+    /// Nothing was changed (review of #1798, round 4).
+    GoalChanged,
 }
 
 /// How the harness answered a steer.
@@ -399,6 +480,12 @@ pub enum Request {
         turn: TurnId,
         /// Originals.
         inputs: Vec<TurnInput>,
+        /// What the harness lost when it compacted its context, from the
+        /// core's record: the last exchanges with the human, their open
+        /// requests and the decisions they stated. Given before the inputs
+        /// (1.13, #1802). Absent: nothing to give.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        continuity: Option<String>,
     },
     /// Second phase of submit: exposure is recorded; send to the model.
     Commit {
@@ -414,6 +501,17 @@ pub enum Request {
     },
     /// Stop that turn at the next safe boundary.
     Interrupt {
+        /// Turn.
+        turn: TurnId,
+    },
+    /// Contract 1.11, where `interrupt_at_rest` is declared: stop that turn
+    /// once the harness took its prompt (accepted) and nothing it started
+    /// still runs (no tool, command, subagent or work in the background that
+    /// a stop would cut, including what the harness was allowed to run and
+    /// has not reported yet, and daemons of its own turns), and not before. Where that
+    /// moment does not come, the turn ends by itself. A later
+    /// [`Request::Interrupt`] stops it at once.
+    InterruptAtRest {
         /// Turn.
         turn: TurnId,
     },
@@ -573,6 +671,19 @@ pub enum AdapterEvent {
         attempt: AttemptId,
         /// Answer.
         ack: SteerAck,
+        /// The harness took it, and its model has not read it yet (1.12,
+        /// optional, #1795): until [`AdapterEvent::SteerRead`] says it did,
+        /// no words or notice of the turn answer its original. Absent: read
+        /// when it is incorporated.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        unread: bool,
+    },
+    /// The model read this steer (1.12, optional, #1795), before or after
+    /// its answer: from now the words and notices of its turn answer its
+    /// original, and nothing the turn said before.
+    SteerRead {
+        /// Attempt.
+        attempt: AttemptId,
     },
     /// The goal was mirrored.
     GoalSynced {
@@ -613,6 +724,23 @@ pub enum AdapterEvent {
         request: RequestId,
         /// Goal revision the harness holds.
         goal_revision: u64,
+    },
+    /// The harness's own background work now (its background tasks),
+    /// sent whenever it changes; empty when none is left. A continuation
+    /// requested while some is pending parks the goal as waiting, and its end
+    /// wakes it: the harness's notification reopens the native turn.
+    Background {
+        /// The pending tasks, as the harness describes them.
+        tasks: Vec<String>,
+    },
+    /// The harness compacted the native session's context by itself: earlier
+    /// messages are now its own summary (1.13, #1802). The core gives the
+    /// next prompt of the session a continuity block from its record.
+    /// Optional: an adapter that cannot tell never sends it.
+    Compacted {
+        /// The turn that ran when it happened, if any.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        turn: Option<TurnId>,
     },
     /// Input someone wrote directly into the native session. With an id it may
     /// be sent again after a reopen, for a core that may have missed it (1.9).

@@ -138,6 +138,12 @@ fn ambient(read: &Value) -> serde_json::Map<String, Value> {
     off
 }
 
+/// The text of a user item, as it was given (its pictures left out).
+fn user_text(item: &Value) -> String {
+    let content = item["content"].as_array().into_iter().flatten();
+    content.filter_map(|c| c["text"].as_str()).collect()
+}
+
 impl Codex {
     /// A message as Codex takes it, with its pictures.
     fn input(&self, text: &str) -> Value {
@@ -302,8 +308,21 @@ impl Codex {
                     }
                 }
             }
+            // Plugins and apps (the account's ChatGPT connectors) bring MCP
+            // servers of their own beside the owner's selection, which is ours.
+            // Codex's skills still load without them: the user's
+            // `~/.agents/skills` and `$CODEX_HOME/skills`, and its own.
             config["features"] = json!({ "plugins": false, "apps": false });
         }
+        // Codex's memories (generated from threads and read back into new
+        // ones) compete with DMK, our memory, which Codex reads through the
+        // DMK MCP server. Off whatever Codex's own configuration says.
+        // Everything else Codex has stays as its configuration sets it
+        // (Nicolás, 2026-12-20): subagents, web search, skills, image
+        // generation, apply_patch, the plan tool, its sandbox.
+        config["features"]["memories"] = json!(false);
+        config["features"]["external_agent_memory_import"] = json!(false);
+        config["memories"] = json!({ "generate_memories": false, "use_memories": false });
         servers.extend(offer.servers.iter().cloned().map(|s| {
             let mut config = match s.transport {
                 Transport::Stdio { command, args } => json!({ "command": command, "args": args }),
@@ -331,9 +350,14 @@ impl Codex {
             "cwd": cwd,
             "modelProvider": "openai",
             "approvalPolicy": kit.args.option("approval-policy").unwrap_or("never"),
-            "sandbox": kit.args.option("sandbox").unwrap_or("workspace-write"),
             "config": config,
         });
+        // The sandbox is the owner's (`--option sandbox=read-only`,
+        // `workspace-write` or `danger-full-access`); without the option it is
+        // the one Codex's own configuration gives (`sandbox_mode`).
+        if let Some(sandbox) = kit.args.option("sandbox") {
+            p["sandbox"] = json!(sandbox);
+        }
         if !self.trust.is_null() {
             p["config"]["hooks.state"] = self.trust.clone();
         }
@@ -390,6 +414,11 @@ impl Codex {
 impl Backend for Codex {
     fn harness(&self) -> &'static str {
         "codex"
+    }
+
+    /// A steer's user item is the moment the model reads it.
+    fn reports_steer_reads(&self) -> bool {
+        true
     }
 
     fn takes_mcp_servers(&self, _profile: &str) -> bool {
@@ -648,9 +677,12 @@ impl Backend for Codex {
                 match item["type"].as_str().unwrap_or_default() {
                     // The first of a turn is its prompt; a steer's says nothing
                     // that the answer to it did not.
+                    // A steer's is the moment the model reads it.
                     "userMessage" => {
                         let ours = self.turn.is_some() && p["turnId"] == json!(self.turn);
-                        out.extend(ours.then_some(Native::Echoed));
+                        if ours {
+                            out.extend([Native::Echoed, Native::SteerRead(user_text(item))]);
+                        }
                     }
                     "agentMessage" => {
                         self.draft.clear();
@@ -662,6 +694,9 @@ impl Backend for Codex {
                         }
                     }
                     "reasoning" | "plan" => out.push(Native::Busy),
+                    // Codex compacted the thread: it kept its summary and the
+                    // latest user messages, none of its own answers (#1802).
+                    "contextCompaction" => out.push(Native::Compacted),
                     _ => {
                         let id = item["id"].as_str().unwrap_or_default();
                         out.push(Native::ToolEnd(id.to_string()));
@@ -677,7 +712,9 @@ impl Backend for Codex {
                 let item = &p["item"];
                 let tool = !matches!(
                     item["type"].as_str(),
-                    Some("userMessage" | "agentMessage" | "reasoning" | "plan") | None
+                    Some(
+                        "userMessage" | "agentMessage" | "reasoning" | "plan" | "contextCompaction"
+                    ) | None
                 );
                 let id = item["id"].as_str().unwrap_or_default();
                 out.extend(tool.then(|| Native::ToolStart(id.to_string())));
@@ -686,6 +723,9 @@ impl Backend for Codex {
                 }
             }
             "thread/tokenUsage/updated" => self.steps += 1,
+            // The older notice of a compaction (a second notice of the same
+            // one only marks the session again).
+            "thread/compacted" => out.push(Native::Compacted),
             m if m.starts_with("item/") => out.push(Native::Busy),
             "error" if p["willRetry"] != true => self.error = Some(p["error"].clone()),
             "turn/completed" => {
@@ -840,4 +880,26 @@ impl Backend for Codex {
 
 fn main() {
     std::process::exit(daimon_adapter_kit::main_with(Codex::default()));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A steer's user item is matched by the text that was sent, whatever
+    /// pictures went with it.
+    #[test]
+    fn a_user_item_reads_as_the_text_sent() {
+        let mut c = Codex::default();
+        c.pictures.insert(
+            "In red".into(),
+            vec![Picture {
+                path: PathBuf::from("/tmp/a.png"),
+                media_type: "image/png".into(),
+            }],
+        );
+        let item = json!({ "type": "userMessage", "id": "u1", "content": c.input("In red") });
+        assert_eq!(user_text(&item), "In red");
+        assert_eq!(user_text(&json!({ "type": "userMessage" })), "");
+    }
 }

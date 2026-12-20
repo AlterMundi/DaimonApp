@@ -1,0 +1,337 @@
+//! #1802: a harness compacts its own context and its summary loses the live
+//! conversation with the human. The core holds the record: the next prompt
+//! of the session, a turn or a goal continuation, begins with the last
+//! exchanges with the human, their requests with no delivered answer and the
+//! decisions they stated, bounded, once.
+
+mod common;
+
+use common::{Sim, human};
+use daimon_core::contract::{AdapterEvent, ContinuationDecision, Request, TurnInput};
+use daimon_core::engine::continuity::{EXCHANGES, HEAD, MAX_BYTES};
+use daimon_core::ids::{RequestId, SessionId, TurnId};
+use daimon_core::model::{DeliveryKind, Phase, RefusalReason, Surface, TurnResult};
+
+/// The transport publishes every pending answer.
+fn publish(s: &mut Sim) {
+    for d in s.core.pending_deliveries(Surface::Telegram) {
+        if d.kind == DeliveryKind::Answer {
+            let t = s.t();
+            s.core.delivery_sending(t, &d.id).unwrap();
+            s.core.delivery_published(t, &d.id, None).unwrap();
+        }
+    }
+}
+
+/// The next prepare of a session, with its continuity block.
+fn prepare(s: &mut Sim, sid: &SessionId) -> (TurnId, Vec<TurnInput>, Option<String>) {
+    match s.take_request(sid, |r| matches!(r, Request::Prepare { .. })) {
+        Some(Request::Prepare {
+            turn,
+            inputs,
+            continuity,
+        }) => (turn, inputs, continuity),
+        other => panic!("no prepare: {other:?}"),
+    }
+}
+
+/// Runs a prepared turn to its answer, published.
+fn answer(s: &mut Sim, sid: &SessionId, turn: &TurnId, inputs: &[TurnInput], text: &str) {
+    s.event(sid, AdapterEvent::Prepared { turn: turn.clone() });
+    s.take_request(sid, |r| matches!(r, Request::Commit { .. }))
+        .expect("commit");
+    for i in inputs {
+        s.event(
+            sid,
+            AdapterEvent::Accepted {
+                turn: turn.clone(),
+                attempt: i.attempt.clone(),
+            },
+        );
+    }
+    s.complete(sid, turn, text);
+    publish(s);
+}
+
+/// The human says something and gets this answer; the prompt's block.
+fn exchange(s: &mut Sim, sid: &SessionId, words: &str, answered: &str) -> Option<String> {
+    s.say("t", words);
+    let (turn, inputs, block) = prepare(s, sid);
+    answer(s, sid, &turn, &inputs, answered);
+    block
+}
+
+fn compacted(s: &mut Sim, sid: &SessionId, turn: Option<TurnId>) {
+    s.event(sid, AdapterEvent::Compacted { turn });
+}
+
+fn continuation(s: &mut Sim, sid: &SessionId) -> (TurnId, Option<String>) {
+    let goal_revision = s.obs().goals[0].revision;
+    s.event(
+        sid,
+        AdapterEvent::ContinuationRequest {
+            request: RequestId::new("r"),
+            goal_revision,
+        },
+    );
+    match s.take_request(sid, |r| matches!(r, Request::Continuation { .. })) {
+        Some(Request::Continuation {
+            decision: ContinuationDecision::Continue { turn, continuity },
+            ..
+        }) => (turn, continuity),
+        other => panic!("no continuation: {other:?}"),
+    }
+}
+
+#[test]
+fn after_a_compaction_the_next_turn_begins_with_the_record() {
+    let mut s = Sim::new();
+    let sid = s.conversation("t", "alpha");
+    let none = exchange(
+        &mut s,
+        &sid,
+        "Ratios: Carbon as planner, Opus or else Neon as executor",
+        "Understood: Carbon plans, Opus (or Neon) executes.",
+    );
+    assert_eq!(none, None, "no compaction yet, no block");
+
+    // The human asks; the harness compacts during that turn, which ends with
+    // nothing for them.
+    let asked = s.say("t", "One release for all topics, please");
+    let (turn, inputs, _) = prepare(&mut s, &sid);
+    s.event(&sid, AdapterEvent::Prepared { turn: turn.clone() });
+    s.take_request(&sid, |r| matches!(r, Request::Commit { .. }));
+    for i in &inputs {
+        s.event(
+            &sid,
+            AdapterEvent::Accepted {
+                turn: turn.clone(),
+                attempt: i.attempt.clone(),
+            },
+        );
+    }
+    compacted(&mut s, &sid, Some(turn.clone()));
+    s.outcome(
+        &sid,
+        &turn,
+        TurnResult::Completed {
+            parts: Vec::new(),
+            files: Vec::new(),
+        },
+    );
+    assert!(
+        matches!(
+            s.core
+                .observe()
+                .originals
+                .iter()
+                .find(|o| o.id == asked)
+                .unwrap()
+                .phase,
+            Phase::Unanswered { .. }
+        ),
+        "the request is left without an answer"
+    );
+
+    s.say("t", "What is next?");
+    let (turn, inputs, block) = prepare(&mut s, &sid);
+    let block = block.expect("the turn after a compaction carries the record");
+    assert!(block.starts_with(HEAD), "{block}");
+    let exchanges = block.split("Their requests").next().unwrap();
+    assert!(
+        exchanges.contains("wrote: Ratios: Carbon as planner, Opus or else Neon as executor"),
+        "{block}"
+    );
+    assert!(
+        exchanges.contains("You answered: Understood: Carbon plans, Opus (or Neon) executes."),
+        "{block}"
+    );
+    let open = block
+        .split("Their requests with no delivered answer:")
+        .nth(1)
+        .expect("an open request section");
+    assert!(
+        open.contains(
+            "human:100: One release for all topics, please (its turn had no answer for it)"
+        ),
+        "{block}"
+    );
+    assert!(
+        !block.contains("What is next?"),
+        "the turn's own input is not repeated"
+    );
+    answer(&mut s, &sid, &turn, &inputs, "Next is the release.");
+
+    // Given once: the next turn has none.
+    assert_eq!(exchange(&mut s, &sid, "Thanks", "You are welcome."), None);
+    assert!(s.obs().conversations.iter().all(|x| x.compacted.is_none()));
+}
+
+#[test]
+fn a_continuation_after_a_compaction_begins_with_the_record() {
+    let mut s = Sim::new();
+    let sid = s.conversation("t", "alpha");
+    exchange(&mut s, &sid, "Plan the release", "I will plan it.");
+    let t = s.t();
+    s.core
+        .set_goal(t, &common::c("t"), "Ship the release".into(), human())
+        .unwrap();
+    s.drain();
+    let (turn, none) = continuation(&mut s, &sid);
+    assert_eq!(none, None);
+    compacted(&mut s, &sid, Some(turn.clone()));
+    s.complete(&sid, &turn, "step");
+    let (turn, block) = continuation(&mut s, &sid);
+    let block = block.expect("the continuation after a compaction carries the record");
+    assert!(block.contains("wrote: Plan the release"), "{block}");
+    assert!(block.contains("You answered: I will plan it."), "{block}");
+    s.complete(&sid, &turn, "step");
+    let (_, none) = continuation(&mut s, &sid);
+    assert_eq!(none, None, "given once");
+}
+
+#[test]
+fn a_turn_refused_before_it_was_prepared_leaves_the_record_to_the_next() {
+    let mut s = Sim::new();
+    let sid = s.conversation("t", "alpha");
+    exchange(&mut s, &sid, "Remember the ratios", "Remembered.");
+    compacted(&mut s, &sid, None);
+    s.say("t", "And now?");
+    let (turn, _, block) = prepare(&mut s, &sid);
+    assert!(block.is_some());
+    s.outcome(
+        &sid,
+        &turn,
+        TurnResult::RefusedBeforeWork {
+            reason: RefusalReason::Busy,
+            reset: None,
+        },
+    );
+    s.advance(60_000);
+    let (_, _, again) = prepare(&mut s, &sid);
+    assert_eq!(again, block, "the harness never had it: the next turn does");
+}
+
+#[test]
+fn the_record_is_bounded_and_keeps_the_latest_exchanges() {
+    let mut s = Sim::new();
+    let sid = s.conversation("t", "alpha");
+    for i in 0..20 {
+        let long = format!("message {i:02} ") + &"palabra ".repeat(900);
+        exchange(
+            &mut s,
+            &sid,
+            &long,
+            &(format!("answer {i:02} ") + &"respuesta ".repeat(900)),
+        );
+    }
+    compacted(&mut s, &sid, None);
+    s.say("t", "Where were we?");
+    let (_, _, block) = prepare(&mut s, &sid);
+    let block = block.unwrap();
+    assert!(block.len() <= MAX_BYTES, "{} bytes", block.len());
+    assert!(
+        block.contains("wrote: message 19"),
+        "the latest exchange is kept"
+    );
+    assert!(block.contains("You answered: answer 19"));
+    assert!(
+        block.contains("characters left out"),
+        "long texts are trimmed"
+    );
+    let first = 20 - EXCHANGES;
+    assert!(
+        !block.contains(&format!("message {:02}", first - 1)),
+        "older ones are left out"
+    );
+}
+
+#[test]
+fn decisions_stated_earlier_are_kept() {
+    let mut s = Sim::new();
+    let sid = s.conversation("t", "alpha");
+    exchange(
+        &mut s,
+        &sid,
+        "Who should plan?",
+        "Two choices. Which one plans, Carbon or Neon?",
+    );
+    exchange(
+        &mut s,
+        &sid,
+        "Carbon, and Opus or else Neon executes",
+        "Done.",
+    );
+    exchange(
+        &mut s,
+        &sid,
+        "From now on, one release for all topics. Thanks",
+        "Noted.",
+    );
+    for i in 0..EXCHANGES {
+        exchange(&mut s, &sid, &format!("small talk {i}"), "ok");
+    }
+    compacted(&mut s, &sid, None);
+    s.say("t", "Status?");
+    let (_, _, block) = prepare(&mut s, &sid);
+    let block = block.unwrap();
+    let decisions = block
+        .split("Decisions they stated earlier:")
+        .nth(1)
+        .unwrap_or_else(|| panic!("no decisions: {block}"));
+    assert!(
+        decisions.contains(
+            "answering your question \"Which one plans, Carbon or Neon?\": Carbon, and Opus or else Neon executes"
+        ),
+        "{block}"
+    );
+    assert!(
+        decisions.contains("From now on, one release for all topics"),
+        "{block}"
+    );
+    assert!(
+        !decisions.contains("Thanks"),
+        "only the sentence that decides"
+    );
+}
+
+#[test]
+fn nothing_of_a_human_gives_no_block() {
+    let mut s = Sim::new();
+    let sid = s.conversation("t", "alpha");
+    compacted(&mut s, &sid, None);
+    s.session_request("t", "A request of another conversation");
+    let (_, _, block) = prepare(&mut s, &sid);
+    assert_eq!(block, None);
+    assert!(
+        s.obs().conversations.iter().all(|x| x.compacted.is_none()),
+        "nothing to give leaves no mark"
+    );
+}
+
+#[test]
+fn a_continuation_refused_before_work_leaves_the_record_to_the_next_prompt() {
+    let mut s = Sim::new();
+    let sid = s.conversation("t", "alpha");
+    exchange(&mut s, &sid, "Plan the release", "I will plan it.");
+    let t = s.t();
+    s.core
+        .set_goal(t, &common::c("t"), "Ship the release".into(), human())
+        .unwrap();
+    s.drain();
+    compacted(&mut s, &sid, None);
+    let (turn, block) = continuation(&mut s, &sid);
+    assert!(block.is_some());
+    // Another turn held the native session: the harness never read it.
+    s.outcome(
+        &sid,
+        &turn,
+        TurnResult::RefusedBeforeWork {
+            reason: RefusalReason::Busy,
+            reset: None,
+        },
+    );
+    s.say("t", "Status?");
+    let (_, _, again) = prepare(&mut s, &sid);
+    assert_eq!(again, block, "the next prompt carries it");
+}

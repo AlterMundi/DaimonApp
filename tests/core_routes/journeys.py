@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """M3 parity journeys on each production adapter's route, through the test
 entry and the new core (core-spec §2.1, M3 gate): J4 in both directions
-between Claude and Codex, J8 to J18 per route and J19 on Antigravity (J6 needs the attention
-module, M4). Outcomes only, observed on the fake surfaces, the fixture
+between Claude and Codex, J8 to J18 per route, J19 on Antigravity, J20 on Codex and J21
+per route (#1802) (J6 needs the attention module, M4). Outcomes only, observed on the fake
+surfaces, the fixture
 harnesses' native records and the core's observation view.
 
 usage: journeys.py TARGET_DIR [route...]
@@ -571,22 +572,38 @@ def j16_wakes(route):
 
 
 def j16_goes_on(route):
-    """A goal that waits for background work by asking again and again pauses,
-    and goes on by itself when that work ends (#1636): whether its turns run a
-    tool (twenty quick ones) or none (five, the same answer each time)."""
-    for how, limit in ((',repeat_continuations', 5), (',tool_steps', 21)):
+    """A goal whose turn ended while Claude Code's background work runs waits
+    for it, as a state (event-driven continuation): the stop hook's request
+    opens no turn while the work is pending, however long it runs, and the
+    human sees why; the work's end, which Claude Code reports with its task
+    notification, wakes the goal and it goes on. Whether its turns run a tool
+    or none."""
+    for how in (',repeat_continuations', ',tool_steps'):
         e = entry(route)
         try:
-            e.bot.send(*TOPIC, f'Go [fixture:goal=Wait for it{how},background=12000]')
+            # The work outlasts the check below at any wait scale: a fixed
+            # 8 s ended inside a scaled 4 s sleep, and the goal went on.
+            work = int(8000 * WAIT_SCALE)
+            e.bot.send(*TOPIC, f'Go [fixture:goal=Wait for it{how},background={work}]')
 
             def state(obs):
-                return (next(c['loop_paused'] for c in obs['conversations'] if c['id'] == 'topic'),
+                conv = next(c for c in obs['conversations'] if c['id'] == 'topic')
+                return (conv['goal_waiting'], conv['loop_paused'],
                         sum(t['continuation'] for t in obs['turns']))
 
-            e.wait('the pause', lambda o: state(o)[0], timeout=12)
-            assert state(e.observe())[1] == limit, state(e.observe())
-            e.wait('the goal goes on', lambda o: state(o)[1] > limit, timeout=20)
+            e.wait('the goal waits', lambda o: state(o)[0], timeout=12)
+            line = state(e.observe())[0]
+            assert line.startswith('goal waiting: 1 background task of the harness pending, '
+                                   'wakes on the end of the harness'), line
+            # While the work runs: no continuation turn, no pause, no text.
+            time.sleep(4 * WAIT_SCALE)
+            waiting, paused, turns = state(e.observe())
+            assert waiting and not paused and turns == 0, state(e.observe())
+            # Its end wakes the goal: Claude's own turn reports it, then the
+            # goal's loop goes on.
+            e.wait('the goal goes on', lambda o: state(o)[2] > 0, timeout=20)
             assert shown(e, TOPIC, 'Background report'), 'the report was held'
+            assert state(e.observe())[1] is None, 'the loop brake was not needed'
         finally:
             e.close()
 
@@ -699,8 +716,108 @@ def j18(route):
         e.close()
 
 
+# ---- J21: after a native compaction the record comes back (#1802) ----------
+RECORD = '[Gateway record after a compaction of your context]'
+
+
+def j21_compaction(route):
+    e = entry(route)
+    try:
+        u1, _ = e.bot.send(*TOPIC, 'Ratios: Carbon as planner, Opus or else Neon as executor')
+        tg_settled(e, u1)
+        said = [m['text'] for m in e.bot.messages(*TOPIC) if m.get('text')]
+        assert said, 'no answer to the decision'
+        # The harness compacts during the request, and answers nothing to it.
+        u2, _ = e.bot.send(*TOPIC, 'One release for all topics, please [fixture:compact,reply_empty]')
+        e.wait_outcome(lambda o: e.telegram_original(o, u2), 'unanswered', timeout=30)
+        obs = e.observe()
+        topic = next(c for c in obs['conversations'] if c['id'] == 'topic')
+        assert topic['compacted'], 'the core did not mark the compaction'
+        u3, _ = e.bot.send(*TOPIC, 'What is next?')
+        tg_settled(e, u3)
+        prompts = [h['text'] for r in records(e) for h in r['history'] if 'What is next?' in h['text']]
+        assert len(prompts) == 1, prompts
+        given = prompts[0]
+        assert given.startswith(RECORD), given[:400]
+        record, _, rest = given.partition('[end of the Gateway record]')
+        assert 'wrote: Ratios: Carbon as planner, Opus or else Neon as executor' in record, record
+        assert f'You answered: {said[-1].strip()[:60]}' in record, (said, record)
+        requests = record.partition('Their requests with no delivered answer:')[2]
+        assert 'One release for all topics, please' in requests, record
+        assert 'What is next?' in rest and 'What is next?' not in record, 'the input is not part of the record'
+        # Once: the next prompt has no record, and the answer to the last
+        # message is not taken for a directive the record quoted.
+        assert answers(e.observe(), e.telegram_original(e.observe(), u3)['id']), 'the record\'s quote was acted on'
+        u4, _ = e.bot.send(*TOPIC, 'Thanks')
+        tg_settled(e, u4)
+        later = [h['text'] for r in records(e) for h in r['history'] if 'Thanks' in h['text']]
+        assert later and not any(RECORD in t for t in later), later
+        assert not next(c for c in e.observe()['conversations'] if c['id'] == 'topic')['compacted']
+        check_j1_invariants(e, e.observe())
+    finally:
+        e.close()
+
+
+def j20_codex_read():
+    """#1795 review r5: Codex takes a correction at once and its model reads
+    it at its next step. What the person sees answers the correction only
+    from that read, whichever came first, the read or the answer; each
+    correction read without words has its own notice."""
+    e = entry('codex')
+
+    def reply(m):
+        return (m.get('reply_parameters') or {}).get('message_id')
+
+    def said(needle, to):
+        return [m for m in e.bot.messages(*TOPIC) if needle in m.get('text', '') and reply(m) == to]
+
+    updates = []
+
+    def round_(corrections, unread=()):
+        before = len([m for m in e.bot.messages(*TOPIC) if 'Understood: Long job' in m.get('text', '')])
+        u, m = e.bot.send(*TOPIC, 'Long job [fixture:work_first=speak,tool_ms=100,slow=6000]')
+        e.wait('words for the first message', lambda _: len(
+            [x for x in e.bot.messages(*TOPIC) if 'Understood: Long job' in x.get('text', '')]) > before)
+        time.sleep(0.5)
+        sent = [e.bot.send(*TOPIC, f'{name} [fixture:work_first=mute,tool_ms=100{more}]') for name, more in corrections]
+        for update in [u] + [x[0] for x, (name, _) in zip(sent, corrections) if name not in unread]:
+            tg_settled(e, update)
+        e.wait('the answer published', lambda _: len(
+            [x for x in e.bot.messages(*TOPIC) if 'Reply:' in x.get('text', '') and 'Long job' in x['text']]) > before, 20)
+        updates[:] = [x[0] for x in sent]
+        return m, [x[1] for x in sent]
+
+    try:
+        # The harness's answer, words written without the correction, the
+        # read, a tool without words: the words answer the first message,
+        # the correction gets its notice.
+        m, (red,) = round_([('In red', ',steer_seq=ack+said+read')])
+        assert said('Still on it', m) and not said('Still on it', red), e.bot.messages(*TOPIC)
+        assert len(said(NO_ANSWER_YET, red)) == 1, e.bot.messages(*TOPIC)
+        # The read, words, the harness's answer: the words answer the correction.
+        m, (gold,) = round_([('In gold', ',steer_seq=read+said+ack')])
+        assert said('Still on it', gold) and not said('Still on it', m), e.bot.messages(*TOPIC)
+        assert not said(NO_ANSWER_YET, gold), e.bot.messages(*TOPIC)
+        # Two corrections in a row without words: a notice for each.
+        m, (r, b) = round_([('Red', ''), ('Blue', '')])
+        assert len(said(NO_ANSWER_YET, r)) == 1 and len(said(NO_ANSWER_YET, b)) == 1, e.bot.messages(*TOPIC)
+        # Review r6: a correction the turn ends before its model read is not
+        # answered by that turn's result: it keeps its obligation, and is told.
+        m, (teal,) = round_([('In teal', ',steer_seq=ack')], unread=('In teal',))
+        e.wait('the correction told', lambda _: said('before your message was read', teal), 20)
+        assert not said('Reply:', teal), e.bot.messages(*TOPIC)
+        assert e.telegram_original(e.observe(), updates[0])['outcome'] != 'settled'
+        check_j1_invariants(e, e.observe())
+    finally:
+        e.close()
+
+
 def main():
     cases = []
+    for r in ('claude-sdk', 'claude-agent-sdk', 'codex'):
+        if r in SELECTED:
+            cases.append((f'J21 {r}: after a native compaction the next prompt has the last exchange and the open request',
+                          lambda r=r: j21_compaction(r)))
     for claude in ('claude-sdk', 'claude-agent-sdk'):
         if claude in SELECTED and 'codex' in SELECTED:
             cases += [(f'J4 {claude} -> codex', lambda c=claude: j4_cross(c, 'codex')),
@@ -708,10 +825,11 @@ def main():
     if 'codex' in SELECTED:
         cases.append(('J5 codex: the native goal runner is held by the core', j5_codex_runner))
         cases.append(('J3 codex: of two identical corrections, the one sent too late is submitted once next', j3_codex_identical))
+        cases.append(('J20 codex: words and notices answer a correction from its read', j20_codex_read))
     for r in ('claude-sdk', 'claude-agent-sdk'):
         if r in SELECTED:
             cases.append((f'J16 {r}: a background report goes to a certain request or is kept', lambda r=r: j16_wakes(r)))
-            cases.append((f'J16 {r}: a paused goal goes on when its background work ends', lambda r=r: j16_goes_on(r)))
+            cases.append((f'J16 {r}: a goal waits for its background work, which wakes it', lambda r=r: j16_goes_on(r)))
     if 'acp-antigravity' in SELECTED:
         cases.append(('J19 acp-antigravity: background work survives an incoming turn',
                       lambda: j19_background_survives('acp-antigravity')))

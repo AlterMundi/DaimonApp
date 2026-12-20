@@ -329,6 +329,7 @@ pub fn old_to_core(m1: &Value, target: &Target) -> Result<ConversationBundle, Br
             identity: None,
             external_writes: false,
             relocating_to: None,
+            compacted: None,
         },
     )?;
     put(
@@ -347,6 +348,7 @@ pub fn old_to_core(m1: &Value, target: &Target) -> Result<ConversationBundle, Br
             identity: None,
             external_writes: false,
             relocating_to: None,
+            compacted: None,
         },
     )?;
     let workspace = session_row
@@ -374,6 +376,8 @@ pub fn old_to_core(m1: &Value, target: &Target) -> Result<ConversationBundle, Br
             untold_pause: None,
             kept_texts: Vec::new(),
             arbiter: false,
+            // The entry sets it at every start (#1779 review).
+            home_surface: None,
         },
     )?;
     // The topic's durable stop decides whether it is stopped (crosscheck 7a
@@ -448,6 +452,8 @@ pub fn old_to_core(m1: &Value, target: &Target) -> Result<ConversationBundle, Br
             reception: Timestamp(millis(u.get("updated_at"))),
             incorporation: incorporated.map(Timestamp),
             publication: published.map(Timestamp),
+            // An imported message is history: no reaction is owed on it.
+            shown: None,
         };
         // A private chat's answer is for its human only.
         let audience = if m["chat"]["type"] == "private" {
@@ -621,6 +627,8 @@ pub fn old_to_core(m1: &Value, target: &Target) -> Result<ConversationBundle, Br
                 },
                 native_goal_ref: None,
                 braked: None,
+                waiting: None,
+                woken: None,
                 updated_by: author,
                 updated_at: Timestamp(millis(g.get("updated_at"))),
             },

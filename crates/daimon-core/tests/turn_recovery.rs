@@ -9,8 +9,8 @@ use std::time::Duration;
 
 use common::{Sim, c, caps, config, human};
 use daimon_core::contract::{
-    AdapterEvent, CONTRACT_VERSION, ContinuationDecision, Descriptor, IdentityCheck, RecoveredTurn,
-    Request, SteerAck,
+    AdapterEvent, CONTRACT_VERSION, ContinuationDecision, Descriptor, IdentityCheck, ProbeResult,
+    RecoveredTurn, Request, SteerAck,
 };
 use daimon_core::host::{Host, Launcher};
 use daimon_core::ids::{HarnessName, OriginalId, RequestId, SessionId, SystemClock, TurnId};
@@ -244,7 +244,7 @@ fn goal_step(s: &mut Sim, sid: &SessionId) -> TurnId {
         },
     );
     let Some(Request::Continuation {
-        decision: ContinuationDecision::Continue { turn },
+        decision: ContinuationDecision::Continue { turn, .. },
         ..
     }) = s.take_request(sid, |r| matches!(r, Request::Continuation { .. }))
     else {
@@ -398,6 +398,7 @@ fn a_steer_answered_after_the_end_of_its_turn_is_not_lost() {
             AdapterEvent::Steered {
                 attempt: input.attempt,
                 ack,
+                unread: false,
             },
         );
         while s.outcome_of(&next) != "settled" {
@@ -788,4 +789,144 @@ fn what_a_person_typed_in_the_session_is_kept_once() {
     let mut s = Sim::reopen(&path, config(), caps(), now);
     s.boot(&sid);
     assert_eq!(typed(&mut s, "row-1"), 2);
+}
+
+/// What the worker's probe answers.
+fn probed(s: &mut Sim, sid: &SessionId, healthy: bool, version: &str) {
+    s.event(
+        sid,
+        AdapterEvent::Probed {
+            result: ProbeResult {
+                healthy,
+                version: version.into(),
+                identity: IdentityCheck::Attestation {
+                    identity: "b@e".into(),
+                },
+                quota: None,
+                writer_yielded: None,
+            },
+        },
+    );
+}
+
+fn probe_asked(s: &mut Sim, sid: &SessionId) -> bool {
+    s.take_request(sid, |r| matches!(r, Request::Probe))
+        .is_some()
+}
+
+/// The 2026-12-20 deploy: a bridge that printed no version fenced the
+/// session for its probe, and the probe failed. The core restarts with the
+/// bridge repaired, at the version the session had: it is left as
+/// fenced:NeedsProbe, with what was written queued.
+fn left_needing_a_probe() -> (tempfile::TempDir, Sim, SessionId, OriginalId) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("core.sqlite");
+    let mut s = Sim::with(config(), Store::open(&path).unwrap(), caps());
+    let sid = s.conversation("c1", "x");
+    s.say("c1", "Hello");
+    s.serve(&sid, "Hi");
+    s.exit(&sid);
+    s.version = String::new();
+    s.boot(&sid);
+    assert!(probe_asked(&mut s, &sid), "no probe after a version change");
+    probed(&mut s, &sid, false, "");
+    let waiting = s.say("c1", "Are you there?");
+    assert!(s.take_prepare(&sid).is_none(), "served before its probe");
+    let now = s.now + 10;
+    drop(s);
+    let s = Sim::reopen(&path, config(), caps(), now);
+    let state = s.obs().conversations[0].session_state.clone();
+    assert_eq!(state, "fenced:NeedsProbe");
+    assert_eq!(s.outcome_of(&waiting), "queued");
+    (dir, s, sid, waiting)
+}
+
+#[test]
+fn a_session_fenced_for_its_probe_is_probed_again_at_the_same_version() {
+    let (_dir, mut s, sid, waiting) = left_needing_a_probe();
+    assert_eq!(s.version, "v1");
+    s.boot(&sid);
+    assert!(
+        probe_asked(&mut s, &sid),
+        "a fenced:NeedsProbe session not probed"
+    );
+    probed(&mut s, &sid, true, "v1");
+    assert!(s.take_open(&sid), "not opened after its probe passed");
+    s.event(
+        &sid,
+        AdapterEvent::Opened {
+            native_session: format!("native-{sid}"),
+            identity: IdentityCheck::Attestation {
+                identity: "b@e".into(),
+            },
+            recovered: Vec::new(),
+        },
+    );
+    assert_eq!(s.obs().conversations[0].session_state, "open");
+    s.serve(&sid, "I am");
+    assert_eq!(s.outcome_of(&waiting), "settled");
+}
+
+#[test]
+fn a_failed_probe_stays_fenced_is_told_and_is_tried_again() {
+    let (_dir, mut s, sid, waiting) = left_needing_a_probe();
+    // The failure before the restart was told when it happened.
+    let before = notices(&s).len();
+    assert_eq!(before, 1);
+    s.boot(&sid);
+    assert!(probe_asked(&mut s, &sid));
+    probed(&mut s, &sid, false, "v1");
+    // Fenced, and not silent: its human is told, once.
+    let state = |s: &Sim| s.obs().conversations[0].session_state.clone();
+    assert_eq!(state(&s), "fenced:NeedsProbe");
+    let told = notices(&s);
+    assert_eq!(told.len(), before + 1, "{told:?}");
+    let last = told.last().unwrap();
+    assert!(last.contains("does not open"), "{told:?}");
+    assert!(last.contains("probe is unhealthy (version v1)"), "{told:?}");
+    assert!(s.take_prepare(&sid).is_none(), "served while fenced");
+    // Tried again after a wait, with a new worker.
+    s.ended.clear();
+    s.started.clear();
+    s.advance(400);
+    assert!(s.ended.is_empty(), "tried again before its wait");
+    s.advance(200);
+    assert_eq!(s.ended, vec![sid.clone()], "not tried again");
+    s.exit(&sid);
+    assert_eq!(s.started.len(), 1, "no new worker");
+    s.boot(&sid);
+    assert!(probe_asked(&mut s, &sid), "the new worker was not probed");
+    // It fails again: told no more, and the wait grows.
+    probed(&mut s, &sid, false, "v1");
+    assert_eq!(state(&s), "fenced:NeedsProbe");
+    assert_eq!(notices(&s).len(), before + 1, "told again");
+    s.ended.clear();
+    s.advance(600);
+    assert!(s.ended.is_empty(), "the wait did not grow");
+    // Its human writes: tried again at once.
+    let more = s.say("c1", "Hello?");
+    s.advance(10);
+    assert_eq!(
+        s.ended,
+        vec![sid.clone()],
+        "not tried again when written to"
+    );
+    s.exit(&sid);
+    s.boot(&sid);
+    assert!(probe_asked(&mut s, &sid));
+    probed(&mut s, &sid, true, "v1");
+    assert!(s.take_open(&sid), "not opened after its probe passed");
+    s.event(
+        &sid,
+        AdapterEvent::Opened {
+            native_session: format!("native-{sid}"),
+            identity: IdentityCheck::Attestation {
+                identity: "b@e".into(),
+            },
+            recovered: Vec::new(),
+        },
+    );
+    s.serve(&sid, "Here");
+    assert_eq!(s.outcome_of(&waiting), "settled");
+    assert_eq!(s.outcome_of(&more), "settled");
 }

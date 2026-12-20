@@ -401,7 +401,7 @@ impl Store {
                     &native,
                     control.generation,
                 )?;
-                producer::resume_on(&tx, human, entry, control.generation)?;
+                producer::resume_on(&tx, human, entry, control.generation, Some(lane))?;
             }
         }
         let initial_configuration = raw.is_none()
@@ -478,7 +478,7 @@ impl Store {
                         &native,
                         control.generation,
                     )?;
-                    producer::resume_on(&tx, human, entry, control.generation)?;
+                    producer::resume_on(&tx, human, entry, control.generation, None)?;
                 }
             }
         }

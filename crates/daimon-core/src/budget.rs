@@ -65,8 +65,9 @@ impl SurfaceBudget {
         }
     }
 
-    /// Asks to write. A reply is refused only by a rate limit or a window
-    /// full of replies; projections never take a reply's place.
+    /// Asks to write. Never more than `capacity` writes in a window, of
+    /// every kind; projections never pass their share, so they never take
+    /// the places kept for replies.
     pub fn request(&mut self, now: Timestamp, kind: &WriteKind) -> Permit {
         if let Some(until) = self.blocked_until {
             if until > now {
@@ -76,9 +77,12 @@ impl SurfaceBudget {
         }
         self.trim(now);
         let projections = self.writes.iter().filter(|(_, p)| *p).count();
-        let replies = self.writes.len() - projections;
         let allowed = match kind {
-            WriteKind::Reply => replies < self.capacity,
+            // Every write counts against the capacity (review of #1777,
+            // round 2): replies come first because projections never pass
+            // their share, so a window always keeps `capacity - share`
+            // places that only replies take.
+            WriteKind::Reply => self.writes.len() < self.capacity,
             WriteKind::Projection { .. } => {
                 projections < self.projection_share && self.writes.len() < self.capacity
             }

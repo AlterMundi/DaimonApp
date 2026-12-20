@@ -144,8 +144,9 @@ impl Core {
             .flat_map(|turn| &turn.originals)
             .filter_map(|o| self.state.originals.get(o))
             .filter_map(|o| {
-                if matches!(o.author, Author::Session { .. }) {
-                    return Some(1);
+                // The sender's depth comes with its request (#1783 review).
+                if let Author::Session { depth, .. } = &o.author {
+                    return Some(depth + 1);
                 }
                 let led = self.state.consultations.get(o.consultation.as_ref()?)?;
                 Some(led.depth + u32::from(!is_return(o)))
@@ -184,7 +185,7 @@ impl Core {
     /// background ended and woke it. That is a new result, so the turns that
     /// did nothing until then are forgotten, and a pause they caused is
     /// lifted. The backstops stay counted, or it could feed itself for ever.
-    fn background_ended(&mut self, conversation: &ConversationId) {
+    pub(crate) fn background_ended(&mut self, conversation: &ConversationId) {
         let Some(conv) = self.state.conversations.get(conversation) else {
             return;
         };

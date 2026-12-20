@@ -26,10 +26,16 @@ pub struct Sim {
     pub sent: Vec<(SessionId, Request)>,
     pub ended: Vec<SessionId>,
     pub started: Vec<(SessionId, HarnessName)>,
+    /// The seed of every `open` the worker took, in order.
+    pub seeds: Vec<(SessionId, Option<String>)>,
     pub caps: BTreeMap<SessionId, Capabilities>,
     pub default_caps: Capabilities,
     pub version: String,
     seq: u32,
+    /// Conditions of waiting goals handed to the host, for the test to answer.
+    pub watches: Vec<(ConversationId, u64, daimon_core::engine::Watch)>,
+    /// Checks the core cancelled.
+    pub unwatched: Vec<u64>,
 }
 
 pub fn caps() -> Capabilities {
@@ -82,10 +88,13 @@ impl Sim {
             sent: Vec::new(),
             ended: Vec::new(),
             started: Vec::new(),
+            seeds: Vec::new(),
             caps: BTreeMap::new(),
             default_caps: caps,
             version: "v1".into(),
             seq: 0,
+            watches: Vec::new(),
+            unwatched: Vec::new(),
         };
         sim.drain();
         sim
@@ -99,11 +108,14 @@ impl Sim {
             sent: Vec::new(),
             ended: Vec::new(),
             started: Vec::new(),
+            seeds: Vec::new(),
             caps: BTreeMap::new(),
             default_caps: caps,
             version: "v1".into(),
             // Never the keys of an earlier run: time moves faster than them.
             seq: u32::try_from(now).unwrap(),
+            watches: Vec::new(),
+            unwatched: Vec::new(),
         };
         sim.drain();
         sim
@@ -126,6 +138,12 @@ impl Sim {
                 Effect::Start { session, harness } => self.started.push((session, harness)),
                 Effect::Send { session, request } => self.sent.push((session, request)),
                 Effect::End { session, .. } => self.ended.push(session),
+                Effect::Watch {
+                    conversation,
+                    check,
+                    watch,
+                } => self.watches.push((conversation, check, watch)),
+                Effect::Unwatch { check } => self.unwatched.push(check),
             }
         }
     }
@@ -152,6 +170,10 @@ impl Sim {
                     arbiter,
                 },
             )
+            .unwrap();
+        // Its host lives on Telegram, as an entry configures it.
+        self.core
+            .set_home_surface(t, &c(id), Surface::Telegram)
             .unwrap();
         let t = self.t();
         let sid = self
@@ -208,7 +230,11 @@ impl Sim {
             .sent
             .iter()
             .position(|(s, r)| s == sid && matches!(r, Request::Open { .. }));
-        pos.map(|p| self.sent.remove(p)).is_some()
+        let Some((_, Request::Open { seed, .. })) = pos.map(|p| self.sent.remove(p)) else {
+            return false;
+        };
+        self.seeds.push((sid.clone(), seed));
+        true
     }
 
     pub fn event(&mut self, sid: &SessionId, event: AdapterEvent) {
@@ -361,7 +387,7 @@ impl Sim {
             .iter()
             .position(|(s, r)| s == sid && matches!(r, Request::Prepare { .. }))?;
         match self.sent.remove(pos).1 {
-            Request::Prepare { turn, inputs } => Some((turn, inputs)),
+            Request::Prepare { turn, inputs, .. } => Some((turn, inputs)),
             _ => None,
         }
     }

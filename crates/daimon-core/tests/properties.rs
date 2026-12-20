@@ -173,7 +173,7 @@ proptest! {
                 Op::SteerAck(yes) => {
                     if let Some(Request::Steer { input, .. }) = s.take_request(&sid, |r| matches!(r, Request::Steer { .. })) {
                         let ack = if yes { SteerAck::Incorporated } else { SteerAck::Declined };
-                        s.event(&sid, AdapterEvent::Steered { attempt: input.attempt, ack });
+                        s.event(&sid, AdapterEvent::Steered { attempt: input.attempt, ack, unread: false });
                     }
                 }
                 Op::Exit => {

@@ -31,16 +31,17 @@
 //        agent-sdk-bridge.mjs --version --claude-executable PATH
 //
 // The claude arguments are the ones the adapter builds for the `sdk` profile
-// (session, MCP configuration, permission mode, identity, model, effort);
+// (session, MCP configuration, permission mode, identity, model, effort,
+// flag settings);
 // each becomes the corresponding SDK option. An argument it does not know
 // stops the bridge before anything starts.
 
 import { execFile, execFileSync, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { readFileSync, readdirSync } from 'node:fs';
+import { readFileSync, readdirSync, realpathSync } from 'node:fs';
 import { createInterface } from 'node:readline';
 import { Transform } from 'node:stream';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const STREAM_FLAGS = new Set(['-p', '--verbose', '--replay-user-messages', '--include-partial-messages',
   '--strict-mcp-config']);
@@ -82,6 +83,8 @@ export function parse(argv) {
       case '--append-system-prompt': o.append = value(); break;
       case '--model': o.model = value(); break;
       case '--effort': o.effort = value(); break;
+      // Flag-layer settings (the adapter's auto-memory choice): JSON.
+      case '--settings': o.settings = JSON.parse(value()); break;
       default:
         if (STREAM_FLAGS.has(a)) o.flags.add(a);
         else if (STREAM_VALUES.has(a)) value();
@@ -122,7 +125,11 @@ export function sdkOptions(o, { hooks, cwd, env, spawnClaude }) {
     includePartialMessages: true,
     // The adapter acknowledges an input by its replay, as in stream-JSON mode.
     extraArgs: { 'replay-user-messages': null },
+    // No settings of the seat, the user or the workspace: their hooks, key
+    // helpers, environment, instructions and servers conflict with ours (see
+    // `start` in src/sdk.rs). The adapter's own flag settings still apply.
     settingSources: [],
+    ...(o.settings ? { settings: o.settings } : {}),
     ...(o.plugins ? { plugins: o.plugins } : {}),
     hooks,
     ...(spawnClaude ? { spawnClaudeCodeProcess: spawnClaude } : {}),
@@ -458,7 +465,19 @@ async function run(o) {
   process.exit(failed ? 1 : 0);
 }
 
-const isMain = import.meta.url === pathToFileURL(process.argv[1] ?? '').href;
+// Run as a program, also through a symlink (releases/daimon-core/current/...):
+// Node resolves this module to its real path, while argv[1] keeps the path
+// it was started with, so the two are compared as real paths.
+function startedAsProgram() {
+  if (!process.argv[1]) return false;
+  try {
+    return realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return false;
+  }
+}
+
+const isMain = startedAsProgram();
 if (isMain) {
   let o;
   try {

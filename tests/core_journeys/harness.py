@@ -30,6 +30,12 @@ import time
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+import run_scope
+
+# Fixtures run in this run's own process group with a per-run TMPDIR; both are
+# gone when the journey ends (run_scope.py).
+run_scope.isolate('core-journey')
+
 LIBC = ctypes.CDLL(None)
 
 
@@ -62,7 +68,7 @@ def upload(content_type, body):
 
 class FakeBot:
     """A fake Telegram Bot API: getUpdates, sendMessage, sendPhoto,
-    sendDocument, setMessageReaction, createForumTopic."""
+    sendDocument, setMessageReaction, sendChatAction, createForumTopic."""
 
     def __init__(self):
         self.lock = threading.Condition()
@@ -74,6 +80,7 @@ class FakeBot:
         self.reactions = []
         self.topics = []          # topics created (createForumTopic)
         self.next_thread = 500
+        self.actions = []         # chat actions ("typing")
         self.writes = []          # every write attempt, answered or refused
         self.limit_when = None    # predicate (method, body): answer 429 once
         self.refuse_when = None   # predicate (method, body) -> status: refuse every time
@@ -106,7 +113,7 @@ class FakeBot:
                 body = upload(kind, body) if kind.startswith('multipart/') else json.loads(body)
                 method = self.path.rsplit('/', 1)[-1]
                 if method in ('sendMessage', 'sendPhoto', 'sendDocument', 'sendMessageDraft', 'setMessageReaction',
-                              'createForumTopic'):
+                              'sendChatAction', 'createForumTopic'):
                     with bot.lock:
                         limited = bool(bot.limit_when and bot.limit_when(method, body))
                         if limited:
@@ -179,7 +186,12 @@ class FakeBot:
                     return self.reply({'ok': True, 'result': {'message_thread_id': thread, 'name': body.get('name'),
                                                               'icon_color': 7322096}})
                 if method == 'setMessageReaction':
-                    bot.reactions.append(body)
+                    with bot.lock:
+                        bot.reactions.append(dict(body, t=time.monotonic()))
+                    return self.reply({'ok': True, 'result': True})
+                if method == 'sendChatAction':
+                    with bot.lock:
+                        bot.actions.append(dict(body, t=time.monotonic()))
                     return self.reply({'ok': True, 'result': True})
                 self.reply({'ok': False}, 404)
 
@@ -311,7 +323,10 @@ class Entry:
             'web': '127.0.0.1:0',
             'matrix': self.matrix.url if self.matrix else None,
             'conversations': conversations or default_conversations(),
-            'core': core or {'turn_deadline_ms': 4000, 'interrupt_grace_ms': 500, 'retry_backoff_ms': 400},
+            # The fixtures' goal steps run no tool: no back-off between them
+            # unless a journey asks for it (the core's own tests cover it).
+            'core': {'wait_backoff_ms': 0, **(core or {'turn_deadline_ms': 4000, 'interrupt_grace_ms': 500,
+                                                     'retry_backoff_ms': 400})},
             'ready_file': str(self.root / 'ready.json'),
             'telegram_poll': telegram_poll,
         }

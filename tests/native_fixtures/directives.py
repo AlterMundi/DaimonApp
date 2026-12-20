@@ -32,7 +32,13 @@ KEYS = {'step_words', 'steer_late', 'steer_order', 'start_reply_late', 'reply', 
         # #1687: how the model starts to work (see `first_work`), in a turn
         # or after the steer that carries it.
         # work_after is how long it thinks before that.
-        'work_first', 'tool_ms', 'work_after',
+        'work_first', 'tool_ms', 'work_after', 'said_before_read', 'steer_seq',
+        # #1791 review r2: the agent sends nothing for this long after it gets
+        # a prompt (a cancel then finds it before any work).
+        'quiet_start',
+        # #1791 review r5: Antigravity, after the turn, asks to start a daemon
+        # in a turn of its own and sends no update of it.
+        'own_daemon',
         # #1665: a hook of a tool ends Claude's turn (`continue: false`).
         'hook_stop',
         # #1629, Antigravity's face: `asks` asks permission for these MCP
@@ -63,11 +69,19 @@ KEYS = {'step_words', 'steer_late', 'steer_order', 'start_reply_late', 'reply', 
         # tail=TEXT is the last line of that answer.
         # aside=A names it in a text that is not in the answer: commentary
         # (Codex, Muse), a draft that is given up (Claude), a thought (ACP).
-        'sends', 'early', 'quoted', 'message', 'tail', 'aside'}
+        'sends', 'early', 'quoted', 'message', 'tail', 'aside',
+        # #1802: the harness compacts its context during the turn (Claude's
+        # compact_boundary, Codex's contextCompaction item).
+        'compact'}
+
+# What the Gateway gives after a compaction quotes earlier messages, their
+# directives with them: a model does not act on a quote (#1802).
+RECORD = re.compile(r'\[Gateway record after a compaction of your context\].*?\[end of the Gateway record\]', re.S)
 
 
 def parse(text):
     d = {}
+    text = RECORD.sub('', text)
     for block in re.findall(r'\[fixture:([^\]]*)\]', text):
         for item in block.split(','):
             key, _, value = item.partition('=')

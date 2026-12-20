@@ -500,6 +500,13 @@ impl EngineFlag {
             .unwrap_or_default())
     }
 
+    /// The open obligations a conversation asked (none without a flag).
+    pub(crate) fn open_obligations_of(&self, requester: SessionKey) -> Result<Vec<Obligation>> {
+        let mut open = self.with(|s| s.obligations_in("open"))?.unwrap_or_default();
+        open.retain(|o| o.requester == key(requester));
+        Ok(open)
+    }
+
     pub(crate) fn refuse(&self, r: &daimon_engine_flag::Request, reason: &str) -> Result<()> {
         self.with(|s| s.settle_request(r, true, reason))?;
         Ok(())

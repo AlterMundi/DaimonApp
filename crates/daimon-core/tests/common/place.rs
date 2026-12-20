@@ -192,8 +192,14 @@ impl Place {
 
     pub fn acknowledge(&mut self, attempt: &AttemptId, ack: SteerAck) {
         let attempt = attempt.clone();
-        self.s
-            .event(&self.sid, AdapterEvent::Steered { attempt, ack });
+        self.s.event(
+            &self.sid,
+            AdapterEvent::Steered {
+                attempt,
+                ack,
+                unread: false,
+            },
+        );
     }
 
     /// The files that answer `original`.

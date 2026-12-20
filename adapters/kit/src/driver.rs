@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use daimon_core::contract::{
     AdapterConfig, AdapterEvent, CONTRACT_VERSION, Capabilities, ContinuationDecision,
     ControllerOp, ControllerReply, Descriptor, GoalView, IdentityCheck, ProbeResult, RecoveredTurn,
-    Request, SteerAck, TurnInput,
+    Request, SteerAck, TurnInput, WaitCondition,
 };
 use daimon_core::files::Root;
 use daimon_core::ids::{AttemptId, ConversationId, RequestId, SessionId, TurnId};
@@ -166,6 +166,9 @@ pub enum Native {
     },
     /// A tool started that the harness let nobody refuse.
     Unrefused,
+    /// The model read a steer of its turn, by its text: harnesses that take
+    /// a steer at the model's next step say when (Codex's user item).
+    SteerRead(String),
     /// Work happened (a tool ran) with this spend. Every backend reports it:
     /// a turn without it is told to the core as one that ran no tool.
     Work(Spend),
@@ -178,6 +181,10 @@ pub enum Native {
     /// Background work woke the native session: the tool that started it,
     /// where the harness names it.
     Woken(Option<String>),
+    /// The harness's own background work now, as it describes each task;
+    /// empty when none is left. The core parks a goal that would continue
+    /// while some is pending, and its end wakes the goal.
+    Background(Vec<String>),
     /// The native turn ended.
     Ended(End),
     /// The turn's prompt is proven refused before any work. Where the session
@@ -189,6 +196,9 @@ pub enum Native {
     StopHook(String),
     /// The native process went away.
     Gone,
+    /// The harness compacted its context by itself (1.13, #1802): earlier
+    /// messages are now its own summary.
+    Compacted,
     /// The harness changed its own goal (a model tool): the session's
     /// controller call for it.
     Controller(ControllerOp),
@@ -289,6 +299,12 @@ pub trait Backend {
     }
     /// Writes a committed prompt.
     fn submit(&mut self, kit: &mut Kit, text: &str) -> Result<(), String>;
+    /// The harness says when the model reads a steer it joined
+    /// ([`Native::SteerRead`]): a person's correction is owed words from that
+    /// read, not from the harness taking it.
+    fn reports_steer_reads(&self) -> bool {
+        false
+    }
     /// Writes a steer; `Err` means proven not sent. The harness's answer
     /// names its attempt ([`Native::SteerAck`]).
     fn steer(&mut self, _kit: &mut Kit, _attempt: &AttemptId, _text: &str) -> Result<(), String> {
@@ -302,6 +318,17 @@ pub trait Backend {
     }
     /// Asks the native turn to stop.
     fn interrupt(&mut self, kit: &mut Kit);
+    /// Nothing the harness runs would be cut by [`Backend::interrupt`] now,
+    /// beside the tools the kit sees running (contract 1.11,
+    /// `interrupt_at_rest`): no prompt held back, no work in the background.
+    fn at_rest(&self) -> bool {
+        true
+    }
+    /// A rule of the standing identity that this profile's harness needs
+    /// beside the kit's own, after them.
+    fn standing_rule(&self, _profile: &str) -> Option<&'static str> {
+        None
+    }
     /// Translates one native frame.
     fn translate(&mut self, kit: &mut Kit, generation: u64, value: Value) -> Vec<Native>;
     /// A native process's output closed.
@@ -471,16 +498,22 @@ impl Kit {
         mut ends: impl FnMut(&Msg) -> bool,
     ) -> Waited {
         let deadline = Instant::now() + timeout;
-        let mut kept: VecDeque<Msg> = VecDeque::new();
-        let (mut got, mut ended) = (None, false);
-        for m in std::mem::take(&mut self.backlog) {
-            if got.is_none() && !ended && take(&m) {
-                got = Some(m);
-            } else {
-                ended |= got.is_none() && ends(&m);
-                kept.push_back(m);
+        // The first message it takes leaves the backlog in place; the rest
+        // stays as it was (review of #1758: rebuilding the whole backlog on
+        // every call made draining it quadratic).
+        let mut ended = false;
+        let mut at = None;
+        for (i, m) in self.backlog.iter().enumerate() {
+            if take(m) {
+                at = Some(i);
+                break;
+            }
+            if ends(m) {
+                ended = true;
+                break;
             }
         }
+        let mut got = at.and_then(|i| self.backlog.remove(i));
         while got.is_none() && !ended {
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
@@ -490,12 +523,11 @@ impl Kit {
                 Ok(m) if take(&m) => got = Some(m),
                 Ok(m) => {
                     ended = ends(&m);
-                    kept.push_back(m);
+                    self.backlog.push_back(m);
                 }
                 Err(_) => break,
             }
         }
-        self.backlog = kept;
         match got {
             Some(m) => Waited::Took(m),
             None if ended => Waited::Ended,
@@ -581,7 +613,7 @@ pub(crate) struct Active {
     /// The harness took the prompt, which was committed before.
     echoed: bool,
     accepted: bool,
-    steers: Vec<TurnInput>,
+    pub(crate) steers: Vec<TurnInput>,
     /// Steers that came before the prompt reached the model. The journal does
     /// not name them: if this worker ends first, they were never sent.
     waiting: Vec<TurnInput>,
@@ -594,6 +626,9 @@ pub(crate) struct Active {
     files: Vec<(String, TurnFile)>,
     /// It was asked to stop: it sends no file any more.
     stopped: bool,
+    /// It was asked to stop once nothing it started still runs (contract
+    /// 1.11): it is stopped then (`rest_due`).
+    rest: bool,
     /// Its prompt follows a wait, and is given once nothing that came meanwhile
     /// is left to handle (`give`).
     due: Option<Due>,
@@ -625,6 +660,7 @@ impl Active {
             parts: Vec::new(),
             files: Vec::new(),
             stopped: false,
+            rest: false,
             due: None,
             granted: None,
             draft: String::new(),
@@ -683,6 +719,11 @@ pub(crate) struct Driver<B: Backend> {
     workspace: Option<Root>,
     output_root: Option<Root>,
     goal: GoalView,
+    /// The goal revision whose objective a continuation of this worker gave
+    /// in full; later ones of the same revision name it only (#1802).
+    goal_told: Option<u64>,
+    /// The harness compacted since: the next continuation gives it in full.
+    compacted: bool,
     rev_seen: u64,
     active_seen: bool,
     /// A goal revision the harness has not confirmed yet, and when to ask
@@ -722,6 +763,8 @@ pub(crate) struct Driver<B: Backend> {
     /// The turn ended before the native result it is due (at its last message
     /// or its stop hook).
     result_due: bool,
+    /// The harness's background work as the core was last told.
+    background: Vec<String>,
 }
 
 /// Runs an adapter (or one of its helpers) with this backend; returns the
@@ -836,7 +879,10 @@ fn run<B: Backend>(b: B, args: Args) -> i32 {
             objective: String::new(),
             revision: 0,
             status: None,
+            waiting: None,
         },
+        goal_told: None,
+        compacted: false,
         rev_seen: 0,
         active_seen: false,
         sync_pending: None,
@@ -858,8 +904,44 @@ fn run<B: Backend>(b: B, args: Args) -> i32 {
         outside_draft: String::new(),
         woken: Vec::new(),
         result_due: false,
+        background: Vec::new(),
     };
     d.run()
+}
+
+/// The `goal_wait` tool's arguments as a controller call: one condition at
+/// most, in seconds as the model gives them.
+fn goal_wait(args: &Value) -> Result<ControllerOp, String> {
+    // Not offered (v1): a model-chosen program on the host. Said, not
+    // ignored, so the call is not taken as a wait for a message only.
+    if !args["command"].is_null() {
+        return Err("command is not a goal_wait condition: wait on seconds, unit or file".into());
+    }
+    let secs = |k: &str| args[k].as_u64().map(|s| s.saturating_mul(1000));
+    let mut on = Vec::new();
+    if let Some(after_ms) = secs("seconds") {
+        on.push(WaitCondition::Time { after_ms });
+    }
+    if let Some(unit) = args["unit"].as_str() {
+        on.push(WaitCondition::Unit {
+            unit: unit.to_string(),
+            user: args["user_unit"].as_bool().unwrap_or(false),
+        });
+    }
+    if let Some(path) = args["file"].as_str() {
+        on.push(WaitCondition::File {
+            path: path.to_string(),
+        });
+    }
+    if on.len() > 1 {
+        return Err("give one condition at most: seconds, unit or file".into());
+    }
+    Ok(ControllerOp::GoalWait {
+        reason: args["reason"].as_str().unwrap_or_default().to_string(),
+        on: on.pop().unwrap_or_default(),
+        deadline_ms: secs("deadline_seconds"),
+        every_ms: secs("every_seconds"),
+    })
 }
 
 /// The answer to a controller call nobody will answer.
@@ -885,6 +967,7 @@ fn decline(attempt: AttemptId) {
     Kit::emit(&AdapterEvent::Steered {
         attempt,
         ack: SteerAck::Declined,
+        unread: false,
     });
 }
 
@@ -951,6 +1034,7 @@ impl<B: Backend> Driver<B> {
             }
             let ticked = self.b.tick(&mut self.kit);
             self.natives(ticked);
+            self.rest_due();
             self.answer_tools();
             self.words_due();
             if let Some((_, Some(at))) = self.sync_pending
@@ -965,6 +1049,22 @@ impl<B: Backend> Driver<B> {
             }
             self.flush_progress(false);
             self.alive(None);
+        }
+    }
+
+    /// A turn asked to stop at rest is stopped once the harness took its
+    /// prompt (accepted: a stop before that may end it before any work, and
+    /// the next turn would go on as if it had run, #1791 review r2) and
+    /// nothing it started still runs: no tool the harness reports open, and
+    /// nothing the backend knows to be at work (contract 1.11). Until then it
+    /// goes on as before.
+    fn rest_due(&mut self) {
+        let due = self
+            .turn
+            .as_ref()
+            .is_some_and(|a| a.rest && a.committed && a.accepted && !a.stopped && a.due.is_none());
+        if due && self.tools.is_empty() && self.b.at_rest() {
+            self.stop_turn();
         }
     }
 
@@ -1110,7 +1210,11 @@ impl<B: Backend> Driver<B> {
                 *config,
                 &recovering,
             ),
-            Request::Prepare { turn, inputs } => self.prepare(turn, inputs),
+            Request::Prepare {
+                turn,
+                inputs,
+                continuity,
+            } => self.prepare(turn, inputs, continuity.as_deref()),
             Request::Commit { turn } => self.commit(&turn),
             Request::Steer { turn, input } => self.steer(&turn, input),
             Request::Interrupt { turn } => {
@@ -1122,6 +1226,13 @@ impl<B: Backend> Driver<B> {
                     self.stop_turn();
                 } else {
                     self.settle_unopened(turn);
+                }
+            }
+            Request::InterruptAtRest { turn } => {
+                // Another worker's turn, or one that is over: it ends by itself.
+                if let Some(a) = self.turn.as_mut().filter(|a| a.id == turn && a.committed) {
+                    a.rest = true;
+                    self.rest_due();
                 }
             }
             Request::GoalSync { goal } => {
@@ -1314,7 +1425,11 @@ impl<B: Backend> Driver<B> {
     fn standing(&self) -> String {
         let text = self.config.standing_identity.as_ref();
         let text = text.unwrap_or(&self.identity);
-        format!("{}\n\n{}", text.trim_end(), crate::files::RULE)
+        let mut standing = format!("{}\n\n{}", text.trim_end(), crate::files::RULE);
+        if let Some(rule) = self.b.standing_rule(&self.kit.args.profile) {
+            standing = format!("{standing}\n\n{rule}");
+        }
+        standing
     }
 
     /// What the journal shows of the turns the core is recovering.
@@ -1341,7 +1456,7 @@ impl<B: Backend> Driver<B> {
         out
     }
 
-    fn prepare(&mut self, turn: TurnId, mut inputs: Vec<TurnInput>) {
+    fn prepare(&mut self, turn: TurnId, mut inputs: Vec<TurnInput>, continuity: Option<&str>) {
         if self.jpath.is_none() {
             // The session never opened: nothing is accepted here.
             return refuse(turn, RefusalReason::Unavailable, None);
@@ -1356,7 +1471,7 @@ impl<B: Backend> Driver<B> {
             std::process::exit(3);
         }
         self.kit.from_person = inputs.iter().any(render::from_person);
-        let prompt = match self.ready(&mut inputs) {
+        let prompt = match self.ready(&mut inputs, continuity) {
             Ok(prompt) => prompt,
             Err(e) => {
                 eprintln!("native unavailable: {e}");
@@ -1425,7 +1540,11 @@ impl<B: Backend> Driver<B> {
     /// Everything a prompt needs is there: its text. It begins with who the
     /// harness is and what came before this session until the harness showed
     /// that it took a turn, and so has read that: twice is harmless.
-    fn ready(&mut self, inputs: &mut [TurnInput]) -> Result<String, String> {
+    fn ready(
+        &mut self,
+        inputs: &mut [TurnInput],
+        continuity: Option<&str>,
+    ) -> Result<String, String> {
         let pictures = self.name_files(inputs)?;
         self.kit.choose_model()?;
         // What waits left in the stream is the old process's, and so before
@@ -1438,7 +1557,7 @@ impl<B: Backend> Driver<B> {
         let owed = !self.journal.taken();
         let seed = self.seed.as_deref().filter(|_| owed);
         let identity = (owed && self.b.identity_in_prompt()).then(|| self.standing());
-        let prompt = render::prompt(inputs, seed, identity.as_deref());
+        let prompt = render::prompt(inputs, seed, identity.as_deref(), continuity);
         self.b.show(&prompt, pictures, false)?;
         Ok(prompt)
     }
@@ -1446,11 +1565,53 @@ impl<B: Backend> Driver<B> {
     /// Names the files of each message in its text, for a model that opens
     /// them. Returns the pictures.
     fn name_files(&self, inputs: &mut [TurnInput]) -> Result<Vec<Picture>, String> {
+        if self.b.opens_files() {
+            self.by_reference(inputs);
+        }
         let mut pictures = Vec::new();
         for i in inputs.iter_mut().filter(|_| self.b.opens_files()) {
             pictures.extend(crate::files::named(&self.kit.args, i)?);
         }
         Ok(pictures)
+    }
+
+    /// A long request of another conversation goes by reference (#1802),
+    /// where the model opens files: a harness that cannot read a path gets
+    /// the whole text. The files the running turn and these inputs name are
+    /// never taken by the cleanup, nor any young enough for a turn to read.
+    fn by_reference(&self, inputs: &mut [TurnInput]) {
+        let most = self
+            .kit
+            .args
+            .option("inline-request-max")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(crate::files::INLINE_REQUEST_MAX);
+        let dir = self.kit.args.state_dir.join("requests");
+        let mut keep: HashSet<PathBuf> = self
+            .turn
+            .iter()
+            .flat_map(|a| a.inputs.iter().chain(&a.steers).chain(&a.waiting))
+            .filter_map(|i| crate::files::referenced(&i.text))
+            .collect();
+        let mut made = false;
+        for i in inputs.iter_mut() {
+            match crate::files::by_reference(&dir, i, most) {
+                Ok(Some(path)) => {
+                    keep.insert(path);
+                    made = true;
+                }
+                Ok(None) => {}
+                Err(e) => eprintln!("request kept inline: {e}"),
+            }
+        }
+        if made {
+            crate::files::prune(
+                &dir,
+                crate::files::REQUESTS_KEPT,
+                crate::files::REQUEST_MIN_AGE,
+                &keep,
+            );
+        }
     }
 
     fn steer(&mut self, turn: &TurnId, mut input: TurnInput) {
@@ -1711,6 +1872,12 @@ impl<B: Backend> Driver<B> {
                 self.busy = true;
             }
             Native::Busy => self.busy = true,
+            Native::Background(tasks) => {
+                if tasks != self.background {
+                    self.background.clone_from(&tasks);
+                    Kit::emit(&AdapterEvent::Background { tasks });
+                }
+            }
             Native::Woken(tool) => {
                 let turn = tool.and_then(|t| self.started_by.get(&t).cloned());
                 self.woken.push(turn);
@@ -1773,6 +1940,7 @@ impl<B: Backend> Driver<B> {
                 self.answer_tools();
             }
             Native::Unrefused => self.unrefused(),
+            Native::SteerRead(text) => self.steer_read(&text),
             Native::Work(spend) => {
                 if self.in_turn() {
                     self.accept();
@@ -1814,6 +1982,11 @@ impl<B: Backend> Driver<B> {
             Native::GoalSync { ok: false, .. } => {
                 let retry = Some(Instant::now() + Duration::from_millis(500));
                 self.sync_pending = Some((self.goal.revision, retry));
+            }
+            Native::Compacted => {
+                self.compacted = true;
+                let turn = self.turn.as_ref().map(|a| a.id.clone());
+                Kit::emit(&AdapterEvent::Compacted { turn });
             }
             Native::Controller(op) => {
                 let call = RequestId::new(self.kit.next_id("native"));
@@ -1947,14 +2120,16 @@ impl<B: Backend> Driver<B> {
         if self.words_steered(attempt, answer != SteerAnswer::Declined) {
             return;
         }
+        let at_read = answer == SteerAnswer::Joined && self.b.reports_steer_reads();
         let Some(a) = self.turn.as_mut() else { return };
         let Some(i) = a.steers.iter().position(|s| &s.attempt == attempt) else {
             return;
         };
         let steer = a.steers.remove(i);
-        if answer != SteerAnswer::Declined && render::from_person(&steer) {
-            a.words.owe();
-        }
+        let unread = answer != SteerAnswer::Declined
+            && render::from_person(&steer)
+            && a.words
+                .steered(render::steer(&steer), attempt.clone(), at_read);
         if answer == SteerAnswer::Queued {
             a.ended = false; // it runs next: another end follows
         }
@@ -1970,6 +2145,7 @@ impl<B: Backend> Driver<B> {
         Kit::emit(&AdapterEvent::Steered {
             attempt: attempt.clone(),
             ack,
+            unread,
         });
         if let Some(token) = stop {
             self.stop_hook(token);
@@ -2186,7 +2362,7 @@ impl<B: Backend> Driver<B> {
             return;
         };
         match decision {
-            ContinuationDecision::Continue { turn } if self.turn.is_some() => {
+            ContinuationDecision::Continue { turn, .. } if self.turn.is_some() => {
                 // Another turn holds the session: this continuation cannot run.
                 self.b.answer_stop(&mut self.kit, &token, None);
                 Kit::emit(&AdapterEvent::Outcome {
@@ -2199,7 +2375,7 @@ impl<B: Backend> Driver<B> {
                     stopped_early: None,
                 });
             }
-            ContinuationDecision::Continue { turn } => {
+            ContinuationDecision::Continue { turn, continuity } => {
                 self.journal.push(JTurn {
                     turn: turn.clone(),
                     attempts: Vec::new(),
@@ -2210,7 +2386,15 @@ impl<B: Backend> Driver<B> {
                 });
                 self.journal.busy = Some(turn.clone());
                 let mut a = Active::new(turn.clone(), true);
-                a.prompt = render::continuation(&self.goal.objective);
+                // The objective in full on the first continuation of this
+                // worker, on a new revision and after a compaction; else its
+                // revision only (#1802).
+                let full = continuity.is_some()
+                    || self.compacted
+                    || self.goal_told != Some(self.goal.revision);
+                a.prompt = render::continuation(&self.goal, full, continuity.as_deref());
+                self.goal_told = Some(self.goal.revision);
+                self.compacted = false;
                 a.granted = Some(revision);
                 self.turn = Some(a);
                 self.kit.from_person = false;
@@ -2270,6 +2454,13 @@ impl<B: Backend> Driver<B> {
                 objective: s("objective"),
             },
             "goal_clear" => ControllerOp::GoalClear,
+            "goal_wait" => match goal_wait(args) {
+                Ok(op) => op,
+                Err(why) => {
+                    let _ = reply.send(json!({ "ok": false, "text": why }));
+                    return;
+                }
+            },
             "create_topic" => ControllerOp::CreateTopic { name: s("name") },
             "consult" => ControllerOp::Consult {
                 to: ConversationId::new(s("to")),
@@ -2306,5 +2497,33 @@ impl<B: Backend> Driver<B> {
             .filter(|a| a.committed)
             .map(|a| a.id.clone());
         Kit::emit(&AdapterEvent::ControllerCall { call, turn, op });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use daimon_core::contract::{ControllerOp, WaitCondition};
+    use serde_json::json;
+
+    use super::goal_wait;
+
+    #[test]
+    fn goal_wait_takes_one_condition_and_no_command() {
+        let op =
+            goal_wait(&json!({ "reason": "CI", "unit": "ci.service", "deadline_seconds": 60 }));
+        assert_eq!(
+            op,
+            Ok(ControllerOp::GoalWait {
+                reason: "CI".into(),
+                on: WaitCondition::Unit {
+                    unit: "ci.service".into(),
+                    user: false
+                },
+                deadline_ms: Some(60_000),
+                every_ms: None,
+            })
+        );
+        assert!(goal_wait(&json!({ "reason": "x", "command": ["gh", "pr", "checks"] })).is_err());
+        assert!(goal_wait(&json!({ "reason": "x", "seconds": 5, "file": "/a" })).is_err());
     }
 }

@@ -47,6 +47,7 @@ fn f14_consultation_returning_before_its_turn_ends() {
             AdapterEvent::Steered {
                 attempt: input.attempt,
                 ack: SteerAck::Declined,
+                unread: false,
             },
         );
     }
@@ -202,7 +203,7 @@ fn continuation_audience_fixed_before_first_ack() {
         },
     );
     let Some(Request::Continuation {
-        decision: ContinuationDecision::Continue { turn },
+        decision: ContinuationDecision::Continue { turn, .. },
         ..
     }) = s.take_request(&sid, |r| matches!(r, Request::Continuation { .. }))
     else {
@@ -233,6 +234,7 @@ fn continuation_audience_fixed_before_first_ack() {
         AdapterEvent::Steered {
             attempt: steered[0].attempt.clone(),
             ack: SteerAck::Incorporated,
+            unread: false,
         },
     );
     s.event(
@@ -361,7 +363,7 @@ fn continuation_destination_fixed_by_the_first_offer() {
         },
     );
     let Some(Request::Continuation {
-        decision: ContinuationDecision::Continue { turn },
+        decision: ContinuationDecision::Continue { turn, .. },
         ..
     }) = s.take_request(&sid, |r| matches!(r, Request::Continuation { .. }))
     else {
@@ -393,6 +395,7 @@ fn continuation_destination_fixed_by_the_first_offer() {
         AdapterEvent::Steered {
             attempt: steered[0].attempt.clone(),
             ack: SteerAck::Incorporated,
+            unread: false,
         },
     );
     s.complete(&sid, &turn, "continued, for the app");

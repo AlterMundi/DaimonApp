@@ -75,6 +75,14 @@ pub enum Author {
         /// read it from its own record. Shown and kept; it gives the
         /// receiver no authority of a human's (#1634).
         parent: Option<HumanParent>,
+        /// How many consultations led to the request on the sender's side
+        /// (#1783 review): the chain-length limit holds across entries.
+        #[serde(default, skip_serializing_if = "is_zero")]
+        depth: u32,
+        /// The request is an arbiter consultation (#1783 review): the turn
+        /// that serves it answers once, with no goal and no forwarding.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        arbiter: bool,
     },
     /// Someone who wrote into the native session directly (`external_writer`).
     ExternalWriter {
@@ -224,6 +232,21 @@ pub struct Receipts {
     pub incorporation: Option<Timestamp>,
     /// When the last part of its answer was published.
     pub publication: Option<Timestamp>,
+    /// What the person's surface shows on it (review of #1777, round 2):
+    /// `Some` for every person's message received since this was recorded,
+    /// with the last stage the surface confirmed it shows. A message whose
+    /// stage is final and not the one shown is still owed its reaction,
+    /// after any restart, until the surface confirms it. `None`: nothing is
+    /// owed (another author, or a message from before).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shown: Option<Shown>,
+}
+
+/// The stage a surface last confirmed it shows on a person's message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+pub struct Shown {
+    /// The stage; `None` before the first final one is confirmed.
+    pub stage: Option<crate::observe::ReceiptStage>,
 }
 
 /// The queue phase of an original (A.3 Queue).
@@ -525,6 +548,12 @@ pub struct Turn {
     pub deadline: Timestamp,
     /// When an interrupt was requested and why, if one was.
     pub interrupt_requested: Option<(Timestamp, InterruptReason)>,
+    /// When the core asked it to end at rest for a person's message that
+    /// came meanwhile, where the harness cannot take one into a running turn
+    /// (contract 1.11, emulated steer). Asked once; nothing is stopped by it
+    /// before the turn is at rest, and it may end by itself first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rest_requested: Option<Timestamp>,
     /// Latest progress drafts (bounded).
     pub progress: Vec<String>,
     /// Consultations opened from this turn.
@@ -537,6 +566,21 @@ pub struct Turn {
     /// outcome.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub refused: Vec<Option<String>>,
+    /// Steers it took whose model has not read them yet (1.12, #1795): its
+    /// words and notices do not answer them yet.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unread: Vec<OriginalId>,
+    /// Steers its model read before the harness acknowledged them: its words
+    /// and notices answer them from that read.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub read: Vec<OriginalId>,
+    /// For each steer its model read, how many messages the turn had
+    /// completed then: only those after it may answer it (#1795 review r6).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub heard: Vec<(OriginalId, u32)>,
+    /// How many messages the turn completed while it ran (`message`).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub messages: u32,
 }
 
 impl Turn {
@@ -828,6 +872,17 @@ pub enum TopicCreationState {
         /// Since when.
         since: Timestamp,
     },
+    /// Created on the surface (its identity is known) and its owner not
+    /// recorded yet: never posted again; only the owner's record is retried.
+    Posted {
+        /// The new topic (its thread on Telegram).
+        thread: String,
+        /// When the surface confirmed it.
+        at: Timestamp,
+        /// Why the last record of its owner failed, if one did.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        assign_error: Option<String>,
+    },
     /// Created, and owned by this core.
     Created {
         /// The new topic (its thread on Telegram).
@@ -835,7 +890,8 @@ pub enum TopicCreationState {
         /// When.
         at: Timestamp,
     },
-    /// The surface refused it; nothing was created.
+    /// Not created: the surface refused it, or a Stop withdrew it before it
+    /// was posted.
     Failed {
         /// Why, as the surface said it.
         reason: String,
@@ -880,6 +936,16 @@ pub struct TopicCreation {
     /// The conversation was told how it ended.
     #[serde(default)]
     pub told: bool,
+    /// The conversation was told it was created but its owner could not
+    /// be recorded yet (once).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub told_unowned: bool,
+    /// A Stop of its conversation came while it was being posted (review of
+    /// #1779, round 2): if the surface's answer then proves it was never
+    /// posted, it is withdrawn, not asked again (a Resume in between
+    /// included). A confirmed or uncertain post keeps its own outcome.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stopped_while_posting: bool,
 }
 
 /// The consulted side's scope.
@@ -1040,6 +1106,152 @@ pub struct Goal {
     /// new external result lifts it (#1636).
     #[serde(default)]
     pub braked: Option<Brake>,
+    /// The goal waits: it stays active (its authority, revision and native
+    /// mirror are an active goal's), but no continuation is turned into a
+    /// turn until something wakes it: any inbound item, the end of the
+    /// harness's background work, or a timer or watch of the core. Durable:
+    /// a waiting goal resumes as waiting after a restart.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiting: Option<GoalWait>,
+    /// A wake not yet taken by a turn: what woke the goal, bound to the
+    /// revision it woke at. Stored, so neither a restart nor a turn refused
+    /// before work loses it; a new revision (a new goal, a pause) voids it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub woken: Option<GoalWake>,
+}
+
+/// What woke a goal, until a turn takes it ([`Goal::woken`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct GoalWake {
+    /// The goal revision it woke at: only a continuation of that revision
+    /// takes it.
+    pub revision: u64,
+    /// What woke it.
+    pub evidence: String,
+    /// Why it had waited.
+    pub reason: String,
+    /// Not before then: after its background work the harness's own turn
+    /// comes first.
+    pub due: Timestamp,
+    /// The harness's own notification reopens the native turn, so a
+    /// continuation the harness asks for takes it too.
+    #[serde(default)]
+    pub native: bool,
+    /// The core's turn that carries it, once one started. A turn that ended
+    /// without taking it (withdrawn, refused before work, lost in a restart)
+    /// leaves it to the next one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn: Option<TurnId>,
+}
+
+/// Why and until when a goal waits ([`Goal::waiting`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct GoalWait {
+    /// Why, as shown to the human.
+    pub reason: String,
+    /// What wakes it, besides any inbound item.
+    pub on: WakeOn,
+    /// It wakes then anyway, whatever the condition.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deadline: Option<Timestamp>,
+    /// How often a polled condition (unit, file) is checked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub every_ms: Option<u64>,
+    /// Who parked it.
+    pub by: WaitBy,
+    /// Since when.
+    pub since: Timestamp,
+}
+
+/// Who parked a goal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum WaitBy {
+    /// The harness reported background work at a continuation request.
+    Harness,
+    /// The model called `goal_wait`.
+    Model,
+    /// The core backed off after a continuation that made no progress, or
+    /// re-checks a wait whose wake can no longer come.
+    Core,
+}
+
+/// What wakes a waiting goal. Every condition is checked by the core or
+/// reported by the harness: never by a model.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum WakeOn {
+    /// Only an inbound item (a human message, a session request, a
+    /// consultation's result, a message of the core) or the deadline.
+    Message,
+    /// The end of the harness's own background work (its background
+    /// tasks): the harness's notification reopens the native turn.
+    Background {
+        /// The tasks pending, as the harness describes them.
+        tasks: Vec<String>,
+    },
+    /// A time.
+    Time {
+        /// When.
+        at: Timestamp,
+    },
+    /// A systemd unit that is no longer active (inactive, failed or gone).
+    Unit {
+        /// Unit name.
+        unit: String,
+        /// The user's manager (`systemctl --user`).
+        #[serde(default)]
+        user: bool,
+    },
+    /// A file that exists and was modified after the wait began.
+    File {
+        /// Absolute path.
+        path: String,
+    },
+}
+
+impl WakeOn {
+    /// A short description, as shown to the human.
+    pub fn describe(&self) -> String {
+        match self {
+            Self::Message => "a message or a result".into(),
+            Self::Background { tasks } if tasks.is_empty() => {
+                "the end of the harness's background work".into()
+            }
+            Self::Background { tasks } => format!(
+                "the end of the harness's background work ({})",
+                tasks.join("; ")
+            ),
+            Self::Time { at } => format!("time {}", short_time(*at)),
+            Self::Unit { unit, user } => format!(
+                "unit {unit}{} no longer active",
+                if *user { " (user)" } else { "" }
+            ),
+            Self::File { path } => format!("file {path} present or changed"),
+        }
+    }
+}
+
+impl GoalWait {
+    /// The line shown to the human: `goal waiting: <reason>, wakes on
+    /// <condition>`.
+    pub fn describe(&self) -> String {
+        let deadline = self
+            .deadline
+            .map(|d| format!(" or at {}", short_time(d)))
+            .unwrap_or_default();
+        format!(
+            "goal waiting: {}, wakes on {}{deadline} or any message",
+            self.reason,
+            self.on.describe()
+        )
+    }
+}
+
+/// A time to the second, UTC (`2026-12-20T10:00:00Z`).
+fn short_time(t: Timestamp) -> String {
+    let full = t.rfc3339();
+    full.get(..19).map_or(full.clone(), |s| format!("{s}Z"))
 }
 
 /// A brake on one goal revision (review B4, M3-1).
@@ -1167,6 +1379,10 @@ pub struct Session {
     pub external_writes: bool,
     /// A relocation the adapter has not confirmed yet.
     pub relocating_to: Option<String>,
+    /// When the harness last compacted the native context, until a prompt
+    /// carried the continuity block that repairs it (1.13, #1802).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compacted: Option<Timestamp>,
 }
 
 /// A conversation stop requested by the human (C8).
@@ -1232,6 +1448,11 @@ pub struct Conversation {
     /// certain: never published, shown by `observe` (#1680).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub kept_texts: Vec<KeptText>,
+    /// The surface it lives on, as its host configured it: where what it
+    /// makes on its own (a topic) is made, whoever wrote last or if nobody
+    /// has written yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub home_surface: Option<Surface>,
 }
 
 /// A text a native session wrote outside any turn, kept until the request
@@ -1271,6 +1492,10 @@ pub struct Automatic {
     pub turn: Option<TurnId>,
     /// The pause, until something new arrives.
     pub paused: Option<LoopPause>,
+    /// What the last continuation that ran no tool said, reduced to its
+    /// letters: one that says the same again made no progress.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub said: Option<String>,
 }
 
 impl Automatic {

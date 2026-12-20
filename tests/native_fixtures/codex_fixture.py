@@ -152,6 +152,10 @@ class AppServer:
         if not self.chatgpt_only or params.get('modelProvider') != 'openai':
             return 'this thread could use the API key: a route billed per use'
         config = params.get('config') or {}
+        # What the thread was configured with, for the checks.
+        (self.state / 'codex-thread-params.json').write_text(json.dumps(
+            {'sandbox': params.get('sandbox'), 'features': config.get('features'),
+             'memories': config.get('memories')}))
         user, project, plugins = self.ambient(params.get('cwd') or self.cwd)
         servers = merge(merge(user, project), config.get('mcp_servers') or {})
         if (config.get('features') or {}).get('plugins') is not False:
@@ -166,6 +170,7 @@ class AppServer:
         state = (params.get('config') or {}).get('hooks.state') or {}
         self.trusted = state.get(HOOK_KEY, {}).get('trusted_hash') == HOOK_HASH
         # Full access runs every tool; any other sandbox asks, and `never` refuses.
+        # Without one, the fixture's own configuration has no full access.
         self.ask = params.get('approvalPolicy') == 'never' and params.get('sandbox') != 'danger-full-access'
         self.use_servers(servers, self.ask)
         if params.get('cwd'):
@@ -330,17 +335,36 @@ class AppServer:
         self.save()
         self.note('item/completed', {'turnId': turn['id'], 'item': item, 'completedAtMs': int(time.time() * 1000)})
 
+    def allowed(self, turn, tool):
+        """The PreToolUse hook's answer to a call."""
+        if not (self.hook and self.trusted):
+            return True
+        r = subprocess.run(['/bin/sh', '-c', self.hook], capture_output=True, text=True, env={}, input=json.dumps({
+            'session_id': self.thread['id'], 'turn_id': turn['id'], 'hook_event_name': 'PreToolUse',
+            'tool_name': 'Bash', 'tool_input': {'command': 'true'}, 'tool_use_id': tool}))
+        out = json.loads(r.stdout).get('hookSpecificOutput', {}) if r.stdout.strip() else {}
+        return out.get('permissionDecision') != 'deny'
+
+    def early_tool(self, turn, text):
+        """One call around a steer's answer and read, recorded as `early`
+        with whether it ran."""
+        time.sleep(0.2)  # what came before reached the adapter
+        tool = f'early-{uuid.uuid4()}'
+        ran = self.allowed(turn, tool)
+        if ran:
+            self.note('item/started', {'turnId': turn['id'], 'item': {'type': 'commandExecution', 'id': tool}})
+        self.note('thread/tokenUsage/updated', {'turnId': turn['id'], 'tokenUsage': {}})
+        if ran:
+            self.item(turn, {'type': 'commandExecution', 'id': tool, 'status': 'completed'})
+        name = strip(text).split('\n\n')[-1].split(': ', 1)[-1][:40]
+        self.native.record.setdefault('effects', []).append({'early': ran, 'for': name, 't': time.time()})
+        self.native.save()
+        time.sleep(0.2)
+
     def first_work(self, turn, d, text):
         """As codex-cli 0.177.4 does: a refused call is no item, and the
         step's token usage comes after its parallel hooks."""
-        def allowed(tool):
-            if not (self.hook and self.trusted):
-                return True
-            r = subprocess.run(['/bin/sh', '-c', self.hook], capture_output=True, text=True, env={}, input=json.dumps({
-                'session_id': self.thread['id'], 'turn_id': turn['id'], 'hook_event_name': 'PreToolUse',
-                'tool_name': 'Bash', 'tool_input': {'command': 'true'}, 'tool_use_id': tool}))
-            out = json.loads(r.stdout).get('hookSpecificOutput', {}) if r.stdout.strip() else {}
-            return out.get('permissionDecision') != 'deny'
+        allowed = lambda tool: self.allowed(turn, tool)  # noqa: E731
 
         def start(tools, step):
             tools = [f'{t}-{uuid.uuid4()}' for t in tools]
@@ -424,6 +448,12 @@ class AppServer:
                 return self.finish(turn, 'failed', err)
         self.item(turn, {'type': 'userMessage', 'id': str(uuid.uuid4()), 'content': [{'type': 'text', 'text': text}]})
         soak_mark(self.state, d, 'committed')
+        if d.get('compact'):
+            # Codex 0.177 reports a compaction as an item, then the older notice.
+            item = {'type': 'contextCompaction', 'id': str(uuid.uuid4())}
+            self.note('item/started', {'turnId': tid, 'item': item})
+            self.item(turn, item)
+            self.note('thread/compacted', {'threadId': self.thread['id'], 'turnId': tid})
         if d.get('lost_outcome_once') and self.native.once('lost_outcome', text):
             self.note('item/agentMessage/delta', {'turnId': tid, 'itemId': 'x', 'delta': 'Draft of an answer whose outcome will be lost'})
             while True:
@@ -494,11 +524,22 @@ class AppServer:
                 s = ''.join(i.get('text', '') for i in p.get('input', []))
                 steered.append(s)
                 self.native.received('steer', s)
-                turn['items'].append({'type': 'userMessage', 'id': str(uuid.uuid4()), 'content': [{'type': 'text', 'text': s}]})
-                self.save()
-                if not d.get('steer_silent'):
-                    self.ok(msg, {'turnId': tid})
-                self.first_work(turn, parse(s), s)
+                # Taken now, read at the model's next step: `said_before_read`
+                # completes a message written before that step. `steer_seq`
+                # orders the answer (ack), the read, a message (said) and a
+                # tool call (tool), e.g. `read+tool+ack` (review r2 of #1795).
+                sd = parse(s)
+                seq = sd.get('steer_seq') or ('ack+said+read' if sd.get('said_before_read') else 'ack+read')
+                for step in seq.split('+'):
+                    if step == 'ack' and not d.get('steer_silent'):
+                        self.ok(msg, {'turnId': tid})
+                    elif step == 'said':
+                        self.item(turn, {'type': 'agentMessage', 'id': str(uuid.uuid4()), 'text': 'Still on it', 'phase': 'commentary'})
+                    elif step == 'read':
+                        self.item(turn, {'type': 'userMessage', 'id': str(uuid.uuid4()), 'content': [{'type': 'text', 'text': s}]})
+                    elif step == 'tool':
+                        self.early_tool(turn, s)
+                self.first_work(turn, sd, s)
                 continue
             self.deferred.append(msg)
         if d.get('long_tool'):

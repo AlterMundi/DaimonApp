@@ -7,11 +7,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::Serialize;
 
 use crate::engine::Core;
-use crate::ids::{ConversationId, OriginalId, SessionId, TurnId};
+use crate::error::CoreError;
+use crate::events::EventKind;
+use crate::ids::{ConversationId, OriginalId, SessionId, Timestamp, TurnId};
 use crate::model::{
-    Attempt, Author, Consultation, Delivery, DeliveryKind, EarlyStop, Goal, Hold, InputKind,
-    KeptText, LoopPause, Obligation, Phase, Receipts, SessionState, Surface, TurnKind, TurnResult,
-    TurnState,
+    Attempt, Author, Consultation, Delivery, DeliveryKind, DeliveryState, EarlyStop, Goal, Hold,
+    InputKind, KeptText, LoopPause, Obligation, Phase, Receipts, SessionState, Shown, Surface,
+    TurnKind, TurnResult, TurnState,
 };
 
 /// Everything observable about the core's state.
@@ -68,9 +70,15 @@ pub struct ConversationView {
     /// Paused by the loop brake, with its reason, until a human message or
     /// a new external result (#1636).
     pub loop_paused: Option<LoopPause>,
+    /// Its goal waits: `goal waiting: <reason>, wakes on <condition>`, so
+    /// the human sees the state without the model saying anything.
+    pub goal_waiting: Option<String>,
     /// Texts written outside any turn and kept, unpublished, because the
     /// request that started the work is not certain (#1680).
     pub kept_texts: Vec<KeptText>,
+    /// The harness compacted its context at this time, and the continuity
+    /// block that repairs it has not reached it yet (#1802).
+    pub compacted: Option<crate::ids::Timestamp>,
 }
 
 /// One original.
@@ -193,6 +201,89 @@ impl Observation {
     }
 }
 
+/// The stage a surface may show on a person's message (#1776), each backed
+/// by the core's own evidence, never by a guess.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Serialize,
+    serde::Deserialize,
+    schemars::JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum ReceiptStage {
+    /// The core received it (its reception receipt).
+    Received,
+    /// The harness acknowledged it: it has it and works on it (incorporation).
+    Incorporated,
+    /// Its answer was published, every part of it (publication).
+    Answered,
+    /// Retained unsent until capacity or a usage window allows it.
+    Held,
+    /// Its turn ended without an answer for it: uncertain, kept for
+    /// reconciliation, or with nothing it may see.
+    Failed,
+    /// Its turn was interrupted: the person's own Stop, not a failure, so
+    /// nothing is shown.
+    Withdrawn,
+}
+
+/// One person's message and the stage a surface may show on it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SurfaceReceipt {
+    /// The original.
+    pub original: OriginalId,
+    /// Its conversation.
+    pub conversation: ConversationId,
+    /// The surface's own message (for Telegram, its message id).
+    pub message: Option<String>,
+    /// Its stage now.
+    pub stage: ReceiptStage,
+}
+
+/// The stage of a person's message; none for anything else (a module, a
+/// conversation, a session) or one settled by an explicit resolve.
+fn surface_receipt(o: &crate::model::Original) -> Option<SurfaceReceipt> {
+    if !matches!(o.author, Author::Human { .. }) {
+        return None;
+    }
+    let taken = o.receipts.incorporation.is_some();
+    let stage = match &o.phase {
+        Phase::Queued | Phase::Submitting | Phase::Accepted if taken => ReceiptStage::Incorporated,
+        Phase::Queued | Phase::Submitting | Phase::Accepted => ReceiptStage::Received,
+        Phase::Answered if o.receipts.publication.is_some() => ReceiptStage::Answered,
+        Phase::Answered => ReceiptStage::Incorporated,
+        Phase::RetainedUnsent { .. } => ReceiptStage::Held,
+        Phase::Uncertain { .. } | Phase::Reconciliation { .. } | Phase::Unanswered { .. } => {
+            ReceiptStage::Failed
+        }
+        Phase::Interrupted => ReceiptStage::Withdrawn,
+        Phase::Resolved { .. } => return None,
+    };
+    Some(SurfaceReceipt {
+        original: o.id.clone(),
+        conversation: o.conversation.clone(),
+        message: o.return_address.message.clone(),
+        stage,
+    })
+}
+
+/// A message whose final stage its surface has not confirmed showing.
+fn owed_final(o: &crate::model::Original) -> Option<SurfaceReceipt> {
+    let shown = o.receipts.shown?;
+    let r = surface_receipt(o)?;
+    let final_stage = matches!(
+        r.stage,
+        ReceiptStage::Answered | ReceiptStage::Failed | ReceiptStage::Withdrawn
+    );
+    (final_stage && shown.stage != Some(r.stage)).then_some(r)
+}
+
 /// One turn.
 #[derive(Debug, Clone, Serialize)]
 pub struct TurnView {
@@ -215,6 +306,9 @@ pub struct TurnView {
     /// The harness stopped its answer early, as reported (#1637).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stopped_early: Option<EarlyStop>,
+    /// The core asked it to end at rest for a person's message that came
+    /// meanwhile (emulated steer, contract 1.11).
+    pub rest_requested: bool,
 }
 
 /// A running turn's latest draft, for a surface's projection.
@@ -297,6 +391,155 @@ impl Core {
             .collect()
     }
 
+    /// What a surface may show on a person's own messages (#1776): the stage
+    /// of each of these originals from `surface`, read from the core's
+    /// evidence only. Recovered by id, for a consumer woken by the outbox (a1).
+    pub fn surface_receipts(&self, ids: &[OriginalId], surface: Surface) -> Vec<SurfaceReceipt> {
+        ids.iter()
+            .filter_map(|id| self.state.originals.get(id))
+            .filter(|o| o.surface == surface)
+            .filter_map(surface_receipt)
+            .collect()
+    }
+
+    /// The same for every original from `surface` still in progress: what a
+    /// consumer that starts, or whose outbox cursor fell behind, rebuilds
+    /// from (the history needs none).
+    pub fn surface_receipts_in_progress(&self, surface: Surface) -> Vec<SurfaceReceipt> {
+        self.state
+            .originals
+            .values()
+            .filter(|o| o.surface == surface)
+            .filter(|o| !o.phase.is_terminal() || self.awaits_publication(o))
+            .filter_map(surface_receipt)
+            .chain(
+                // A final stage the surface has not confirmed it shows
+                // (review of #1777, round 2): a restart between the
+                // publication and the reaction loses nothing.
+                self.state
+                    .originals
+                    .values()
+                    .filter(|o| o.surface == surface && o.phase.is_terminal())
+                    .filter(|o| !self.awaits_publication(o))
+                    .filter_map(owed_final),
+            )
+            .collect()
+    }
+
+    /// The surface confirms it shows `stage` on a person's message (review
+    /// of #1777, round 2). Only a final stage is recorded (the others are
+    /// rebuilt from what is in progress): once it is, the message is no
+    /// longer owed its reaction. A stage that is not the message's own is
+    /// ignored.
+    pub fn surface_receipt_shown(
+        &mut self,
+        now: Timestamp,
+        original: &OriginalId,
+        stage: ReceiptStage,
+    ) -> Result<(), CoreError> {
+        let final_stage = matches!(
+            stage,
+            ReceiptStage::Answered | ReceiptStage::Failed | ReceiptStage::Withdrawn
+        );
+        self.run(now, |core| {
+            let o = core
+                .state
+                .originals
+                .get(original)
+                .ok_or_else(|| CoreError::UnknownOriginal(original.clone()))?;
+            let current = surface_receipt(o).map(|r| r.stage);
+            if !final_stage
+                || current != Some(stage)
+                || o.receipts.shown.is_none_or(|s| s.stage == Some(stage))
+            {
+                return Ok(());
+            }
+            let mut o = o.clone();
+            o.receipts.shown = Some(Shown { stage: Some(stage) });
+            core.put_original(o);
+            Ok(())
+        })
+    }
+
+    /// An answered original whose answer is not published yet: its stage
+    /// still changes, with the publication (review of #1777, item 1).
+    fn awaits_publication(&self, o: &crate::model::Original) -> bool {
+        matches!(o.phase, Phase::Answered)
+            && o.receipts.publication.is_none()
+            && self.state.deliveries.values().any(|d| {
+                matches!(d.kind, DeliveryKind::Answer | DeliveryKind::File)
+                    && d.covers.contains(&o.id)
+                    && !matches!(d.state, DeliveryState::Published { .. })
+            })
+    }
+
+    /// What changed on a person's messages from `surface` since the outbox
+    /// position `after` (a1): the stage of every original an event after it
+    /// names, and of those in `follow`; rebuilt from what is in progress
+    /// when the outbox was compacted past `after`. Returns the position read
+    /// up to.
+    pub fn surface_receipt_changes(
+        &self,
+        after: u64,
+        follow: Vec<OriginalId>,
+        surface: Surface,
+    ) -> (u64, Vec<SurfaceReceipt>) {
+        let (first, last) = self.store().outbox_bounds().unwrap_or((0, 0));
+        let mut ids = follow;
+        let next = if first > after + 1 {
+            ids.extend(
+                self.surface_receipts_in_progress(surface)
+                    .into_iter()
+                    .map(|r| r.original),
+            );
+            last
+        } else {
+            let events = self.store().events_after(after, 1_000).unwrap_or_default();
+            let next = events.last().map_or(after, |(seq, _)| *seq);
+            ids.extend(events.into_iter().flat_map(|(_, e)| {
+                match e.kind {
+                    EventKind::OriginalReceived { original, .. }
+                    | EventKind::PhaseChanged { original, .. } => vec![original],
+                    // A publication settles the originals it covers without a
+                    // phase change: the delivery event names them.
+                    EventKind::Delivery { delivery, .. } => self
+                        .state
+                        .deliveries
+                        .get(&delivery)
+                        .map(|d| d.covers.clone())
+                        .unwrap_or_default(),
+                    _ => Vec::new(),
+                }
+            }));
+            next
+        };
+        ids.sort();
+        ids.dedup();
+        (next, self.surface_receipts(&ids, surface))
+    }
+
+    /// The conversations where a turn serving a person's message from
+    /// `surface` is at work now and may still speak (#1776): a running turn,
+    /// not being interrupted, not held, not stopped. Only live turns are
+    /// looked at (a1).
+    pub fn working(&self, surface: Surface) -> Vec<ConversationId> {
+        let mut found: Vec<ConversationId> = self
+            .live_turns()
+            .filter(|t| self.may_speak(t))
+            .filter(|t| {
+                t.originals.iter().any(|id| {
+                    self.state.originals.get(id).is_some_and(|o| {
+                        o.surface == surface && matches!(o.author, Author::Human { .. })
+                    })
+                })
+            })
+            .map(|t| t.conversation.clone())
+            .collect();
+        found.sort();
+        found.dedup();
+        found
+    }
+
     /// The conversation of an original, or of the first original a
     /// delivery covers (looked up by id, not through the full view).
     pub fn conversation_of(
@@ -345,10 +588,17 @@ impl Core {
                     }),
                     workspace: c.workspace.clone(),
                     relocating_to: session.and_then(|s| s.relocating_to.clone()),
+                    compacted: session.and_then(|s| s.compacted),
                     native_session: session.and_then(|s| s.native_session.clone()),
                     identity: session.and_then(|s| s.identity.clone()),
                     external_writes: session.is_some_and(|s| s.external_writes),
                     loop_paused: c.automatic.paused.clone(),
+                    goal_waiting: s
+                        .goals
+                        .get(&c.id)
+                        .filter(|g| g.status == crate::model::GoalStatus::Active)
+                        .and_then(|g| g.waiting.as_ref())
+                        .map(crate::model::GoalWait::describe),
                     kept_texts: c.kept_texts.clone(),
                 }
             })
@@ -423,6 +673,7 @@ impl Core {
                 originals: t.originals.clone(),
                 progress: t.progress.clone(),
                 stopped_early: t.stopped_early.clone(),
+                rest_requested: t.rest_requested.is_some(),
             })
             .collect();
         Observation {

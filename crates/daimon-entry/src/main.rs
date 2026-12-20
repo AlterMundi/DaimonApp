@@ -27,7 +27,9 @@
 //!
 //! `daimon-entry <config.json>`; see [`Config`]. When ready it writes
 //! `{"status": "127.0.0.1:PORT", "pid": N}` to `ready_file`.
-//! Status (loopback): `GET /v1/health`, `GET /v1/observe`.
+//! Status (loopback): `GET /v1/health`, `GET /v1/observe`; with a
+//! `control_secret`, the operator's controls (`POST /v1/renew`, also
+//! `daimon-entry renew <config.json> --reason TEXT`; see [`operator`]).
 
 #![forbid(unsafe_code)]
 
@@ -38,6 +40,7 @@ mod identity;
 mod ingress;
 mod ledger;
 mod media;
+mod operator;
 mod role;
 mod telegram;
 
@@ -45,14 +48,15 @@ use std::io::Write as _;
 use std::net::TcpListener;
 use std::path::PathBuf;
 use std::process::Command;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use daimon_core::contract::AdapterConfig;
 use daimon_core::engine::NewConversation;
 use daimon_core::host::{Host, HostHandle, Launcher};
 use daimon_core::ids::{ConversationId, HarnessName, HumanId, SessionId, SystemClock, Timestamp};
-use daimon_core::model::{Author, Embodiment};
+use daimon_core::model::{Author, Embodiment, Surface};
+use daimon_core::report::{PendingReports, Report};
 use daimon_core::{Core, CoreConfig, CoreError, Store};
 use daimon_engine_flag::{ConversationKey, Engine, FlagStore};
 use serde::Deserialize;
@@ -85,6 +89,11 @@ pub(crate) struct Config {
     /// Telegram writes per chat at most once per this many milliseconds.
     #[serde(default = "pacing")]
     pub telegram_pacing_ms: u64,
+    /// The bot account this entry writes as. Every entry of the same flag
+    /// store with the same name shares one write budget and one rate-limit
+    /// hold (J13, F15). Default: one bot per flag store.
+    #[serde(default = "telegram_bot")]
+    pub telegram_bot: String,
     /// Loopback address of the status port (`127.0.0.1:0` picks one).
     pub status: String,
     /// Where readiness is written.
@@ -120,6 +129,10 @@ pub(crate) struct Config {
     /// this conversation asks no other.
     #[serde(default)]
     pub ask_outside: bool,
+    /// The file with the secret of the operator's controls on the status
+    /// port (only the entry's user can read it). None: no control is served.
+    #[serde(default)]
+    pub control_secret: Option<PathBuf>,
     /// The conversation's role in the daimon (#1785): `{"name": "general"}`
     /// gives it the general's duties (role.rs). None: a topic like any other.
     #[serde(default)]
@@ -152,6 +165,10 @@ fn reap(handle: &HostHandle, config: &Config) {
 
 fn pacing() -> u64 {
     1_000
+}
+
+fn telegram_bot() -> String {
+    "telegram".into()
 }
 
 /// The adapter a session runs with.
@@ -208,6 +225,8 @@ pub(crate) struct Tunables {
     interrupt_grace_ms: Option<u64>,
     retry_backoff_ms: Option<u64>,
     consultation_deadline_ms: Option<u64>,
+    /// The first re-check after a goal continuation that ran no tool (0: none).
+    wait_backoff_ms: Option<u64>,
 }
 
 struct EntryLauncher {
@@ -289,6 +308,46 @@ impl Flag {
     }
 }
 
+/// Opened once the ingress has applied every Stop the journal held for this
+/// conversation at start (review of #1779, round 2): the Telegram writer
+/// waits for it, so a restart never posts a creation or a reply ahead of a
+/// Stop admitted while the entry was down.
+#[derive(Default)]
+pub(crate) struct StartGate {
+    open: Mutex<bool>,
+    changed: Condvar,
+}
+
+impl StartGate {
+    /// Lets the writer start.
+    pub fn open(&self) {
+        if let Ok(mut open) = self.open.lock()
+            && !*open
+        {
+            *open = true;
+            self.changed.notify_all();
+        }
+    }
+
+    /// Whether it is open.
+    pub fn is_open(&self) -> bool {
+        self.open.lock().is_ok_and(|o| *o)
+    }
+
+    /// Waits until it is open.
+    pub fn wait(&self) {
+        let Ok(mut open) = self.open.lock() else {
+            return;
+        };
+        while !*open {
+            match self.changed.wait(open) {
+                Ok(o) => open = o,
+                Err(_) => return,
+            }
+        }
+    }
+}
+
 /// Milliseconds since the epoch.
 pub(crate) fn now() -> u64 {
     Timestamp::now().0
@@ -305,6 +364,36 @@ pub(crate) fn call<R: Send + 'static>(
     })
 }
 
+/// Asks the core to record the results this writer holds (see
+/// [`daimon_core::report`]): whether none is left, or `None` when the host
+/// is gone. One the core could not write stays held and is asked again on
+/// the writer's next pass; the operation it reports is never repeated for it.
+pub(crate) fn record<R: Report>(
+    handle: &HostHandle,
+    reports: &mut PendingReports<R>,
+) -> Option<bool> {
+    if reports.is_empty() {
+        return Some(true);
+    }
+    let mut held = std::mem::take(reports);
+    let Some((held, done)) = handle.call(move |host: &mut Host| {
+        let now = host.now();
+        let done = held.record(&mut host.core, now);
+        (held, done)
+    }) else {
+        // The host is gone, and the writer with it.
+        return None;
+    };
+    for (operation, e) in &done.settled {
+        eprintln!("daimon-entry: {operation}: settled already ({e})");
+    }
+    if let Some((operation, e)) = &done.failed {
+        eprintln!("daimon-entry: {operation}: not recorded ({e}); its record is retried");
+    }
+    *reports = held;
+    Some(reports.is_empty())
+}
+
 /// The paired human as an author.
 pub(crate) fn human(config: &Config) -> Author {
     Author::Human {
@@ -313,8 +402,12 @@ pub(crate) fn human(config: &Config) -> Author {
 }
 
 fn main() {
-    let path = std::env::args().nth(1).unwrap_or_else(|| {
-        eprintln!("usage: daimon-entry <config.json>");
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("renew") {
+        std::process::exit(operator::cli(&args[1..]));
+    }
+    let path = args.first().cloned().unwrap_or_else(|| {
+        eprintln!("usage: daimon-entry <config.json> | renew <config.json> --reason TEXT");
         std::process::exit(2);
     });
     let config: Config = match std::fs::read(&path)
@@ -341,6 +434,7 @@ fn core_config(config: &Config) -> CoreConfig {
         turn_max_ms: t.turn_max_ms.unwrap_or(d.turn_max_ms),
         interrupt_grace_ms: t.interrupt_grace_ms.unwrap_or(d.interrupt_grace_ms),
         retry_backoff_ms: t.retry_backoff_ms.unwrap_or(d.retry_backoff_ms),
+        wait_backoff_ms: t.wait_backoff_ms.unwrap_or(d.wait_backoff_ms),
         consultation_deadline_ms: t
             .consultation_deadline_ms
             .unwrap_or(d.consultation_deadline_ms),
@@ -396,6 +490,9 @@ fn bind_home(
         Ok(()) | Err(CoreError::ConversationExists(_)) => {}
         Err(e) => return Err(e),
     }
+    // It lives on Telegram: what it makes on its own (a topic) is made
+    // there even before any human has written.
+    core.set_home_surface(now, &home, Surface::Telegram)?;
     // It asks no other conversation until #1728 gives a route: an earlier
     // entry may have saved some it could, and nobody would take the question.
     core.set_reachable(now, &home, Vec::new())?;
@@ -465,6 +562,7 @@ fn run(config: Config) -> Result<(), String> {
     if let Some(file) = &config.relay_secret {
         media::secret(file)?;
     }
+    let control = operator::control_secret(&config)?;
     let standing = config
         .standing_identity
         .as_ref()
@@ -522,9 +620,11 @@ fn run(config: Config) -> Result<(), String> {
     let handle = host.handle();
     let config = Arc::new(config);
 
+    let gate = Arc::new(StartGate::default());
     {
-        let (handle, config, flag) = (handle.clone(), config.clone(), flag.clone());
-        std::thread::spawn(move || ingress::run(&handle, &config, &flag));
+        let (handle, config, flag, gate) =
+            (handle.clone(), config.clone(), flag.clone(), gate.clone());
+        std::thread::spawn(move || ingress::run(&handle, &config, &flag, &gate));
     }
     {
         let (handle, config) = (handle.clone(), config.clone());
@@ -532,7 +632,11 @@ fn run(config: Config) -> Result<(), String> {
     }
     {
         let (handle, config, flag) = (handle.clone(), config.clone(), flag.clone());
-        std::thread::spawn(move || telegram::run(&handle, &config, &flag));
+        std::thread::spawn(move || {
+            // Never ahead of a Stop the journal held at start.
+            gate.wait();
+            telegram::run(&handle, &config, &flag);
+        });
     }
     {
         let (handle, config, flag) = (handle.clone(), config.clone(), flag.clone());
@@ -551,10 +655,20 @@ fn run(config: Config) -> Result<(), String> {
     let addr = listener.local_addr().map_err(|e| e.to_string())?;
     {
         let (handle, state) = (handle.clone(), adapter_state(&config));
+        let home = config.conversation.id.clone();
         let role = config.role.clone();
         std::thread::spawn(move || {
             http::serve(&listener, move |req| {
-                status(&handle, &state, &reports, standing.as_deref(), role.as_ref(), req)
+                operator::serve(&handle, &home, control.as_deref(), req).unwrap_or_else(|| {
+                    status(
+                        &handle,
+                        &state,
+                        &reports,
+                        standing.as_deref(),
+                        role.as_ref(),
+                        req,
+                    )
+                })
             });
         });
     }

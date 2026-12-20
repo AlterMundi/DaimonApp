@@ -78,6 +78,7 @@ fn steered(s: &mut Sim, sid: &SessionId) {
         AdapterEvent::Steered {
             attempt: input.attempt,
             ack: SteerAck::Incorporated,
+            unread: false,
         },
     );
 }
@@ -464,7 +465,7 @@ fn late_text_of_a_goal_continuation_goes_where_it_answers() {
             },
         );
         let Some(Request::Continuation {
-            decision: ContinuationDecision::Continue { turn },
+            decision: ContinuationDecision::Continue { turn, .. },
             ..
         }) = s.take_request(&sid, |r| matches!(r, Request::Continuation { .. }))
         else {

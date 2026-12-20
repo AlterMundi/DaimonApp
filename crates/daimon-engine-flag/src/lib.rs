@@ -27,6 +27,7 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+mod bot;
 mod gateway;
 mod handover;
 mod intent;
@@ -42,8 +43,10 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
+pub use bot::BotBudget;
 pub use gateway::{
-    GatewayDelivery, GatewayFile, JournalOutcome, gateway_files, read_gateway_file, stage_gateway_file,
+    GatewayDelivery, GatewayFile, JournalOutcome, gateway_files, read_gateway_file,
+    stage_gateway_file,
 };
 pub use handover::{Handover, Step, StopOutcome, WriterEvidence};
 pub use intent::WithdrawalIntent;
@@ -57,7 +60,7 @@ pub use result::{
     Declaration, Disposition as EventKind, disposition as declared_disposition,
     rule as disposition, split as declaration,
 };
-pub use store::FlagStore;
+pub use store::{FlagStore, canonical_key, explicit_key};
 
 /// An engine that can own a conversation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]

@@ -391,12 +391,34 @@
             "event": {
               "const": "steered",
               "type": "string"
+            },
+            "unread": {
+              "description": "The harness took it, and its model has not read it yet (1.12,\noptional, #1795): until [`AdapterEvent::SteerRead`] says it did,\nno words or notice of the turn answer its original. Absent: read\nwhen it is incorporated.",
+              "type": "boolean"
             }
           },
           "required": [
             "event",
             "attempt",
             "ack"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The model read this steer (1.12, optional, #1795), before or after\nits answer: from now the words and notices of its turn answer its\noriginal, and nothing the turn said before.",
+          "properties": {
+            "attempt": {
+              "$ref": "#/$defs/AttemptId",
+              "description": "Attempt."
+            },
+            "event": {
+              "const": "steer_read",
+              "type": "string"
+            }
+          },
+          "required": [
+            "event",
+            "attempt"
           ],
           "type": "object"
         },
@@ -530,6 +552,51 @@
             "event",
             "request",
             "goal_revision"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The harness's own background work now (its background tasks),\nsent whenever it changes; empty when none is left. A continuation\nrequested while some is pending parks the goal as waiting, and its end\nwakes it: the harness's notification reopens the native turn.",
+          "properties": {
+            "event": {
+              "const": "background",
+              "type": "string"
+            },
+            "tasks": {
+              "description": "The pending tasks, as the harness describes them.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "event",
+            "tasks"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The harness compacted the native session's context by itself: earlier\nmessages are now its own summary (1.13, #1802). The core gives the\nnext prompt of the session a continuity block from its record.\nOptional: an adapter that cannot tell never sends it.",
+          "properties": {
+            "event": {
+              "const": "compacted",
+              "type": "string"
+            },
+            "turn": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/TurnId"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The turn that ran when it happened, if any."
+            }
+          },
+          "required": [
+            "event"
           ],
           "type": "object"
         },
@@ -690,6 +757,11 @@
           ],
           "description": "How a turn is stopped. Required: an adapter without it is refused."
         },
+        "interrupt_at_rest": {
+          "default": false,
+          "description": "The adapter can stop a turn at rest (1.11): once nothing that the turn\nstarted still runs, so that no command, tool or work in the background\nis cut ([`Request::InterruptAtRest`]). Without `steer`, the core\nemulates a steer with it: a person's message that comes while a turn\nruns ends that turn at rest, and runs at once in the next one, led by\n[`DURING_TURN`].",
+          "type": "boolean"
+        },
         "native_goal": {
           "anyOf": [
             {
@@ -761,6 +833,13 @@
         {
           "description": "Continue as this turn.",
           "properties": {
+            "continuity": {
+              "description": "What the harness lost when it compacted its context, from the\ncore's record: given first in the continuation's prompt (1.13,\n#1802). Absent: nothing to give.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "decision": {
               "const": "continue",
               "type": "string"
@@ -833,6 +912,11 @@
           "const": "braked",
           "description": "The loop brake paused the conversation until a human message or a new\nexternal result (1.2, #1636).",
           "type": "string"
+        },
+        {
+          "const": "waiting",
+          "description": "The goal waits for a wake (background work of the harness, a timer or\na watch of the core, any inbound item): ending the native turn is\nright, and something deterministic reopens it.",
+          "type": "string"
         }
       ]
     },
@@ -902,6 +986,49 @@
           },
           "required": [
             "op"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Park the active goal as waiting until a deterministic wake: no\ncontinuation becomes a turn meanwhile (core `goal_wait`, #1790).",
+          "properties": {
+            "deadline_ms": {
+              "description": "Wake anyway after this long (milliseconds).",
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "every_ms": {
+              "description": "How often a polled condition is checked (milliseconds).",
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "on": {
+              "$ref": "#/$defs/WaitCondition",
+              "default": {
+                "kind": "message"
+              },
+              "description": "What wakes it, besides any inbound item."
+            },
+            "op": {
+              "const": "goal_wait",
+              "type": "string"
+            },
+            "reason": {
+              "description": "Why, as shown to the human.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "op",
+            "reason"
           ],
           "type": "object"
         },
@@ -1004,6 +1131,16 @@
         {
           "const": "invalid_arguments",
           "description": "The call's arguments are not acceptable (for example a topic name\nthat is empty, too long or has control characters).",
+          "type": "string"
+        },
+        {
+          "const": "no_goal",
+          "description": "The call needs an active goal and there is none.",
+          "type": "string"
+        },
+        {
+          "const": "goal_changed",
+          "description": "The call comes from a continuation of a goal revision that is no\nlonger current: the goal was replaced or cleared while the turn ran.\nNothing was changed (review of #1798, round 4).",
           "type": "string"
         }
       ]
@@ -1179,6 +1316,13 @@
             }
           ],
           "description": "Status; `None` when there is no goal."
+        },
+        "waiting": {
+          "description": "The goal is active and waits: `goal waiting: <reason>, wakes on\n<condition>` ([`crate::model::GoalWait::describe`]).",
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
       "required": [
@@ -1614,6 +1758,13 @@
         {
           "description": "First phase of submit: prepare; nothing reaches the model yet.",
           "properties": {
+            "continuity": {
+              "description": "What the harness lost when it compacted its context, from the\ncore's record: the last exchanges with the human, their open\nrequests and the decisions they stated. Given before the inputs\n(1.13, #1802). Absent: nothing to give.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "inputs": {
               "description": "Originals.",
               "items": {
@@ -1683,6 +1834,24 @@
           "properties": {
             "op": {
               "const": "interrupt",
+              "type": "string"
+            },
+            "turn": {
+              "$ref": "#/$defs/TurnId",
+              "description": "Turn."
+            }
+          },
+          "required": [
+            "op",
+            "turn"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Contract 1.11, where `interrupt_at_rest` is declared: stop that turn\nonce the harness took its prompt (accepted) and nothing it started\nstill runs (no tool, command, subagent or work in the background that\na stop would cut, including what the harness was allowed to run and\nhas not reported yet, and daemons of its own turns), and not before. Where that\nmoment does not come, the turn ends by itself. A later\n[`Request::Interrupt`] stops it at once.",
+          "properties": {
+            "op": {
+              "const": "interrupt_at_rest",
               "type": "string"
             },
             "turn": {
@@ -2138,6 +2307,85 @@
           "const": "shared",
           "description": "The human of the owner may see the consulted text.",
           "type": "string"
+        }
+      ]
+    },
+    "WaitCondition": {
+      "description": "What wakes a goal parked by `goal_wait`, relative to the call; the core\nstores it as a [`crate::model::WakeOn`].",
+      "oneOf": [
+        {
+          "description": "Only an inbound item or the deadline.",
+          "properties": {
+            "kind": {
+              "const": "message",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "After this long.",
+          "properties": {
+            "after_ms": {
+              "description": "Milliseconds.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "kind": {
+              "const": "time",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "after_ms"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A systemd unit that is no longer active.",
+          "properties": {
+            "kind": {
+              "const": "unit",
+              "type": "string"
+            },
+            "unit": {
+              "description": "Unit name.",
+              "type": "string"
+            },
+            "user": {
+              "default": false,
+              "description": "The user's manager.",
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "kind",
+            "unit"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A file that appears or changes (absolute path).",
+          "properties": {
+            "kind": {
+              "const": "file",
+              "type": "string"
+            },
+            "path": {
+              "description": "Path.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "path"
+          ],
+          "type": "object"
         }
       ]
     }
