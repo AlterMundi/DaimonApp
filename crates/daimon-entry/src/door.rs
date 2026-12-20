@@ -216,10 +216,9 @@ fn check(config: &Config, request: &SessionRequest) -> Result<(), String> {
     if request.text.trim().is_empty() {
         return Err("the request has no text".into());
     }
-    match &request.parent {
-        Some(p) if p.human.as_str() == config.human && !p.instruction.is_empty() => Ok(()),
-        _ => Err("the request stands on no original of the paired human".into()),
-    }
+    // A request needs no human original behind it (Nicolás, 2026-12-19):
+    // the one it names, if any, is shown and kept, and gives no authority.
+    Ok(())
 }
 
 #[cfg(test)]
@@ -467,6 +466,21 @@ mod tests {
         forged(&|r| r["text"] = json!(" "));
         forged(&|r| *r = json!("secret-value"));
         assert!(entry.observe().originals.is_empty());
+        entry.end();
+    }
+
+    /// No human original is needed behind a request (2026-12-19): one the
+    /// old engine recorded without a parent is received.
+    #[test]
+    fn a_request_without_a_human_original_is_received() {
+        let dir = Dir::new("orphan");
+        let mut r = request("r1");
+        r["parent"] = Value::Null;
+        record(&dir, &r);
+        let entry = Entry::start(&dir);
+        let answer = entry.ask(&r);
+        assert!(answer["accepted"].is_string(), "{answer}");
+        assert_eq!(entry.observe().originals.len(), 1);
         entry.end();
     }
 

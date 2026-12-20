@@ -107,6 +107,13 @@ pub enum EventKind {
         /// Workspace.
         workspace: String,
     },
+    /// A topic creation was asked or changed (#1778).
+    Topic {
+        /// The creation.
+        topic: crate::ids::TopicCreationId,
+        /// State name.
+        state: String,
+    },
     /// A hold was placed, renewed or released.
     Hold {
         /// Hold.

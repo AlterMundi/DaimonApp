@@ -4,6 +4,21 @@
 //! (#1776): a reaction on each one for each stage the core has evidence of,
 //! and "typing" while a turn works on them.
 //!
+//! The same loop creates the topics this conversation asked for (#1778),
+//! after every reply owed: `createForumTopic` in this chat, then the new
+//! topic recorded as the new engine's in the flag store before the
+//! conversation hears of it, so the old engine never serves it. A creation
+//! is marked before it is posted; one posted without an answer is never
+//! posted again. One Telegram confirmed keeps its thread even if recording
+//! its owner fails: only that record is retried.
+//!
+//! Every answer Telegram gives (published, proven not published, perhaps
+//! published; created, refused, perhaps created; a final reaction shown) is
+//! held as a [`Known`] result until the core records it
+//! (`daimon_core::report`, review of #1777, #1779 and #1798, round 4): a
+//! record that fails is retried alone, the write is never repeated for it,
+//! and nothing new is written while one is held.
+//!
 //! A long answer arrives here already split: the core writes it as ordered
 //! parts within Telegram's 4,096-unit limit, each a delivery with its own
 //! receipt (`daimon_core::segment`), so this loop posts one part per write
@@ -25,14 +40,16 @@ use std::io::Write as _;
 use std::time::{Duration, Instant};
 
 use daimon_core::host::HostHandle;
-use daimon_core::ids::{DeliveryId, OriginalId, Timestamp};
-use daimon_core::model::{Delivery, Surface, TurnFile};
+use daimon_core::ids::{DeliveryId, OriginalId, Timestamp, TopicCreationId};
+use daimon_core::model::{Delivery, Surface, TopicCreation, TopicCreationState, TurnFile};
 use daimon_core::observe::{ReceiptStage, SurfaceReceipt};
-use daimon_engine_flag::{BotBudget, FlagStore};
+use daimon_core::report::{PendingReports, Report};
+use daimon_core::{Core, CoreError};
+use daimon_engine_flag::{BotBudget, ConversationKey, Engine, FlagStore};
 use serde_json::{Value, json};
 
 use crate::http::{self, Sent};
-use crate::{Config, call};
+use crate::{Config, Flag, call, now, record};
 
 const TEXT_WAIT: Duration = Duration::from_secs(10);
 /// How long an upload may take, through the relay and to Telegram.
@@ -185,9 +202,73 @@ struct Shown {
     typing: Option<Instant>,
 }
 
+/// What Telegram answered to one write, or what followed from it, until the
+/// core records it.
+#[derive(Debug, Clone)]
+pub(crate) enum Known {
+    /// The delivery is published, as this message.
+    Published(DeliveryId, Option<String>),
+    /// Proven not published (no connection, a 429, a picture refused as a
+    /// photo): owed again.
+    Unsent(DeliveryId),
+    /// Perhaps published: never written again by itself.
+    Unacknowledged(DeliveryId),
+    /// The topic exists, with this thread.
+    TopicPosted(TopicCreationId, String),
+    /// Proven not created: asked again, or withdrawn after a Stop.
+    TopicUnsent(TopicCreationId),
+    /// Refused by Telegram or the relay, and why.
+    TopicFailed(TopicCreationId, String),
+    /// Perhaps created: never posted again.
+    TopicUnacknowledged(TopicCreationId),
+    /// Its owner is recorded as the new engine.
+    TopicCreated(TopicCreationId, String),
+    /// Its owner could not be recorded, and why.
+    TopicAssignFailed(TopicCreationId, String),
+    /// The reaction of this final stage is on the person's message.
+    Shown(OriginalId, ReceiptStage),
+}
+
+impl Report for Known {
+    fn operation(&self) -> String {
+        match self {
+            Self::Published(id, _) => format!("published {}", id.0),
+            Self::Unsent(id) => format!("unsent {}", id.0),
+            Self::Unacknowledged(id) => format!("unacknowledged {}", id.0),
+            Self::TopicPosted(id, _) => format!("topic posted {}", id.0),
+            Self::TopicUnsent(id) => format!("topic unsent {}", id.0),
+            Self::TopicFailed(id, _) => format!("topic failed {}", id.0),
+            Self::TopicUnacknowledged(id) => format!("topic unacknowledged {}", id.0),
+            Self::TopicCreated(id, _) => format!("topic created {}", id.0),
+            Self::TopicAssignFailed(id, _) => format!("topic owner failed {}", id.0),
+            Self::Shown(id, _) => shown_operation(id),
+        }
+    }
+
+    fn record(&self, core: &mut Core, now: Timestamp) -> Result<(), CoreError> {
+        match self.clone() {
+            Self::Published(id, message) => core.delivery_published(now, &id, message),
+            Self::Unsent(id) => core.delivery_unsent(now, &id),
+            Self::Unacknowledged(id) => core.delivery_unacknowledged(now, &id),
+            Self::TopicPosted(id, thread) => core.topic_posted(now, &id, thread),
+            Self::TopicUnsent(id) => core.topic_unsent(now, &id),
+            Self::TopicFailed(id, reason) => core.topic_failed(now, &id, reason),
+            Self::TopicUnacknowledged(id) => core.topic_unacknowledged(now, &id),
+            Self::TopicCreated(id, thread) => core.topic_created(now, &id, thread),
+            Self::TopicAssignFailed(id, error) => core.topic_assign_failed(now, &id, error),
+            Self::Shown(id, stage) => core.surface_receipt_shown(now, &id, stage),
+        }
+    }
+}
+
+/// The operation of a final reaction's record.
+fn shown_operation(id: &OriginalId) -> String {
+    format!("shown {}", id.0)
+}
+
 /// The send loop: woken by every core change.
 #[allow(clippy::too_many_lines)]
-pub(crate) fn run(handle: &HostHandle, config: &Config) {
+pub(crate) fn run(handle: &HostHandle, config: &Config, flag: &Flag) {
     let Some((wake, cursor, owed)) = call(handle, |core, _| {
         (
             core.wake(),
@@ -209,8 +290,19 @@ pub(crate) fn run(handle: &HostHandle, config: &Config) {
     };
     // Pictures refused as photos, owed again as documents.
     let mut as_document: BTreeSet<DeliveryId> = BTreeSet::new();
+    let mut reports: PendingReports<Known> = PendingReports::new();
     let mut seen = wake.seen();
     loop {
+        // A result Telegram gave and the core has not recorded comes first:
+        // only its record is retried, and nothing new is written before it.
+        match record(handle, &mut reports) {
+            Some(true) => {}
+            Some(false) => {
+                seen = wake.wait(seen, Duration::from_millis(100));
+                continue;
+            }
+            None => return,
+        }
         let pending =
             call(handle, |core, _| core.pending_deliveries(Surface::Telegram)).unwrap_or_default();
         let mut held = false;
@@ -239,9 +331,14 @@ pub(crate) fn run(handle: &HostHandle, config: &Config) {
                     // again, first, as a document; that POST asks the
                     // pacing and the bot's budget like any other (review of
                     // #1777, round 2).
+                    // Held until recorded (review of #1777, round 4): a
+                    // failed record is retried alone, the photo is not
+                    // posted again for it.
                     as_document.insert(d.id.clone());
-                    let id = d.id.clone();
-                    let _ = call(handle, move |core, now| core.delivery_unsent(now, &id));
+                    reports.hold(Known::Unsent(d.id.clone()));
+                    if record(handle, &mut reports).is_none() {
+                        return;
+                    }
                     held = true;
                     break;
                 };
@@ -262,31 +359,69 @@ pub(crate) fn run(handle: &HostHandle, config: &Config) {
             let id = d.id.clone();
             // Known not written: no connection, or a refusal for the rate limit.
             let unsent = matches!(sent, Sent::Refused | Sent::Answered { status: 429, .. });
-            let _ = call(handle, move |core, now| match sent {
+            reports.hold(match sent {
                 Sent::Answered { status: 200, body } => {
                     let v: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
                     let message = v["result"]["message_id"].as_i64().map(|m| m.to_string());
-                    core.delivery_published(now, &id, message)
+                    Known::Published(id, message)
                 }
-                _ if unsent => core.delivery_unsent(now, &id),
+                _ if unsent => Known::Unsent(id),
                 // It may have reached Telegram (a relay 502 after Telegram
                 // took it, a lost answer, another refusal): never sent again
                 // by itself; the human resolves it.
-                _ => core.delivery_unacknowledged(now, &id),
+                _ => Known::Unacknowledged(id),
             });
-            if unsent {
+            let Some(recorded) = record(handle, &mut reports) else {
+                return;
+            };
+            if unsent || !recorded {
                 // Owed again, first: no later part goes out before it.
                 held = true;
                 break;
             }
         }
-        // What the person sees of their own messages: never while a reply is
-        // owed, never in a rate limit.
-        if !replies_owed {
+        // A created topic whose owner is not recorded yet: only the record
+        // is retried (nothing is written to Telegram).
+        for t in call(handle, |core, _| {
+            core.pending_topic_assignments(Surface::Telegram)
+        })
+        .unwrap_or_default()
+        {
+            if !assign_owner(handle, config, flag, &t, &mut reports) {
+                held = true;
+                break;
+            }
+        }
+        // Topics the conversation asked for: once no reply is owed, a write
+        // of the same send control as a reply (the pacing, the bot's budget
+        // and its 429 hold), ahead of any projection.
+        if !replies_owed && !held {
+            let topics = call(handle, |core, _| {
+                core.pending_topic_creations(Surface::Telegram)
+            })
+            .unwrap_or_default();
+            if let Some(t) = topics.into_iter().next() {
+                if account.held().is_some() || !pace.reply() || !account.write(false) {
+                    held = true;
+                } else {
+                    held |= create_topic(handle, config, flag, &t, &mut account, &mut reports);
+                }
+            }
+        }
+        // What the person sees of their own messages: never while a reply or
+        // a topic is owed, never in a rate limit.
+        if !replies_owed && !held {
             if account.held().is_some() {
                 held = true;
             } else {
-                held |= project(handle, config, &mut shown, &mut pace, &mut account);
+                held |= project(
+                    handle,
+                    config,
+                    &mut shown,
+                    &mut pace,
+                    &mut account,
+                    &mut reports,
+                );
             }
         }
         let timeout = if held {
@@ -300,6 +435,130 @@ pub(crate) fn run(handle: &HostHandle, config: &Config) {
         };
         seen = wake.wait(seen, timeout);
     }
+}
+
+/// Creates one topic this conversation asked for. True when it waits for
+/// a later pass (a rate limit, no connection, a result not recorded yet).
+fn create_topic(
+    handle: &HostHandle,
+    config: &Config,
+    flag: &Flag,
+    t: &TopicCreation,
+    account: &mut Account,
+    reports: &mut PendingReports<Known>,
+) -> bool {
+    let id = t.id.clone();
+    match call(handle, move |core, now| core.topic_creating(now, &id)) {
+        Some(Ok(())) => {}
+        Some(Err(e)) => {
+            eprintln!("daimon-entry: topic {} not marked creating: {e}", t.id.0);
+            return false;
+        }
+        None => return false,
+    }
+    let chat = config
+        .conversation
+        .id
+        .split_once(':')
+        .map_or("0", |(c, _)| c);
+    let body = json!({ "chat_id": chat.parse::<i64>().unwrap_or(0), "name": t.name });
+    let sent = post(
+        config,
+        "createForumTopic",
+        "application/json",
+        body.to_string().as_bytes(),
+        TEXT_WAIT,
+    );
+    limit(account, &sent);
+    let id = t.id.clone();
+    let (known, wait) = match sent {
+        Sent::Answered { status: 200, body } => {
+            let v: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+            match v["result"]["message_thread_id"].as_i64() {
+                // It exists, with this identity, whatever happens next:
+                // durable before its owner is recorded, so a failed record
+                // is retried alone and the topic is never created again.
+                Some(thread) => (Known::TopicPosted(id, thread.to_string()), false),
+                None => (Known::TopicUnacknowledged(id), false),
+            }
+        }
+        // The 429 holds every write of the bot (`limit` above).
+        Sent::Answered { status: 429, .. } | Sent::Refused => (Known::TopicUnsent(id), true),
+        // Refused by Telegram or the relay: nothing was created.
+        Sent::Answered { status, body } if (400..500).contains(&status) => {
+            let v: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+            let reason = v["description"]
+                .as_str()
+                .map_or_else(|| format!("status {status}"), str::to_string);
+            (Known::TopicFailed(id, reason), false)
+        }
+        // It may exist: never posted again.
+        _ => (Known::TopicUnacknowledged(id), false),
+    };
+    let posted = match &known {
+        Known::TopicPosted(_, thread) => Some(thread.clone()),
+        _ => None,
+    };
+    reports.hold(known);
+    match record(handle, reports) {
+        Some(true) => {}
+        // Held: recorded on a later pass, and its owner then.
+        Some(false) | None => return true,
+    }
+    if let Some(thread) = posted {
+        let mut posted = t.clone();
+        posted.state = TopicCreationState::Posted {
+            thread,
+            at: Timestamp(now()),
+            assign_error: None,
+        };
+        return !assign_owner(handle, config, flag, &posted, reports);
+    }
+    wait
+}
+
+/// Records a created topic as the new engine's before anyone hears of it.
+/// A failure keeps it created and is retried on a later pass; a repeated
+/// failure for the same reason is not recorded again. False when what it
+/// learned is held, not recorded yet.
+fn assign_owner(
+    handle: &HostHandle,
+    config: &Config,
+    flag: &Flag,
+    t: &TopicCreation,
+    reports: &mut PendingReports<Known>,
+) -> bool {
+    let TopicCreationState::Posted {
+        thread,
+        assign_error,
+        ..
+    } = &t.state
+    else {
+        return true;
+    };
+    let chat = config
+        .conversation
+        .id
+        .split_once(':')
+        .map_or("0", |(c, _)| c);
+    let key = ConversationKey::new(format!("{chat}:{thread}"));
+    let error = match flag.with(|s| s.assign(&key, Engine::New, now())) {
+        Some(Ok(_)) => {
+            reports.hold(Known::TopicCreated(t.id.clone(), thread.clone()));
+            return record(handle, reports).unwrap_or(false);
+        }
+        Some(Err(e)) => format!("{e}; the old engine may serve it meanwhile"),
+        None => "the flag store could not be read".to_string(),
+    };
+    if assign_error.as_ref() == Some(&error) {
+        return true;
+    }
+    eprintln!(
+        "daimon-entry: topic {} created, owner not recorded: {error}",
+        t.id.0
+    );
+    reports.hold(Known::TopicAssignFailed(t.id.clone(), error));
+    record(handle, reports).unwrap_or(false)
 }
 
 /// A 429 holds every write of the bot, in every entry, until it lifts (F15).
@@ -324,6 +583,7 @@ fn project(
     shown: &mut Shown,
     pace: &mut Pace,
     account: &mut Account,
+    reports: &mut PendingReports<Known>,
 ) -> bool {
     // New messages, and changes the outbox names (a publication among
     // them), since the last pass.
@@ -348,6 +608,10 @@ fn project(
     let followed = &shown.follow;
     shown.stage.retain(|id, _| followed.contains(id));
     for r in receipts.into_iter().filter(|r| r.conversation.0 == *home) {
+        // Shown already, its record held: never written again for it.
+        if reports.holds(&shown_operation(&r.original)) {
+            continue;
+        }
         shown.follow.insert(r.original.clone());
         if shown.stage.get(&r.original) == Some(&r.stage) {
             continue;
@@ -371,23 +635,14 @@ fn project(
                 if last(r.stage) {
                     // Durable: a restart before this is recorded shows the
                     // final stage again, never leaves it unshown (review of
-                    // #1777, round 2).
-                    let (id, stage) = (r.original.clone(), r.stage);
-                    match call(handle, move |core, now| {
-                        core.surface_receipt_shown(now, &id, stage)
-                    }) {
-                        Some(Ok(())) => {
-                            shown.follow.remove(&r.original);
-                            shown.stage.remove(&r.original);
-                        }
-                        Some(Err(e)) => {
-                            eprintln!(
-                                "daimon-entry: reaction on {} not recorded: {e}",
-                                r.original.0
-                            );
-                            // Shown again on a later pass, and recorded then.
-                            held = true;
-                        }
+                    // #1777, round 2). Held until recorded (round 4): a
+                    // failed record is retried alone, never shown again.
+                    reports.hold(Known::Shown(r.original.clone(), r.stage));
+                    shown.follow.remove(&r.original);
+                    shown.stage.remove(&r.original);
+                    match record(handle, reports) {
+                        Some(true) => {}
+                        Some(false) => held = true,
                         None => return held,
                     }
                 } else {
@@ -558,5 +813,400 @@ mod tests {
         std::thread::sleep(every);
         assert!(pace.projection(), "a projection on an idle chat");
         assert!(!pace.reply(), "a reply right after a projection");
+    }
+}
+
+/// The writer against a fake Bot API relay and a real host (review of
+/// #1777, #1779 and #1798, round 4): a result Telegram gave is recorded even
+/// when its first record fails, and the write is never repeated for it.
+#[cfg(test)]
+pub(crate) mod writer_tests {
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    use daimon_core::contract::ControllerOp;
+    use daimon_core::host::{Host, HostHandle, Launcher};
+    use daimon_core::ids::{ConversationId, HarnessName, SessionId, SystemClock, Timestamp};
+    use daimon_core::model::TopicCreationState;
+    use daimon_core::{Core, Store};
+    use daimon_engine_flag::FlagStore;
+    use serde_json::json;
+
+    use crate::http::{self, Request};
+    use crate::{Config, Flag};
+
+    /// A worker that starts and says nothing: the session stays as it is,
+    /// and nothing of it commits while the test runs.
+    struct Silent;
+    impl Launcher for Silent {
+        fn command(&self, _: &SessionId, _: &HarnessName) -> Option<std::process::Command> {
+            let mut c = std::process::Command::new("sleep");
+            c.arg("60");
+            Some(c)
+        }
+    }
+
+    /// One entry's core, host and Telegram writer, around a fake relay
+    /// whose answers the test gives.
+    pub(crate) struct Writer {
+        pub dir: std::path::PathBuf,
+        pub handle: HostHandle,
+        pub posts: Arc<Mutex<Vec<String>>>,
+        stop: Arc<AtomicBool>,
+    }
+
+    impl Drop for Writer {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Relaxed);
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    impl Writer {
+        /// `answer` answers each relay request by method, and may act on the
+        /// core first (through the handle it is given).
+        pub(crate) fn start(
+            name: &str,
+            setup: impl FnOnce(&mut Core),
+            answer: impl Fn(&HostHandle, &str) -> (u16, String) + Send + Sync + 'static,
+        ) -> Self {
+            let dir = std::env::temp_dir().join(format!("writer-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{e}"));
+            let relay = TcpListener::bind("127.0.0.1:0").unwrap_or_else(|e| panic!("{e}"));
+            let port = relay.local_addr().unwrap_or_else(|e| panic!("{e}")).port();
+            let config: Config = serde_json::from_value(json!({
+                "dir": dir, "adapter": {"program": "a", "profile": "p"},
+                "conversation": {"id": "100:8", "name": "Rewrite", "harness": "h"},
+                "flag_store": dir.join("flag.sqlite"),
+                "telegram": format!("http://127.0.0.1:{port}/bot"),
+                "telegram_pacing_ms": 0,
+                "status": "127.0.0.1:0", "ready_file": dir.join("ready"),
+                "human": "100", "being": "b", "embodiment": "e",
+            }))
+            .unwrap_or_else(|e| panic!("{e}"));
+            let store = Store::open(&dir.join("core.sqlite")).unwrap_or_else(|e| panic!("{e}"));
+            let mut core = Core::open(store, crate::core_config(&config), Timestamp::now())
+                .unwrap_or_else(|e| panic!("{e}"));
+            crate::prepare(&mut core, &config, None).unwrap_or_else(|e| panic!("{e}"));
+            setup(&mut core);
+            let stop = Arc::new(AtomicBool::new(false));
+            let (tx, rx) = std::sync::mpsc::channel();
+            {
+                let stop = stop.clone();
+                std::thread::spawn(move || {
+                    let mut host = Host::new(core, Box::new(Silent), Box::new(SystemClock));
+                    let _ = tx.send(host.handle());
+                    let _ = host.run(|| stop.load(Ordering::Relaxed));
+                });
+            }
+            let handle: HostHandle = rx.recv().unwrap_or_else(|e| panic!("{e}"));
+            let posts = Arc::new(Mutex::new(Vec::new()));
+            {
+                let (handle, posts) = (handle.clone(), posts.clone());
+                std::thread::spawn(move || {
+                    http::serve(&relay, move |r: &Request| {
+                        let method = r.path.rsplit('/').next().unwrap_or("").to_string();
+                        if let Ok(mut p) = posts.lock() {
+                            p.push(method.clone());
+                        }
+                        answer(&handle, &method)
+                    });
+                });
+            }
+            let flag = FlagStore::open(&config.flag_store).unwrap_or_else(|e| panic!("{e}"));
+            let flag = Flag(Mutex::new(flag));
+            {
+                let handle = handle.clone();
+                std::thread::spawn(move || super::run(&handle, &config, &flag));
+            }
+            Self {
+                dir,
+                handle,
+                posts,
+                stop,
+            }
+        }
+
+        pub(crate) fn posted(&self, method: &str) -> usize {
+            self.posts
+                .lock()
+                .map_or(0, |p| p.iter().filter(|m| *m == method).count())
+        }
+
+        /// Waits up to `within` for `done` to hold on the core.
+        pub(crate) fn until(
+            &self,
+            within: Duration,
+            done: impl Fn(&Core) -> bool + Send + Clone + 'static,
+        ) -> bool {
+            let start = Instant::now();
+            while start.elapsed() < within {
+                let done = done.clone();
+                if self.handle.call(move |h| done(&h.core)) == Some(true) {
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            false
+        }
+    }
+
+    /// Review of #1779, round 4: a creation being posted, a Stop, a 429
+    /// that proves it was not created, and the record of that fails. The
+    /// result is held and recorded on a later pass: the creation ends as
+    /// withdrawn (failed, the conversation told), never stuck `creating`,
+    /// and `createForumTopic` is posted once.
+    #[test]
+    fn a_refused_creation_after_a_stop_is_recorded_when_its_first_record_fails() {
+        let home = ConversationId::new("100:8");
+        let w = {
+            let (home, mine) = (home.clone(), home.clone());
+            Writer::start(
+                "topic-stop-429",
+                move |core| {
+                    let token = core.controller_token(&mine).expect("a session");
+                    let reply = core
+                        .controller(
+                            Timestamp::now(),
+                            &token,
+                            ControllerOp::CreateTopic {
+                                name: "Nuevo".into(),
+                            },
+                        )
+                        .unwrap_or_else(|e| panic!("{e}"));
+                    assert!(
+                        matches!(reply, daimon_core::contract::ControllerReply::Ok { .. }),
+                        "{reply:?}"
+                    );
+                },
+                move |handle, method| {
+                    if method != "createForumTopic" {
+                        return (200, r#"{"ok":true,"result":{"message_id":1}}"#.into());
+                    }
+                    let human = daimon_core::model::Author::Human {
+                        id: daimon_core::ids::HumanId::new("100"),
+                    };
+                    let home = home.clone();
+                    let _ = handle.call(move |h: &mut Host| {
+                        let now = h.now();
+                        h.core.stop(now, &home, &human)
+                    });
+                    // After the Stop's own effects: the next commit is the
+                    // writer's record of this answer.
+                    let _ = handle.call(|h: &mut Host| h.core.inject_commit_failures(1));
+                    (
+                        429,
+                        r#"{"ok":false,"error_code":429,"parameters":{"retry_after":1}}"#.into(),
+                    )
+                },
+            )
+        };
+        let ended = w.until(Duration::from_secs(10), |core| {
+            core.topic_creations()
+                .iter()
+                .all(|t| matches!(t.state, TopicCreationState::Failed { .. }))
+        });
+        let states = w.handle.call(|h| h.core.topic_creations());
+        assert!(ended, "{states:?}");
+        assert_eq!(w.posted("createForumTopic"), 1, "never posted again");
+    }
+
+    /// The same rule for a positive answer: the topic was created and the
+    /// record of its thread fails. The thread is recorded on a later pass,
+    /// its owner after it, and the topic is never created again.
+    #[test]
+    fn a_created_topic_is_recorded_when_its_first_record_fails() {
+        let home = ConversationId::new("100:8");
+        let w = Writer::start(
+            "topic-created",
+            move |core| {
+                let token = core.controller_token(&home).expect("a session");
+                let op = ControllerOp::CreateTopic {
+                    name: "Nuevo".into(),
+                };
+                core.controller(Timestamp::now(), &token, op)
+                    .unwrap_or_else(|e| panic!("{e}"));
+            },
+            |handle, method| {
+                if method == "createForumTopic" {
+                    let _ = handle.call(|h: &mut Host| h.core.inject_commit_failures(1));
+                    return (
+                        200,
+                        r#"{"ok":true,"result":{"message_thread_id":77}}"#.into(),
+                    );
+                }
+                (200, r#"{"ok":true,"result":{"message_id":1}}"#.into())
+            },
+        );
+        let created = w.until(Duration::from_secs(10), |core| {
+            core.topic_creations().iter().all(
+                |t| matches!(&t.state, TopicCreationState::Created { thread, .. } if thread == "77"),
+            )
+        });
+        let states = w.handle.call(|h| h.core.topic_creations());
+        assert!(created, "{states:?}");
+        assert_eq!(w.posted("createForumTopic"), 1, "never created again");
+    }
+
+    /// The served conversation's session up and one person's message
+    /// answered with a picture: its file delivery is owed to Telegram.
+    fn answered_with_a_picture(core: &mut Core) {
+        use daimon_core::Effect;
+        use daimon_core::contract::{
+            AdapterEvent, CONTRACT_VERSION, Capabilities, Descriptor, IdentityCheck,
+            InterruptSupport, Request,
+        };
+        use daimon_core::engine::Incoming;
+        use daimon_core::model::{
+            Audience, Author, InputKind, ReturnAddress, Surface, TurnFile, TurnResult,
+        };
+        let now = Timestamp::now;
+        let home = ConversationId::new("100:8");
+        let sid = core
+            .observe()
+            .conversations
+            .into_iter()
+            .find(|c| c.id == home)
+            .and_then(|c| c.session)
+            .expect("a session");
+        let event = |core: &mut Core, e: AdapterEvent| {
+            core.on_adapter(now(), &sid, e)
+                .unwrap_or_else(|e| panic!("{e}"));
+        };
+        event(
+            core,
+            AdapterEvent::Descriptor {
+                descriptor: Descriptor {
+                    contract: CONTRACT_VERSION,
+                    harness: "h".into(),
+                    version: "v1".into(),
+                    profile: "p".into(),
+                    capabilities: Capabilities {
+                        part_audiences: true,
+                        resume: true,
+                        steer: true,
+                        interrupt: Some(InterruptSupport::Native),
+                        acceptance_receipt: true,
+                        controller_tools: true,
+                        ..Capabilities::default()
+                    },
+                },
+            },
+        );
+        event(
+            core,
+            AdapterEvent::Opened {
+                native_session: "native".into(),
+                identity: IdentityCheck::Attestation {
+                    identity: "b@e".into(),
+                },
+                recovered: Vec::new(),
+            },
+        );
+        core.receive(
+            now(),
+            Incoming {
+                conversation: home.clone(),
+                author: Author::Human {
+                    id: daimon_core::ids::HumanId::new("100"),
+                },
+                surface: Surface::Telegram,
+                kind: InputKind::Text,
+                text: "a picture, please".into(),
+                attachments: Vec::new(),
+                return_address: ReturnAddress {
+                    surface: Surface::Telegram,
+                    conversation: "100:8".into(),
+                    message: Some("5".into()),
+                },
+                audience: Audience::Everyone,
+                dedup: Some("u5".into()),
+                envelope: None,
+            },
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+        let effects = core.take_effects();
+        let prepare = effects.into_iter().find_map(|e| match e {
+            Effect::Send {
+                request: Request::Prepare { turn, inputs },
+                ..
+            } => Some((turn, inputs)),
+            _ => None,
+        });
+        let (turn, inputs) = prepare.expect("a turn prepared");
+        event(core, AdapterEvent::Prepared { turn: turn.clone() });
+        for i in inputs {
+            event(
+                core,
+                AdapterEvent::Accepted {
+                    turn: turn.clone(),
+                    attempt: i.attempt,
+                },
+            );
+        }
+        let body = b"\x89PNG not really".to_vec();
+        let outputs = std::path::PathBuf::from(&core.observe().conversations[0].workspace);
+        let path = outputs.join("picture.png");
+        std::fs::create_dir_all(&outputs).unwrap_or_else(|e| panic!("{e}"));
+        std::fs::write(&path, &body).unwrap_or_else(|e| panic!("{e}"));
+        let file = TurnFile {
+            path: path.display().to_string(),
+            name: "picture.png".into(),
+            media_type: "image/png".into(),
+            bytes: body.len() as u64,
+            digest: daimon_core::files::digest(&body),
+            audience: None,
+        };
+        event(
+            core,
+            AdapterEvent::Outcome {
+                turn,
+                result: TurnResult::Completed {
+                    parts: Vec::new(),
+                    files: vec![file],
+                },
+                ran_tool: None,
+                stopped_early: None,
+            },
+        );
+        let _ = core.take_effects();
+    }
+
+    /// Review of #1777, round 4: a picture refused as a photo (a 400, which
+    /// proves nothing was published), and the record of that fails. The
+    /// result is held and recorded on a later pass: the picture goes as a
+    /// document and is published, never left `sending` with nothing owed,
+    /// and the photo is not posted again.
+    #[test]
+    fn a_picture_refused_as_a_photo_is_sent_as_a_document_when_its_record_fails() {
+        let w = Writer::start("photo-400", answered_with_a_picture, |handle, method| {
+            if method == "sendPhoto" {
+                let _ = handle.call(|h: &mut Host| h.core.inject_commit_failures(1));
+                return (
+                    400,
+                    r#"{"ok":false,"description":"IMAGE_PROCESS_FAILED"}"#.into(),
+                );
+            }
+            (200, r#"{"ok":true,"result":{"message_id":9}}"#.into())
+        });
+        let published = w.until(Duration::from_secs(10), |core| {
+            let files: Vec<_> = core
+                .observe()
+                .deliveries
+                .into_iter()
+                .filter(|d| d.file.is_some())
+                .collect();
+            !files.is_empty()
+                && files
+                    .iter()
+                    .all(|d| matches!(d.state, daimon_core::model::DeliveryState::Published { .. }))
+        });
+        let states = w.handle.call(|h| h.core.observe().deliveries);
+        assert!(published, "{states:?}");
+        assert_eq!(w.posted("sendPhoto"), 1, "the photo is not posted again");
+        assert_eq!(w.posted("sendDocument"), 1);
     }
 }
