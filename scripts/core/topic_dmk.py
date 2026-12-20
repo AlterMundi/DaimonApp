@@ -18,12 +18,20 @@ of its own harness: copying another harness's `dmk` entry reads as that body.
       and `custody` (kind dmk_recall, being and body read from FILE). The
       server must already be in the list (its command is the owner's choice).
 
-Neither grants writing: DMK's MCP reader has no write tool, and a binding
-has no mode that would give one.
+  topic_dmk.py curate --list MCP_SERVERS --script RELEASE/scripts/dmk_curate_mcp.py
+                      [--name dmk_curate] [--backup SUFFIX]
+      Adds the curation server (`dmk_curate_mcp.py`, the write route) beside
+      the list's `dmk` reader, already selected: the reader's DMK environment
+      and interpreter, its runtime's `memoryctl.py`, and the same harness and
+      custody, so it writes as the same body. Run `select` first.
+
+DMK's MCP reader has no write tool and a binding has no mode that would give
+one; writing is the curation server's, under the same binding.
 """
 import argparse
 import json
 import os
+import re
 import stat
 import sys
 
@@ -127,6 +135,48 @@ def select(args):
     print(f'{args.list}: {args.name} reads as {binding["body_ref"]} for {args.harness}')
 
 
+def curate(args):
+    if not os.path.isabs(args.script):
+        raise ValueError('--script must be an absolute path')
+    listing = private_json(args.list)
+    servers = listing.get('servers') if isinstance(listing, dict) else None
+    readers = [s for s in servers or [] if isinstance(s, dict) and s.get('name') == 'dmk']
+    if len(readers) != 1:
+        raise ValueError(f'{args.list}: no single dmk reader; add it and run select first')
+    reader = readers[0]
+    custody = reader.get('custody') or {}
+    harnesses = reader.get('harnesses') or []
+    if (custody.get('kind') != 'dmk_recall' or len(harnesses) != 1
+            or harness_of(custody.get('body_ref', '')) != harnesses[0]):
+        raise ValueError(f'{args.list}: the dmk reader is not selected for one harness; run select first')
+    words = reader.get('args') or []
+    head = []
+    for w in words:
+        if not re.match(r'^[A-Za-z_][A-Za-z0-9_]*=', w):
+            break
+        head.append(w)
+    rest = words[len(head):]
+    if reader.get('command') != '/usr/bin/env' or len(rest) != 2 or not rest[1].endswith('_mcp.py'):
+        raise ValueError(f'{args.list}: the dmk reader is not `/usr/bin/env [VAR=...] PYTHON .../dmk_mcp.py`')
+    python, mcp = rest
+    memoryctl = os.path.join(os.path.dirname(mcp), 'memoryctl.py')
+    server = {'name': args.name, 'command': '/usr/bin/env',
+              'args': [*head, python, '-B', args.script, '--memoryctl', memoryctl],
+              'harnesses': list(harnesses), 'custody': dict(custody)}
+    others = [s for s in servers if isinstance(s, dict) and s.get('name') == args.name]
+    if others == [server]:
+        print(f'{args.list}: {args.name} already writes as {custody["body_ref"]}')
+        return
+    if others:
+        raise ValueError(f'{args.list}: another {args.name} server is there; it is not replaced')
+    if args.backup:
+        with open(args.list, 'rb') as f:
+            write_private(f'{args.list}{args.backup}', f.read().decode(), replace=False)
+    servers.insert(servers.index(reader) + 1, server)
+    write_private(args.list, json.dumps(listing, indent=1) + '\n', replace=True)
+    print(f'{args.list}: {args.name} writes as {custody["body_ref"]} for {harnesses[0]}')
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest='command', required=True)
@@ -140,9 +190,14 @@ def main(argv=None):
     s.add_argument('--binding', required=True)
     s.add_argument('--name', default='dmk')
     s.add_argument('--backup', help='keep the list as LIST+SUFFIX before changing it')
+    c = sub.add_parser('curate', help="add the curation server beside the topic's selected DMK reader")
+    c.add_argument('--list', required=True)
+    c.add_argument('--script', required=True)
+    c.add_argument('--name', default='dmk_curate')
+    c.add_argument('--backup', help='keep the list as LIST+SUFFIX before changing it')
     args = parser.parse_args(argv)
     try:
-        (bind if args.command == 'bind' else select)(args)
+        {'bind': bind, 'select': select, 'curate': curate}[args.command](args)
     except (OSError, ValueError) as e:
         print(f'topic_dmk: {e}', file=sys.stderr)
         return 1

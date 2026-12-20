@@ -1025,6 +1025,8 @@ jobs:
         run: python3 -B tests/shared_skills_mcp_io.py
       - name: DMK of a new-core topic reads as the body of its own harness
         run: python3 -B tests/topic_dmk_io.py
+      - name: DMK curation for every harness, attributed to the binding's body
+        run: python3 -B tests/dmk_curate_mcp_io.py
       - name: Parity journeys J1-J7, J16 and the flip journeys through the test entry (M2, M3, M4 gates)
         run: |
           set -o pipefail

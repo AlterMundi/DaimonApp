@@ -534,23 +534,61 @@ python3 -I -B scripts/core/topic_dmk.py select --list $ST/mcp-servers.json \
 The adapter reads the list again at each native start; an entry restart makes
 a running conversation take it at once.
 
-What DMK gives a topic is reading. Its MCP server (`dmk_mcp.py`, which is
-`hmk_mcp.py`) has only `dmk_recall` and its alias `hmk_recall`, both
-`readOnlyHint`, and the binding schema has no mode that adds writing: DMK has
-no curation route over MCP for any body. DMK's writes are its native
-`memoryctl.py` commands on the pool, its capture hooks and memory worker, and
-the sleep harvest; none is given through this list, and the list must not
-give a topic the database to write.
+DMK's own MCP server (`dmk_mcp.py`, which is `hmk_mcp.py`) only reads: it has
+`dmk_recall` and its alias `hmk_recall`, both `readOnlyHint`, and the binding
+schema has no mode that adds writing. The old engine let Claude write through
+Bash with the owner's `dmk` wrapper (`~/.local/bin/dmk`, the profile's
+`hostToolDirectory`): it runs any DMK runtime script by name on the pool, with
+no body attribution of its own, and only full-access Claude turns had it
+(`adapters/claude/gateway-worker.mjs`). Codex in `workspace-write` cannot use
+it (below), and agy never had it.
+
+So the write route is one more server of the list, for every harness:
+`scripts/core/dmk_curate_mcp.py` (in the core package as
+`scripts/dmk_curate_mcp.py`), under the same `dmk_recall` custody and binding
+as the reader. The harness starts it with its other MCP servers, outside its
+command sandbox, and the model gets two tools and no path or database:
+
+| Tool | DMK command | Rules |
+|---|---|---|
+| `dmk_remember` | `memoryctl.py add-text` | Shelf `identity`, `library` or `episodes`; a title already on the shelf is refused (correct that record) |
+| `dmk_correct` | `memoryctl.py update --id ... --if-revision ...` | By `record_uid` as `dmk_recall` gives it, at the `expected_revision` read; DMK keeps the earlier revision and refuses Matrix projections |
+
+Every write carries `source_instance` = the binding's `body_ref` and
+`source_version` = `daimonapp-dmk-curate-mcp/1`, whatever the model sends;
+the model may add `subject`, `mode`, `reported_at`, `date_precision`,
+`evidence` and `correction_of`, and a correction keeps the record's earlier
+provenance. Writes go to the binding's one pool (`--pool NAME` when it has
+several), through DMK's own `memoryctl.py` of the reader's runtime, so its
+revisions, history, secret scan and projection guards hold. There is no
+delete, link, file import, embedding or maintenance tool. Lexical search
+finds a new record at once; its vectors follow the configured embedding
+refresh. The pool must be of DMK 3.9 or later.
+
+`topic_dmk.py curate` adds it beside a reader that `select` has pointed at the
+topic's harness, with the reader's DMK environment and interpreter, so a
+topic gets reading and curation with its harness's body:
+
+```sh
+python3 -I -B scripts/core/topic_dmk.py curate --list $ST/mcp-servers.json \
+  --script /srv/development/debian/releases/daimon-core/current/scripts/dmk_curate_mcp.py \
+  --backup .before-dmk-curation-$(date -u +%Y%m%d)
+```
+
+With it, a harness's own memory folder is no longer the daimon's memory: the
+Claude adapter's `auto-memory=off` can be turned on for the entries that have
+`dmk_curate`.
 
 A Codex topic runs its commands in Codex's `workspace-write` sandbox (the
 adapter's default `sandbox` option), where the pool's directory is read-only.
-So `dmk memoryctl.py hybrid-search` (and any `memoryctl.py` command) fails
+So `dmk memoryctl.py hybrid-search` (and any `memoryctl.py` command run by the model) fails
 there with `unable to open database file`: the pool is in WAL mode, and a
 connection, even a `mode=ro` one, must create `library.db-wal` and
 `library.db-shm` beside it when no other process has them open; the sandbox
 refuses that with `EROFS`. While another process holds them it may read, and
 any write still fails. The `dmk` MCP server is not inside that sandbox (Codex
-starts it), so `dmk_recall` is the supported route for a Codex topic.
+starts it), and neither is `dmk_curate`: `dmk_recall` and `dmk_curate` are the
+supported routes for a Codex topic.
 
 ## The entry's units
 

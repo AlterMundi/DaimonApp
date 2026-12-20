@@ -86,6 +86,34 @@ class TopicDmk(unittest.TestCase):
         self.assertEqual(r.returncode, 0, 'already selected: nothing to back up or change')
         self.assertIn('already', r.stdout)
 
+    def test_curate_adds_the_writer_beside_the_selected_reader(self):
+        codex = self.root / 'codex-dmk.json'
+        run('bind', '--from', self.agy, '--harness', 'codex', '--out', codex)
+        dmk = {'name': 'dmk', 'command': '/usr/bin/env',
+               'args': ['HMK_DB_PATH=/srv/fixture/library.db', 'HMK_ENV_FILE=/srv/fixture/.env', '/venv/bin/python',
+                        '/dmk/runtime/v3/scripts/dmk_mcp.py']}
+        listing = self.private('mcp-servers.json', {'servers': [dmk, {'name': 'other', 'command': '/x'}]})
+        r = run('curate', '--list', listing, '--script', '/rel/scripts/dmk_curate_mcp.py')
+        self.assertNotEqual(r.returncode, 0, 'the reader must be selected for its harness first')
+        self.assertIn('run select first', r.stderr)
+        run('select', '--list', listing, '--harness', 'codex', '--binding', codex)
+        r = run('curate', '--list', listing, '--script', '/rel/scripts/dmk_curate_mcp.py', '--backup', '.before')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        servers = json.loads(listing.read_text())['servers']
+        self.assertEqual([s['name'] for s in servers], ['dmk', 'dmk_curate', 'other'])
+        writer = servers[1]
+        self.assertEqual(writer['args'], ['HMK_DB_PATH=/srv/fixture/library.db', 'HMK_ENV_FILE=/srv/fixture/.env',
+                                          '/venv/bin/python', '-B', '/rel/scripts/dmk_curate_mcp.py',
+                                          '--memoryctl', '/dmk/runtime/v3/scripts/memoryctl.py'])
+        self.assertEqual((writer['harnesses'], writer['custody']), (servers[0]['harnesses'], servers[0]['custody']))
+        self.assertEqual(writer['custody']['body_ref'], 'codex:host:being')
+        self.assertTrue((self.root / 'mcp-servers.json.before').exists())
+        r = run('curate', '--list', listing, '--script', '/rel/scripts/dmk_curate_mcp.py')
+        self.assertEqual(r.returncode, 0)
+        self.assertIn('already', r.stdout)
+        r = run('curate', '--list', listing, '--script', '/elsewhere/dmk_curate_mcp.py')
+        self.assertNotEqual(r.returncode, 0, 'another writer is not replaced')
+
     def test_select_refuses_another_harness_body(self):
         dmk = {'name': 'dmk', 'command': '/usr/bin/env'}
         listing = self.private('mcp-servers.json', {'servers': [dmk]})
