@@ -44,7 +44,7 @@ use daimon_core::contract::AdapterConfig;
 use daimon_core::engine::NewConversation;
 use daimon_core::host::{Host, HostHandle, Launcher};
 use daimon_core::ids::{ConversationId, HarnessName, HumanId, SessionId, SystemClock, Timestamp};
-use daimon_core::model::{Author, Embodiment};
+use daimon_core::model::{Author, Embodiment, Surface};
 use daimon_core::{Core, CoreConfig, CoreError, Store};
 use daimon_engine_flag::{ConversationKey, Engine, FlagStore};
 use serde::Deserialize;
@@ -384,6 +384,9 @@ fn bind_home(
         Ok(()) | Err(CoreError::ConversationExists(_)) => {}
         Err(e) => return Err(e),
     }
+    // It lives on Telegram: what it makes on its own (a topic) is made
+    // there even before any human has written.
+    core.set_home_surface(now, &home, Surface::Telegram)?;
     // It asks no other conversation until #1728 gives a route: an earlier
     // entry may have saved some it could, and nobody would take the question.
     core.set_reachable(now, &home, Vec::new())?;

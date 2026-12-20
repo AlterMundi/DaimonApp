@@ -73,9 +73,12 @@ impl Core {
             };
         }
         let id = TopicCreationId::new(self.next_id("tc"));
-        let surface = self
-            .home_address(&conv.id)
-            .map_or(Surface::Internal, |a| a.surface);
+        // Its own configured surface; never where someone wrote last, and
+        // made there even if no human has written yet.
+        let surface = conv
+            .home_surface
+            .or_else(|| self.home_address(&conv.id).map(|a| a.surface))
+            .unwrap_or(Surface::Internal);
         self.put_topic(TopicCreation {
             id: id.clone(),
             conversation: conv.id.clone(),

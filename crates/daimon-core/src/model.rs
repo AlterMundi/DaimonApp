@@ -1232,6 +1232,11 @@ pub struct Conversation {
     /// certain: never published, shown by `observe` (#1680).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub kept_texts: Vec<KeptText>,
+    /// The surface it lives on, as its host configured it: where what it
+    /// makes on its own (a topic) is made, whoever wrote last or if nobody
+    /// has written yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub home_surface: Option<Surface>,
 }
 
 /// A text a native session wrote outside any turn, kept until the request

@@ -174,3 +174,19 @@ fn a_restart_never_posts_again() {
     assert!(s.core.indexes_consistent());
     let _ = c("c1");
 }
+
+/// Review of #1779, finding 1: a conversation whose turn serves only an
+/// inside request (no human has written yet) still creates its topic on its
+/// own configured surface, so the surface's writer posts it.
+#[test]
+fn created_on_the_configured_surface_with_no_human_message() {
+    let mut s = Sim::new();
+    let sid = s.conversation("c1", "alpha");
+    s.session_request("c1", "open a room for the sabios");
+    let (turn, _) = s.start(&sid);
+    let tc = id(&create(&mut s, &sid, &turn, "k1", "SabioAstra"));
+    let pending = s.core.pending_topic_creations(Surface::Telegram);
+    assert_eq!(pending.len(), 1, "{:?}", s.core.topic_creations());
+    assert_eq!(pending[0].id, tc);
+}
+
