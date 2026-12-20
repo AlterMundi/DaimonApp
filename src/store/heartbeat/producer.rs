@@ -280,15 +280,21 @@ fn unallocated_inbox_on(conn: &Connection, p: &Parent) -> Result<Vec<Offer>> {
     Ok(offers
         .into_iter()
         .filter(|offer| {
-            !p.native_returns.iter().any(|r| {
-                r.envelope["offers"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .any(|allocated| {
-                        allocated["key"] == offer.key && allocated["revision"] == offer.revision
-                    })
-            })
+            // A retired unsent batch releases its originals: they are waiting
+            // again for the busy bound, the stall detector and the next offer.
+            // Any other allocation of the same revision still holds them.
+            !p.native_returns
+                .iter()
+                .filter(|r| r.phase != "retired_unsent")
+                .any(|r| {
+                    r.envelope["offers"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .any(|allocated| {
+                            allocated["key"] == offer.key && allocated["revision"] == offer.revision
+                        })
+                })
         })
         .collect())
 }
@@ -924,8 +930,12 @@ pub(in crate::store) fn retained(
             .any(|r| r.phase == "retained_unsent")
     }))
 }
-fn unsubmitted_on(conn: &Connection, r: &WorkflowReturn) -> Result<bool> {
+/// Proved never submitted. Before linking to a local turn the return itself is
+/// the proof; a linked return needs its own exact terminal execution receipt on
+/// the same native thread with an explicit null physical turn.
+fn unsubmitted_on(conn: &Connection, native: &str, r: &WorkflowReturn) -> Result<bool> {
     if !matches!(r.phase.as_str(), "reserved" | "retained_unsent")
+        || r.reported_revision.is_some()
         || r.native_turn.is_some()
         || r.collection_local.is_some()
     {
@@ -934,7 +944,7 @@ fn unsubmitted_on(conn: &Connection, r: &WorkflowReturn) -> Result<bool> {
     let Some(local) = r.local else {
         return Ok(true);
     };
-    Ok(conn.query_row("SELECT EXISTS(SELECT 1 FROM bot_state WHERE key='heartbeat_execution:'||?1 AND json_extract(value,'$.source')=?2 AND json_extract(value,'$.physical') IS NULL AND json_extract(value,'$.terminal_status')='not_submitted')",params![local,r.id],|row|row.get::<_,bool>(0))?)
+    Ok(conn.query_row("SELECT EXISTS(SELECT 1 FROM bot_state WHERE key='heartbeat_execution:'||?1 AND json_extract(value,'$.source')=?2 AND json_extract(value,'$.native')=?3 AND json_extract(value,'$.phase')='terminal' AND json_type(value,'$.physical')='null' AND json_extract(value,'$.terminal_status')='not_submitted')",params![local,r.id,native],|row|row.get::<_,bool>(0))?)
 }
 /// The local turn holds no native receipt: no native session was recorded on
 /// it, it is not running, and no general delivery of it reached the native
@@ -1072,17 +1082,20 @@ pub(super) fn settle_observed_return_on(conn: &Connection, local: i64, source: &
     Ok(())
 }
 
+/// `lane` is the resumed lane for a lane command, `None` for global resume.
 pub(super) fn resume_on(
     conn: &Connection,
     human: i64,
     entry: SessionKey,
     generation: u64,
+    lane: Option<HeartbeatLane>,
 ) -> Result<()> {
     let (session, _) = super::super::presentation::entry_on(conn, human, entry)?;
     let Some(mut p) = load(conn, human, session)? else {
         return Ok(());
     };
     if bound(conn, &p)? {
+        let native = p.native.clone();
         for r in &mut p.native_returns {
             // Explicit owner resume may recover a refusal before native input,
             // or a return only labeled uncertain although its own execution
@@ -1107,7 +1120,30 @@ pub(super) fn resume_on(
                     }
                 }
             }
-            if unsubmitted_on(conn, r)? {
+            if unsubmitted_on(conn, &native, r)? {
+                // An exhausted original proved never submitted, with no
+                // owner-selected retry, can never be admitted again. Kept
+                // pending it wedges its lane: a still-current Messaging
+                // original is never retired by a check, so no later mail is
+                // offered (production 2026-12-20, Integradora). Explicit owner
+                // resume retires it instead. Its originals were never accepted,
+                // so the attempted-source cursor never advanced and the next
+                // check offers them once, in a fresh batch. Admitted, uncertain
+                // or physical executions never reach this branch. Only global
+                // resume or a resume of the batch's own lane retires it.
+                if r.phase == "retained_unsent"
+                    && lane.is_none_or(|lane| {
+                        r.attention_activation
+                            .as_ref()
+                            .is_some_and(|a| a.lane == lane)
+                    })
+                    && r.automatic_retry_exhausted()
+                    && !owner_window_retry_on(conn, r)?
+                {
+                    r.phase = "retired_unsent".into();
+                    r.retry_after = None;
+                    continue;
+                }
                 if r.phase == "retained_unsent"
                     && r.retry_after.is_none()
                     && !r.automatic_retry_exhausted()
@@ -1164,7 +1200,7 @@ pub(super) fn renew_window_on(
         .filter(|r| r.reported_revision.is_none() && r.phase != "retired_unsent")
     {
         anyhow::ensure!(
-            unsubmitted_on(conn, r)?,
+            unsubmitted_on(conn, &p.native, r)?,
             "Pending native return is not proven unsent; renewal refused"
         );
         if r.automatic_retry_exhausted() {
@@ -1697,7 +1733,7 @@ pub(super) fn production_recovery_on(
             .iter()
             .filter(|r| r.reported_revision.is_none() && r.automatic_retry_exhausted())
         {
-            if unsubmitted_on(conn, r)? {
+            if unsubmitted_on(conn, &p.native, r)? {
                 anyhow::ensure!(
                     retry.is_none(),
                     "Select exact recovery when multiple exhausted originals exist"
@@ -1724,7 +1760,7 @@ pub(in crate::store) fn owner_window_retry_on(
     let Some((p, _)) = load_return(conn, &r.id)? else {
         return Ok(false);
     };
-    if !unsubmitted_on(conn, r)? {
+    if !unsubmitted_on(conn, &p.native, r)? {
         return Ok(false);
     }
     for key in [
@@ -2245,7 +2281,7 @@ impl Store {
         let mut retire = vec![];
         for (index, r) in p.native_returns.iter().enumerate() {
             if r.reported_revision.is_none()
-                && unsubmitted_on(&tx, r)?
+                && unsubmitted_on(&tx, &p.native, r)?
                 && !current(&tx, &p, r, true)?
             {
                 retire.push(index)
@@ -4125,6 +4161,306 @@ mod inbox_tests {
         let p = load(&conn, 100, session).unwrap().unwrap();
         assert_eq!(p.native_returns[0].attempts, 4);
         assert!(!owner_window_retry_on(&conn, &p.native_returns[0]).unwrap());
+    }
+
+    /// One Messaging batch whose three attempts ended proved `not_submitted`.
+    fn exhausted_messaging_batch(
+        s: &Store,
+        e: SessionKey,
+        source: &HeartbeatInboxSource,
+    ) -> ReturnDispatch {
+        let check = s.heartbeat_begin_check(100, e).unwrap().unwrap();
+        let selected = selection(s, e, source);
+        let original = s
+            .heartbeat_finish_check(
+                &check,
+                Some(Ok((selected.clone(), page(&selected, vec![item(1)])))),
+            )
+            .unwrap()
+            .unwrap();
+        let conn = s.conn.lock().unwrap();
+        let (session, _) = super::super::super::presentation::entry_on(&conn, 100, e).unwrap();
+        let mut p = load(&conn, 100, session).unwrap().unwrap();
+        assert_eq!(
+            p.native_returns[0]
+                .attention_activation
+                .as_ref()
+                .unwrap()
+                .lane,
+            HeartbeatLane::Messaging
+        );
+        p.native_returns[0].phase = "retained_unsent".into();
+        p.native_returns[0].attempts = 3;
+        p.native_returns[0].retry_after = None;
+        p.native_returns[0].local = Some(700);
+        super::super::executions::save(
+            &conn,
+            700,
+            &json!({"phase":"terminal","physical":null,"source":original.id,
+                "native":p.native,"terminal_status":"not_submitted"}),
+        )
+        .unwrap();
+        save(&conn, &p).unwrap();
+        original
+    }
+    fn return_phases(s: &Store, e: SessionKey) -> Vec<(String, String)> {
+        let conn = s.conn.lock().unwrap();
+        let (session, _) = super::super::super::presentation::entry_on(&conn, 100, e).unwrap();
+        load(&conn, 100, session)
+            .unwrap()
+            .unwrap()
+            .native_returns
+            .iter()
+            .map(|r| (r.id.clone(), r.phase.clone()))
+            .collect()
+    }
+    fn lane_generation(s: &Store, e: SessionKey, lane: &str) -> u64 {
+        let status = s.heartbeat_control(100, e, H::Status).unwrap();
+        status["lanes"][lane]["generation"].as_u64().unwrap()
+    }
+    fn resume_lane(s: &Store, e: SessionKey, lane: HeartbeatLane, name: &str) {
+        let generation = lane_generation(s, e, name);
+        s.heartbeat_control(100, e, H::ResumeLane { lane, generation })
+            .unwrap();
+    }
+
+    #[test]
+    fn only_global_or_the_batch_lane_resume_retires_an_exhausted_batch() {
+        let (_f, s, e, source) = setup();
+        let original = exhausted_messaging_batch(&s, e, &source);
+        // An unrelated lane: pause/resume Reports, and resume it while enabled.
+        s.heartbeat_control(
+            100,
+            e,
+            H::PauseLane {
+                lane: HeartbeatLane::Reports,
+            },
+        )
+        .unwrap();
+        resume_lane(&s, e, HeartbeatLane::Reports, "reports");
+        resume_lane(&s, e, HeartbeatLane::Reports, "reports");
+        assert_eq!(
+            return_phases(&s, e),
+            vec![(original.id.clone(), "retained_unsent".to_owned())]
+        );
+        // The batch's own lane retires it; a repeat changes nothing more.
+        resume_lane(&s, e, HeartbeatLane::Messaging, "messaging");
+        let retired = vec![(original.id.clone(), "retired_unsent".to_owned())];
+        assert_eq!(return_phases(&s, e), retired);
+        resume_lane(&s, e, HeartbeatLane::Messaging, "messaging");
+        assert_eq!(return_phases(&s, e), retired);
+        assert!(
+            s.heartbeat_returns_recover_unsent(100, e)
+                .unwrap()
+                .is_empty()
+        );
+        // Global resume also qualifies.
+        let (_f, s, e, source) = setup();
+        let original = exhausted_messaging_batch(&s, e, &source);
+        let generation = s.heartbeat_control(100, e, H::Pause).unwrap()["generation"]
+            .as_u64()
+            .unwrap();
+        s.heartbeat_control(100, e, H::Resume { generation })
+            .unwrap();
+        assert_eq!(
+            return_phases(&s, e),
+            vec![(original.id, "retired_unsent".to_owned())]
+        );
+    }
+
+    #[test]
+    fn a_retired_batch_releases_its_original_to_busy_scheduling_and_one_fresh_offer() {
+        let (_f, s, e, source) = setup();
+        let original = exhausted_messaging_batch(&s, e, &source);
+        resume_lane(&s, e, HeartbeatLane::Messaging, "messaging");
+        assert_eq!(s.heartbeat_messaging_waiting_since(100, e).unwrap(), None);
+        let status = s.heartbeat_control(100, e, H::Status).unwrap();
+        assert_eq!(status["producer"]["unoffered_inbox"], true);
+        // A busy Messaging check with an empty page keeps the mail waiting.
+        let mut busy = None;
+        for _ in 0..8 {
+            due(&s, e);
+            let c = s.heartbeat_begin_check(100, e).unwrap().unwrap();
+            let read = c.matrix_inbox.as_ref().map(|_| {
+                let selected = selection(&s, e, &source);
+                Ok((selected.clone(), page(&selected, vec![])))
+            });
+            let messaging = c.activation.lane == HeartbeatLane::Messaging;
+            assert!(
+                s.heartbeat_finish_observation(&c, read, false)
+                    .unwrap()
+                    .is_none()
+            );
+            if messaging {
+                busy = s.heartbeat_messaging_waiting_since(100, e).unwrap();
+                break;
+            }
+        }
+        assert!(busy.is_some(), "retired mail must count as waiting");
+        // The bounded offer: one fresh batch with the original once.
+        due(&s, e);
+        let c = s.heartbeat_begin_check(100, e).unwrap().unwrap();
+        let read = c.matrix_inbox.as_ref().map(|_| {
+            let selected = selection(&s, e, &source);
+            Ok((selected.clone(), page(&selected, vec![])))
+        });
+        let fresh = s
+            .heartbeat_finish_check(&c, read)
+            .unwrap()
+            .expect("fresh batch");
+        assert_ne!(fresh.id, original.id);
+        assert_eq!(fresh.attempts, 1);
+        // Another check offers nothing more while the fresh batch is pending.
+        due(&s, e);
+        let c = s.heartbeat_begin_check(100, e).unwrap().unwrap();
+        let read = c.matrix_inbox.as_ref().map(|_| {
+            let selected = selection(&s, e, &source);
+            Ok((selected.clone(), page(&selected, vec![])))
+        });
+        assert!(s.heartbeat_finish_check(&c, read).unwrap().is_none());
+        let status = s.heartbeat_control(100, e, H::Status).unwrap();
+        assert_eq!(status["producer"]["unoffered_inbox"], false);
+        let conn = s.conn.lock().unwrap();
+        let (session, _) = super::super::super::presentation::entry_on(&conn, 100, e).unwrap();
+        let p = load(&conn, 100, session).unwrap().unwrap();
+        assert_eq!(p.native_returns.len(), 2);
+        let mut keys = std::collections::BTreeMap::<String, usize>::new();
+        for r in p
+            .native_returns
+            .iter()
+            .filter(|r| r.phase != "retired_unsent")
+        {
+            for offer in r.envelope["offers"].as_array().unwrap() {
+                *keys
+                    .entry(offer["key"].as_str().unwrap().to_owned())
+                    .or_default() += 1;
+            }
+        }
+        let retired = &p.native_returns[0];
+        assert_eq!(retired.id, original.id);
+        for offer in retired.envelope["offers"].as_array().unwrap() {
+            assert_eq!(keys.get(offer["key"].as_str().unwrap()), Some(&1));
+        }
+        assert!(keys.values().all(|n| *n == 1));
+    }
+
+    #[test]
+    fn unsent_proof_requires_the_exact_terminal_receipt_on_the_same_native_thread() {
+        let (_f, s, e, source) = setup();
+        let original = exhausted_messaging_batch(&s, e, &source);
+        let conn = s.conn.lock().unwrap();
+        let (session, _) = super::super::super::presentation::entry_on(&conn, 100, e).unwrap();
+        let p = load(&conn, 100, session).unwrap().unwrap();
+        let r = p.native_returns[0].clone();
+        let exact = json!({"phase":"terminal","physical":null,"source":original.id,
+            "native":p.native,"terminal_status":"not_submitted"});
+        let proves = |receipt: &Value, r: &WorkflowReturn| {
+            super::super::executions::save(&conn, 700, receipt).unwrap();
+            unsubmitted_on(&conn, &p.native, r).unwrap()
+        };
+        assert!(proves(&exact, &r));
+        let mut wrong_native = exact.clone();
+        wrong_native["native"] = json!("another-thread");
+        assert!(!proves(&wrong_native, &r));
+        let mut nonterminal = exact.clone();
+        nonterminal["phase"] = json!("running");
+        assert!(!proves(&nonterminal, &r));
+        let mut absent = exact.clone();
+        absent.as_object_mut().unwrap().remove("physical");
+        assert!(!proves(&absent, &r));
+        let mut physical = exact.clone();
+        physical["physical"] = json!("claude-delivery:700");
+        assert!(!proves(&physical, &r));
+        let mut source_mismatch = exact.clone();
+        source_mismatch["source"] = json!("another-source");
+        assert!(!proves(&source_mismatch, &r));
+        let mut reviewed = r.clone();
+        reviewed.reported_revision = Some("reviewed".into());
+        assert!(!proves(&exact, &reviewed));
+        // Before linking to a local turn the return itself is the proof.
+        let mut unlinked = r.clone();
+        unlinked.local = None;
+        assert!(proves(&wrong_native, &unlinked));
+    }
+
+    #[test]
+    fn owner_resume_retires_an_exhausted_unsent_batch_and_reoffers_its_original_once() {
+        // Production 2026-12-20: three not_submitted attempts exhausted one
+        // Messaging batch; its original stayed current, so the lane held it
+        // pending and offered no later mail for nineteen hours.
+        for proof in ["not_submitted", "unknown"] {
+            let (_f, s, e, source) = setup();
+            let check = s.heartbeat_begin_check(100, e).unwrap().unwrap();
+            let selected = selection(&s, e, &source);
+            let original = s
+                .heartbeat_finish_check(
+                    &check,
+                    Some(Ok((selected.clone(), page(&selected, vec![item(1)])))),
+                )
+                .unwrap()
+                .unwrap();
+            let status = s.heartbeat_control(100, e, H::Pause).unwrap();
+            let generation = status["generation"].as_u64().unwrap();
+            {
+                let conn = s.conn.lock().unwrap();
+                let (session, _) =
+                    super::super::super::presentation::entry_on(&conn, 100, e).unwrap();
+                let mut p = load(&conn, 100, session).unwrap().unwrap();
+                p.native_returns[0].phase = "retained_unsent".into();
+                p.native_returns[0].attempts = 3;
+                p.native_returns[0].retry_after = None;
+                p.native_returns[0].local = Some(700);
+                super::super::executions::save(
+                    &conn,
+                    700,
+                    &json!({"phase":"terminal","physical":null,"source":original.id,
+                        "native":p.native,"terminal_status":proof}),
+                )
+                .unwrap();
+                save(&conn, &p).unwrap();
+            }
+            s.heartbeat_control(100, e, H::Resume { generation })
+                .unwrap();
+            {
+                let conn = s.conn.lock().unwrap();
+                let (session, _) =
+                    super::super::super::presentation::entry_on(&conn, 100, e).unwrap();
+                let p = load(&conn, 100, session).unwrap().unwrap();
+                let returned = &p.native_returns[0];
+                assert_eq!(returned.id, original.id);
+                assert_eq!(returned.attempts, 3);
+                // Without proof that nothing was submitted the batch stays held.
+                assert_eq!(
+                    returned.phase,
+                    if proof == "not_submitted" {
+                        "retired_unsent"
+                    } else {
+                        "retained_unsent"
+                    }
+                );
+                assert!(p.seen.is_empty());
+            }
+            // The exhausted batch itself is never readmitted.
+            assert!(
+                s.heartbeat_returns_recover_unsent(100, e)
+                    .unwrap()
+                    .is_empty()
+            );
+            due(&s, e);
+            let c = s.heartbeat_begin_check(100, e).unwrap().unwrap();
+            let selected = selection(&s, e, &source);
+            let reoffered = s
+                .heartbeat_finish_check(&c, Some(Ok((selected.clone(), page(&selected, vec![])))))
+                .unwrap();
+            if proof == "not_submitted" {
+                let reoffered = reoffered.expect("the original is offered again");
+                assert_ne!(reoffered.id, original.id);
+                assert_eq!(reoffered.attempts, 1);
+                assert!(reoffered.output.contains("matrix_original_available"));
+            } else {
+                assert!(reoffered.is_none());
+            }
+        }
     }
 
     #[test]
