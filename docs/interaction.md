@@ -1381,6 +1381,18 @@ previous session and its receipts. It starts no inference. Release the
 selected handoff with `hold release UUID` and verify the new Claude session
 in the worker receipt. Do not resubmit old inputs.
 
+A renewal retires the previous session for every automatic continuation. A
+quota refusal at or before the renewal is no longer continued, on either
+session: the original keeps its refusal. A renewal is refused while a quota
+continuation the Gateway already readmitted is waiting, or while an original
+of the entry is queued or being sent. A continuation that still reaches a turn
+is not sent (`topic_native_session_unavailable`).
+
+The entry cannot be renewed yet. A handoff to the Claude-served general is
+admitted on its retained Codex binding, and no Claude route takes it there,
+so `renew-claude` refuses the entry's held handoff. Such a handoff stays
+retained unsent and never runs as a Codex turn.
+
 For a stalled direct Telegram input in a Claude topic, the local owner can
 select its exact journal instruction with
 `--control CONFIG input recover-retained-telegram INSTRUCTION`. Select the oldest

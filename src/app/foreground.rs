@@ -2885,6 +2885,16 @@ pub(super) async fn run_portable_turn(
     let outcome = async {
         let body = observed?;
         let resume = store.prior_portable_session(input, local, &body)?;
+        // A quota continuation names the session its refused try exposed. An
+        // explicit renewal that retired that session ends it: the original
+        // is not sent, neither there nor to the new session.
+        if let Some(candidate) = resume.as_ref()
+            && store.claude_native_session_retired(local, &candidate.session_id)?
+        {
+            return Ok(
+                json!({"phase":"not_submitted","reason":"topic_native_session_unavailable"}),
+            );
+        }
         if store
             .topic_native_predecessor(local)?
             .is_some_and(|previous| {
@@ -4556,6 +4566,14 @@ pub(super) async fn run_routed_portable(
                 engine == ForegroundEngine::Claude && !resume.is_empty(),
                 "The recovered Telegram original no longer has its selected Claude session"
             );
+        }
+        // A pinned continuation (quota, rollout) never reopens a session an
+        // explicit renewal retired.
+        if engine == ForegroundEngine::Claude
+            && let Some(first) = resume.first()
+            && store.claude_native_session_retired(local, &first.session_id)?
+        {
+            return Ok(json!({"phase":"not_submitted","reason":"topic_native_session_unavailable"}));
         }
         // The continuation is pinned to the exact worker profile it was
         // claimed for: Claude's subscription profile, or the Muse or agy

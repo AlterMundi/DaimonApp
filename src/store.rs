@@ -177,6 +177,23 @@ fn claude_renewal_cutoff_on(conn: &Connection, local: i64) -> Result<i64> {
         .unwrap_or(0))
 }
 
+/// Whether an explicit renewal retired this Claude native session for the
+/// conversation of `local`: a turn at or before a renewal cut exposed it. No
+/// automatic continuation (a quota continuation, a rollout or recovery pin)
+/// may resume a retired session.
+fn claude_native_session_retired_on(conn: &Connection, local: i64, native: &str) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM turns current
+           JOIN turns old ON old.session_id=current.session_id AND old.native_thread_id=?2
+            AND old.execution_harness='claude'
+           JOIN claude_native_renewals r ON r.session_id=current.session_id
+            AND r.predecessor_turn>=old.id
+          WHERE current.id=?1)",
+        params![local, native],
+        |row| row.get(0),
+    )?)
+}
+
 // A portable topic keeps the latest native session after its explicit renewal.
 fn topic_native_predecessor_on(conn: &Connection, local: i64) -> Result<Option<String>> {
     Ok(conn
@@ -194,6 +211,14 @@ fn topic_native_predecessor_on(conn: &Connection, local: i64) -> Result<Option<S
 }
 
 impl Store {
+    pub(crate) fn claude_native_session_retired(&self, local: i64, native: &str) -> Result<bool> {
+        claude_native_session_retired_on(
+            &self.conn.lock().expect("store mutex poisoned"),
+            local,
+            native,
+        )
+    }
+
     pub(crate) fn topic_native_predecessor(&self, local: i64) -> Result<Option<String>> {
         topic_native_predecessor_on(&self.conn.lock().expect("store mutex poisoned"), local)
     }

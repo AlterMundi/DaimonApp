@@ -53,11 +53,23 @@ assert json.loads(sys.stdin.readline())["committed"] is True
 # A queued controller script runs once, in the first turn that finds it.
 script_path = os.path.join(state, "script.json")
 script = json.load(open(script_path)) if os.path.exists(script_path) else None
-if isinstance(script, dict):
+# A queue of scripts: each runs once, in the first turn whose text has its `when`.
+queue = None
+if isinstance(script, dict) and "queue" in script:
+    queue = list(script["queue"])
+    match = next((s for s in queue if s["when"] in first["text"]), None)
+    if match is not None:
+        queue.remove(match)
+    script = match["calls"] if match is not None else None
+elif isinstance(script, dict):
     script = script["calls"] if script["when"] in first["text"] else None
 if script is not None:
     import re
-    os.remove(script_path)
+    if queue:
+        with open(script_path, "w") as f:
+            json.dump(dict(queue=queue), f)
+    else:
+        os.remove(script_path)
     memo = {}
     raw = {}
     review = re.search(r'"after_review":\{"arguments":\{"return_id":"([^"]+)","revision":"([^"]+)"', first["text"])
@@ -1128,6 +1140,90 @@ async fn claude_general_session_request_result_returns_as_one_delivery() {
             .count(),
         1
     );
+}
+
+/// Review of #1799: a handoff to the Claude-served general is admitted on the
+/// general's retained Codex binding (local-session, execution=Codex), and the
+/// Claude route takes only session results there. Such a handoff, which a
+/// renewal of the entry would release, never runs as a Codex turn: it stays
+/// retained unsent until a Claude route exists for it.
+#[cfg(unix)]
+#[tokio::test]
+async fn claude_general_handoff_never_runs_on_its_codex_binding() {
+    let mut fixture = Fixture::new(false, false).with_portable_topics();
+    fixture.config.telegram.acknowledge_human_messages = false;
+    let entry = fixture.entry;
+    let app = App::bootstrap(fixture.config.clone()).await.unwrap();
+    app.shared
+        .store
+        .set_session_codex_thread(entry, "retained-codex-thread")
+        .unwrap();
+    app.shared
+        .store
+        .save_bot_state(
+            "telegram_identity",
+            &json!({"id": app.shared.bot_id}).to_string(),
+        )
+        .unwrap();
+    let work = SessionKey::new(HUMAN, Some(5));
+    app.ensure_session(work, HUMAN).unwrap();
+    // The paired human asks the Claude work topic to hand the plan on.
+    fixture.script(json!({"when":"Hand the plan","calls":[
+        ["coordination_inputs", {}],
+        ["session_request", {"parent_instruction":"$PARENT","request_id":"up-1","selector":"general",
+            "text":"Integrate the plan in the general conversation"}]]}));
+    let update: crate::telegram::Update = serde_json::from_value(json!({
+        "update_id":9301,"direct_human_text":true,
+        "message":{"message_id":9301,"message_thread_id":5,
+            "chat":{"id":HUMAN,"type":"private"},
+            "from":{"id":HUMAN,"is_bot":false,"first_name":"Human"},
+            "text":"Hand the plan to the general conversation"}}))
+    .unwrap();
+    assert!(app.shared.store.admit_update(&update).unwrap());
+    app.shared.store.begin_update(9301).unwrap();
+    HUMAN_UPDATE_ID
+        .scope(9301, Box::pin(app.process_update(update)))
+        .await
+        .unwrap();
+    let request = wait_for("the work topic's handoff to the general", || {
+        fixture
+            .replies()
+            .iter()
+            .find(|r| r["operation"] == "session_request")
+            .map(body)
+    })
+    .await;
+    assert_eq!(request["kind"], "local_session_request", "{request}");
+    let db = rusqlite::Connection::open(&fixture.config.db_path).unwrap();
+    let handoff = || -> Option<(String, String)> {
+        db.query_row(
+            "SELECT i.id,i.phase FROM interaction_instructions i
+             JOIN interaction_sources x ON x.id=i.input_id
+             JOIN sessions s ON s.id=i.session_id
+             WHERE x.channel='local-session' AND s.thread_id=?1 ORDER BY i.rowid DESC LIMIT 1",
+            [entry.thread_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .ok()
+    };
+    let (instruction, _) = wait_for("the handoff leaves the queue", || {
+        handoff().filter(|(_, phase)| phase != "queued")
+    })
+    .await;
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let (_, phase) = handoff().unwrap();
+    assert_eq!(phase, "retained_unsent", "{instruction}");
+    let codex: i64 = db
+        .query_row(
+            "SELECT count(*) FROM turns t JOIN sessions s ON s.id=t.session_id
+             WHERE s.chat_id=?1 AND s.thread_id=?2 AND t.execution_harness='codex'",
+            rusqlite::params![entry.chat_id, entry.thread_id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(codex, 0, "the handoff ran on the general's Codex binding");
+    // Only the work topic's turn started a worker.
+    assert_eq!(fixture.starts().len(), 1);
 }
 
 /// A heartbeat batch delivered to a Claude-served general is reviewed through

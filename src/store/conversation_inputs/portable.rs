@@ -621,6 +621,9 @@ impl Store {
                    AND json_extract(c.doc,'$.subscription_limit.resets_at') BETWEEN ?4-86400 AND ?4
                    AND json_type(c.doc,'$.quota_continuation') IS NULL
                    AND COALESCE(json_extract(c.doc,'$.quota_observations.count'),0) < 4
+                   -- An explicit renewal retired the refused try's session.
+                   AND NOT EXISTS(SELECT 1 FROM claude_native_renewals r
+                       WHERE r.session_id=c.session_id AND r.predecessor_turn>=c.local_turn)
                    AND COALESCE(json_extract(c.doc,'$.quota_observations.last'),0) <= ?4-300
                    AND NOT EXISTS(SELECT 1 FROM conversation_inputs later
                        WHERE later.session_id=c.session_id AND later.rowid>c.rowid
@@ -657,6 +660,9 @@ impl Store {
                    AND json_extract(c.doc,'$.subscription_limit.resets_at') BETWEEN ?4+1 AND ?4+691200
                    AND json_type(c.doc,'$.quota_continuation') IS NULL
                    AND COALESCE(json_extract(c.doc,'$.quota_failover_probe'),0) <= ?4-300
+                   -- An explicit renewal retired the refused try's session.
+                   AND NOT EXISTS(SELECT 1 FROM claude_native_renewals r
+                       WHERE r.session_id=c.session_id AND r.predecessor_turn>=c.local_turn)
                    AND NOT EXISTS(SELECT 1 FROM conversation_inputs later
                        WHERE later.session_id=c.session_id AND later.rowid>c.rowid
                          AND json_type(later.doc,'$.portable')='object')
@@ -738,7 +744,12 @@ impl Store {
              WHERE id=?1 AND human_id=?2 AND instance_id=?3 AND retired=0
                AND phase='claude_rejected'
                AND json_extract(doc,'$.subscription_limit.resets_at')=?4
-               AND json_type(doc,'$.quota_continuation') IS NULL",
+               AND json_type(doc,'$.quota_continuation') IS NULL
+               -- Never a continuation of a session an explicit renewal retired:
+               -- the original keeps its refusal.
+               AND NOT EXISTS(SELECT 1 FROM claude_native_renewals r
+                   WHERE r.session_id=conversation_inputs.session_id
+                     AND r.predecessor_turn>=conversation_inputs.local_turn)",
             params![id, human, self.instance_id, resets_at, now, failover],
         )?;
         if changed != 1 {

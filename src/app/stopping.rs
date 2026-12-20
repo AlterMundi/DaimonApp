@@ -317,6 +317,21 @@ pub(super) async fn command(
                 && !target.native_input_accepted,
             "Expected the exact held handoff to the selected topic"
         );
+        // The handoff must run in the renewed Claude session. A handoff to the
+        // entry is admitted on the general's retained Codex binding, and no
+        // Claude route takes it there yet: renewing the entry would release
+        // it onto Codex, so the entry stays refused until it has one.
+        anyhow::ensure!(
+            renewal_handoff_runs_in_claude(
+                &cfg,
+                key,
+                target
+                    .target_execution
+                    .as_ref()
+                    .map(|binding| binding.harness)
+            ),
+            "The held handoff to the entry would run on the general's Codex binding, not in its renewed Claude session"
+        );
         let renewed =
             store.renew_claude_native(key, human, request.predecessor, request.original)?;
         return Ok(
@@ -1631,9 +1646,52 @@ fn claude_renewal_target(
     cfg.human_id == human && (portable_claude || cfg.general_claude(key).is_some())
 }
 
+/// Whether the held handoff a renewal releases runs in the renewed Claude
+/// session. A Claude work topic's handoff is admitted on its Claude route.
+/// The entry's is admitted on its retained Codex binding, so it must name
+/// Claude itself.
+fn renewal_handoff_runs_in_claude(
+    cfg: &crate::interaction::InteractionConfig,
+    key: crate::models::SessionKey,
+    handoff: Option<crate::execution::Harness>,
+) -> bool {
+    key != cfg.entry() || handoff == Some(crate::execution::Harness::Claude)
+}
+
 #[cfg(test)]
 mod claude_renewal_target_tests {
-    use super::claude_renewal_target;
+    use super::{claude_renewal_target, renewal_handoff_runs_in_claude};
+    use crate::execution::Harness;
+
+    /// Review of #1799: after renew-claude, a released handoff to the
+    /// Claude-served general stayed local-session with execution=Codex, and
+    /// the Claude route takes only session results there. The entry's handoff
+    /// as admitted (on the Codex binding) is refused; a work topic's is not.
+    #[test]
+    fn the_entry_handoff_on_its_codex_binding_does_not_renew() {
+        let cfg: crate::interaction::InteractionConfig =
+            serde_json::from_value(serde_json::json!({"human_id":100,"chat_id":100,"topic_id":1}))
+                .unwrap();
+        let entry = cfg.entry();
+        let work = crate::models::SessionKey::new(100, Some(7));
+        assert!(!renewal_handoff_runs_in_claude(
+            &cfg,
+            entry,
+            Some(Harness::Codex)
+        ));
+        assert!(!renewal_handoff_runs_in_claude(&cfg, entry, None));
+        assert!(renewal_handoff_runs_in_claude(
+            &cfg,
+            entry,
+            Some(Harness::Claude)
+        ));
+        assert!(renewal_handoff_runs_in_claude(
+            &cfg,
+            work,
+            Some(Harness::Claude)
+        ));
+    }
+
     use crate::models::SessionKey;
     use serde_json::json;
 
