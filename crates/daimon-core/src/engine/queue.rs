@@ -605,6 +605,11 @@ impl Core {
         {
             return;
         }
+        // Nor into a turn asked to stop: what follows its interruption gets
+        // the next turn (SabioAstra r6 #1797-2).
+        if turn.interrupt_requested.is_some() {
+            return;
+        }
         // Only originals for the turn's own audience are steered into it.
         let lead = turn
             .originals

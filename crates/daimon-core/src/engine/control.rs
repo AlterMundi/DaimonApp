@@ -303,6 +303,32 @@ impl Core {
         })
     }
 
+    /// The human interrupts the turn that was running when they asked
+    /// (`asked_at`), so that what they say next is answered next: that turn
+    /// alone, as the old engine interrupts only the run selected at ingress
+    /// (SabioAstra r6 #1797-2). Nothing is stopped or paused, no Resume is
+    /// needed or consumed, and a Stop of the conversation, earlier or later,
+    /// stays as it is. A turn that started after `asked_at` is not the one
+    /// the human meant and runs on. Returns whether a turn was asked to stop.
+    pub fn interrupt_turn(
+        &mut self,
+        now: Timestamp,
+        conversation: &ConversationId,
+        asked_at: Timestamp,
+    ) -> Result<bool, CoreError> {
+        self.run(now, |core| {
+            core.conversation(conversation)?;
+            let Some(t) = core.live_turn_of(conversation) else {
+                return Ok(false);
+            };
+            if t.started_at > asked_at {
+                return Ok(false);
+            }
+            core.request_interrupt(&t, InterruptReason::Human);
+            Ok(true)
+        })
+    }
+
     // ---- goals ----------------------------------------------------------
 
     /// Sets the goal of a conversation's current session.

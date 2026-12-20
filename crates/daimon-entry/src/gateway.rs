@@ -19,8 +19,12 @@ use std::time::Duration;
 
 use std::collections::HashSet;
 
+use daimon_core::Core;
+use daimon_core::error::CoreError;
 use daimon_core::host::HostHandle;
+use daimon_core::ids::{DeliveryId, Timestamp};
 use daimon_core::model::{Delivery, DeliveryState, Phase, Surface};
+use daimon_core::report::{PendingReports, Report};
 use daimon_engine_flag::{
     ConversationKey, FlagError, GatewayDelivery, GatewayFile, JournalOutcome,
 };
@@ -50,10 +54,11 @@ pub(crate) fn handed(config: &Config, d: &Delivery) -> GatewayDelivery {
 }
 
 /// What became of handing one delivery over.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Handed {
-    /// In the flag store, with its file, and recorded published.
-    Published,
+    /// In the flag store, with its file: the Gateway has it, under this
+    /// receipt (recorded in the core through [`Told`]).
+    Published(String),
     /// Not handed now (the store or the file could not be written): tried
     /// again.
     Transient,
@@ -106,13 +111,59 @@ fn hand(handle: &HostHandle, config: &Config, flag: &Flag, d: &Delivery) -> Hand
             return Handed::Transient;
         }
     };
-    let id = d.id.clone();
-    match call(handle, move |core, now| {
-        core.delivery_published(now, &id, Some(receipt))
-    }) {
-        Some(Ok(())) => Handed::Published,
-        _ => Handed::Transient,
+    Handed::Published(receipt)
+}
+
+/// What the writer knows of one delivery and the core has not recorded yet
+/// (SabioAstra r6 #1797-3): held in [`PendingReports`] from the moment it is
+/// known until the core's record of it commits, so a failed record is
+/// retried alone, never the hand-over, and a delivery the Gateway has is
+/// never left `sending`.
+#[derive(Debug, Clone)]
+pub(crate) enum Told {
+    /// The Gateway has it, under this receipt.
+    Published(DeliveryId, String),
+    /// Proven not handed: owed again.
+    Unsent(DeliveryId),
+    /// Other content holds its identity: uncertain, for the human.
+    Unacknowledged(DeliveryId),
+}
+
+impl Report for Told {
+    fn operation(&self) -> String {
+        match self {
+            Self::Published(id, _) => format!("published {}", id.0),
+            Self::Unsent(id) => format!("unsent {}", id.0),
+            Self::Unacknowledged(id) => format!("unacknowledged {}", id.0),
+        }
     }
+
+    fn record(&self, core: &mut Core, now: Timestamp) -> Result<(), CoreError> {
+        match self {
+            Self::Published(id, receipt) => core.delivery_published(now, id, Some(receipt.clone())),
+            Self::Unsent(id) => core.delivery_unsent(now, id),
+            Self::Unacknowledged(id) => core.delivery_unacknowledged(now, id),
+        }
+    }
+}
+
+/// Records every held result, oldest first. True when one is still held
+/// (its record failed): nothing new is handed over until it lands. None when
+/// the host is gone.
+fn record(handle: &HostHandle, reports: &mut PendingReports<Told>) -> Option<bool> {
+    if reports.is_empty() {
+        return Some(false);
+    }
+    let mut held = std::mem::take(reports);
+    let (back, failed) = call(handle, move |core, now| {
+        let done = held.record(core, now);
+        (held, done.failed)
+    })?;
+    *reports = back;
+    if let Some((operation, e)) = failed {
+        eprintln!("daimon-entry: {operation} not recorded yet: {e}");
+    }
+    Some(!reports.is_empty())
 }
 
 /// The journal keys of the work the Gateway handed over and waits on: a
@@ -177,17 +228,33 @@ fn pass(
     config: &Config,
     flag: &Flag,
     left: &mut Vec<Delivery>,
+    reports: &mut PendingReports<Told>,
     told: &mut HashSet<String>,
 ) -> Option<bool> {
     report_outcomes(handle, flag, told);
+    // What is known goes in first; while a result is held, nothing new is
+    // handed over: what comes next may depend on it.
+    if record(handle, reports)? {
+        return Some(true);
+    }
     let mut held = false;
     left.retain(|d| match hand(handle, config, flag, d) {
         Handed::Transient => {
             held = true;
             true
         }
-        Handed::Published | Handed::Conflict => false,
+        Handed::Published(receipt) => {
+            reports.hold(Told::Published(d.id.clone(), receipt));
+            false
+        }
+        Handed::Conflict => {
+            reports.hold(Told::Unacknowledged(d.id.clone()));
+            false
+        }
     });
+    if record(handle, reports)? {
+        return Some(true);
+    }
     let pending = call(handle, |core, _| core.pending_deliveries(Surface::Web))?;
     for d in pending {
         let id = d.id.clone();
@@ -199,21 +266,18 @@ fn pass(
                 continue;
             }
         }
-        let id = d.id.clone();
-        match hand(handle, config, flag, &d) {
-            Handed::Published => {}
-            Handed::Conflict => {
-                // Never handed again: uncertain, for the human to settle.
-                let _ = call(handle, move |core, now| {
-                    core.delivery_unacknowledged(now, &id)
-                });
-            }
-            Handed::Transient => {
-                // Known not handed: owed again, first.
-                let _ = call(handle, move |core, now| core.delivery_unsent(now, &id));
-                held = true;
-                break;
-            }
+        let outcome = hand(handle, config, flag, &d);
+        let transient = outcome == Handed::Transient;
+        reports.hold(match outcome {
+            Handed::Published(receipt) => Told::Published(d.id.clone(), receipt),
+            // Never handed again: uncertain, for the human to settle.
+            Handed::Conflict => Told::Unacknowledged(d.id.clone()),
+            // Known not handed: owed again, first.
+            Handed::Transient => Told::Unsent(d.id.clone()),
+        });
+        if record(handle, reports)? || transient {
+            held = true;
+            break;
         }
     }
     Some(held)
@@ -227,7 +291,8 @@ pub(crate) fn run(handle: &HostHandle, config: &Config, flag: &Flag) {
     let mut left = left_over(handle);
     let mut seen = wake.seen();
     let mut told = HashSet::new();
-    while let Some(held) = pass(handle, config, flag, &mut left, &mut told) {
+    let mut reports = PendingReports::new();
+    while let Some(held) = pass(handle, config, flag, &mut left, &mut reports, &mut told) {
         let timeout = if held {
             Duration::from_millis(500)
         } else {
@@ -363,15 +428,16 @@ mod tests {
         })
         .join();
         let mut told = HashSet::new();
+        let mut reports = PendingReports::new();
         assert_eq!(
-            pass(&handle, &config, &flag, &mut left, &mut told),
+            pass(&handle, &config, &flag, &mut left, &mut reports, &mut told),
             Some(true)
         );
         assert_eq!(left.len(), 1, "kept for the next pass");
         // Available again: handed at the next pass and published.
         flag.0.clear_poison();
         assert_eq!(
-            pass(&handle, &config, &flag, &mut left, &mut told),
+            pass(&handle, &config, &flag, &mut left, &mut reports, &mut told),
             Some(false)
         );
         assert!(left.is_empty());
@@ -393,6 +459,109 @@ mod tests {
             .unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].text, "hola");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// SabioAstra r6 #1797-3: the Gateway got the delivery, and both the
+    /// record of its publication and any later record failed. The writer
+    /// holds what it knows and records it at a later pass: the delivery ends
+    /// published, the Gateway got it once, and it is never left `sending`.
+    #[test]
+    fn a_handed_delivery_whose_record_fails_is_published_later() {
+        use daimon_core::host::{Host, Launcher};
+        use daimon_core::ids::{HarnessName, SessionId, SystemClock};
+        use daimon_core::{Core, Store};
+        use daimon_engine_flag::{Engine, FlagStore};
+        use std::sync::{Arc, Mutex};
+        struct NoHarness;
+        impl Launcher for NoHarness {
+            fn command(&self, _: &SessionId, _: &HarnessName) -> Option<std::process::Command> {
+                None
+            }
+        }
+        let dir = std::env::temp_dir().join(format!("entry-gateway-r6-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let config: Config = serde_json::from_value(json!({
+            "dir": dir, "adapter": {"program": "a", "profile": "p"},
+            "conversation": {"id": "100:8", "name": "Rewrite", "harness": "h"},
+            "flag_store": dir.join("flag.sqlite"), "telegram": "http://127.0.0.1:1/bot",
+            "status": "127.0.0.1:0", "ready_file": dir.join("ready"),
+            "human": "100", "being": "b", "embodiment": "e"
+        }))
+        .unwrap();
+        let mut store = FlagStore::open(&config.flag_store).unwrap();
+        store
+            .assign(&ConversationKey::new("100:8"), Engine::New, 1)
+            .unwrap();
+        let flag = Arc::new(crate::Flag(Mutex::new(store)));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let host_config = config.clone();
+        std::thread::spawn(move || {
+            let mut core = Core::open(
+                Store::memory().unwrap(),
+                crate::core_config(&host_config),
+                Timestamp::now(),
+            )
+            .unwrap();
+            crate::prepare(&mut core, &host_config, None).unwrap();
+            let mut host = Host::new(core, Box::new(NoHarness), Box::new(SystemClock));
+            let _ = tx.send(host.handle());
+            let _ = host.run(|| false);
+        });
+        let handle = rx.recv().unwrap();
+        let web = ReturnAddress {
+            surface: Surface::Web,
+            conversation: "100:1".into(),
+            message: Some("in-1".into()),
+        };
+        call(&handle, move |core, now| {
+            core.notify(now, web, "hola".into())
+        })
+        .unwrap()
+        .unwrap();
+        let id = call(&handle, |core, _| core.pending_deliveries(Surface::Web)).unwrap()[0]
+            .id
+            .clone();
+        // `sending` commits; the next two commits fail.
+        call(&handle, |core, _| core.inject_commit_failures_after(1, 2)).unwrap();
+        let mut left = Vec::new();
+        let mut told = HashSet::new();
+        let mut reports = PendingReports::new();
+        let state = |handle: &HostHandle| {
+            let id = id.clone();
+            call(handle, move |core, _| {
+                core.observe()
+                    .deliveries
+                    .into_iter()
+                    .find(|d| d.id == id)
+                    .map(|d| d.state)
+            })
+            .unwrap()
+        };
+        assert_eq!(
+            pass(&handle, &config, &flag, &mut left, &mut reports, &mut told),
+            Some(true)
+        );
+        assert!(matches!(
+            state(&handle),
+            Some(DeliveryState::Sending { .. })
+        ));
+        assert_eq!(reports.len(), 1, "the Gateway's receipt is held");
+        for _ in 0..4 {
+            pass(&handle, &config, &flag, &mut left, &mut reports, &mut told);
+        }
+        assert!(reports.is_empty());
+        let now = state(&handle);
+        assert!(
+            matches!(now, Some(DeliveryState::Published { .. })),
+            "{now:?}"
+        );
+        let rows = flag
+            .with(|s| s.gateway_pending(10))
+            .unwrap()
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(rows.len(), 1, "handed once");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

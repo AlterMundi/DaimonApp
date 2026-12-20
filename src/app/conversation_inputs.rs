@@ -1096,6 +1096,18 @@ async fn command_input_inner(app: &App, human: i64, args: &str) -> Result<Value>
         }
         _ => None,
     };
+    // A control with a selection acts only on what the selection names,
+    // unambiguously (SabioAstra r6 #1797-1): a selection that names nothing,
+    // or more than one, changes no conversation and the person is told.
+    let tried = selects || selector.is_some();
+    anyhow::ensure!(
+        control.is_none() || !tried || selected.is_some(),
+        "{} names no single conversation: nothing was stopped or resumed. Select the conversation again",
+        selector.map_or_else(
+            || "This selection".to_owned(),
+            |(name, _)| format!("#{name}")
+        )
+    );
     let target = selected.unwrap_or(cfg.entry());
     let route = if control == Some("resume") {
         super::new_core::journal_control(app, target, "resume", &dedup, human)?
@@ -2384,6 +2396,9 @@ async fn voice_submit(
     } else {
         None
     };
+    // When the person asked: a new core interrupts only the turn that ran
+    // then (SabioAstra r6 #1797-2), as `avatar_target` names it here.
+    let asked_at = crate::engine_flag::now();
     let interruption_targets = if request.foreground_dialogue.is_some() || request.avatar_interrupt
     {
         Default::default()
@@ -2508,7 +2523,7 @@ async fn voice_submit(
                         .is_some_and(crate::store::ConversationReply::routes_by_gateway);
                     let outcome = if new_owned && avatar {
                         if foreground_interrupt_requested(&ready.text) {
-                            super::new_core::journal_interruption(&worker, &ready)
+                            super::new_core::journal_interruption(&worker, &ready, asked_at)
                         } else {
                             Err(anyhow!("Prepared transcript does not confirm the explicit Avatar interruption"))
                         }

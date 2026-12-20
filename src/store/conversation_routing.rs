@@ -683,7 +683,7 @@ impl Store {
         entry: SessionKey,
         reply: &ConversationReply,
     ) -> Result<Option<SessionKey>> {
-        if reply.context_only || !reply.source.starts_with("session:") {
+        if reply.context_only {
             return Ok(None);
         }
         let conn = self.conn.lock().expect("store mutex poisoned");

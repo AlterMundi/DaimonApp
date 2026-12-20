@@ -219,36 +219,27 @@ pub(super) fn journal_input(app: &App, input: &crate::store::ConversationInput) 
 }
 
 /// The app's explicit interruption of the new core's turn (a spoken
-/// `/interrupt` with a request): the core's Stop and Resume, journaled before
-/// the request itself, so the request is the next turn (SabioAstra r4
-/// #1797-3).
+/// `/interrupt` with a request): the turn that ran when the person spoke
+/// (`asked_at`, ms) is interrupted, that turn alone, and the request is
+/// journaled after it, so it is the next turn (SabioAstra r6 #1797-2). No
+/// Stop or Resume of the conversation: nothing is paused, and a Stop the
+/// person gives, before or after, stays theirs.
 pub(super) fn journal_interruption(
     app: &App,
     input: &crate::store::ConversationInput,
+    asked_at: u64,
 ) -> Result<()> {
     let flag = &app.shared.engine_flag;
-    let stop = format!("web:{}:interrupt", input.id);
-    let route = flag.stop_first(
+    let route = flag.admit(
         input.entry,
         EntryPoint::Web,
-        &stop,
-        || json!({"op": "stop", "client_id": input.id, "author": input.human}),
+        IngressKind::Control,
+        &format!("web:{}:interrupt", input.id),
+        || json!({"op": "interrupt", "asked_at": asked_at, "client_id": input.id, "author": input.human}),
     )?;
     let _confirm = flag.confirm_on_drop(route);
     anyhow::ensure!(
         route == Route::Journaled,
-        "The conversation is this engine's again; the original stays retained"
-    );
-    let resume = journal_control(
-        app,
-        input.entry,
-        "resume",
-        &format!("web:{}:resume", input.id),
-        input.human,
-    )?;
-    let _confirm_resume = flag.confirm_on_drop(resume);
-    anyhow::ensure!(
-        resume == Route::Journaled,
         "The conversation is this engine's again; the original stays retained"
     );
     journal_input(app, input)

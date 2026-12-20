@@ -421,3 +421,68 @@ fn continuation_destination_fixed_by_the_first_offer() {
         }
     }
 }
+
+/// SabioAstra r6 #1797-2: a spoken interruption interrupts only the turn
+/// that ran when the person asked; what they say next is never steered into
+/// it and gets the next turn once the adapter confirms the interruption. No
+/// Stop or Resume is involved, so nothing is held behind a pause, and a
+/// later human Stop stays.
+#[test]
+fn an_interruption_gives_the_next_request_its_own_turn() {
+    use daimon_core::model::{Audience, InputKind, InterruptCause, Surface, TurnResult};
+    let mut s = Sim::new();
+    let sid = s.conversation("c1", "alpha");
+    s.say("c1", "write the long report");
+    let (t0, _) = s.start(&sid);
+    let asked = s.t();
+    s.advance(10);
+    let now = s.t();
+    assert!(s.core.interrupt_turn(now, &c("c1"), asked).unwrap());
+    s.drain();
+    assert!(
+        s.take_request(&sid, |r| matches!(r, Request::Interrupt { .. }))
+            .is_some(),
+        "the running turn was not asked to stop"
+    );
+    let next = s.say_as(
+        "c1",
+        "instead, tell me the status",
+        Surface::Web,
+        InputKind::VoiceTranscript,
+        common::human(),
+        Audience::Everyone,
+    );
+    assert!(
+        s.take_request(&sid, |r| matches!(r, Request::Steer { .. }))
+            .is_none(),
+        "the request was steered into the turn being interrupted"
+    );
+    s.outcome(
+        &sid,
+        &t0,
+        TurnResult::interrupted(InterruptCause::Requested),
+    );
+    s.advance(10_000);
+    let (t1, inputs) = s.start(&sid);
+    assert_eq!(inputs.len(), 1);
+    assert_eq!(inputs[0].original, next);
+    assert!(
+        !s.core.stopped(&c("c1")),
+        "the interruption stopped the conversation"
+    );
+    // A turn that started after the person asked is not the one they meant.
+    let now = s.t();
+    assert!(!s.core.interrupt_turn(now, &c("c1"), asked).unwrap());
+    // A human Stop afterwards is never lifted by an interruption.
+    let now = s.t();
+    s.core.stop(now, &c("c1"), &common::human()).unwrap();
+    s.drain();
+    let now = s.t();
+    s.core.interrupt_turn(now, &c("c1"), now).unwrap();
+    s.outcome(
+        &sid,
+        &t1,
+        TurnResult::interrupted(InterruptCause::Requested),
+    );
+    assert!(s.core.stopped(&c("c1")));
+}

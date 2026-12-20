@@ -242,4 +242,10 @@ no thread to carry it ends with a notice, and failing answers never block
 others; only an answer is a heartbeat review (uncertain, reconciliation and
 unanswered stay unreviewed, fenced, never repeated), and no batch is
 produced while the flag cannot be read; `GEN` is taken after the pause; a
-fresh topic needs no native thread for its heartbeat.
+fresh topic needs no native thread for its heartbeat. SabioAstra round 6 (#1797): a
+control whose selection names no single conversation changes none and the
+person is told; a spoken interruption interrupts only the new core's turn
+that ran when the person spoke (no Stop, no Resume), and the request after it
+is never steered into that turn and gets the next one; a delivery the Gateway
+received is held by the entry until its publication is recorded, so a failed
+record never leaves it `sending`.

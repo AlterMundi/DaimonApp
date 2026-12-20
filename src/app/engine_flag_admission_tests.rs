@@ -1679,3 +1679,29 @@ async fn an_app_file_reaches_a_new_core_general_as_its_bytes() {
         assert_eq!(staged, b"%PDF-1.4\nfixture\n%%EOF");
     }
 }
+
+/// SabioAstra r6 #1797-1: a control whose selection names no conversation
+/// (a typo) changes none: the general stays stopped, nothing is journaled,
+/// and the person is told.
+#[tokio::test]
+async fn a_control_with_a_selection_that_names_nothing_changes_nothing() {
+    let (app, _db, _dir, driver) = general_with_bee(Engine::New);
+    let answer = conversation_inputs::command_input(&app, 100, &web_submit("/stop", Value::Null))
+        .await
+        .unwrap();
+    assert_eq!(answer["phase"], "journaled");
+    for text in ["#BeeTypo /resume", "#BeeTypo /stop"] {
+        let refused = conversation_inputs::command_input(&app, 100, &web_submit(text, Value::Null))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            refused.contains("#BeeTypo") && refused.contains("nothing was stopped or resumed"),
+            "{refused}"
+        );
+    }
+    let journal = driver.journal(&key(A)).unwrap();
+    assert_eq!(journal.len(), 1, "{journal:?}");
+    assert_eq!(journal[0].payload["op"], "stop");
+    assert!(driver.journal(&key(B)).unwrap().is_empty());
+}

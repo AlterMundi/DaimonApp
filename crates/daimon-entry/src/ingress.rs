@@ -38,6 +38,10 @@ pub(crate) enum Item {
     Request(Box<SessionRequest>),
     /// A conversation control (`stop`, `resume`), applied once.
     Control(String),
+    /// The person's interruption of the turn that ran when they asked (at
+    /// this instant, ms): that turn alone, applied once (SabioAstra r6
+    /// #1797-2).
+    Interrupt(u64),
     /// An operation this entry does not offer: answered with this notice at
     /// the conversation's home, once; nothing else changes (never a stop).
     Unavailable(String),
@@ -211,6 +215,13 @@ fn apply(handle: &HostHandle, config: &Config, e: &JournalEntry, what: Item) -> 
                 .map(|_| ())
             })
         }
+        Item::Interrupt(at) => call(handle, move |core, now| {
+            core.apply_once(now, &key, |core, now| {
+                core.interrupt_turn(now, &conv, daimon_core::ids::Timestamp(at))
+                    .map(|_| ())
+            })
+            .map(|_| ())
+        }),
         Item::Refused(why) => {
             eprintln!("daimon-entry: journal item {} refused: {why}", e.seq);
             return true;
@@ -322,6 +333,10 @@ pub(crate) fn item(config: &Config, e: &JournalEntry) -> Item {
         (EntryPoint::Telegram, kind) => telegram(config, p, kind == IngressKind::Control),
         (_, IngressKind::Control) => match p["op"].as_str() {
             Some(op @ ("stop" | "resume")) => Item::Control(op.into()),
+            Some("interrupt") => match p["asked_at"].as_u64() {
+                Some(at) => Item::Interrupt(at),
+                None => Item::Refused("an interruption without its instant".into()),
+            },
             other => unavailable(&format!("The control {}", other.unwrap_or("(none)"))),
         },
         // A DaimonApp submission (web or voice, #1785): answered in the app,
@@ -1080,6 +1095,19 @@ mod tests {
                 )
             ),
             Item::Control("resume".into())
+        );
+        // SabioAstra r6 #1797-2: an interruption names the instant it was
+        // asked, never a conversation Stop.
+        assert_eq!(
+            item(
+                &config(),
+                &entry(
+                    EntryPoint::Web,
+                    IngressKind::Control,
+                    json!({"op": "interrupt", "asked_at": 7})
+                )
+            ),
+            Item::Interrupt(7)
         );
     }
 
