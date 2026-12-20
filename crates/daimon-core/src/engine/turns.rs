@@ -136,11 +136,10 @@ impl Core {
                 ack,
                 unread,
             } => {
-                let unread = unread && self.unread_after(&attempt, ack);
-                self.acknowledge(sid, None, &attempt, ack);
-                if unread {
+                if unread && self.unread_after(&attempt, ack) {
                     self.taken_unread(sid, &attempt);
                 }
+                self.acknowledge(sid, None, &attempt, ack);
             }
             AdapterEvent::SteerRead { attempt } => self.steer_read(sid, &attempt),
             AdapterEvent::Progress { turn, text } => self.draft(sid, &turn, text),
@@ -946,6 +945,10 @@ impl Core {
                     continue;
                 }
             }
+            if !self.answers_it(turn, parts, &o) {
+                self.not_read_in_time(&o, &turn.id);
+                continue;
+            }
             let target = o.refers_to.clone().unwrap_or_else(|| oid.clone());
             // The original waits for its consultation's return, whatever the
             // consultation's state when this turn ends: only the turn that
@@ -1166,6 +1169,10 @@ impl Core {
         let Some(whole) = self.state.turns.get(turn).cloned() else {
             return;
         };
+        if !self.answers_it(&whole, parts, &o) {
+            self.not_read_in_time(&o, turn);
+            return;
+        }
         // The same audience decision as a normal finish: with no part
         // authorized for this original, its obligation stays open.
         if !self.has_for(&whole, parts, files, &o) {

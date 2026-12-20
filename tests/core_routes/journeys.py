@@ -712,17 +712,20 @@ def j20_codex_read():
     def said(needle, to):
         return [m for m in e.bot.messages(*TOPIC) if needle in m.get('text', '') and reply(m) == to]
 
-    def round_(corrections):
+    updates = []
+
+    def round_(corrections, unread=()):
         before = len([m for m in e.bot.messages(*TOPIC) if 'Understood: Long job' in m.get('text', '')])
         u, m = e.bot.send(*TOPIC, 'Long job [fixture:work_first=speak,tool_ms=100,slow=6000]')
         e.wait('words for the first message', lambda _: len(
             [x for x in e.bot.messages(*TOPIC) if 'Understood: Long job' in x.get('text', '')]) > before)
         time.sleep(0.5)
         sent = [e.bot.send(*TOPIC, f'{name} [fixture:work_first=mute,tool_ms=100{more}]') for name, more in corrections]
-        for update in [u] + [x[0] for x in sent]:
+        for update in [u] + [x[0] for x, (name, _) in zip(sent, corrections) if name not in unread]:
             tg_settled(e, update)
         e.wait('the answer published', lambda _: len(
             [x for x in e.bot.messages(*TOPIC) if 'Reply:' in x.get('text', '') and 'Long job' in x['text']]) > before, 20)
+        updates[:] = [x[0] for x in sent]
         return m, [x[1] for x in sent]
 
     try:
@@ -739,6 +742,12 @@ def j20_codex_read():
         # Two corrections in a row without words: a notice for each.
         m, (r, b) = round_([('Red', ''), ('Blue', '')])
         assert len(said(NO_ANSWER_YET, r)) == 1 and len(said(NO_ANSWER_YET, b)) == 1, e.bot.messages(*TOPIC)
+        # Review r6: a correction the turn ends before its model read is not
+        # answered by that turn's result: it keeps its obligation, and is told.
+        m, (teal,) = round_([('In teal', ',steer_seq=ack')], unread=('In teal',))
+        e.wait('the correction told', lambda _: said('before your message was read', teal), 20)
+        assert not said('Reply:', teal), e.bot.messages(*TOPIC)
+        assert e.telegram_original(e.observe(), updates[0])['outcome'] != 'settled'
         check_j1_invariants(e, e.observe())
     finally:
         e.close()

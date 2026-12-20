@@ -540,6 +540,8 @@ impl Core {
             refused: Vec::new(),
             unread: Vec::new(),
             read: Vec::new(),
+            heard: Vec::new(),
+            messages: 0,
         });
         self.emit(EventKind::TurnStarted {
             turn: turn_id.clone(),

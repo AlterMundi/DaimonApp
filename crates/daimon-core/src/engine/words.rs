@@ -5,12 +5,16 @@
 //! is told to them once, by the system.
 
 use super::Core;
-use super::turns::surface_texts;
+use super::turns::{authorized, surface_texts};
 use crate::contract::SteerAck;
 use crate::ids::{AttemptId, OriginalId, SessionId, TurnId};
 use crate::model::{
-    AttemptState, Audience, Delivery, DeliveryKind, Phase, ReturnAddress, Surface, Turn, TurnState,
+    AttemptState, Audience, Delivery, DeliveryKind, Original, Phase, ResultPart, ReturnAddress,
+    Surface, Turn, TurnState,
 };
+
+/// The notice for a correction the turn's answer was written before.
+const NOT_READ: &str = "[System: the answer was written before your message was read, so it has no answer. The conversation goes on: ask again if you still need it.]";
 
 /// The notice for a message that work goes on for without words.
 const NO_WORDS: &str =
@@ -96,13 +100,74 @@ impl Core {
 
     /// The harness took a steer that its model has not read yet: the turn's
     /// words do not answer it until it does (#1795).
+    /// Also where the answer comes after the turn's end: that answer then
+    /// does not answer it (#1795 review r6). Called before the answer is
+    /// applied.
     pub(crate) fn taken_unread(&mut self, sid: &SessionId, attempt: &AttemptId) {
-        let Some((mut t, oid)) = self.attempt_turn(sid, attempt) else {
+        let Some(a) = self.state.attempts.get(attempt) else {
             return;
         };
-        if t.originals.contains(&oid) && !t.unread.contains(&oid) {
+        let oid = a.original.clone();
+        let Some(mut t) = self.state.turns.get(&a.turn).cloned() else {
+            return;
+        };
+        if &t.session == sid && !t.unread.contains(&oid) {
             t.unread.push(oid);
             self.put_turn(t);
+        }
+    }
+
+    /// Whether this result answers this original: one that the harness took
+    /// unread, or whose model read it, is answered only by a part written
+    /// after that read (#1795 review r6). A part delivered while the turn
+    /// ran is of the moment it was completed; one that was not delivered
+    /// then came at the end.
+    pub(crate) fn answers_it(&self, turn: &Turn, parts: &[ResultPart], o: &Original) -> bool {
+        if turn.unread.contains(&o.id) {
+            return false;
+        }
+        let Some(mark) = (turn.heard.iter())
+            .find(|(h, _)| h == &o.id)
+            .map(|(_, m)| *m)
+        else {
+            return true;
+        };
+        let mut before: Vec<Vec<String>> = self
+            .said(&turn.id, &o.return_address, &o.audience)
+            .into_iter()
+            .filter(|m| m.first().and_then(|d| d.said).is_some_and(|n| n < mark))
+            .map(|m| m.into_iter().map(|d| d.text).collect())
+            .collect();
+        parts
+            .iter()
+            .filter(|p| authorized(p, &o.audience))
+            .any(|p| {
+                let texts = surface_texts(o.return_address.surface, &p.text);
+                if texts.iter().all(|t| t.trim().is_empty()) {
+                    return false;
+                }
+                match before.iter().position(|m| *m == texts) {
+                    Some(i) => {
+                        before.remove(i);
+                        false
+                    }
+                    None => true,
+                }
+            })
+    }
+
+    /// A correction no part of the result answered: written before its model
+    /// read it. Its obligation stays open and visible, as for a result with
+    /// nothing for its audience.
+    pub(crate) fn not_read_in_time(&mut self, o: &Original, turn: &TurnId) {
+        self.force_phase(&o.id, Phase::Unanswered { turn: turn.clone() });
+        if o.author.is_human() {
+            self.notice(
+                Some(&o.conversation),
+                o.return_address.clone(),
+                vec![o.id.clone()],
+                NOT_READ.into(),
+            );
         }
     }
 
@@ -124,11 +189,15 @@ impl Core {
             AttemptState::NotSent => false,
             _ if t.read.contains(&oid) || t.originals.contains(&oid) => false,
             _ => {
-                t.read.push(oid);
+                t.read.push(oid.clone());
                 true
             }
         };
         if changed {
+            // Only what the turn completes from now may answer it.
+            if !t.heard.iter().any(|(h, _)| h == &oid) {
+                t.heard.push((oid, t.messages));
+            }
             self.put_turn(t);
         }
     }
@@ -163,6 +232,12 @@ impl Core {
     /// adapter names the audience of each part only in the outcome, it stays
     /// a draft and the end of the turn delivers it.
     pub(crate) fn message(&mut self, sid: &SessionId, tid: &TurnId, number: u32, text: String) {
+        if let Some(mut t) = (self.state.turns.get(tid).cloned())
+            .filter(|t| &t.session == sid && t.messages <= number)
+        {
+            t.messages = number.saturating_add(1);
+            self.put_turn_volatile(t);
+        }
         let known = |core: &Self| {
             core.state
                 .deliveries

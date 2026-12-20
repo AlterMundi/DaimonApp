@@ -604,3 +604,93 @@ fn each_correction_read_without_words_has_its_own_notice() {
     );
     assert_eq!(s.original(&a).answers, 0);
 }
+
+/// Review r6 of #1795, first case: the harness takes the correction unread,
+/// an answer written before it is completed, and the turn ends before the
+/// model reads it. The result answers the first message only: the
+/// correction keeps its obligation and is told so.
+#[test]
+fn a_correction_never_read_is_not_answered_by_the_result() {
+    let mut s = sim();
+    let sid = s.conversation("c1", "alpha");
+    let a = s.say("c1", "build it");
+    let (turn, _) = s.start(&sid);
+    message(&mut s, &sid, &turn, 0, "I will build it.");
+    let b = s.say("c1", "in red");
+    let attempt = steer_attempt(&mut s, &sid);
+    ack(&mut s, &sid, &attempt, true);
+    message(&mut s, &sid, &turn, 1, "Built.");
+    s.outcome(&sid, &turn, completed(&["I will build it.", "Built."]));
+    assert_eq!(s.outcome_of(&a), "settled");
+    assert_eq!(s.original(&a).answers, 1);
+    assert_eq!(s.original(&b).answers, 0);
+    assert_ne!(s.outcome_of(&b), "settled");
+    let told = publish(&mut s, Surface::Telegram);
+    let last = told.last().unwrap();
+    assert!(
+        last.text.contains("before your message was read"),
+        "{told:?}"
+    );
+    assert_eq!(last.destination.message.as_deref(), Some("m2"));
+    assert!(
+        told.iter()
+            .all(|d| d.kind == DeliveryKind::Notice || !d.covers.contains(&b)),
+        "{told:?}"
+    );
+}
+
+/// Review r6 of #1795, second case: the same, and the model reads the
+/// correction after the last words and before the end: nothing written
+/// after the read answers it.
+#[test]
+fn a_correction_read_after_the_last_words_is_not_answered_by_them() {
+    let mut s = sim();
+    let sid = s.conversation("c1", "alpha");
+    let a = s.say("c1", "build it");
+    let (turn, _) = s.start(&sid);
+    message(&mut s, &sid, &turn, 0, "I will build it.");
+    let b = s.say("c1", "in red");
+    let attempt = steer_attempt(&mut s, &sid);
+    ack(&mut s, &sid, &attempt, true);
+    message(&mut s, &sid, &turn, 1, "Built.");
+    read(&mut s, &sid, &attempt);
+    s.outcome(&sid, &turn, completed(&["I will build it.", "Built."]));
+    assert_eq!(s.outcome_of(&a), "settled");
+    assert_eq!(s.original(&b).answers, 0);
+    assert_ne!(s.outcome_of(&b), "settled");
+    // A part completed after the read answers it.
+    let mut s = sim();
+    let sid = s.conversation("c1", "alpha");
+    s.say("c1", "build it");
+    let (turn, _) = s.start(&sid);
+    message(&mut s, &sid, &turn, 0, "I will build it.");
+    let b = s.say("c1", "in red");
+    let attempt = steer_attempt(&mut s, &sid);
+    ack(&mut s, &sid, &attempt, true);
+    message(&mut s, &sid, &turn, 1, "Built.");
+    read(&mut s, &sid, &attempt);
+    s.outcome(
+        &sid,
+        &turn,
+        completed(&["I will build it.", "Built.", "In red now."]),
+    );
+    assert_eq!(s.original(&b).answers, 1);
+    assert_eq!(s.outcome_of(&b), "settled");
+}
+
+/// Review r6 of #1795: an answer to the steer that comes after its turn
+/// ended, unread, is no answer to it either.
+#[test]
+fn a_correction_acknowledged_unread_after_the_end_is_not_answered() {
+    let mut s = sim();
+    let sid = s.conversation("c1", "alpha");
+    let a = s.say("c1", "build it");
+    let (turn, _) = s.start(&sid);
+    let b = s.say("c1", "in red");
+    let attempt = steer_attempt(&mut s, &sid);
+    s.complete(&sid, &turn, "Built.");
+    ack(&mut s, &sid, &attempt, true);
+    assert_eq!(s.outcome_of(&a), "settled");
+    assert_eq!(s.original(&b).answers, 0);
+    assert_ne!(s.outcome_of(&b), "settled");
+}

@@ -537,7 +537,7 @@ pub struct Turn {
     /// outcome.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub refused: Vec<Option<String>>,
-    /// Steers it took whose model has not read them yet (1.11, #1795): its
+    /// Steers it took whose model has not read them yet (1.12, #1795): its
     /// words and notices do not answer them yet.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unread: Vec<OriginalId>,
@@ -545,6 +545,13 @@ pub struct Turn {
     /// and notices answer them from that read.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub read: Vec<OriginalId>,
+    /// For each steer its model read, how many messages the turn had
+    /// completed then: only those after it may answer it (#1795 review r6).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub heard: Vec<(OriginalId, u32)>,
+    /// How many messages the turn completed while it ran (`message`).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub messages: u32,
 }
 
 impl Turn {
