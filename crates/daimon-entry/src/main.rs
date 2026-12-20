@@ -38,6 +38,7 @@ mod identity;
 mod ingress;
 mod ledger;
 mod media;
+mod role;
 mod telegram;
 
 use std::io::Write as _;
@@ -119,6 +120,10 @@ pub(crate) struct Config {
     /// this conversation asks no other.
     #[serde(default)]
     pub ask_outside: bool,
+    /// The conversation's role in the daimon (#1785): `{"name": "general"}`
+    /// gives it the general's duties (role.rs). None: a topic like any other.
+    #[serde(default)]
+    pub role: Option<role::Role>,
 }
 
 impl Config {
@@ -465,6 +470,11 @@ fn run(config: Config) -> Result<(), String> {
         .as_ref()
         .map(|file| Arc::new(identity::Identity::new(file, &config.dir)));
     let text = standing.as_ref().map(|i| i.read()).transpose()?;
+    // A role whose duties cannot be read refuses the start.
+    if let Some(role) = &config.role {
+        role.duties()?;
+    }
+    let text = role::compose(&config, text);
     let key = ConversationKey::new(&config.conversation.id);
     // Opening makes the store when there is none, so it has a path to lock.
     let mut store = FlagStore::open(&config.flag_store).map_err(|e| e.to_string())?;
@@ -541,9 +551,10 @@ fn run(config: Config) -> Result<(), String> {
     let addr = listener.local_addr().map_err(|e| e.to_string())?;
     {
         let (handle, state) = (handle.clone(), adapter_state(&config));
+        let role = config.role.clone();
         std::thread::spawn(move || {
             http::serve(&listener, move |req| {
-                status(&handle, &state, &reports, standing.as_deref(), req)
+                status(&handle, &state, &reports, standing.as_deref(), role.as_ref(), req)
             });
         });
     }
@@ -562,10 +573,14 @@ fn health(
     state: &std::path::Path,
     reports: &[(&'static str, PathBuf)],
     standing: Option<&identity::Identity>,
+    role: Option<&role::Role>,
 ) -> serde_json::Value {
     let mut health = json!({ "ok": true, "processes": daimon_core::lease::alive(state) });
     if let Some(identity) = standing {
         health["standing_identity"] = identity.health();
+    }
+    if let Some(role) = role {
+        health["role"] = role.health();
     }
     for (name, path) in reports {
         health[*name] = std::fs::read(path)
@@ -581,10 +596,11 @@ fn status(
     state: &std::path::Path,
     reports: &[(&'static str, PathBuf)],
     standing: Option<&identity::Identity>,
+    role: Option<&role::Role>,
     req: &http::Request,
 ) -> (u16, String) {
     match (req.method.as_str(), req.path.as_str()) {
-        ("GET", "/v1/health") => (200, health(state, reports, standing).to_string()),
+        ("GET", "/v1/health") => (200, health(state, reports, standing, role).to_string()),
         ("GET", "/v1/observe") => {
             match call(handle, |core, _| serde_json::to_value(core.observe())) {
                 Some(Ok(v)) => (200, v.to_string()),

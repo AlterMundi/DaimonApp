@@ -114,6 +114,7 @@ impl Identity {
             let before = self.fault();
             match self.read() {
                 Ok(text) => {
+                    let text = crate::role::compose(config, Some(text)).unwrap_or_default();
                     let _ = call(handle, move |core, _| core.set_standing_identity(text));
                 }
                 Err(e) => eprintln!("{e}"),
@@ -158,6 +159,12 @@ fn tell(core: &mut Core, now: Timestamp, home: ReturnAddress, fault: Option<Faul
 
 /// The text of a regular file that only this user can write: not blank, UTF-8
 /// without NUL, at most [`MAX_BYTES`].
+/// The owner's text file, validated as the standing identity is (also a
+/// role's duties, role.rs).
+pub(crate) fn owned_file(path: &Path) -> Result<String, String> {
+    owned_text(path).map_err(|f| f.reason)
+}
+
 fn owned_text(path: &Path) -> Result<String, Fault> {
     let unread = |e: std::io::Error| Fault::new(format!("it cannot be read ({e})"), &[]);
     let flags = OFlags::NOFOLLOW | OFlags::NONBLOCK;

@@ -223,6 +223,16 @@ native session. There is no Alerts producer in the new core yet, so the incident
 is the notice and the health field; `--identity-check` and `--identity-write` of
 the old engine still validate the same file.
 
+## The conversation's role (#1785)
+
+`role` in the entry's configuration names the conversation's role in the
+daimon. `{"name": "general"}` serves the daimon's general (integrating)
+conversation: the general's duties (`adapters/roles/general.md`, or the
+owner's own `"duties": FILE`, checked as the standing identity) are given with
+the standing identity at every native start, and `/v1/health` shows `role`.
+The Gateway's duties are tools: the `gateway` server of the owner's list with
+custody `gateway_controller` (below).
+
 ## MCP servers of the owner (#1630)
 
 `adapter.mcp_servers` in the entry's configuration names one list of MCP
@@ -266,6 +276,7 @@ result in its harness's own format. The file is JSON, private to the user
 | `dmk_recall` | `binding`, `being_ref`, `body_ref` | `--binding` |
 | `home_publisher` | `chat_id`, `base`, `grants` | `--base`, and `--credential GRANTS/TOPIC.json` for the conversation's own topic. Another chat does not get the server; a topic without a current grant is left out |
 | `matrix_chat` | `connection`, `observation`, `being_ref`, `embodiment_id`, `incarnation_id`, `object_tool_schemas` (default false) | the connection is the whole command, plus `mcp`: give no `command` |
+| `gateway_controller` | `config` (the Gateway's configuration), `chat_id` | `--new-core-mcp CONFIG CHAT:THREAD` for the conversation's own topic in this chat; another chat does not get the server. The Gateway serves the general's duties only for its configured general while the flag names `new` (#1785, `src/app/new_core_controller.rs`) |
 
 They are the checks the old engine makes when it registers the server. For
 `shared_skills` and `dmk_recall` that is all: the old engine also checks each

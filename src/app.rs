@@ -63,6 +63,7 @@ mod late_originals;
 mod native_account;
 mod native_recovery;
 mod new_core;
+mod new_core_controller;
 mod nexus;
 mod observer;
 mod original_delivery;

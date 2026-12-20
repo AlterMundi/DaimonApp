@@ -191,6 +191,11 @@ pub(super) async fn command(
     if let Some(selected) = args.strip_prefix("controller ") {
         return controller::command(app, human, selected).await;
     }
+    // #1785: a conversation the new core owns reaches the general's duties
+    // here, with no turn of this engine (new_core_controller.rs).
+    if let Some(selected) = args.strip_prefix("new-core controller ") {
+        return super::new_core_controller::command(app, human, selected).await;
+    }
     if let Some(selection) = args.strip_prefix("topics interrupt-turn ") {
         let cfg = super::routing::profile(&app.shared)?;
         anyhow::ensure!(
