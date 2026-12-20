@@ -1,0 +1,17 @@
+#!/usr/bin/env python3
+"""The fake localharness as an executable: the relay starts it with no
+argument, as it starts the real one (see localharness_fixture.py). Its
+state directory is DAIMON_FIXTURE_STATE."""
+import pathlib
+import resource
+import sys
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+sys.dont_write_bytecode = True
+
+from localharness_fixture import main  # noqa: E402
+
+if __name__ == '__main__':
+    hard = resource.getrlimit(resource.RLIMIT_FSIZE)[1]
+    resource.setrlimit(resource.RLIMIT_FSIZE, (hard, hard))
+    main()

@@ -23,7 +23,7 @@ import subprocess
 import sys
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
-ADAPTERS = ['adapters/kit', 'adapters/claude-contract', 'adapters/codex-contract', 'adapters/acp-contract']
+ADAPTERS = ['adapters/kit', 'adapters/claude-contract', 'adapters/codex-contract', 'adapters/acp-contract', 'adapters/antigravity-sdk']
 NEW = ['crates/daimon-core', 'crates/daimon-continuity-bridge', 'crates/daimon-engine-flag', 'crates/daimon-entry', 'crates/daimon-test-entry', 'adapters/reference',
        'tests/adapter_conformance', 'tests/core_journeys', *ADAPTERS, 'tests/native_fixtures', 'tests/core_routes', 'modules/attention']
 HARNESS_FREE = ['crates/daimon-core', 'crates/daimon-engine-flag', 'crates/daimon-entry', 'crates/daimon-test-entry', 'tests/adapter_conformance', 'tests/core_journeys',
@@ -44,7 +44,8 @@ CRATES = {'daimon-core': [], 'daimon-engine-flag': [], 'daimon-continuity-bridge
           'daimon-conformance': ['daimon-core'], 'daimon-adapter-kit': ['daimon-core'],
           'daimon-adapter-claude': ['daimon-core', 'daimon-adapter-kit'],
           'daimon-adapter-codex': ['daimon-core', 'daimon-adapter-kit'],
-          'daimon-adapter-acp': ['daimon-core', 'daimon-adapter-kit']}
+          'daimon-adapter-acp': ['daimon-core', 'daimon-adapter-kit'],
+          'daimon-adapter-agy-sdk': ['daimon-core', 'daimon-adapter-kit']}
 # What the old engine may depend on among the new crates: only the flag, so
 # its entry points resolve the owner (M4); never the new core itself.
 OLD_ENGINE_MAY_USE = {'daimon-engine-flag'}
