@@ -251,6 +251,33 @@ fn memory_and_home_custody_check_the_binding() {
 }
 
 #[test]
+fn a_memory_binding_of_a_harness_body_serves_that_harness_only() {
+    let dmk = |body: &str| -> Custody {
+        serde_json::from_value(
+            json!({ "kind": "dmk_recall", "binding": "/b", "being_ref": "b",
+                                       "body_ref": body }),
+        )
+        .expect("custody")
+    };
+    assert_eq!(dmk("codex:itaca:compaii").serves("codex"), Ok(()));
+    let other = dmk("antigravity:itaca:compaii")
+        .serves("codex")
+        .unwrap_err();
+    assert!(other.contains("another harness"), "{other}");
+    assert!(
+        !other.contains("antigravity"),
+        "a reason never repeats a value: {other}"
+    );
+    // A body that names no harness is the owner's label: any harness.
+    for body in ["fixture:body:code", "qwen:itaca:compaii", "body-1"] {
+        assert_eq!(dmk(body).serves("claude"), Ok(()), "{body}");
+    }
+    let file: Custody =
+        serde_json::from_value(json!({ "kind": "private_file", "path": "/p" })).expect("custody");
+    assert_eq!(file.serves("codex"), Ok(()));
+}
+
+#[test]
 fn matrix_custody_binds_the_grant_to_this_body() {
     let dir = tempfile::tempdir().expect("dir");
     let socket = dir.path().join("matrix.sock");

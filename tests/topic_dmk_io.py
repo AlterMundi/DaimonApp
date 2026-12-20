@@ -1,0 +1,102 @@
+#!/usr/bin/env python3
+"""DMK for a new-core topic (scripts/core/topic_dmk.py): a harness's body
+binding is issued from the being's existing one, never over another, and a
+topic's DMK server reads only as the body of the harness that serves it."""
+import json
+import os
+import pathlib
+import subprocess
+import sys
+import tempfile
+import unittest
+
+TOOL = pathlib.Path(__file__).resolve().parents[1] / 'scripts' / 'core' / 'topic_dmk.py'
+BEING = 'dm:being:v1:fixture'
+POOLS = [{'name': 'main', 'database': '/srv/fixture/library.db'}]
+
+
+def run(*args):
+    return subprocess.run([sys.executable, '-I', '-B', str(TOOL), *map(str, args)],
+                          capture_output=True, text=True, timeout=20)
+
+
+class TopicDmk(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = pathlib.Path(self.tmp.name)
+        self.agy = self.private('agy-dmk.json', {'schema': 'hmk.deep-recall.binding/v1', 'being_ref': BEING,
+                                                 'body_ref': 'antigravity:host:being', 'pools': POOLS,
+                                                 'retrieval': 'hybrid'})
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def private(self, name, value, mode=0o600):
+        path = self.root / name
+        path.write_text(json.dumps(value))
+        path.chmod(mode)
+        return path
+
+    def test_bind_issues_the_harness_body_of_the_same_being(self):
+        out = self.root / 'codex-dmk.json'
+        r = run('bind', '--from', self.agy, '--harness', 'codex', '--out', out)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        issued = json.loads(out.read_text())
+        self.assertEqual(issued, {'schema': 'hmk.deep-recall.binding/v1', 'being_ref': BEING,
+                                  'body_ref': 'codex:host:being', 'pools': POOLS, 'retrieval': 'hybrid'})
+        self.assertEqual(out.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(run('bind', '--from', self.agy, '--harness', 'codex', '--out', out).returncode, 0,
+                         'issuing the same binding again changes nothing')
+        r = run('bind', '--from', self.agy, '--harness', 'claude', '--out', out)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn('not replaced', r.stderr)
+        self.assertEqual(json.loads(out.read_text())['body_ref'], 'codex:host:being')
+
+    def test_bind_refuses_what_is_not_a_private_binding_of_a_harness_body(self):
+        shared = self.private('shared.json', json.loads(self.agy.read_text()), mode=0o644)
+        other = self.private('other.json', {**json.loads(self.agy.read_text()), 'body_ref': 'cluster:host:being'})
+        for source, reason in ((shared, 'not a private file'), (other, 'does not start with a harness')):
+            r = run('bind', '--from', source, '--harness', 'codex', '--out', self.root / 'x.json')
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn(reason, r.stderr)
+            self.assertFalse((self.root / 'x.json').exists())
+
+    def test_select_points_the_copied_entry_at_its_own_harness(self):
+        codex = self.root / 'codex-dmk.json'
+        run('bind', '--from', self.agy, '--harness', 'codex', '--out', codex)
+        # The entry as it was copied from an Antigravity topic.
+        dmk = {'name': 'dmk', 'command': '/usr/bin/env', 'args': ['/x/dmk_mcp.py'], 'harnesses': ['antigravity'],
+               'custody': {'kind': 'dmk_recall', 'binding': str(self.agy), 'being_ref': BEING,
+                           'body_ref': 'antigravity:host:being'}}
+        drive = {'name': 'daimon_drive', 'command': '/usr/bin/env', 'harnesses': ['codex']}
+        listing = self.private('mcp-servers.json', {'servers': [drive, dmk]})
+        r = run('select', '--list', listing, '--harness', 'codex', '--binding', codex, '--backup', '.before')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        got = json.loads(listing.read_text())['servers']
+        self.assertEqual(got[0], drive)
+        self.assertEqual(got[1]['harnesses'], ['codex'])
+        self.assertEqual(got[1]['custody'], {'kind': 'dmk_recall', 'binding': str(codex), 'being_ref': BEING,
+                                             'body_ref': 'codex:host:being'})
+        self.assertEqual(got[1]['args'], ['/x/dmk_mcp.py'])
+        self.assertEqual(listing.stat().st_mode & 0o777, 0o600)
+        before = self.root / 'mcp-servers.json.before'
+        self.assertEqual(json.loads(before.read_text())['servers'][1], dmk)
+        self.assertEqual(before.stat().st_mode & 0o777, 0o600)
+        r = run('select', '--list', listing, '--harness', 'codex', '--binding', codex, '--backup', '.before')
+        self.assertEqual(r.returncode, 0, 'already selected: nothing to back up or change')
+        self.assertIn('already', r.stdout)
+
+    def test_select_refuses_another_harness_body(self):
+        dmk = {'name': 'dmk', 'command': '/usr/bin/env'}
+        listing = self.private('mcp-servers.json', {'servers': [dmk]})
+        r = run('select', '--list', listing, '--harness', 'codex', '--binding', self.agy)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn('not one of codex', r.stderr)
+        self.assertEqual(json.loads(listing.read_text()), {'servers': [dmk]})
+        r = run('select', '--list', listing, '--harness', 'antigravity', '--binding', self.agy, '--name', 'absent')
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn('add its command first', r.stderr)
+
+
+if __name__ == '__main__':
+    unittest.main()
