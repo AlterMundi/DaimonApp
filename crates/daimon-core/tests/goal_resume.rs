@@ -15,7 +15,9 @@ use daimon_core::contract::{
 };
 use daimon_core::events::EventKind;
 use daimon_core::ids::{RequestId, SessionId, TurnId};
-use daimon_core::model::{DeliveryKind, HoldScope, RefusalReason, ResultPart, Surface, TurnResult};
+use daimon_core::model::{
+    DeliveryKind, HoldScope, RefusalReason, ResultPart, Surface, TurnResult,
+};
 use daimon_core::{CoreConfig, Store};
 
 const LIMIT: u32 = 3;
@@ -382,4 +384,61 @@ fn a_harness_without_a_native_goal_is_not_resumed() {
     };
     let mut s = restart_with(s, &path, &sid, bare);
     assert!(resumed(&mut s, &sid).is_none());
+}
+
+/// Prepared and committed: the resume turn runs.
+fn commit(s: &mut Sim, sid: &SessionId, turn: &TurnId) {
+    s.event(sid, AdapterEvent::Prepared { turn: turn.clone() });
+    let committed = s.take_request(sid, |r| matches!(r, Request::Commit { turn: t } if t == turn));
+    assert!(committed.is_some(), "committed");
+}
+
+fn state_of(s: &Sim, turn: &TurnId) -> String {
+    s.obs().turns.into_iter().find(|t| &t.id == turn).unwrap().state
+}
+
+/// The goal paused between Prepare and Commit: the old prompt is withdrawn,
+/// never committed, and the goal is not resumed again.
+#[test]
+fn a_goal_paused_before_commit_withdraws_the_resume() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("core.db");
+    let (s, sid) = with_goal(&path);
+    let mut s = restart(s, &path, &sid);
+    let (turn, _) = resumed(&mut s, &sid).unwrap();
+    let t = s.t();
+    s.core.pause_goal(t, &c("c1"), &human()).unwrap();
+    s.drain();
+    s.event(&sid, AdapterEvent::Prepared { turn: turn.clone() });
+    assert!(
+        s.take_request(&sid, |r| matches!(r, Request::Commit { .. }))
+            .is_none(),
+        "no commit"
+    );
+    assert_eq!(state_of(&s, &turn), "withdrawn");
+    s.advance(5_000);
+    assert!(resumed(&mut s, &sid).is_none());
+}
+
+/// The goal changed between Prepare and Commit: the prompt of the old
+/// objective is withdrawn; what comes next is the human's.
+#[test]
+fn a_goal_changed_before_commit_withdraws_the_resume() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("core.db");
+    let (s, sid) = with_goal(&path);
+    let mut s = restart(s, &path, &sid);
+    let (turn, _) = resumed(&mut s, &sid).unwrap();
+    let t = s.t();
+    s.core
+        .set_goal(t, &c("c1"), "rewrite".into(), human())
+        .unwrap();
+    s.drain();
+    s.event(&sid, AdapterEvent::Prepared { turn: turn.clone() });
+    assert!(
+        s.take_request(&sid, |r| matches!(r, Request::Commit { .. }))
+            .is_none(),
+        "no commit"
+    );
+    assert_eq!(state_of(&s, &turn), "withdrawn");
 }
