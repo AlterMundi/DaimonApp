@@ -291,7 +291,12 @@ impl Core {
             }
             return;
         }
-        if conv.stop.is_some() || self.held(&conv.id, &sid) {
+        if conv.stop.is_some() {
+            // A stop ends the goal's loop too: a resume waits for no one.
+            self.resume.remove(id);
+            return;
+        }
+        if self.held(&conv.id, &sid) {
             return;
         }
         if self.chain_spent(&conv) && self.queued_of(id).any(waits_on_brake) {
@@ -299,7 +304,9 @@ impl Core {
         }
         let separate = !self.link(&sid).caps().part_audiences;
         let batch = self.next_batch(&conv.id, separate);
-        if !batch.is_empty() {
+        if batch.is_empty() {
+            self.resume_goal_turn(&conv.id, &sid);
+        } else {
             self.start_turn(&sid, &conv.id, &batch);
         }
     }
@@ -490,6 +497,9 @@ impl Core {
     }
 
     fn start_turn(&mut self, sid: &SessionId, conv: &ConversationId, batch: &[OriginalId]) {
+        // What was queued goes first; the stop hook at its end asks for the
+        // goal's continuation, so the core need not resume it.
+        self.resume.remove(conv);
         let cut = self.last_was_cut(conv);
         let turn_id = TurnId::new(self.next_id("t"));
         let mut inputs = Vec::new();

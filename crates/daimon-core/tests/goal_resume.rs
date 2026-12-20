@@ -1,0 +1,385 @@
+//! The core resumes an active goal by itself after a restart: no stop hook
+//! outlives the process, so without it the goal would wait for a human. It
+//! does so once per idle period, through the same pre-continuation check as
+//! a stop hook's request (B4), counted by the loop brake, and never beside a
+//! continuation the harness asked for.
+
+mod common;
+
+use std::path::Path;
+
+use common::{Sim, c, caps, config, human};
+use daimon_core::contract::{
+    AdapterEvent, Capabilities, ContinuationDecision, ContinuationRefusal, ControllerOp,
+    ControllerReply, Request, TurnInput, continuation_prompt,
+};
+use daimon_core::events::EventKind;
+use daimon_core::ids::{RequestId, SessionId, TurnId};
+use daimon_core::model::{DeliveryKind, HoldScope, RefusalReason, ResultPart, Surface, TurnResult};
+use daimon_core::{CoreConfig, Store};
+
+const LIMIT: u32 = 3;
+
+fn limited() -> CoreConfig {
+    CoreConfig {
+        automatic_limit: LIMIT,
+        human_goal_limit: LIMIT,
+        ..config()
+    }
+}
+
+/// A goal a human set, after one answered human message, on a stored core.
+fn with_goal(path: &Path) -> (Sim, SessionId) {
+    let mut s = Sim::with(limited(), Store::open(path).unwrap(), caps());
+    let sid = s.conversation("c1", "alpha");
+    s.say("c1", "start");
+    s.serve(&sid, "started");
+    let t = s.t();
+    s.core
+        .set_goal(t, &c("c1"), "write".into(), human())
+        .unwrap();
+    s.drain();
+    (s, sid)
+}
+
+/// The core restarts; the session's new worker opens.
+fn restart(s: Sim, path: &Path, sid: &SessionId) -> Sim {
+    restart_with(s, path, sid, caps())
+}
+
+fn restart_with(s: Sim, path: &Path, sid: &SessionId, caps: Capabilities) -> Sim {
+    let now = s.now + 10;
+    drop(s);
+    let mut s = Sim::reopen(path, limited(), caps, now);
+    s.boot(sid);
+    s
+}
+
+/// The harness asks to continue the current goal; the turn, or the refusal.
+fn ask(s: &mut Sim, sid: &SessionId) -> Result<TurnId, ContinuationRefusal> {
+    let goal_revision = s.obs().goals[0].revision;
+    s.event(
+        sid,
+        AdapterEvent::ContinuationRequest {
+            request: RequestId::new("r"),
+            goal_revision,
+        },
+    );
+    match s.take_request(sid, |r| matches!(r, Request::Continuation { .. })) {
+        Some(Request::Continuation { decision, .. }) => match decision {
+            ContinuationDecision::Continue { turn } => Ok(turn),
+            ContinuationDecision::Refuse { reason } => Err(reason),
+        },
+        other => panic!("no decision: {other:?}"),
+    }
+}
+
+/// The core's own continuation, prepared for the session: its one input.
+fn resumed(s: &mut Sim, sid: &SessionId) -> Option<(TurnId, TurnInput)> {
+    let (turn, mut inputs) = s.take_prepare(sid)?;
+    assert_eq!(inputs.len(), 1, "{inputs:?}");
+    Some((turn, inputs.remove(0)))
+}
+
+fn continuation(s: &Sim, turn: &TurnId) -> bool {
+    s.obs()
+        .turns
+        .iter()
+        .any(|t| &t.id == turn && t.continuation)
+}
+
+fn resumes(s: &Sim) -> usize {
+    s.obs().turns.iter().filter(|t| t.continuation).count()
+}
+
+#[test]
+fn an_active_goal_is_resumed_after_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("core.db");
+    let (s, sid) = with_goal(&path);
+    let mut s = restart(s, &path, &sid);
+    let (turn, input) = resumed(&mut s, &sid).expect("the core resumes the goal");
+    assert_eq!(input.text, continuation_prompt("write"));
+    assert_eq!(input.text, "Continue working on the goal: write");
+    assert_eq!(input.author, "core");
+    assert_eq!(input.surface, None);
+    assert!(continuation(&s, &turn));
+    // Two phases, as any turn: committed once prepared.
+    s.event(&sid, AdapterEvent::Prepared { turn: turn.clone() });
+    assert!(
+        s.take_request(
+            &sid,
+            |r| matches!(r, Request::Commit { turn: t } if t == &turn)
+        )
+        .is_some()
+    );
+    s.complete(&sid, &turn, "step");
+    // Its text goes to the conversation's home, as a granted continuation's.
+    let home = s.obs().deliveries.into_iter().find(|d| d.text == "step");
+    let home = home.expect("the answer is delivered");
+    assert_eq!(home.kind, DeliveryKind::Answer);
+    assert_eq!(home.destination.surface, Surface::Telegram);
+    assert_eq!(home.covers.len(), 0, "{:?}", home.covers);
+    // Once: what comes after it is the stop hook's.
+    s.advance(5_000);
+    assert!(s.take_prepare(&sid).is_none());
+    assert!(ask(&mut s, &sid).is_ok());
+    let events = s.core.store().events_after(0, 10_000).unwrap();
+    assert!(
+        events.iter().any(|(_, e)| matches!(
+            &e.kind,
+            EventKind::ContinuationDecided { decision, .. } if decision == "resume"
+        )),
+        "the decision is recorded"
+    );
+}
+
+#[test]
+fn a_resume_is_stored_like_any_turn() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("core.db");
+    let (s, sid) = with_goal(&path);
+    let mut s = restart(s, &path, &sid);
+    let (turn, _) = resumed(&mut s, &sid).unwrap();
+    // The core restarts again before the harness prepared it: never
+    // committed, it is withdrawn, and the goal is resumed again.
+    let mut s = restart(s, &path, &sid);
+    let withdrawn = s.obs().turns.into_iter().find(|t| t.id == turn).unwrap();
+    assert_eq!(withdrawn.state, "withdrawn");
+    let (again, _) = resumed(&mut s, &sid).expect("resumed again");
+    assert_ne!(again, turn);
+    assert!(s.core.indexes_consistent());
+}
+
+#[test]
+fn a_paused_goal_is_not_resumed() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("core.db");
+    let (mut s, sid) = with_goal(&path);
+    let t = s.t();
+    s.core.pause_goal(t, &c("c1"), &human()).unwrap();
+    let mut s = restart(s, &path, &sid);
+    assert!(resumed(&mut s, &sid).is_none());
+    // Resumed by its human, the goal goes on through its stop hook.
+    let t = s.t();
+    s.core.resume_goal(t, &c("c1"), human()).unwrap();
+    s.drain();
+    assert!(resumed(&mut s, &sid).is_none());
+}
+
+#[test]
+fn a_cleared_goal_is_not_resumed() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("core.db");
+    let (mut s, sid) = with_goal(&path);
+    let token = s.core.controller_token(&c("c1")).unwrap();
+    let t = s.t();
+    let reply = s
+        .core
+        .controller(t, &token, ControllerOp::GoalClear)
+        .unwrap();
+    assert!(matches!(reply, ControllerReply::Ok { .. }), "{reply:?}");
+    s.drain();
+    let mut s = restart(s, &path, &sid);
+    assert!(resumed(&mut s, &sid).is_none());
+}
+
+#[test]
+fn a_braked_goal_is_not_resumed() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("core.db");
+    let (mut s, sid) = with_goal(&path);
+    for i in 0..LIMIT {
+        let turn = ask(&mut s, &sid).unwrap();
+        s.complete(&sid, &turn, &format!("step {i}"));
+    }
+    assert_eq!(ask(&mut s, &sid), Err(ContinuationRefusal::Braked));
+    let mut s = restart(s, &path, &sid);
+    assert!(resumed(&mut s, &sid).is_none());
+    let paused = s
+        .obs()
+        .deliveries
+        .iter()
+        .filter(|d| d.text.starts_with("Paused: "))
+        .count();
+    assert_eq!(paused, 1, "told once");
+}
+
+/// The resume is a continuation for the loop brake: a restart is no way
+/// around it.
+#[test]
+fn a_resume_counts_for_the_loop_brake() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("core.db");
+    let (mut s, sid) = with_goal(&path);
+    for i in 0..LIMIT - 1 {
+        s.advance(30_000);
+        let turn = ask(&mut s, &sid).unwrap();
+        s.complete(&sid, &turn, &format!("step {i}"));
+    }
+    let mut s = restart(s, &path, &sid);
+    let (turn, _) = s.start(&sid);
+    s.complete(&sid, &turn, "resumed");
+    assert_eq!(ask(&mut s, &sid), Err(ContinuationRefusal::Braked));
+    // Nor is a further restart.
+    let mut s = restart(s, &path, &sid);
+    assert!(resumed(&mut s, &sid).is_none());
+}
+
+#[test]
+fn a_held_goal_is_resumed_only_once_the_hold_is_released() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("core.db");
+    let (mut s, sid) = with_goal(&path);
+    let t = s.t();
+    let hold = s
+        .core
+        .place_hold(
+            t,
+            &HoldScope::Conversation { id: c("c1") },
+            "test".into(),
+            "maintenance".into(),
+            600_000,
+            false,
+        )
+        .unwrap();
+    let mut s = restart(s, &path, &sid);
+    assert!(resumed(&mut s, &sid).is_none());
+    s.advance(1_000);
+    assert!(resumed(&mut s, &sid).is_none());
+    let t = s.t();
+    s.core.release_hold(t, &hold).unwrap();
+    s.drain();
+    assert!(resumed(&mut s, &sid).is_some());
+}
+
+#[test]
+fn a_stopped_conversation_is_not_resumed() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("core.db");
+    let (mut s, sid) = with_goal(&path);
+    let t = s.t();
+    s.core.stop(t, &c("c1"), &human()).unwrap();
+    s.drain();
+    let mut s = restart(s, &path, &sid);
+    assert!(resumed(&mut s, &sid).is_none());
+    let t = s.t();
+    s.core.resume(t, &c("c1")).unwrap();
+    s.drain();
+    assert!(resumed(&mut s, &sid).is_none(), "a stop ended the loop");
+}
+
+/// A human original pending at the restart goes first; the stop hook at the
+/// end of its turn asks for the goal's continuation, so the core does not.
+#[test]
+fn a_pending_human_original_goes_first() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("core.db");
+    let (s, sid) = with_goal(&path);
+    let now = s.now + 10;
+    drop(s);
+    let mut s = Sim::reopen(&path, limited(), caps(), now);
+    s.say("c1", "first this");
+    s.boot(&sid);
+    let (turn, inputs) = s.start(&sid);
+    assert!(!continuation(&s, &turn));
+    assert_eq!(inputs[0].text, "first this");
+    s.complete(&sid, &turn, "done");
+    s.advance(5_000);
+    assert!(
+        s.take_prepare(&sid).is_none(),
+        "resumed beside the stop hook"
+    );
+}
+
+/// The stop hook of the new worker asks while the resume runs: refused as
+/// busy, never a second turn.
+#[test]
+fn no_continuation_runs_beside_a_resume() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("core.db");
+    let (s, sid) = with_goal(&path);
+    let mut s = restart(s, &path, &sid);
+    let (turn, _) = resumed(&mut s, &sid).unwrap();
+    assert_eq!(ask(&mut s, &sid), Err(ContinuationRefusal::Busy));
+    s.event(&sid, AdapterEvent::Prepared { turn: turn.clone() });
+    assert_eq!(ask(&mut s, &sid), Err(ContinuationRefusal::Busy));
+    s.complete(&sid, &turn, "step");
+    assert_eq!(resumes(&s), 1);
+}
+
+/// A resume the harness refused before any work is tried again later. A
+/// continuation its stop hook asked for meanwhile takes its place.
+#[test]
+fn a_refused_resume_is_tried_again_unless_the_harness_continued() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("core.db");
+    let (s, sid) = with_goal(&path);
+    let refuse = |s: &mut Sim, turn: &TurnId| {
+        s.outcome(
+            &sid,
+            turn,
+            TurnResult::RefusedBeforeWork {
+                reason: RefusalReason::Busy,
+                reset: None,
+            },
+        );
+    };
+    let mut s = restart(s, &path, &sid);
+    let (turn, _) = resumed(&mut s, &sid).unwrap();
+    refuse(&mut s, &turn);
+    assert!(resumed(&mut s, &sid).is_none(), "not at once");
+    s.advance(600);
+    let (turn, _) = resumed(&mut s, &sid).expect("tried again after the backoff");
+    refuse(&mut s, &turn);
+    s.advance(600);
+    assert!(resumed(&mut s, &sid).is_none(), "each time later");
+    // The harness continues by itself before the next try: no resume after.
+    let asked = ask(&mut s, &sid).unwrap();
+    s.event(
+        &sid,
+        AdapterEvent::Outcome {
+            turn: asked,
+            result: TurnResult::Completed {
+                parts: vec![ResultPart {
+                    text: "went on".into(),
+                    audience: None,
+                }],
+                files: Vec::new(),
+            },
+            ran_tool: Some(true),
+            stopped_early: None,
+        },
+    );
+    s.advance(5_000);
+    assert!(resumed(&mut s, &sid).is_none());
+}
+
+/// A worker that served and went away on its own took its stop hook with
+/// it: the goal is resumed once the next one opened.
+#[test]
+fn a_goal_is_resumed_after_its_worker_died() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("core.db");
+    let (mut s, sid) = with_goal(&path);
+    s.exit(&sid);
+    assert!(resumed(&mut s, &sid).is_none(), "not before it opened");
+    s.boot(&sid);
+    let (turn, input) = resumed(&mut s, &sid).expect("resumed");
+    assert_eq!(input.text, continuation_prompt("write"));
+    assert!(continuation(&s, &turn));
+}
+
+/// A harness with no native goal runs no goal loop: the core starts none.
+#[test]
+fn a_harness_without_a_native_goal_is_not_resumed() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("core.db");
+    let (s, sid) = with_goal(&path);
+    let bare = Capabilities {
+        native_goal: None,
+        ..caps()
+    };
+    let mut s = restart_with(s, &path, &sid, bare);
+    assert!(resumed(&mut s, &sid).is_none());
+}

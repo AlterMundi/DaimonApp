@@ -5,16 +5,16 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::{ConformanceRecord, Core, Effect, binding_key, conformance_key};
+use super::{ConformanceRecord, Core, Effect, Resume, binding_key, conformance_key};
 use crate::contract::{
     ContinuationDecision, ContinuationRefusal, ControllerOp, ControllerRefusal, ControllerReply,
-    GoalView, Request,
+    GoalView, Request, TurnInput, continuation_prompt,
 };
 use crate::error::CoreError;
 use crate::events::EventKind;
 use crate::ids::{
-    ConsultationId, ConversationId, DeliveryId, HarnessName, HoldId, HumanId, OriginalId,
-    RequestId, SessionId, Timestamp, TurnId,
+    AttemptId, ConsultationId, ConversationId, DeliveryId, HarnessName, HoldId, HumanId,
+    OriginalId, RequestId, SessionId, Timestamp, TurnId,
 };
 use crate::model::{
     Author, BindingState, ConsultScope, Consultation, ConsultationState, Conversation, Delivery,
@@ -22,6 +22,17 @@ use crate::model::{
     InterruptReason, Obligation, ObligationState, Original, Phase, Receipts, ResolveAction,
     Session, SessionState, Spend, StopRecord, Surface, Turn, TurnKind, TurnState,
 };
+
+/// How a resume turn ended (`Core::resume_ended`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ResumeEnd {
+    /// It ran: the resume is done.
+    Done,
+    /// Refused before work, with the harness's reset time if it gave one.
+    Refused(Option<Timestamp>),
+    /// Never committed.
+    Withdrawn,
+}
 
 /// A per-session controller capability, valid outside turns and refused
 /// once the session's revision changes (A.3 Controller).
@@ -511,6 +522,8 @@ impl Core {
                 let Some(session) = self.state.sessions.get(sid).cloned() else {
                     return;
                 };
+                // The stop hook asked: the core need not resume this goal.
+                self.resume.remove(&session.conversation);
                 let turn = TurnId::new(self.next_id("t"));
                 self.put_turn(Turn {
                     id: turn.clone(),
@@ -554,6 +567,162 @@ impl Core {
             });
         }
         self.send(sid, Request::Continuation { request, decision });
+    }
+
+    // ---- goal resume ----------------------------------------------------
+
+    /// Marks the active goal of a conversation to be resumed by the core once
+    /// the conversation is idle: no stop hook is left to ask for it.
+    pub(crate) fn arm_resume(&mut self, conversation: &ConversationId) {
+        let active = self
+            .state
+            .goals
+            .get(conversation)
+            .is_some_and(|g| g.status == GoalStatus::Active);
+        if !active {
+            return;
+        }
+        // A resume turn the gone worker ran is not waited for: it ended there.
+        let refused = self.resume.get(conversation).map_or(0, |r| r.refused);
+        self.resume.insert(
+            conversation.clone(),
+            Resume {
+                due: self.now,
+                refused,
+                turn: None,
+            },
+        );
+    }
+
+    /// The core resumes an active goal by itself, once per idle period: after
+    /// it opened, or after the worker that served the conversation went away
+    /// on its own, nothing else would continue it until a human writes. The
+    /// same pre-continuation check as a stop hook's request decides (B4), and
+    /// the turn is counted by the loop brake as any continuation is. Called by
+    /// the pump with the session open and ready, no turn live and nothing in
+    /// the queue to run.
+    pub(crate) fn resume_goal_turn(&mut self, conversation: &ConversationId, sid: &SessionId) {
+        let Some(resume) = self.resume.get(conversation).cloned() else {
+            return;
+        };
+        if resume.turn.is_some() || resume.due > self.now {
+            return;
+        }
+        // Only a harness that declares a native goal runs a goal's loop (its
+        // stop hook asks): one that does not is not started on one either.
+        let native = self.link(sid).caps().native_goal.is_some();
+        let Some(goal) = self
+            .state
+            .goals
+            .get(conversation)
+            .cloned()
+            .filter(|_| native)
+        else {
+            self.resume.remove(conversation);
+            return;
+        };
+        match self.continuation_check(sid, goal.revision) {
+            Ok(()) => {}
+            // Opening, held or fenced: it waits, and the check runs again.
+            Err(ContinuationRefusal::Held | ContinuationRefusal::Busy) => return,
+            Err(reason) => {
+                // Paused, cleared, braked or a human first: what comes next
+                // is theirs, and the stop hook's after it.
+                self.resume.remove(conversation);
+                if reason == ContinuationRefusal::Braked {
+                    self.pause_spent(conversation);
+                }
+                return;
+            }
+        }
+        let turn = TurnId::new(self.next_id("t"));
+        let place = self.home_address(conversation).map(|home| {
+            format!(
+                "{:?} {} {:?}",
+                home.surface,
+                home.conversation,
+                crate::model::Audience::Everyone
+            )
+        });
+        // A turn of the core's own: no original is behind it, and its answer
+        // goes to the conversation's home, as a granted continuation's does.
+        // The input's ids name the turn; no attempt of an original is stored.
+        let input = TurnInput {
+            original: OriginalId::new(format!("{turn}-goal")),
+            attempt: AttemptId::new(format!("{turn}-goal")),
+            author: "core".into(),
+            place,
+            surface: None,
+            kind: InputKind::Text,
+            text: continuation_prompt(&goal.objective),
+            attachments: Vec::new(),
+        };
+        self.put_turn(Turn {
+            id: turn.clone(),
+            session: sid.clone(),
+            conversation: conversation.clone(),
+            kind: TurnKind::Continuation {
+                goal_revision: goal.revision,
+            },
+            originals: Vec::new(),
+            state: TurnState::Preparing,
+            started_at: self.now,
+            deadline: self.now.plus(self.config.prepare_deadline_ms),
+            interrupt_requested: None,
+            progress: Vec::new(),
+            consultations: Vec::new(),
+            stopped_early: None,
+            refused: Vec::new(),
+        });
+        self.count_continuation(conversation, &turn);
+        self.resume.insert(
+            conversation.clone(),
+            Resume {
+                turn: Some(turn.clone()),
+                ..resume
+            },
+        );
+        self.emit(EventKind::TurnStarted {
+            turn: turn.clone(),
+            conversation: conversation.clone(),
+        });
+        self.emit(EventKind::ContinuationDecided {
+            conversation: conversation.clone(),
+            decision: "resume".into(),
+        });
+        self.send(
+            sid,
+            Request::Prepare {
+                turn,
+                inputs: vec![input],
+            },
+        );
+    }
+
+    /// A resume turn ended. Refused before any work (a quota, a busy
+    /// harness), the goal is resumed again later, each time later; withdrawn
+    /// (a stop or a hold came first), once the check allows it. Otherwise the
+    /// resume is done: what the harness does at the end of it is its stop
+    /// hook's.
+    pub(crate) fn resume_ended(&mut self, turn: &Turn, end: ResumeEnd) {
+        let ours = self.resume.get(&turn.conversation);
+        if ours.is_none_or(|r| r.turn.as_ref() != Some(&turn.id)) {
+            return;
+        }
+        let Some(mut r) = self.resume.remove(&turn.conversation) else {
+            return;
+        };
+        r.turn = None;
+        match end {
+            ResumeEnd::Done => return,
+            ResumeEnd::Refused(reset) => {
+                r.refused += 1;
+                let delay = self.backoff(r.refused);
+                r.due = reset.unwrap_or_else(|| self.now.plus(delay));
+            }
+            ResumeEnd::Withdrawn => r.due = self.now,
+        }
+        self.resume.insert(turn.conversation.clone(), r);
     }
 
     // ---- controller -----------------------------------------------------

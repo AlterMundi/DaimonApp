@@ -4,13 +4,16 @@
 
 use std::collections::BTreeMap;
 
+use super::control::ResumeEnd;
 use super::{Core, Effect, conformance_key};
 use crate::contract::{
     AdapterEvent, CONTRACT_VERSION, InterruptSupport, RecoveredTurn, Request, SteerAck,
 };
 use crate::error::CoreError;
 use crate::events::EventKind;
-use crate::ids::{AttemptId, ConsultationId, DeliveryId, OriginalId, SessionId, Timestamp, TurnId};
+use crate::ids::{
+    AttemptId, ConsultationId, ConversationId, DeliveryId, OriginalId, SessionId, Timestamp, TurnId,
+};
 use crate::model::{
     AttemptState, AttemptVia, Audience, Author, ConsultationState, Delivery, DeliveryKind,
     DeliveryState, EarlyStop, Evidence, EvidenceKind, FenceReason, InputKind, InterruptCause,
@@ -527,7 +530,7 @@ impl Core {
     }
 
     /// The wait after so many failures in a row.
-    fn backoff(&self, failures: u32) -> u64 {
+    pub(crate) fn backoff(&self, failures: u32) -> u64 {
         let doublings = failures.saturating_sub(1).min(32);
         let base = self.config.retry_backoff_ms;
         base.saturating_mul(1u64 << doublings)
@@ -563,6 +566,13 @@ impl Core {
         let TurnState::Finished { result, .. } = &turn.state else {
             return;
         };
+        self.resume_ended(
+            &turn,
+            match result {
+                TurnResult::RefusedBeforeWork { reset, .. } => ResumeEnd::Refused(*reset),
+                _ => ResumeEnd::Done,
+            },
+        );
         if *result == TurnResult::Uncertain {
             self.left.insert(turn.session.clone());
         }
@@ -1605,6 +1615,11 @@ impl Core {
         if !restart || session.state == SessionState::Archived {
             return;
         }
+        // A worker that served and went away on its own took its stop hook
+        // with it: the core resumes the goal once the next one opened.
+        if link.opened && link.ending.is_none() {
+            self.arm_resume(&session.conversation);
+        }
         let waits = |core: &Self| core.failures.get(sid).is_some_and(|f| f.retry_at.is_some());
         if !link.opened && link.ending.is_none() && !waits(self) {
             self.did_not_open(sid, "its worker ended before it opened");
@@ -1631,6 +1646,7 @@ impl Core {
         let mut t = t.clone();
         t.state = TurnState::Withdrawn;
         self.put_turn(t.clone());
+        self.resume_ended(&t, ResumeEnd::Withdrawn);
         for mut a in self.attempts_of(&t.id) {
             if a.state == AttemptState::Pending {
                 a.state = AttemptState::NotSent;
@@ -1693,6 +1709,12 @@ impl Core {
             } else if t.state == TurnState::Running {
                 self.recovering(t);
             }
+        }
+        // No stop hook outlives the process: every active goal is resumed by
+        // the core once its conversation is idle (`resume_goal_turn`).
+        let goals: Vec<ConversationId> = self.state.goals.keys().cloned().collect();
+        for conversation in goals {
+            self.arm_resume(&conversation);
         }
         self.start_workers();
     }
