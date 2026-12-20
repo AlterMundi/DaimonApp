@@ -494,6 +494,7 @@ fn f14_answer_from_the_originals() {
             AdapterEvent::Steered {
                 attempt: input.attempt,
                 ack: daimon_core::contract::SteerAck::Declined,
+                unread: false,
             },
         );
     }

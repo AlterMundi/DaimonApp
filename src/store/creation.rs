@@ -35,6 +35,16 @@ pub(super) fn empty_topic_profile_on(
         .transpose()
 }
 
+/// A title as a selector compares it: trimmed, runs of whitespace as one
+/// space, without case.
+fn title_key(title: &str) -> String {
+    title
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
 fn topic_selector(topic: i64, title: Option<String>) -> String {
     title
         .filter(|name| selectable_title(name))
@@ -46,12 +56,20 @@ fn topic_selector(topic: i64, title: Option<String>) -> String {
 /// selected live through matrix_request, which refuses a bare label shared
 /// with a local topic.
 fn selectable_title(name: &str) -> bool {
+    !name.chars().any(char::is_whitespace) && selectable_whole_title(name)
+}
+
+/// The same rule for a whole title read as a selector, whose words may be
+/// separated by spaces ("Wiggle Stash"): a string shaped like a stable
+/// selector (`tN`) or the entry alias (`general`) is never read as a title,
+/// also when no topic has that id (#1815 review).
+fn selectable_whole_title(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 128
         && !name.eq_ignore_ascii_case("general")
-        && !name.chars().any(|c| {
-            c.is_whitespace() || c.is_control() || matches!(c, '#' | '`' | '"' | '\'' | '<' | '>')
-        })
+        && !name
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '#' | '`' | '"' | '\'' | '<' | '>'))
         && name
             .strip_prefix('t')
             .or_else(|| name.strip_prefix('T'))
@@ -129,6 +147,40 @@ impl Store {
     pub fn interaction_profile(&self, base: &InteractionConfig) -> Result<InteractionConfig> {
         let conn = self.conn.lock().expect("store mutex poisoned");
         interaction_profile_on(&conn, base)
+    }
+
+    /// The targets a selector names: the profile's own selector (a stable
+    /// `tID` or a one-token name), else a target's display title read whole,
+    /// as `interaction_target_labels` shows it ("Wiggle Stash"): compared
+    /// without case and with runs of spaces as one. A selector shaped like a
+    /// stable `tN` or `general` is never read as a title, also when it
+    /// resolves to nothing (`selectable_whole_title`). A title only selects
+    /// among the profile's targets, so it grants nothing a stable selector
+    /// would not; several targets with the same title are all returned (the
+    /// caller asks to clarify).
+    pub fn interaction_select(
+        &self,
+        cfg: &InteractionConfig,
+        selector: &str,
+    ) -> Result<Vec<SessionKey>> {
+        let named = cfg.resolve(selector);
+        let wanted = title_key(selector);
+        if !named.is_empty() || !selectable_whole_title(&wanted) {
+            return Ok(named);
+        }
+        Ok(self
+            .interaction_target_labels(cfg)?
+            .into_iter()
+            .filter(|label| label["display_name"].as_str().map(title_key) == Some(wanted.clone()))
+            .filter_map(|label| {
+                let topic = label["stable_selector"]
+                    .as_str()?
+                    .strip_prefix('t')?
+                    .parse()
+                    .ok()?;
+                cfg.target(topic)
+            })
+            .collect())
     }
 
     pub fn interaction_target_labels(&self, cfg: &InteractionConfig) -> Result<Vec<Value>> {

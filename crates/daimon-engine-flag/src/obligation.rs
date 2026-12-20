@@ -171,19 +171,71 @@ pub fn request_content(text: &str, parent: &Value, visible: bool) -> Value {
     serde_json::json!({"text": text, "parent": parent, "report_to_topic": visible})
 }
 
+/// [`FlagStore::bind_request`] inside a transaction.
+fn bind_in(
+    tx: &rusqlite::Transaction<'_>,
+    obligation: &str,
+    content: &Value,
+) -> Result<(), FlagError> {
+    tx.execute(
+        "UPDATE obligations SET content = ?2 WHERE id = ?1 AND content IS NULL",
+        params![obligation, content.to_string()],
+    )?;
+    if content_in(tx, obligation)?.as_ref() != Some(content) {
+        return Err(FlagError::ObligationConflict(obligation.into()));
+    }
+    Ok(())
+}
+
+/// [`FlagStore::register_obligation`] inside a transaction.
+fn register_in(tx: &rusqlite::Transaction<'_>, o: &Obligation, now: u64) -> Result<(), FlagError> {
+    let known: Option<(String, String, String)> = tx
+        .query_row(
+            "SELECT requester, executor, instruction FROM obligations WHERE id = ?1",
+            params![o.id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    let mine = (
+        o.requester.0.clone(),
+        o.executor.0.clone(),
+        o.instruction.clone(),
+    );
+    if known.as_ref().is_some_and(|k| *k != mine) {
+        return Err(FlagError::ObligationConflict(o.id.clone()));
+    }
+    // The request of a consultation (#1728) its requester withdrew first
+    // is withdrawn as it is taken: the ledger orders the two.
+    let author = o.author.to_string();
+    if known.is_none() {
+        let state: String = tx.query_row(
+            "INSERT INTO obligations(id, requester, executor, instruction, author, state, created_at, epoch, withdrawn_at)
+             SELECT ?1, ?2, ?3, ?4, ?5, CASE WHEN w THEN 'withdrawn' ELSE 'open' END, ?6, ?7, CASE WHEN w THEN ?6 END
+             FROM (SELECT EXISTS(SELECT 1 FROM requests WHERE requester = ?2 AND state = 'withdrawn'
+                 AND consultation = json_extract(?5, '$.consultation')) AS w)
+             RETURNING state",
+            params![o.id, o.requester.as_str(), o.executor.as_str(), o.instruction, author, i(now), o.epoch],
+            |r| r.get(0),
+        )?;
+        if state == "withdrawn" {
+            log_step(tx, &o.id, None, "withdrawn", now)?;
+        }
+    }
+    tx.execute(
+        "UPDATE requests SET state = 'taken', obligation = ?3
+         WHERE requester = ?1 AND consultation = json_extract(?2, '$.consultation') AND state = 'pending'",
+        params![o.requester.as_str(), author, o.id],
+    )?;
+    Ok(())
+}
+
 impl FlagStore {
     /// Records what a registered request asks ([`request_content`]), once,
     /// before it is sent: the executor runs this content and no other.
     /// Another content for the same obligation is a visible conflict.
     pub fn bind_request(&mut self, obligation: &str, content: &Value) -> Result<(), FlagError> {
         let tx = self.tx()?;
-        tx.execute(
-            "UPDATE obligations SET content = ?2 WHERE id = ?1 AND content IS NULL",
-            params![obligation, content.to_string()],
-        )?;
-        if content_in(&tx, obligation)?.as_ref() != Some(content) {
-            return Err(FlagError::ObligationConflict(obligation.into()));
-        }
+        bind_in(&tx, obligation, content)?;
         tx.commit()?;
         Ok(())
     }
@@ -229,43 +281,7 @@ impl FlagStore {
     /// requester, executor or instruction is a visible conflict.
     pub fn register_obligation(&mut self, o: &Obligation, now: u64) -> Result<(), FlagError> {
         let tx = self.tx()?;
-        let known: Option<(String, String, String)> = tx
-            .query_row(
-                "SELECT requester, executor, instruction FROM obligations WHERE id = ?1",
-                params![o.id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )
-            .optional()?;
-        let mine = (
-            o.requester.0.clone(),
-            o.executor.0.clone(),
-            o.instruction.clone(),
-        );
-        if known.as_ref().is_some_and(|k| *k != mine) {
-            return Err(FlagError::ObligationConflict(o.id.clone()));
-        }
-        // The request of a consultation (#1728) its requester withdrew first
-        // is withdrawn as it is taken: the ledger orders the two.
-        let author = o.author.to_string();
-        if known.is_none() {
-            let state: String = tx.query_row(
-                "INSERT INTO obligations(id, requester, executor, instruction, author, state, created_at, epoch, withdrawn_at)
-                 SELECT ?1, ?2, ?3, ?4, ?5, CASE WHEN w THEN 'withdrawn' ELSE 'open' END, ?6, ?7, CASE WHEN w THEN ?6 END
-                 FROM (SELECT EXISTS(SELECT 1 FROM requests WHERE requester = ?2 AND state = 'withdrawn'
-                     AND consultation = json_extract(?5, '$.consultation')) AS w)
-                 RETURNING state",
-                params![o.id, o.requester.as_str(), o.executor.as_str(), o.instruction, author, i(now), o.epoch],
-                |r| r.get(0),
-            )?;
-            if state == "withdrawn" {
-                log_step(&tx, &o.id, None, "withdrawn", now)?;
-            }
-        }
-        tx.execute(
-            "UPDATE requests SET state = 'taken', obligation = ?3
-             WHERE requester = ?1 AND consultation = json_extract(?2, '$.consultation') AND state = 'pending'",
-            params![o.requester.as_str(), author, o.id],
-        )?;
+        register_in(&tx, o, now)?;
         tx.commit()?;
         Ok(())
     }
@@ -454,6 +470,51 @@ impl FlagStore {
              VALUES(?1, ?2, ?3, 'pending', ?4) ON CONFLICT DO NOTHING",
             params![who, r.consultation, body, i(now)],
         )?;
+        self.requests(None, Some((&r.requester, &r.consultation)))
+    }
+
+    /// A consultation one conversation of the new engine asks another one
+    /// of it directly (#1778), with no old engine between them. The request
+    /// is recorded already `taken` by its obligation, so the old engine
+    /// never sees it pending, together with the obligation (as
+    /// [`FlagStore::register_obligation`], withdrawn at once if the
+    /// requester withdrew the request first) and its content (as
+    /// [`FlagStore::bind_request`]), all in one transaction: all of it or
+    /// nothing. Idempotent. Returns the request its key
+    /// holds, as [`FlagStore::request`] does: another one there is the
+    /// requester's to see, and nothing else is written then.
+    pub fn request_direct(
+        &mut self,
+        r: &Request,
+        o: &Obligation,
+        content: &Value,
+        now: u64,
+    ) -> Result<Vec<Request>, FlagError> {
+        let (who, body) = (r.requester.as_str(), r.body.to_string());
+        let tx = self.tx()?;
+        tx.execute(
+            "INSERT INTO requests(requester, consultation, body, state, obligation, at)
+             VALUES(?1, ?2, ?3, 'taken', ?4, ?5) ON CONFLICT DO NOTHING",
+            params![who, r.consultation, body, o.id, i(now)],
+        )?;
+        let held: Option<(String, Option<String>)> = tx
+            .query_row(
+                "SELECT body, obligation FROM requests WHERE requester = ?1 AND consultation = ?2",
+                params![who, r.consultation],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        let ours = held.is_some_and(|(b, obligation)| {
+            serde_json::from_str::<Value>(&b).ok().as_ref() == Some(&r.body)
+                && obligation.as_deref() == Some(o.id.as_str())
+        });
+        // The request, its obligation and its content in one transaction
+        // (#1783 review): a crash never leaves it taken with no executor.
+        if ours {
+            register_in(&tx, o, now)?;
+            bind_in(&tx, &o.id, content)?;
+        }
+        tx.commit()?;
         self.requests(None, Some((&r.requester, &r.consultation)))
     }
 

@@ -93,6 +93,20 @@ pub enum EventKind {
         /// New session.
         session: SessionId,
     },
+    /// A conversation's native session was renewed on the same harness: a
+    /// new session at a new revision, the old one archived read-only.
+    SessionRenewed {
+        /// Conversation.
+        conversation: ConversationId,
+        /// The archived session.
+        previous: SessionId,
+        /// New session.
+        session: SessionId,
+        /// Who decided it.
+        by: crate::model::Author,
+        /// Why.
+        reason: String,
+    },
     /// A session changed state.
     SessionState {
         /// Session.
@@ -106,6 +120,22 @@ pub enum EventKind {
         conversation: ConversationId,
         /// Workspace.
         workspace: String,
+    },
+    /// A topic creation was asked or changed (#1778).
+    Topic {
+        /// The creation.
+        topic: crate::ids::TopicCreationId,
+        /// State name.
+        state: String,
+    },
+    /// A person's message came while a turn ran, on a harness that cannot
+    /// take it into that turn: the core asked the turn to end at rest, so the
+    /// message runs next (contract 1.11, emulated steer).
+    RestRequested {
+        /// The running turn.
+        turn: TurnId,
+        /// The message that asked for it.
+        original: OriginalId,
     },
     /// A hold was placed, renewed or released.
     Hold {

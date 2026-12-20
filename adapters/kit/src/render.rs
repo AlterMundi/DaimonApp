@@ -93,5 +93,5 @@ pub fn prompt(turn: &[TurnInput], seed: Option<&str>, identity: Option<&str>) ->
 
 /// The prompt of a goal continuation the core allowed.
 pub fn continuation(objective: &str) -> String {
-    format!("Continue working on the goal: {objective}")
+    daimon_core::contract::continuation_prompt(objective)
 }

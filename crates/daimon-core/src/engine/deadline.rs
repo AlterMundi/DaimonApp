@@ -48,7 +48,9 @@ impl Core {
             AdapterEvent::Steered {
                 attempt,
                 ack: SteerAck::Incorporated,
-            } => match self.state.attempts.get(attempt) {
+                ..
+            }
+            | AdapterEvent::SteerRead { attempt } => match self.state.attempts.get(attempt) {
                 Some(a) => &a.turn,
                 None => return,
             },

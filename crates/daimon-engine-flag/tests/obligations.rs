@@ -443,3 +443,203 @@ fn a_request_of_the_new_engine_is_ordered_against_its_stop() {
     assert_eq!(listed(&s, "closed"), ["c3"]);
     assert!(!s.settle_request(&asked("c3"), false, "o2").unwrap());
 }
+
+/// #1778: an entry of the new engine names its conversation; the others
+/// find it by key or name (case-insensitive, with or without `#`), only
+/// while the new engine owns it, and only when one matches.
+#[test]
+fn a_conversation_of_the_new_engine_is_found_by_its_name() {
+    let mut s = FlagStore::memory().unwrap();
+    let beta = ConversationKey::topic(100, 8);
+    s.register_conversation(&beta, "Beta", 1).unwrap();
+    assert_eq!(
+        s.conversation_named("Beta").unwrap(),
+        None,
+        "still the old engine's"
+    );
+    s.assign(&beta, Engine::New, 2).unwrap();
+    for selector in ["Beta", "#beta", " BETA ", "100:8"] {
+        assert_eq!(
+            s.conversation_named(selector).unwrap(),
+            Some((beta.clone(), "Beta".into())),
+            "{selector}"
+        );
+    }
+    assert_eq!(s.conversation_named("Gamma").unwrap(), None);
+    assert_eq!(s.conversation_named("#").unwrap(), None);
+    // Two of the same name: the old engine resolves it.
+    let other = ConversationKey::topic(100, 9);
+    s.register_conversation(&other, "beta", 3).unwrap();
+    s.assign(&other, Engine::New, 4).unwrap();
+    assert_eq!(s.conversation_named("Beta").unwrap(), None);
+    // A rename at the next start replaces the name.
+    s.register_conversation(&other, "Gamma", 5).unwrap();
+    assert_eq!(
+        s.conversation_named("beta").unwrap().map(|(k, _)| k),
+        Some(beta)
+    );
+}
+
+/// #1778: a direct request is never pending for the old engine; it is
+/// taken by its obligation with its content bound, once; another request
+/// under its key is left alone; a Stop first leaves its obligation
+/// withdrawn.
+#[test]
+fn a_direct_request_is_taken_by_its_obligation_at_once() {
+    let mut s = FlagStore::memory().unwrap();
+    let asked = |c: &str| Request {
+        requester: alpha(),
+        consultation: c.into(),
+        body: json!({"selector": "Beta", "text": "?", "parent": null, "private": true}),
+        reason: None,
+    };
+    let direct = |c: &str| Obligation {
+        id: format!("direct:{c}"),
+        instruction: format!("direct-{c}"),
+        author: json!({"kind": "session_request", "consultation": c, "direct": true}),
+        epoch: String::new(),
+        ..obligation()
+    };
+    let content = json!({"text": "?", "parent": null, "report_to_topic": false});
+    let held = s
+        .request_direct(&asked("c1"), &direct("c1"), &content, 1)
+        .unwrap();
+    assert_eq!(held[0].body, asked("c1").body);
+    assert!(
+        s.requests(Some("pending"), None).unwrap().is_empty(),
+        "never pending"
+    );
+    assert_eq!(s.requests(Some("taken"), None).unwrap().len(), 1);
+    assert_eq!(s.obligation("direct:c1").unwrap().unwrap().state, "open");
+    assert_eq!(s.bound_request("direct:c1").unwrap(), Some(content.clone()));
+    // Again: the same records.
+    s.request_direct(&asked("c1"), &direct("c1"), &content, 2)
+        .unwrap();
+    assert_eq!(s.obligations_in("open").unwrap().len(), 1);
+    // Another request under the key: nothing written for it.
+    let mut other = asked("c1");
+    other.body["text"] = json!("!");
+    let held = s
+        .request_direct(&other, &direct("c1-other"), &content, 3)
+        .unwrap();
+    assert_ne!(held[0].body, other.body);
+    assert!(s.obligation("direct:c1-other").unwrap().is_none());
+    // A Stop withdraws it; one asked after a withdrawn request is withdrawn.
+    s.withdraw(&alpha(), None, 4).unwrap();
+    assert_eq!(
+        s.obligation("direct:c1").unwrap().unwrap().state,
+        "withdrawn"
+    );
+    s.request(&asked("c2"), 5).unwrap();
+    s.withdraw(&alpha(), None, 6).unwrap();
+    s.request_direct(&asked("c2"), &direct("c2"), &content, 7)
+        .unwrap();
+    assert!(
+        s.obligation("direct:c2").unwrap().is_none(),
+        "its key holds the withdrawn request"
+    );
+}
+
+/// #1783 review: an explicit `CHAT:THREAD` key resolves only as a key,
+/// never to another conversation whose title is that key.
+#[test]
+fn an_explicit_key_never_resolves_to_a_title() {
+    let mut s = FlagStore::memory().unwrap();
+    let old = ConversationKey::topic(100, 8);
+    let new = ConversationKey::topic(100, 9);
+    s.register_conversation(&new, "100:8", 1).unwrap();
+    s.assign(&new, Engine::New, 2).unwrap();
+    assert_eq!(
+        s.conversation_named("100:8").unwrap(),
+        None,
+        "100:8 is the old engine's own conversation"
+    );
+    s.register_conversation(&old, "Old", 3).unwrap();
+    s.assign(&old, Engine::New, 4).unwrap();
+    assert_eq!(
+        s.conversation_named("100:8").unwrap().map(|(k, _)| k),
+        Some(old),
+        "the key, not the title, and not ambiguous"
+    );
+    assert_eq!(
+        s.conversation_named("100:9").unwrap().map(|(k, _)| k),
+        Some(new)
+    );
+}
+
+/// #1783 review, round 4: equivalent numeric keys name the same
+/// conversation. The catalog compares the canonical form the key parser
+/// reads (`canonical_key`), never the selector's text.
+#[test]
+fn equivalent_numeric_keys_name_the_same_conversation() {
+    let mut s = FlagStore::memory().unwrap();
+    let beta = ConversationKey::topic(100, 7);
+    let gamma = ConversationKey::topic(-200, 7);
+    for (n, key) in [&beta, &gamma].into_iter().enumerate() {
+        let n = u64::try_from(n).unwrap();
+        s.register_conversation(key, "Beta", 1 + 2 * n).unwrap();
+        s.assign(key, Engine::New, 2 + 2 * n).unwrap();
+    }
+    for selector in ["100:7", "100:007", "+100:7", "#100:07", " 0100:+7 "] {
+        assert_eq!(
+            s.conversation_named(selector).unwrap().map(|(k, _)| k),
+            Some(beta.clone()),
+            "{selector}"
+        );
+        assert_eq!(
+            daimon_engine_flag::canonical_key(selector).as_deref(),
+            Some("100:7")
+        );
+    }
+    for selector in ["-200:7", "-0200:007"] {
+        assert_eq!(
+            s.conversation_named(selector).unwrap().map(|(k, _)| k),
+            Some(gamma.clone()),
+            "{selector}"
+        );
+    }
+    assert_eq!(daimon_engine_flag::canonical_key("Beta"), None);
+}
+
+/// #1783 review: the request, its obligation and its content are written
+/// in one transaction: when the obligation cannot be recorded, nothing is,
+/// and no request is left taken with no executor.
+#[test]
+fn a_direct_request_is_written_whole_or_not_at_all() {
+    let mut s = FlagStore::memory().unwrap();
+    let asked = Request {
+        requester: alpha(),
+        consultation: "c1".into(),
+        body: json!({"selector": "Beta", "text": "?", "parent": null, "private": true}),
+        reason: None,
+    };
+    let direct = Obligation {
+        id: "direct:c1".into(),
+        instruction: "direct-c1".into(),
+        author: json!({"kind": "session_request", "consultation": "c1", "direct": true}),
+        epoch: String::new(),
+        ..obligation()
+    };
+    let content = json!({"text": "?", "parent": null, "report_to_topic": false});
+    // Its id already names another executor: the obligation is refused.
+    let mut other = direct.clone();
+    other.executor = ConversationKey::topic(100, 99);
+    other.author = json!({"kind": "session_request", "consultation": "zz"});
+    s.register_obligation(&other, 1).unwrap();
+    assert!(s.request_direct(&asked, &direct, &content, 2).is_err());
+    assert_eq!(
+        s.requests(None, Some((&alpha(), "c1"))).unwrap(),
+        Vec::<Request>::new(),
+        "no request left taken without its obligation"
+    );
+    // Its content conflicts: nothing either.
+    let mut s = FlagStore::memory().unwrap();
+    s.register_obligation(&direct, 1).unwrap();
+    s.bind_request(&direct.id, &json!({"text": "other"}))
+        .unwrap();
+    assert!(s.request_direct(&asked, &direct, &content, 2).is_err());
+    assert_eq!(
+        s.requests(None, Some((&alpha(), "c1"))).unwrap(),
+        Vec::<Request>::new()
+    );
+}

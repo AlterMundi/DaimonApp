@@ -391,12 +391,34 @@
             "event": {
               "const": "steered",
               "type": "string"
+            },
+            "unread": {
+              "description": "The harness took it, and its model has not read it yet (1.12,\noptional, #1795): until [`AdapterEvent::SteerRead`] says it did,\nno words or notice of the turn answer its original. Absent: read\nwhen it is incorporated.",
+              "type": "boolean"
             }
           },
           "required": [
             "event",
             "attempt",
             "ack"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The model read this steer (1.12, optional, #1795), before or after\nits answer: from now the words and notices of its turn answer its\noriginal, and nothing the turn said before.",
+          "properties": {
+            "attempt": {
+              "$ref": "#/$defs/AttemptId",
+              "description": "Attempt."
+            },
+            "event": {
+              "const": "steer_read",
+              "type": "string"
+            }
+          },
+          "required": [
+            "event",
+            "attempt"
           ],
           "type": "object"
         },
@@ -690,6 +712,11 @@
           ],
           "description": "How a turn is stopped. Required: an adapter without it is refused."
         },
+        "interrupt_at_rest": {
+          "default": false,
+          "description": "The adapter can stop a turn at rest (1.11): once nothing that the turn\nstarted still runs, so that no command, tool or work in the background\nis cut ([`Request::InterruptAtRest`]). Without `steer`, the core\nemulates a steer with it: a person's message that comes while a turn\nruns ends that turn at rest, and runs at once in the next one, led by\n[`DURING_TURN`].",
+          "type": "boolean"
+        },
         "native_goal": {
           "anyOf": [
             {
@@ -937,6 +964,24 @@
             "visibility"
           ],
           "type": "object"
+        },
+        {
+          "description": "Create a topic on this conversation's surface, owned by this core from\nits first moment (#1778). No human original is needed; the result\ncomes back to the conversation as an input.",
+          "properties": {
+            "name": {
+              "description": "The topic's name.",
+              "type": "string"
+            },
+            "op": {
+              "const": "create_topic",
+              "type": "string"
+            }
+          },
+          "required": [
+            "op",
+            "name"
+          ],
+          "type": "object"
         }
       ]
     },
@@ -982,6 +1027,11 @@
           "const": "consultation_chain_too_long",
           "description": "The question this turn serves already comes from a chain of as many\nconsultations as are allowed, each opened to serve the one before:\nanswer it without forwarding it (1.7, #1679).",
           "type": "string"
+        },
+        {
+          "const": "invalid_arguments",
+          "description": "The call's arguments are not acceptable (for example a topic name\nthat is empty, too long or has control characters).",
+          "type": "string"
         }
       ]
     },
@@ -1016,6 +1066,17 @@
             "reply": {
               "const": "ok",
               "type": "string"
+            },
+            "topic": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/TopicCreationId"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "A topic creation the call requested (#1778)."
             }
           },
           "required": [
@@ -1663,6 +1724,24 @@
           "type": "object"
         },
         {
+          "description": "Contract 1.11, where `interrupt_at_rest` is declared: stop that turn\nonce the harness took its prompt (accepted) and nothing it started\nstill runs (no tool, command, subagent or work in the background that\na stop would cut, including what the harness was allowed to run and\nhas not reported yet, and daemons of its own turns), and not before. Where that\nmoment does not come, the turn ends by itself. A later\n[`Request::Interrupt`] stops it at once.",
+          "properties": {
+            "op": {
+              "const": "interrupt_at_rest",
+              "type": "string"
+            },
+            "turn": {
+              "$ref": "#/$defs/TurnId",
+              "description": "Turn."
+            }
+          },
+          "required": [
+            "op",
+            "turn"
+          ],
+          "type": "object"
+        },
+        {
           "description": "Mirror the core goal.",
           "properties": {
             "goal": {
@@ -1878,6 +1957,10 @@
       "format": "uint64",
       "minimum": 0,
       "type": "integer"
+    },
+    "TopicCreationId": {
+      "description": "A topic a conversation asked the core to create on its surface (#1778).",
+      "type": "string"
     },
     "TurnFile": {
       "description": "A file a turn made (contract 1.9, #1555). The digest binds the content:\nthe core sends exactly these bytes or none.",
