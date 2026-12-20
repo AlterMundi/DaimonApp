@@ -1108,6 +1108,23 @@ pub(super) fn resume_on(
                 }
             }
             if unsubmitted_on(conn, r)? {
+                // An exhausted original proved never submitted, with no
+                // owner-selected retry, can never be admitted again. Kept
+                // pending it wedges its lane: a still-current Messaging
+                // original is never retired by a check, so no later mail is
+                // offered (production 2026-12-20, Integradora). Explicit owner
+                // resume retires it instead. Its originals were never accepted,
+                // so the attempted-source cursor never advanced and the next
+                // check offers them once, in a fresh batch. Admitted, uncertain
+                // or physical executions never reach this branch.
+                if r.phase == "retained_unsent"
+                    && r.automatic_retry_exhausted()
+                    && !owner_window_retry_on(conn, r)?
+                {
+                    r.phase = "retired_unsent".into();
+                    r.retry_after = None;
+                    continue;
+                }
                 if r.phase == "retained_unsent"
                     && r.retry_after.is_none()
                     && !r.automatic_retry_exhausted()
@@ -4125,6 +4142,86 @@ mod inbox_tests {
         let p = load(&conn, 100, session).unwrap().unwrap();
         assert_eq!(p.native_returns[0].attempts, 4);
         assert!(!owner_window_retry_on(&conn, &p.native_returns[0]).unwrap());
+    }
+
+    #[test]
+    fn owner_resume_retires_an_exhausted_unsent_batch_and_reoffers_its_original_once() {
+        // Production 2026-12-20: three not_submitted attempts exhausted one
+        // Messaging batch; its original stayed current, so the lane held it
+        // pending and offered no later mail for nineteen hours.
+        for proof in ["not_submitted", "unknown"] {
+            let (_f, s, e, source) = setup();
+            let check = s.heartbeat_begin_check(100, e).unwrap().unwrap();
+            let selected = selection(&s, e, &source);
+            let original = s
+                .heartbeat_finish_check(
+                    &check,
+                    Some(Ok((selected.clone(), page(&selected, vec![item(1)])))),
+                )
+                .unwrap()
+                .unwrap();
+            let status = s.heartbeat_control(100, e, H::Pause).unwrap();
+            let generation = status["generation"].as_u64().unwrap();
+            {
+                let conn = s.conn.lock().unwrap();
+                let (session, _) =
+                    super::super::super::presentation::entry_on(&conn, 100, e).unwrap();
+                let mut p = load(&conn, 100, session).unwrap().unwrap();
+                p.native_returns[0].phase = "retained_unsent".into();
+                p.native_returns[0].attempts = 3;
+                p.native_returns[0].retry_after = None;
+                p.native_returns[0].local = Some(700);
+                super::super::executions::save(
+                    &conn,
+                    700,
+                    &json!({"phase":"terminal","physical":null,"source":original.id,
+                        "native":p.native,"terminal_status":proof}),
+                )
+                .unwrap();
+                save(&conn, &p).unwrap();
+            }
+            s.heartbeat_control(100, e, H::Resume { generation })
+                .unwrap();
+            {
+                let conn = s.conn.lock().unwrap();
+                let (session, _) =
+                    super::super::super::presentation::entry_on(&conn, 100, e).unwrap();
+                let p = load(&conn, 100, session).unwrap().unwrap();
+                let returned = &p.native_returns[0];
+                assert_eq!(returned.id, original.id);
+                assert_eq!(returned.attempts, 3);
+                // Without proof that nothing was submitted the batch stays held.
+                assert_eq!(
+                    returned.phase,
+                    if proof == "not_submitted" {
+                        "retired_unsent"
+                    } else {
+                        "retained_unsent"
+                    }
+                );
+                assert!(p.seen.is_empty());
+            }
+            // The exhausted batch itself is never readmitted.
+            assert!(
+                s.heartbeat_returns_recover_unsent(100, e)
+                    .unwrap()
+                    .is_empty()
+            );
+            due(&s, e);
+            let c = s.heartbeat_begin_check(100, e).unwrap().unwrap();
+            let selected = selection(&s, e, &source);
+            let reoffered = s
+                .heartbeat_finish_check(&c, Some(Ok((selected.clone(), page(&selected, vec![])))))
+                .unwrap();
+            if proof == "not_submitted" {
+                let reoffered = reoffered.expect("the original is offered again");
+                assert_ne!(reoffered.id, original.id);
+                assert_eq!(reoffered.attempts, 1);
+                assert!(reoffered.output.contains("matrix_original_available"));
+            } else {
+                assert!(reoffered.is_none());
+            }
+        }
     }
 
     #[test]
