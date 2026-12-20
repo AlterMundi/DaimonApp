@@ -318,6 +318,20 @@ impl Link {
     }
 }
 
+/// A goal the core continues by itself (not stored: see `recover`). After
+/// the core opened, or after a worker that served went away on its own, no
+/// stop hook is left to ask for the goal's next continuation: the core asks
+/// itself once, when the conversation is idle (`Core::resume_goal_turn`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Resume {
+    /// Not before then: a refused resume is tried again later.
+    pub due: Timestamp,
+    /// Resumes refused before work in a row.
+    pub refused: u32,
+    /// The resume turn started for it, while it runs.
+    pub turn: Option<TurnId>,
+}
+
 /// A session that does not open (#1665).
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Failures {
@@ -354,6 +368,9 @@ pub struct Core {
     /// The handover a writer yield was asked for, by conversation (not
     /// stored: after a restart the yield is asked again).
     pub(crate) yield_requested: BTreeMap<ConversationId, String>,
+    /// Goals the core continues by itself once their conversation is idle
+    /// (not stored: `recover` derives them again).
+    pub(crate) resume: BTreeMap<ConversationId, Resume>,
     effects: Vec<Effect>,
     events: Vec<CoreEvent>,
     dirty: BTreeSet<(&'static str, String)>,
@@ -513,6 +530,7 @@ impl Core {
             left: BTreeSet::new(),
             handover_evidence: BTreeMap::new(),
             yield_requested: BTreeMap::new(),
+            resume: BTreeMap::new(),
             effects: Vec::new(),
             events: Vec::new(),
             dirty: BTreeSet::new(),
@@ -601,6 +619,7 @@ impl Core {
         let left = self.left.clone();
         let evidence = self.handover_evidence.clone();
         let requested = self.yield_requested.clone();
+        let resume = self.resume.clone();
         self.depth = 1;
         let outcome = f(self).and_then(|value| {
             self.pump();
@@ -630,6 +649,7 @@ impl Core {
             self.left = left;
             self.handover_evidence = evidence;
             self.yield_requested = requested;
+            self.resume = resume;
             self.state = State::load(&self.store)?;
         }
         outcome

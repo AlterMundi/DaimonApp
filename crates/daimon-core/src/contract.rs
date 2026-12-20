@@ -167,6 +167,13 @@ pub struct GoalView {
     pub status: Option<GoalStatus>,
 }
 
+/// The prompt of a goal continuation: what the harness reads when the core
+/// allows its stop hook to go on, and when the core resumes the goal itself
+/// (after a restart) in a turn of its own.
+pub fn continuation_prompt(objective: &str) -> String {
+    format!("Continue working on the goal: {objective}")
+}
+
 /// Why a continuation was refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
