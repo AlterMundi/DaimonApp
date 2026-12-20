@@ -506,6 +506,184 @@ fn harness_change_keeps_continuity() {
     assert_eq!(open.goals[0].updated_by, human());
 }
 
+/// The seed a session was opened with (its `open` request).
+fn opened_seed(s: &Sim, sid: &daimon_core::ids::SessionId) -> Option<String> {
+    s.seeds.iter().find(|(at, _)| at == sid)?.1.clone()
+}
+
+/// C3, C5: a session renewal on the same harness (a native thread the
+/// provider no longer takes) opens a new session at a new revision, seeded
+/// as a harness change is, archives the old one, keeps the goal and the
+/// queue, is journaled with its author and reason, and tells the human.
+#[test]
+fn session_renewal_keeps_continuity_on_the_same_harness() {
+    let mut s = Sim::new();
+    let old = s.conversation("c1", "alpha");
+    s.say("c1", "before the renewal");
+    s.serve(&old, "first answer");
+    let t = s.t();
+    s.core
+        .set_goal(t, &c("c1"), "the objective".into(), human())
+        .unwrap();
+    let operator = daimon_core::model::Author::Module {
+        name: "operator".into(),
+    };
+    let t = s.t();
+    let new = s
+        .core
+        .renew_session(t, &c("c1"), operator.clone(), "refused thread".into(), None)
+        .unwrap();
+    s.drain();
+    assert_ne!(new, old);
+    assert!(s.ended.contains(&old), "the old worker was not ended");
+    assert_eq!(
+        s.started.last().unwrap(),
+        &(new.clone(), HarnessName::new("alpha")),
+        "not the same harness"
+    );
+    s.boot(&new);
+    let seed = opened_seed(&s, &new).unwrap();
+    assert_eq!(
+        seed,
+        format!(
+            "Continuity seed: this conversation continues from native session native-{old} (archived read-only)."
+        )
+    );
+    let o = s.obs();
+    let conv = &o.conversations[0];
+    assert_eq!(
+        (
+            conv.revision,
+            conv.session.as_ref(),
+            conv.harness.as_deref()
+        ),
+        (2, Some(&new), Some("alpha"))
+    );
+    assert_eq!(o.goals[0].objective, "the objective");
+    assert_eq!(o.goals[0].session, new);
+    assert!(
+        o.deliveries
+            .iter()
+            .any(|d| d.text.starts_with("Session renewed") && d.text.ends_with("refused thread")),
+        "the human was not told"
+    );
+    let renewed: Vec<_> = s
+        .core
+        .store()
+        .events_after(0, 10_000)
+        .unwrap()
+        .into_iter()
+        .filter_map(|(_, e)| match e.kind {
+            daimon_core::events::EventKind::SessionRenewed {
+                previous,
+                session,
+                by,
+                reason,
+                ..
+            } => Some((previous, session, by, reason)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        renewed,
+        [(
+            old.clone(),
+            new.clone(),
+            operator,
+            "refused thread".to_string()
+        )]
+    );
+    // The conversation goes on in the new session, never in the old one.
+    let id = s.say("c1", "after the renewal");
+    assert!(s.take_prepare(&old).is_none());
+    s.serve(&new, "answered");
+    assert_eq!(s.outcome_of(&id), "settled");
+    // A given seed replaces the continuity seed.
+    let t = s.t();
+    let third = s
+        .core
+        .renew_session(
+            t,
+            &c("c1"),
+            human(),
+            "again".into(),
+            Some("Own seed.".into()),
+        )
+        .unwrap();
+    s.drain();
+    s.boot(&third);
+    assert_eq!(opened_seed(&s, &third).as_deref(), Some("Own seed."));
+}
+
+/// A session renewal needs the conversation at rest and a reason: refused
+/// while a turn runs or a stop is still settling, and without a session.
+#[test]
+fn session_renewal_is_refused_unless_at_rest() {
+    let mut s = Sim::new();
+    let sid = s.conversation("c1", "alpha");
+    let renew = |s: &mut Sim, reason: &str| {
+        let t = s.t();
+        s.core
+            .renew_session(t, &c("c1"), human(), reason.into(), None)
+    };
+    assert!(matches!(
+        renew(&mut s, "  "),
+        Err(daimon_core::CoreError::Rejected(_))
+    ));
+    s.say("c1", "work");
+    let (turn, _) = s.start(&sid);
+    assert!(matches!(
+        renew(&mut s, "busy"),
+        Err(daimon_core::CoreError::Busy(_))
+    ));
+    let t = s.t();
+    s.core.stop(t, &c("c1"), &human()).unwrap();
+    s.drain();
+    assert!(matches!(
+        renew(&mut s, "stopping"),
+        Err(daimon_core::CoreError::StillStopping(..) | daimon_core::CoreError::Busy(_))
+    ));
+    s.outcome(
+        &sid,
+        &turn,
+        TurnResult::interrupted(daimon_core::model::InterruptCause::Requested),
+    );
+    let o = s.obs();
+    assert_eq!(
+        (
+            o.conversations[0].revision,
+            o.conversations[0].session.as_ref()
+        ),
+        (1, Some(&sid))
+    );
+    // Once at rest (the stop confirmed), it renews.
+    let new = renew(&mut s, "now at rest").unwrap();
+    assert_ne!(new, sid);
+    let t = s.t();
+    s.core
+        .create_conversation(
+            t,
+            daimon_core::engine::NewConversation {
+                id: c("bare"),
+                owner: "test".into(),
+                participants: Vec::new(),
+                workspace: "/w/bare".into(),
+                embodiment: daimon_core::model::Embodiment {
+                    being: "b".into(),
+                    embodiment: "e".into(),
+                },
+                arbiter: false,
+            },
+        )
+        .unwrap();
+    let t = s.t();
+    assert!(matches!(
+        s.core
+            .renew_session(t, &c("bare"), human(), "none".into(), None),
+        Err(daimon_core::CoreError::NoHarness(_))
+    ));
+}
+
 /// C8: the human stops a conversation; the turn is interrupted, the human
 /// is told, nothing starts until resume; an adapter without native
 /// interrupt is stopped by ending its worker.
