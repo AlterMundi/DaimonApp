@@ -193,6 +193,37 @@ fn topic_native_predecessor_on(conn: &Connection, local: i64) -> Result<Option<S
         .optional()?)
 }
 
+/// The marker a console loop-guard stop leaves on its Claude turn: the
+/// native session it stopped. The worker closed the turn from the guard's
+/// own record as an interrupt Gateway did not send (with its receipt, the
+/// cancelled list and the same session), so the session is at a confirmed
+/// interrupt boundary even when the turn has no root instruction, as a
+/// heartbeat or another general delivery has none.
+pub(crate) const CLAUDE_LOOP_GUARD_STOP: &str = "claude_loop_guard_stop:";
+
+fn retain_claude_loop_guard_stop_on(
+    tx: &Connection,
+    local: i64,
+    outcome: &serde_json::Value,
+) -> Result<()> {
+    if outcome["phase"] != "interrupted"
+        || outcome["reason"] != "console_loop_guard_stopped"
+        || !outcome["cancelled"].is_array()
+    {
+        return Ok(());
+    }
+    let Some(native) = outcome["sessionId"].as_str() else {
+        return Ok(());
+    };
+    tx.execute(
+        "INSERT OR IGNORE INTO bot_state(key,value)
+         SELECT ?1||id,json_quote(native_thread_id) FROM turns
+          WHERE id=?2 AND execution_harness='claude' AND native_thread_id=?3",
+        params![CLAUDE_LOOP_GUARD_STOP, local, native],
+    )?;
+    Ok(())
+}
+
 impl Store {
     pub(crate) fn topic_native_predecessor(&self, local: i64) -> Result<Option<String>> {
         topic_native_predecessor_on(&self.conn.lock().expect("store mutex poisoned"), local)

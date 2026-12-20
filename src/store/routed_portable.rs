@@ -2816,6 +2816,7 @@ impl Store {
 
     /// Move only the selected Claude execution to a fresh native session.
     /// The logical generation and its pending requests remain owned by this topic.
+    /// The entry conversation renews the same way as a work topic.
     pub(crate) fn renew_claude_native(
         &self,
         key: SessionKey,
@@ -2838,7 +2839,9 @@ impl Store {
                AND p.execution_generation=g.generation AND p.execution_harness='claude'
                AND p.native_thread_id IS NOT NULL)
              WHERE s.chat_id=?1 AND s.thread_id=?2 AND s.creator_user_id=?3 AND s.busy=0
-               AND t.native_thread_id=?4 AND t.status='completed'
+               -- A failed latest turn (for example a console loop-guard stop or an
+               -- unconfirmed outcome) is what an explicit renewal moves past.
+               AND t.native_thread_id=?4 AND t.status IN ('completed','failed')
                AND NOT EXISTS(SELECT 1 FROM turns running WHERE running.session_id=s.id AND running.status='running')
                AND NOT EXISTS(SELECT 1 FROM interaction_instructions i WHERE i.session_id=s.id
                  AND i.phase IN ('queued','submitting','steering'))",
@@ -2948,6 +2951,10 @@ impl Store {
                                     AND json_extract(root.doc,'$.'||boundary.value||'.native')=exposed.native_thread_id
                                     AND json_extract(root.doc,'$.'||boundary.value||'.turn')=exposed.id
                               )
+                              -- So does a console loop-guard stop of the same session.
+                              AND NOT EXISTS (SELECT 1 FROM bot_state guard
+                                  WHERE guard.key='claude_loop_guard_stop:'||exposed.id
+                                    AND guard.value=json_quote(exposed.native_thread_id))
                               -- A later settled writer in the same session and scope
                               -- proves continuity independently of earlier reply outcomes.
                               AND NOT EXISTS (
@@ -2995,6 +3002,11 @@ impl Store {
                         OR (i.phase IN ('rejected','uncertain')
                             AND json_extract(i.doc,'$.native_claude_quota_resume_observed.native')=ranked.native_thread_id
                             AND json_extract(i.doc,'$.native_claude_quota_resume_observed.turn')=ranked.id))
+               -- A console loop-guard stop of this exact session is a confirmed
+               -- interrupt boundary, also for a turn with no root instruction.
+               ) OR EXISTS(SELECT 1 FROM bot_state guard
+                    WHERE guard.key='claude_loop_guard_stop:'||ranked.id
+                      AND guard.value=json_quote(ranked.native_thread_id)
                ))))
                AND scope IS NOT NULL
              ORDER BY id DESC LIMIT 8",
@@ -5659,6 +5671,7 @@ impl Store {
             "Routed result writer changed");
         if reply.is_none() {
             super::turn_failure_guard::retain_failure_reason_on(&tx, local, outcome)?;
+            super::retain_claude_loop_guard_stop_on(&tx, local, outcome)?;
         }
         tx.execute(
             "UPDATE sessions SET busy=0 WHERE id=?1 AND NOT EXISTS (SELECT 1 FROM turns WHERE session_id=?1 AND status='running')",
@@ -7674,6 +7687,99 @@ mod tests {
             (same_generation, cut, pending),
             (true, old, "requested".into())
         );
+        Ok(())
+    }
+
+    /// Incident 2026-12-20: the entry's latest Claude turn failed (a console
+    /// loop-guard stop) and fenced its topic. An explicit renewal moves past a
+    /// failed predecessor as it does past a completed one; every other guard
+    /// (owner, idle topic, nothing running or queued) still holds.
+    #[test]
+    fn claude_native_renewal_moves_past_a_failed_latest_turn() -> Result<()> {
+        let file = tempfile::NamedTempFile::new()?;
+        let defaults = super::super::tests::defaults();
+        let store = Store::open(file.path(), &[100, 101], &defaults)?;
+        let key = SessionKey::new(100, Some(1));
+        let session = store.ensure_session(key, 100, &defaults)?;
+        let stuck = Uuid::new_v4();
+        let original = Uuid::new_v4();
+        let insert = |status: &str, native: Option<Uuid>| -> Result<i64> {
+            let conn = store.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO turns(session_id,from_user_id,prompt,status,started_at,
+                    execution_generation,execution_harness,native_thread_id)
+                 SELECT ?1,100,'fixture',?3,?2,generation,'claude',?4
+                 FROM conversation_entry_generations WHERE session_id=?1",
+                params![
+                    session.id,
+                    now_string(),
+                    status,
+                    native.map(|id| id.to_string())
+                ],
+            )?;
+            Ok(conn.last_insert_rowid())
+        };
+        insert("completed", Some(stuck))?;
+        let failed = insert("failed", Some(stuck))?;
+        let fenced = insert("failed", None)?;
+        assert_eq!(
+            store.topic_native_predecessor(fenced)?.as_deref(),
+            Some(stuck.to_string().as_str())
+        );
+        // A busy topic, a running turn or a queued input still refuses it.
+        let set_busy = |busy: bool| {
+            store
+                .conn
+                .lock()
+                .unwrap()
+                .execute(
+                    "UPDATE sessions SET busy=?2 WHERE id=?1",
+                    params![session.id, busy],
+                )
+                .unwrap();
+        };
+        set_busy(true);
+        assert!(!store.renew_claude_native(key, 100, stuck, original)?);
+        set_busy(false);
+        let running = insert("running", None)?;
+        assert!(!store.renew_claude_native(key, 100, stuck, original)?);
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute("UPDATE turns SET status='failed' WHERE id=?1", [running])?;
+        {
+            let conn = store.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO interaction_sources
+                    (id,human_id,channel,event_id,origin_chat,origin_thread,doc,created_at)
+                 VALUES('queued',100,'conversation','queued',100,1,'{}','2026-12-20')",
+                [],
+            )?;
+            conn.execute(
+                "INSERT INTO interaction_instructions
+                    (id,input_id,session_id,sequence,phase,doc,instance_id)
+                 VALUES('queued','queued',?1,1,'queued','{}','test')",
+                [session.id],
+            )?;
+        }
+        assert!(!store.renew_claude_native(key, 100, stuck, original)?);
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute("DELETE FROM interaction_instructions WHERE id='queued'", [])?;
+        // Only the owner, and only the latest session.
+        assert!(!store.renew_claude_native(key, 101, stuck, original)?);
+        assert!(!store.renew_claude_native(key, 100, Uuid::new_v4(), original)?);
+        assert!(store.renew_claude_native(key, 100, stuck, original)?);
+        assert!(store.topic_native_predecessor(fenced)?.is_none());
+        let cut: i64 = store.conn.lock().unwrap().query_row(
+            "SELECT predecessor_turn FROM claude_native_renewals WHERE session_id=?1",
+            [session.id],
+            |row| row.get(0),
+        )?;
+        assert_eq!(cut, failed);
         Ok(())
     }
 

@@ -1364,15 +1364,21 @@ earlier completed turn in the same scope can preserve that session for the next
 original. This does not retry the rejected root, clear a hold, or make an
 uncertain outcome safe to replay.
 
+A Claude turn the console loop guard stopped (the worker's interrupted
+outcome with reason `console_loop_guard_stopped`, its cancelled list and the
+same session) is a confirmed interrupt boundary, also for a turn with no root
+instruction such as a heartbeat delivery: the next turn resumes that session.
+
 The original with the resume failure is never sent to the replacement
 automatically. The Gateway logs the failed continuation reason and local turn.
 Codex also supports an
 explicit project-successor reservation for a missing rollout. A quota cut or an
 unconfirmed outcome does not authorize a new session.
 
-For an idle owned Claude work topic, the local owner may explicitly replace
-its native session without rotating the logical conversation generation or
-withdrawing pending session requests. First retain a held handoff to the
+For an idle owned Claude work topic, or the entry conversation while Claude
+serves it, the local owner may explicitly replace its native session without
+rotating the logical conversation generation or withdrawing pending session
+requests. The latest native turn may have completed or failed. First retain a held handoff to the
 topic under the exact accepted human authorization. Use
 `--control CONFIG topics renew-claude '{"topic":THREAD,"predecessor":"UUID","original":"UUID","handoff":"UUID"}'`
 with that handoff and the current Claude session. The command retains the
