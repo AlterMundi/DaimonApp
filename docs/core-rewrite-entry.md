@@ -872,6 +872,16 @@ names it there, with the owner's own commands:
 take turns on their store with a lock of their own (`holders/`), which this
 adapter does not take: give the entry a store that the old engine does not use.
 
+## Antigravity through its SDK runtime (#1789)
+
+`daimon-agy-sdk-adapter` drives `localharness` (the runtime of PyPI
+`google-antigravity`, pinned at 0.1.24) instead of `agy acp`. It uses the
+signed-in Google subscription through an in-process bridge to Code Assist, with
+agy's token refreshed in memory before it expires. It never uses an API key,
+Vertex or ADC. For the configuration, the pinned binary, health
+(`--check-bridge`, `agy-sdk-health.json`), the built-in skills, risks and the
+fallback to the ACP route, see `adapters/antigravity-sdk/README.md`.
+
 ## Processes that can outlive their starter (#1635)
 
 The unit runs with `KillMode=process`, so a restart ends the entry only.

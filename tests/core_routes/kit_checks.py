@@ -253,6 +253,11 @@ K83 Wherever the worker dies around an outcome, the next one knows of each file:
     sent with the outcome, or told once for a turn that was stopped.
 K84 Through the production entry: such a file arrives in the topic after its
     answer, once, also across a restart; a stopped turn's does not, and is told.
+K94 A long text of another conversation (a session_request, a consultation)
+    reaches a harness that opens files as its first line and the path of a
+    private file that holds it whole; a short one, and a person's however
+    long, stay inline. A harness that opens no file (Antigravity over ACP)
+    gets the whole text, and no file is made (#1802, #1810 review r7).
 
 usage: kit_checks.py TARGET_DIR
 """
@@ -3347,6 +3352,41 @@ def k82(route):
         assert [(f['name'], f['path']) for f in got['files']] == [('x.txt', f'{a.ws}/x.txt')], got
 
 
+def history(a):
+    return [h['text'] for h in a.record()['history']]
+
+
+LONG = 'Please review the release plan for every topic.\n' + 'Details of the plan. ' * 200
+
+
+def k94(route):
+    with Agy((), route) as a:
+        a.open()
+        a.run('t1', LONG, author='session_request r7 from Ratios (topic-ratios)')
+        given = next(t for t in history(a) if 'Please review the release plan' in t)
+        assert 'Details of the plan. ' * 50 not in given, f'the long request went inline: {len(given)} bytes'
+        path = re.search(r'Gateway kept the whole text of this request \((\d+) bytes\) in (\S+)\. ', given)
+        assert path, given
+        kept = pathlib.Path(path.group(2))
+        assert kept.read_text() == LONG and int(path.group(1)) == len(LONG.encode()), 'the file is not the request'
+        assert stat.S_IMODE(kept.stat().st_mode) == 0o600, oct(kept.stat().st_mode)
+        a.run('t2', 'Short question from a peer', author='conversation:peer')
+        assert any('conversation:peer: Short question from a peer' in t for t in history(a))
+        person = 'My own words. ' * 200
+        a.run('t3', person)
+        assert any(person.strip() in t for t in history(a)), "a person's long message did not go whole"
+
+
+def k94_inline():
+    with Agy() as a:
+        a.open()
+        a.run('t1', LONG, author='session_request r7 from Ratios (topic-ratios)')
+        given = ' '.join(history(a))
+        assert 'Details of the plan. ' * 200 in ' '.join(given.split('\n    ')), 'a harness that opens no file lost the text'
+        assert 'Gateway kept the whole text' not in given, given[:400]
+        assert not (a.state / 'requests').exists(), 'a file was made for a harness that cannot read it'
+
+
 def k83():
     seen = set()
     for how in ('sends=a.txt', 'sends=a.txt,slow=1600,deaf', 'hold,sends=a.txt,early'):
@@ -4008,6 +4048,9 @@ def main():
                        for r in ROUTES if r != 'acp-goose'),
                      *((f'K82 {r}: a continuation sends the file it names', lambda r=r: k82(r))
                        for r in ('codex', 'claude-sdk')),
+                     *((f'K94 {r}: a long request of another conversation goes by reference', lambda r=r: k94(r))
+                       for r in ('codex', 'claude-sdk')),
+                     ('K94 a harness that opens no file gets a long request whole', k94_inline),
                      ('K83 a crash around an outcome leaves no file untold', k83),
                      ('K84 a file an answer names arrives in the topic, a stopped one is told', k84),
                      *((f"K95 {r} {' '.join(x) or 'by default'}: native capabilities on, native memory and billing off",

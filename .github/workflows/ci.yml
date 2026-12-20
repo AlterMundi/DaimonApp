@@ -989,9 +989,9 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-${{ runner.arch }}-core-rust195-v1-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml') }}-
       - name: Formatting (§7.4)
-        run: cargo fmt -p daimon-core -p daimon-continuity-bridge -p daimon-engine-flag -p daimon-entry -p daimon-test-entry -p daimon-adapter-reference -p daimon-conformance -p daimon-adapter-kit -p daimon-adapter-claude -p daimon-adapter-codex -p daimon-adapter-acp -p daimon-attention --check
+        run: cargo fmt -p daimon-core -p daimon-continuity-bridge -p daimon-engine-flag -p daimon-entry -p daimon-test-entry -p daimon-adapter-reference -p daimon-conformance -p daimon-adapter-kit -p daimon-adapter-claude -p daimon-adapter-codex -p daimon-adapter-acp -p daimon-adapter-agy-sdk -p daimon-attention --check
       - name: Lints, clippy pedantic (§7.4)
-        run: cargo clippy --locked -p daimon-core -p daimon-continuity-bridge -p daimon-engine-flag -p daimon-entry -p daimon-test-entry -p daimon-adapter-reference -p daimon-conformance -p daimon-adapter-kit -p daimon-adapter-claude -p daimon-adapter-codex -p daimon-adapter-acp -p daimon-attention --all-targets -- -D warnings
+        run: cargo clippy --locked -p daimon-core -p daimon-continuity-bridge -p daimon-engine-flag -p daimon-entry -p daimon-test-entry -p daimon-adapter-reference -p daimon-conformance -p daimon-adapter-kit -p daimon-adapter-claude -p daimon-adapter-codex -p daimon-adapter-acp -p daimon-adapter-agy-sdk -p daimon-attention --all-targets -- -D warnings
       - name: Boundaries, harness names, unwrap, host specifics (§7.1-§7.3, §7.9)
         run: python3 -B scripts/core_boundaries.py
       - name: The v1 acceptance list is well formed and names cases written in their suites; the live probes (#1638)
@@ -1000,7 +1000,7 @@ jobs:
           python3 -B scripts/v1_acceptance_test.py
           python3 -B scripts/live_probes_test.py
       - name: Build the adapters, the test entry, the suite, the engine flag and the bridge
-        run: cargo build --locked -p daimon-adapter-reference -p daimon-entry -p daimon-test-entry -p daimon-conformance -p daimon-adapter-claude -p daimon-adapter-codex -p daimon-adapter-acp -p daimon-engine-flag -p daimon-continuity-bridge
+        run: cargo build --locked -p daimon-adapter-reference -p daimon-entry -p daimon-test-entry -p daimon-conformance -p daimon-adapter-claude -p daimon-adapter-codex -p daimon-adapter-acp -p daimon-adapter-agy-sdk -p daimon-engine-flag -p daimon-continuity-bridge
       - name: Core invariants, one regression per class F1-F16, property tests (§7.5)
         run: |
           set -o pipefail
@@ -1020,7 +1020,7 @@ jobs:
       - name: Unit tests of the entry, the adapters and the kit (scenarios of the v1 acceptance list, #1638)
         run: |
           set -o pipefail
-          cargo test --locked -p daimon-entry -p daimon-test-entry -p daimon-adapter-reference -p daimon-adapter-kit -p daimon-adapter-claude -p daimon-adapter-codex -p daimon-adapter-acp -p daimon-attention 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-core.txt" cargo
+          cargo test --locked -p daimon-entry -p daimon-test-entry -p daimon-adapter-reference -p daimon-adapter-kit -p daimon-adapter-claude -p daimon-adapter-codex -p daimon-adapter-acp -p daimon-adapter-agy-sdk -p daimon-attention 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-core.txt" cargo
       - name: The shared skills MCP server for harnesses without plugins
         run: python3 -B tests/shared_skills_mcp_io.py
       - name: DMK of a new-core topic reads as the body of its own harness
@@ -1041,6 +1041,8 @@ jobs:
         run: |
           set -o pipefail
           python3 -B tests/core_routes/conformance.py target/debug --jobs 1 --json conformance-routes.json 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-core.txt" conformance
+      - name: Conformance suite on the Antigravity SDK adapter, against the fake localharness (#1789)
+        run: python3 -B tests/core_routes/conformance.py target/debug agy-sdk --jobs 1
       - name: Claude's stream-JSON profiles, Stop, evidence, turn ends, permissions and process ownership (#1674)
         run: |
           set -o pipefail
