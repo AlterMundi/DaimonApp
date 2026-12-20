@@ -211,6 +211,54 @@ fn nothing_is_authorized_after_a_stop() {
     assert!(!w.iter().any(|v| v["toolConfirmation"]["accepted"] == true));
 }
 
+/// Review #1796 (4): after a Stop no trajectory is authorized — the main
+/// one nor a subagent's. Before the Stop a subagent's tool is not held.
+#[test]
+fn no_trajectory_is_authorized_after_a_stop() {
+    let (mut s, sent) = wired(1);
+    s.submit("the prompt").unwrap();
+    s.step_update(&user_step(0, "the prompt"));
+    let before = s.hook(
+        &json!({ "requestId": "sub-before", "type": "LIFECYCLE_HOOK_PRE_TOOL",
+                 "preToolArgs": { "trajectoryId": "sub", "stepIndex": 1 } }),
+    );
+    assert!(before.is_empty());
+    s.interrupt();
+    let main = s.hook(
+        &json!({ "requestId": "main", "type": "LIFECYCLE_HOOK_PRE_TOOL",
+                 "preToolArgs": { "trajectoryId": "cid", "stepIndex": 2 } }),
+    );
+    let sub = s.hook(
+        &json!({ "requestId": "sub", "type": "LIFECYCLE_HOOK_PRE_TOOL",
+                 "preToolArgs": { "trajectoryId": "sub", "stepIndex": 2 } }),
+    );
+    assert!(
+        !main
+            .iter()
+            .chain(&sub)
+            .any(|n| matches!(n, Native::ToolAsk { .. }))
+    );
+    let decisions: Vec<(String, String)> = written(&mut s, &sent)
+        .iter()
+        .filter_map(|v| {
+            let r = v.get("callHookResponse")?;
+            Some((
+                r["requestId"].as_str()?.to_string(),
+                r["preToolResult"]["decision"].as_str()?.to_string(),
+            ))
+        })
+        .collect();
+    let d = |a: &str, b: &str| (a.to_string(), b.to_string());
+    assert_eq!(
+        decisions,
+        vec![
+            d("sub-before", "ALLOW"),
+            d("main", "DENY"),
+            d("sub", "DENY")
+        ]
+    );
+}
+
 /// Review #1796 (3) 3: a new localharness process of the same trajectory
 /// may number its steps from the same index; its steps are new (the
 /// prompt's echo is not swallowed). Within one process a repeated step is

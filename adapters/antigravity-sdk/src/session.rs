@@ -650,15 +650,16 @@ impl Session {
             "LIFECYCLE_HOOK_PRE_TOOL" => {
                 let a = &r["preToolArgs"];
                 let trajectory = a["trajectoryId"].as_str().unwrap_or_default();
+                if self.interrupting {
+                    // The turn is being stopped: no tool of it runs, on any
+                    // trajectory — a subagent's included.
+                    let deny = json!({ "decision": "DENY", "reason": STOPPED });
+                    self.hook_reply(&id, &json!({ "preToolResult": deny }));
+                    return Vec::new();
+                }
                 if !self.main(trajectory, "") {
                     // A subagent speaks to nobody: its tools are not held.
                     self.hook_reply(&id, &json!({ "preToolResult": { "decision": "ALLOW" } }));
-                    return Vec::new();
-                }
-                if self.interrupting {
-                    // The turn is being stopped: no tool of it runs.
-                    let deny = json!({ "decision": "DENY", "reason": STOPPED });
-                    self.hook_reply(&id, &json!({ "preToolResult": deny }));
                     return Vec::new();
                 }
                 let mut out = self.flush();
