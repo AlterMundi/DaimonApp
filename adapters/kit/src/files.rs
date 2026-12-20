@@ -358,10 +358,18 @@ mod tests {
             .unwrap_or_else(|e| panic!("{e}"));
     }
 
+    /// The file a request was written to.
+    fn file(made: Result<Option<PathBuf>, String>) -> PathBuf {
+        match made {
+            Ok(Some(path)) => path,
+            other => panic!("no request file: {other:?}"),
+        }
+    }
+
     /// A full directory of old requests: the oldest is the text of `first`.
     fn full(dir: &Path, first: &str) -> PathBuf {
         let mut one = request(first);
-        let oldest = by_reference(dir, &mut one, 10).unwrap().unwrap();
+        let oldest = file(by_reference(dir, &mut one, 10));
         aged(&oldest, 9);
         for n in 1..REQUESTS_KEPT {
             let path = by_reference(
@@ -369,7 +377,7 @@ mod tests {
                 &mut request(&format!("filler {n:04} {}", "x".repeat(40))),
                 10,
             );
-            aged(&path.unwrap().unwrap(), 3);
+            aged(&file(path), 3);
         }
         oldest
     }
@@ -392,7 +400,7 @@ mod tests {
         );
         let mut keep = HashSet::new();
         for i in [&mut one, &mut two] {
-            keep.insert(by_reference(&dir, i, 1_500).unwrap().unwrap());
+            keep.insert(file(by_reference(&dir, i, 1_500)));
         }
         prune(&dir, REQUESTS_KEPT, REQUEST_MIN_AGE, &keep);
         let path = referenced(&one.text).unwrap_or_else(|| panic!("no path in {}", one.text));
@@ -432,7 +440,7 @@ mod tests {
                 &mut request(&format!("young {n} {}", "d".repeat(40))),
                 10,
             )
-            .unwrap();
+            .unwrap_or_else(|e| panic!("{e}"));
         }
         prune(young.path(), 5, REQUEST_MIN_AGE, &HashSet::new());
         assert_eq!(
@@ -446,10 +454,10 @@ mod tests {
     fn a_short_request_and_a_persons_words_stay_inline() {
         let root = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
         let mut short = request("Short");
-        assert_eq!(by_reference(root.path(), &mut short, 1_500).unwrap(), None);
+        assert_eq!(by_reference(root.path(), &mut short, 1_500), Ok(None));
         let mut person = request(&"word ".repeat(1_000));
         person.author = "human:1".into();
-        assert_eq!(by_reference(root.path(), &mut person, 1_500).unwrap(), None);
+        assert_eq!(by_reference(root.path(), &mut person, 1_500), Ok(None));
         assert_eq!(person.text, "word ".repeat(1_000));
     }
 
