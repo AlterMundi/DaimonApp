@@ -321,6 +321,12 @@ while the agent runs. Where
 `agy` asks for permission, only the tools of the list are granted, whether
 called as `mcp_SERVER_TOOL` or through `call_mcp_tool`.
 
+`agy` 1.6.1 writes an empty `config/mcp_config.json` in its user directory at
+every start, and the adapter refuses an empty file.
+So that file holds `{"mcpServers": {}}`. If it is deleted or emptied, the
+entry stops opening sessions (OpenFailed) with "the agent would start others
+too": check it first (Ratios, 2026-12-19).
+
 agy keeps its default customizations: its builtin skills and its builtin
 `swarm` plugin, which its Orchestrator mode (plan and execute, teamwork) works
 with. As every harness, it keeps its native skills unless they compete with the
