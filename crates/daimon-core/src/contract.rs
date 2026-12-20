@@ -348,6 +348,10 @@ pub enum ControllerRefusal {
     InvalidArguments,
     /// The call needs an active goal and there is none.
     NoGoal,
+    /// The call comes from a continuation of a goal revision that is no
+    /// longer current: the goal was replaced or cleared while the turn ran.
+    /// Nothing was changed (review of #1798, round 4).
+    GoalChanged,
 }
 
 /// How the harness answered a steer.

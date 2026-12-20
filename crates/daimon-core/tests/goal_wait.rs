@@ -871,3 +871,182 @@ fn a_background_wait_is_timeboxed() {
     let (_, input) = woken(&mut s, &sid).expect("checked again at its deadline");
     assert!(input.text.contains("deadline"), "{}", input.text);
 }
+
+// ---- review of #1798, round 4 ---------------------------------------------
+
+/// A host clock the test moves.
+#[derive(Clone)]
+struct TestClock(std::sync::Arc<std::sync::atomic::AtomicU64>);
+
+impl daimon_core::ids::Clock for TestClock {
+    fn now(&self) -> Timestamp {
+        Timestamp(self.0.load(std::sync::atomic::Ordering::Relaxed))
+    }
+}
+
+impl TestClock {
+    fn advance(&self, ms: u64) {
+        self.0.fetch_add(ms, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+struct NoAdapter;
+
+impl daimon_core::host::Launcher for NoAdapter {
+    fn command(
+        &self,
+        _: &SessionId,
+        _: &daimon_core::ids::HarnessName,
+    ) -> Option<std::process::Command> {
+        None
+    }
+}
+
+/// A goal waiting for a file that is already there, in a real host whose
+/// check of it is out: the host and its clock.
+fn host_with_check_out(dir: &Path) -> (daimon_core::host::Host, TestClock) {
+    let (mut s, _) = with_goal();
+    let path = dir.join("done");
+    std::fs::write(&path, b"done").unwrap();
+    wait(
+        &mut s,
+        WaitCondition::File {
+            path: path.display().to_string(),
+        },
+        None,
+    );
+    assert!(s.watches.is_empty(), "no check out before the host's");
+    let clock = TestClock(std::sync::Arc::new(std::sync::atomic::AtomicU64::new(
+        s.now + 1_000,
+    )));
+    let mut host =
+        daimon_core::host::Host::new(s.core, Box::new(NoAdapter), Box::new(clock.clone()));
+    host.step(std::time::Duration::ZERO).unwrap();
+    assert_eq!(checks_started(&host), 1, "{:?}", host.trace);
+    (host, clock)
+}
+
+fn checks_started(host: &daimon_core::host::Host) -> usize {
+    host.trace
+        .iter()
+        .filter(|l| l.starts_with("?? c1 watch"))
+        .count()
+}
+
+/// The check's thread has reported: its end waits on the host's queue.
+fn let_the_check_end() {
+    std::thread::sleep(std::time::Duration::from_millis(300));
+}
+
+/// Steps the host through ten simulated minutes.
+fn ten_minutes(host: &mut daimon_core::host::Host, clock: &TestClock) {
+    for _ in 0..20 {
+        clock.advance(30_000);
+        host.step(std::time::Duration::from_millis(5)).unwrap();
+    }
+}
+
+/// Finding 1 (review of #1798, round 4): a check in flight, a Stop that cancels
+/// it, and the record of its end fails. The host already let the check go;
+/// the core rolled back and still counts it out. The end is held and its
+/// record retried, so the Stop is confirmed, and the check is never run
+/// again for it.
+#[test]
+fn a_failed_record_of_a_check_end_never_blocks_a_stop() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut host, clock) = host_with_check_out(dir.path());
+    let t = host.now();
+    host.core.stop(t, &c("c1"), &human()).unwrap();
+    host.apply();
+    let state = |h: &daimon_core::host::Host| h.core.observe().conversations[0].stop_state.clone();
+    assert_eq!(state(&host).as_deref(), Some("stopping"));
+    let_the_check_end();
+    host.core.inject_commit_failures(1);
+    host.step(std::time::Duration::from_millis(500)).unwrap();
+    ten_minutes(&mut host, &clock);
+    assert_eq!(state(&host).as_deref(), Some("stopped"), "{:?}", host.trace);
+    assert_eq!(checks_started(&host), 1, "the check is not repeated");
+}
+
+/// Finding 1, without a Stop: the condition held, the record of that failed.
+/// The held end is recorded on a later step and wakes the goal; the check is
+/// not run again.
+#[test]
+fn a_failed_record_of_a_held_condition_still_wakes_the_goal() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut host, clock) = host_with_check_out(dir.path());
+    let_the_check_end();
+    host.core.inject_commit_failures(1);
+    host.step(std::time::Duration::from_millis(500)).unwrap();
+    ten_minutes(&mut host, &clock);
+    let obs = host.core.observe();
+    assert_eq!(obs.conversations[0].goal_waiting, None, "{:?}", host.trace);
+    assert_eq!(checks_started(&host), 1, "the check is not repeated");
+}
+
+/// Finding 2 (review of #1798, round 4): a continuation of objective A runs; a
+/// person replaces it with B; from A's turn the model calls
+/// `goal_wait(message)`. It is refused (`goal_changed`): B does not wait for
+/// A's task, and the next continuation of B is not refused as waiting.
+#[test]
+fn an_older_continuation_never_parks_a_new_objective() {
+    let (mut s, sid) = with_goal();
+    let turn = ask(&mut s, &sid).expect("a continuation of A");
+    let t = s.t();
+    s.core
+        .set_goal(t, &c("c1"), "new objective".into(), human())
+        .unwrap();
+    s.drain();
+    let reply = wait(&mut s, WaitCondition::Message, None);
+    assert_eq!(
+        reply,
+        ControllerReply::Refused {
+            reason: ControllerRefusal::GoalChanged
+        }
+    );
+    assert_eq!(waiting(&s), None, "B does not wait for A's task");
+    for op in [
+        ControllerOp::GoalSet {
+            objective: "A again".into(),
+        },
+        ControllerOp::GoalClear,
+    ] {
+        let token = s.core.controller_token(&c("c1")).unwrap();
+        let t = s.t();
+        let reply = s.core.controller(t, &token, op).unwrap();
+        assert_eq!(
+            reply,
+            ControllerReply::Refused {
+                reason: ControllerRefusal::GoalChanged
+            }
+        );
+    }
+    assert_eq!(s.obs().goals[0].objective, "new objective");
+    idle_outcome(&mut s, &sid, &turn);
+    assert_eq!(waiting(&s), None, "A's end parks nothing of B");
+    assert!(ask(&mut s, &sid).is_ok(), "B continues");
+}
+
+/// A continuation that changes its own goal works for it from then on: it
+/// can still park it.
+#[test]
+fn a_continuation_that_sets_its_goal_can_park_it() {
+    let (mut s, sid) = with_goal();
+    let _turn = ask(&mut s, &sid).expect("a continuation");
+    let token = s.core.controller_token(&c("c1")).unwrap();
+    let t = s.t();
+    let reply = s
+        .core
+        .controller(
+            t,
+            &token,
+            ControllerOp::GoalSet {
+                objective: "ship it, then the docs".into(),
+            },
+        )
+        .unwrap();
+    assert!(matches!(reply, ControllerReply::Ok { .. }), "{reply:?}");
+    let reply = wait(&mut s, WaitCondition::Message, None);
+    assert!(matches!(reply, ControllerReply::Ok { .. }), "{reply:?}");
+    assert!(waiting(&s).is_some());
+}

@@ -428,6 +428,9 @@ impl Core {
             return;
         };
         let conversation = t.conversation.clone();
+        let TurnKind::Continuation { goal_revision } = t.kind else {
+            return;
+        };
         let Some(mut conv) = self.state.conversations.get(&conversation).cloned() else {
             return;
         };
@@ -452,8 +455,14 @@ impl Core {
         if self.config.wait_backoff_ms == 0 || !repeated {
             return;
         }
+        // Only the goal this continuation worked for backs off: one that
+        // replaced it while it ran is not parked for it (review of #1798,
+        // round 4).
         let free = self.state.goals.get(&conversation).is_some_and(|g| {
-            g.status == GoalStatus::Active && g.waiting.is_none() && g.braked.is_none()
+            g.status == GoalStatus::Active
+                && g.waiting.is_none()
+                && g.braked.is_none()
+                && g.revision == goal_revision
         });
         if !free || self.loop_braked(&conv) {
             return;

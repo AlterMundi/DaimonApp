@@ -847,6 +847,28 @@ impl Core {
                 return refused(ControllerRefusal::Paused);
             }
         }
+        // A continuation works for the goal revision it was opened for, as
+        // Prepared checks (review of #1798, round 4): once the goal was
+        // replaced or cleared while it ran, none of its calls sets, clears or
+        // parks the goal. The turn that runs decides, whatever turn the call
+        // names. Its own change of the goal is its revision from then on.
+        let stale_goal = live.as_ref().and_then(|t| match t.kind {
+            TurnKind::Continuation { goal_revision } => {
+                let current = self.state.goals.get(&conv.id).map(|g| g.revision);
+                (current != Some(goal_revision)).then_some(())
+            }
+            TurnKind::Originals => None,
+        });
+        if stale_goal.is_some()
+            && matches!(
+                op,
+                ControllerOp::GoalSet { .. }
+                    | ControllerOp::GoalWait { .. }
+                    | ControllerOp::GoalClear
+            )
+        {
+            return refused(ControllerRefusal::GoalChanged);
+        }
         // A pause is the human's: the session neither replaces nor closes a
         // paused goal, it waits for the decision to resume it.
         let goal_paused = self
@@ -873,7 +895,10 @@ impl Core {
                         id: conv.id.clone(),
                     },
                 ) {
-                    Ok(view) => ok(Some(view), None),
+                    Ok(view) => {
+                        self.continuation_follows(live.as_ref(), &conv.id);
+                        ok(Some(view), None)
+                    }
                     Err(_) => refused(ControllerRefusal::StaleCapability),
                 }
             }
@@ -898,6 +923,7 @@ impl Core {
                         id: conv.id.clone(),
                     },
                 );
+                self.continuation_follows(live.as_ref(), &conv.id);
                 ok(Some(view), None)
             }
             ControllerOp::Consult {
@@ -967,6 +993,22 @@ impl Core {
     /// continuation carries the authority of the human who set the goal, at
     /// the revision it was checked against. Only for that chain: a turn
     /// with none of these has no human authority.
+    /// A running continuation changed its own goal: it works for the new
+    /// revision from then on, so its later calls are not taken as stale.
+    fn continuation_follows(&mut self, live: Option<&Turn>, conversation: &ConversationId) {
+        let Some(mut t) = live
+            .filter(|t| matches!(t.kind, TurnKind::Continuation { .. }))
+            .cloned()
+        else {
+            return;
+        };
+        let Some(goal_revision) = self.state.goals.get(conversation).map(|g| g.revision) else {
+            return;
+        };
+        t.kind = TurnKind::Continuation { goal_revision };
+        self.put_turn(t);
+    }
+
     fn chain_authority(&self, conv: &Conversation, turn: &Turn) -> Authority {
         let goal = |revision: u64| {
             self.state
