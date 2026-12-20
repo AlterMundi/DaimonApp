@@ -47,6 +47,9 @@ def resumes_after_restart():
         wait('the prompt the harness received', lambda: x.texts(PROMPT))
         wait('the goal completed by its loop', lambda: (goal(x) or {}).get('status') == 'complete', 20)
         assert len(humans(x)) == 1, f'a message was written: {humans(x)}'
+        # The goal can read complete before the last step's words are
+        # published: wait for them (bounded), then there are exactly two.
+        wait('the second step published', lambda: len(x.texts('Continuing goal: Keep going')) >= 2, 10)
         steps = x.texts('Continuing goal: Keep going')
         assert len(steps) == 2, steps
         # Every continuation ran alone: no two at once, none after the end.
