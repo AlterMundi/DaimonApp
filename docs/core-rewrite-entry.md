@@ -105,11 +105,21 @@ every topic of every daimon whose adapter declares `interrupt_at_rest` and not
   `rest_requested`, the turn's `rest_requested` in `/v1/observe`). Nothing
   stops then: the turn goes on, shows its drafts and messages, and is bounded
   by its deadline as before, with no grace that ends the worker.
-- The adapter stops it only once nothing it started still runs. The kit waits
-  until no tool call the harness reported is open; the ACP adapter also until
-  its prompt is not held behind a turn of the agent's own and no daemon
-  (`IsDaemon`) or unfinished work of any prompt is in the background. Then it
-  sends `session/cancel`. Where that moment does not come, the turn ends by
+- The core asks only a turn whose originals are all a person's own messages
+  of that conversation, and only once the harness accepted its prompt. A turn
+  that answers a consultation or another conversation's request, integrates a
+  consultation's return or handles a module's event is never ended for a
+  correction: what it owes elsewhere is not given up; it ends by itself and
+  the message runs after it (#1791 review r2). A correction that arrives
+  before the prompt was accepted asks once it is.
+- The adapter stops it only once the harness took the prompt and nothing it
+  started still runs. The kit waits until the turn is accepted and no tool
+  call the harness reported is open; the ACP adapter also until the agent
+  sent something for the prompt, the prompt is not held behind a turn of the
+  agent's own, no tool call the agent was allowed to run is still unreported,
+  and no daemon (`IsDaemon`, also one started by a turn of the agent's own)
+  or unfinished work of any prompt is in the background. Then it sends
+  `session/cancel`. Where that moment does not come, the turn ends by
   itself, and the message runs after it, as before.
 - The next turn runs at once with the message(s), each led by
   `contract::DURING_TURN`: "Este mensaje llegó durante un turno activo; el

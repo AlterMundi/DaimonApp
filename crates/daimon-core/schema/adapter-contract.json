@@ -1702,7 +1702,7 @@
           "type": "object"
         },
         {
-          "description": "Contract 1.11, where `interrupt_at_rest` is declared: stop that turn\nonce nothing it started still runs (no tool, command, subagent or work\nin the background that a stop would cut), and not before. Where that\nmoment does not come, the turn ends by itself. A later\n[`Request::Interrupt`] stops it at once.",
+          "description": "Contract 1.11, where `interrupt_at_rest` is declared: stop that turn\nonce the harness took its prompt (accepted) and nothing it started\nstill runs (no tool, command, subagent or work in the background that\na stop would cut, including what the harness was allowed to run and\nhas not reported yet, and daemons of its own turns), and not before. Where that\nmoment does not come, the turn ends by itself. A later\n[`Request::Interrupt`] stops it at once.",
           "properties": {
             "op": {
               "const": "interrupt_at_rest",

@@ -679,6 +679,9 @@ impl Core {
         if stopped.is_none_or(|c| c.stop.is_some()) || self.held(conv, sid) {
             return;
         }
+        if !self.may_rest(conv, &turn.id) {
+            return;
+        }
         let Some(asker) = self
             .queued_of(conv)
             .filter(|o| {
@@ -711,6 +714,32 @@ impl Core {
                 turn: turn.id.clone(),
             },
         );
+    }
+
+    /// Whether ending this turn at rest keeps every obligation and all known
+    /// work (#1791 review r2). Only a turn of persons' own messages of this
+    /// conversation is ended for a correction: one that answers a
+    /// consultation or a request of another conversation, integrates a
+    /// consultation's return or handles a module's event owes its result
+    /// elsewhere, and that result is not given up for a correction; it ends
+    /// by itself and the message runs after it. And only once the harness took
+    /// every prompt of the turn (accepted): a turn stopped before that ran
+    /// nothing of them, and the next turn would carry the correction alone as
+    /// if their work went on. Until then the request waits; the acceptance
+    /// asks it again.
+    fn may_rest(&self, conv: &ConversationId, turn: &TurnId) -> bool {
+        let attempts = self.attempts_of(turn);
+        let mut carried = attempts.iter().filter(|a| a.state != AttemptState::NotSent);
+        carried.all(|a| {
+            let own = self.state.originals.get(&a.original).is_some_and(|o| {
+                &o.conversation == conv
+                    && o.author.is_human()
+                    && o.consultation.is_none()
+                    && o.refers_to.is_none()
+            });
+            let taken = a.via != AttemptVia::Submit || a.state != AttemptState::ExposedUnconfirmed;
+            own && taken
+        })
     }
 
     /// The turns of a conversation that the core asked to end at rest and

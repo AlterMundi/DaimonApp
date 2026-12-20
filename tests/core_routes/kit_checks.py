@@ -198,6 +198,9 @@ K88 While a live Antigravity setter waits for its answer, what the agent sends
     review r5). When the agent dies while the setter waits, its exit comes
     after those reports, once, and the next turn, sent at once or later, and
     with a report of its own, gets only what is its own (#1758 review r6).
+K90 A turn asked to stop at rest (contract 1.11) is not stopped before the
+    agent took its prompt: Antigravity, which says nothing for a while after
+    a prompt, gets its cancel only once it works on it (#1791 review r2).
 K70 If the power goes once the harness has a prompt or a steer, the journal that
     the disk still has says that it may have been given.
 K77 A worker dies after its journal says that the prompt may have been given,
@@ -1638,6 +1641,18 @@ def k87():
                 assert len(said) == steps and bool(answer(got)) == (steps > 0 or not empty), (case, got)
                 assert len(a.record()['prompts']) == 1, 'a prompt reached agy while it worked'
                 assert 'Include the cost' in answer(a.run('t2', 'Include the cost please'))[0], a.seen
+
+
+def k90():
+    with Agy() as a:
+        a.open()
+        a.submit('t1', 'Job [fixture:quiet_start=800,step_words=1,slow=1500]')
+        a.w.send({'op': 'interrupt_at_rest', 'turn': 't1'})
+        got = a.outcome('t1')
+        cancels = a.record().get('cancels', [])
+        assert 'before_work' not in cancels, (cancels, got)
+        # At rest once it works on it: stopped then, nothing cut.
+        assert cancels == ['at_work'] and got['result'] == 'interrupted', (cancels, got)
 
 
 def k88():
@@ -3719,6 +3734,7 @@ def main():
                      ('K86 Antigravity\'s words reach the person when its step ends', k86),
                      ('K87 a correction for Antigravity waits for the next turn', k87),
                      ('K88 what agy sends while a setter waits keeps its turn', k88),
+                     ('K90 a turn asked to rest is not stopped before the agent took its prompt', k90),
                      ('K30 images reach Antigravity', k30),
                      ('K40 Muse has its identity at system rank and runs on the subscription only', k40),
                      ('K41 the owner\'s MCP servers reach Muse, and no others', k41),

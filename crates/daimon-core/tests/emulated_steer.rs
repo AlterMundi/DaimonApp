@@ -527,3 +527,118 @@ fn a_message_left_for_its_own_turn_does_not_end_the_one_before() {
     s.complete(&sid, &t3, "yours");
     assert_eq!(s.outcome_of(&private), "settled");
 }
+
+/// The turn `turn` of `sid` consults `to`, and the core takes it.
+fn consult(s: &mut Sim, sid: &SessionId, turn: &TurnId, to: &str) {
+    s.event(
+        sid,
+        AdapterEvent::ControllerCall {
+            call: RequestId::new("k"),
+            turn: Some(turn.clone()),
+            op: ControllerOp::Consult {
+                to: c(to),
+                question: "and now?".into(),
+                scope: ConsultScope::Conversation,
+                visibility: Visibility::Private,
+            },
+        },
+    );
+    let reply = s.take_request(sid, |r| matches!(r, Request::Controller { .. }));
+    assert!(
+        matches!(
+            reply,
+            Some(Request::Controller {
+                reply: ControllerReply::Ok { .. },
+                ..
+            })
+        ),
+        "{reply:?}"
+    );
+}
+
+/// c1 asked c2, and c1's turn is over: c1 waits for the return.
+fn asked_c2(s: &mut Sim) -> (SessionId, SessionId, daimon_core::ids::OriginalId) {
+    let sid = s.conversation("c1", "agy");
+    let beta = s.conversation("c2", "agy");
+    let t = s.t();
+    s.core.set_reachable(t, &c("c1"), vec![c("c2")]).unwrap();
+    let asked = s.say("c1", "ask c2");
+    let (t1, _) = s.start(&sid);
+    consult(s, &sid, &t1, "c2");
+    s.complete(&sid, &t1, "asked");
+    (sid, beta, asked)
+}
+
+/// Review r2 of #1791: a turn that answers another conversation's
+/// consultation is not ended for a correction of its own conversation; the
+/// one who asked gets the answer.
+#[test]
+fn a_turn_that_answers_a_consultation_is_not_ended_for_a_correction() {
+    let mut s = sim(rest());
+    let (sid, beta, asked) = asked_c2(&mut s);
+    let (t2, _) = s.start(&beta);
+    s.say("c2", "by the way, use the new box");
+    assert_eq!(rests(&mut s, &beta), NONE, "the consultation's answer was cut");
+    s.complete(&beta, &t2, "the build is red");
+    // The return reaches c1, which answers its person.
+    let (t3, inputs) = s.start(&sid);
+    assert!(
+        inputs.iter().any(|i| i.text.contains("the build is red")),
+        "{inputs:?}"
+    );
+    s.complete(&sid, &t3, "it is red");
+    assert_eq!(s.outcome_of(&asked), "settled");
+    // The correction runs after the answer, unframed: nothing was ended.
+    let (_, inputs) = s.start(&beta);
+    assert_eq!(inputs[0].text, "by the way, use the new box");
+}
+
+/// Review r2 of #1791: a turn that integrates a consultation's return is not
+/// ended for a correction; the original that waited for it is answered.
+#[test]
+fn a_turn_that_integrates_a_return_is_not_ended_for_a_correction() {
+    let mut s = sim(rest());
+    let (sid, beta, asked) = asked_c2(&mut s);
+    s.serve(&beta, "the build is red");
+    let (t3, inputs) = s.start(&sid);
+    assert!(inputs.iter().any(|i| i.text.contains("the build is red")));
+    s.say("c1", "and the docs?");
+    assert_eq!(rests(&mut s, &sid), NONE, "the return's integration was cut");
+    assert_eq!(interrupts(&mut s, &sid), 0);
+    s.complete(&sid, &t3, "it is red");
+    assert_eq!(s.outcome_of(&asked), "settled");
+    let (_, inputs) = s.start(&sid);
+    assert_eq!(inputs[0].text, "and the docs?");
+}
+
+/// Review r2 of #1791: a correction that comes before the harness took the
+/// turn's prompt does not end it then, where a stop would cut it before any
+/// work; it asks once the prompt is accepted.
+#[test]
+fn a_turn_is_asked_to_rest_only_once_its_prompt_is_accepted() {
+    let mut s = sim(rest());
+    let sid = s.conversation("c1", "agy");
+    let first = s.say("c1", "build it");
+    let (t1, inputs) = s.take_prepare(&sid).expect("a prepare");
+    s.event(&sid, AdapterEvent::Prepared { turn: t1.clone() });
+    assert!(
+        s.take_request(&sid, |r| matches!(r, Request::Commit { .. }))
+            .is_some()
+    );
+    s.say("c1", "and the docs?");
+    assert_eq!(rests(&mut s, &sid), NONE, "asked before the prompt was taken");
+    for i in &inputs {
+        s.event(
+            &sid,
+            AdapterEvent::Accepted {
+                turn: t1.clone(),
+                attempt: i.attempt.clone(),
+            },
+        );
+    }
+    assert_eq!(rests(&mut s, &sid), vec![t1.clone()]);
+    stopped_at_rest(&mut s, &sid, &t1);
+    assert_eq!(s.outcome_of(&first), "interrupted");
+    let (_, inputs) = s.start(&sid);
+    assert_eq!(inputs[0].text, during_turn("and the docs?"));
+}

@@ -437,8 +437,10 @@ pub enum Request {
         turn: TurnId,
     },
     /// Contract 1.11, where `interrupt_at_rest` is declared: stop that turn
-    /// once nothing it started still runs (no tool, command, subagent or work
-    /// in the background that a stop would cut), and not before. Where that
+    /// once the harness took its prompt (accepted) and nothing it started
+    /// still runs (no tool, command, subagent or work in the background that
+    /// a stop would cut, including what the harness was allowed to run and
+    /// has not reported yet, and daemons of its own turns), and not before. Where that
     /// moment does not come, the turn ends by itself. A later
     /// [`Request::Interrupt`] stops it at once.
     InterruptAtRest {

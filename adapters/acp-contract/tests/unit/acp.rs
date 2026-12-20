@@ -6,10 +6,12 @@ use serde_json::json;
 
 use super::*;
 
+/// A prompt the agent took (it sent something for it).
 fn prompting() -> Acp {
     Acp {
         antigravity: true,
         prompt: Some("p1".into()),
+        started: true,
         now: Some(Left {
             asker: None,
             unfinished: false,
@@ -111,4 +113,79 @@ fn at_rest_only_while_the_prompt_runs_alone() {
         ..prompting()
     };
     assert!(!earlier.at_rest());
+}
+
+/// Review r2 of #1791: a prompt just written is not at rest: a cancel then
+/// may end it before the agent did anything with it.
+#[test]
+fn a_prompt_the_agent_did_not_take_yet_is_not_at_rest() {
+    let mut acp = Acp {
+        started: false,
+        ..prompting()
+    };
+    assert!(!acp.at_rest());
+    let mut out = Vec::new();
+    acp.reached(&mut out);
+    assert!(matches!(out.as_slice(), [Native::Echoed]), "{out:?}");
+    assert!(acp.at_rest());
+}
+
+/// Review r2 of #1791: a daemon that a turn of the agent's own started goes
+/// on after that turn, and keeps a later prompt from rest.
+#[test]
+fn a_daemon_of_the_agents_own_turn_keeps_a_later_prompt_from_rest() {
+    let mut acp = Acp {
+        antigravity: true,
+        ..Acp::default()
+    };
+    let mut out = Vec::new();
+    let call = json!({ "sessionUpdate": "tool_call", "toolCallId": "d1", "name": "run_command",
+                       "status": "in_progress", "rawInput": { "CommandLine": "npm run dev", "IsDaemon": true } });
+    acp.own_turn(&call, &mut out);
+    let done =
+        json!({ "sessionUpdate": "tool_call_update", "toolCallId": "d1", "status": "completed" });
+    acp.own_turn(&done, &mut out);
+    acp.end_own_turn(&mut out);
+    assert!(acp.outside.is_none(), "its own turn is over");
+    let later = Acp {
+        own_daemons: std::mem::take(&mut acp.own_daemons),
+        ..prompting()
+    };
+    assert!(!later.at_rest(), "the daemon would end with a cancel");
+    // A tool call of its own that is no daemon leaves nothing.
+    let mut acp = Acp {
+        antigravity: true,
+        ..Acp::default()
+    };
+    let read = json!({ "sessionUpdate": "tool_call", "toolCallId": "r1", "name": "read_file",
+                       "status": "in_progress", "rawInput": { "Path": "a" } });
+    acp.own_turn(&read, &mut out);
+    assert!(acp.own_daemons.is_empty());
+}
+
+/// Review r2 of #1791: a tool call the agent was allowed to run may run
+/// before any update tells of it: no rest until one does.
+#[test]
+fn a_tool_allowed_to_run_keeps_the_prompt_from_rest_until_it_is_seen() {
+    let mut acp = prompting();
+    let mut out = Vec::new();
+    let call = json!({ "toolCallId": "g1", "name": "run_command", "rawInput": { "CommandLine": "cargo test" } });
+    acp.allowed(&call, &mut out);
+    assert!(!acp.at_rest(), "the allowed tool would be cut");
+    let running =
+        json!({ "sessionUpdate": "tool_call_update", "toolCallId": "g1", "status": "in_progress" });
+    acp.activity(&running, &mut out);
+    // Now the kit sees it open (its own rule waits for its end).
+    assert!(
+        out.iter()
+            .any(|n| matches!(n, Native::ToolStart(t) if t == "g1"))
+    );
+    assert!(acp.at_rest());
+    // A prompt's end forgets what it was allowed.
+    acp.allowed(
+        &json!({ "toolCallId": "g2", "name": "read_file" }),
+        &mut out,
+    );
+    acp.prompt_over(false);
+    assert!(acp.granted.is_empty());
 }
