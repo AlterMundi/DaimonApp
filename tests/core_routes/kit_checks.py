@@ -230,7 +230,7 @@ K83 Wherever the worker dies around an outcome, the next one knows of each file:
     sent with the outcome, or told once for a turn that was stopped.
 K84 Through the production entry: such a file arrives in the topic after its
     answer, once, also across a restart; a stopped turn's does not, and is told.
-K90 A long text of another conversation (a session_request, a consultation)
+K94 A long text of another conversation (a session_request, a consultation)
     reaches a harness that opens files as its first line and the path of a
     private file that holds it whole; a short one, and a person's however
     long, stay inline. A harness that opens no file (Antigravity over ACP)
@@ -3175,7 +3175,7 @@ def history(a):
 LONG = 'Please review the release plan for every topic.\n' + 'Details of the plan. ' * 200
 
 
-def k90(route):
+def k94(route):
     with Agy((), route) as a:
         a.open()
         a.run('t1', LONG, author='session_request r7 from Ratios (topic-ratios)')
@@ -3193,7 +3193,7 @@ def k90(route):
         assert any(person.strip() in t for t in history(a)), "a person's long message did not go whole"
 
 
-def k90_inline():
+def k94_inline():
     with Agy() as a:
         a.open()
         a.run('t1', LONG, author='session_request r7 from Ratios (topic-ratios)')
@@ -3822,9 +3822,9 @@ def main():
                        for r in ROUTES if r != 'acp-goose'),
                      *((f'K82 {r}: a continuation sends the file it names', lambda r=r: k82(r))
                        for r in ('codex', 'claude-sdk')),
-                     *((f'K90 {r}: a long request of another conversation goes by reference', lambda r=r: k90(r))
+                     *((f'K94 {r}: a long request of another conversation goes by reference', lambda r=r: k94(r))
                        for r in ('codex', 'claude-sdk')),
-                     ('K90 a harness that opens no file gets a long request whole', k90_inline),
+                     ('K94 a harness that opens no file gets a long request whole', k94_inline),
                      ('K83 a crash around an outcome leaves no file untold', k83),
                      ('K84 a file an answer names arrives in the topic, a stopped one is told', k84)]:
         if not name.startswith(only):
