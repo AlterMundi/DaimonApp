@@ -20,7 +20,9 @@ use crate::{ConversationKey, Engine, FlagError, Owner};
 
 /// 2: `obligations.epoch` and `obligations.withdrawn_at` (review r10)
 /// migrated onto stores created before them, and the ordered
-/// `obligation_log` (cross-check items 5 and 9). 3: `obligations.content`.
+/// `obligation_log` (cross-check items 5 and 9). 3: `obligations.content`;
+/// later in 3, the `conversations` the new engine's entries name (#1778), a
+/// table of its own that no earlier reader touches.
 const SCHEMA_VERSION: &str = "3";
 
 const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS owners(conversation TEXT PRIMARY KEY, engine TEXT NOT NULL,
@@ -49,7 +51,8 @@ const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS owners(conversation TEXT PRIMAR
         obligation TEXT NOT NULL REFERENCES obligations(id), event_id TEXT, step TEXT NOT NULL, at INTEGER NOT NULL);
      CREATE TABLE IF NOT EXISTS requests(requester TEXT NOT NULL, consultation TEXT NOT NULL, body TEXT NOT NULL,
         state TEXT NOT NULL, obligation TEXT, reason TEXT, receipt TEXT, at INTEGER NOT NULL,
-        PRIMARY KEY(requester, consultation));";
+        PRIMARY KEY(requester, consultation));
+     CREATE TABLE IF NOT EXISTS conversations(id TEXT PRIMARY KEY, name TEXT NOT NULL, at INTEGER NOT NULL);";
 
 /// The flag store.
 pub struct FlagStore {
@@ -342,6 +345,59 @@ impl FlagStore {
         Ok(self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?)
+    }
+
+    // ---- conversations of the new engine (#1778) -------------------------
+
+    /// An entry names the conversation it serves, once at start: how the
+    /// others find it by name.
+    pub fn register_conversation(
+        &mut self,
+        key: &ConversationKey,
+        name: &str,
+        now: u64,
+    ) -> Result<(), FlagError> {
+        self.conn.execute(
+            "INSERT INTO conversations(id, name, at) VALUES(?1, ?2, ?3)
+             ON CONFLICT(id) DO UPDATE SET name = excluded.name, at = excluded.at",
+            params![key.as_str(), name, i(now)],
+        )?;
+        Ok(())
+    }
+
+    /// The conversation of the new engine a selector names: its key
+    /// (`CHAT:THREAD`) or its name, case-insensitive, with or without a
+    /// leading `#`. Only one the new engine owns, with no handover in
+    /// progress, and only when exactly one matches; otherwise `None` (the
+    /// old engine resolves it).
+    pub fn conversation_named(
+        &self,
+        selector: &str,
+    ) -> Result<Option<(ConversationKey, String)>, FlagError> {
+        let wanted = selector.trim().trim_start_matches('#').to_lowercase();
+        if wanted.is_empty() {
+            return Ok(None);
+        }
+        let mut q = self
+            .conn
+            .prepare("SELECT id, name FROM conversations ORDER BY id")?;
+        let rows = q
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut found = Vec::new();
+        for (id, name) in rows {
+            if id.to_lowercase() != wanted && name.trim_start_matches('#').to_lowercase() != wanted
+            {
+                continue;
+            }
+            let key = ConversationKey::new(&id);
+            if owner_in(&self.conn, &key)?.engine == crate::Engine::New
+                && handover_of(&self.conn, &key)?.is_none()
+            {
+                found.push((key, name));
+            }
+        }
+        Ok(if found.len() == 1 { found.pop() } else { None })
     }
 
     // ---- resolution ----------------------------------------------------

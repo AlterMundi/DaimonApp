@@ -457,6 +457,52 @@ impl FlagStore {
         self.requests(None, Some((&r.requester, &r.consultation)))
     }
 
+    /// A consultation one conversation of the new engine asks another one
+    /// of it directly (#1778), with no old engine between them. The request
+    /// is recorded already `taken` by its obligation, in one transaction, so
+    /// the old engine never sees it pending. Then the obligation is
+    /// registered ([`FlagStore::register_obligation`], withdrawn at once if
+    /// the requester withdrew the request first) and its content bound
+    /// ([`FlagStore::bind_request`]). The executor takes it only once its
+    /// content is bound. Idempotent: a retry after a crash completes it. Returns the request its key
+    /// holds, as [`FlagStore::request`] does: another one there is the
+    /// requester's to see, and nothing else is written then.
+    pub fn request_direct(
+        &mut self,
+        r: &Request,
+        o: &Obligation,
+        content: &Value,
+        now: u64,
+    ) -> Result<Vec<Request>, FlagError> {
+        let (who, body) = (r.requester.as_str(), r.body.to_string());
+        {
+            let tx = self.tx()?;
+            tx.execute(
+                "INSERT INTO requests(requester, consultation, body, state, obligation, at)
+                 VALUES(?1, ?2, ?3, 'taken', ?4, ?5) ON CONFLICT DO NOTHING",
+                params![who, r.consultation, body, o.id, i(now)],
+            )?;
+            let held: Option<(String, Option<String>)> = tx
+                .query_row(
+                    "SELECT body, obligation FROM requests WHERE requester = ?1 AND consultation = ?2",
+                    params![who, r.consultation],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+            let ours = held.is_some_and(|(b, obligation)| {
+                serde_json::from_str::<Value>(&b).ok().as_ref() == Some(&r.body)
+                    && obligation.as_deref() == Some(o.id.as_str())
+            });
+            tx.commit()?;
+            if !ours {
+                return self.requests(None, Some((&r.requester, &r.consultation)));
+            }
+        }
+        self.register_obligation(o, now)?;
+        self.bind_request(&o.id, content)?;
+        self.requests(None, Some((&r.requester, &r.consultation)))
+    }
+
     /// The requests in one state, or the one a key holds, oldest first.
     pub fn requests(
         &self,
