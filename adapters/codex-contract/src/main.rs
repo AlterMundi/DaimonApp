@@ -89,15 +89,10 @@ struct Codex {
     /// says each one twice (its item, then `thread/compacted`), and the core
     /// counts each once (#1802, #1822).
     compacted: bool,
-    /// Turns in a row the provider refused, before any work, as flagged
-    /// content.
-    flagged: u32,
+    /// The model took a step, or said something, in this turn: a refusal
+    /// after that may follow work (#1822 review).
+    stepped: bool,
 }
-
-/// Refusals of flagged content in a row, before any work, that make it a
-/// refusal of the whole thread (#1817, #1822): one may be this turn's
-/// content; the next prompt refused the same way is the thread's.
-const FLAGGED_THREAD: u32 = 2;
 
 struct OpenParams {
     conversation: ConversationId,
@@ -174,6 +169,75 @@ impl Codex {
         } else if !std::mem::replace(&mut self.compacted, false) {
             out.push(Native::Compacted);
         }
+    }
+
+    /// A turn ended (`turn/completed`): only the running turn's end changes
+    /// anything; the outcome as Codex typed it.
+    fn turn_completed(&mut self, p: &Value, out: &mut Vec<Native>) {
+        let turn = &p["turn"];
+        let id = turn["id"].as_str().unwrap_or_default();
+        if !self.starting && self.turn.as_deref() != Some(id) {
+            // The end of a turn this adapter interrupted, or of one that is
+            // not the running one: nothing of it is the running turn's, its
+            // error and its counts neither (#1822 review).
+            if self.turn.is_none() && !self.starting {
+                out.push(Native::Ended(End::Completed));
+            }
+            return;
+        }
+        let error = turn
+            .get("error")
+            .filter(|e| !e.is_null())
+            .cloned()
+            .or_else(|| self.error.take());
+        let info = error
+            .as_ref()
+            .map(|e| e["codexErrorInfo"].to_string())
+            .unwrap_or_default();
+        let status = turn["status"].as_str().unwrap_or_default();
+        let typed_quota = info.contains("usageLimitExceeded") || info.contains("rateLimitExceeded");
+        let mut end = match status {
+            "completed" => End::Completed,
+            "interrupted" => End::Interrupted,
+            _ if typed_quota => End::Quota {
+                reset: None,
+                worked: self.worked,
+            },
+            _ if info.contains("serverOverloaded") => End::Busy,
+            other => End::Failed(format!("{other} {info}")),
+        };
+        // Refused for its content before any work: no tool, no step,
+        // no word of the model, and not a typed quota or overload
+        // (#1822 review). Its messages are kept and sent again, and
+        // the core, which knows them, decides whether the thread is
+        // refused as a whole. Anything that may follow work stays
+        // what it was (uncertain).
+        let flagged = matches!(end, End::Failed(_))
+            && !self.worked
+            && !self.stepped
+            && self.draft.is_empty()
+            && error
+                .as_ref()
+                .is_some_and(|e| e.to_string().to_lowercase().contains("flagged"));
+        if flagged {
+            end = End::Unavailable;
+            out.push(Native::Health(HealthReport {
+                refused_content: Some(true),
+                ..HealthReport::default()
+            }));
+        }
+        if let Some(tokens) = self.context.take() {
+            out.push(Native::Health(HealthReport {
+                context_tokens: Some(tokens),
+                context_window: self.window,
+                ..HealthReport::default()
+            }));
+        }
+        self.after_turn = end == End::Completed;
+        self.turn = None;
+        self.starting = false;
+        out.push(Native::Ended(end));
+        self.at_rest(out);
     }
 
     /// A message as Codex takes it, with its pictures.
@@ -782,6 +846,7 @@ impl Backend for Codex {
         self.turn = None;
         self.asked_tools.clear();
         self.compacted = false;
+        self.stepped = false;
         self.starting = true;
         let mut params = json!({ "threadId": self.thread, "input": self.input(text) });
         if let Some(m) = kit.args.option("model") {

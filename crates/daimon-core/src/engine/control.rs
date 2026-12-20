@@ -112,6 +112,8 @@ impl Core {
                 kept_texts: Vec::new(),
                 home_surface: None,
                 renewal: None,
+                renewals: Vec::new(),
+                renewal_stalled: None,
             });
             Ok(())
         })
@@ -724,6 +726,7 @@ impl Core {
                     read: Vec::new(),
                     heard: Vec::new(),
                     messages: 0,
+                    handover: false,
                 });
                 self.count_continuation(&session.conversation, &turn);
                 self.emit(EventKind::TurnStarted {
@@ -901,6 +904,11 @@ impl Core {
         let mut latest: Option<(Option<Timestamp>, Timestamp)> = None;
         let mut routine = false;
         for t in turns {
+            // The core's handover turn is no step of the goal: what the step
+            // before it waits for still holds (#1822 review).
+            if t.handover {
+                continue;
+            }
             if look_through_routine && self.routine_only(t) {
                 routine |= latest.is_none();
                 continue;
@@ -1014,7 +1022,7 @@ impl Core {
         let mut text = wake
             .clone()
             .unwrap_or_else(|| continuation_prompt(&goal.objective));
-        if let Some(warning) = self.take_warning(sid) {
+        if let Some(warning) = self.take_warning(sid, &turn) {
             text.push_str("\n\n");
             text.push_str(&warning);
         }
@@ -1049,6 +1057,7 @@ impl Core {
             read: Vec::new(),
             heard: Vec::new(),
             messages: 0,
+            handover: false,
         });
         if wake.is_some() {
             self.wake_carried(conversation, &turn);

@@ -291,7 +291,7 @@ pub enum ControllerOp {
     },
     /// Renew this conversation's native session at its next rest, from a
     /// handover it writes first; or, with `later`, postpone a coming
-    /// automatic renewal once (1.13, #1822).
+    /// automatic renewal once (1.14, #1822).
     Renew {
         /// Postpone instead of renewing.
         #[serde(default)]
@@ -385,7 +385,7 @@ pub enum ControllerRefusal {
     /// Nothing was changed (review of #1798, round 4).
     GoalChanged,
     /// A renewal cannot be postponed: none is coming, it was postponed once
-    /// already, or the provider refuses the thread (1.13, #1822).
+    /// already, or the provider refuses the thread (1.14, #1822).
     NotPostponable,
 }
 
@@ -433,10 +433,11 @@ pub struct RecoveredTurn {
     pub given: Option<Vec<AttemptId>>,
 }
 
-/// Size and health signals of the native session (1.13, optional, #1822).
+/// Size and health signals of the native session (1.14, optional, #1822).
 /// Every field is optional: an adapter sends what its harness tells, when it
 /// learns it (typically at the end of a turn or after an open), and never
-/// guesses what it cannot read.
+/// guesses what it cannot read. Compactions are not here: each one is its
+/// `compacted` event (1.13).
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
 pub struct HealthReport {
     /// Tokens in the model's context now (the latest model call's input and
@@ -446,18 +447,27 @@ pub struct HealthReport {
     /// The model's context window, in tokens.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_window: Option<u64>,
-    /// Compactions of the native context since the adapter's previous
-    /// report (a count of new ones, never a total).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub compactions: Option<u32>,
-    /// Bytes the harness read (or would read) to resume the native session.
+    /// Bytes the harness itself reads to resume the native session, as it
+    /// tells them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resume_bytes: Option<u64>,
-    /// The provider refuses the native thread as a whole, not one turn's
-    /// content and never a quota: only a refusal that repeats for the thread.
-    /// The adapter's words for it.
+    /// Bytes the adapter saw near a resume where the harness's own payload
+    /// is out of its sight (a replay of the session over the adapter's
+    /// stream): advisory, shown and never a trigger by itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replay_bytes: Option<u64>,
+    /// The provider says, as a fact of the thread, that it refuses the native
+    /// thread as a whole (never one turn's content, never a quota). No
+    /// adapter infers it from refusals of turns: the core does, from
+    /// `refused_content` (#1822 review).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thread_refused: Option<String>,
+    /// The running turn is refused before any work for its content (a
+    /// content filter, flagged), sent just before that turn's outcome
+    /// `refused_before_work`. Only for the turn running now, only with no
+    /// sign of work.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refused_content: Option<bool>,
 }
 
 /// Quota state reported by `probe`.

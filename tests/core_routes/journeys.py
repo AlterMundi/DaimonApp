@@ -841,7 +841,7 @@ def j20_codex_read():
 
 # ---- R1822: controlled session renewal on every production route ------------
 RENEWAL_CORE = {'turn_deadline_ms': 15000, 'interrupt_grace_ms': 1000, 'retry_backoff_ms': 400,
-                'renewal': {'*': {'max_compactions': 1, 'context_reports': 1}}}
+                'renewal': {'*': {'max_compactions': 1, 'context_reports': 1, 'min_turns': 1}}}
 
 
 def topic_of(obs):
@@ -881,15 +881,21 @@ def renewal_threshold(route):
         u3, _ = e.bot.send(*TOPIC, 'After the renewal')
         obs = tg_settled(e, u3)
         new = [r for r in records(e) if any('After the renewal' in h['text'] for h in r['history'])]
-        assert len(new) == 1 and not any('Before the renewal' in h['text'] for h in new[0]['history']), new
+        # The old messages are not given again as messages: only quoted by
+        # the core's record in the seed.
+        assert len(new) == 1 and not any(h['text'].startswith('human:100 (from Telegram): Before the renewal')
+                                         for h in new[0]['history']), new
         seeded = (new[0].get('seed') or '') + ''.join(h['text'] for h in new[0]['history'])
         assert '[Handover you wrote before the renewal]' in seeded, 'the new session lacks the handover'
+        assert '[Gateway record of this conversation]' in seeded, 'the new session lacks the record'
         if route == 'acp-antigravity':
             # A resume reads the session again: its size is reported.
             e.restart()
             u4, _ = e.bot.send(*TOPIC, 'After the restart')
             tg_settled(e, u4)
-            obs = e.wait('resume size', lambda o: (topic_of(o)['health'].get('resume_bytes') or 0) > 0, timeout=20)
+            # The replay, advisory: shown, never a trigger.
+            obs = e.wait('replay size', lambda o: (topic_of(o)['health'].get('replay_bytes') or 0) > 0, timeout=20)
+            assert not topic_of(obs)['health'].get('resume_bytes'), topic_of(obs)['health']
         check_j1_invariants(e, obs)
     finally:
         e.close()
@@ -903,8 +909,15 @@ def renewal_refused(route):
         u1, _ = e.bot.send(*TOPIC, 'First')
         tg_settled(e, u1)
         if route == 'codex':
-            # Refused before work, sent again and refused again: the thread's.
+            # Codex refuses every prompt of the thread before any work as
+            # flagged content: one message, retried, is that message's; a
+            # second, different one refused too is the thread's (the core
+            # tells, from the adapter's refusals of turns).
             u3, _ = e.bot.send(*TOPIC, 'Flagged [fixture:flagged]')
+            e.wait('kept', lambda o: (e.telegram_original(o, u3) or {}).get('outcome') == 'retained_unsent',
+                   timeout=20)
+            assert topic_of(e.observe())['revision'] == 1, 'one refused message renewed the thread'
+            u5, _ = e.bot.send(*TOPIC, 'Another message')
         else:
             u3, _ = e.bot.send(*TOPIC, f'Last [fixture:{renewal_signal(route)},refuse_next]')
         obs = e.wait('renewed', lambda o: topic_of(o)['revision'] == 2, timeout=40)
@@ -913,7 +926,9 @@ def renewal_refused(route):
         assert shown(e, TOPIC, 'No handover could be written', timeout=20), 'the human was not told why'
         obs = tg_settled(e, u3) if route == 'codex' else e.observe()
         if route == 'codex':
+            obs = tg_settled(e, u5)
             assert shown(e, TOPIC, 'refuses this native thread'), 'not the thread refusal'
+            assert not shown(e, TOPIC, 'cybersecurity', timeout=1), 'the provider words reached the human'
         u4, _ = e.bot.send(*TOPIC, 'In the new session')
         obs = tg_settled(e, u4)
         new = [r for r in records(e) if any('In the new session' in h['text'] for h in r['history'])]

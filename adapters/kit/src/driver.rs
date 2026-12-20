@@ -199,7 +199,7 @@ pub enum Native {
     /// The harness compacted its context by itself (1.13, #1802): earlier
     /// messages are now its own summary.
     Compacted,
-    /// Size and health signals of the native session (contract 1.13,
+    /// Size and health signals of the native session (contract 1.14,
     /// #1822): sent to the core as they are. A backend sends what its harness
     /// told, at most once per turn for the context (the policy counts reports
     /// near the window), and never guesses.

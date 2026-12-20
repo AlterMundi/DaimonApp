@@ -492,7 +492,7 @@ impl Acp {
         self.serving(kit, &offer, r?)
             .map_err(|e| json!({ "message": e }))?;
         self.health.push(Native::Health(HealthReport {
-            resume_bytes: Some(std::mem::take(&mut self.replayed)),
+            replay_bytes: Some(std::mem::take(&mut self.replayed)),
             ..HealthReport::default()
         }));
         Ok(())

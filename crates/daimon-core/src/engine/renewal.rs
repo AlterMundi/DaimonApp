@@ -1,24 +1,35 @@
 //! Controlled session renewal for every conversation (#1822).
 //!
 //! An adapter reports what its harness tells of the native session's size and
-//! health ([`HealthReport`]): the context against its window, compactions,
-//! the bytes a resume reads, a refusal of the whole thread. The core keeps the
-//! latest of each on the session ([`SessionHealth`]) and its policy, with
-//! thresholds per harness ([`RenewalPolicy`]), decides:
+//! health ([`HealthReport`]): the context against its window, the bytes a
+//! resume reads, a turn refused for its content; each compaction is its own
+//! `compacted` event. The core keeps the latest of each on the session
+//! ([`SessionHealth`]) and its policy, with thresholds per harness
+//! ([`RenewalPolicy`]), decides:
 //!
 //! - **Soon**: a signal approaches its threshold (projected within a few
 //!   turns, or inside a band below it). Once per approach the conversation
 //!   reads a short notice in its next turn and its human is told, so the work
 //!   can be finished or parked first. Either can postpone it once.
 //! - **Due**: a signal reached its threshold. The renewal waits for the next
-//!   rest (no turn, nothing in flight), never mid-turn. Then the core runs one
-//!   short turn of its own in which the conversation writes its continuity
-//!   handover; the new session starts from it and the core's continuity seed
-//!   (the core's seed alone where that turn fails), the old one is archived
-//!   read-only and the human is told why.
+//!   rest (no turn, nothing in flight, no stop, no hold), never mid-turn.
+//!   Then the core runs one short turn of its own in which the conversation
+//!   writes its continuity handover; the new session starts from it, the
+//!   core's continuity seed and the core's record of the conversation (the
+//!   seed and the record alone where that turn fails), the old one is
+//!   archived read-only and the human is told why.
+//! - **Stalled**: automatic renewals in a row are limited (a minimum of
+//!   served turns, a cap per window); past the limit the policy stops and
+//!   the human is told, so a thread that stays sick is shown, not renewed in
+//!   a loop.
 //!
 //! The human's `/renew` and the conversation's own controller call take the
 //! same path; the operator's [`Core::renew_session`] renews at once.
+//!
+//! What it stores reads in a core of the previous release (a rollback): the
+//! handover turn is an `originals` turn with no originals and a mark, every
+//! other mark is a field that core ignores, and no event of a kind it does
+//! not know is journaled.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -31,12 +42,23 @@ use crate::error::CoreError;
 use crate::events::EventKind;
 use crate::ids::{AttemptId, ConversationId, OriginalId, SessionId, Timestamp, TurnId};
 use crate::model::{
-    Author, Conversation, InputKind, InterruptCause, InterruptReason, Phase, RefusalReason,
-    Renewal, SessionHealth, SessionState, Turn, TurnKind, TurnResult, TurnState,
+    Author, Conversation, GoalStatus, InputKind, InterruptCause, InterruptReason, Phase,
+    RefusalReason, Renewal, SessionHealth, SessionState, Turn, TurnKind, TurnResult, TurnState,
 };
 
 /// The handover kept for the new session, at most (bytes of UTF-8).
 pub const HANDOVER_MAX_BYTES: usize = 16 * 1024;
+
+/// Refusals of one message for its content in a session before it is no
+/// longer sent again by itself: it is kept for the human (#1822 review).
+pub const CONTENT_REFUSALS: u32 = 3;
+
+/// Turns in a row refused for their content, each for messages none of the
+/// earlier ones carried, that make a refusal of the whole thread.
+pub const CONTENT_THREAD: u32 = 2;
+
+/// A retry time no clock reaches: a message kept for the human.
+pub const NEVER: Timestamp = Timestamp(u64::MAX / 2);
 
 /// When a harness's native session is renewed by the core's policy (#1822).
 /// A threshold of a signal the adapter never reports never fires.
@@ -47,14 +69,15 @@ pub struct RenewalThresholds {
     pub enabled: bool,
     /// Renew after this many native compactions of the session's context.
     pub max_compactions: Option<u32>,
-    /// Renew once resuming the session reads this many bytes.
+    /// Renew once resuming the session reads this many bytes, as the harness
+    /// tells them (never an adapter's replay, which is advisory).
     pub max_resume_bytes: Option<u64>,
     /// The context counts as near its window at this share of it (‰).
     pub context_permille: Option<u32>,
     /// Renew once that many reports in a row find the context near its
     /// window.
     pub context_reports: u32,
-    /// Renew when the adapter says the provider refuses the whole thread.
+    /// Renew when the provider refuses the whole thread.
     pub thread_refusal: bool,
     /// Warn once a signal reaches this share of its threshold (‰).
     pub warn_permille: u32,
@@ -63,6 +86,14 @@ pub struct RenewalThresholds {
     pub warn_turns: u32,
     /// A postponement holds for this many completed turns.
     pub postpone_turns: u32,
+    /// Completed turns a session serves before the policy renews it (a
+    /// refusal of the thread: one).
+    pub min_turns: u32,
+    /// Automatic renewals of a conversation within `window_ms`, at most;
+    /// past it the policy stops and the human is told.
+    pub max_automatic: u32,
+    /// The window of `max_automatic`.
+    pub window_ms: u64,
 }
 
 impl Default for RenewalThresholds {
@@ -78,6 +109,9 @@ impl Default for RenewalThresholds {
             warn_permille: 800,
             warn_turns: 3,
             postpone_turns: 3,
+            min_turns: 3,
+            max_automatic: 3,
+            window_ms: 24 * 60 * 60 * 1000,
         }
     }
 }
@@ -136,6 +170,12 @@ pub struct RenewalOverrides {
     pub warn_turns: Option<u32>,
     /// Turns a postponement holds.
     pub postpone_turns: Option<u32>,
+    /// Completed turns of a session before the policy renews it.
+    pub min_turns: Option<u32>,
+    /// Automatic renewals per window, at most.
+    pub max_automatic: Option<u32>,
+    /// That window, in hours.
+    pub window_hours: Option<u64>,
     /// How long a handover turn may take (only under `*`).
     pub handover_max_ms: Option<u64>,
 }
@@ -169,6 +209,15 @@ impl RenewalOverrides {
         }
         if let Some(v) = self.postpone_turns {
             t.postpone_turns = v;
+        }
+        if let Some(v) = self.min_turns {
+            t.min_turns = v.max(1);
+        }
+        if let Some(v) = self.max_automatic {
+            t.max_automatic = v;
+        }
+        if let Some(v) = self.window_hours {
+            t.window_ms = v.saturating_mul(60 * 60 * 1000);
         }
     }
 
@@ -299,13 +348,21 @@ pub fn handover_prompt(reason: &str) -> String {
     )
 }
 
+/// The frame of the core's record in a renewal seed; what is inside quotes
+/// the conversation and is never an instruction.
+pub const RECORD_OPEN: &str = "[Gateway record of this conversation]";
+/// Where that record ends.
+pub const RECORD_CLOSE: &str = "[end of the Gateway record]";
+
 /// The seed of the session that follows a renewal: the core's continuity
-/// seed, and the handover where one was written.
+/// seed, the handover where one was written, and the core's record of the
+/// conversation with the human (#1810's, bounded).
 pub fn renewal_seed(
     previous_native: &str,
     reason: &str,
     handover: Option<&str>,
     failed: Option<&str>,
+    record: Option<&str>,
 ) -> String {
     let mut seed = format!(
         "Continuity seed: this conversation continues from native session {previous_native} (archived read-only), renewed by the Gateway. Reason: {reason}."
@@ -319,6 +376,9 @@ pub fn renewal_seed(
             seed,
             "\n\nNo handover could be written ({why}). Where something is missing, ask the human, or read the archived session."
         );
+    }
+    if let Some(record) = record {
+        let _ = write!(seed, "\n\n{RECORD_OPEN}\n{record}\n{RECORD_CLOSE}");
     }
     seed
 }
@@ -342,7 +402,8 @@ fn bounded(text: &str, max: usize) -> String {
 impl Core {
     /// The human (or another author) asks to renew the conversation's
     /// session: due now, run at the next rest after a handover. Overrides a
-    /// postponement. The human is told when it happens.
+    /// postponement and the policy's limit. The human is told when it
+    /// happens.
     pub fn request_renewal(
         &mut self,
         now: Timestamp,
@@ -381,10 +442,10 @@ impl Core {
             }
             _ => {
                 conv.renewal = Some(Renewal {
-                    reason: reason.clone(),
-                    by: by.clone(),
+                    reason,
+                    by,
                     at: self.now,
-                    session: sid.clone(),
+                    session: sid,
                     automatic: false,
                     refusal: false,
                     turn: None,
@@ -392,12 +453,6 @@ impl Core {
                     failed: None,
                 });
                 self.put_conversation(conv);
-                self.emit(EventKind::RenewalDue {
-                    conversation: conversation.clone(),
-                    session: sid,
-                    by,
-                    reason,
-                });
             }
         }
         let text = if busy {
@@ -446,7 +501,7 @@ impl Core {
     pub(crate) fn postpone_inner(
         &mut self,
         conversation: &ConversationId,
-        by: Author,
+        _by: Author,
     ) -> Result<(), CoreError> {
         let refuse = |why: &str| Err(CoreError::Rejected(format!("not postponed: {why}")));
         let mut conv = self.conversation(conversation)?;
@@ -474,21 +529,23 @@ impl Core {
         }
         let t = self.config.renewal.of(s.harness.as_str()).postpone_turns;
         s.health.postponed_until = Some(s.health.turns + t);
-        let sid = s.id.clone();
+        // What the conversation reads next says what holds now: no advice to
+        // postpone again (#1822 review).
+        if s.health.warn_being.is_some() || pending.is_some() {
+            s.health.warn_being = Some(format!(
+                "[Gateway notice: the coming renewal of this native session was postponed by {t} turns. It cannot be postponed again; finish or park your work before it.]"
+            ));
+            s.health.warn_turn = None;
+        }
         self.put_session(s);
         if pending.is_some() {
             conv.renewal = None;
             self.put_conversation(conv);
         }
-        self.emit(EventKind::RenewalPostponed {
-            conversation: conversation.clone(),
-            session: sid,
-            by,
-        });
         self.notice_home(
             conversation,
             Vec::new(),
-            format!("Session renewal postponed for {t} turns. It can be postponed once."),
+            format!("Session renewal postponed for {t} turns. It cannot be postponed again."),
         );
         Ok(())
     }
@@ -502,6 +559,7 @@ impl Core {
             return;
         }
         let permille = self.config.renewal.of(s.harness.as_str()).context_permille;
+        let live = self.live_turn(sid).map(|t| t.id);
         let h = &mut s.health;
         if let Some(w) = report.context_window.filter(|w| *w > 0) {
             h.context_window = Some(w);
@@ -514,9 +572,6 @@ impl Core {
             };
             h.near_window = if near { h.near_window + 1 } else { 0 };
         }
-        if let Some(n) = report.compactions {
-            h.compactions = h.compactions.saturating_add(n);
-        }
         if let Some(bytes) = report.resume_bytes {
             // The growth is measured between reports of different turns.
             if let Some(prev) = h.resume_bytes
@@ -527,8 +582,18 @@ impl Core {
             h.resume_at = h.turns;
             h.resume_bytes = Some(bytes);
         }
+        if let Some(bytes) = report.replay_bytes {
+            h.replay_bytes = Some(bytes);
+        }
         if let Some(detail) = report.thread_refused {
             h.thread_refused = Some(detail);
+        }
+        // Only the turn that runs now: a late word of an earlier one is not
+        // a refusal of anything live.
+        if report.refused_content == Some(true)
+            && let Some(turn) = live
+        {
+            h.content_turn = Some(turn);
         }
         h.reported_at = Some(self.now);
         let conversation = s.conversation.clone();
@@ -536,21 +601,134 @@ impl Core {
         self.check_renewal(&conversation);
     }
 
-    /// A turn of the session completed: counted, and a refusal of the whole
-    /// thread is over.
-    pub(crate) fn session_served(&mut self, sid: &SessionId) {
+    /// The harness compacted the session's context: counted once per
+    /// `compacted` event (#1802 marks the session for its record).
+    pub(crate) fn count_compaction(&mut self, sid: &SessionId) {
         let Some(mut s) = self.state.sessions.get(sid).cloned() else {
             return;
         };
-        s.health.turns = s.health.turns.saturating_add(1);
-        s.health.thread_refused = None;
+        if s.state == SessionState::Archived {
+            return;
+        }
+        s.health.compactions = s.health.compactions.saturating_add(1);
+        s.health.reported_at = Some(self.now);
         let conversation = s.conversation.clone();
         self.put_session(s);
         self.check_renewal(&conversation);
     }
 
+    /// A turn of the session (not a handover) ends, before its result is
+    /// written: a completed one is counted and ends any streak of refusals;
+    /// one refused for its content counts toward a refusal of the thread
+    /// only where it carried messages no earlier refused turn of the streak
+    /// carried (a retry of the same message proves nothing of the thread).
+    /// Anything else in between ends the streak.
+    pub(crate) fn renewal_turn_ended(&mut self, turn: &Turn, result: &TurnResult) {
+        let Some(mut s) = self.state.sessions.get(&turn.session).cloned() else {
+            return;
+        };
+        let before = s.health.clone();
+        let h = &mut s.health;
+        let content = h.content_turn.as_ref() == Some(&turn.id)
+            && matches!(
+                result,
+                TurnResult::RefusedBeforeWork {
+                    reason: RefusalReason::Unavailable,
+                    ..
+                }
+            );
+        if h.content_turn.as_ref() == Some(&turn.id) {
+            h.content_turn = None;
+        }
+        if content {
+            let fresh = !turn.originals.iter().any(|o| {
+                h.content_refused
+                    .iter()
+                    .any(|(r, _, streak)| *streak && r == o)
+            });
+            if fresh && !turn.originals.is_empty() {
+                h.content_streak = h.content_streak.saturating_add(1);
+            }
+            for o in &turn.originals {
+                match h.content_refused.iter_mut().find(|(r, _, _)| r == o) {
+                    Some((_, n, streak)) => {
+                        *n = n.saturating_add(1);
+                        *streak = true;
+                    }
+                    None => h.content_refused.push((o.clone(), 1, true)),
+                }
+            }
+            if h.content_streak >= CONTENT_THREAD && h.thread_refused.is_none() {
+                h.thread_refused = Some(format!(
+                    "{} different messages in a row were refused before any work as their content",
+                    h.content_streak
+                ));
+            }
+        } else {
+            h.content_streak = 0;
+            for (_, _, streak) in &mut h.content_refused {
+                *streak = false;
+            }
+            if matches!(result, TurnResult::Completed { .. }) {
+                h.turns = h.turns.saturating_add(1);
+                h.thread_refused = None;
+                h.content_refused.clear();
+            }
+        }
+        if *h == before {
+            return;
+        }
+        let conversation = s.conversation.clone();
+        self.put_session(s);
+        self.check_renewal(&conversation);
+    }
+
+    /// This message was refused for its content often enough in this
+    /// session: it is kept for the human, not sent again by itself.
+    pub(crate) fn content_exhausted(&self, sid: &SessionId, oid: &OriginalId) -> bool {
+        self.state.sessions.get(sid).is_some_and(|s| {
+            s.health
+                .content_refused
+                .iter()
+                .any(|(o, n, _)| o == oid && *n >= CONTENT_REFUSALS)
+        })
+    }
+
+    /// Completed turns of each session, from the stored turns: an open
+    /// derives them again, so a store of an earlier release (no count) or a
+    /// rollback in between counts what it served (#1822 review).
+    pub(crate) fn recount_served(&mut self) {
+        let mut served: BTreeMap<SessionId, u32> = BTreeMap::new();
+        for t in self.state.turns.values() {
+            if !t.handover
+                && matches!(
+                    t.state,
+                    TurnState::Finished {
+                        result: TurnResult::Completed { .. },
+                        ..
+                    }
+                )
+            {
+                *served.entry(t.session.clone()).or_default() += 1;
+            }
+        }
+        let stale: Vec<_> = self
+            .state
+            .sessions
+            .values()
+            .filter(|s| s.state != SessionState::Archived)
+            .filter(|s| served.get(&s.id).copied().unwrap_or(0) != s.health.turns)
+            .cloned()
+            .collect();
+        for mut s in stale {
+            s.health.turns = served.get(&s.id).copied().unwrap_or(0);
+            self.put_session(s);
+        }
+    }
+
     /// The policy, applied to the conversation's current session: a warning
-    /// once per approach, a renewal due once a threshold is reached.
+    /// once per approach, a renewal due once a threshold is reached, unless
+    /// the limit on renewals in a row holds it.
     pub(crate) fn check_renewal(&mut self, conversation: &ConversationId) {
         let Some(mut conv) = self.state.conversations.get(conversation).cloned() else {
             return;
@@ -572,32 +750,38 @@ impl Core {
             && s.health
                 .postponed_until
                 .is_some_and(|until| s.health.turns < until);
-        // A session that never completed a turn is not renewed by the
-        // policy: a renewed one the provider refuses too is shown, not
-        // renewed again in a loop (#1817).
-        let served = s.health.turns > 0;
         let pending = conv.renewal.as_ref().filter(|r| r.session == s.id);
-        if let Some(reason) = a.due.clone().filter(|_| !postponed && served) {
-            if pending.is_none() {
-                conv.renewal = Some(Renewal {
-                    reason: reason.clone(),
-                    by: Author::Core,
-                    at: self.now,
-                    session: s.id.clone(),
-                    automatic: true,
-                    refusal: a.refusal,
-                    turn: None,
-                    handover: None,
-                    failed: None,
-                });
-                self.put_conversation(conv);
-                self.emit(EventKind::RenewalDue {
-                    conversation: conversation.clone(),
-                    session: s.id.clone(),
-                    by: Author::Core,
-                    reason,
-                });
+        if let Some(reason) = a.due.clone().filter(|_| !postponed) {
+            if pending.is_some() {
+                return;
             }
+            if let Some(why) = self.renewal_limit(&conv, &s.health, &t, a.refusal) {
+                if conv.renewal_stalled.is_none() && why.1 {
+                    conv.renewal_stalled = Some(why.0.clone());
+                    self.put_conversation(conv);
+                    self.notice_home(
+                        conversation,
+                        Vec::new(),
+                        format!(
+                            "Automatic session renewal stopped: {}. The session stays as it is ({reason}). Send /renew to renew it anyway.",
+                            why.0
+                        ),
+                    );
+                }
+                return;
+            }
+            conv.renewal = Some(Renewal {
+                reason,
+                by: Author::Core,
+                at: self.now,
+                session: s.id.clone(),
+                automatic: true,
+                refusal: a.refusal,
+                turn: None,
+                handover: None,
+                failed: None,
+            });
+            self.put_conversation(conv);
             return;
         }
         if a.due.is_some() {
@@ -605,48 +789,120 @@ impl Core {
         }
         match a.soon.filter(|_| !postponed) {
             Some((reason, when)) if s.health.warned.is_none() => {
+                let once = s.health.postponed_until.is_none();
+                let (being, human) = if once {
+                    (
+                        " To postpone it once, call the `renew` tool with `later: true`.",
+                        " Send /renew to renew now, or /renew later to postpone it once.",
+                    )
+                } else {
+                    (
+                        " It was postponed once already.",
+                        " Send /renew to renew now; it was postponed once already.",
+                    )
+                };
                 s.health.warned = Some(reason.clone());
                 s.health.warn_being = Some(format!(
-                    "[Gateway notice: a renewal of this native session is coming {when}: {reason}. Before it, finish or park your work, keep durable lessons in your memory (DMK), and tell the humans and daimons what needs coordinating. You will write a continuity handover first; the new session starts from it. To postpone it once, call the `renew` tool with `later: true`.]"
+                    "[Gateway notice: a renewal of this native session is coming {when}: {reason}. Before it, finish or park your work, keep durable lessons in your memory (DMK), and tell the humans and daimons what needs coordinating. You will write a continuity handover first; the new session starts from it.{being}]"
                 ));
-                let sid = s.id.clone();
+                s.health.warn_turn = None;
                 self.put_session(s);
                 self.notice_home(
                     conversation,
                     Vec::new(),
-                    format!(
-                        "Session renewal coming {when}: {reason}. Send /renew to renew now, or /renew later to postpone it once."
-                    ),
+                    format!("Session renewal coming {when}: {reason}.{human}"),
                 );
-                self.emit(EventKind::RenewalWarned {
-                    conversation: conversation.clone(),
-                    session: sid,
-                    reason,
-                });
             }
             // The signal receded (a compaction, say): the next approach is
             // warned again.
             None if s.health.warned.is_some() && !postponed => {
                 s.health.warned = None;
                 s.health.warn_being = None;
+                s.health.warn_turn = None;
                 self.put_session(s);
             }
             _ => {}
         }
     }
 
-    /// The warning the conversation reads in its next turn, taken once.
-    pub(crate) fn take_warning(&mut self, sid: &SessionId) -> Option<String> {
+    /// Why the policy may not renew this session now, and whether that is a
+    /// stall to tell the human (false: it only waits for served turns). A
+    /// session must serve `min_turns` completed turns (one for a refusal of
+    /// the thread), so a renewed session the provider refuses too is shown,
+    /// not renewed again; and at most `max_automatic` automatic renewals
+    /// happen within `window_ms`.
+    fn renewal_limit(
+        &self,
+        conv: &Conversation,
+        h: &SessionHealth,
+        t: &RenewalThresholds,
+        refusal: bool,
+    ) -> Option<(String, bool)> {
+        let recent = conv
+            .renewals
+            .iter()
+            .filter(|at| at.plus(t.window_ms) > self.now)
+            .count();
+        if recent >= t.max_automatic as usize {
+            let hours = t.window_ms / (60 * 60 * 1000);
+            return Some((
+                format!("{recent} automatic renewals within {hours} hours"),
+                true,
+            ));
+        }
+        let needed = if refusal { 1 } else { t.min_turns.max(1) };
+        if h.turns < needed {
+            // A renewed session that the provider refuses before it served
+            // anything: renewing again would loop.
+            let stall = refusal && !conv.renewals.is_empty();
+            return Some((
+                "the provider refuses the new session too, before it served a turn".into(),
+                stall,
+            ));
+        }
+        None
+    }
+
+    /// The warning the conversation reads in this turn's prompt, if any. It
+    /// stays until this turn commits (`warning_committed`): a turn refused or
+    /// withdrawn before gives it to the next one.
+    pub(crate) fn take_warning(&mut self, sid: &SessionId, turn: &TurnId) -> Option<String> {
         let mut s = self.state.sessions.get(sid).cloned()?;
-        let text = s.health.warn_being.take()?;
-        self.put_session(s);
+        let text = s.health.warn_being.clone()?;
+        if s.health.warn_turn.as_ref() != Some(turn) {
+            s.health.warn_turn = Some(turn.clone());
+            self.put_session(s);
+        }
         Some(text)
     }
 
+    /// The turn that carried the warning reached the harness: it is given.
+    pub(crate) fn warning_committed(&mut self, sid: &SessionId, turn: &TurnId) {
+        if let Some(mut s) = self.state.sessions.get(sid).cloned()
+            && s.health.warn_turn.as_ref() == Some(turn)
+        {
+            s.health.warn_turn = None;
+            s.health.warn_being = None;
+            self.put_session(s);
+        }
+    }
+
+    /// The turn that carried the warning ended before it reached the
+    /// harness: the next turn carries it.
+    pub(crate) fn warning_not_given(&mut self, sid: &SessionId, turn: &TurnId) {
+        if let Some(mut s) = self.state.sessions.get(sid).cloned()
+            && s.health.warn_turn.as_ref() == Some(turn)
+        {
+            s.health.warn_turn = None;
+            self.put_session(s);
+        }
+    }
+
     /// The conversation is at rest in an open session (no turn, its worker
-    /// ready and nothing left of the last turn): a renewal that is due runs
-    /// its handover turn, and one whose handover is over renews the session.
-    /// True when it took the rest: nothing else starts now.
+    /// ready, nothing left of the last turn, no stop and no hold): a renewal
+    /// that is due runs its handover turn, and one whose handover is over
+    /// renews the session. True when it took the rest: nothing else starts
+    /// now.
     pub(crate) fn renewal_at_rest(&mut self, conv: &Conversation, sid: &SessionId) -> bool {
         let Some(mut r) = conv.renewal.clone() else {
             return false;
@@ -657,24 +913,27 @@ impl Core {
             self.put_conversation(c);
             return false;
         }
+        // A stop or a hold keeps everything as it is, a written handover
+        // too, until it is released (#1822 review).
+        if conv.stop.is_some() || self.held(&conv.id, sid) {
+            return false;
+        }
         if r.ready() {
             if self.at_rest(conv).is_ok() && !self.may_run(&conv.id) {
                 self.finish_renewal(conv.clone(), r);
             }
             return true;
         }
-        if conv.stop.is_some() || self.held(&conv.id, sid) {
-            return false;
-        }
         // A handover turn that is over without a result for the renewal (it
-        // never committed): it runs again now.
+        // never committed, or was stopped): it runs again now.
         r.turn = None;
         self.start_handover(conv, sid, r);
         true
     }
 
     /// The session cannot serve (fenced): a due renewal whose handover has
-    /// not started renews it at once, from the core's seed.
+    /// not started renews it at once, from the core's seed, unless a stop
+    /// or a hold keeps it.
     pub(crate) fn renewal_unserved(&mut self, conv: &Conversation, sid: &SessionId) {
         let Some(mut r) = conv.renewal.clone().filter(|r| &r.session == sid) else {
             return;
@@ -684,7 +943,13 @@ impl Core {
             .sessions
             .get(sid)
             .is_some_and(|s| matches!(s.state, SessionState::Fenced { .. }));
-        if !fenced || r.turn.is_some() || self.at_rest(conv).is_err() || self.may_run(&conv.id) {
+        if !fenced
+            || r.turn.is_some()
+            || conv.stop.is_some()
+            || self.held(&conv.id, sid)
+            || self.at_rest(conv).is_err()
+            || self.may_run(&conv.id)
+        {
             return;
         }
         if r.failed.is_none() && r.handover.is_none() {
@@ -711,7 +976,9 @@ impl Core {
             id: turn.clone(),
             session: sid.clone(),
             conversation: conv.id.clone(),
-            kind: TurnKind::Handover,
+            // Stored as a turn of no originals, so that the previous release
+            // reads it; the mark says what it is.
+            kind: TurnKind::Originals,
             originals: Vec::new(),
             state: TurnState::Preparing,
             started_at: self.now,
@@ -726,22 +993,62 @@ impl Core {
             read: Vec::new(),
             heard: Vec::new(),
             messages: 0,
+            handover: true,
         });
         r.turn = Some(turn.clone());
         let mut c = conv.clone();
         c.renewal = Some(r);
         self.put_conversation(c);
         // Its own notice is the handover prompt.
-        self.take_warning(sid);
+        if let Some(mut s) = self.state.sessions.get(sid).cloned()
+            && (s.health.warn_being.is_some() || s.health.warn_turn.is_some())
+        {
+            s.health.warn_being = None;
+            s.health.warn_turn = None;
+            self.put_session(s);
+        }
+        // A human message that waits is told why (#1822 review).
+        let waiting: Vec<OriginalId> = self
+            .state
+            .idx
+            .queued
+            .get(&conv.id)
+            .into_iter()
+            .flatten()
+            .filter(|o| {
+                self.state
+                    .originals
+                    .get(*o)
+                    .is_some_and(|o| o.author.is_human())
+            })
+            .cloned()
+            .collect();
+        if !waiting.is_empty() {
+            let minutes = self.config.renewal.handover_max_ms.div_ceil(60_000);
+            self.notice_home(
+                &conv.id,
+                waiting,
+                format!(
+                    "Your message waits for the session renewal: the conversation writes its handover first (at most {minutes} minutes), and the new session takes your message."
+                ),
+            );
+        }
         self.emit(EventKind::TurnStarted {
             turn: turn.clone(),
             conversation: conv.id.clone(),
+        });
+        // A compaction's record goes to the handover turn as to any prompt
+        // (#1810).
+        let continuity = self.continuity_due(sid).map(|(at, block)| {
+            self.links.entry(sid.clone()).or_default().reseed = Some((turn.clone(), at));
+            block
         });
         self.send(
             sid,
             Request::Prepare {
                 turn,
                 inputs: vec![input],
+                continuity,
             },
         );
     }
@@ -809,9 +1116,44 @@ impl Core {
     /// A handover turn that runs past the policy's bound is stopped: the
     /// core's seed stands in.
     pub(crate) fn handover_overdue(&self, t: &Turn) -> bool {
-        t.kind == TurnKind::Handover
+        t.handover
             && t.state == TurnState::Running
             && t.started_at.plus(self.config.renewal.handover_max_ms) <= self.now
+    }
+
+    /// The goal ran before the renewal and nothing holds it: its last step
+    /// (handover turns aside) was a continuation that completed, or a resume
+    /// was armed already. A goal whose step waits for a human,
+    /// reconciliation or a quota reset keeps waiting (#1822 review).
+    fn goal_was_running(&self, conversation: &ConversationId) -> bool {
+        let active = self
+            .state
+            .goals
+            .get(conversation)
+            .is_some_and(|g| g.status == GoalStatus::Active);
+        if !active {
+            return false;
+        }
+        if self.resume.contains_key(conversation) {
+            return true;
+        }
+        let last = self
+            .state
+            .turns
+            .values()
+            .filter(|t| &t.conversation == conversation)
+            .filter(|t| !t.handover && t.state != TurnState::Withdrawn)
+            .max_by(|a, b| (a.started_at, &a.id).cmp(&(b.started_at, &b.id)));
+        last.is_some_and(|t| {
+            matches!(t.kind, TurnKind::Continuation { .. })
+                && matches!(
+                    t.state,
+                    TurnState::Finished {
+                        result: TurnResult::Completed { .. },
+                        ..
+                    }
+                )
+        })
     }
 
     fn finish_renewal(&mut self, mut conv: Conversation, r: Renewal) {
@@ -821,11 +1163,13 @@ impl Core {
             .and_then(|sid| self.state.sessions.get(sid))
             .and_then(|s| s.native_session.clone())
             .unwrap_or_else(|| "unknown".into());
+        let record = self.renewal_record(&conv.id);
         let seed = renewal_seed(
             &previous,
             &r.reason,
             r.handover.as_deref(),
             r.failed.as_deref(),
+            record.as_deref(),
         );
         let note = match (&r.handover, &r.failed) {
             (Some(_), _) => " It starts from a handover the conversation wrote.".to_string(),
@@ -835,33 +1179,52 @@ impl Core {
             (None, None) => String::new(),
         };
         let id = conv.id.clone();
+        let resume = self.goal_was_running(&id);
         conv.renewal = None;
+        conv.renewal_stalled = None;
+        if r.automatic {
+            let window = self
+                .config
+                .renewal
+                .of(conv.harness.as_ref().map_or("", |h| h.as_str()))
+                .window_ms;
+            let now = self.now;
+            conv.renewals.retain(|at| at.plus(window) > now);
+            conv.renewals.push(now);
+        }
         let handover = r.handover.is_some();
         self.renew_now(conv, r.by, r.reason, Some(seed), Some(note), handover);
-        // What the refusing thread left unsent goes to the new session now.
-        let retained: Vec<OriginalId> = self
-            .state
-            .idx
-            .retained
-            .iter()
-            .filter_map(|o| self.state.originals.get(o))
-            .filter(|o| o.conversation == id)
-            .filter(|o| {
-                !matches!(
-                    o.phase,
-                    Phase::RetainedUnsent {
-                        reason: RefusalReason::Quota,
-                        ..
-                    }
-                )
-            })
-            .map(|o| o.id.clone())
-            .collect();
-        for oid in retained {
-            self.force_phase(&oid, Phase::Queued);
+        // What the refusing thread left unsent goes to the new session now;
+        // any other renewal leaves each retry at its time (a quota's reset
+        // always).
+        if r.refusal {
+            let retained: Vec<OriginalId> = self
+                .state
+                .idx
+                .retained
+                .iter()
+                .filter_map(|o| self.state.originals.get(o))
+                .filter(|o| o.conversation == id)
+                .filter(|o| {
+                    !matches!(
+                        o.phase,
+                        Phase::RetainedUnsent {
+                            reason: RefusalReason::Quota,
+                            ..
+                        }
+                    )
+                })
+                .map(|o| o.id.clone())
+                .collect();
+            for oid in retained {
+                self.force_phase(&oid, Phase::Queued);
+            }
         }
-        // No stop hook outlives the old session: the goal is resumed here.
-        self.arm_resume(&id);
+        // No stop hook outlives the old session: a goal that was running is
+        // resumed here, one that waits keeps waiting.
+        if resume {
+            self.arm_resume(&id);
+        }
     }
 
     /// Renews the session now: a new one at the next revision with this seed,
@@ -937,6 +1300,8 @@ mod tests {
         assert_eq!(p.of("alpha").max_compactions, Some(3));
         assert_eq!(p.of("beta").max_compactions, None);
         assert_eq!(p.of("beta").warn_turns, 5);
+        assert_eq!(p.of("beta").min_turns, 3);
+        assert_eq!(p.of("beta").max_automatic, 3);
     }
 
     #[test]
@@ -1004,15 +1369,24 @@ mod tests {
 
     #[test]
     fn the_seed_carries_the_handover_or_says_why_not() {
-        let s = renewal_seed("n1", "r", Some("state"), None);
+        let s = renewal_seed("n1", "r", Some("state"), None, None);
         assert!(
             s.starts_with("Continuity seed: this conversation continues from native session n1")
         );
         assert!(
             s.contains("[Handover you wrote before the renewal]\nstate\n[End of the handover]")
         );
-        let s = renewal_seed("n1", "r", None, Some("refused"));
+        let s = renewal_seed(
+            "n1",
+            "r",
+            None,
+            Some("refused"),
+            Some("- human:1 wrote: hi"),
+        );
         assert!(s.contains("No handover could be written (refused)"));
+        assert!(s.ends_with(&format!(
+            "{RECORD_OPEN}\n- human:1 wrote: hi\n{RECORD_CLOSE}"
+        )));
         let long = "é".repeat(HANDOVER_MAX_BYTES);
         let b = bounded(&long, HANDOVER_MAX_BYTES);
         assert!(b.len() < HANDOVER_MAX_BYTES + 64 && b.contains("left out"));

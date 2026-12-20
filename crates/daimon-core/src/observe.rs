@@ -85,6 +85,9 @@ pub struct ConversationView {
     /// A renewal of the session that is due (`renewal_due`), with its
     /// handover turn once that started (#1822).
     pub renewal_due: Option<Renewal>,
+    /// Automatic renewal stopped for this conversation: why, as its human
+    /// was told (the policy's limit on renewals in a row).
+    pub renewal_stalled: Option<String>,
 }
 
 /// One original.
@@ -618,6 +621,7 @@ impl Core {
                     kept_texts: c.kept_texts.clone(),
                     health: session.map(|s| s.health.clone()).unwrap_or_default(),
                     renewal_due: c.renewal.clone(),
+                    renewal_stalled: c.renewal_stalled.clone(),
                 }
             })
             .collect();
@@ -676,7 +680,7 @@ impl Core {
                 conversation: t.conversation.clone(),
                 session: t.session.clone(),
                 continuation: matches!(t.kind, TurnKind::Continuation { .. }),
-                handover: t.kind == TurnKind::Handover,
+                handover: t.handover,
                 state: match &t.state {
                     TurnState::Preparing => "preparing",
                     TurnState::Running => "running",

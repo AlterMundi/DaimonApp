@@ -31,6 +31,7 @@ fn turn(n: u64, session: &str, at: u64, result: TurnResult) -> TurnView {
         conversation: ConversationId::new(KEY),
         session: SessionId::new(session),
         continuation: false,
+        handover: false,
         state: "finished".into(),
         result: Some(result),
         originals: Vec::new(),
@@ -87,6 +88,9 @@ fn conv(session: &str, session_state: &str) -> ConversationView {
         goal_waiting: None,
         kept_texts: Vec::new(),
         compacted: None,
+        health: daimon_core::model::SessionHealth::default(),
+        renewal_due: None,
+        renewal_stalled: None,
     }
 }
 

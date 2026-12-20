@@ -87,9 +87,11 @@ KEYS = {'step_words', 'steer_late', 'steer_order', 'start_reply_late', 'reply', 
         # answers again, all before the turn's own answer.
         'subagent'}
 
-# What the Gateway gives after a compaction quotes earlier messages, their
-# directives with them: a model does not act on a quote (#1802).
-RECORD = re.compile(r'\[Gateway record after a compaction of your context\].*?\[end of the Gateway record\]', re.S)
+# What the Gateway gives after a compaction, and in a renewed session's seed,
+# quotes earlier messages, their directives with them: a model does not act
+# on a quote (#1802, #1822).
+RECORD = re.compile(r'\[Gateway record (?:after a compaction of your context|of this conversation)\]'
+                    r'.*?\[end of the Gateway record\]', re.S)
 
 
 def compactions(d):

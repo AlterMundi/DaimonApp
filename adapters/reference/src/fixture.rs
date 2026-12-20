@@ -102,8 +102,9 @@ struct Directives {
     steer_ack_late: bool,
     draft: Option<String>,
     file: Option<String>,
-    /// #1822: the harness reports these compactions, this resume size, or
-    /// refuses the whole thread from now on (one with a history).
+    /// #1822: the harness compacts this many times, reports this resume
+    /// size, or refuses every prompt of the thread from now on for its
+    /// content (one with a history).
     compactions: Option<u32>,
     resume_mib: Option<u64>,
     refuse_thread: bool,
@@ -650,11 +651,15 @@ impl Fixture {
             });
             return;
         }
-        if directives.compactions.is_some() || directives.resume_mib.is_some() {
+        for _ in 0..directives.compactions.unwrap_or(0) {
+            Self::emit(&AdapterEvent::Compacted {
+                turn: Some(turn.clone()),
+            });
+        }
+        if let Some(mib) = directives.resume_mib {
             Self::emit(&AdapterEvent::Health {
                 health: HealthReport {
-                    compactions: directives.compactions,
-                    resume_bytes: directives.resume_mib.map(|m| m * 1024 * 1024),
+                    resume_bytes: Some(mib * 1024 * 1024),
                     ..HealthReport::default()
                 },
             });
@@ -666,9 +671,11 @@ impl Fixture {
             self.persist();
         }
         if self.record.refuses {
+            // Each turn is refused for its content; whether that is the
+            // thread's is the core's to tell (two different messages).
             Self::emit(&AdapterEvent::Health {
                 health: HealthReport {
-                    thread_refused: Some("the fixture provider refuses this thread".into()),
+                    refused_content: Some(true),
                     ..HealthReport::default()
                 },
             });

@@ -322,14 +322,10 @@ impl Core {
         if let Some(turn) = self.live_turn(&sid) {
             // Nothing is steered into a handover turn: it waits for the new
             // session (#1822).
-            if turn.state == TurnState::Running && turn.kind != TurnKind::Handover {
+            if turn.state == TurnState::Running && !turn.handover {
                 self.offer_steers(&conv.id, &sid, &turn);
                 self.steer_by_rest(&conv.id, &sid, &turn);
             }
-            return;
-        }
-        // A renewal that is due takes the rest first (#1822).
-        if self.renewal_at_rest(&conv, &sid) {
             return;
         }
         if conv.stop.is_some() {
@@ -338,6 +334,11 @@ impl Core {
             return;
         }
         if self.held(&conv.id, &sid) {
+            return;
+        }
+        // A renewal that is due takes the rest first, once no stop and no
+        // hold keeps the conversation as it is (#1822).
+        if self.renewal_at_rest(&conv, &sid) {
             return;
         }
         if self.chain_spent(&conv) && self.queued_of(id).any(waits_on_brake) {
@@ -590,7 +591,7 @@ impl Core {
             last.text.push_str(CUT_BEFORE);
         }
         // A renewal is coming: the conversation reads it once (#1822).
-        if let Some(warning) = self.take_warning(sid)
+        if let Some(warning) = self.take_warning(sid, &turn_id)
             && let Some(last) = inputs.last_mut()
         {
             last.text.push_str("\n\n");
@@ -615,6 +616,7 @@ impl Core {
             read: Vec::new(),
             heard: Vec::new(),
             messages: 0,
+            handover: false,
         });
         self.emit(EventKind::TurnStarted {
             turn: turn_id.clone(),

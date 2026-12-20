@@ -55,11 +55,11 @@ pub use module::{
     ModuleRefusal, ModuleSet,
 };
 pub use queue::{Incoming, Received};
-pub use wait::{Watch, look};
 pub use renewal::{
-    HANDOVER_MAX_BYTES, RenewalOverrides, RenewalPolicy, RenewalThresholds, handover_prompt,
-    renewal_seed,
+    CONTENT_REFUSALS, CONTENT_THREAD, HANDOVER_MAX_BYTES, RenewalOverrides, RenewalPolicy,
+    RenewalThresholds, handover_prompt, renewal_seed,
 };
+pub use wait::{Watch, look};
 
 /// Tunables of the core. Every bound of F12 is here.
 #[derive(Debug, Clone)]

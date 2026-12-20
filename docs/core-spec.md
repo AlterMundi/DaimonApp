@@ -980,57 +980,92 @@ lost:
   worker, when the revision changes and after a compaction; otherwise a short
   reference to the revision and `goal_get`.
 
-#### Session renewal (1.13, #1822)
+#### Session renewal (1.14, #1822)
 
 A native session can outgrow what its harness handles well: compactions lose
 context, a resume payload grows past comfort, the context stays at its window,
 or the provider refuses the whole thread. The renewal is the core's, the same
 for every harness.
 
-- **Measure.** An adapter sends `health` with what its harness tells, and
-  never guesses: `context_tokens`/`context_window` at most once per turn,
-  `compactions` as new ones since its last report, `resume_bytes` when it
-  reads (or loads) the session, and `thread_refused` only for a refusal that
-  repeats for the thread (never one turn's content, never a quota). The core
-  keeps the latest of each on the session (`observe`: `conversations[].health`).
-  The controller's `renew {later?}` lets the conversation ask for its renewal,
-  or postpone a coming one once.
+- **Measure.** An adapter sends what its harness tells, and never guesses:
+  each compaction is its `compacted` event (1.13, #1802), counted once per
+  event; `health` carries `context_tokens`/`context_window` at most once per
+  turn, `resume_bytes` where the harness tells what it reads to resume,
+  `replay_bytes` where the adapter only sees a replay near a resume
+  (advisory: shown, never a trigger), `refused_content` for the running turn
+  refused before any work for its content, and `thread_refused` only where
+  the provider states it for the thread. The core keeps the latest of each on
+  the session (`observe`: `conversations[].health`). The controller's
+  `renew {later?}` lets the conversation ask for its renewal, or postpone a
+  coming one once.
 
   | Harness | Reports | Cannot report |
   |---|---|---|
-  | Claude (`sdk`, `agent-sdk`) | context of the turn's last model call (input, cache and output tokens of its usage) and the window (`modelUsage[].contextWindow` of the result); each `compact_boundary` | resume bytes (it resumes from its local transcript, no relay limit); a whole-thread refusal (Claude's refusals are per turn) |
-  | Codex (`app-server`) | `last.totalTokens` and `modelContextWindow` of the turn's last `thread/tokenUsage/updated`; a `contextCompaction` item or `thread/compacted` (once per turn); a whole-thread refusal: two prompts in a row refused before any work as flagged content (each such refusal is `refused_before_work`, so its message is kept and sent again) | resume bytes (the app-server does not tell them) |
-  | Antigravity (ACP) | the last `usage_update` (`used`/`size`) of a prompt; the bytes of the `session/load` replay, the closest the adapter sees to agy's own resume payload (#1820) | compactions (ACP tells none); a whole-thread refusal (its refusals are not typed) |
+  | Claude (`sdk`, `agent-sdk`) | context of the turn's last model call (input, cache and output tokens of its usage) and the window (`modelUsage[].contextWindow` of the result); each `compact_boundary` | resume bytes (it resumes from its local transcript, no relay limit); a refusal of the thread (its refusals are per turn) |
+  | Codex (`app-server`) | `last.totalTokens` and `modelContextWindow` of the turn's last `thread/tokenUsage/updated`; each compaction once (its `contextCompaction` item, and `thread/compacted` alone where no item came); `refused_content` for the running turn refused as flagged content with no step, word or tool before (outcome `refused_before_work`; a typed quota stays a quota, a refusal after work stays uncertain) | resume bytes (the app-server does not tell them); a refusal of the thread as such |
+  | Antigravity (ACP) | the last `usage_update` (`used`/`size`) of a prompt; `replay_bytes`: the bytes of a successful `session/load` replay, a different stream from the relay's own payload (#1820), so advisory | compactions (ACP tells none); a refusal of the thread (its refusals are not typed) |
 
+- **A refused thread** is the core's to tell, from `refused_content`: two
+  turns in a row refused that way, each carrying messages no earlier turn of
+  the streak carried (`CONTENT_THREAD`). A retry of the same message proves
+  nothing; anything else in between (a busy harness, a completed turn, any
+  other refusal) ends the streak, and a word for no running turn counts for
+  nothing. Each such refusal keeps its messages for a retry; a message
+  refused `CONTENT_REFUSALS` (3) times in a session is kept for the human,
+  told once, and not sent again by itself. Neither the human's notice nor
+  the next prompt carries the provider's words.
 - **Policy.** Thresholds per harness name (`*` for all) in the entry's
-  `core.renewal`; defaults: 3 compactions, 48 MiB of resume, 900‰ of the
-  window for 3 reports in a row, a thread refusal at once. A session that has
-  not completed a turn is not renewed by the policy, so a renewed session the
-  provider refuses too is shown, not renewed in a loop. The renewal is marked
-  due (`conversations[].renewal_due`, event `renewal_due`).
+  `core.renewal`; defaults: 3 compactions, 48 MiB of `resume_bytes`, 900‰ of
+  the window for 3 reports in a row, a refusal of the thread at once. The
+  renewal is marked due (`conversations[].renewal_due`).
+- **No loop.** A session serves `min_turns` (3) completed turns before the
+  policy renews it (one for a refused thread), and at most `max_automatic`
+  (3) automatic renewals of a conversation happen within `window_hours`
+  (24). Past either limit after a renewal, the policy stops for that
+  conversation, the human is told once (`renewal_stalled` in `observe`), and
+  `/renew` still renews. Served turns are derived from the stored turns at
+  every open, so a store of an earlier release counts what it served.
 - **Warning.** Once per approach (a signal within `warn_turns` projected
   turns, 3, or past `warn_permille` of its threshold, 800‰; one compaction
   before the last), the human is told ("Session renewal coming …") and the
   conversation reads a short notice in its next turn (originals or the core's
   goal resume) to finish or park its work, save lessons to DMK and coordinate.
-  The human's `/renew later` or the conversation's `renew {later: true}`
-  postpones it once, by `postpone_turns` (3) completed turns.
-- **At rest only.** A due renewal waits for the conversation to be at rest
-  (no turn, nothing in flight; a stop or a hold waits too). A continuation
-  request is refused (`held`) meanwhile. Then the core runs one turn of its
-  own (kind `handover`): the conversation writes its continuity handover
-  (work state, open threads, decisions, where files live; lessons go to DMK).
-  Nothing is steered into it, and its answer is delivered to nobody; it is
-  bounded (16 KiB) and stopped after `handover_max_ms` (15 min).
+  The notice stays until a turn that carries it is committed: a turn refused
+  or withdrawn before gives it to the next one. The human's `/renew later`
+  or the conversation's `renew {later: true}` postpones it once, by
+  `postpone_turns` (3) completed turns; after that nothing advises postponing
+  again.
+- **At rest only.** A due renewal waits for the conversation to be at rest:
+  no turn, nothing in flight, no stop and no hold. A stop or a hold keeps
+  everything as it is, a handover already written too, until it is
+  released; a continuation request is refused (`held`) meanwhile. Then the
+  core runs one turn of its own (a turn of no originals marked `handover`):
+  the conversation writes its continuity handover (work state, open threads,
+  decisions, where files live; lessons go to DMK). A compaction's record
+  goes with it as with any prompt. Nothing is steered into it, a queued
+  human message is told why it waits, and its answer is delivered to nobody;
+  it is bounded (16 KiB) and stopped after `handover_max_ms` (15 min).
 - **Renewal.** The new session (next revision, same harness) is seeded with
-  the core's continuity seed and the handover; where the handover turn fails
-  (refused, cut, uncertain, empty, too slow), with the core's seed and why. The
-  old session is archived read-only, `session_renewed {by, reason, handover}`
-  is journaled, the human is told, what the old thread left unsent (not for a
-  quota) is sent again at once, and an active goal resumes. A session that
-  does not open (fenced) is renewed from the core's seed directly. The human's
-  `/renew` takes the same path; the operator's `renew_session` renews at once
-  (#1818). A stop during the handover turn runs it again after the resume.
+  the core's continuity seed, the handover, and the core's record of the
+  conversation with the human (#1810's block, 12 KiB, under
+  `[Gateway record of this conversation]`; what waits to be sent is left out,
+  it comes as messages); where the handover turn fails (refused, cut,
+  uncertain, empty, too slow), with the seed, the record and why. The old
+  session is archived read-only, `session_renewed {by, reason, handover}` is
+  journaled and the human is told. After a refused thread, what it left
+  unsent (not for a quota) is sent again at once; any other renewal leaves
+  each retry at its time. A goal that was running (its last step a completed
+  continuation, or a resume armed) is resumed; one whose step waits for a
+  human, a reconciliation or a quota reset keeps waiting, handover turns
+  aside. A session that does not open (fenced) is renewed from the seed
+  directly, also only once no stop or hold keeps it. The human's `/renew`
+  takes the same path from every surface; the operator's `renew_session`
+  renews at once (#1818).
+- **Rollback.** What renewal stores reads in the release before it: the
+  handover turn is an `originals` turn with no originals, every mark a field
+  that release ignores, and no event of a kind it does not know is
+  journaled. `crates/daimon-core/tests/rollback.rs` checks every step
+  against that release's schema (`tests/fixtures/previous-release-store.json`).
 
 ### A.4 Minimal reference harness and conformance suite
 

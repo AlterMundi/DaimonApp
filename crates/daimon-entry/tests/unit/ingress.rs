@@ -159,6 +159,26 @@ fn the_old_engines_recognition_is_applied_as_it_is() {
             Some("resume"),
         ),
         ("pará todo", json!({"stop_phrase": true}), Some("stop")),
+        (
+            "/renew",
+            json!({"command": "/renew", "args": ""}),
+            Some("renew"),
+        ),
+        (
+            "/renew later",
+            json!({"command": "/renew", "args": "later"}),
+            Some("renew later"),
+        ),
+        (
+            "/renew the thread is stuck",
+            json!({"command": "/renew", "args": "the thread is stuck"}),
+            Some("renew:the thread is stuck"),
+        ),
+        (
+            "/dismiss",
+            json!({"command": "/dismiss", "args": ""}),
+            Some("dismiss"),
+        ),
     ];
     for (text, control, want) in cases {
         let got = item(
@@ -549,6 +569,38 @@ fn reserved_items_come_before_fresh_ones() {
     let (items, _) = gather(&mut s, &key).unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(items.iter().map(|e| e.seq).collect::<Vec<_>>(), [1, 2, 3]);
     assert_eq!(item(&config(), &items[1]), Item::Control("stop".into()));
+}
+
+/// #1822 review: the human's renewal is the same control from a surface
+/// that is not Telegram, and it reaches the core.
+#[test]
+fn renew_is_a_control_of_every_entry_point() {
+    let c = config();
+    for (payload, want) in [
+        (json!({"op": "renew"}), "renew"),
+        (json!({"op": "renew", "args": "now"}), "renew"),
+        (json!({"op": "renew", "args": "later"}), "renew later"),
+        (json!({"op": "renew", "later": true}), "renew later"),
+        (json!({"op": "renew", "reason": "stuck"}), "renew:stuck"),
+        (json!({"op": "dismiss"}), "dismiss"),
+    ] {
+        let got = item(&c, &entry(EntryPoint::Web, IngressKind::Control, payload));
+        assert_eq!(got, Item::Control(want.into()));
+    }
+    let store = daimon_core::store::Store::memory().unwrap_or_else(|e| panic!("{e}"));
+    let now = daimon_core::ids::Timestamp(1_000);
+    let mut core = daimon_core::engine::Core::open(store, crate::core_config(&c), now)
+        .unwrap_or_else(|e| panic!("{e}"));
+    crate::prepare(&mut core, &c, None).unwrap_or_else(|e| panic!("{e}"));
+    let conv = ConversationId::new(&c.conversation.id);
+    let author = crate::human(&c);
+    control(&mut core, now, &conv, "renew later", &author).unwrap_or_else(|e| panic!("{e}"));
+    assert!(core.observe().conversations[0].renewal_due.is_none());
+    control(&mut core, now, &conv, "renew:stuck", &author).unwrap_or_else(|e| panic!("{e}"));
+    let due = core.observe().conversations[0].renewal_due.clone();
+    assert_eq!(due.map(|r| r.reason).as_deref(), Some("stuck"));
+    // Nothing held: applied (the core tells the human so).
+    control(&mut core, now, &conv, "dismiss", &author).unwrap_or_else(|e| panic!("{e}"));
 }
 
 /// Review r4, item 1: no answer from the host leaves the item pending

@@ -551,10 +551,6 @@ pub enum TurnKind {
         /// Goal revision the continuation was checked against.
         goal_revision: u64,
     },
-    /// The core's own turn before a session renewal (#1822): the conversation
-    /// writes its continuity handover, which seeds the new session. Its
-    /// answer is never delivered; nothing is steered into it.
-    Handover,
 }
 
 /// Where a turn stands.
@@ -633,6 +629,14 @@ pub struct Turn {
     /// How many messages the turn completed while it ran (`message`).
     #[serde(default, skip_serializing_if = "is_zero")]
     pub messages: u32,
+    /// The core's own turn before a session renewal (#1822): the conversation
+    /// writes its continuity handover, which seeds the new session. Its
+    /// answer is never delivered; nothing is steered into it. Stored as an
+    /// `originals` turn with no originals and this mark, so that a core of
+    /// the previous release reads the store (a rollback): it sees a turn that
+    /// covers nothing.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub handover: bool,
 }
 
 impl Turn {
@@ -1458,12 +1462,18 @@ pub struct SessionHealth {
     /// the window.
     #[serde(skip_serializing_if = "is_zero")]
     pub near_window: u32,
-    /// Native compactions of this session's context seen so far.
+    /// Native compactions of this session's context seen so far (each
+    /// `compacted` event once).
     #[serde(skip_serializing_if = "is_zero")]
     pub compactions: u32,
     /// Bytes the harness reads to resume this native session.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub resume_bytes: Option<u64>,
+    /// Bytes an adapter measured near a resume where it cannot see the
+    /// harness's own payload (a replay of the session): shown, never a
+    /// trigger.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub replay_bytes: Option<u64>,
     /// Completed turns at the latest resume report.
     #[serde(skip_serializing_if = "is_zero")]
     pub resume_at: u32,
@@ -1475,9 +1485,26 @@ pub struct SessionHealth {
     /// words for it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub thread_refused: Option<String>,
-    /// Turns of this session that completed.
+    /// Turns of this session that completed (handover turns aside). Derived
+    /// again from the stored turns at every open.
     #[serde(skip_serializing_if = "is_zero")]
     pub turns: u32,
+    /// The live turn the adapter said was refused before any work as its
+    /// content (flagged), until that turn ends.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub content_turn: Option<crate::ids::TurnId>,
+    /// Turns in a row refused that way, each for messages none of the
+    /// earlier ones carried: two make a refusal of the whole thread.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub content_streak: u32,
+    /// The messages refused that way in this session, how often each, and
+    /// whether a turn of the current streak carried it.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub content_refused: Vec<(OriginalId, u32, bool)>,
+    /// The turn that carries the warning to the conversation: it is taken
+    /// once that turn commits, and given again if it never did.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub warn_turn: Option<crate::ids::TurnId>,
     /// When the latest report came.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reported_at: Option<Timestamp>,
@@ -1612,6 +1639,14 @@ pub struct Conversation {
     /// A renewal of its native session that is due (#1822).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub renewal: Option<Renewal>,
+    /// When its recent automatic renewals happened, the latest last: the
+    /// policy's limit on renewals in a row (#1822 review).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub renewals: Vec<Timestamp>,
+    /// Automatic renewal stopped here: why, as the human was told. Cleared by
+    /// the next renewal of any kind.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub renewal_stalled: Option<String>,
 }
 
 /// A text a native session wrote outside any turn, kept until the request

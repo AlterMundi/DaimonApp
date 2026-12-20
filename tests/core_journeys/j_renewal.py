@@ -11,6 +11,10 @@ from harness import TOPIC, Entry, binaries, check_j1_invariants, run
 
 ENTRY, ADAPTER = binaries()
 
+# A session renews after one served turn here: the journeys are short.
+CORE = {'turn_deadline_ms': 4000, 'interrupt_grace_ms': 500, 'retry_backoff_ms': 400,
+        'renewal': {'*': {'min_turns': 1}}}
+
 
 def topic(obs):
     return next(c for c in obs['conversations'] if c['id'] == 'topic')
@@ -30,7 +34,7 @@ def native_of(e, original):
 
 
 def renewal_is_warned_then_runs_at_rest_from_the_handover():
-    e = Entry(ENTRY, ADAPTER)
+    e = Entry(ENTRY, ADAPTER, core=CORE)
     try:
         u1, obs = settled(e, 'First [fixture:compactions=2]')
         old_session = topic(obs)['session']
@@ -71,27 +75,37 @@ def renewal_is_warned_then_runs_at_rest_from_the_handover():
 
 
 def a_refused_thread_falls_back_to_the_core_seed():
-    e = Entry(ENTRY, ADAPTER)
+    e = Entry(ENTRY, ADAPTER, core=CORE)
     try:
         settled(e, 'First')
+        # Every prompt of the thread is refused for its content from here
+        # on; one message, retried, proves nothing of the thread.
         u2, _ = e.bot.send(*TOPIC, 'Second [fixture:refuse_thread]')
+        e.wait_outcome(lambda o: e.telegram_original(o, u2), 'retained_unsent')
+        obs = e.idle(1.5)
+        assert topic(obs)['revision'] == 1 and topic(obs)['renewal_due'] is None, topic(obs)
+        # A second, different message refused too: the thread's.
+        u3, _ = e.bot.send(*TOPIC, 'Third')
         obs = e.wait('renewed', lambda o: topic(o)['revision'] == 2, timeout=20)
         handover = [t for t in obs['turns'] if t['handover']]
         assert handover and handover[0]['result']['result'] == 'refused_before_work', handover
         e.wait('told', lambda o: any('No handover could be written' in t and 'refuses this native thread' in t
                                      for t in seen(e, 'Session renewed')))
-        # The refused message goes on in the new session.
-        obs = e.wait_outcome(lambda o: e.telegram_original(o, u2), 'settled', timeout=20)
+        # The refused messages go on in the new session, seeded with the
+        # core's record.
+        for u in (u2, u3):
+            obs = e.wait_outcome(lambda o, u=u: e.telegram_original(o, u), 'settled', timeout=20)
         after = native_of(e, e.telegram_original(obs, u2)['id'])
         new = [r for r in after if r['seed']]
         assert len(new) == 1 and 'No handover could be written' in new[0]['seed'], after
+        assert '[Gateway record of this conversation]' in new[0]['seed'], new[0]['seed']
         check_j1_invariants(e, obs)
     finally:
         e.close()
 
 
 def the_human_postpones_once_and_renews():
-    e = Entry(ENTRY, ADAPTER)
+    e = Entry(ENTRY, ADAPTER, core=CORE)
     try:
         settled(e, 'First')
         e.bot.send(*TOPIC, '/renew later')

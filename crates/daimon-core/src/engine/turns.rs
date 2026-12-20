@@ -224,7 +224,10 @@ impl Core {
                 self.external_original(sid, id, label, text);
             }
             AdapterEvent::Background { tasks } => self.on_background(sid, tasks),
-            AdapterEvent::Compacted { .. } => self.on_compacted(sid),
+            AdapterEvent::Compacted { .. } => {
+                self.on_compacted(sid);
+                self.count_compaction(sid);
+            }
             AdapterEvent::Health { health } => self.on_health(sid, health),
         }
     }
@@ -465,6 +468,7 @@ impl Core {
         t.state = TurnState::Running;
         self.put_turn(t);
         self.continuity_prepared(sid, turn);
+        self.warning_committed(sid, turn);
         self.send(sid, Request::Commit { turn: turn.clone() });
     }
 
@@ -639,7 +643,9 @@ impl Core {
         if !turn.is_live() {
             return;
         }
-        if turn.kind == crate::model::TurnKind::Handover {
+        // A warning this turn carried and never gave goes with the next one.
+        self.warning_not_given(&turn.session, tid);
+        if turn.handover {
             // Its answer is the handover, delivered to nobody (#1822).
             turn.state = TurnState::Finished {
                 result: result.clone(),
@@ -660,9 +666,7 @@ impl Core {
             }
             return;
         }
-        if matches!(result, TurnResult::Completed { .. }) {
-            self.session_served(&turn.session);
-        }
+        self.renewal_turn_ended(&turn, &result);
         let past_deadline = self.past_deadline(&turn);
         if matches!(
             &result,
@@ -760,7 +764,14 @@ impl Core {
                 let reset = *reset;
                 let mut told = Vec::new();
                 for oid in &not_sent {
-                    let retry_at = reset.unwrap_or_else(|| self.now.plus(self.retry_delay(oid)));
+                    // Refused for its content often enough here: kept for
+                    // the human, not sent again by itself (#1822 review).
+                    let exhausted = self.content_exhausted(&turn.session, oid);
+                    let retry_at = if exhausted {
+                        super::renewal::NEVER
+                    } else {
+                        reset.unwrap_or_else(|| self.now.plus(self.retry_delay(oid)))
+                    };
                     self.force_phase(
                         oid,
                         Phase::RetainedUnsent {
@@ -771,15 +782,23 @@ impl Core {
                     if let Ok(o) = self.original(oid) {
                         if o.author.is_human() && !told.contains(&o.return_address.conversation) {
                             told.push(o.return_address.conversation.clone());
-                            self.notice(
-                                Some(&o.conversation),
-                                o.return_address.clone(),
-                                vec![o.id.clone()],
+                            let text = if exhausted {
+                                format!(
+                                    "Not started: the provider refused your message {} times before any work, for its content. It is kept and not sent again by itself; send it again in other words, or /renew.",
+                                    super::renewal::CONTENT_REFUSALS
+                                )
+                            } else {
                                 format!(
                                     "Not started ({}). Your message is kept and is sent again at {}.",
                                     reason_name(*reason),
                                     people_time(retry_at)
-                                ),
+                                )
+                            };
+                            self.notice(
+                                Some(&o.conversation),
+                                o.return_address.clone(),
+                                vec![o.id.clone()],
+                                text,
                             );
                         }
                     }
@@ -1010,7 +1029,7 @@ impl Core {
             );
             t.conversation == written.conversation
                 && t.originals.is_empty()
-                && t.kind != crate::model::TurnKind::Handover
+                && !t.handover
                 && uncertain
         };
         if self.state.turns.values().any(lost_step) {
@@ -1784,6 +1803,7 @@ impl Core {
         self.put_turn(t.clone());
         self.resume_ended(&t, ResumeEnd::Withdrawn);
         self.handover_ended(&t, None);
+        self.warning_not_given(&t.session, &t.id);
         for mut a in self.attempts_of(&t.id) {
             if a.state == AttemptState::Pending {
                 a.state = AttemptState::NotSent;
@@ -1816,6 +1836,7 @@ impl Core {
         });
         self.left = newest.into_keys().collect();
         self.recover_topics();
+        self.recount_served();
         let sending: Vec<Delivery> = self
             .state
             .deliveries
