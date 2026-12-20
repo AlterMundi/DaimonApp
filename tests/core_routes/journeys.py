@@ -580,7 +580,10 @@ def j16_goes_on(route):
     for how in (',repeat_continuations', ',tool_steps'):
         e = entry(route)
         try:
-            e.bot.send(*TOPIC, f'Go [fixture:goal=Wait for it{how},background=8000]')
+            # The work outlasts the check below at any wait scale: a fixed
+            # 8 s ended inside a scaled 4 s sleep, and the goal went on.
+            work = int(8000 * WAIT_SCALE)
+            e.bot.send(*TOPIC, f'Go [fixture:goal=Wait for it{how},background={work}]')
 
             def state(obs):
                 conv = next(c for c in obs['conversations'] if c['id'] == 'topic')
