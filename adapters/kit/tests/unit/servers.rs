@@ -271,10 +271,16 @@ fn gateway_controller_custody_writes_in_the_own_conversation() {
     let named = json!([{ "name": "gateway", "command": "/bin/sh", "args": ["--new-core-mcp", "x"],
                         "custody": custody }]);
     assert!(parse(&named).is_err(), "args select what custody sets");
-    let relative = json!({ "kind": "gateway_controller", "config": "gateway.toml", "chat_id": 100 });
-    assert!(refused(&json!({ "name": "gateway", "command": "/bin/sh", "custody": relative })).contains("absolute"));
-    let missing = json!({ "kind": "gateway_controller", "config": dir.path().join("none"), "chat_id": 100 });
-    let list = parse(&json!([{ "name": "gateway", "command": "/bin/sh", "custody": missing }])).expect("valid list");
+    let relative =
+        json!({ "kind": "gateway_controller", "config": "gateway.toml", "chat_id": 100 });
+    assert!(
+        refused(&json!({ "name": "gateway", "command": "/bin/sh", "custody": relative }))
+            .contains("absolute")
+    );
+    let missing =
+        json!({ "kind": "gateway_controller", "config": dir.path().join("none"), "chat_id": 100 });
+    let list = parse(&json!([{ "name": "gateway", "command": "/bin/sh", "custody": missing }]))
+        .expect("valid list");
     assert!(ready(&list, "100:8").is_err());
 }
 

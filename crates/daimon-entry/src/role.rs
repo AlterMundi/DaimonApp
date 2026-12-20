@@ -88,12 +88,18 @@ mod tests {
         let role: Role = serde_json::from_value(serde_json::json!({"name": "general"})).unwrap();
         assert_eq!(role.name, Name::General);
         let duties = role.duties().unwrap();
-        for named in ["interaction_controller", "consult", "matrix_response", "Sysops duties"] {
+        for named in [
+            "interaction_controller",
+            "consult",
+            "matrix_response",
+            "Sysops duties",
+        ] {
             assert!(duties.contains(named), "{named}");
         }
         assert!(serde_json::from_value::<Role>(serde_json::json!({"name": "other"})).is_err());
         assert!(
-            serde_json::from_value::<Role>(serde_json::json!({"name": "general", "typo": 1})).is_err()
+            serde_json::from_value::<Role>(serde_json::json!({"name": "general", "typo": 1}))
+                .is_err()
         );
     }
 
@@ -107,7 +113,10 @@ mod tests {
             use std::os::unix::fs::PermissionsExt as _;
             std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
         }
-        let role = Role { name: Name::General, duties: Some(file.clone()) };
+        let role = Role {
+            name: Name::General,
+            duties: Some(file.clone()),
+        };
         assert_eq!(role.duties().unwrap(), "Own duties");
         std::fs::write(&file, "  ").unwrap();
         assert!(role.duties().is_err());

@@ -2095,19 +2095,28 @@ mod tests {
             .unwrap();
         assert_eq!(instruction.phase, P::Queued);
         let journal = format!("instruction:{}", instruction.id);
-        assert!(store
-            .interaction_journaled_for_new_core(&instruction.id, 100, &journal)
-            .unwrap());
-        assert!(!store
-            .interaction_journaled_for_new_core(&instruction.id, 100, &journal)
-            .unwrap());
-        let kept = store.interaction_instruction(&instruction.id, 100).unwrap().unwrap();
+        assert!(
+            store
+                .interaction_journaled_for_new_core(&instruction.id, 100, &journal)
+                .unwrap()
+        );
+        assert!(
+            !store
+                .interaction_journaled_for_new_core(&instruction.id, 100, &journal)
+                .unwrap()
+        );
+        let kept = store
+            .interaction_instruction(&instruction.id, 100)
+            .unwrap()
+            .unwrap();
         assert_eq!(kept.phase, P::Cancelled);
         assert_eq!(kept.new_core_journal.unwrap()["journal"], journal.as_str());
         // Another human's view changes nothing.
-        assert!(!store
-            .interaction_journaled_for_new_core(&instruction.id, 200, &journal)
-            .unwrap());
+        assert!(
+            !store
+                .interaction_journaled_for_new_core(&instruction.id, 200, &journal)
+                .unwrap()
+        );
     }
 
     /// Harmonic Flow, 2026-12-09: a session's goal set reached the console an

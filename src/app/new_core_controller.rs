@@ -67,10 +67,7 @@ pub(super) const OPERATIONS: &[(&str, &str)] = &[
         "workflow_supersede",
         "Supersede a workflow at its revision.",
     ),
-    (
-        "workflow_finish",
-        "Finish a workflow at its revision.",
-    ),
+    ("workflow_finish", "Finish a workflow at its revision."),
     (
         "workflow_reported",
         "Record that a workflow return was reviewed.",
@@ -249,7 +246,12 @@ mod tests {
             assert!(operations.contains_key(wanted), "{wanted}");
         }
         // The old engine's own creation and routing stay with the core.
-        for refused in ["dispatch", "create", "session_request", "heartbeat_reported"] {
+        for refused in [
+            "dispatch",
+            "create",
+            "session_request",
+            "heartbeat_reported",
+        ] {
             assert!(!operations.contains_key(refused), "{refused}");
         }
     }
