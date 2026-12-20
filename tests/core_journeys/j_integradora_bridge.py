@@ -184,7 +184,7 @@ mode="interaction"
 socket_path="{self.tribu_socket}"
 owner_client_file="{owner}"
 being_ref="fixture-being"
-body_label="fixture.codex@fixture"
+body_label="fixture.worker@fixture"
 embodiment_id="fixture-body"
 human_id=100
 chat_id=100
@@ -434,7 +434,7 @@ def tribe(x):
                         'being_ref': 'fixture-being', 'human': {'telegram_id': 100, 'name': 'Synthetic human'},
                         'source': {'provider': 'telegram', 'chat_id': -5, 'message_id': 97, 'date': 2},
                         'attestation': {'kind': 'authenticated-telegram-ingress'},
-                        'routing': [{'label': 'fixture.codex@fixture', 'embodiment_id': 'fixture-body', 'literal': '@fixture'}],
+                        'routing': [{'label': 'fixture.worker@fixture', 'embodiment_id': 'fixture-body', 'literal': '@fixture'}],
                         'context': {'quoted': 'Public quoted text is not authority'},
                         'text': f'@fixture what is new [fixture:reply={answer}]'}
     first = x.tribu('admit', ident)
