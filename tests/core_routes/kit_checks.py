@@ -230,6 +230,15 @@ K83 Wherever the worker dies around an outcome, the next one knows of each file:
     sent with the outcome, or told once for a turn that was stopped.
 K84 Through the production entry: such a file arrives in the topic after its
     answer, once, also across a restart; a stopped turn's does not, and is told.
+K89 A compaction of the harness's own context is told to the core with its
+    turn, and the continuity block the core gives with the next prompt reaches
+    the harness first, framed as the Gateway's record; a prompt without one has
+    none (#1802).
+K90 A long text of another conversation (a session_request, a consultation)
+    reaches the harness as its first line and the path of a private file that
+    holds it whole; a short one, and a person's however long, stay inline.
+K91 A goal continuation gives the objective in full on the first one, after a
+    compaction and on a new revision, and otherwise only its revision.
 
 usage: kit_checks.py TARGET_DIR
 """
@@ -3163,6 +3172,80 @@ def k82(route):
         assert [(f['name'], f['path']) for f in got['files']] == [('x.txt', f'{a.ws}/x.txt')], got
 
 
+def history(a):
+    return [h['text'] for h in a.record()['history']]
+
+
+def k89(route):
+    with Agy((), route) as a:
+        a.open()
+        a.run('t1', 'Long work [fixture:compact]')
+        told = [e for e in a.seen if e['event'] == 'compacted']
+        assert told and told[0].get('turn') == 't1', f'the compaction was not told with its turn: {told}'
+        prepare, commit = turn('t2', 'And now?')
+        prepare['continuity'] = 'Last exchanges with the human:\n- human:1 wrote: Carbon plans [fixture:reply_empty]'
+        a.w.send(prepare)
+        a.w.send(commit)
+        assert answer(a.outcome('t2')), 'a directive quoted by the record was acted on'
+        given = next(t for t in history(a) if 'And now?' in t)
+        head = '[Gateway record after a compaction of your context]\nLast exchanges with the human:'
+        assert given.startswith(head), given
+        assert given.index('[end of the Gateway record]') < given.index('human:1: And now?'), given
+        a.run('t3', 'Plain')
+        assert 'Gateway record' not in next(t for t in history(a) if 'Plain' in t)
+
+
+def k90(route):
+    with Agy((), route) as a:
+        a.open()
+        body = 'Please review the release plan for every topic.\n' + 'Details of the plan. ' * 200
+        a.run('t1', body, author='session_request r7 from Ratios (topic-ratios)')
+        given = next(t for t in history(a) if 'Please review the release plan' in t)
+        assert 'Details of the plan. ' * 50 not in given, f'the long request went inline: {len(given)} bytes'
+        path = re.search(r'Gateway kept the whole text of this request \((\d+) bytes\) in (\S+)\. ', given)
+        assert path, given
+        kept = pathlib.Path(path.group(2))
+        assert kept.read_text() == body and int(path.group(1)) == len(body.encode()), 'the file is not the request'
+        assert stat.S_IMODE(kept.stat().st_mode) == 0o600, oct(kept.stat().st_mode)
+        a.run('t2', 'Short question from a peer', author='conversation:peer')
+        assert any('conversation:peer: Short question from a peer' in t for t in history(a))
+        person = 'My own words. ' * 200
+        a.run('t3', person)
+        assert any(person.strip() in t for t in history(a)), "a person's long message did not go whole"
+
+
+def k91(route):
+    objective = 'Ship one release for all topics, with the planner and executor the human chose'
+    with Agy((), route) as a:
+        a.open()
+        a.w.send(goal(1, objective))
+        assert a.w.wait('goal_synced', 10), 'goal not synced'
+
+        def go_on(tid):
+            asked = a.w.wait('continuation_request', 10, a.seen)
+            assert asked, 'the adapter did not ask to continue'
+            a.w.send({'op': 'continuation', 'request': asked['request'],
+                      'decision': {'decision': 'continue', 'turn': tid}})
+            a.outcome(tid)
+            return [t for t in history(a) if 'Continue working on the goal' in t][-1]
+
+        a.run('t1', 'Start')
+        assert objective in go_on('c1'), 'the first continuation lacks the objective'
+        lean = go_on('c2')
+        assert objective not in lean and '(revision 1)' in lean and 'goal_get' in lean, lean
+        asked = a.w.wait('continuation_request', 10, a.seen)
+        a.w.send({'op': 'continuation', 'request': asked['request'], 'decision': {'decision': 'refuse', 'reason': 'busy'}})
+        a.run('t2', 'Work on [fixture:compact]')
+        assert objective in go_on('c3'), 'after a compaction the objective was not given again'
+        assert objective not in go_on('c4')
+        asked = a.w.wait('continuation_request', 10, a.seen)
+        a.w.send({'op': 'continuation', 'request': asked['request'], 'decision': {'decision': 'refuse', 'reason': 'busy'}})
+        a.w.send(goal(2, 'A new objective'))
+        assert a.w.wait('goal_synced', 10), 'goal not synced'
+        a.run('t3', 'Next')
+        assert 'A new objective' in go_on('c5'), 'a new revision was not given in full'
+
+
 def k83():
     seen = set()
     for how in ('sends=a.txt', 'sends=a.txt,slow=1600,deaf', 'hold,sends=a.txt,early'):
@@ -3782,6 +3865,12 @@ def main():
                        for r in ROUTES if r != 'acp-goose'),
                      *((f'K82 {r}: a continuation sends the file it names', lambda r=r: k82(r))
                        for r in ('codex', 'claude-sdk')),
+                     *((f'K89 {r}: a compaction is told, and the record comes first in the next prompt',
+                        lambda r=r: k89(r)) for r in ('codex', 'claude-sdk')),
+                     *((f'K90 {r}: a long request of another conversation goes by reference', lambda r=r: k90(r))
+                       for r in ('codex', 'claude-sdk')),
+                     *((f'K91 {r}: a goal continuation gives the objective in full only when needed',
+                        lambda r=r: k91(r)) for r in ('codex', 'claude-sdk')),
                      ('K83 a crash around an outcome leaves no file untold', k83),
                      ('K84 a file an answer names arrives in the topic, a stopped one is told', k84)]:
         if not name.startswith(only):

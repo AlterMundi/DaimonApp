@@ -476,6 +476,9 @@ impl Sdk {
             "system" if v["subtype"] == "task_notification" => {
                 out.push(Native::Woken(v["tool_use_id"].as_str().map(Into::into)));
             }
+            // Claude compacted its context (auto or /compact): the core
+            // gives the next prompt what the summary lost (#1802).
+            "system" if v["subtype"] == "compact_boundary" => out.push(Native::Compacted),
             "system" if v["subtype"] == "background_tasks_changed" => {
                 self.background = v["tasks"].as_array().is_some_and(|t| !t.is_empty());
             }

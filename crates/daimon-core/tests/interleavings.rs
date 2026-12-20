@@ -272,7 +272,7 @@ impl World {
     fn work(&mut self, step: Step) -> bool {
         match step {
             Step::Prepare | Step::Busy if self.run.is_none() => {
-                let Some(Request::Prepare { turn, inputs }) =
+                let Some(Request::Prepare { turn, inputs, .. }) =
                     self.take(|r| matches!(r, Request::Prepare { .. }))
                 else {
                     return false;

@@ -329,6 +329,7 @@ pub fn old_to_core(m1: &Value, target: &Target) -> Result<ConversationBundle, Br
             identity: None,
             external_writes: false,
             relocating_to: None,
+            compacted: None,
         },
     )?;
     put(
@@ -347,6 +348,7 @@ pub fn old_to_core(m1: &Value, target: &Target) -> Result<ConversationBundle, Br
             identity: None,
             external_writes: false,
             relocating_to: None,
+            compacted: None,
         },
     )?;
     let workspace = session_row

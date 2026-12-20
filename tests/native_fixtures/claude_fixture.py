@@ -186,6 +186,8 @@ class Harness:
         self.accepted(text)
         if self.started(d):
             return self.interrupted()
+        if d.get('compact'):
+            self.compacted()
         marks = set()
         self.soak = lambda kind: soak_mark(self.state, d, kind, marks)
         self.soak('committed')
@@ -256,6 +258,9 @@ class Harness:
         return done
 
     def work(self):
+        pass
+
+    def compacted(self):
         pass
 
     def tool(self, tool, started, message=None, refused=None):
@@ -603,6 +608,11 @@ class Sdk(Harness):
         else:
             self.wakes.append((time.monotonic() + float(d['background']) / 1000.0, tool, d))
             self.tasks()
+
+    def compacted(self):
+        # As Claude Code 2.1 writes it after an automatic compaction.
+        self.emit({'type': 'system', 'subtype': 'compact_boundary', 'session_id': self.session,
+                   'compact_metadata': {'trigger': 'auto', 'pre_tokens': 368000}})
 
     def tasks(self):
         """What runs in the background now, as Claude Code lists it."""

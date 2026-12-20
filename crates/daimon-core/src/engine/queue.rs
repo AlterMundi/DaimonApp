@@ -533,11 +533,18 @@ impl Core {
             turn: turn_id.clone(),
             conversation: conv.clone(),
         });
+        // After a native compaction the turn begins with what the harness
+        // lost, from the record (1.13, #1802).
+        let continuity = self.continuity_due(sid).map(|(at, block)| {
+            self.links.entry(sid.clone()).or_default().reseed = Some((turn_id.clone(), at));
+            block
+        });
         self.send(
             sid,
             Request::Prepare {
                 turn: turn_id,
                 inputs,
+                continuity,
             },
         );
     }

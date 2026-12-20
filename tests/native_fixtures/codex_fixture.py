@@ -424,6 +424,12 @@ class AppServer:
                 return self.finish(turn, 'failed', err)
         self.item(turn, {'type': 'userMessage', 'id': str(uuid.uuid4()), 'content': [{'type': 'text', 'text': text}]})
         soak_mark(self.state, d, 'committed')
+        if d.get('compact'):
+            # Codex 0.177 reports a compaction as an item, then the older notice.
+            item = {'type': 'contextCompaction', 'id': str(uuid.uuid4())}
+            self.note('item/started', {'turnId': tid, 'item': item})
+            self.item(turn, item)
+            self.note('thread/compacted', {'threadId': self.thread['id'], 'turnId': tid})
         if d.get('lost_outcome_once') and self.native.once('lost_outcome', text):
             self.note('item/agentMessage/delta', {'turnId': tid, 'itemId': 'x', 'delta': 'Draft of an answer whose outcome will be lost'})
             while True:

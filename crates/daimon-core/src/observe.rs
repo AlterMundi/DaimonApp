@@ -69,6 +69,9 @@ pub struct ConversationView {
     /// Texts written outside any turn and kept, unpublished, because the
     /// request that started the work is not certain (#1680).
     pub kept_texts: Vec<KeptText>,
+    /// The harness compacted its context at this time, and the continuity
+    /// block that repairs it has not reached it yet (#1802).
+    pub compacted: Option<crate::ids::Timestamp>,
 }
 
 /// One original.
@@ -326,6 +329,7 @@ impl Core {
                     }),
                     workspace: c.workspace.clone(),
                     relocating_to: session.and_then(|s| s.relocating_to.clone()),
+                    compacted: session.and_then(|s| s.compacted),
                     native_session: session.and_then(|s| s.native_session.clone()),
                     identity: session.and_then(|s| s.identity.clone()),
                     external_writes: session.is_some_and(|s| s.external_writes),

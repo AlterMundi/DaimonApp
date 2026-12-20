@@ -138,6 +138,7 @@ impl Core {
                 identity: None,
                 external_writes: false,
                 relocating_to: None,
+                compacted: None,
             });
             conv.harness = Some(harness.clone());
             conv.session = Some(sid.clone());
@@ -532,7 +533,13 @@ impl Core {
                     turn: turn.clone(),
                     conversation: session.conversation,
                 });
-                ContinuationDecision::Continue { turn }
+                // A grant reaches the harness at once: so does the block.
+                let continuity = self.continuity_due(sid).map(|(at, block)| {
+                    self.links.entry(sid.clone()).or_default().reseed = Some((turn.clone(), at));
+                    self.continuity_given(sid, at);
+                    block
+                });
+                ContinuationDecision::Continue { turn, continuity }
             }
             Err(reason) => {
                 if reason == ContinuationRefusal::Braked

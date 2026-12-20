@@ -12,6 +12,7 @@
 //! reloads from the store and drops the pending effects.
 
 mod brake;
+pub mod continuity;
 mod control;
 mod deadline;
 mod files;
@@ -306,6 +307,9 @@ pub(crate) struct Link {
     /// Its turn is over and a steer of it has no answer yet: how long that is
     /// waited for.
     pub steers_due: Option<Timestamp>,
+    /// The prepared turn that carries a continuity block, and the compaction
+    /// it repairs (1.13): given once that turn is committed.
+    pub reseed: Option<(TurnId, Timestamp)>,
 }
 
 impl Link {

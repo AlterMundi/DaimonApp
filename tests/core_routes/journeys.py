@@ -2,7 +2,7 @@
 """M3 parity journeys on each production adapter's route, through the test
 entry and the new core (core-spec §2.1, M3 gate): J4 in both directions
 between Claude and Codex, J8 to J18 per route and J19 on Antigravity (J6 needs the attention
-module, M4). Outcomes only, observed on the fake surfaces, the fixture
+module, M4), J20 per route (#1802). Outcomes only, observed on the fake surfaces, the fixture
 harnesses' native records and the core's observation view.
 
 usage: journeys.py TARGET_DIR [route...]
@@ -699,8 +699,54 @@ def j18(route):
         e.close()
 
 
+# ---- J20: after a native compaction the record comes back (#1802) ----------
+RECORD = '[Gateway record after a compaction of your context]'
+
+
+def j20_compaction(route):
+    e = entry(route)
+    try:
+        u1, _ = e.bot.send(*TOPIC, 'Ratios: Carbon as planner, Opus or else Neon as executor')
+        tg_settled(e, u1)
+        said = [m['text'] for m in e.bot.messages(*TOPIC) if m.get('text')]
+        assert said, 'no answer to the decision'
+        # The harness compacts during the request, and answers nothing to it.
+        u2, _ = e.bot.send(*TOPIC, 'One release for all topics, please [fixture:compact,reply_empty]')
+        e.wait_outcome(lambda o: e.telegram_original(o, u2), 'unanswered', timeout=30)
+        obs = e.observe()
+        topic = next(c for c in obs['conversations'] if c['id'] == 'topic')
+        assert topic['compacted'], 'the core did not mark the compaction'
+        u3, _ = e.bot.send(*TOPIC, 'What is next?')
+        tg_settled(e, u3)
+        prompts = [h['text'] for r in records(e) for h in r['history'] if 'What is next?' in h['text']]
+        assert len(prompts) == 1, prompts
+        given = prompts[0]
+        assert given.startswith(RECORD), given[:400]
+        record, _, rest = given.partition('[end of the Gateway record]')
+        assert 'wrote: Ratios: Carbon as planner, Opus or else Neon as executor' in record, record
+        assert f'You answered: {said[-1].strip()[:60]}' in record, (said, record)
+        requests = record.partition('Their requests with no delivered answer:')[2]
+        assert 'One release for all topics, please' in requests, record
+        assert 'What is next?' in rest and 'What is next?' not in record, 'the input is not part of the record'
+        # Once: the next prompt has no record, and the answer to the last
+        # message is not taken for a directive the record quoted.
+        assert answers(e.observe(), e.telegram_original(e.observe(), u3)['id']), 'the record\'s quote was acted on'
+        u4, _ = e.bot.send(*TOPIC, 'Thanks')
+        tg_settled(e, u4)
+        later = [h['text'] for r in records(e) for h in r['history'] if 'Thanks' in h['text']]
+        assert later and not any(RECORD in t for t in later), later
+        assert not next(c for c in e.observe()['conversations'] if c['id'] == 'topic')['compacted']
+        check_j1_invariants(e, e.observe())
+    finally:
+        e.close()
+
+
 def main():
     cases = []
+    for r in ('claude-sdk', 'claude-agent-sdk', 'codex'):
+        if r in SELECTED:
+            cases.append((f'J20 {r}: after a native compaction the next prompt has the last exchange and the open request',
+                          lambda r=r: j20_compaction(r)))
     for claude in ('claude-sdk', 'claude-agent-sdk'):
         if claude in SELECTED and 'codex' in SELECTED:
             cases += [(f'J4 {claude} -> codex', lambda c=claude: j4_cross(c, 'codex')),

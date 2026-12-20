@@ -1479,7 +1479,7 @@ fn recovered_continuation_without_outcome_is_uncertain() {
         },
     );
     let Some(Request::Continuation {
-        decision: ContinuationDecision::Continue { turn },
+        decision: ContinuationDecision::Continue { turn, .. },
         ..
     }) = s.take_request(&sid, |r| matches!(r, Request::Continuation { .. }))
     else {

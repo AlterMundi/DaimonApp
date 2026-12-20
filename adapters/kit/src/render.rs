@@ -4,7 +4,7 @@
 
 use std::fmt::Write as _;
 
-use daimon_core::contract::TurnInput;
+use daimon_core::contract::{GoalView, TurnInput};
 use daimon_core::model::{InputKind, Surface};
 use serde_json::json;
 
@@ -71,9 +71,14 @@ pub fn steer(i: &TurnInput) -> String {
     inputs(std::slice::from_ref(i)).concat()
 }
 
-/// A submitted turn: the continuity seed of a new native session, the standing identity where the harness has no instruction channel, and
-/// the inputs.
-pub fn prompt(turn: &[TurnInput], seed: Option<&str>, identity: Option<&str>) -> String {
+/// A submitted turn: the continuity seed of a new native session, the standing identity where the harness has no instruction channel, what
+/// the harness lost when it compacted (1.13, #1802), and the inputs.
+pub fn prompt(
+    turn: &[TurnInput],
+    seed: Option<&str>,
+    identity: Option<&str>,
+    continuity: Option<&str>,
+) -> String {
     let mut out = String::new();
     if let Some(identity) = identity {
         let _ = write!(
@@ -87,11 +92,40 @@ pub fn prompt(turn: &[TurnInput], seed: Option<&str>, identity: Option<&str>) ->
             "[Continuity seed of this conversation]\n{seed}\n[end of continuity seed]\n\n"
         );
     }
+    if let Some(block) = continuity {
+        out.push_str(&compacted(block));
+    }
     out.push_str(&inputs(turn).join("\n\n"));
     out
 }
 
-/// The prompt of a goal continuation the core allowed.
-pub fn continuation(objective: &str) -> String {
-    format!("Continue working on the goal: {objective}")
+/// The continuity block the core gave after a compaction, framed as the
+/// Gateway's and not as anybody's message.
+pub fn compacted(block: &str) -> String {
+    format!("{COMPACTED}\n{}\n{COMPACTED_END}\n\n", block.trim_end())
 }
+
+/// What frames the continuity block (#1802).
+pub const COMPACTED: &str = "[Gateway record after a compaction of your context]";
+/// Its end.
+pub const COMPACTED_END: &str = "[end of the Gateway record]";
+
+/// The prompt of a goal continuation the core allowed: the objective in full
+/// (`full`) or only its revision, which `goal_get` reads (#1802); after a
+/// compaction the block the core gave goes first.
+pub fn continuation(goal: &GoalView, full: bool, continuity: Option<&str>) -> String {
+    let mut out = continuity.map(compacted).unwrap_or_default();
+    if full {
+        let _ = write!(out, "{CONTINUE}{}", goal.objective);
+    } else {
+        let _ = write!(
+            out,
+            "{CONTINUE}unchanged since it was last given in full (revision {}); read it with goal_get if you need it.",
+            goal.revision
+        );
+    }
+    out
+}
+
+/// How a continuation's prompt begins, as it always has.
+pub const CONTINUE: &str = "Continue working on the goal: ";

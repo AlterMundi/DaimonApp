@@ -383,7 +383,8 @@ impl Fixture {
                 *config,
                 &recovering,
             ),
-            Request::Prepare { turn, inputs } => self.prepare(turn, inputs),
+            // The reference harness has no context to compact (1.13).
+            Request::Prepare { turn, inputs, .. } => self.prepare(turn, inputs),
             Request::Commit { turn } => self.commit(&turn),
             Request::Steer { turn, input } => self.steer(&turn, input),
             Request::Interrupt { turn } => self.interrupt(&turn),
@@ -428,7 +429,7 @@ impl Fixture {
                 request: _,
                 decision,
             } => match decision {
-                ContinuationDecision::Continue { turn } => {
+                ContinuationDecision::Continue { turn, .. } => {
                     self.current = Some(Current {
                         turn: turn.clone(),
                         inputs: Vec::new(),
