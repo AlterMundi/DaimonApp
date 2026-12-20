@@ -398,6 +398,7 @@ fn a_steer_answered_after_the_end_of_its_turn_is_not_lost() {
             AdapterEvent::Steered {
                 attempt: input.attempt,
                 ack,
+                unread: false,
             },
         );
         while s.outcome_of(&next) != "settled" {

@@ -131,7 +131,17 @@ impl Core {
             AdapterEvent::Accepted { turn, attempt } => {
                 self.acknowledge(sid, Some(&turn), &attempt, SteerAck::Incorporated);
             }
-            AdapterEvent::Steered { attempt, ack } => self.acknowledge(sid, None, &attempt, ack),
+            AdapterEvent::Steered {
+                attempt,
+                ack,
+                unread,
+            } => {
+                if unread && self.unread_after(&attempt, ack) {
+                    self.taken_unread(sid, &attempt);
+                }
+                self.acknowledge(sid, None, &attempt, ack);
+            }
+            AdapterEvent::SteerRead { attempt } => self.steer_read(sid, &attempt),
             AdapterEvent::Progress { turn, text } => self.draft(sid, &turn, text),
             AdapterEvent::Message { turn, number, text } => {
                 self.message(sid, &turn, number, text);
@@ -514,9 +524,13 @@ impl Core {
             o.receipts.incorporation = Some(self.now);
         }
         self.put_original(o.clone());
-        if !turn.originals.contains(&oid) {
+        if !turn.originals.contains(&oid) || turn.read.contains(&oid) {
             let mut t = turn.clone();
-            t.originals.push(oid.clone());
+            if !t.originals.contains(&oid) {
+                t.originals.push(oid.clone());
+            }
+            // Read before this answer: it is one of the turn's like any other.
+            t.read.retain(|o| o != &oid);
             self.put_turn(t);
         }
         if !late {
@@ -985,6 +999,10 @@ impl Core {
                     continue;
                 }
             }
+            if !self.answers_it(turn, parts, &o) {
+                self.not_read_in_time(&o, &turn.id);
+                continue;
+            }
             let target = o.refers_to.clone().unwrap_or_else(|| oid.clone());
             // The original waits for its consultation's return, whatever the
             // consultation's state when this turn ends: only the turn that
@@ -1205,6 +1223,10 @@ impl Core {
         let Some(whole) = self.state.turns.get(turn).cloned() else {
             return;
         };
+        if !self.answers_it(&whole, parts, &o) {
+            self.not_read_in_time(&o, turn);
+            return;
+        }
         // The same audience decision as a normal finish: with no part
         // authorized for this original, its obligation stays open.
         if !self.has_for(&whole, parts, files, &o) {

@@ -562,6 +562,10 @@ impl Core {
                     consultations: Vec::new(),
                     stopped_early: None,
                     refused: Vec::new(),
+                    unread: Vec::new(),
+                    read: Vec::new(),
+                    heard: Vec::new(),
+                    messages: 0,
                 });
                 self.count_continuation(&session.conversation, &turn);
                 self.emit(EventKind::TurnStarted {
@@ -757,6 +761,10 @@ impl Core {
             consultations: Vec::new(),
             stopped_early: None,
             refused: Vec::new(),
+            unread: Vec::new(),
+            read: Vec::new(),
+            heard: Vec::new(),
+            messages: 0,
         });
         self.count_continuation(conversation, &turn);
         self.resume.insert(

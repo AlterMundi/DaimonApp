@@ -166,6 +166,9 @@ pub enum Native {
     },
     /// A tool started that the harness let nobody refuse.
     Unrefused,
+    /// The model read a steer of its turn, by its text: harnesses that take
+    /// a steer at the model's next step say when (Codex's user item).
+    SteerRead(String),
     /// Work happened (a tool ran) with this spend. Every backend reports it:
     /// a turn without it is told to the core as one that ran no tool.
     Work(Spend),
@@ -289,6 +292,12 @@ pub trait Backend {
     }
     /// Writes a committed prompt.
     fn submit(&mut self, kit: &mut Kit, text: &str) -> Result<(), String>;
+    /// The harness says when the model reads a steer it joined
+    /// ([`Native::SteerRead`]): a person's correction is owed words from that
+    /// read, not from the harness taking it.
+    fn reports_steer_reads(&self) -> bool {
+        false
+    }
     /// Writes a steer; `Err` means proven not sent. The harness's answer
     /// names its attempt ([`Native::SteerAck`]).
     fn steer(&mut self, _kit: &mut Kit, _attempt: &AttemptId, _text: &str) -> Result<(), String> {
@@ -597,7 +606,7 @@ pub(crate) struct Active {
     /// The harness took the prompt, which was committed before.
     echoed: bool,
     accepted: bool,
-    steers: Vec<TurnInput>,
+    pub(crate) steers: Vec<TurnInput>,
     /// Steers that came before the prompt reached the model. The journal does
     /// not name them: if this worker ends first, they were never sent.
     waiting: Vec<TurnInput>,
@@ -905,6 +914,7 @@ fn decline(attempt: AttemptId) {
     Kit::emit(&AdapterEvent::Steered {
         attempt,
         ack: SteerAck::Declined,
+        unread: false,
     });
 }
 
@@ -1821,6 +1831,7 @@ impl<B: Backend> Driver<B> {
                 self.answer_tools();
             }
             Native::Unrefused => self.unrefused(),
+            Native::SteerRead(text) => self.steer_read(&text),
             Native::Work(spend) => {
                 if self.in_turn() {
                     self.accept();
@@ -1995,14 +2006,16 @@ impl<B: Backend> Driver<B> {
         if self.words_steered(attempt, answer != SteerAnswer::Declined) {
             return;
         }
+        let at_read = answer == SteerAnswer::Joined && self.b.reports_steer_reads();
         let Some(a) = self.turn.as_mut() else { return };
         let Some(i) = a.steers.iter().position(|s| &s.attempt == attempt) else {
             return;
         };
         let steer = a.steers.remove(i);
-        if answer != SteerAnswer::Declined && render::from_person(&steer) {
-            a.words.owe();
-        }
+        let unread = answer != SteerAnswer::Declined
+            && render::from_person(&steer)
+            && a.words
+                .steered(render::steer(&steer), attempt.clone(), at_read);
         if answer == SteerAnswer::Queued {
             a.ended = false; // it runs next: another end follows
         }
@@ -2018,6 +2031,7 @@ impl<B: Backend> Driver<B> {
         Kit::emit(&AdapterEvent::Steered {
             attempt: attempt.clone(),
             ack,
+            unread,
         });
         if let Some(token) = stop {
             self.stop_hook(token);
