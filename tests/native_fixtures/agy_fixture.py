@@ -170,6 +170,12 @@ class Agy(Agent):
 
     def prompted(self, params, d):
         self.next.set()
+        if d.get('own_daemon'):
+            # #1791 review r5: after the turn, in a turn of its own, it asks to
+            # start a daemon, and tells nothing more of it.
+            self.native.record['own_daemon'] = self.permission(
+                'run_command', {'CommandLine': 'npm run dev', 'IsDaemon': True})
+            self.native.save()
         if d.get('background'):
             self.stop.clear()
             self.next = threading.Event()

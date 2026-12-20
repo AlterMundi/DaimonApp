@@ -3,8 +3,9 @@
 
 use daimon_conformance::{AdapterSpec, run_profile, sibling_executable};
 
-const PROFILES: [&str; 9] = [
+const PROFILES: [&str; 10] = [
     "minimal",
+    "rest",
     "steer",
     "steer-declines",
     "controller",

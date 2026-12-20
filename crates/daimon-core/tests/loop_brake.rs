@@ -867,6 +867,7 @@ fn a_corrected_continuation_is_not_idle() {
             AdapterEvent::Steered {
                 attempt: input.attempt,
                 ack,
+                unread: false,
             },
         );
         s.event(

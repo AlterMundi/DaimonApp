@@ -30,6 +30,12 @@ import time
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+import run_scope
+
+# Fixtures run in this run's own process group with a per-run TMPDIR; both are
+# gone when the journey ends (run_scope.py).
+run_scope.isolate('core-journey')
+
 LIBC = ctypes.CDLL(None)
 
 

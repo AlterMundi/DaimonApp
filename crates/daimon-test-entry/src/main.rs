@@ -11,7 +11,7 @@
 //! Web API (JSON):
 //! - `POST /v1/conversations/{id}/messages` `{text, client_id, kind?, quoted?, audience?}`
 //! - `GET /v1/conversations/{id}/messages`: the published web answers
-//! - `POST /v1/conversations/{id}/control` `{op: stop|resume|pause_goal|resume_goal|set_goal|relocate|select_harness, objective?, workspace?, harness?, seed?}`
+//! - `POST /v1/conversations/{id}/control` `{op: stop|resume|pause_goal|resume_goal|set_goal|relocate|select_harness|renew_session, objective?, workspace?, harness?, reason?, seed?}`
 //! - `POST /v1/resolve` `{original?|delivery?, action: settled|send_again|dismissed}`
 //! - `POST /v1/attention` `{conversation, kind: heartbeat|alert|inbox|mailbox, key, text}`: an attention return
 //! - `POST /v1/controller` `{conversation, op}`: a controller call outside any turn
@@ -838,6 +838,7 @@ pub(crate) fn control_core(
         "select_harness" => core
             .select_harness(now, id, HarnessName::new(&arg), human(), seed)
             .map(|_| ()),
+        "renew_session" => core.renew_session(now, id, human(), arg, seed).map(|_| ()),
         "resolve" => telegram_command_core(core, now, id, &format!("resolve {arg}")),
         other => Err(CoreError::Rejected(format!("unknown op {other}"))),
     }
@@ -854,7 +855,7 @@ pub(crate) fn control_request(body: &Value) -> (String, String, Option<String>) 
         );
         return (op, arg, None);
     }
-    let arg = ["objective", "workspace", "harness"]
+    let arg = ["objective", "workspace", "harness", "reason"]
         .iter()
         .find_map(|k| body[*k].as_str())
         .unwrap_or_default()
