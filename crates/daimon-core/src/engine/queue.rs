@@ -12,8 +12,8 @@ use crate::ids::{AttemptId, ConversationId, OriginalId, SessionId, TurnId};
 use crate::model::{
     Attachment, Attempt, AttemptState, AttemptVia, Audience, Author, BindingState, Delivery,
     DeliveryKind, DeliveryState, Evidence, EvidenceKind, FenceReason, InputKind, Obligation,
-    ObligationState, Original, Phase, Receipts, ReturnAddress, Session, SessionState, Surface,
-    SurfaceEnvelope, Turn, TurnKind, TurnResult, TurnState,
+    ObligationState, Original, Phase, Receipts, ReturnAddress, Session, SessionState, Shown,
+    Surface, SurfaceEnvelope, Turn, TurnKind, TurnResult, TurnState,
 };
 
 /// An original as a transport hands it to the core.
@@ -119,6 +119,9 @@ impl Core {
         }
         self.outside_input(&incoming.conversation, &incoming.author);
         let id = OriginalId::new(self.next_id("o"));
+        // A person's message owes its surface the reaction of its final
+        // stage until the surface confirms it (review of #1777, round 2).
+        let shown = matches!(incoming.author, Author::Human { .. }).then(Shown::default);
         let original = Original {
             id: id.clone(),
             conversation: incoming.conversation.clone(),
@@ -133,6 +136,7 @@ impl Core {
                 reception: self.now,
                 incorporation: None,
                 publication: None,
+                shown,
             },
             obligation: Some(Obligation {
                 owner: incoming.conversation.clone(),

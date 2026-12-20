@@ -62,7 +62,7 @@ def upload(content_type, body):
 
 class FakeBot:
     """A fake Telegram Bot API: getUpdates, sendMessage, sendPhoto,
-    sendDocument, setMessageReaction, createForumTopic."""
+    sendDocument, setMessageReaction, sendChatAction, createForumTopic."""
 
     def __init__(self):
         self.lock = threading.Condition()
@@ -74,6 +74,7 @@ class FakeBot:
         self.reactions = []
         self.topics = []          # topics created (createForumTopic)
         self.next_thread = 500
+        self.actions = []         # chat actions ("typing")
         self.writes = []          # every write attempt, answered or refused
         self.limit_when = None    # predicate (method, body): answer 429 once
         self.refuse_when = None   # predicate (method, body) -> status: refuse every time
@@ -106,7 +107,7 @@ class FakeBot:
                 body = upload(kind, body) if kind.startswith('multipart/') else json.loads(body)
                 method = self.path.rsplit('/', 1)[-1]
                 if method in ('sendMessage', 'sendPhoto', 'sendDocument', 'sendMessageDraft', 'setMessageReaction',
-                              'createForumTopic'):
+                              'sendChatAction', 'createForumTopic'):
                     with bot.lock:
                         limited = bool(bot.limit_when and bot.limit_when(method, body))
                         if limited:
@@ -179,7 +180,12 @@ class FakeBot:
                     return self.reply({'ok': True, 'result': {'message_thread_id': thread, 'name': body.get('name'),
                                                               'icon_color': 7322096}})
                 if method == 'setMessageReaction':
-                    bot.reactions.append(body)
+                    with bot.lock:
+                        bot.reactions.append(dict(body, t=time.monotonic()))
+                    return self.reply({'ok': True, 'result': True})
+                if method == 'sendChatAction':
+                    with bot.lock:
+                        bot.actions.append(dict(body, t=time.monotonic()))
                     return self.reply({'ok': True, 'result': True})
                 self.reply({'ok': False}, 404)
 

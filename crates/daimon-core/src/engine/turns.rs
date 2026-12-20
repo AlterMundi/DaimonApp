@@ -1446,6 +1446,7 @@ impl Core {
                 reception: self.now,
                 incorporation: None,
                 publication: None,
+                shown: None,
             },
             obligation: None,
             refers_to: c.original.clone(),

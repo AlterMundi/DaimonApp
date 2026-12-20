@@ -5,7 +5,8 @@ entry and its Telegram relay, with the reference adapter and a fake Bot API.
 F1. a file arrives as a document after the answer and a picture as a photo,
     each once, in the topic, replying to the message; the workspace's copy is
     changed before it is sent and what arrives is what the turn made.
-F2. a picture that Telegram refuses as a photo goes as a document.
+F2. a picture that Telegram refuses as a photo goes as a document; that
+    second POST keeps the chat's pacing (review of #1777, round 2).
 F3. the answer to an upload is lost after Telegram took it, and the entry
     restarts: one document at the receiver, one notice, never sent again.
 F4. a rate limit holds a file: it is sent once the limit lifts.
@@ -148,7 +149,9 @@ def arrive():
         x.bot.retry_after = 1
         asked = x.say('Make it [fixture:file=modelo ñ.glb]')
         made = x.root / 'entry' / 'workspace' / 'modelo ñ.glb'
-        wait('the turn made it and its answer was held', lambda: made.exists() and x.bot.writes)
+        # The held answer, not a reaction on the message (#1776).
+        wait('the turn made it and its answer was held',
+             lambda: made.exists() and any(w['x_limited'] for w in x.bot.writes))
         made.write_text('something else')
         [got] = wait('the document', lambda: x.files('modelo ñ.glb'))
         assert got['x_method'] == 'sendDocument', got
@@ -178,6 +181,17 @@ def refused_photo():
         wait('the notice', lambda: x.texts('cannot confirm that bad.glb arrived'))
         time.sleep(1)
         assert len(x.writes('bad.glb')) == 1 and x.delivery('bad.glb') == 'uncertain'
+
+
+def refused_photo_paced():
+    with Rig(telegram_pacing_ms=700) as x:
+        x.bot.refuse_when = lambda method, body: 400 if method == 'sendPhoto' else None
+        x.say('Draw it [fixture:file=paced.png]')
+        wait('the document', lambda: x.files('paced.png'))
+        posts = [(w['x_method'], w['t']) for w in x.writes('paced.png')]
+        assert [m for m, _ in posts] == ['sendPhoto', 'sendDocument'], posts
+        gap = posts[1][1] - posts[0][1]
+        assert gap >= 0.65, f'the document went {gap:.2f}s after the refused photo, inside a 0.7s pacing'
 
 
 def lost_answer():
@@ -235,6 +249,7 @@ def relay_filter():
 if __name__ == '__main__':
     run([('F1 a file and a picture arrive once, as the turn made them', arrive),
          ('F2 a picture refused as a photo goes as a document', refused_photo),
+         ('F2b the document after a refused photo keeps the pacing', refused_photo_paced),
          ('F3 an upload whose answer is lost is told and never sent again', lost_answer),
          ('F4 a rate limit holds a file', rate_limited),
          ('F5 a file over the limit is told, not sent', too_large),
