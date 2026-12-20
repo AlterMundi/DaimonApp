@@ -991,9 +991,10 @@ impl<B: Backend> Driver<B> {
     /// nothing the backend knows to be at work (contract 1.11). Until then it
     /// goes on as before.
     fn rest_due(&mut self) {
-        let due = self.turn.as_ref().is_some_and(|a| {
-            a.rest && a.committed && a.accepted && !a.stopped && a.due.is_none()
-        });
+        let due = self
+            .turn
+            .as_ref()
+            .is_some_and(|a| a.rest && a.committed && a.accepted && !a.stopped && a.due.is_none());
         if due && self.tools.is_empty() && self.b.at_rest() {
             self.stop_turn();
         }

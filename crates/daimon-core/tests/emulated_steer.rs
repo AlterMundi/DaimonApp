@@ -578,7 +578,11 @@ fn a_turn_that_answers_a_consultation_is_not_ended_for_a_correction() {
     let (sid, beta, asked) = asked_c2(&mut s);
     let (t2, _) = s.start(&beta);
     s.say("c2", "by the way, use the new box");
-    assert_eq!(rests(&mut s, &beta), NONE, "the consultation's answer was cut");
+    assert_eq!(
+        rests(&mut s, &beta),
+        NONE,
+        "the consultation's answer was cut"
+    );
     s.complete(&beta, &t2, "the build is red");
     // The return reaches c1, which answers its person.
     let (t3, inputs) = s.start(&sid);
@@ -603,7 +607,11 @@ fn a_turn_that_integrates_a_return_is_not_ended_for_a_correction() {
     let (t3, inputs) = s.start(&sid);
     assert!(inputs.iter().any(|i| i.text.contains("the build is red")));
     s.say("c1", "and the docs?");
-    assert_eq!(rests(&mut s, &sid), NONE, "the return's integration was cut");
+    assert_eq!(
+        rests(&mut s, &sid),
+        NONE,
+        "the return's integration was cut"
+    );
     assert_eq!(interrupts(&mut s, &sid), 0);
     s.complete(&sid, &t3, "it is red");
     assert_eq!(s.outcome_of(&asked), "settled");
@@ -626,7 +634,11 @@ fn a_turn_is_asked_to_rest_only_once_its_prompt_is_accepted() {
             .is_some()
     );
     s.say("c1", "and the docs?");
-    assert_eq!(rests(&mut s, &sid), NONE, "asked before the prompt was taken");
+    assert_eq!(
+        rests(&mut s, &sid),
+        NONE,
+        "asked before the prompt was taken"
+    );
     for i in &inputs {
         s.event(
             &sid,
