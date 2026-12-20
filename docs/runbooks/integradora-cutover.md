@@ -1,0 +1,158 @@
+# Runbook: the Integradora on the new core, the old Gateway as bridge (#1785)
+
+Record cg-a3cbc7c0. Nothing in this runbook has been executed. Run it only
+with CompAII and after the PR is merged into the serving line.
+
+The old Gateway stays the process that receives Telegram, produces the
+heartbeat and serves DaimonApp. The new core (`daimon-entry`) becomes the
+**single writer** of the Integradora: it answers every original of the
+conversation. The bridges in the Gateway apply to a conversation only while
+the flag names `new` as its owner; with any other owner the Gateway behaves
+exactly as before.
+
+| Source | Before | With the flag on `new` |
+|---|---|---|
+| Telegram topic | old engine turn | journal, entry answers in the topic (existing) |
+| Heartbeat batch of the owner conversation (`cfg.entry()`) | native turn on the general | journal item `heartbeat:{id}:{revision}` with the sources inlined; no native turn. Reviewed once the entry applied the item |
+| `admit_tribu` (Matrix) | Interaction turn | journal item `tribu:{source_id}`; the answer goes to the topic |
+| DaimonApp text (`input submit`) and voice | old engine turn | journal item `web:{id}` with a `web` return address; the answer is handed back through `gateway_deliveries` and shown and spoken as `integrator_answer`, receipt `native:{row}` |
+| Web instruction routed to a new-core topic | cancelled | journal item with a `web` return; the answer comes back to the app with a `#Title:` prefix |
+
+Placeholders: `CHAT=160773344`, `THREAD=352477`, `KEY=$CHAT:$THREAD`,
+`R=$(readlink -f /srv/development/debian/releases/daimon-gateway/current)`,
+`G="$R/daimon-gateway --control $R/gateway.toml"`, `FLAG` (the flag store,
+`[engine_flag] store`), `PKG`, `ST` as in
+[core-rewrite-switch-on](core-rewrite-switch-on.md).
+
+## 0. Preconditions
+
+- The Gateway and `daimon-entry` are built from the same commit, which
+  includes this PR. Both open the same `FLAG`: the Gateway creates
+  `gateway_deliveries` there at start, the entry writes it.
+- `df -BG /srv` shows at least 100 GB free after the build.
+- `[engine_flag]` of `$R/gateway.toml` names `store = "$FLAG"` and opts the
+  topic in: `topics = ["$KEY"]`.
+- The heartbeat owner conversation is the Integradora: `cfg.entry()` names
+  `$KEY`. Otherwise the heartbeat bridge does not engage (the batch belongs to
+  another conversation).
+- No other writer of the Integradora's native session is left: no Codex
+  console attached, no Claude Code Mode route for the general
+  (`general_harness`) active.
+
+## 1. Package and entry configuration
+
+Package as in [core-rewrite-switch-on §1](core-rewrite-switch-on.md#1-package).
+Write `$ST/entry.json` as in its §4 with these differences:
+
+- `"conversation": {"id": "$KEY", "name": "Integradora", "harness": "claude"}`.
+  No `seed_file` when the conversation is moved by R2 (step 3a): its history
+  comes in the bundle.
+- `adapter.mcp_servers`: a 0600 file with at least `matrix_chat`
+  (`messaging_reply`, `messaging_send`, `messaging_inbox`, the heartbeat
+  policy names only these), `dmk` and `daimon_drive`, carried from the
+  general's Codex profile (`topic_harness_migration.py parity`).
+- The relay (`telegram_relay.py`) for `--thread $THREAD`.
+- Do not start the unit yet.
+
+## 2. Quiet the old engine
+
+```sh
+$G heartbeat status                       # note the generation GEN
+$G heartbeat pause                        # no new batch while the owner changes
+$G heartbeat status                       # pending false; if true, wait until the reserved batch ends
+```
+
+- No native turn running and no active goal on the general
+  (`topic_harness_migration.py entry-readiness` on the general's session).
+- Uncertain originals of the general are settled by evidence, never replayed.
+
+## 3. Change the owner (one writer from this instant)
+
+The topic has old-engine history, so `assign` is refused for it by design
+(`assign` only names the owner of a conversation that engine created).
+
+**3a. The Integradora keeps its history (default).** Run
+[R2: move a conversation](core-move-conversation.md) for `$KEY` to `new`
+with the entry as the incoming engine. Start the entry unit at R2 step 7
+(import, held):
+
+```sh
+systemd-run --user --unit=daimon-integradora-relay --collect /usr/bin/python3 -I $PKG/scripts/telegram_relay.py ...
+systemd-run --user --unit=daimon-integradora --collect -p Restart=on-failure -p KillMode=process $PKG/bin/daimon-entry $ST/entry.json
+```
+
+**3b. A fresh topic (the 2026-12-05 decision of
+[general-conversation-cutover](../general-conversation-cutover.md)).** Create the
+topic, set `THREAD` to it, check the old store has no turn for it, then:
+
+```sh
+$PKG/bin/daimon-engine-flag "$FLAG" assign $KEY new
+$PKG/bin/daimon-engine-flag "$FLAG" owner $KEY      # new
+```
+
+Point `cfg.entry()` at the new topic in the Gateway config (one restart of
+the Gateway: the operator's step, not a deploy by this runbook), then start
+the entry with `seed_file` set.
+
+## 4. Resume the heartbeat
+
+```sh
+$G heartbeat resume GEN
+```
+
+From now on each non-empty batch is journaled. The lane stays `pending` from
+the journal item until the entry applied it (backpressure: one batch at a
+time); the review is written once, on the next maintenance tick.
+
+## 5. Verify
+
+```sh
+sqlite3 -readonly "$FLAG" "SELECT seq, dedup, taken_by, applied FROM journal WHERE conversation='$KEY' ORDER BY seq DESC LIMIT 10"
+sqlite3 -readonly "$FLAG" "SELECT id, surface, destination, receipt FROM gateway_deliveries ORDER BY at DESC LIMIT 10"
+$G heartbeat status                                  # pending false between batches
+curl -s http://127.0.0.1:18798/v1/observe            # conversation, deliveries published
+```
+
+1. **Telegram.** The human writes in the topic; the entry answers once, in
+   the topic.
+2. **Heartbeat.** After the next batch: a journal item `heartbeat:...`
+   applied; in the entry an original authored by `module/heartbeat`; its
+   answer in the topic; no new old-engine turn on the general
+   (`turns` of the general's session unchanged); the return reaches
+   `accepted_terminal_reviewed`.
+3. **DaimonApp.** A text and a voice note from the app: journal items
+   `web:...`; the answer appears in the app as the Integradora's answer and
+   is spoken; `gateway_deliveries.receipt` is `native:...`. Nothing is posted
+   in Telegram for these.
+4. **Tribe.** A Matrix message admitted by `admit_tribu`: journal item
+   `tribu:...`; the answer (with the replies the model sent through
+   `matrix_chat`) is posted in the topic.
+
+A delivery whose receipt stays empty is retried by the Gateway every pass
+(250 ms); an entry restart hands again a Web delivery left `sending`.
+
+## 6. Rollback
+
+There is no switch back to the old engine except a handover:
+[R3: roll back a conversation](core-rollback-conversation.md). Pause the
+heartbeat first (step 2), run R3, then stop the entry unit and resume the
+heartbeat. Once the flag names `old`, every bridge disengages and the Gateway
+serves the conversation as before. Rows already in `gateway_deliveries` are
+still shown; nothing is replayed.
+
+Do not just stop the entry to roll back: with the flag on `new` the Gateway
+keeps journaling, and items wait for the entry (no loss, no answer).
+
+## Known limits
+
+- A crash of the Gateway between the journal admission of a batch and the
+  old store's `journaled` mark can let recovery retire the batch and offer its
+  sources again: one duplicate heartbeat item is possible.
+- A Stop of the Integradora on the new core may drop the batch it holds; the
+  batch is still reviewed (as the old engine fenced failed batches).
+- A web instruction routed to a new-core topic also stays `Queued` in the old
+  store; old queue recovery may admit it again (the dedup key differs).
+- DaimonApp exchanges are not echoed to Telegram.
+- Sysops duties of the old general and Gateway tools of #1778
+  (`session_request`, `matrix_response`, `heartbeat_source`, workflows, goals)
+  are not available to the new core yet.
