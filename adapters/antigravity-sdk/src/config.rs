@@ -1,6 +1,6 @@
 //! What localharness is told when a session opens (`HarnessConfig`, as
-//! protobuf JSON): who it is, its one model behind the bridge, its
-//! workspace, tools, hooks, MCP servers and skills.
+//! protobuf JSON): who it is, its models behind the bridge, its
+//! workspace, tools, specialists, hooks, MCP servers and skills.
 
 use std::path::{Path, PathBuf};
 
@@ -14,10 +14,121 @@ pub const WORDS_FIRST_ES: &str = "Antes de lanzar un proceso o herramienta largo
 /// The default model: agy's own name for it, which Code Assist takes.
 pub const DEFAULT_MODEL: &str = "gemini-3-flash";
 
+/// The default model of `generate_image`: one Code Assist lists among the
+/// account's `imageGenerationModelIds`, served on the subscription like the
+/// text models (no credits, no key).
+pub const DEFAULT_IMAGE_MODEL: &str = "gemini-3.1-flash-image";
+
+/// Said to every specialist (a custom subagent): whom it works for and
+/// where its words go.
+pub const SPECIALIST_ES: &str = "Sos un especialista que el agente principal convocó para una tarea. Trabajás para él, no para la persona: tu respuesta final vuelve al agente principal, que decide qué le dice a la persona. Hacé la tarea completa con tus herramientas y terminá con un informe claro de lo que hiciste y encontraste.";
+
+/// A specialist the main agent may call (`customSubagents`): its name, the
+/// model it runs on and when to call it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Specialist {
+    /// The name `invoke_subagent` takes.
+    pub name: String,
+    /// The model, as Code Assist names it (`claude-opus-5-5-high`).
+    pub model: String,
+    /// When to call it, for the main agent.
+    pub description: String,
+}
+
+fn plain_name(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 64
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-._".contains(&b))
+}
+
+impl Specialist {
+    /// `NAME:MODEL[:DESCRIPTION]` (`--option subagent=...`).
+    pub fn parse(spec: &str) -> Result<Self, String> {
+        let mut parts = spec.splitn(3, ':');
+        let name = parts.next().unwrap_or_default().trim();
+        let model = parts.next().unwrap_or_default().trim();
+        let description = parts.next().unwrap_or_default().trim();
+        Self::new(name, model, description)
+    }
+
+    /// A specialist, checked: names of letters, digits, `-`, `.` and `_`;
+    /// `self` is localharness's own clone of the main agent.
+    pub fn new(name: &str, model: &str, description: &str) -> Result<Self, String> {
+        if !plain_name(name) || name == "self" {
+            return Err(format!(
+                "subagent name {name:?}: letters, digits, '-', '.', '_', not \"self\""
+            ));
+        }
+        if !plain_name(model) {
+            return Err(format!(
+                "subagent {name}: model {model:?} is not a model name"
+            ));
+        }
+        let description = if description.is_empty() {
+            format!("A specialist on {model}, with every tool. Give it a self-contained task.")
+        } else {
+            description.to_string()
+        };
+        Ok(Self {
+            name: name.into(),
+            model: model.into(),
+            description,
+        })
+    }
+}
+
+/// The specialists of the options: each `subagent=NAME:MODEL[:DESCRIPTION]`,
+/// then each of the JSON file `subagents-file=PATH`
+/// (`[{"name", "model", "description"}]`). A name given twice keeps its
+/// first. What cannot be read is told, not fatal.
+pub fn specialists(options: &[(String, String)]) -> (Vec<Specialist>, Vec<String>) {
+    let (mut out, mut errors) = (Vec::<Specialist>::new(), Vec::new());
+    let mut add = |r: Result<Specialist, String>, errors: &mut Vec<String>| match r {
+        Ok(s) if out.iter().any(|o| o.name == s.name) => {
+            errors.push(format!(
+                "subagent {} given twice: the first is kept",
+                s.name
+            ));
+        }
+        Ok(s) => out.push(s),
+        Err(e) => errors.push(e),
+    };
+    for (k, v) in options {
+        if k == "subagent" && !v.trim().is_empty() {
+            add(Specialist::parse(v), &mut errors);
+        }
+    }
+    for (k, v) in options {
+        if k != "subagents-file" || v.trim().is_empty() {
+            continue;
+        }
+        let read = std::fs::read(v)
+            .map_err(|e| format!("{v}: {e}"))
+            .and_then(|b| serde_json::from_slice::<Value>(&b).map_err(|e| format!("{v}: {e}")));
+        match read {
+            Ok(Value::Array(list)) => {
+                for s in list {
+                    let f = |k: &str| s[k].as_str().unwrap_or_default().trim().to_string();
+                    add(
+                        Specialist::new(&f("name"), &f("model"), &f("description")),
+                        &mut errors,
+                    );
+                }
+            }
+            Ok(_) => errors.push(format!("{v}: not a list of subagents")),
+            Err(e) => errors.push(e),
+        }
+    }
+    (out, errors)
+}
+
 /// agy's built-in skills (agy 1.6.1, `builtin/skills` of its HOME) and what
-/// this adapter does with each: those that compete with the daimon's own
-/// memory, shared skills or orchestration stay off, the doubtful ones too
-/// until the owner decides, and every other one is given. See the README.
+/// this adapter does with each. Every one is given unless it fights with
+/// something of ours (DMK is the memory; the core owns conversations, turns,
+/// goals and delivery; the identity is the owner's) or it needs a part of
+/// agy that localharness has not (its app, UI or language server). See the
+/// README.
 pub const BUILTIN_SKILLS: [(&str, Skill, &str); 22] = [
     (
         "antigravity_guide",
@@ -45,89 +156,89 @@ pub const BUILTIN_SKILLS: [(&str, Skill, &str); 22] = [
         "building MCP apps; competes with nothing",
     ),
     (
+        "run-workflow",
+        Skill::On,
+        "how to write run_workflow scripts; the tool is on",
+    ),
+    (
+        "native_swarm",
+        Skill::On,
+        "swarms of agents (slash-command only); competes with nothing of ours",
+    ),
+    (
+        "native_swarm_sizing",
+        Skill::On,
+        "a swarm guide; competes with nothing of ours",
+    ),
+    (
+        "native_swarm_coordination",
+        Skill::On,
+        "a swarm guide; competes with nothing of ours",
+    ),
+    (
+        "swarm_monitor",
+        Skill::On,
+        "a swarm role; competes with nothing of ours",
+    ),
+    (
+        "swarm_narrator",
+        Skill::On,
+        "a swarm role; competes with nothing of ours",
+    ),
+    (
+        "swarm_pane",
+        Skill::On,
+        "a swarm role; competes with nothing of ours",
+    ),
+    (
         "memory",
         Skill::Off,
-        "agy's own memory competes with DMK and the shared memory",
+        "conflict: agy's own memory competes with DMK, the daimon's memory",
     ),
     (
         "conversations",
         Skill::Off,
-        "managing agy conversations competes with the core and DaimonGateway",
-    ),
-    (
-        "run-workflow",
-        Skill::Off,
-        "multi-agent workflows compete with our orchestration (its tool is off too)",
+        "conflict: creates and deletes agy conversations, which the core and DaimonGateway own",
     ),
     (
         "automation",
         Skill::Off,
-        "scheduled background automations compete with the core's own scheduling",
-    ),
-    (
-        "native_swarm",
-        Skill::Off,
-        "swarms compete with our orchestration",
-    ),
-    (
-        "native_swarm_sizing",
-        Skill::Off,
-        "swarms compete with our orchestration",
-    ),
-    (
-        "native_swarm_coordination",
-        Skill::Off,
-        "swarms compete with our orchestration",
-    ),
-    (
-        "swarm_monitor",
-        Skill::Off,
-        "a swarm role; swarms compete with our orchestration",
-    ),
-    (
-        "swarm_narrator",
-        Skill::Off,
-        "a swarm role; swarms compete with our orchestration",
-    ),
-    (
-        "swarm_pane",
-        Skill::Off,
-        "a swarm role; swarms compete with our orchestration",
+        "conflict: cron automations start agy conversations outside the core (and need agy's language server); in-turn timers use the schedule tool, which is on",
     ),
     (
         "generative_ui",
-        Skill::Doubt,
-        "renders HTML widgets in agy's chat; our surfaces may not show them",
+        Skill::Off,
+        "conflict: inline HTML widgets would reach the person's surfaces (Telegram) as raw markup",
+    ),
+    (
+        "migrate-agent-settings",
+        Skill::Off,
+        "conflict: writes an agy plugin into ~/.gemini/config of the commands' HOME, over the owner's selection of skills and servers",
+    ),
+    (
+        "migrate-workflows",
+        Skill::Off,
+        "conflict: rewrites workflows into skills in ~/.gemini/config of the commands' HOME, over the owner's selection",
+    ),
+    (
+        "plugin",
+        Skill::Absent,
+        "manages agy plugins through agy's language server, which localharness has not; localharness loads no plugins",
     ),
     (
         "ui-plugin-navigation",
-        Skill::Doubt,
+        Skill::Absent,
         "opens panels of agy's UI, which localharness has not",
     ),
     (
         "theme",
-        Skill::Doubt,
+        Skill::Absent,
         "themes of agy's UI, which localharness has not",
     ),
     (
-        "plugin",
-        Skill::Doubt,
-        "installs agy plugins into the account's HOME, outside the owner's selection",
-    ),
-    (
-        "migrate-agent-settings",
-        Skill::Doubt,
-        "rewrites agy settings from other agents; overlaps the owner's selection",
-    ),
-    (
-        "migrate-workflows",
-        Skill::Doubt,
-        "rewrites agy workflows into skills in the account's HOME",
-    ),
-    (
         "swarm (plugin)",
-        Skill::Off,
-        "agy's swarm plugin competes with our orchestration; plugins are never loaded",
+        Skill::Absent,
+        "an agy plugin; localharness loads no plugins (the swarm skills above are on)",
     ),
 ];
 
@@ -136,10 +247,10 @@ pub const BUILTIN_SKILLS: [(&str, Skill, &str); 22] = [
 pub enum Skill {
     /// Given.
     On,
-    /// Left out: it competes with ours.
+    /// Left out: it fights with something of ours.
     Off,
-    /// Left out until the owner decides.
-    Doubt,
+    /// Left out: it needs a part of agy that localharness has not.
+    Absent,
 }
 
 /// The built-in skills given, by their directory name.
@@ -202,6 +313,10 @@ pub struct Setup<'a> {
     pub servers: &'a [Server],
     /// Directories of skills.
     pub skills: &'a [PathBuf],
+    /// The model of `generate_image`, if images are made.
+    pub image_model: Option<&'a str>,
+    /// The specialists the main agent may call, besides `self`.
+    pub specialists: &'a [Specialist],
 }
 
 fn mcp(s: &Server) -> Value {
@@ -219,13 +334,71 @@ fn mcp(s: &Server) -> Value {
     v
 }
 
+/// The tools a specialist works with: all a task needs (files, commands,
+/// search, the web, tasks, images), not localharness's read-only default.
+/// No questions (nobody answers them), no subagents, workflows or schedules
+/// of its own: the main agent orchestrates.
+fn specialist_tools(images: bool) -> Value {
+    let on = json!({ "enabled": true });
+    json!({
+        "find": on, "runCommand": { "enabled": true, "enableDaemonCommands": true },
+        "fileEdit": on, "viewFile": on, "writeToFile": on, "grepSearch": on,
+        "listDir": on, "searchWeb": on, "readUrlContent": on, "manageTask": on,
+        "generateImage": { "enabled": images },
+        "subagents": { "enabled": false }, "runWorkflow": { "enabled": false },
+        "schedule": { "enabled": false }, "userQuestions": { "enabled": false },
+    })
+}
+
+/// The main agent's tools: a specialist's, plus subagents, workflows and
+/// schedules.
+fn main_tools(images: bool) -> Value {
+    let mut t = specialist_tools(images);
+    t["subagents"] = json!({ "enabled": true });
+    t["runWorkflow"] = json!({ "enabled": true });
+    t["schedule"] = json!({ "enabled": true });
+    t
+}
+
+/// One `CustomAgent`: the owner's identity (the same as the main agent's)
+/// with what a specialist is, its model by name (localharness runs it on the
+/// main agent's endpoint, the bridge), full tools and the main agent's
+/// skills.
+fn specialist(s: &Setup, sp: &Specialist) -> Value {
+    json!({
+        "name": sp.name,
+        "description": sp.description,
+        "systemInstructions": { "appended": {
+            "customIdentity": s.identity,
+            "appendedSections": [{ "title": "Especialista", "content": SPECIALIST_ES }],
+        } },
+        "harnessSideTools": specialist_tools(s.image_model.is_some()),
+        "skillsConfig": { "inheritConfig": {} },
+        "agentBehavior": "AGENT_BEHAVIOR_AUTONOMOUS",
+        "model": { "name": sp.model },
+    })
+}
+
 /// The `InitializeConversationEvent`.
 pub fn initialize(s: &Setup) -> Value {
     let mut endpoint = json!({ "baseUrl": s.bridge, "apiKey": "dummy" });
     if let Some(e) = s.effort {
         endpoint["options"] = json!({ "thinkingLevel": e });
     }
-    let on = json!({ "enabled": true });
+    let mut models = vec![json!({
+        "name": s.model,
+        "types": ["MODEL_TYPE_TEXT"],
+        "geminiApiEndpoint": endpoint,
+    })];
+    if let Some(image) = s.image_model {
+        // `generate_image` calls it through the same bridge, on the
+        // subscription.
+        models.push(json!({
+            "name": image,
+            "types": ["MODEL_TYPE_IMAGE"],
+            "geminiApiEndpoint": { "baseUrl": s.bridge, "apiKey": "dummy" },
+        }));
+    }
     let mut config = json!({
         "cascadeId": s.cascade,
         "sessionContinuationMode": match s.continuation {
@@ -239,23 +412,16 @@ pub fn initialize(s: &Setup) -> Value {
             "customIdentity": s.identity,
             "appendedSections": [{ "title": "Primero unas palabras", "content": WORDS_FIRST_ES }],
         } },
-        "models": [{
-            "name": s.model,
-            "types": ["MODEL_TYPE_TEXT"],
-            "geminiApiEndpoint": endpoint,
-        }],
+        "models": models,
         "workspaces": [{ "filesystemWorkspace": { "directory": s.workspace } }],
-        // agy's own tools, without those that compete with the daimon's
-        // orchestration (subagents, workflows, schedules) or ask a person
-        // nobody relays (questions), or need a model of images.
-        "harnessSideTools": {
-            "find": on, "runCommand": { "enabled": true, "enableDaemonCommands": true },
-            "fileEdit": on, "viewFile": on, "writeToFile": on, "grepSearch": on,
-            "listDir": on, "searchWeb": on, "readUrlContent": on, "manageTask": on,
-            "subagents": { "enabled": false }, "runWorkflow": { "enabled": false },
-            "schedule": { "enabled": false }, "userQuestions": { "enabled": false },
-            "generateImage": { "enabled": false },
-        },
+        // Every native tool of localharness, but one: questions to a person
+        // (`ask_question`) wait for an answer nobody relays, the surfaces
+        // being headless (Telegram). Subagents (`invoke_subagent`, its
+        // `self` clone that inherits the MCP servers, and those defined at
+        // run time), workflows, schedules (their wake-ups reach the core as
+        // work outside a turn) and images (when a model of images is
+        // configured) are on. Hooks gate every tool of every trajectory.
+        "harnessSideTools": main_tools(s.image_model.is_some()),
         "appDataDir": s.app_data,
         "mcpServers": s.servers.iter().map(mcp).collect::<Vec<_>>(),
         "enabledHooks": ["LIFECYCLE_HOOK_PRE_TOOL", "LIFECYCLE_HOOK_STOP"],
@@ -264,6 +430,14 @@ pub fn initialize(s: &Setup) -> Value {
         "retryConfig": { "apiRetry": { "maxRetries": 2, "initialSleepDurationMs": 1000 } },
         "agentBehavior": "AGENT_BEHAVIOR_AUTONOMOUS",
     });
+    if !s.specialists.is_empty() {
+        config["customSubagents"] = json!(
+            s.specialists
+                .iter()
+                .map(|sp| specialist(s, sp))
+                .collect::<Vec<_>>()
+        );
+    }
     if !s.skills.is_empty() {
         config["skillsPaths"] = json!(
             s.skills
@@ -280,6 +454,15 @@ mod tests {
     use super::*;
 
     fn setup<'a>(servers: &'a [Server], skills: &'a [PathBuf]) -> Setup<'a> {
+        with(servers, skills, Some(DEFAULT_IMAGE_MODEL), &[])
+    }
+
+    fn with<'a>(
+        servers: &'a [Server],
+        skills: &'a [PathBuf],
+        image_model: Option<&'a str>,
+        specialists: &'a [Specialist],
+    ) -> Setup<'a> {
         Setup {
             cascade: "c1",
             continuation: Continuation::Resume,
@@ -291,6 +474,8 @@ mod tests {
             app_data: "/a",
             servers,
             skills,
+            image_model,
+            specialists,
         }
     }
 
@@ -310,7 +495,140 @@ mod tests {
         assert_eq!(m["geminiApiEndpoint"]["apiKey"], "dummy");
         assert_eq!(m["geminiApiEndpoint"]["options"]["thinkingLevel"], "high");
         assert!(c.get("skillsPaths").is_none());
-        assert_eq!(c["harnessSideTools"]["subagents"]["enabled"], false);
+        assert_eq!(c["harnessSideTools"]["subagents"]["enabled"], true);
+        assert!(c.get("customSubagents").is_none());
+    }
+
+    #[test]
+    fn every_native_tool_is_on_but_questions_to_nobody() {
+        let v = initialize(&setup(&[], &[]));
+        let t = v["config"]["harnessSideTools"].as_object().unwrap();
+        for (name, cfg) in t {
+            let on = cfg["enabled"] == true;
+            assert_eq!(on, name != "userQuestions", "{name}");
+        }
+        for name in [
+            "find",
+            "runCommand",
+            "fileEdit",
+            "viewFile",
+            "writeToFile",
+            "grepSearch",
+            "listDir",
+            "searchWeb",
+            "readUrlContent",
+            "manageTask",
+            "subagents",
+            "runWorkflow",
+            "schedule",
+            "generateImage",
+            "userQuestions",
+        ] {
+            assert!(t.contains_key(name), "{name}");
+        }
+        // Images through the bridge, with the dummy key: no paid route.
+        let models = v["config"]["models"].as_array().unwrap();
+        assert_eq!(models.len(), 2);
+        assert_eq!(models[1]["name"], DEFAULT_IMAGE_MODEL);
+        assert_eq!(models[1]["types"][0], "MODEL_TYPE_IMAGE");
+        assert_eq!(
+            models[1]["geminiApiEndpoint"]["baseUrl"],
+            "http://127.0.0.1:9"
+        );
+        assert_eq!(models[1]["geminiApiEndpoint"]["apiKey"], "dummy");
+        let text = v.to_string();
+        for paid in [
+            "vertexEndpoint",
+            "enabledCreditTypes",
+            "useG1Credits",
+            "authProviderType",
+        ] {
+            assert!(!text.contains(paid), "{paid}");
+        }
+        // No model of images, no image tool.
+        let v = initialize(&with(&[], &[], None, &[]));
+        assert_eq!(
+            v["config"]["harnessSideTools"]["generateImage"]["enabled"],
+            false
+        );
+        assert_eq!(v["config"]["models"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn specialists_have_full_tools_the_identity_and_the_skills() {
+        let sp = [
+            Specialist::parse("opus:claude-opus-5-5-high:Hard reviews").unwrap(),
+            Specialist::parse("helium:gemini-helium-high").unwrap(),
+        ];
+        let v = initialize(&with(&[], &[], Some(DEFAULT_IMAGE_MODEL), &sp));
+        let c = &v["config"]["customSubagents"];
+        assert_eq!(c.as_array().unwrap().len(), 2);
+        assert_eq!(c[0]["name"], "opus");
+        assert_eq!(c[0]["description"], "Hard reviews");
+        assert_eq!(c[0]["model"]["name"], "claude-opus-5-5-high");
+        // Its model by name only: it runs on the main agent's endpoint.
+        assert!(c[0]["model"].get("geminiApiEndpoint").is_none());
+        assert!(
+            c[1]["description"]
+                .as_str()
+                .unwrap()
+                .contains("gemini-helium-high")
+        );
+        let tools = c[0]["harnessSideTools"].as_object().unwrap();
+        for name in [
+            "viewFile",
+            "fileEdit",
+            "writeToFile",
+            "runCommand",
+            "find",
+            "grepSearch",
+            "listDir",
+            "searchWeb",
+            "readUrlContent",
+            "manageTask",
+            "generateImage",
+        ] {
+            assert_eq!(tools[name]["enabled"], true, "{name}");
+        }
+        for name in ["userQuestions", "subagents", "runWorkflow", "schedule"] {
+            assert_eq!(tools[name]["enabled"], false, "{name}");
+        }
+        assert_eq!(c[0]["skillsConfig"], json!({ "inheritConfig": {} }));
+        let si = &c[0]["systemInstructions"]["appended"];
+        assert_eq!(si["customIdentity"], "I am Ratios.");
+        assert_eq!(si["appendedSections"][0]["content"], SPECIALIST_ES);
+    }
+
+    #[test]
+    fn specialists_come_from_options_and_a_file() {
+        let d = tempfile::tempdir().unwrap();
+        let file = d.path().join("subagents.json");
+        std::fs::write(
+            &file,
+            r#"[{"name":"neon","model":"gemini-4-neon-xhigh","description":"Deep reasoning"},
+                {"name":"opus","model":"claude-opus-5-5-high"},
+                {"name":"","model":"x"}]"#,
+        )
+        .unwrap();
+        let o = |k: &str, v: &str| (k.to_string(), v.to_string());
+        let options = [
+            o("model", "gemini-4-carbon-high"),
+            o("subagent", "opus:claude-opus-5-5-high:Reviews: hard ones"),
+            o("subagent", "self:gemini-3-flash"),
+            o("subagent", "bad name:gemini-3-flash"),
+            o("subagent", "nomodel"),
+            o("subagents-file", &file.display().to_string()),
+            o("subagents-file", "/nonexistent/subagents.json"),
+        ];
+        let (sp, errors) = specialists(&options);
+        let names: Vec<_> = sp.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, ["opus", "neon"]);
+        // A description may hold colons.
+        assert_eq!(sp[0].description, "Reviews: hard ones");
+        assert_eq!(errors.len(), 6, "{errors:?}");
+        assert!(errors.iter().any(|e| e.contains("given twice")));
+        assert!(errors.iter().any(|e| e.contains("\"self\"")));
+        assert!(specialists(&[]).0.is_empty());
     }
 
     #[test]
@@ -359,6 +677,16 @@ mod tests {
             .collect();
         names.sort();
         assert_eq!(names, ["document_deliverables"]);
+        let on: Vec<_> = builtin_on().collect();
+        assert!(on.contains(&"run-workflow") && on.contains(&"native_swarm"));
+        for off in [
+            "memory",
+            "conversations",
+            "automation",
+            "migrate-agent-settings",
+        ] {
+            assert!(!on.contains(&off), "{off}");
+        }
         assert!(
             BUILTIN_SKILLS
                 .iter()

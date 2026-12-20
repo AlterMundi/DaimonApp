@@ -7,7 +7,11 @@
 //! runs here, one per localharness process, on the loopback.
 //!
 //! `--relay LOCALHARNESS [--sha256 HEX] [--storage DIR] [--oauth-client FILE]
-//! [--project P] [--agy PATH] [--user-agent UA] [--upstream URL] [--token-url URL]`
+//! [--agy-home DIR] [--project P] [--agy PATH] [--user-agent UA] [--upstream URL]
+//! [--token-url URL]`
+//!
+//! The account's token is in `--agy-home` (or else `$HOME`). localharness
+//! and its commands keep `$HOME` either way.
 //!
 //! The bridge sends agy's own `User-Agent`: `--user-agent` when given, or
 //! else the one read from the installed agy (`--agy`, or `agy` on `PATH`, or
@@ -67,6 +71,8 @@ pub struct RelayArgs {
     pub storage: String,
     /// agy's OAuth client file.
     pub oauth_client: Option<PathBuf>,
+    /// The HOME of agy's account, when it is not `$HOME`.
+    pub agy_home: Option<PathBuf>,
     /// The Code Assist project, when given.
     pub project: Option<String>,
     /// The installed agy, when given.
@@ -94,6 +100,7 @@ pub fn parse(argv: &[String]) -> Result<RelayArgs, String> {
             "--sha256" => a.sha256 = Some(value()?.to_ascii_lowercase()),
             "--storage" => a.storage = value()?,
             "--oauth-client" => a.oauth_client = Some(PathBuf::from(value()?)),
+            "--agy-home" => a.agy_home = Some(PathBuf::from(value()?)),
             "--project" => a.project = Some(value()?).filter(|p| !p.is_empty()),
             "--agy" => a.agy = Some(PathBuf::from(value()?)),
             "--user-agent" => a.user_agent = Some(value()?).filter(|u| !u.trim().is_empty()),
@@ -149,12 +156,12 @@ pub fn main(argv: &[String]) -> i32 {
     let env: Vec<(String, String)> = std::env::vars()
         .filter(|(k, _)| !routes_around(k))
         .collect();
-    let Some(home) = env
-        .iter()
-        .find(|(k, _)| k == "HOME")
-        .map(|(_, v)| PathBuf::from(v))
-    else {
-        return fail("no HOME: the account's token is found by it".into());
+    let Some(home) = relay.agy_home.clone().or_else(|| {
+        env.iter()
+            .find(|(k, _)| k == "HOME")
+            .map(|(_, v)| PathBuf::from(v))
+    }) else {
+        return fail("no HOME nor --agy-home: the account's token is found by it".into());
     };
     let path = env
         .iter()
@@ -413,6 +420,8 @@ mod tests {
             "/s",
             "--project",
             "p",
+            "--agy-home",
+            "/acct",
             "--agy",
             "/bin/agy",
             "--user-agent",
@@ -425,6 +434,7 @@ mod tests {
         assert_eq!(a.sha256.as_deref(), Some("abc"));
         assert_eq!(a.storage, "/s");
         assert_eq!(a.project.as_deref(), Some("p"));
+        assert_eq!(a.agy_home, Some(PathBuf::from("/acct")));
         assert_eq!(a.agy, Some(PathBuf::from("/bin/agy")));
         assert_eq!(a.user_agent.as_deref(), Some("antigravity/cli/9"));
         assert_eq!(a.upstream, CODE_ASSIST);

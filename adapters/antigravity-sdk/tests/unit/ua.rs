@@ -108,3 +108,44 @@ fn the_owner_s_header_wins_and_no_agy_falls_back_with_the_reason() {
     assert_eq!(ua, BARE);
     assert!(why.unwrap().contains("no build stamp"));
 }
+
+fn script(dir: &Path, name: &str, body: &str) -> PathBuf {
+    let path = dir.join(name);
+    std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+    let mut perm = std::fs::metadata(&path).unwrap().permissions();
+    std::os::unix::fs::PermissionsExt::set_mode(&mut perm, 0o755);
+    std::fs::set_permissions(&path, perm).unwrap();
+    path
+}
+
+/// #1796 review: a descendant of agy that keeps its output open does not
+/// hold the relay. agy printed its version and exited: the version is used.
+#[test]
+fn a_descendant_holding_the_output_does_not_hold_the_relay() {
+    let d = tempfile::tempdir().unwrap();
+    let agy = script(d.path(), "agy", "echo 1.6.1\nsleep 30 &\nexit 0");
+    let t = Instant::now();
+    assert_eq!(
+        version_within(&agy, Duration::from_secs(10)).unwrap(),
+        "1.6.1"
+    );
+    assert!(t.elapsed() < Duration::from_secs(3), "{:?}", t.elapsed());
+}
+
+/// Neither agy nor what it started answers: the limit bounds the whole,
+/// reading included.
+#[test]
+fn a_silent_agy_is_bounded_by_the_limit() {
+    let d = tempfile::tempdir().unwrap();
+    for (name, body) in [("silent", "sleep 30"), ("holder", "(sleep 30) &\nsleep 30")] {
+        let agy = script(d.path(), name, body);
+        let t = Instant::now();
+        let e = version_within(&agy, Duration::from_millis(800)).unwrap_err();
+        assert!(e.contains("did not answer"), "{e}");
+        assert!(
+            t.elapsed() < Duration::from_secs(3),
+            "{name}: {:?}",
+            t.elapsed()
+        );
+    }
+}

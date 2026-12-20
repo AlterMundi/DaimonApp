@@ -64,8 +64,15 @@ Code Assist names Gemini 4 models with their level (`gemini-4-neon-high`, not
 
 ## The account and its token
 
-The account is agy's own login in `$HOME/.gemini/antigravity-cli/antigravity-oauth-token`.
-`HOME` is the adapter's `--env HOME=...`. Sign in once with agy on that `HOME`.
+The account is agy's own login in `AGY_HOME/.gemini/antigravity-cli/antigravity-oauth-token`.
+`AGY_HOME` is `--option agy-home=PATH`, or else the adapter's `--env HOME=...`.
+Sign in once with agy on that HOME. With `agy-home`, localharness and every
+command it runs keep the adapter's own `HOME` and `USER` (git, gh, ssh, cargo
+and the CLIs of `~/.config` work as for the user); only the token, agy's
+built-in skills and the fallback `AGY_HOME/.local/bin/agy` come from the
+account's HOME. localharness reads `HOME/.gemini/config/{rules,rules.json,plugins,netbox.json}`
+when they exist (checked with strace on 0.1.24: nothing else of `HOME/.gemini`
+is opened and nothing there is written).
 
 **Refresh is transparent.** On every request the bridge reads the file again.
 If the token there is good for more than 5 minutes, it is used. Otherwise the
@@ -116,13 +123,21 @@ daimon-agy-sdk-adapter --harness antigravity --profile sdk --state-dir STATE \
     session is idle.
   - `effort`: the thinking level.
   - `oauth-client`: the OAuth client file described above.
+  - `agy-home`: the HOME of agy's account (token, built-in skills), when it
+    is not the harness's `HOME`.
+  - `subagent`: `NAME:MODEL[:DESCRIPTION]`, repeatable: a specialist the main
+    agent may call with `invoke_subagent` on that model (see below).
+  - `subagents-file`: a JSON file `[{"name", "model", "description"}]` of
+    more specialists.
+  - `image-model`: the model of `generate_image` (default
+    `gemini-3.1-flash-image`; `off` makes no images).
   - `project`: a Code Assist project instead of the one `loadCodeAssist` gives.
   - `agy`: the installed agy, read for its `User-Agent` (default: `agy` on
     `PATH`, then `$HOME/.local/bin/agy`).
   - `user-agent`: the whole `User-Agent` header, instead of the one read from agy.
   - `storage-dir`: where conversations live (default `STATE/agy-sdk`).
   - `agy-skills`: agy's built-in skills directory (default
-    `$HOME/.gemini/antigravity-cli/builtin/skills`).
+    `AGY_HOME/.gemini/antigravity-cli/builtin/skills`).
   - `start-timeout-ms`: default 60000.
   - `relocate-confirm-ms`: default 1500.
   - `upstream` and `token-url`: loopback URLs for tests only.
@@ -150,10 +165,39 @@ first tool call of a turn with human input, a tool is denied with the kit's
 "Not yet: a person wrote…" (as with Claude), up to twice. If the model then writes
 and stops without calling the tool again, the STOP hook continues it once.
 
-**Native tools.** On: find, run command (and daemons), file edit/view/write,
-grep, list, web search, read URL, task list. Off: subagents, workflows,
-schedules, questions to a person, image generation. These compete with the
-core's orchestration or have no person to ask.
+**Native tools.** Every capability of localharness is on unless it fights
+with something of ours:
+
+| Capability | State | Why |
+|---|---|---|
+| find, run command (and daemons), file edit/view/write, grep, list dir, web search, read URL, task list | on | |
+| `invoke_subagent` (the built-in `self` clone with the MCP servers, `research`, the specialists below, and `define_subagent`/`manage_subagents`) | on | |
+| `run_workflow` (needs Python 3 on `PATH`) | on | |
+| `schedule` | on | a wake-up after the turn reaches the core as work outside a turn, which the kit delivers late |
+| `generate_image` | on | through the bridge on the subscription (`imageGenerationModelIds` of the account); files land in the app data dir |
+| `ask_question` (`userQuestions`) | off | the surfaces are headless (Telegram): nobody answers it |
+| agy memory / knowledge | off | DMK is the daimon's memory (the `memory` skill is off; localharness has no other memory tool) |
+| policy auto-judge, budgets, sandbox, workspace containment | not set | localharness's defaults: no limit beyond the hooks |
+
+The `PRE_TOOL` hook gates every tool of every trajectory (after a Stop all are
+denied, a subagent's included). A subagent's tool is never held for the first
+words (it speaks to nobody), a subagent's `STOP` hook is allowed at once (its
+result is its parent's), and a subagent waiting for a confirmation is answered
+like the main agent. A specialist's model refusal (a 429 of a Claude quota,
+say) is its parent's tool result and does not decide how the turn ends.
+
+**Specialists.** Each `--option subagent=NAME:MODEL[:DESCRIPTION]` is a
+`customSubagents` entry: the owner's identity plus a section "Especialista"
+(it works for the main agent, its answer goes back to it), the model by name
+(localharness runs it on the main agent's endpoint, the bridge), the main
+agent's skills (`inheritConfig`), and full tools (not localharness's
+read-only default): view, edit, write, run command, find, grep, list, web
+search, read URL, task list and images. No questions, subagents, workflows
+or schedules of its own: the main agent orchestrates. Code Assist must route
+the model: on 2026-12-20 the `claude-opus-5-5-*` and `claude-sonnet-5-5-*`
+models answered `429 RESOURCE_EXHAUSTED` ("Third-party quota reached",
+reset given) through `:streamGenerateContent`, i.e. routable, while a made-up
+`claude-*` name answers 404.
 
 ## Built-in skills
 
@@ -164,25 +208,26 @@ core's orchestration or have no person to ask.
 | `permissioned-github` | enable | how to use GitHub under restrictions; competes with nothing |
 | `agy-customizations` | enable | reference of agy's customization system; competes with nothing |
 | `mcp-app-development` | enable | building MCP apps; competes with nothing |
-| `memory` | disable | agy's own memory competes with DMK and the shared memory |
-| `conversations` | disable | managing agy conversations competes with the core and DaimonGateway |
-| `run-workflow` | disable | multi-agent workflows compete with our orchestration (its tool is off too) |
-| `automation` | disable | scheduled background automations compete with the core's own scheduling |
-| `native_swarm` | disable | swarms compete with our orchestration |
-| `native_swarm_sizing` | disable | swarms compete with our orchestration |
-| `native_swarm_coordination` | disable | swarms compete with our orchestration |
-| `swarm_monitor` | disable | a swarm role; swarms compete with our orchestration |
-| `swarm_narrator` | disable | a swarm role; swarms compete with our orchestration |
-| `swarm_pane` | disable | a swarm role; swarms compete with our orchestration |
-| `generative_ui` | doubt (disabled) | renders HTML widgets in agy's chat; our surfaces may not show them |
-| `ui-plugin-navigation` | doubt (disabled) | opens panels of agy's UI, which localharness has not |
-| `theme` | doubt (disabled) | themes of agy's UI, which localharness has not |
-| `plugin` | doubt (disabled) | installs agy plugins into the account's HOME, outside the owner's selection |
-| `migrate-agent-settings` | doubt (disabled) | rewrites agy settings from other agents; overlaps the owner's selection |
-| `migrate-workflows` | doubt (disabled) | rewrites agy workflows into skills in the account's HOME |
-| `swarm` (plugin) | disable | agy's swarm plugin competes with our orchestration; plugins are never loaded |
+| `run-workflow` | enable | how to write run_workflow scripts; the tool is on |
+| `native_swarm` | enable | swarms of agents (slash-command only); competes with nothing of ours |
+| `native_swarm_sizing` | enable | a swarm guide; competes with nothing of ours |
+| `native_swarm_coordination` | enable | a swarm guide; competes with nothing of ours |
+| `swarm_monitor` | enable | a swarm role; competes with nothing of ours |
+| `swarm_narrator` | enable | a swarm role; competes with nothing of ours |
+| `swarm_pane` | enable | a swarm role; competes with nothing of ours |
+| `memory` | disable | conflict: agy's own memory competes with DMK, the daimon's memory |
+| `conversations` | disable | conflict: creates and deletes agy conversations, which the core and DaimonGateway own |
+| `automation` | disable | conflict: cron automations start agy conversations outside the core (and need agy's language server); in-turn timers use the schedule tool, which is on |
+| `generative_ui` | disable | conflict: inline HTML widgets would reach the person's surfaces (Telegram) as raw markup |
+| `migrate-agent-settings` | disable | conflict: writes an agy plugin into ~/.gemini/config of the commands' HOME, over the owner's selection of skills and servers |
+| `migrate-workflows` | disable | conflict: rewrites workflows into skills in ~/.gemini/config of the commands' HOME, over the owner's selection |
+| `plugin` | absent (disabled) | manages agy plugins through agy's language server, which localharness has not; localharness loads no plugins |
+| `ui-plugin-navigation` | absent (disabled) | opens panels of agy's UI, which localharness has not |
+| `theme` | absent (disabled) | themes of agy's UI, which localharness has not |
+| `swarm (plugin)` | absent (disabled) | an agy plugin; localharness loads no plugins (the swarm skills above are on) |
 
-The doubtful ones stay off until a person decides (`BUILTIN_SKILLS` in `src/config.rs`).
+Every one is given unless it fights with something of ours or needs a part of
+agy localharness has not (`BUILTIN_SKILLS` in `src/config.rs`).
 
 ## Health
 
@@ -190,8 +235,15 @@ The doubtful ones stay off until a person decides (`BUILTIN_SKILLS` in `src/conf
   prints whether the token is from the file or refreshed, the project, the
   model's remaining quota and its reset, and the models the account offers. It
   makes **no model call**.
-- `STATE/agy-sdk-health.json` holds the latest token state (`origin`, `ok`,
-  why not) and the latest upstream error (status, model, message, quota reset).
+- `STATE/agy-sdk-health.json` holds, at its top, `ok` and `alerts` (what
+  needs a person: agy's `User-Agent` not derivable after an update of agy, a
+  token that cannot be had, a misconfigured subagent), then the latest token
+  state (`origin`, `ok`, why not), the `User-Agent` sent (or why not), the
+  specialists configured and the latest upstream error (status, model,
+  message, quota reset). When the `User-Agent` could not be derived and Code
+  Assist answers 404, the turn's failure says so too.
+- `agy --version` is bounded to 10 s, reading included: a descendant of agy
+  holding its output open cannot hold the relay.
 - A 429 ends the turn as a quota refusal with the reset from
   `fetchAvailableModels`. A 503 or 529 is `busy`, and a 401 or 403 that a
   refresh did not fix is `unavailable`. localharness retries a model call at
@@ -208,15 +260,12 @@ The doubtful ones stay off until a person decides (`BUILTIN_SKILLS` in `src/conf
 
 ## Planner and executor per role
 
-localharness has no planner/executor orchestration. Its `HarnessConfig` takes
-`models` (the main agent's model) and `customSubagents[].model`. agy's
-`settings.json` `orchestrator` (planner, executor) is a feature of the agy CLI
-and does not reach localharness. So this adapter chooses one model
-(`--option model=`). A planner/executor split could only be emulated: the main
-model as planner, plus a custom subagent with the executor's model that the
-main model decides to call. The subagent tool is off by the orchestration
-policy, and the Carbon and Neon models are not offered to the account used for
-testing. For both reasons this is not done here.
+localharness has no planner/executor orchestration of its own. Its
+`HarnessConfig` takes `models` (the main agent's model) and
+`customSubagents[].model`. agy's `settings.json` `orchestrator` is a feature of
+the agy CLI and does not reach localharness. The split is made with
+specialists: the main model plans and calls a specialist on another model
+(`--option subagent=...`) for each task.
 
 ## Fallback
 

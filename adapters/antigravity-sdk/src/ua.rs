@@ -68,34 +68,89 @@ pub fn parse_version(printed: &str) -> Result<String, String> {
 
 /// Runs `agy --version`, for at most ten seconds.
 pub fn version_of(agy: &Path) -> Result<String, String> {
+    version_within(agy, Duration::from_secs(10))
+}
+
+/// Runs `agy --version`, for at most `limit`, reading included: agy (or
+/// anything it leaves behind holding its output open) cannot hold the relay
+/// longer. Its output is read on a thread; once agy has exited, what it
+/// printed is used without waiting for the end of the stream. Whatever is
+/// left of its process group is killed.
+pub fn version_within(agy: &Path, limit: Duration) -> Result<String, String> {
+    use std::os::unix::process::CommandExt as _;
+    use std::sync::{Arc, Mutex, mpsc};
     let mut child = Command::new(agy)
         .arg("--version")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
+        .process_group(0)
         .spawn()
         .map_err(|e| format!("{}: {e}", agy.display()))?;
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
+    let deadline = Instant::now() + limit;
+    let printed = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let (eof_tx, eof) = mpsc::channel::<()>();
+    if let Some(mut stdout) = child.stdout.take() {
+        let printed = Arc::clone(&printed);
+        std::thread::spawn(move || {
+            let mut chunk = [0u8; 4096];
+            loop {
+                match stdout.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => printed
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .extend_from_slice(&chunk[..n]),
+                }
+            }
+            let _ = eof_tx.send(());
+        });
+    }
+    let group = child.id();
+    let kill_group = || {
+        // The whole group: agy and whatever it started.
+        let _ = Command::new("kill")
+            .args(["-KILL", "--", &format!("-{group}")])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    };
+    let status = loop {
         match child.try_wait() {
-            Ok(Some(status)) if status.success() => break,
-            Ok(Some(status)) => return Err(format!("agy --version: {status}")),
+            Ok(Some(status)) => break status,
             Ok(None) if Instant::now() > deadline => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err("agy --version did not answer in 10 s".into());
+                kill_group();
+                return Err(format!(
+                    "agy --version did not answer in {} s",
+                    limit.as_secs_f32()
+                ));
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(20)),
             Err(e) => return Err(format!("agy --version: {e}")),
         }
+    };
+    if !status.success() {
+        kill_group();
+        return Err(format!("agy --version: {status}"));
     }
-    let mut out = String::new();
-    child
-        .stdout
-        .take()
-        .ok_or("agy --version: no output")?
-        .read_to_string(&mut out)
-        .map_err(|e| format!("agy --version: {e}"))?;
+    // agy has exited: the end of its output, or else what it printed by the
+    // deadline (a descendant may hold the stream open).
+    let left = deadline.saturating_duration_since(Instant::now());
+    if eof.recv_timeout(left.min(Duration::from_secs(1))).is_err() {
+        kill_group();
+    }
+    let out = String::from_utf8_lossy(
+        &printed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+    )
+    .into_owned();
+    if out.is_empty() {
+        return Err("agy --version: no output".into());
+    }
     parse_version(&out)
 }
 

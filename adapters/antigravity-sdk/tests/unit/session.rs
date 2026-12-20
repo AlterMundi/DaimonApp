@@ -284,3 +284,84 @@ fn a_new_process_numbers_its_own_steps() {
         "the new process's echo at an index seen before"
     );
 }
+
+/// A subagent's stop is its own: allowed at once, never the core's goal
+/// continuation nor the first-words continuation. The main agent's stop
+/// still goes to the core.
+#[test]
+fn a_subagent_stops_on_its_own_and_the_main_agent_asks_the_core() {
+    let (mut s, sent) = wired(1);
+    s.submit("the prompt").unwrap();
+    s.step_update(&user_step(0, "the prompt"));
+    let sub = s.hook(
+        &json!({ "requestId": "sub-stop", "type": "LIFECYCLE_HOOK_STOP",
+                              "stopArgs": { "trajectoryId": "sub", "responseText": "done" } }),
+    );
+    assert!(sub.is_empty());
+    let main = s.hook(
+        &json!({ "requestId": "main-stop", "type": "LIFECYCLE_HOOK_STOP",
+                               "stopArgs": { "trajectoryId": "cid", "responseText": "done" } }),
+    );
+    assert!(
+        main.iter()
+            .any(|n| matches!(n, Native::StopHook(t) if t == "main-stop"))
+    );
+    let replies: Vec<(String, String)> = written(&mut s, &sent)
+        .iter()
+        .filter_map(|v| {
+            let r = v.get("callHookResponse")?;
+            Some((
+                r["requestId"].as_str()?.to_string(),
+                r["stopResult"]["decision"].as_str()?.to_string(),
+            ))
+        })
+        .collect();
+    assert_eq!(
+        replies,
+        vec![("sub-stop".to_string(), "ALLOW_STOP".to_string())]
+    );
+}
+
+/// A subagent waiting for a confirmation is answered (it would wait for
+/// ever), by the same rule as the main agent: accepted within a turn that
+/// is not being stopped.
+#[test]
+fn a_subagent_waiting_for_a_confirmation_is_answered() {
+    let (mut s, sent) = wired(1);
+    s.submit("the prompt").unwrap();
+    s.step_update(&user_step(0, "the prompt"));
+    let out = s.step_update(&json!({ "trajectoryId": "sub", "parentTrajectoryId": "cid",
+        "stepIndex": 3, "state": "STATE_WAITING_FOR_USER", "source": "SOURCE_MODEL",
+        "runCommand": {}, "toolConfirmationRequest": {} }));
+    assert!(matches!(out.as_slice(), [Native::Busy]));
+    s.interrupt();
+    s.step_update(&json!({ "trajectoryId": "sub", "parentTrajectoryId": "cid",
+        "stepIndex": 4, "state": "STATE_WAITING_FOR_USER", "source": "SOURCE_MODEL",
+        "runCommand": {}, "toolConfirmationRequest": {} }));
+    let c: Vec<(u64, bool)> = written(&mut s, &sent)
+        .iter()
+        .filter_map(|v| {
+            let c = v.get("toolConfirmation")?;
+            Some((c["stepIndex"].as_u64()?, c["accepted"].as_bool()?))
+        })
+        .collect();
+    assert_eq!(c, vec![(3, true), (4, false)]);
+}
+
+/// A specialist's model refusing (Claude's third-party quota, say) is the
+/// specialist's failure: the main turn's end is not decided by it.
+#[test]
+fn a_specialists_refusal_does_not_end_the_main_turn_as_quota() {
+    let (mut s, _sent) = wired(1);
+    s.model = "gemini-4-carbon-high".into();
+    s.submit("the prompt").unwrap();
+    s.step_update(&user_step(0, "the prompt"));
+    s.upstream_seen(
+        &json!({ "relay": "upstream", "status": 429, "model": "claude-opus-5-5-high", "reset": 9 }),
+    );
+    assert!(s.upstream.is_none());
+    s.upstream_seen(
+        &json!({ "relay": "upstream", "status": 429, "model": "gemini-4-carbon-high", "reset": 9 }),
+    );
+    assert!(s.upstream.is_some());
+}

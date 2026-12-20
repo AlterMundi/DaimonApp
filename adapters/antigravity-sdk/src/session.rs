@@ -137,6 +137,8 @@ pub struct Session {
     health: serde_json::Map<String, Value>,
     /// How long a move waits for localharness to confirm the new workspace.
     confirm: Option<Duration>,
+    /// Why the bridge does not send agy's own `User-Agent`, when it does not.
+    ua_error: Option<String>,
 }
 
 impl Session {
@@ -154,6 +156,24 @@ impl Session {
         Ok((store, app))
     }
 
+    /// The HOME of agy's account (its token, its built-in skills):
+    /// `--option agy-home=PATH`, or else the harness's HOME. With
+    /// `agy-home`, localharness and the commands it runs keep the HOME of
+    /// the adapter's environment (the user's own: git, gh, ssh, cargo and
+    /// the CLIs of `~/.config` work there).
+    pub fn agy_home(kit: &Kit) -> Option<PathBuf> {
+        Self::option(kit, "agy-home")
+            .map(PathBuf::from)
+            .or_else(|| {
+                kit.native_args()
+                    .env
+                    .iter()
+                    .rev()
+                    .find(|(k, _)| k == "HOME")
+                    .map(|(_, v)| PathBuf::from(v))
+            })
+    }
+
     /// The skills: the `skills` of each plugin directory the owner selected
     /// (the shared catalog among them), and agy's own built-in ones given.
     fn skills(kit: &Kit, plugins: &[PathBuf]) -> Vec<PathBuf> {
@@ -162,16 +182,11 @@ impl Session {
             .map(|d| d.join("skills"))
             .filter(|d| d.is_dir())
             .collect();
-        let home = kit
-            .native_args()
-            .env
-            .iter()
-            .rev()
-            .find(|(k, _)| k == "HOME")
-            .map(|(_, v)| PathBuf::from(v));
         let builtin = Self::option(kit, "agy-skills")
             .map(PathBuf::from)
-            .or_else(|| home.map(|h| h.join(".gemini/antigravity-cli/builtin/skills")));
+            .or_else(|| {
+                Self::agy_home(kit).map(|h| h.join(".gemini/antigravity-cli/builtin/skills"))
+            });
         if let Some(b) = builtin.filter(|b| b.is_dir()) {
             let at = kit.args.state_dir.join("agy-sdk").join("builtin-skills");
             match config::link_builtin(&b, &at) {
@@ -191,6 +206,7 @@ impl Session {
         let mut extra = vec!["--storage".to_string(), store.display().to_string()];
         for (option, flag) in [
             ("oauth-client", "--oauth-client"),
+            ("agy-home", "--agy-home"),
             ("project", "--project"),
             ("agy", "--agy"),
             ("user-agent", "--user-agent"),
@@ -215,6 +231,7 @@ impl Session {
             Some(v) if v["relay"] == "ready" => {
                 // Which User-Agent the bridge sends (agy's, or why not).
                 if v["user_agent"].is_object() {
+                    self.ua_error = v["user_agent"]["error"].as_str().map(String::from);
                     self.report(kit, "user_agent", &v["user_agent"]);
                 }
                 v["bridge"].as_str().unwrap_or_default().to_string()
@@ -238,6 +255,26 @@ impl Session {
         self.model = Self::option(kit, "model")
             .unwrap_or(config::DEFAULT_MODEL)
             .to_string();
+        let (specialists, errors) = config::specialists(&kit.args.options);
+        for e in &errors {
+            eprintln!("subagents: {e}");
+        }
+        let names: Vec<Value> = specialists
+            .iter()
+            .map(|s| json!({ "name": s.name, "model": s.model }))
+            .collect();
+        self.report(
+            kit,
+            "subagents",
+            &json!({ "ok": errors.is_empty(),
+            "custom": names, "errors": errors }),
+        );
+        // `image-model=off` makes no images.
+        let image = match Self::option(kit, "image-model") {
+            Some("off" | "none") => None,
+            Some(m) => Some(m),
+            None => Some(config::DEFAULT_IMAGE_MODEL),
+        };
         let init = config::initialize(&Setup {
             cascade: &self.native,
             continuation: how,
@@ -249,6 +286,8 @@ impl Session {
             app_data: &app.display().to_string(),
             servers: &offer.servers,
             skills: &skills,
+            image_model: image,
+            specialists: &specialists,
         });
         if !p.send(&init) {
             p.kill();
@@ -448,6 +487,37 @@ impl Session {
             o.insert("at".into(), json!(crate::token::now_ms()));
         }
         self.health.insert(key.into(), v);
+        // What needs a person, at the top of the file (an update of agy
+        // whose User-Agent cannot be read, a login revoked, a subagent
+        // misconfigured), so a watcher reads one field.
+        let mut alerts = Vec::new();
+        if let Some(e) = self
+            .health
+            .get("user_agent")
+            .and_then(|u| u["error"].as_str())
+        {
+            alerts.push(format!("user_agent: {e}; Gemini 4 models will be refused"));
+        }
+        if let Some(t) = self.health.get("token").filter(|t| t["ok"] == false) {
+            alerts.push(format!(
+                "token: {}",
+                t["error"].as_str().unwrap_or("not usable")
+            ));
+        }
+        if let Some(errors) = self
+            .health
+            .get("subagents")
+            .and_then(|s| s["errors"].as_array())
+        {
+            alerts.extend(
+                errors
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(|e| format!("subagents: {e}")),
+            );
+        }
+        self.health.insert("ok".into(), json!(alerts.is_empty()));
+        self.health.insert("alerts".into(), json!(alerts));
         let path = kit.args.state_dir.join("agy-sdk-health.json");
         let tmp = path.with_extension("json.tmp");
         let body = Value::Object(self.health.clone()).to_string();
@@ -488,7 +558,7 @@ impl Session {
         if let Some(kind) = v["relay"].as_str() {
             match kind {
                 "upstream" => {
-                    self.upstream = Some(v.clone());
+                    self.upstream_seen(v);
                     self.report(kit, "upstream", v);
                 }
                 "token" => self.report(kit, "token", v),
@@ -519,6 +589,16 @@ impl Session {
             }
         }
         Vec::new()
+    }
+
+    /// What Code Assist answered, kept to classify the turn's end when it is
+    /// the main agent's model's. A specialist's model refused (a third-party
+    /// quota, say) is the specialist's failure, told to the main agent as its
+    /// tool's result: it does not decide how the turn ends.
+    fn upstream_seen(&mut self, v: &Value) {
+        if v["model"].as_str().is_none_or(|m| m == self.model) {
+            self.upstream = Some(v.clone());
+        }
     }
 
     /// The steps seen are those of the process that runs now: a new one
@@ -567,11 +647,9 @@ impl Session {
         let str_of = |k: &str| s[k].as_str().unwrap_or_default().to_string();
         let (trajectory, state, source) =
             (str_of("trajectoryId"), str_of("state"), str_of("source"));
-        if !self.main(&trajectory, &str_of("parentTrajectoryId")) {
-            return vec![Native::Busy]; // a subagent works
-        }
         let key = format!("{trajectory}#{}", s["stepIndex"].as_u64().unwrap_or(0));
-        let mut out = Vec::new();
+        // A wait for a person's answer is answered on every trajectory: a
+        // subagent's too, which would otherwise wait for ever.
         if state == "STATE_WAITING_FOR_USER" && !self.users.contains(&format!("wait-{key}")) {
             self.users.insert(format!("wait-{key}"));
             let (t, i) = (s["trajectoryId"].clone(), s["stepIndex"].clone());
@@ -587,6 +665,10 @@ impl Session {
                 self.send(&json!({ "questionResponse": q }));
             }
         }
+        if !self.main(&trajectory, &str_of("parentTrajectoryId")) {
+            return vec![Native::Busy]; // a subagent works
+        }
+        let mut out = Vec::new();
         match source.as_str() {
             "SOURCE_USER" if state == "STATE_DONE" && self.users.insert(key.clone()) => {
                 if self.prompt.is_some() && !self.echoed {
@@ -679,6 +761,14 @@ impl Session {
                 out
             }
             "LIFECYCLE_HOOK_STOP" => {
+                let trajectory = r["stopArgs"]["trajectoryId"].as_str().unwrap_or_default();
+                if !self.main(trajectory, "") {
+                    // A subagent ends its own task: its result goes to the
+                    // main agent, whose stop alone is the core's to decide
+                    // (goal continuations, the first-words rule).
+                    self.hook_reply(&id, &json!({ "stopResult": { "decision": "ALLOW_STOP" } }));
+                    return Vec::new();
+                }
                 let failed = r["stopArgs"]["errorMessage"]
                     .as_str()
                     .is_some_and(|e| !e.is_empty());
@@ -740,7 +830,19 @@ impl Session {
                 let end = if self.interrupting || s("state") == "STATE_CANCELLED" {
                     End::Interrupted
                 } else if let Some(e) = error {
-                    classify(&e, self.upstream.as_ref())
+                    let end = classify(&e, self.upstream.as_ref());
+                    match (&end, &self.ua_error) {
+                        (End::Failed(text), Some(why))
+                            if self.upstream.as_ref().is_some_and(|u| u["status"] == 404) =>
+                        {
+                            // Code Assist serves Gemini 4 only to agy's own
+                            // User-Agent: the person sees why, not only "404".
+                            End::Failed(format!(
+                                "{text} (the bridge could not send agy's User-Agent: {why})"
+                            ))
+                        }
+                        _ => end,
+                    }
                 } else if let Some(e) = early(s("stopReason")) {
                     e
                 } else {
