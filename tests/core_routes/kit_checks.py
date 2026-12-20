@@ -253,6 +253,13 @@ import urllib.request
 
 from routes import FIXTURE, ROUTES, adapter_args, program
 
+sys.path.append(str(pathlib.Path(__file__).resolve().parents[1] / 'core_journeys'))
+import run_scope  # noqa: E402
+
+# Fixtures (tmux servers, native_fixture.py, adapters) run in this run's own
+# process group with a per-run TMPDIR; both are gone when the run ends.
+run_scope.isolate('kit')
+
 TARGET = sys.argv[1]
 
 
