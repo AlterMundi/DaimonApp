@@ -1099,14 +1099,20 @@ async fn command_input_inner(app: &App, human: i64, args: &str) -> Result<Value>
         }
         _ => None,
     };
+    // A kept selection is resolved on its own first: one that names nothing
+    // refuses the control, whatever else is typed (SabioAstra r8 #1797-1).
     let replied = match (&control, &request.reply) {
-        (Some(_), Some(reply)) if selects => {
+        (Some(_), Some(reply)) if selects => Some(
             app.shared
                 .store
                 .conversation_reply_target(human, cfg.entry(), reply)?
-        }
+                .context(
+                    "The selected conversation is no longer available: nothing was stopped or resumed. Select the conversation again",
+                )?,
+        ),
         _ => None,
     };
+    // Every indication present is valid; they must also agree.
     let selected = match (typed, replied) {
         (Some(t), Some(r)) => {
             anyhow::ensure!(
@@ -1116,13 +1122,8 @@ async fn command_input_inner(app: &App, human: i64, args: &str) -> Result<Value>
             );
             Some(t)
         }
-        (Some(t), None) => Some(t),
-        (None, r) => r,
+        (t, r) => t.or(r),
     };
-    anyhow::ensure!(
-        control.is_none() || !selects || selected.is_some(),
-        "This selection names no single conversation: nothing was stopped or resumed. Select the conversation again"
-    );
     let target = selected.unwrap_or(cfg.entry());
     let route = if control == Some("resume") {
         super::new_core::journal_control(app, target, "resume", &dedup, human)?

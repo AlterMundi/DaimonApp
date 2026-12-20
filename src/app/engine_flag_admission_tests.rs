@@ -1744,3 +1744,98 @@ async fn a_typo_selector_with_a_kept_selection_changes_nothing() {
     assert_eq!(ops, vec![json!("stop")], "{journal:?}");
     assert!(driver.journal(&key(A)).unwrap().is_empty());
 }
+
+/// SabioAstra r8 #1797-1: every target indication of a typed control that is
+/// present must be valid, and they must agree; otherwise nothing changes.
+/// The matrix of a typed name and a kept selection: valid, invalid, absent
+/// and disagreeing. Bee (100:8) and Cee (100:9) are the new core's.
+#[tokio::test]
+async fn every_target_indication_of_a_control_is_valid_and_agrees() {
+    const C: SessionKey = SessionKey {
+        chat_id: 100,
+        thread_id: 9,
+    };
+    // (typed, kept: "bee" | "cee" | "missing" | "", expected journal owner)
+    let cases: &[(&str, &str, Option<SessionKey>)] = &[
+        ("", "", Some(A)),
+        ("#Bee ", "", Some(B)),
+        ("", "bee", Some(B)),
+        ("#Bee ", "bee", Some(B)),
+        ("#BeeTypo ", "", None),
+        ("#BeeTypo ", "bee", None),
+        ("#BeeTypo ", "missing", None),
+        ("", "missing", None),
+        // The repro: a valid typed name never masks a kept selection that
+        // names nothing.
+        ("#Bee ", "missing", None),
+        // Disagreeing, both ways.
+        ("#Cee ", "bee", None),
+        ("#Bee ", "cee", None),
+    ];
+    for &(typed, kept, expected) in cases {
+        for op in ["/resume", "/stop"] {
+            let (mut app, _db, _dir, mut driver) = general_with_bee(Engine::New);
+            Arc::get_mut(&mut app.shared).unwrap().config.interaction = Some(
+                serde_json::from_value(json!({"human_id": 100, "chat_id": 100, "topic_id": A.thread_id,
+                    "targets": [{"name": "Bee", "topic_id": B.thread_id}, {"name": "Cee", "topic_id": C.thread_id}]}))
+                .unwrap(),
+            );
+            let store = &app.shared.store;
+            store
+                .ensure_session(C, 100, &app.shared.session_defaults)
+                .unwrap();
+            store.set_session_codex_thread(C, "native-cee").unwrap();
+            driver.assign(&key(C), Engine::New, now()).unwrap();
+            let destinations = store.conversation_workspace_destinations(100, A).unwrap();
+            let destination = |audio: &str| {
+                destinations["items"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|v| v["audio_key"] == audio)
+                    .unwrap_or_else(|| panic!("{destinations}"))["destination"]
+                    .clone()
+            };
+            let reply = match kept {
+                "bee" => destination("100:8"),
+                "cee" => destination("100:9"),
+                "missing" => json!({"source": format!("delivery:{}", "a".repeat(32)),
+                                    "revision": "b".repeat(64)}),
+                _ => Value::Null,
+            };
+            let text = format!("{typed}{op}");
+            let answer =
+                conversation_inputs::command_input(&app, 100, &web_submit(&text, reply)).await;
+            let journals: Vec<_> = [A, B, C]
+                .iter()
+                .map(|k| (*k, driver.journal(&key(*k)).unwrap().len()))
+                .collect();
+            match expected {
+                Some(owner) => {
+                    let answer = answer.unwrap_or_else(|e| panic!("{text} / {kept}: {e}"));
+                    assert_eq!(answer["phase"], "journaled", "{text} / {kept}: {answer}");
+                    for (k, n) in &journals {
+                        assert_eq!(
+                            *n,
+                            usize::from(*k == owner),
+                            "{text} / {kept}: {journals:?}"
+                        );
+                    }
+                }
+                None => {
+                    let refused = answer.expect_err(&format!("{text} / {kept} was accepted"));
+                    assert!(
+                        refused
+                            .to_string()
+                            .contains("nothing was stopped or resumed"),
+                        "{text} / {kept}: {refused}"
+                    );
+                    assert!(
+                        journals.iter().all(|(_, n)| *n == 0),
+                        "{text} / {kept} changed a conversation: {journals:?}"
+                    );
+                }
+            }
+        }
+    }
+}
