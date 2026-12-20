@@ -361,15 +361,21 @@ impl Step {
 /// The secret this entry and its relay share: one line in a file that only
 /// their user can read.
 pub(crate) fn secret(path: &Path) -> Result<String, String> {
+    owner_secret(path, "the relay's secret")
+}
+
+/// A secret of this entry's user (`what` names it): one line of 32
+/// characters or more in a file that only that user can read.
+pub(crate) fn owner_secret(path: &Path, what: &str) -> Result<String, String> {
     let mode = std::fs::metadata(path).map(|m| m.permissions().mode());
     if mode.is_ok_and(|m| m & 0o077 != 0) {
-        return Err("others can read the relay's secret".into());
+        return Err(format!("others can read {what}"));
     }
-    let text = std::fs::read_to_string(path).map_err(|e| format!("the relay's secret: {e}"))?;
+    let text = std::fs::read_to_string(path).map_err(|e| format!("{what}: {e}"))?;
     let secret = text.trim();
     let plain = secret.len() >= 32 && secret.chars().all(|c| c.is_ascii_graphic());
     let plain = plain.then(|| secret.to_string());
-    plain.ok_or("the relay's secret is not one line of 32 characters or more".into())
+    plain.ok_or(format!("{what} is not one line of 32 characters or more"))
 }
 
 /// The step an item reached; an error when there is one that cannot be read.
