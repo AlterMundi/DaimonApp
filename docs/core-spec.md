@@ -906,6 +906,21 @@ event; a missing outcome after exposure is `uncertain`. Quota is an `outcome` of
 kind `refused_before_work` or a `probe` field; the adapter never chooses another
 provider.
 
+### Long requests of other conversations by reference (#1802)
+
+A compaction keeps the latest user messages up to a budget (Codex: 20,000
+tokens), and requests of other conversations arrive as user messages. The
+kit keeps any input whose author is not a person (`session_request`,
+consultation questions and returns, modules) above `--option
+inline-request-max` bytes (default 1,500) in a private file of
+`STATE/requests`, named by its digest, and the prompt carries its first line
+and the file's path. Only where the harness opens files (`opens_files`):
+any other gets the whole text. A file is removed only while more than
+`REQUESTS_KEPT` (256) are there, when it is older than `REQUEST_MIN_AGE`
+(24 hours, twice the longest turn) and named neither by the running turn nor
+by the prompt being made; a reused file is made young again. A person's
+message always goes whole.
+
 ### A.4 Minimal reference harness and conformance suite
 
 The base adapter is a *minimal reference harness*, and the new core is tested against it

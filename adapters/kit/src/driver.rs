@@ -1451,11 +1451,53 @@ impl<B: Backend> Driver<B> {
     /// Names the files of each message in its text, for a model that opens
     /// them. Returns the pictures.
     fn name_files(&self, inputs: &mut [TurnInput]) -> Result<Vec<Picture>, String> {
+        if self.b.opens_files() {
+            self.by_reference(inputs);
+        }
         let mut pictures = Vec::new();
         for i in inputs.iter_mut().filter(|_| self.b.opens_files()) {
             pictures.extend(crate::files::named(&self.kit.args, i)?);
         }
         Ok(pictures)
+    }
+
+    /// A long request of another conversation goes by reference (#1802),
+    /// where the model opens files: a harness that cannot read a path gets
+    /// the whole text. The files the running turn and these inputs name are
+    /// never taken by the cleanup, nor any young enough for a turn to read.
+    fn by_reference(&self, inputs: &mut [TurnInput]) {
+        let most = self
+            .kit
+            .args
+            .option("inline-request-max")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(crate::files::INLINE_REQUEST_MAX);
+        let dir = self.kit.args.state_dir.join("requests");
+        let mut keep: HashSet<PathBuf> = self
+            .turn
+            .iter()
+            .flat_map(|a| a.inputs.iter().chain(&a.steers).chain(&a.waiting))
+            .filter_map(|i| crate::files::referenced(&i.text))
+            .collect();
+        let mut made = false;
+        for i in inputs.iter_mut() {
+            match crate::files::by_reference(&dir, i, most) {
+                Ok(Some(path)) => {
+                    keep.insert(path);
+                    made = true;
+                }
+                Ok(None) => {}
+                Err(e) => eprintln!("request kept inline: {e}"),
+            }
+        }
+        if made {
+            crate::files::prune(
+                &dir,
+                crate::files::REQUESTS_KEPT,
+                crate::files::REQUEST_MIN_AGE,
+                &keep,
+            );
+        }
     }
 
     fn steer(&mut self, turn: &TurnId, mut input: TurnInput) {
