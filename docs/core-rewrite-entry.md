@@ -532,6 +532,24 @@ start only the listed servers refuses to start with one, even an empty one:
 `goose`, which is pending for the next stage (#1632, do not start before
 Nicolás launches it); it needs the same proof with its real program.
 
+### Shared skills for harnesses without plugins
+
+Claude takes the owner's skill catalog as a plugin (`adapter.plugins`).
+Antigravity and Codex take no Claude plugin, so the catalog is given to them
+as one more MCP server of the owner's list:
+`scripts/core/shared_skills_mcp.py --skills DIR`, with one read-only tool,
+`shared_skill`. Without a name it lists the catalog (name and description);
+with a name it gives that skill's `SKILL.md`. This is what the old engine's
+worker gave agy (`adapters/acp/shared-skills.mjs`), with the same bounds:
+a catalog of this user's that others cannot write, at most 128 skills, and
+32 KiB per skill. Nothing outside the catalog is given.
+
+```json
+{"name": "shared_skills", "command": "/usr/bin/python3",
+ "args": ["-I", "-B", "RELEASE/scripts/shared_skills_mcp.py", "--skills", "/home/debian/.agents/skills"],
+ "harnesses": ["antigravity", "codex"]}
+```
+
 ## The Claude account pool (#1628)
 
 With two options of the adapter, a conversation runs on our pool of Claude
