@@ -347,7 +347,8 @@ pub(crate) fn allowed(call: &Value, servers: &[Server]) -> bool {
 /// else. Otherwise the place of the first one that is not, or that cannot be
 /// read as a list of servers: a plugin, a file that is not plain JSON.
 /// `agy` 1.6.0 starts the servers of `config/mcp_config.json` also with
-/// `--include-default-customizations=false`.
+/// `--include-default-customizations=false`. An empty `mcp_config.json`, as
+/// agy writes it with no servers, starts none.
 pub(crate) fn own_servers(
     args: &Args,
     workspace: &Path,
@@ -393,6 +394,11 @@ pub(crate) fn own_servers(
             }
             continue;
         };
+        // agy writes `mcp_config.json` empty when it has no servers: it starts
+        // none from it (Ratios, 2026-12-19).
+        if path.ends_with("mcp_config.json") && text.iter().all(u8::is_ascii_whitespace) {
+            continue;
+        }
         let servers = path
             .ends_with("mcp_config.json")
             .then(|| serde_json::from_slice::<Value>(&text).ok())
