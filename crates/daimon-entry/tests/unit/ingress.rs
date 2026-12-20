@@ -1,0 +1,555 @@
+use super::*;
+use serde_json::json;
+
+fn config() -> Config {
+    serde_json::from_value(json!({
+        "dir": "/tmp/x", "adapter": {"program": "a", "profile": "p"},
+        "conversation": {"id": "100:8", "name": "Rewrite", "harness": "h"},
+        "flag_store": "/tmp/f", "telegram": "http://127.0.0.1:1/bot", "status": "127.0.0.1:0",
+        "ready_file": "/tmp/r", "human": "100", "being": "b", "embodiment": "e"
+    }))
+    .unwrap_or_else(|e| panic!("{e}"))
+}
+
+fn entry(entry: EntryPoint, kind: IngressKind, payload: Value) -> JournalEntry {
+    JournalEntry {
+        seq: 1,
+        conversation: ConversationKey::new("100:8"),
+        entry,
+        kind,
+        dedup: "d".into(),
+        payload,
+        at: 0,
+    }
+}
+
+/// An update as the old engine journals it: with `x_control` for a
+/// command, the way its `normalize_command` reads one.
+fn update(text: &str) -> Value {
+    let mut u = raw_update(text);
+    if let Some(rest) = text.trim().strip_prefix('/') {
+        let (name, args) = rest.split_once(' ').unwrap_or((rest, ""));
+        let name = name.split('@').next().unwrap_or_default().to_lowercase();
+        u["x_control"] = json!({"command": format!("/{name}"), "args": args.trim()});
+    }
+    u
+}
+
+/// An update journaled without the old engine's recognition.
+fn raw_update(text: &str) -> Value {
+    json!({"update_id": 7, "message": {"message_id": 41, "chat": {"id": 100}, "message_thread_id": 8,
+           "from": {"id": 100}, "text": text}})
+}
+
+#[test]
+fn a_telegram_message_is_a_human_original_answered_in_place() {
+    let Item::Original(o) = item(
+        &config(),
+        &entry(EntryPoint::Telegram, IngressKind::Human, update("hola")),
+    ) else {
+        panic!("not an original")
+    };
+    assert_eq!(o.text, "hola");
+    assert_eq!(o.dedup.as_deref(), Some("tg:7"));
+    assert!(o.author.is_human());
+    assert_eq!(o.return_address.surface, Surface::Telegram);
+    assert_eq!(o.return_address.message.as_deref(), Some("41"));
+}
+
+#[test]
+fn stops_from_a_command_or_a_typed_stop_order_are_controls() {
+    let c = config();
+    assert_eq!(
+        item(
+            &c,
+            &entry(
+                EntryPoint::Telegram,
+                IngressKind::Control,
+                recognized_update("pará todo", json!({"stop_phrase": true}))
+            )
+        ),
+        Item::Control("stop".into())
+    );
+    assert_eq!(
+        item(
+            &c,
+            &entry(EntryPoint::Telegram, IngressKind::Human, update("/stop"))
+        ),
+        Item::Control("stop".into())
+    );
+    assert_eq!(
+        item(
+            &c,
+            &entry(
+                EntryPoint::Telegram,
+                IngressKind::Human,
+                update("/resume@bot")
+            )
+        ),
+        Item::Control("resume".into())
+    );
+    assert_eq!(
+        item(
+            &c,
+            &entry(EntryPoint::Web, IngressKind::Control, json!({"op": "stop"}))
+        ),
+        Item::Control("stop".into())
+    );
+}
+
+#[test]
+fn another_thread_is_refused() {
+    let mut u = update("x");
+    u["message"]["message_thread_id"] = json!(9);
+    assert!(matches!(
+        item(
+            &config(),
+            &entry(EntryPoint::Telegram, IngressKind::Human, u)
+        ),
+        Item::Refused(_)
+    ));
+}
+
+#[test]
+fn a_session_request_is_refused_while_coordination_is_off() {
+    let p = json!({"instruction": "i1", "dedup": "instruction:i1", "text": "q", "from": "100:7", "obligation": "r1"});
+    let asked = entry(EntryPoint::SessionRequest, IngressKind::Return, p);
+    assert!(matches!(item(&config(), &asked), Item::Refused(_)));
+}
+
+fn recognized_update(text: &str, control: Value) -> Value {
+    let mut u = update(text);
+    u["x_control"] = control;
+    u
+}
+
+#[test]
+fn the_old_engines_recognition_is_applied_as_it_is() {
+    let c = config();
+    let cases = [
+        (
+            "/stop",
+            json!({"command": "/stop", "args": ""}),
+            Some("stop"),
+        ),
+        (
+            "/STOP",
+            json!({"command": "/stop", "args": ""}),
+            Some("stop"),
+        ),
+        (
+            " /stop ",
+            json!({"command": "/stop", "args": ""}),
+            Some("stop"),
+        ),
+        (
+            "/stop status",
+            json!({"command": "/stop", "args": "status"}),
+            None,
+        ),
+        (
+            "/stop release",
+            json!({"command": "/stop", "args": "release"}),
+            None,
+        ),
+        (" /status", json!({"command": "/status", "args": ""}), None),
+        (
+            "/resume",
+            json!({"command": "/resume", "args": ""}),
+            Some("resume"),
+        ),
+        ("pará todo", json!({"stop_phrase": true}), Some("stop")),
+    ];
+    for (text, control, want) in cases {
+        let got = item(
+            &c,
+            &entry(
+                EntryPoint::Telegram,
+                IngressKind::Control,
+                recognized_update(text, control),
+            ),
+        );
+        match want {
+            Some(op) => assert_eq!(got, Item::Control(op.into()), "{text}"),
+            None => assert!(matches!(&got, Item::Unavailable(_)), "{text}: {got:?}"),
+        }
+    }
+    // Without the old engine's recognition, a command-looking text or
+    // caption is an ordinary message: no state change.
+    for text in ["/resume", "/stop", "/STOP", "/status"] {
+        assert!(
+            matches!(
+                item(
+                    &c,
+                    &entry(EntryPoint::Telegram, IngressKind::Human, raw_update(text))
+                ),
+                Item::Original(_)
+            ),
+            "{text}"
+        );
+    }
+    let mut photo = raw_update("");
+    photo["message"]["caption"] = json!("/resume");
+    photo["message"]["photo"] = json!([{"file_id": "p"}]);
+    assert!(matches!(
+        item(&c, &entry(EntryPoint::Telegram, IngressKind::Human, photo)),
+        Item::Media(..)
+    ));
+    // A control the old engine did not name changes nothing.
+    assert!(matches!(
+        item(
+            &c,
+            &entry(EntryPoint::Telegram, IngressKind::Control, update("hola"))
+        ),
+        Item::Unavailable(_)
+    ));
+}
+
+#[test]
+fn unknown_commands_are_answered_and_never_stop() {
+    let c = config();
+    for text in ["/status", "/pause@bot", "/goal ship it"] {
+        for kind in [IngressKind::Human, IngressKind::Control] {
+            let got = item(&c, &entry(EntryPoint::Telegram, kind, update(text)));
+            assert!(
+                matches!(&got, Item::Unavailable(t) if t.contains("not available")),
+                "{text}: {got:?}"
+            );
+        }
+    }
+    assert!(matches!(
+        item(
+            &c,
+            &entry(
+                EntryPoint::Web,
+                IngressKind::Control,
+                json!({"op": "pause_goal"})
+            )
+        ),
+        Item::Unavailable(_)
+    ));
+}
+
+#[test]
+fn a_session_request_is_attributed_to_the_asking_conversation() {
+    let p = json!({"instruction": "i1", "dedup": "instruction:i1", "text": "q", "from": "100:7", "from_name": "Integradora", "obligation": "r1"});
+    let mut c = config();
+    c.cross_engine = true;
+    let Item::Request(request) = item(
+        &c,
+        &entry(EntryPoint::SessionRequest, IngressKind::Return, p),
+    ) else {
+        panic!("not a request")
+    };
+    assert_eq!(
+        author(&request),
+        Author::Session {
+            id: "100:7".into(),
+            name: Some("Integradora".into()),
+            request: "r1".into(),
+            parent: None,
+            depth: 0,
+            arbiter: false,
+        }
+    );
+}
+
+#[test]
+fn a_routed_human_message_is_never_answered_on_another_surface() {
+    let p = json!({"instruction": "i2", "dedup": "instruction:i2", "text": "texto literal"});
+    assert!(matches!(
+        item(
+            &config(),
+            &entry(EntryPoint::SessionRequest, IngressKind::Return, p)
+        ),
+        Item::Refused(_)
+    ));
+}
+
+#[test]
+fn a_web_submission_is_answered_in_the_app_through_the_gateway() {
+    // The general's own submission (no return given): its own key.
+    let p = json!({"text": "hola", "client_id": "in-1", "author": 100,
+                   "audience": null, "submit": "{}", "private_host_access": false});
+    let Item::Original(o) = item(&config(), &entry(EntryPoint::Web, IngressKind::Human, p)) else {
+        panic!("not an original")
+    };
+    assert_eq!(o.dedup.as_deref(), Some("web:in-1"));
+    assert!(o.author.is_human());
+    assert_eq!(o.surface, Surface::Web);
+    assert_eq!(
+        o.return_address,
+        ReturnAddress {
+            surface: Surface::Web,
+            conversation: "100:8".into(),
+            message: Some("in-1".into())
+        }
+    );
+    // A voice transcript, with the app conversation it came from.
+    let p = json!({"text": "dicho", "client_id": "in-2", "voice": true,
+                   "return": {"surface": "web", "conversation": "100:1", "message": "in-2"}});
+    let Item::Original(o) = item(&config(), &entry(EntryPoint::Web, IngressKind::Human, p)) else {
+        panic!("not an original")
+    };
+    assert_eq!(o.kind, InputKind::VoiceTranscript);
+    assert_eq!(o.return_address.conversation, "100:1");
+    // Without its client id there is nothing to answer.
+    let p = json!({"text": "x"});
+    assert!(matches!(
+        item(&config(), &entry(EntryPoint::Web, IngressKind::Human, p)),
+        Item::Refused(_)
+    ));
+}
+
+/// SabioAstra r4 #1797-3: an app original's files reach the core as
+/// attachments, with or without text; one that cannot be read is said.
+#[test]
+fn a_web_submission_brings_its_files() {
+    let dir = std::env::temp_dir().join(format!("entry-web-files-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut config = config();
+    config.dir = dir.join("entry");
+    config.flag_store = dir.join("flag.sqlite");
+    let sha = daimon_engine_flag::stage_gateway_file(&config.flag_store, b"%PDF report").unwrap();
+    let file =
+        json!({"name": "r.pdf", "media_type": "application/pdf", "sha256": sha, "bytes": 11});
+    let ask = |p: Value| item(&config, &entry(EntryPoint::Web, IngressKind::Human, p));
+    // Text and a file.
+    let Item::Original(o) = ask(json!({"text": "mirá esto", "client_id": "in-5", "files": [file]}))
+    else {
+        panic!("not an original")
+    };
+    assert_eq!(o.attachments.len(), 1);
+    assert_eq!(o.attachments[0].name, "r.pdf");
+    assert_eq!(o.attachments[0].digest, format!("sha256:{sha}"));
+    assert_eq!(
+        std::fs::read(config.attachments().join(&sha)).unwrap(),
+        b"%PDF report"
+    );
+    assert_eq!(o.text, "mirá esto");
+    // A file alone.
+    let Item::Original(o) = ask(json!({"text": "", "client_id": "in-6", "files": [file]})) else {
+        panic!("a file alone was refused")
+    };
+    assert_eq!((o.kind, o.attachments.len()), (InputKind::File, 1));
+    // A file that cannot be read is said in the text.
+    let gone =
+        json!({"name": "x.txt", "media_type": "text/plain", "sha256": "0".repeat(64), "bytes": 1});
+    let Item::Original(o) = ask(json!({"text": "y esto", "client_id": "in-7", "files": [gone]}))
+    else {
+        panic!("not an original")
+    };
+    assert!(o.attachments.is_empty());
+    assert!(
+        o.text.contains("x.txt") && o.text.contains("not read") && o.text.ends_with("y esto"),
+        "{}",
+        o.text
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// SabioAstra r4 #1797-1: a typed `/resume` or `/stop` from the app is the
+/// conversation's control, never a message held behind the pause.
+#[test]
+fn a_typed_app_control_is_a_control() {
+    let ask = |text: &str| {
+        item(
+            &config(),
+            &entry(
+                EntryPoint::Web,
+                IngressKind::Human,
+                json!({"text": text, "client_id": "c"}),
+            ),
+        )
+    };
+    assert_eq!(ask("/resume"), Item::Control("resume".into()));
+    assert_eq!(ask(" /stop "), Item::Control("stop".into()));
+    assert_eq!(ask("/interrupt"), Item::Control("stop".into()));
+    assert!(matches!(ask("siguiente"), Item::Original(_)));
+    assert_eq!(
+        item(
+            &config(),
+            &entry(
+                EntryPoint::Web,
+                IngressKind::Control,
+                json!({"op": "resume"})
+            )
+        ),
+        Item::Control("resume".into())
+    );
+    // SabioAstra r6 #1797-2: an interruption names the instant it was
+    // asked, never a conversation Stop.
+    assert_eq!(
+        item(
+            &config(),
+            &entry(
+                EntryPoint::Web,
+                IngressKind::Control,
+                json!({"op": "interrupt", "asked_at": 7})
+            )
+        ),
+        Item::Interrupt(7)
+    );
+}
+
+#[test]
+fn a_message_routed_from_the_app_is_answered_at_its_origin() {
+    let p = json!({"instruction": "i3", "dedup": "instruction:i3", "text": "para Rewrite",
+                   "author": 100,
+                   "return": {"surface": "web", "conversation": "100:1", "message": "in-3"}});
+    let Item::Original(o) = item(
+        &config(),
+        &entry(EntryPoint::SessionRequest, IngressKind::Return, p),
+    ) else {
+        panic!("not an original")
+    };
+    assert_eq!(o.dedup.as_deref(), Some("instruction:i3"));
+    assert!(o.author.is_human());
+    assert_eq!(
+        o.return_address,
+        ReturnAddress {
+            surface: Surface::Web,
+            conversation: "100:1".into(),
+            message: Some("in-3".into())
+        }
+    );
+}
+
+#[test]
+fn a_heartbeat_batch_is_the_heartbeats_and_shown_in_the_topic() {
+    let p = json!({"heartbeat": {"return_id": "heartbeat:1:2:x", "revision": "r"},
+                   "dedup": "heartbeat:heartbeat:1:2:x:r", "text": "batch"});
+    let Item::Original(o) = item(
+        &config(),
+        &entry(EntryPoint::Heartbeat, IngressKind::Return, p),
+    ) else {
+        panic!("not an original")
+    };
+    assert_eq!(
+        o.author,
+        Author::Module {
+            name: "heartbeat".into()
+        }
+    );
+    assert_eq!(o.dedup.as_deref(), Some("heartbeat:heartbeat:1:2:x:r"));
+    assert_eq!(o.return_address.surface, Surface::Telegram);
+    assert_eq!(o.return_address.conversation, "100:8");
+    let p = json!({"heartbeat": {}, "text": "batch"});
+    assert!(matches!(
+        item(
+            &config(),
+            &entry(EntryPoint::Heartbeat, IngressKind::Return, p)
+        ),
+        Item::Refused(_)
+    ));
+}
+
+#[test]
+fn a_tribe_request_is_the_humans_and_answered_in_the_topic() {
+    let p = json!({"tribe": {"id": "a"}, "dedup": "tribu:a", "text": "@daimon hola"});
+    let Item::Original(o) = item(&config(), &entry(EntryPoint::Matrix, IngressKind::Human, p))
+    else {
+        panic!("not an original")
+    };
+    assert_eq!(o.author, human(&config()));
+    assert_eq!(o.surface, Surface::Matrix);
+    assert_eq!(o.return_address.surface, Surface::Telegram);
+    assert_eq!(o.dedup.as_deref(), Some("tribu:a"));
+}
+
+#[test]
+fn empty_media_fields_are_not_media() {
+    let mut u = update("plain");
+    u["message"]["photo"] = json!([]);
+    let Item::Original(o) = item(
+        &config(),
+        &entry(EntryPoint::Telegram, IngressKind::Human, u),
+    ) else {
+        panic!("not an original")
+    };
+    assert_eq!(o.text, "plain");
+}
+
+/// What its human gets and is told of a message with a file.
+fn read(caption: &str, got: media::Got) -> (Option<Incoming>, Option<String>) {
+    let mut u = raw_update("");
+    u["message"]["text"] = Value::Null;
+    u["message"]["caption"] = json!(caption);
+    u["message"]["voice"] = json!({"file_id": "f"});
+    let e = entry(EntryPoint::Telegram, IngressKind::Human, u);
+    let Item::Media(message, brought) = item(&config(), &e) else {
+        panic!("not a message with a file")
+    };
+    assert_eq!(message.dedup.as_deref(), Some("tg:7"));
+    media::finish(*message, &brought, got)
+}
+
+#[test]
+fn what_was_said_is_the_message_and_is_shown() {
+    let said = || media::Got::Speech("hola".into(), None);
+    let (message, told) = read("", said());
+    let message = message.unwrap_or_else(|| panic!("nothing left"));
+    assert_eq!(
+        (message.text.as_str(), &message.kind),
+        ("hola", &InputKind::VoiceTranscript)
+    );
+    assert_eq!(told.as_deref(), Some("Automatic voice transcript:\nhola"));
+    let (message, _) = read("look", said());
+    assert_eq!(message.map(|m| m.text).as_deref(), Some("look\nhola"));
+}
+
+#[test]
+fn a_file_that_is_not_read_is_told_and_its_caption_kept() {
+    let nothing = || media::Got::Nothing("no one hears".into());
+    let (message, told) = read("", nothing());
+    assert_eq!(message, None);
+    assert_eq!(
+        told.as_deref(),
+        Some("[The voice was not read: no one hears.]")
+    );
+    let (message, told) = read("look", nothing());
+    let text = message.map(|m| m.text).unwrap_or_default();
+    assert!(
+        text.contains("not read: no one hears") && text.ends_with("\nlook"),
+        "{text}"
+    );
+    assert!(told.is_some_and(|t| t.contains("Only its caption")));
+}
+
+/// A message and a bare /stop that an earlier pass reserved come before
+/// the message after them. (That one is not claimed while the others
+/// cannot be read: row 6 of `j_rewrite_entry.py`.)
+#[test]
+fn reserved_items_come_before_fresh_ones() {
+    let mut s = FlagStore::memory().unwrap_or_else(|e| panic!("store: {e}"));
+    let key = ConversationKey::new("100:8");
+    s.assign(&key, Engine::New, 1)
+        .unwrap_or_else(|e| panic!("assign: {e}"));
+    let journal = [
+        ("first", IngressKind::Human),
+        ("/stop", IngressKind::Control),
+        ("later", IngressKind::Human),
+    ];
+    for (n, (text, kind)) in (1..).zip(journal) {
+        let mut u = update(text);
+        u["update_id"] = json!(n);
+        let dedup = format!("tg:{n}");
+        s.admit(&key, Engine::Old, EntryPoint::Telegram, kind, &dedup, &u, 2)
+            .unwrap_or_else(|e| panic!("journaled: {e}"));
+    }
+    let reserved = s.claim_conversation(Engine::New, &key, 3, 2);
+    assert_eq!(reserved.map(|r| r.len()).ok(), Some(2));
+    let (items, _) = gather(&mut s, &key).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(items.iter().map(|e| e.seq).collect::<Vec<_>>(), [1, 2, 3]);
+    assert_eq!(item(&config(), &items[1]), Item::Control("stop".into()));
+}
+
+/// Review r4, item 1: no answer from the host leaves the item pending
+/// (applied again later), never a permanent refusal; a refusal by the
+/// core settles it.
+#[test]
+fn no_answer_from_the_host_leaves_the_item_pending() {
+    assert!(!settled(1, None));
+    assert!(settled(1, Some(Ok(()))));
+    assert!(settled(1, Some(Err(CoreError::Rejected("no".into())))));
+}
