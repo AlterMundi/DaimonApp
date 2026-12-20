@@ -205,6 +205,7 @@ impl Core {
     pub(crate) fn may_run(&self, id: &ConversationId) -> bool {
         let conv = self.state.conversations.get(id);
         self.live_turn_of(id).is_some()
+            || self.checks_out(id)
             || conv.and_then(|c| c.session.as_ref()).is_some_and(|sid| {
                 self.left.contains(sid)
                     || self.links.get(sid).is_some_and(|l| l.leaving().is_some())
@@ -231,6 +232,8 @@ impl Core {
             )
         } else if self.live_turn_of(id).is_some() {
             "the current turn was asked to stop and it has not ended".into()
+        } else if self.checks_out(id) {
+            "a check for its goal's wait is still running".into()
         } else {
             "the last turn has not said whether it took a message".into()
         }

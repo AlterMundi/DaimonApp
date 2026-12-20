@@ -173,6 +173,10 @@ pub struct GoalView {
     pub revision: u64,
     /// Status; `None` when there is no goal.
     pub status: Option<GoalStatus>,
+    /// The goal is active and waits: `goal waiting: <reason>, wakes on
+    /// <condition>` ([`crate::model::GoalWait::describe`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiting: Option<String>,
 }
 
 /// The prompt of a goal continuation: what the harness reads when the core
@@ -212,6 +216,10 @@ pub enum ContinuationRefusal {
     /// The loop brake paused the conversation until a human message or a new
     /// external result (1.2, #1636).
     Braked,
+    /// The goal waits for a wake (background work of the harness, a timer or
+    /// a watch of the core, any inbound item): ending the native turn is
+    /// right, and something deterministic reopens it.
+    Waiting,
 }
 
 /// The core's answer to a continuation request.
@@ -243,6 +251,21 @@ pub enum ControllerOp {
     GoalClear,
     /// Read the goal.
     GoalGet,
+    /// Park the active goal as waiting until a deterministic wake: no
+    /// continuation becomes a turn meanwhile (core `goal_wait`, #1790).
+    GoalWait {
+        /// Why, as shown to the human.
+        reason: String,
+        /// What wakes it, besides any inbound item.
+        #[serde(default)]
+        on: WaitCondition,
+        /// Wake anyway after this long (milliseconds).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        deadline_ms: Option<u64>,
+        /// How often a polled condition is checked (milliseconds).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        every_ms: Option<u64>,
+    },
     /// Consult another conversation on behalf of the turn's original.
     Consult {
         /// The consulted conversation.
@@ -260,6 +283,34 @@ pub enum ControllerOp {
     CreateTopic {
         /// The topic's name.
         name: String,
+    },
+}
+
+/// What wakes a goal parked by `goal_wait`, relative to the call; the core
+/// stores it as a [`crate::model::WakeOn`].
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum WaitCondition {
+    /// Only an inbound item or the deadline.
+    #[default]
+    Message,
+    /// After this long.
+    Time {
+        /// Milliseconds.
+        after_ms: u64,
+    },
+    /// A systemd unit that is no longer active.
+    Unit {
+        /// Unit name.
+        unit: String,
+        /// The user's manager.
+        #[serde(default)]
+        user: bool,
+    },
+    /// A file that appears or changes (absolute path).
+    File {
+        /// Path.
+        path: String,
     },
 }
 
@@ -314,6 +365,8 @@ pub enum ControllerRefusal {
     /// The call's arguments are not acceptable (for example a topic name
     /// that is empty, too long or has control characters).
     InvalidArguments,
+    /// The call needs an active goal and there is none.
+    NoGoal,
 }
 
 /// How the harness answered a steer.
@@ -643,6 +696,14 @@ pub enum AdapterEvent {
         request: RequestId,
         /// Goal revision the harness holds.
         goal_revision: u64,
+    },
+    /// The harness's own background work now (Claude Code background tasks),
+    /// sent whenever it changes; empty when none is left. A continuation
+    /// requested while some is pending parks the goal as waiting, and its end
+    /// wakes it: the harness's notification reopens the native turn.
+    Background {
+        /// The pending tasks, as the harness describes them.
+        tasks: Vec<String>,
     },
     /// Input someone wrote directly into the native session. With an id it may
     /// be sent again after a reopen, for a core that may have missed it (1.9).

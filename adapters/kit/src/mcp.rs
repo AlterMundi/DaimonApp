@@ -24,6 +24,14 @@ fn tools() -> Value {
           "inputSchema": obj(json!({ "objective": { "type": "string" } }), &["objective"]) },
         { "name": "goal_clear", "description": "Mark this conversation's goal complete.", "annotations": writes,
           "inputSchema": obj(json!({}), &[]) },
+        { "name": "goal_wait", "description": "Park this conversation's active goal as waiting, instead of ending turns only to check again or keeping a turn busy in a blocking wait. Then end your turn: no continuation runs while the goal waits. The core wakes you with a new turn that carries the evidence when the condition holds, checked by the core without any model: `seconds` (a time), `unit` (a systemd unit that is no longer active; `user_unit` for the user's manager), or `file` (an absolute path that appears or changes), checked every `every_seconds` (default 30). With no condition only a message wakes it. `deadline_seconds` wakes it anyway. Any human message, session request or consultation result also wakes it. Your harness's own background tasks are tracked by the core already: their end wakes the goal without this tool.", "annotations": writes,
+          "inputSchema": obj(json!({
+              "reason": { "type": "string", "maxLength": 300, "description": "What you wait for, as the human will see it." },
+              "seconds": { "type": "integer", "minimum": 1 },
+              "unit": { "type": "string" }, "user_unit": { "type": "boolean" },
+              "file": { "type": "string" },
+              "every_seconds": { "type": "integer", "minimum": 10 },
+              "deadline_seconds": { "type": "integer", "minimum": 1 } }), &["reason"]) },
         { "name": "consult", "description": "Consult another conversation on behalf of the original being answered; its answer returns to this conversation.", "annotations": writes,
           "inputSchema": obj(json!({
               "to": { "type": "string" }, "question": { "type": "string" },

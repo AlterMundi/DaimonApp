@@ -571,22 +571,35 @@ def j16_wakes(route):
 
 
 def j16_goes_on(route):
-    """A goal that waits for background work by asking again and again pauses,
-    and goes on by itself when that work ends (#1636): whether its turns run a
-    tool (twenty quick ones) or none (five, the same answer each time)."""
-    for how, limit in ((',repeat_continuations', 5), (',tool_steps', 21)):
+    """A goal whose turn ended while Claude Code's background work runs waits
+    for it, as a state (event-driven continuation): the stop hook's request
+    opens no turn while the work is pending, however long it runs, and the
+    human sees why; the work's end, which Claude Code reports with its task
+    notification, wakes the goal and it goes on. Whether its turns run a tool
+    or none."""
+    for how in (',repeat_continuations', ',tool_steps'):
         e = entry(route)
         try:
-            e.bot.send(*TOPIC, f'Go [fixture:goal=Wait for it{how},background=12000]')
+            e.bot.send(*TOPIC, f'Go [fixture:goal=Wait for it{how},background=8000]')
 
             def state(obs):
-                return (next(c['loop_paused'] for c in obs['conversations'] if c['id'] == 'topic'),
+                conv = next(c for c in obs['conversations'] if c['id'] == 'topic')
+                return (conv['goal_waiting'], conv['loop_paused'],
                         sum(t['continuation'] for t in obs['turns']))
 
-            e.wait('the pause', lambda o: state(o)[0], timeout=12)
-            assert state(e.observe())[1] == limit, state(e.observe())
-            e.wait('the goal goes on', lambda o: state(o)[1] > limit, timeout=20)
+            e.wait('the goal waits', lambda o: state(o)[0], timeout=12)
+            line = state(e.observe())[0]
+            assert line.startswith('goal waiting: 1 background task of the harness pending, '
+                                   'wakes on the end of the harness'), line
+            # While the work runs: no continuation turn, no pause, no text.
+            time.sleep(4 * WAIT_SCALE)
+            waiting, paused, turns = state(e.observe())
+            assert waiting and not paused and turns == 0, state(e.observe())
+            # Its end wakes the goal: Claude's own turn reports it, then the
+            # goal's loop goes on.
+            e.wait('the goal goes on', lambda o: state(o)[2] > 0, timeout=20)
             assert shown(e, TOPIC, 'Background report'), 'the report was held'
+            assert state(e.observe())[1] is None, 'the loop brake was not needed'
         finally:
             e.close()
 
@@ -711,7 +724,7 @@ def main():
     for r in ('claude-sdk', 'claude-agent-sdk'):
         if r in SELECTED:
             cases.append((f'J16 {r}: a background report goes to a certain request or is kept', lambda r=r: j16_wakes(r)))
-            cases.append((f'J16 {r}: a paused goal goes on when its background work ends', lambda r=r: j16_goes_on(r)))
+            cases.append((f'J16 {r}: a goal waits for its background work, which wakes it', lambda r=r: j16_goes_on(r)))
     if 'acp-antigravity' in SELECTED:
         cases.append(('J19 acp-antigravity: background work survives an incoming turn',
                       lambda: j19_background_survives('acp-antigravity')))

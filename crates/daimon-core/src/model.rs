@@ -1091,6 +1091,152 @@ pub struct Goal {
     /// new external result lifts it (#1636).
     #[serde(default)]
     pub braked: Option<Brake>,
+    /// The goal waits: it stays active (its authority, revision and native
+    /// mirror are an active goal's), but no continuation is turned into a
+    /// turn until something wakes it: any inbound item, the end of the
+    /// harness's background work, or a timer or watch of the core. Durable:
+    /// a waiting goal resumes as waiting after a restart.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiting: Option<GoalWait>,
+    /// A wake not yet taken by a turn: what woke the goal, bound to the
+    /// revision it woke at. Stored, so neither a restart nor a turn refused
+    /// before work loses it; a new revision (a new goal, a pause) voids it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub woken: Option<GoalWake>,
+}
+
+/// What woke a goal, until a turn takes it ([`Goal::woken`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct GoalWake {
+    /// The goal revision it woke at: only a continuation of that revision
+    /// takes it.
+    pub revision: u64,
+    /// What woke it.
+    pub evidence: String,
+    /// Why it had waited.
+    pub reason: String,
+    /// Not before then: after its background work the harness's own turn
+    /// comes first.
+    pub due: Timestamp,
+    /// The harness's own notification reopens the native turn, so a
+    /// continuation the harness asks for takes it too.
+    #[serde(default)]
+    pub native: bool,
+    /// The core's turn that carries it, once one started. A turn that ended
+    /// without taking it (withdrawn, refused before work, lost in a restart)
+    /// leaves it to the next one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn: Option<TurnId>,
+}
+
+/// Why and until when a goal waits ([`Goal::waiting`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct GoalWait {
+    /// Why, as shown to the human.
+    pub reason: String,
+    /// What wakes it, besides any inbound item.
+    pub on: WakeOn,
+    /// It wakes then anyway, whatever the condition.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deadline: Option<Timestamp>,
+    /// How often a polled condition (unit, file) is checked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub every_ms: Option<u64>,
+    /// Who parked it.
+    pub by: WaitBy,
+    /// Since when.
+    pub since: Timestamp,
+}
+
+/// Who parked a goal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum WaitBy {
+    /// The harness reported background work at a continuation request.
+    Harness,
+    /// The model called `goal_wait`.
+    Model,
+    /// The core backed off after a continuation that made no progress, or
+    /// re-checks a wait whose wake can no longer come.
+    Core,
+}
+
+/// What wakes a waiting goal. Every condition is checked by the core or
+/// reported by the harness: never by a model.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum WakeOn {
+    /// Only an inbound item (a human message, a session request, a
+    /// consultation's result, a message of the core) or the deadline.
+    Message,
+    /// The end of the harness's own background work (Claude Code background
+    /// tasks): the harness's notification reopens the native turn.
+    Background {
+        /// The tasks pending, as the harness describes them.
+        tasks: Vec<String>,
+    },
+    /// A time.
+    Time {
+        /// When.
+        at: Timestamp,
+    },
+    /// A systemd unit that is no longer active (inactive, failed or gone).
+    Unit {
+        /// Unit name.
+        unit: String,
+        /// The user's manager (`systemctl --user`).
+        #[serde(default)]
+        user: bool,
+    },
+    /// A file that exists and was modified after the wait began.
+    File {
+        /// Absolute path.
+        path: String,
+    },
+}
+
+impl WakeOn {
+    /// A short description, as shown to the human.
+    pub fn describe(&self) -> String {
+        match self {
+            Self::Message => "a message or a result".into(),
+            Self::Background { tasks } if tasks.is_empty() => {
+                "the end of the harness's background work".into()
+            }
+            Self::Background { tasks } => format!(
+                "the end of the harness's background work ({})",
+                tasks.join("; ")
+            ),
+            Self::Time { at } => format!("time {}", short_time(*at)),
+            Self::Unit { unit, user } => format!(
+                "unit {unit}{} no longer active",
+                if *user { " (user)" } else { "" }
+            ),
+            Self::File { path } => format!("file {path} present or changed"),
+        }
+    }
+}
+
+impl GoalWait {
+    /// The line shown to the human: `goal waiting: <reason>, wakes on
+    /// <condition>`.
+    pub fn describe(&self) -> String {
+        let deadline = self
+            .deadline
+            .map(|d| format!(" or at {}", short_time(d)))
+            .unwrap_or_default();
+        format!(
+            "goal waiting: {}, wakes on {}{deadline} or any message",
+            self.reason,
+            self.on.describe()
+        )
+    }
+}
+
+/// A time to the second, UTC (`2026-12-20T10:00:00Z`).
+fn short_time(t: Timestamp) -> String {
+    let full = t.rfc3339();
+    full.get(..19).map_or(full.clone(), |s| format!("{s}Z"))
 }
 
 /// A brake on one goal revision (review B4, M3-1).
@@ -1327,6 +1473,10 @@ pub struct Automatic {
     pub turn: Option<TurnId>,
     /// The pause, until something new arrives.
     pub paused: Option<LoopPause>,
+    /// What the last continuation that ran no tool said, reduced to its
+    /// letters: one that says the same again made no progress.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub said: Option<String>,
 }
 
 impl Automatic {

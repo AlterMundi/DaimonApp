@@ -205,6 +205,8 @@ pub(crate) struct Tunables {
     interrupt_grace_ms: Option<u64>,
     retry_backoff_ms: Option<u64>,
     consultation_deadline_ms: Option<u64>,
+    /// The first re-check after a goal continuation that ran no tool (0: none).
+    wait_backoff_ms: Option<u64>,
 }
 
 struct EntryLauncher {
@@ -378,6 +380,7 @@ fn core_config(config: &Config) -> CoreConfig {
         turn_max_ms: t.turn_max_ms.unwrap_or(d.turn_max_ms),
         interrupt_grace_ms: t.interrupt_grace_ms.unwrap_or(d.interrupt_grace_ms),
         retry_backoff_ms: t.retry_backoff_ms.unwrap_or(d.retry_backoff_ms),
+        wait_backoff_ms: t.wait_backoff_ms.unwrap_or(d.wait_backoff_ms),
         consultation_deadline_ms: t
             .consultation_deadline_ms
             .unwrap_or(d.consultation_deadline_ms),

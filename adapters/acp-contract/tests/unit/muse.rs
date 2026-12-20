@@ -215,6 +215,7 @@ fn the_seed_holds_the_checkpoint_the_goal_and_six_exchanges() {
         objective: "Ship it".into(),
         revision: 1,
         status: Some(GoalStatus::Active),
+        waiting: None,
     };
     let long = "c".repeat(9_000);
     let s = lean::seed(Some(&long), Some(&goal), &e);
