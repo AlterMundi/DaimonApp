@@ -1075,7 +1075,7 @@ pub(crate) mod writer_tests {
             .into_iter()
             .find(|c| c.id == home)
             .and_then(|c| c.session)
-            .expect("a session");
+            .unwrap_or_else(|| panic!("a session"));
         let event = |core: &mut Core, e: AdapterEvent| {
             core.on_adapter(now(), &sid, e)
                 .unwrap_or_else(|e| panic!("{e}"));
@@ -1140,7 +1140,7 @@ pub(crate) mod writer_tests {
             } => Some((turn, inputs)),
             _ => None,
         });
-        let (turn, inputs) = prepare.expect("a turn prepared");
+        let (turn, inputs) = prepare.unwrap_or_else(|| panic!("a turn prepared"));
         event(core, AdapterEvent::Prepared { turn: turn.clone() });
         for i in inputs {
             event(
