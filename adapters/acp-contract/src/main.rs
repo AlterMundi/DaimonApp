@@ -45,6 +45,10 @@ use accounts::{Accounts, Refusal};
 use antigravity::Asker;
 
 const START: Duration = Duration::from_secs(60);
+/// The standing rule of the agents that take no message into a running turn:
+/// what a person writes meanwhile waits until the agent is at rest, so the
+/// words come before the long work.
+pub(crate) const SHORT_FIRST: &str = "Before you start a long process or tool, first write a short message the person can read while you work: what you understood and what you will do.";
 const AGENTS: [&str; 2] = ["goose", "antigravity"];
 /// The protocol has no end for a turn the agent starts itself. It is over once
 /// nothing runs and nothing came for this long: after a message, and after a
@@ -131,6 +135,13 @@ struct Acp {
     /// Of the turn in hand, and of those before it.
     now: Option<Left>,
     left: Vec<Left>,
+    /// The daemons the agent's own turns started (#1791 review r2): they go
+    /// on after those turns, until the process ends, as a prompt's do.
+    own_daemons: HashSet<String>,
+    /// The tool calls of the open prompt that the agent was allowed to run
+    /// and that no update told of since: they may run already, unseen by the
+    /// kit's open tools (#1791 review r2).
+    granted: HashSet<String>,
     /// The messages of the agent's own turns, each with the tool its turn is of.
     own_messages: HashMap<String, Option<String>>,
     images: Vec<Value>,
@@ -466,6 +477,8 @@ impl Acp {
     fn reload(&mut self, kit: &mut Kit, cwd: &str) -> Result<(), Value> {
         self.origin = Origin::Nothing;
         self.left.clear();
+        self.own_daemons.clear();
+        self.granted.clear();
         self.outside = None;
         self.own_messages.clear();
         self.load(kit, cwd, START)
@@ -497,7 +510,9 @@ impl Acp {
             return Ok(());
         };
         // What a failed turn left is only in doubt: that keeps no account.
-        let at_work = self.outside.is_some() || self.left.iter().any(|l| !l.daemons.is_empty());
+        let at_work = self.outside.is_some()
+            || !self.own_daemons.is_empty()
+            || self.left.iter().any(|l| !l.daemons.is_empty());
         match accounts.take(&kit.args, model, self.proc.is_some() && at_work) {
             Ok((home, moved)) => {
                 kit.native_home = Some(home);
@@ -561,6 +576,7 @@ impl Acp {
                     // A tool call closes the message written before it.
                     self.end_message(out);
                 }
+                self.granted.remove(&id);
                 out.push(Native::Work(Spend {
                     tokens: 0,
                     seconds: 0,
@@ -602,26 +618,43 @@ impl Acp {
     }
 
     /// A tool call of the open prompt, as far as it is told yet.
+    /// A daemon of a turn of the agent's own is kept as well: it is known
+    /// work, which a cancel would end.
     fn note_daemon(&mut self, call: &Value) {
-        let Some(now) = self.now.as_mut().filter(|_| self.prompt.is_some()) else {
-            return;
+        let daemons = match self.now.as_mut() {
+            Some(now) if self.prompt.is_some() => &mut now.daemons,
+            _ if self.prompt.is_none() => &mut self.own_daemons,
+            _ => return,
         };
         let id = call["toolCallId"].as_str().unwrap_or_default();
         match antigravity::is_daemon(call) {
             Some(true) => {
-                now.daemons.insert(id.into());
+                daemons.insert(id.into());
             }
             Some(false) => {
-                now.daemons.remove(id);
+                daemons.remove(id);
             }
             None => {}
         }
+    }
+
+    /// The open prompt's agent was allowed to run this tool call.
+    fn allowed(&mut self, call: &Value, out: &mut Vec<Native>) {
+        // Whether the tool ran may never be told.
+        out.push(Native::Work(Spend::default()));
+        let id = call["toolCallId"].as_str().unwrap_or_default();
+        self.may_leave_work(id);
+        // It may run now: a cancel would cut it, until an update of it tells
+        // the kit that it runs or ended.
+        self.granted.insert(id.into());
+        self.note_daemon(call);
     }
 
     /// The open prompt is over. `unfinished`: not in order, and its work in
     /// the background may go on.
     fn prompt_over(&mut self, unfinished: bool) {
         self.prompt = None;
+        self.granted.clear();
         if let Some(now) = self.now.take() {
             self.left.push(Left { unfinished, ..now });
             self.left.retain(|l| l.unfinished || !l.daemons.is_empty());
@@ -730,6 +763,10 @@ impl Backend for Acp {
         AGENTS.contains(&profile).then(|| Capabilities {
             resume: true,
             interrupt: Some(InterruptSupport::Native),
+            // `session/cancel` ends what the prompt runs, its commands and
+            // subagents in the background too (agy changelog): so the kit
+            // sends it only at rest (`at_rest`).
+            interrupt_at_rest: true,
             acceptance_receipt: true,
             work_receipt: true,
             controller_tools: true,
@@ -750,6 +787,29 @@ impl Backend for Acp {
 
     fn identity_in_prompt(&self) -> bool {
         !self.antigravity
+    }
+
+    fn standing_rule(&self, profile: &str) -> Option<&'static str> {
+        AGENTS.contains(&profile).then_some(SHORT_FIRST)
+    }
+
+    /// A cancel cuts nothing only while the agent works on our prompt alone:
+    /// the agent took it (a cancel of a prompt just written may end it before
+    /// any work, #1791 review r2), it is not held back behind a turn of the
+    /// agent's own, no tool it was allowed to run may be running unseen, and
+    /// nothing goes on in the background (a daemon of any prompt or of the
+    /// agent's own turns, or the work of a prompt that did not end in order).
+    /// Agy stops all of that at `session/cancel`.
+    fn at_rest(&self) -> bool {
+        let quiet = |l: &Left| l.daemons.is_empty() && !l.unfinished;
+        self.prompt.is_some()
+            && self.started
+            && self.held.is_none()
+            && self.outside.is_none()
+            && self.granted.is_empty()
+            && self.own_daemons.is_empty()
+            && self.now.as_ref().is_none_or(quiet)
+            && self.left.iter().all(quiet)
     }
 
     fn open(&mut self, kit: &mut Kit, req: &OpenReq) -> Result<String, String> {
@@ -850,11 +910,7 @@ impl Backend for Acp {
                 self.reached(&mut out);
             }
             if self.answer_request(&v) && self.prompt.is_some() {
-                // Whether the tool ran may never be told.
-                out.push(Native::Work(Spend::default()));
-                let call = &v["params"]["toolCall"];
-                self.may_leave_work(call["toolCallId"].as_str().unwrap_or_default());
-                self.note_daemon(call);
+                self.allowed(&v["params"]["toolCall"], &mut out);
             }
             return out;
         }
@@ -1028,3 +1084,7 @@ fn main() {
         daimon_adapter_kit::main_with(Acp::default())
     });
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/acp.rs"]
+mod tests;

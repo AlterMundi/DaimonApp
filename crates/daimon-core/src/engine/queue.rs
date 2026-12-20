@@ -5,14 +5,15 @@ use serde::{Deserialize, Serialize};
 
 use super::brake::waits_on_brake;
 use super::{Core, Effect, binding_key};
-use crate::contract::{Request, TurnInput};
+use crate::contract::{InterruptSupport, Request, TurnInput, during_turn};
 use crate::error::CoreError;
 use crate::events::EventKind;
-use crate::ids::{AttemptId, ConversationId, OriginalId, SessionId, TurnId};
+use crate::ids::{AttemptId, ConversationId, OriginalId, SessionId, Timestamp, TurnId};
 use crate::model::{
     Attachment, Attempt, AttemptState, AttemptVia, Audience, Author, BindingState, Delivery,
-    DeliveryKind, DeliveryState, Evidence, EvidenceKind, FenceReason, InputKind, Obligation,
-    ObligationState, Original, Phase, Receipts, ReturnAddress, Session, SessionState, Shown,
+    DeliveryKind, DeliveryState, Evidence, EvidenceKind, FenceReason, InputKind, InterruptCause,
+    Obligation, ObligationState, Original, Phase, Receipts, ReturnAddress, Session, SessionState,
+    Shown,
     Surface, SurfaceEnvelope, Turn, TurnKind, TurnResult, TurnState,
 };
 
@@ -292,6 +293,7 @@ impl Core {
         if let Some(turn) = self.live_turn(&sid) {
             if turn.state == TurnState::Running {
                 self.offer_steers(&conv.id, &sid, &turn);
+                self.steer_by_rest(&conv.id, &sid, &turn);
             }
             return;
         }
@@ -506,6 +508,7 @@ impl Core {
         // goal's continuation, so the core need not resume it.
         self.resume.remove(conv);
         let cut = self.last_was_cut(conv);
+        let rested = self.rested_spans(conv);
         let turn_id = TurnId::new(self.next_id("t"));
         let mut inputs = Vec::new();
         for oid in batch {
@@ -521,7 +524,12 @@ impl Core {
                 state: AttemptState::Pending,
                 evidence: Vec::new(),
             });
-            inputs.push(Self::input_for(&o, &aid));
+            let mut input = Self::input_for(&o, &aid);
+            let at = o.receipts.reception;
+            if o.author.is_human() && rested.iter().any(|(from, to)| *from <= at && at <= *to) {
+                input.text = during_turn(&input.text);
+            }
+            inputs.push(input);
             o.attempts.push(aid);
             self.put_original(o);
             self.set_phase(oid, Phase::Submitting);
@@ -539,6 +547,7 @@ impl Core {
             started_at: self.now,
             deadline: self.now.plus(self.config.prepare_deadline_ms),
             interrupt_requested: None,
+            rest_requested: None,
             progress: Vec::new(),
             consultations: Vec::new(),
             stopped_early: None,
@@ -649,6 +658,119 @@ impl Core {
                 },
             );
         }
+    }
+
+    /// The emulated steer (contract 1.11): where the harness cannot take a
+    /// message into a running turn but can end one at rest, a person's
+    /// original that comes while a turn runs (received after it started) asks
+    /// that turn, once, to end as soon as nothing it started still runs. The
+    /// original stays queued and
+    /// is the next turn's, led by [`DURING_TURN`]; nothing that turn started
+    /// is cut, and the goal it served goes on after it as after any turn.
+    /// Only a person's own message asks: a consultation's return, a request
+    /// of another conversation or a module's event waits for the end, as
+    /// before. A stopped or held conversation, or a turn already asked to
+    /// stop, asks nothing.
+    fn steer_by_rest(&mut self, conv: &ConversationId, sid: &SessionId, turn: &Turn) {
+        let caps = self.link(sid).caps();
+        if caps.steer
+            || !caps.interrupt_at_rest
+            || caps.interrupt != Some(InterruptSupport::Native)
+            || turn.rest_requested.is_some()
+            || turn.interrupt_requested.is_some()
+        {
+            return;
+        }
+        let stopped = self.state.conversations.get(conv);
+        if stopped.is_none_or(|c| c.stop.is_some()) || self.held(conv, sid) {
+            return;
+        }
+        if !self.may_rest(conv, &turn.id) {
+            return;
+        }
+        let Some(asker) = self
+            .queued_of(conv)
+            .filter(|o| {
+                &o.conversation == conv
+                    && o.phase == Phase::Queued
+                    && o.author.is_human()
+                    && o.refers_to.is_none()
+                    && o.consultation.is_none()
+                    && !self.waits_for_input(o)
+                    // Came while it ran: one queued before it started was left
+                    // out of it on purpose (another audience, too many files)
+                    // and waits for its own turn.
+                    && o.receipts.reception > turn.started_at
+            })
+            .min_by(|a, b| admission(a).cmp(&admission(b)))
+            .map(|o| o.id.clone())
+        else {
+            return;
+        };
+        let mut t = turn.clone();
+        t.rest_requested = Some(self.now);
+        self.put_turn(t);
+        self.emit(EventKind::RestRequested {
+            turn: turn.id.clone(),
+            original: asker,
+        });
+        self.send(
+            sid,
+            Request::InterruptAtRest {
+                turn: turn.id.clone(),
+            },
+        );
+    }
+
+    /// Whether ending this turn at rest keeps every obligation and all known
+    /// work (#1791 review r2). Only a turn of persons' own messages of this
+    /// conversation is ended for a correction: one that answers a
+    /// consultation or a request of another conversation, integrates a
+    /// consultation's return or handles a module's event owes its result
+    /// elsewhere, and that result is not given up for a correction; it ends
+    /// by itself and the message runs after it. And only once the harness took
+    /// every prompt of the turn (accepted): a turn stopped before that ran
+    /// nothing of them, and the next turn would carry the correction alone as
+    /// if their work went on. Until then the request waits; the acceptance
+    /// asks it again.
+    fn may_rest(&self, conv: &ConversationId, turn: &TurnId) -> bool {
+        let attempts = self.attempts_of(turn);
+        let mut carried = attempts.iter().filter(|a| a.state != AttemptState::NotSent);
+        carried.all(|a| {
+            let own = self.state.originals.get(&a.original).is_some_and(|o| {
+                &o.conversation == conv
+                    && o.author.is_human()
+                    && o.consultation.is_none()
+                    && o.refers_to.is_none()
+            });
+            let taken = a.via != AttemptVia::Submit || a.state != AttemptState::ExposedUnconfirmed;
+            own && taken
+        })
+    }
+
+    /// The turns of a conversation that the core asked to end at rest and
+    /// that ended with nothing cut: by themselves, or stopped at rest. Their
+    /// spans: a person's message received within one came during a turn
+    /// whose work went on (`DURING_TURN`).
+    fn rested_spans(&self, conv: &ConversationId) -> Vec<(Timestamp, Timestamp)> {
+        self.state
+            .turns
+            .values()
+            .filter(|t| &t.conversation == conv && t.rest_requested.is_some())
+            .filter(|t| t.interrupt_requested.is_none())
+            .filter_map(|t| match &t.state {
+                TurnState::Finished {
+                    result:
+                        TurnResult::Completed { .. }
+                        | TurnResult::Interrupted {
+                            cause: InterruptCause::Requested,
+                            ..
+                        },
+                    at,
+                } => Some((t.started_at, *at)),
+                _ => None,
+            })
+            .collect()
     }
 
     /// The address a conversation's own notices and continuations go to: the
