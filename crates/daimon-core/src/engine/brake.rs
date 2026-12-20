@@ -144,8 +144,9 @@ impl Core {
             .flat_map(|turn| &turn.originals)
             .filter_map(|o| self.state.originals.get(o))
             .filter_map(|o| {
-                if matches!(o.author, Author::Session { .. }) {
-                    return Some(1);
+                // The sender's depth comes with its request (#1783 review).
+                if let Author::Session { depth, .. } = &o.author {
+                    return Some(depth + 1);
                 }
                 let led = self.state.consultations.get(o.consultation.as_ref()?)?;
                 Some(led.depth + u32::from(!is_return(o)))

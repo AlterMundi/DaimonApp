@@ -475,16 +475,22 @@ impl Kit {
         mut ends: impl FnMut(&Msg) -> bool,
     ) -> Waited {
         let deadline = Instant::now() + timeout;
-        let mut kept: VecDeque<Msg> = VecDeque::new();
-        let (mut got, mut ended) = (None, false);
-        for m in std::mem::take(&mut self.backlog) {
-            if got.is_none() && !ended && take(&m) {
-                got = Some(m);
-            } else {
-                ended |= got.is_none() && ends(&m);
-                kept.push_back(m);
+        // The first message it takes leaves the backlog in place; the rest
+        // stays as it was (review of #1758: rebuilding the whole backlog on
+        // every call made draining it quadratic).
+        let mut ended = false;
+        let mut at = None;
+        for (i, m) in self.backlog.iter().enumerate() {
+            if take(m) {
+                at = Some(i);
+                break;
+            }
+            if ends(m) {
+                ended = true;
+                break;
             }
         }
+        let mut got = at.and_then(|i| self.backlog.remove(i));
         while got.is_none() && !ended {
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
@@ -494,12 +500,11 @@ impl Kit {
                 Ok(m) if take(&m) => got = Some(m),
                 Ok(m) => {
                     ended = ends(&m);
-                    kept.push_back(m);
+                    self.backlog.push_back(m);
                 }
                 Err(_) => break,
             }
         }
-        self.backlog = kept;
         match got {
             Some(m) => Waited::Took(m),
             None if ended => Waited::Ended,

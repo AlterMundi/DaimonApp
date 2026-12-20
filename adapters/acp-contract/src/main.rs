@@ -407,10 +407,11 @@ impl Acp {
     fn start(&mut self, kit: &mut Kit, cwd: &Path, identity: Option<&str>) -> Result<(), String> {
         self.check_own_servers(kit, cwd)?;
         self.on_its_plan()?;
-        let mut extra = Vec::new();
-        if self.antigravity && kit.args.servers.is_some() {
-            extra.push("--include-default-customizations=false".to_string());
-        }
+        let extra = if self.antigravity {
+            antigravity::customizations(&kit.args)?
+        } else {
+            Vec::new()
+        };
         let p = kit.spawn(&extra, cwd)?;
         self.grants = Grants::Nothing;
         self.proc = Some(p);

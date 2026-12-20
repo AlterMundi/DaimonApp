@@ -167,6 +167,10 @@ impl Sim {
                 },
             )
             .unwrap();
+        // Its host lives on Telegram, as an entry configures it.
+        self.core
+            .set_home_surface(t, &c(id), Surface::Telegram)
+            .unwrap();
         let t = self.t();
         let sid = self
             .core

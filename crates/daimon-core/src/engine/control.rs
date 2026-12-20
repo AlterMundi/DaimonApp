@@ -19,8 +19,9 @@ use crate::ids::{
 use crate::model::{
     Author, BindingState, ConsultScope, Consultation, ConsultationState, Conversation, Delivery,
     DeliveryKind, DeliveryState, Embodiment, Goal, GoalStatus, Hold, HoldScope, InputKind,
-    InterruptReason, Obligation, ObligationState, Original, Phase, Receipts, ResolveAction,
-    Session, SessionState, Spend, StopRecord, Surface, Turn, TurnKind, TurnState,
+    InterruptCause, InterruptReason, Obligation, ObligationState, Original, Phase, Receipts,
+    ResolveAction, Session, SessionState, Spend, StopRecord, Surface, Turn, TurnKind, TurnResult,
+    TurnState,
 };
 
 /// How a resume turn ended (`Core::resume_ended`).
@@ -88,6 +89,7 @@ impl Core {
                 automatic: crate::model::Automatic::default(),
                 untold_pause: None,
                 kept_texts: Vec::new(),
+                home_surface: None,
             });
             Ok(())
         })
@@ -187,6 +189,24 @@ impl Core {
         })
     }
 
+    /// Records the surface a conversation lives on, from its host's
+    /// configuration (see [`Conversation::home_surface`]).
+    pub fn set_home_surface(
+        &mut self,
+        now: Timestamp,
+        conversation: &ConversationId,
+        surface: Surface,
+    ) -> Result<(), CoreError> {
+        self.run(now, |core| {
+            let mut conv = core.conversation(conversation)?;
+            if conv.home_surface != Some(surface) {
+                conv.home_surface = Some(surface);
+                core.put_conversation(conv);
+            }
+            Ok(())
+        })
+    }
+
     // ---- stop (C8) ------------------------------------------------------
 
     /// The human stops one conversation: its running turn is interrupted
@@ -228,6 +248,8 @@ impl Core {
                 });
             }
             core.pause_goal_inner(conversation, by);
+            // What it asked for and was not started yet never starts.
+            core.withdraw_topics(conversation);
             // A check out for its goal's wait is part of what may still run.
             core.cancel_checks(conversation);
             if let Some(t) = core.live_turn_of(conversation) {
@@ -613,16 +635,70 @@ impl Core {
         if !active {
             return;
         }
+        // Derived from the stored turns, so that a restart or a new worker
+        // neither forgets a reset nor resumes a step that waits for a human.
         // A resume turn the gone worker ran is not waited for: it ended there.
-        let refused = self.resume.get(conversation).map_or(0, |r| r.refused);
-        self.resume.insert(
-            conversation.clone(),
-            Resume {
-                due: self.now,
-                refused,
-                turn: None,
-            },
-        );
+        match self.resume_record(conversation) {
+            Some((due, refused)) => {
+                self.resume.insert(
+                    conversation.clone(),
+                    Resume {
+                        due,
+                        refused,
+                        turn: None,
+                    },
+                );
+            }
+            None => {
+                self.resume.remove(conversation);
+            }
+        }
+    }
+
+    /// What the stored turns of a conversation say of resuming its goal.
+    /// `None` when the goal's last step is uncertain or kept for
+    /// reconciliation: the core said it does not repeat it, and the goal
+    /// goes on after the human's next message. Otherwise when the resume is
+    /// due and how many continuations were refused before work in a row: a
+    /// refusal's reset, or its backoff, holds across restarts.
+    fn resume_record(&self, conversation: &ConversationId) -> Option<(Timestamp, u32)> {
+        let mut turns: Vec<&Turn> = self
+            .state
+            .turns
+            .values()
+            .filter(|t| &t.conversation == conversation && t.state != TurnState::Withdrawn)
+            .collect();
+        turns.sort_by(|a, b| (b.started_at, &b.id).cmp(&(a.started_at, &a.id)));
+        let mut refused = 0u32;
+        let mut latest: Option<(Option<Timestamp>, Timestamp)> = None;
+        for t in turns {
+            let continuation = matches!(t.kind, TurnKind::Continuation { .. });
+            match &t.state {
+                TurnState::Finished {
+                    result: TurnResult::RefusedBeforeWork { reset, .. },
+                    at,
+                } if continuation => {
+                    latest.get_or_insert((*reset, *at));
+                    refused += 1;
+                }
+                TurnState::Finished {
+                    result:
+                        TurnResult::Uncertain
+                        | TurnResult::Interrupted {
+                            cause: InterruptCause::QuotaAfterWork { .. },
+                            ..
+                        },
+                    ..
+                } if continuation => return None,
+                _ => break,
+            }
+        }
+        let due = match latest {
+            Some((Some(reset), _)) => reset,
+            Some((None, at)) => at.plus(self.backoff(refused)),
+            None => self.now,
+        };
+        Some((due, refused))
     }
 
     /// The core resumes an active goal by itself, once per idle period: after
@@ -639,6 +715,12 @@ impl Core {
             return;
         };
         if resume.turn.is_some() || resume.due > self.now {
+            return;
+        }
+        // A step that ended uncertain or under reconciliation since it was
+        // armed (a recovered turn, say) waits for a human.
+        if self.resume_record(conversation).is_none() {
+            self.resume.remove(conversation);
             return;
         }
         // Only a harness that declares a native goal runs a goal's loop (its
@@ -824,16 +906,22 @@ impl Core {
                 .is_some_and(|t| t.session == *sid);
         // An arbiter (or a turn answering an arbiter consultation) answers
         // once: no goal and no forwarding.
+        // So does one answering an arbiter consultation of another entry
+        // (#1783 review), which its request says.
         let arbiter_turn = conv.arbiter
             || live.as_ref().is_some_and(|t| {
-                t.originals.iter().any(|o| {
-                    self.state
-                        .originals
-                        .get(o)
-                        .and_then(|o| o.consultation.as_ref())
-                        .and_then(|c| self.state.consultations.get(c))
-                        .is_some_and(|c| c.scope == ConsultScope::Arbiter && c.to == conv.id)
-                })
+                t.originals
+                    .iter()
+                    .filter_map(|o| self.state.originals.get(o))
+                    .any(|o| {
+                        matches!(o.author, Author::Session { arbiter: true, .. })
+                            || o.consultation
+                                .as_ref()
+                                .and_then(|c| self.state.consultations.get(c))
+                                .is_some_and(|c| {
+                                    c.scope == ConsultScope::Arbiter && c.to == conv.id
+                                })
+                    })
             });
         if op != ControllerOp::GoalGet {
             if ended {

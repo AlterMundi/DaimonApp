@@ -337,6 +337,19 @@ fn servers_of_the_agents_own_are_found_where_it_looks_for_them() {
         Ok(Vec::new()),
         "empty places start nothing"
     );
+    // As agy writes it with no servers: empty, or only blank.
+    for blank in ["", "\n  \n"] {
+        put("home/.gemini/config/mcp_config.json", blank);
+        assert_eq!(
+            own_servers(&plain, &workspace, &none),
+            Ok(Vec::new()),
+            "an empty mcp_config.json starts nothing: {blank:?}"
+        );
+    }
+    put(
+        "home/.gemini/config/mcp_config.json",
+        r#"{"mcpServers":{"off":{"disabled":true}}}"#,
+    );
 
     for (path, text) in [
         (
@@ -435,4 +448,19 @@ fn an_image_is_read_by_its_digest_and_checked() {
     std::fs::write(dir.path().join(&picture.digest[7..]), b"changed").expect("file");
     refused(&[&picture], "does not have this digest");
     assert!(images(&Args::default(), [&picture].into_iter()).is_err());
+}
+
+#[test]
+fn agy_keeps_its_default_customizations_unless_told_none() {
+    let with = |value: &str| Args {
+        options: vec![("customizations".into(), value.into())],
+        ..Args::default()
+    };
+    assert_eq!(customizations(&Args::default()), Ok(Vec::new()));
+    assert_eq!(customizations(&with("default")), Ok(Vec::new()));
+    assert_eq!(
+        customizations(&with("none")),
+        Ok(vec!["--include-default-customizations=false".to_string()])
+    );
+    assert!(customizations(&with("off")).is_err());
 }
