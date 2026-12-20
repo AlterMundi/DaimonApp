@@ -139,7 +139,7 @@ fn prepared_and_committed(s: &mut Sim, sid: &SessionId, turn: &TurnId) {
 
 // ---- the harness's background work -------------------------------------
 
-/// Claude Code ends its turn while a background agent runs: the stop hook's
+/// A harness ends its turn while a background agent runs: the stop hook's
 /// continuation request parks the goal instead of opening a turn, however
 /// often it asks and however long it waits; the end of the work wakes it,
 /// and the next request (the native turn its notification reopened) goes on.
@@ -846,7 +846,7 @@ fn a_replaced_wait_never_runs_two_checks_at_once() {
     assert!(matches!(watch, Watch::File { .. }));
 }
 
-/// Finding 5: a wait for background work always has a deadline: if Claude
+/// Finding 5: a wait for background work always has a deadline: if the harness
 /// died without its worker and nothing reports the end, the goal is checked
 /// again then.
 #[test]

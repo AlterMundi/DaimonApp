@@ -534,7 +534,7 @@
           "type": "object"
         },
         {
-          "description": "The harness's own background work now (Claude Code background tasks),\nsent whenever it changes; empty when none is left. A continuation\nrequested while some is pending parks the goal as waiting, and its end\nwakes it: the harness's notification reopens the native turn.",
+          "description": "The harness's own background work now (its background tasks),\nsent whenever it changes; empty when none is left. A continuation\nrequested while some is pending parks the goal as waiting, and its end\nwakes it: the harness's notification reopens the native turn.",
           "properties": {
             "event": {
               "const": "background",

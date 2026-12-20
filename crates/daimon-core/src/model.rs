@@ -1148,7 +1148,7 @@ pub enum WakeOn {
     /// Only an inbound item (a human message, a session request, a
     /// consultation's result, a message of the core) or the deadline.
     Message,
-    /// The end of the harness's own background work (Claude Code background
+    /// The end of the harness's own background work (its background
     /// tasks): the harness's notification reopens the native turn.
     Background {
         /// The tasks pending, as the harness describes them.

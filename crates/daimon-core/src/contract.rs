@@ -671,7 +671,7 @@ pub enum AdapterEvent {
         /// Goal revision the harness holds.
         goal_revision: u64,
     },
-    /// The harness's own background work now (Claude Code background tasks),
+    /// The harness's own background work now (its background tasks),
     /// sent whenever it changes; empty when none is left. A continuation
     /// requested while some is pending parks the goal as waiting, and its end
     /// wakes it: the harness's notification reopens the native turn.
