@@ -557,29 +557,53 @@ command sandbox, and the model gets two tools and no path or database:
 
 | Tool | DMK command | Rules |
 |---|---|---|
-| `dmk_remember` | `memoryctl.py add-text` | Shelf `identity`, `library` or `episodes`; a title already on the shelf is refused (correct that record) |
-| `dmk_correct` | `memoryctl.py update --id ... --if-revision ...` | By `record_uid` as `dmk_recall` gives it, at the `expected_revision` read; DMK keeps the earlier revision and refuses Matrix projections |
+| `dmk_remember` | `memoryctl.py add-text --create-only` | Shelf `identity`, `library` or `episodes`. DMK checks the title and inserts in one writer transaction: a title already on the shelf, one a concurrent caller has just committed included, is a conflict and that record is left as it was (correct it instead) |
+| `dmk_correct` | `memoryctl.py update --record-uid ... --if-revision ...` | By `record_uid` as `dmk_recall` gives it, at the `expected_revision` read. DMK resolves the UID and compares it with the revision under its writer lock, so a record removed meanwhile (whose integer row id another record may get) is a conflict and nothing changes. DMK keeps the earlier revision and refuses Matrix projections |
+
+Both answer with the `record_uid` and revision from DMK's own receipt of the
+write, not from a read afterwards. The two commands are DMK's
+([daimon-memory-kit#136](https://github.com/AlterMundi/daimon-memory-kit/pull/136),
+the release after v3.13.0). On a runtime without them (v3.13.0 and earlier,
+v3.10.0 as the entries select today) the server checks `memoryctl.py
+add-text --help` and `update --help` first and refuses every write with
+`cannot write safely`: nothing reaches DMK. So `dmk_curate` is added to an
+entry only after its `dmk` reader runs such a release; the reader's per-harness
+binding does not depend on it and can be deployed alone.
 
 Every write carries `source_instance` = the binding's `body_ref` and
 `source_version` = `daimonapp-dmk-curate-mcp/1`, whatever the model sends;
 the model may add `subject`, `mode`, `reported_at`, `date_precision`,
 `evidence` and `correction_of`, and a correction keeps the record's earlier
 provenance. Writes go to the binding's one pool (`--pool NAME` when it has
-several), through DMK's own `memoryctl.py` of the reader's runtime, so its
+several: `curate` refuses a binding of several pools without `--pool NAME`),
+through DMK's own `memoryctl.py` of the reader's runtime, so its
 revisions, history, secret scan and projection guards hold. There is no
 delete, link, file import, embedding or maintenance tool. Lexical search
 finds a new record at once; its vectors follow the configured embedding
-refresh. The pool must be of DMK 3.9 or later.
+refresh.
 
 `topic_dmk.py curate` adds it beside a reader that `select` has pointed at the
 topic's harness, with the reader's DMK environment and interpreter, so a
-topic gets reading and curation with its harness's body:
+topic gets reading and curation with its harness's body. `select` run again
+later moves the curation server with the reader in the same write (harness,
+custody, binding), or, when the pool it writes is not a single pool of the new
+binding, changes nothing:
 
 ```sh
 python3 -I -B scripts/core/topic_dmk.py curate --list $ST/mcp-servers.json \
   --script /srv/development/debian/releases/daimon-core/current/scripts/dmk_curate_mcp.py \
   --backup .before-dmk-curation-$(date -u +%Y%m%d)
 ```
+
+Which harness gets a custody named for a harness body is decided by the
+adapter, in Rust (`adapters/kit`, compiled into `daimon-claude-adapter`,
+`daimon-codex-adapter` and `daimon-acp-adapter`), not by these scripts.
+Copying `topic_dmk.py` or `dmk_curate_mcp.py` into a release does not install
+it: an adapter built before this change gives a `dmk` or `dmk_curate` entry to
+every harness its `harnesses` list names. Deploying it is building the core
+package from this commit (`cargo build --locked --release` of the entry and
+the adapters, as for any new-core package) and moving `daimon-core/current` to
+it, then restarting the entries.
 
 With it, a harness's own memory folder is no longer the daimon's memory: the
 Claude adapter's `auto-memory=off` can be turned on for the entries that have

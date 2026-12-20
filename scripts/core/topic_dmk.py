@@ -17,13 +17,18 @@ of its own harness: copying another harness's `dmk` entry reads as that body.
       Points the list's DMK server NAME at FILE for HARNESS only: `harnesses`
       and `custody` (kind dmk_recall, being and body read from FILE). The
       server must already be in the list (its command is the owner's choice).
+      A curation server already in the list moves with it, in the same write:
+      it gets the same harness and custody, and the pool it writes must be in
+      FILE (named with `--pool` when FILE has several). Otherwise nothing is
+      changed.
 
   topic_dmk.py curate --list MCP_SERVERS --script RELEASE/scripts/dmk_curate_mcp.py
-                      [--name dmk_curate] [--backup SUFFIX]
+                      [--pool NAME] [--name dmk_curate] [--backup SUFFIX]
       Adds the curation server (`dmk_curate_mcp.py`, the write route) beside
       the list's `dmk` reader, already selected: the reader's DMK environment
       and interpreter, its runtime's `memoryctl.py`, and the same harness and
-      custody, so it writes as the same body. Run `select` first.
+      custody, so it writes as the same body. A binding with several pools
+      needs `--pool`, the one pool written. Run `select` first.
 
 DMK's MCP reader has no write tool and a binding has no mode that would give
 one; writing is the curation server's, under the same binding.
@@ -107,6 +112,41 @@ def bind(args):
     print(f'{args.out}: binding of {issued["body_ref"]} (being {issued["being_ref"]})')
 
 
+CURATOR = 'dmk_curate_mcp.py'
+
+
+def pool_names(binding):
+    return [p.get('name') for p in binding['pools'] if isinstance(p, dict)]
+
+
+def written_pool(binding, pool, where):
+    """The one pool a curation server writes with this binding, or why not."""
+    names = pool_names(binding)
+    if pool is None:
+        if len(names) != 1:
+            raise ValueError(f'{where}: the binding has {len(names)} pools; name the one to write with --pool')
+        return None
+    if names.count(pool) != 1:
+        raise ValueError(f'{where}: the binding has no single pool named {pool!r}')
+    return pool
+
+
+def pool_arg(server):
+    words = server.get('args') or []
+    for i, w in enumerate(words):
+        if w == '--pool' and i + 1 < len(words):
+            return words[i + 1]
+        if w.startswith('--pool='):
+            return w.partition('=')[2]
+    return None
+
+
+def curators(servers, reader):
+    return [s for s in servers if isinstance(s, dict) and s is not reader
+            and (s.get('custody') or {}).get('kind') == 'dmk_recall'
+            and any(isinstance(w, str) and w.endswith(CURATOR) for w in s.get('args') or [])]
+
+
 def select(args):
     if not os.path.isabs(args.binding):
         raise ValueError('--binding must be an absolute path')
@@ -123,16 +163,22 @@ def select(args):
         raise ValueError(f'{args.list}: {args.name} gives --binding in args; custody sets it')
     custody = {'kind': 'dmk_recall', 'binding': args.binding,
                'being_ref': binding['being_ref'], 'body_ref': binding['body_ref']}
-    if server.get('harnesses') == [args.harness] and server.get('custody') == custody:
+    writers = curators(servers, server)
+    for writer in writers:  # every check before any change
+        written_pool(binding, pool_arg(writer), f'{args.list}: {writer.get("name")}')
+    moved = [server, *writers]
+    if all(s.get('harnesses') == [args.harness] and s.get('custody') == custody for s in moved):
         print(f'{args.list}: {args.name} already reads as {binding["body_ref"]}')
         return
     if args.backup:
         with open(args.list, 'rb') as f:
             write_private(f'{args.list}{args.backup}', f.read().decode(), replace=False)
-    server['harnesses'] = [args.harness]
-    server['custody'] = custody
+    for s in moved:
+        s['harnesses'] = [args.harness]
+        s['custody'] = dict(custody)
     write_private(args.list, json.dumps(listing, indent=1) + '\n', replace=True)
-    print(f'{args.list}: {args.name} reads as {binding["body_ref"]} for {args.harness}')
+    print(f'{args.list}: {args.name} reads as {binding["body_ref"]} for {args.harness}'
+          + ''.join(f'; {w.get("name")} writes as it' for w in writers))
 
 
 def curate(args):
@@ -159,11 +205,21 @@ def curate(args):
     if reader.get('command') != '/usr/bin/env' or len(rest) != 2 or not rest[1].endswith('_mcp.py'):
         raise ValueError(f'{args.list}: the dmk reader is not `/usr/bin/env [VAR=...] PYTHON .../dmk_mcp.py`')
     python, mcp = rest
+    path = custody.get('binding')
+    if not isinstance(path, str) or not os.path.isabs(path):
+        raise ValueError(f'{args.list}: the dmk reader names no absolute binding; run select first')
+    binding = binding_of(private_json(path), path)
+    if (binding['being_ref'], binding['body_ref']) != (custody.get('being_ref'), custody.get('body_ref')):
+        raise ValueError(f'{args.list}: the dmk reader\'s custody does not match {path}; run select again')
+    pool = written_pool(binding, args.pool, path)
     memoryctl = os.path.join(os.path.dirname(mcp), 'memoryctl.py')
     server = {'name': args.name, 'command': '/usr/bin/env',
-              'args': [*head, python, '-B', args.script, '--memoryctl', memoryctl],
+              'args': [*head, python, '-B', args.script, '--memoryctl', memoryctl,
+                       *(['--pool', pool] if pool is not None else [])],
               'harnesses': list(harnesses), 'custody': dict(custody)}
     others = [s for s in servers if isinstance(s, dict) and s.get('name') == args.name]
+    if [s for s in curators(servers, reader) if s not in others]:
+        raise ValueError(f'{args.list}: another curation server is there; it is not replaced')
     if others == [server]:
         print(f'{args.list}: {args.name} already writes as {custody["body_ref"]}')
         return
@@ -193,6 +249,7 @@ def main(argv=None):
     c = sub.add_parser('curate', help="add the curation server beside the topic's selected DMK reader")
     c.add_argument('--list', required=True)
     c.add_argument('--script', required=True)
+    c.add_argument('--pool', help="the binding's one pool to write (required when it has several)")
     c.add_argument('--name', default='dmk_curate')
     c.add_argument('--backup', help='keep the list as LIST+SUFFIX before changing it')
     args = parser.parse_args(argv)

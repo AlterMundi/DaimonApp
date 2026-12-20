@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """DMK for a new-core topic (scripts/core/topic_dmk.py): a harness's body
 binding is issued from the being's existing one, never over another, and a
-topic's DMK server reads only as the body of the harness that serves it."""
+topic's DMK server reads only as the body of the harness that serves it. The
+curation server writes one named pool and moves with its reader, or nothing
+changes."""
 import json
-import os
 import pathlib
 import subprocess
 import sys
@@ -113,6 +114,52 @@ class TopicDmk(unittest.TestCase):
         self.assertIn('already', r.stdout)
         r = run('curate', '--list', listing, '--script', '/elsewhere/dmk_curate_mcp.py')
         self.assertNotEqual(r.returncode, 0, 'another writer is not replaced')
+
+    def reader_list(self):
+        dmk = {'name': 'dmk', 'command': '/usr/bin/env',
+               'args': ['HMK_DB_PATH=/srv/fixture/library.db', '/venv/bin/python', '/dmk/runtime/v3/scripts/dmk_mcp.py']}
+        return self.private('mcp-servers.json', {'servers': [dmk]})
+
+    def test_curate_of_a_binding_with_several_pools_names_the_pool(self):
+        two = POOLS + [{'name': 'shared', 'database': '/srv/fixture/shared.db'}]
+        source = self.private('two.json', {**json.loads(self.agy.read_text()), 'pools': two})
+        codex = self.root / 'codex-dmk.json'
+        run('bind', '--from', source, '--harness', 'codex', '--out', codex)
+        listing = self.reader_list()
+        self.assertEqual(run('select', '--list', listing, '--harness', 'codex', '--binding', codex).returncode, 0)
+        before = listing.read_text()
+        for extra, reason in (((), '2 pools'), (('--pool', 'absent'), "no single pool named 'absent'")):
+            r = run('curate', '--list', listing, '--script', '/rel/scripts/dmk_curate_mcp.py', *extra)
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn(reason, r.stderr)
+            self.assertEqual(listing.read_text(), before, 'nothing is added')
+        r = run('curate', '--list', listing, '--script', '/rel/scripts/dmk_curate_mcp.py', '--pool', 'main')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        writer = json.loads(listing.read_text())['servers'][1]
+        self.assertEqual(writer['args'][-2:], ['--pool', 'main'])
+
+    def test_select_after_curate_moves_the_writer_with_the_reader_or_changes_nothing(self):
+        codex, claude = self.root / 'codex-dmk.json', self.root / 'claude-dmk.json'
+        run('bind', '--from', self.agy, '--harness', 'codex', '--out', codex)
+        run('bind', '--from', self.agy, '--harness', 'claude', '--out', claude)
+        listing = self.reader_list()
+        run('select', '--list', listing, '--harness', 'codex', '--binding', codex)
+        self.assertEqual(run('curate', '--list', listing, '--script', '/rel/scripts/dmk_curate_mcp.py').returncode, 0)
+        r = run('select', '--list', listing, '--harness', 'claude', '--binding', claude)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn('dmk_curate writes as it', r.stdout)
+        reader, writer = json.loads(listing.read_text())['servers']
+        self.assertEqual(reader['custody']['body_ref'], 'claude:host:being')
+        self.assertEqual((writer['harnesses'], writer['custody']), (['claude'], reader['custody']))
+        # A binding with several pools leaves a writer without --pool with no
+        # pool to write: refused before the reader changes.
+        two = self.private('two.json', {**json.loads(self.agy.read_text()), 'body_ref': 'codex:host:being',
+                                        'pools': POOLS + [{'name': 'shared', 'database': '/srv/fixture/s.db'}]})
+        before = listing.read_text()
+        r = run('select', '--list', listing, '--harness', 'codex', '--binding', two)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn('2 pools', r.stderr)
+        self.assertEqual(listing.read_text(), before)
 
     def test_select_refuses_another_harness_body(self):
         dmk = {'name': 'dmk', 'command': '/usr/bin/env'}

@@ -13,11 +13,21 @@ of the being wrote it, whatever the model asks.
 
 Two tools, both writes and neither destructive:
 
-- `dmk_remember` adds a record to `identity`, `library` or `episodes`. A title
-  that already exists on the shelf is refused: correct that record instead.
-- `dmk_correct` revises one record by its `record_uid` (as `dmk_recall`
-  returns it) at the `expected_revision` read; DMK keeps the earlier revision
-  in its history. Matrix projections are refused by DMK itself.
+- `dmk_remember` adds a record to `identity`, `library` or `episodes` with
+  `memoryctl add-text --create-only`: DMK checks the title and inserts the
+  record in one writer transaction, so a title already on the shelf (one a
+  concurrent caller has just committed included) is a conflict that leaves
+  that record untouched. Correct that record instead.
+- `dmk_correct` revises one record with `memoryctl update --record-uid UID
+  --if-revision N`: DMK resolves the immutable `record_uid` (as `dmk_recall`
+  returns it) and compares it with the `expected_revision` read, both under
+  its writer lock, so a record removed meanwhile (whose integer row another
+  record may reuse) is a conflict and nothing changes. DMK keeps the earlier
+  revision in its history and refuses Matrix projections.
+
+Both answers report the `record_uid` and revision DMK committed, from the
+write's own receipt. A DMK runtime without those two commands (v3.13.0 and
+earlier) gets no write: every call is refused before DMK is run.
 
 There is no delete, link, file import, embedding or maintenance command, and
 no path or database reaches the model. The server runs where the harness
@@ -156,6 +166,10 @@ def common(args, argv):
     return argv
 
 
+REQUIRED = (('add-text', '--create-only'), ('update', '--record-uid'))
+CONFLICT = 'native record conflict'
+
+
 def readonly(database):
     con = sqlite3.connect(pathlib.Path(database).as_uri() + '?mode=ro', uri=True, timeout=10)
     con.row_factory = sqlite3.Row
@@ -174,56 +188,90 @@ class Curator:
     def __init__(self, memoryctl, binding):
         self.memoryctl = memoryctl
         self.binding = binding
+        self.capable = None
+
+    def env(self):
+        return {**os.environ, 'HMK_DB_PATH': self.binding['database']}
+
+    def require_native_conditions(self):
+        """The runtime's memoryctl must offer create-if-absent and the
+        UID-conditional update; without them no write is attempted."""
+        if self.capable is None:
+            missing = []
+            for command, flag in REQUIRED:
+                done = subprocess.run([sys.executable, '-B', self.memoryctl, command, '--help'], env=self.env(),
+                                      stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=TIMEOUT)
+                if done.returncode != 0 or flag not in done.stdout:
+                    missing.append(f'{command} {flag}')
+            self.capable = not missing
+            self.missing = missing
+        if not self.capable:
+            raise ValueError('this DMK runtime cannot write safely through dmk_curate: its memoryctl lacks '
+                             + ' and '.join(self.missing) + ' (DMK after v3.13.0, daimon-memory-kit#136); nothing was written')
 
     def run(self, argv):
-        env = {**os.environ, 'HMK_DB_PATH': self.binding['database']}
-        done = subprocess.run([sys.executable, '-B', self.memoryctl, *argv], env=env, stdin=subprocess.DEVNULL,
+        self.require_native_conditions()
+        done = subprocess.run([sys.executable, '-B', self.memoryctl, *argv], env=self.env(), stdin=subprocess.DEVNULL,
                               capture_output=True, text=True, timeout=TIMEOUT)
         if done.returncode != 0:
             lines = [ln for ln in (done.stderr or done.stdout).strip().splitlines() if ln.strip()]
             reason = lines[-1] if lines else f'exit {done.returncode}'
+            if CONFLICT in reason or 'revision conflict' in reason:
+                raise ValueError(f'conflict, nothing written: {reason[:500]}')
             raise ValueError(f'DMK refused the write: {reason[:500]}')
-        return done.stdout
+        try:
+            receipt = json.loads(done.stdout)
+        except ValueError:
+            receipt = None
+        if (not isinstance(receipt, dict) or receipt.get('ok') is not True
+                or not isinstance(receipt.get('record_uid'), str) or type(receipt.get('revision')) is not int):
+            raise ValueError('DMK gave no committed record_uid and revision; check the record with dmk_recall')
+        return receipt
 
-    def answer(self, row, **extra):
+    def answer(self, receipt, shelf, **extra):
         return json.dumps({'ok': True, 'pool': self.binding['pool'], 'body_ref': self.binding['body_ref'],
-                           'record_uid': row['record_uid'], 'revision': row['revision'], 'shelf': row['shelf'],
-                           'title': row['title'], **extra,
-                           **({'embedding': f"disabled by DMK: {row['embed_disable_reason'] or 'unknown'}"}
-                              if row['embed_disabled'] else {}),
+                           'record_uid': receipt['record_uid'], 'revision': receipt['revision'], 'shelf': shelf,
+                           'title': receipt.get('title'), **extra,
+                           **({'embedding': f"disabled by DMK: {receipt.get('embed_disable_reason') or 'unknown'}"}
+                              if receipt.get('embed_disabled') else {}),
                            'note': 'Lexical search finds it now; semantic vectors follow the configured '
                                    'embedding refresh.'}, ensure_ascii=False)
 
     def remember(self, args):
+        self.require_native_conditions()
         shelf = choice(args, 'shelf', SHELVES)
         if shelf is None:
             raise ValueError(f'shelf is required: one of {", ".join(SHELVES)}')
         title = text(args, 'title', required=True, limit=MAX_TITLE)
         raw = text(args, 'text', required=True)
-        db = self.binding['database']
-        if record(db, 's.name = ? AND b.title = ?', (shelf, title)):
-            raise ValueError('a record with this title is already on the shelf: read it with dmk_recall and '
-                             'use dmk_correct, or choose a distinct title')
-        argv = ['add-text', '--shelf', shelf, '--title', title, '--raw', raw]
+        argv = ['add-text', '--create-only', '--shelf', shelf, '--title', title, '--raw', raw]
         argv = common(args, argv) + ['--metadata-json', metadata(self.binding, args)]
-        self.run(argv)
-        rows = record(db, 's.name = ? AND b.title = ?', (shelf, title))
-        if len(rows) != 1:
-            raise ValueError('DMK reported the write but the record cannot be read back')
-        return self.answer(rows[0], action='added')
+        try:
+            receipt = self.run(argv)
+        except ValueError as e:
+            if CONFLICT in str(e):
+                raise ValueError('a record with this title is already on the shelf (nothing written): read it with '
+                                 'dmk_recall and use dmk_correct at the revision read, or choose a distinct title') from e
+            raise
+        return self.answer({**receipt, 'title': receipt.get('title', title)}, shelf, action='added')
 
     def correct(self, args):
+        self.require_native_conditions()
         uid = args.get('record_uid')
         if not isinstance(uid, str) or not UID.match(uid):
             raise ValueError('record_uid is required, as dmk_recall returns it')
         expected = integer(args, 'expected_revision', 1)
         if expected is None:
             raise ValueError('expected_revision is required: the revision you read')
-        db = self.binding['database']
-        rows = record(db, 'c.record_uid = ?', (uid,))
+        # Read only for the provenance a correction keeps; DMK itself resolves the
+        # UID and compares it with the revision inside its write transaction.
+        rows = record(self.binding['database'], 'c.record_uid = ?', (uid,))
         if len(rows) != 1:
             raise ValueError('no single record with this record_uid in the bound pool')
-        argv = ['update', '--id', str(rows[0]['id']), '--if-revision', str(expected)]
+        if rows[0]['revision'] != expected:
+            raise ValueError(f'revision conflict, nothing written: the record is at revision {rows[0]["revision"]}, '
+                             f'not {expected}; read it again with dmk_recall')
+        argv = ['update', '--record-uid', uid, '--if-revision', str(expected)]
         for key, flag in (('text', '--raw'), ('title', '--title')):
             value = text(args, key, limit=MAX_TITLE if key == 'title' else MAX_TEXT)
             if value is not None:
@@ -236,9 +284,12 @@ class Curator:
         except ValueError:
             kept = {}
         argv += ['--metadata-json', metadata(self.binding, args, kept if isinstance(kept, dict) else {})]
-        self.run(argv)
-        rows = record(db, 'c.record_uid = ?', (uid,))
-        return self.answer(rows[0], action='corrected', previous_revision=expected)
+        receipt = self.run(argv)
+        if receipt['record_uid'] != uid:
+            raise ValueError('DMK answered for another record; check it with dmk_recall')
+        if receipt.get('noop'):
+            return self.answer(receipt, rows[0]['shelf'], action='unchanged', previous_revision=expected)
+        return self.answer(receipt, rows[0]['shelf'], action='corrected', previous_revision=expected)
 
 
 PROVENANCE = {
@@ -294,7 +345,7 @@ class Invalid(Exception):
 
 
 def respond(curator, msg):
-    id_, method = msg.get('id'), msg.get('method')
+    method = msg.get('method')
     if not isinstance(method, str):
         raise Invalid(-32600, 'invalid request')
     params = msg.get('params') or {}
