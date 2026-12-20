@@ -321,6 +321,8 @@ impl Core {
             core.pause_goal_inner(conversation, by);
             // What it asked for and was not started yet never starts.
             core.withdraw_topics(conversation);
+            // A check out for its goal's wait is part of what may still run.
+            core.cancel_checks(conversation);
             if let Some(t) = core.live_turn_of(conversation) {
                 core.request_interrupt(&t, InterruptReason::Human);
             }
@@ -437,6 +439,8 @@ impl Core {
             updated_by: by,
             updated_at: self.now,
             braked: None,
+            waiting: None,
+            woken: None,
         };
         let view = goal_view(Some(&goal));
         self.put_goal(goal.clone());
@@ -467,6 +471,7 @@ impl Core {
         if let Some(mut g) = self.state.goals.get(conversation).cloned() {
             if g.status == GoalStatus::Active {
                 g.status = GoalStatus::Paused;
+                g.waiting = None;
                 g.paused_by = Some(by.clone());
                 g.revision += 1;
                 g.updated_by = by.clone();
@@ -492,8 +497,12 @@ impl Core {
         self.run(now, |core| {
             if let Some(mut g) = core.state.goals.get(conversation).cloned() {
                 let braked = g.braked.take().is_some();
+                // A human's resume of a waiting goal ends the wait: go on now.
+                let waited = g.waiting.take();
                 core.outside_input(conversation, &by);
-                if g.status == GoalStatus::Paused || (g.status == GoalStatus::Active && braked) {
+                if g.status == GoalStatus::Paused
+                    || (g.status == GoalStatus::Active && (braked || waited.is_some()))
+                {
                     g.status = GoalStatus::Active;
                     g.paused_by = None;
                     g.revision += 1;
@@ -506,6 +515,18 @@ impl Core {
                         revision,
                     });
                     core.sync_goal(&session);
+                    // The goal goes on now, on every harness: no stop hook
+                    // of an idle one would ask for it.
+                    if let Some(wait) = waited {
+                        core.cancel_checks(conversation);
+                        core.oblige(
+                            conversation,
+                            "a person resumed the goal",
+                            &wait.reason,
+                            core.now,
+                            false,
+                        );
+                    }
                 }
             }
             Ok(())
@@ -515,6 +536,7 @@ impl Core {
     fn clear_goal_inner(&mut self, conversation: &ConversationId, by: Author) -> GoalView {
         if let Some(mut g) = self.state.goals.get(conversation).cloned() {
             g.status = GoalStatus::Complete;
+            g.waiting = None;
             g.revision += 1;
             g.updated_by = by;
             g.updated_at = self.now;
@@ -579,6 +601,9 @@ impl Core {
         if goal.revision != goal_revision {
             return Err(ContinuationRefusal::StaleRevision);
         }
+        if goal.waiting.is_some() {
+            return Err(ContinuationRefusal::Waiting);
+        }
         let pending = self.state.originals.values().any(|o| {
             o.conversation == conv.id
                 && (o.author.is_human() || o.refers_to.is_some())
@@ -610,13 +635,19 @@ impl Core {
         request: RequestId,
         goal_revision: u64,
     ) {
-        let decision = match self.continuation_check(sid, goal_revision) {
+        // With the harness's background work pending the goal waits for its
+        // end instead of continuing.
+        let checked = self
+            .continuation_check(sid, goal_revision)
+            .and_then(|()| self.background_check(sid));
+        let decision = match checked {
             Ok(()) => {
                 let Some(session) = self.state.sessions.get(sid).cloned() else {
                     return;
                 };
                 // The stop hook asked: the core need not resume this goal.
                 self.resume.remove(&session.conversation);
+                self.native_took_wake(&session.conversation, goal_revision);
                 let turn = TurnId::new(self.next_id("t"));
                 self.put_turn(Turn {
                     id: turn.clone(),
@@ -754,6 +785,8 @@ impl Core {
     /// the pump with the session open and ready, no turn live and nothing in
     /// the queue to run.
     pub(crate) fn resume_goal_turn(&mut self, conversation: &ConversationId, sid: &SessionId) {
+        // A wake no turn took is continued, also after a restart.
+        self.arm_wake(conversation);
         let Some(resume) = self.resume.get(conversation).cloned() else {
             return;
         };
@@ -767,8 +800,10 @@ impl Core {
             return;
         }
         // Only a harness that declares a native goal runs a goal's loop (its
-        // stop hook asks): one that does not is not started on one either.
-        let native = self.link(sid).caps().native_goal.is_some();
+        // stop hook asks): one that does not is not started on one either,
+        // unless a wait it asked for ended (`goal_wait`).
+        let wake = self.wake_prompt(conversation);
+        let native = self.link(sid).caps().native_goal.is_some() || wake.is_some();
         let Some(goal) = self
             .state
             .goals
@@ -812,7 +847,9 @@ impl Core {
             place,
             surface: None,
             kind: InputKind::Text,
-            text: continuation_prompt(&goal.objective),
+            text: wake
+                .clone()
+                .unwrap_or_else(|| continuation_prompt(&goal.objective)),
             attachments: Vec::new(),
         };
         self.put_turn(Turn {
@@ -837,6 +874,9 @@ impl Core {
             heard: Vec::new(),
             messages: 0,
         });
+        if wake.is_some() {
+            self.wake_carried(conversation, &turn);
+        }
         self.count_continuation(conversation, &turn);
         self.resume.insert(
             conversation.clone(),
@@ -976,6 +1016,28 @@ impl Core {
                 return refused(ControllerRefusal::Paused);
             }
         }
+        // A continuation works for the goal revision it was opened for, as
+        // Prepared checks (review of #1798, round 4): once the goal was
+        // replaced or cleared while it ran, none of its calls sets, clears or
+        // parks the goal. The turn that runs decides, whatever turn the call
+        // names. Its own change of the goal is its revision from then on.
+        let stale_goal = live.as_ref().and_then(|t| match t.kind {
+            TurnKind::Continuation { goal_revision } => {
+                let current = self.state.goals.get(&conv.id).map(|g| g.revision);
+                (current != Some(goal_revision)).then_some(())
+            }
+            TurnKind::Originals => None,
+        });
+        if stale_goal.is_some()
+            && matches!(
+                op,
+                ControllerOp::GoalSet { .. }
+                    | ControllerOp::GoalWait { .. }
+                    | ControllerOp::GoalClear
+            )
+        {
+            return refused(ControllerRefusal::GoalChanged);
+        }
         // A pause is the human's: the session neither replaces nor closes a
         // paused goal, it waits for the decision to resume it.
         let goal_paused = self
@@ -1002,9 +1064,23 @@ impl Core {
                         id: conv.id.clone(),
                     },
                 ) {
-                    Ok(view) => ok(Some(view), None),
+                    Ok(view) => {
+                        self.continuation_follows(live.as_ref(), &conv.id);
+                        ok(Some(view), None)
+                    }
                     Err(_) => refused(ControllerRefusal::StaleCapability),
                 }
+            }
+            ControllerOp::GoalWait {
+                reason,
+                on,
+                deadline_ms,
+                every_ms,
+            } => {
+                if goal_paused {
+                    return refused(ControllerRefusal::Paused);
+                }
+                self.goal_wait(&conv.id, &reason, on, deadline_ms, every_ms)
             }
             ControllerOp::GoalClear => {
                 if goal_paused {
@@ -1016,6 +1092,7 @@ impl Core {
                         id: conv.id.clone(),
                     },
                 );
+                self.continuation_follows(live.as_ref(), &conv.id);
                 ok(Some(view), None)
             }
             ControllerOp::Consult {
@@ -1085,6 +1162,22 @@ impl Core {
     /// continuation carries the authority of the human who set the goal, at
     /// the revision it was checked against. Only for that chain: a turn
     /// with none of these has no human authority.
+    /// A running continuation changed its own goal: it works for the new
+    /// revision from then on, so its later calls are not taken as stale.
+    fn continuation_follows(&mut self, live: Option<&Turn>, conversation: &ConversationId) {
+        let Some(mut t) = live
+            .filter(|t| matches!(t.kind, TurnKind::Continuation { .. }))
+            .cloned()
+        else {
+            return;
+        };
+        let Some(goal_revision) = self.state.goals.get(conversation).map(|g| g.revision) else {
+            return;
+        };
+        t.kind = TurnKind::Continuation { goal_revision };
+        self.put_turn(t);
+    }
+
     fn chain_authority(&self, conv: &Conversation, turn: &Turn) -> Authority {
         let goal = |revision: u64| {
             self.state
@@ -1817,11 +1910,17 @@ pub(crate) fn goal_view(goal: Option<&Goal>) -> GoalView {
             objective: g.objective.clone(),
             revision: g.revision,
             status: Some(g.status),
+            waiting: g
+                .waiting
+                .as_ref()
+                .filter(|_| g.status == GoalStatus::Active)
+                .map(crate::model::GoalWait::describe),
         },
         None => GoalView {
             objective: String::new(),
             revision: 0,
             status: None,
+            waiting: None,
         },
     }
 }

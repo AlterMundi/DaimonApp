@@ -34,8 +34,12 @@ def humans(x):
     return [o for o in x.observe()['originals'] if o['author']['kind'] == 'human']
 
 
+# The reference fixture's goal steps run no tool: no back-off between them.
+STEADY = {'wait_backoff_ms': 0}
+
+
 def resumes_after_restart():
-    with Rig() as x:
+    with Rig(core=STEADY) as x:
         # The stop hook asks only after 6 s: the entry dies before it does.
         x.say('Go [fixture:goal=Keep going,finish_after=2,hook_delay=6000]')
         wait('the goal', lambda: (goal(x) or {}).get('status') == 'active')

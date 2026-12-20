@@ -280,6 +280,7 @@ impl Fixture {
                 objective: String::new(),
                 revision: 0,
                 status: None,
+                waiting: None,
             },
             calls: HashMap::new(),
             seq: 0,

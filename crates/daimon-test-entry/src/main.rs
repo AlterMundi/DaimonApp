@@ -161,6 +161,7 @@ struct CoreTunables {
     retry_backoff_ms: Option<u64>,
     retry_backoff_max_ms: Option<u64>,
     consultation_deadline_ms: Option<u64>,
+    wait_backoff_ms: Option<u64>,
     id_space: Option<String>,
 }
 
@@ -247,6 +248,10 @@ fn run(config: &Config) -> Result<(), String> {
             .core
             .consultation_deadline_ms
             .unwrap_or(defaults.consultation_deadline_ms),
+        wait_backoff_ms: config
+            .core
+            .wait_backoff_ms
+            .unwrap_or(defaults.wait_backoff_ms),
         require_binding: config.matrix.is_some(),
         id_space: config.core.id_space.clone().unwrap_or_default(),
         adapter: daimon_core::contract::AdapterConfig {

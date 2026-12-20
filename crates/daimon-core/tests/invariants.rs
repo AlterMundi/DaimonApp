@@ -1687,3 +1687,82 @@ fn recovered_continuation_without_outcome_is_uncertain() {
         "no evidence was taken as proof that nothing ran"
     );
 }
+
+/// Goal waiting (event-driven continuation): while a goal waits, no
+/// continuation request becomes a turn and the core starts none of its own,
+/// however often the harness asks and however much time passes, also across
+/// a restart; the goal stays active (never paused or completed by a wait),
+/// and only an inbound item or its wake ends the wait.
+#[test]
+fn a_waiting_goal_never_becomes_a_turn_until_woken() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("core.sqlite");
+    let mut s = Sim::with(config(), Store::open(&path).unwrap(), caps());
+    let sid = s.conversation("c1", "alpha");
+    s.say("c1", "start");
+    s.serve(&sid, "started");
+    let t = s.t();
+    s.core
+        .set_goal(t, &c("c1"), "ship it".into(), human())
+        .unwrap();
+    s.drain();
+    let token = s.core.controller_token(&c("c1")).unwrap();
+    let t = s.t();
+    let reply = s
+        .core
+        .controller(
+            t,
+            &token,
+            ControllerOp::GoalWait {
+                reason: "a human review".into(),
+                on: daimon_core::contract::WaitCondition::Message,
+                deadline_ms: None,
+                every_ms: None,
+            },
+        )
+        .unwrap();
+    s.drain();
+    assert!(matches!(reply, ControllerReply::Ok { .. }), "{reply:?}");
+    let turns = s.obs().turns.len();
+    let ask = |s: &mut Sim, n: u32| {
+        let goal_revision = s.obs().goals[0].revision;
+        s.event(
+            &sid,
+            AdapterEvent::ContinuationRequest {
+                request: RequestId::new(format!("r{n}")),
+                goal_revision,
+            },
+        );
+        match s.take_request(&sid, |r| matches!(r, Request::Continuation { .. })) {
+            Some(Request::Continuation { decision, .. }) => decision,
+            other => panic!("no decision: {other:?}"),
+        }
+    };
+    for n in 0..50 {
+        assert_eq!(
+            ask(&mut s, n),
+            ContinuationDecision::Refuse {
+                reason: ContinuationRefusal::Waiting
+            }
+        );
+        s.advance(60 * 60 * 1000);
+    }
+    let now = s.now + 10;
+    drop(s);
+    let mut s = Sim::reopen(&path, config(), caps(), now);
+    s.boot(&sid);
+    s.advance(24 * 60 * 60 * 1000);
+    assert!(
+        s.take_prepare(&sid).is_none(),
+        "no resume of a waiting goal"
+    );
+    assert_eq!(s.obs().turns.len(), turns, "no turn while it waits");
+    let goal = &s.obs().goals[0];
+    assert_eq!(goal.status, GoalStatus::Active);
+    assert!(goal.waiting.is_some(), "the wait survived the restart");
+    s.say("c1", "reviewed");
+    assert!(
+        s.obs().goals[0].waiting.is_none(),
+        "an inbound item wakes it"
+    );
+}
