@@ -857,7 +857,13 @@ until then. Nothing is told early once the turn was asked to stop. While a human
 of the turn (or one whose correction entered it) has no words, the adapter
 refuses each tool call with a reason that asks for them, at most twice in a
 row, parallel calls being one; where the harness cannot refuse, it steers once
-with the same text. After that the tool runs and the adapter reports
+with the same text. A harness that takes a steer at once but gives it to the
+model only at its next step (Codex) says when the model reads it: the human
+is owed words from that read, whether it comes before or after the harness's
+answer to the steer; a tool called before the read is not refused for it, a
+message completed before the read is not that human's words, and an answer
+that comes after the read and after those words owes nothing more.
+After that the tool runs and the adapter reports
 `silent {turn}`: the core tells the human, as the system, that the message
 arrived and has no answer yet, once per original. The only delay is 60 seconds
 after such a steer (`words-wait-ms`), because a harness reads it only between

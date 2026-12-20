@@ -199,6 +199,10 @@ K88 While a live Antigravity setter waits for its answer, what the agent sends
     review r5). When the agent dies while the setter waits, its exit comes
     after those reports, once, and the next turn, sent at once or later, and
     with a report of its own, gets only what is its own (#1758 review r6).
+K89 A person's correction reaches the running Codex turn (`turn/steer`, joined)
+    and is owed its own words: the model's next tool is refused until it writes
+    them, also when it completed a message after Codex took the steer and
+    before it read it; a module's steer is owed nothing (#1687).
 K90 A turn asked to stop at rest (contract 1.11) is not stopped before the
     agent took its prompt: Antigravity, which says nothing for a while after
     a prompt, gets its cancel only once it works on it (#1791 review r2).
@@ -1226,6 +1230,48 @@ def k18():
         assert w.wait('outcome', 20, seen), 'no outcome'
         assert [(e['number'], e['text']) for e in seen if e['event'] == 'message'][0] == (0, 'Understood: Build'), seen
         assert len(steers(state)) == 1 and not [e for e in seen if e['event'] == 'silent'], (steers(state), seen)
+    finally:
+        w.close()
+        shutil.rmtree(root, ignore_errors=True)
+
+
+def k89():
+    root = pathlib.Path(tempfile.mkdtemp(prefix='kit-k89-'))
+    state, ws = root / 'state', root / 'ws'
+    ws.mkdir()
+    w = Worker('codex', str(state), 'codex')
+
+    def effects(name):
+        return [x for p in state.glob('native-*.json') for x in json.loads(p.read_text()).get('effects', [])
+                if x['for'] == name]
+    try:
+        w.send(open_req(str(ws)))
+        assert w.wait('opened', 30), 'did not open'
+        # The answer (ack), the read, a message and a tool in any order
+        # (review r2): owed from the read, a tool before it runs, a late ack
+        # owes nothing words already answered. `early`: whether that tool ran.
+        cases = (('t1', 'In red', '', 'human:1', 1, None), ('t2', 'In blue', ',said_before_read', 'human:1', 1, None),
+                 ('t3', 'Look around', '', 'module:heartbeat', 0, None),
+                 ('t4', 'In green', ',steer_seq=read+tool+ack', 'human:1', 1, False),
+                 ('t5', 'In gold', ',steer_seq=read+said+ack', 'human:1', 0, None),
+                 ('t6', 'In grey', ',steer_seq=ack+tool+read', 'human:1', 1, True),
+                 ('t7', 'In pink', ',steer_seq=ack+said+tool+read', 'human:1', 1, True))
+        for tid, name, more, author, refusals, early in cases:
+            submit(w, tid, 'Long job [fixture:work_first=speak,tool_ms=100,slow=2500]')
+            seen = []
+            assert w.wait('message', 10, seen), 'no words for the first message'
+            s = steer(tid, 'a-' + name, f'{name} [fixture:work_first=obey,tool_ms=100{more}]')
+            s['input']['author'] = author
+            w.send(s)
+            assert w.wait('outcome', 20, seen), 'no outcome'
+            acks = [e['ack'] for e in seen if e['event'] == 'steered']
+            assert acks == ['incorporated'], seen
+            did = [x for x in effects(name) if 'refusals' in x]
+            assert did and did[0]['refusals'] == refusals, did
+            assert [x['early'] for x in effects(name) if 'early' in x] == ([] if early is None else [early]), did
+            texts = [e['text'] for e in seen if e['event'] == 'message']
+            assert (f'Understood: {name}' in texts) == bool(refusals or early is False), texts
+            assert not [e for e in seen if e['event'] == 'silent'], seen
     finally:
         w.close()
         shutil.rmtree(root, ignore_errors=True)
@@ -3760,6 +3806,7 @@ def main():
                      ('K86 Antigravity\'s words reach the person when its step ends', k86),
                      ('K87 a correction for Antigravity waits for the next turn', k87),
                      ('K88 what agy sends while a setter waits keeps its turn', k88),
+                     ('K89 a person\'s correction to Codex is owed its own words', k89),
                      ('K90 a turn asked to rest is not stopped before the agent took its prompt', k90),
                      ('K30 images reach Antigravity', k30),
                      ('K40 Muse has its identity at system rank and runs on the subscription only', k40),
