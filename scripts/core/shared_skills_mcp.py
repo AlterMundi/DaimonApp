@@ -19,6 +19,7 @@ import sys
 NAME = re.compile(r'^[a-z0-9][a-z0-9_-]{0,79}$')
 MAX_SKILLS = 128
 MAX_SKILL_BYTES = 32 * 1024
+MAX_DESCRIPTION = 200
 TOOL = 'shared_skill'
 
 
@@ -62,7 +63,7 @@ def description(text):
         if line.strip() == '---':
             break
         if line.startswith('description:'):
-            return line.split(':', 1)[1].strip().strip('"')
+            return line.split(':', 1)[1].strip().strip('"')[:MAX_DESCRIPTION]
     return ''
 
 
@@ -92,8 +93,61 @@ def tools():
     }]
 
 
+class Invalid(Exception):
+    """A request the server answers with a JSON-RPC error of its own."""
+
+    def __init__(self, code, message):
+        super().__init__(message)
+        self.code = code
+
+
 def answer(id_, result):
     return {'jsonrpc': '2.0', 'id': id_, 'result': result}
+
+
+def failure(id_, code, message):
+    return {'jsonrpc': '2.0', 'id': id_, 'error': {'code': code, 'message': message}}
+
+
+def params_of(msg):
+    params = msg.get('params')
+    if params is None:
+        return {}
+    if not isinstance(params, dict):
+        raise Invalid(-32602, 'params must be an object')
+    return params
+
+
+def respond(root, msg):
+    """The reply to one request; an invalid one gets its own error."""
+    id_ = msg.get('id')
+    method = msg.get('method')
+    if not isinstance(method, str):
+        raise Invalid(-32600, 'invalid request')
+    params = params_of(msg)
+    if method == 'initialize':
+        version = params.get('protocolVersion', '2025-06-18')
+        return answer(id_, {'protocolVersion': version if isinstance(version, str) else '2025-06-18',
+                            'capabilities': {'tools': {}},
+                            'serverInfo': {'name': 'shared_skills', 'version': '1'}})
+    if method == 'tools/list':
+        return answer(id_, {'tools': tools()})
+    if method == 'tools/call':
+        args = params.get('arguments')
+        if args is None:
+            args = {}
+        if not isinstance(args, dict):
+            raise Invalid(-32602, 'arguments must be an object')
+        try:
+            if params.get('name') != TOOL:
+                raise ValueError('unknown tool')
+            text, error = call(root, args), False
+        except (OSError, ValueError, UnicodeDecodeError) as e:
+            text, error = str(e) if isinstance(e, ValueError) else type(e).__name__, True
+        return answer(id_, {'content': [{'type': 'text', 'text': text}], 'isError': error})
+    if method == 'ping':
+        return answer(id_, {})
+    raise Invalid(-32601, 'method not found')
 
 
 def main():
@@ -101,33 +155,24 @@ def main():
     p.add_argument('--skills', required=True)
     root = p.parse_args().skills
     for line in sys.stdin:
+        if not line.strip():
+            continue
         try:
             msg = json.loads(line)
         except ValueError:
-            continue
-        id_ = msg.get('id')
-        if id_ is None:
-            continue
-        method = msg.get('method')
-        if method == 'initialize':
-            reply = answer(id_, {'protocolVersion': (msg.get('params') or {}).get('protocolVersion', '2025-06-18'),
-                                 'capabilities': {'tools': {}},
-                                 'serverInfo': {'name': 'shared_skills', 'version': '1'}})
-        elif method == 'tools/list':
-            reply = answer(id_, {'tools': tools()})
-        elif method == 'tools/call':
-            params = msg.get('params') or {}
-            try:
-                if params.get('name') != TOOL:
-                    raise ValueError('unknown tool')
-                text, error = call(root, params.get('arguments') or {}), False
-            except (OSError, ValueError, UnicodeDecodeError) as e:
-                text, error = str(e) if isinstance(e, ValueError) else type(e).__name__, True
-            reply = answer(id_, {'content': [{'type': 'text', 'text': text}], 'isError': error})
-        elif method == 'ping':
-            reply = answer(id_, {})
+            reply = failure(None, -32700, 'parse error')
         else:
-            reply = {'jsonrpc': '2.0', 'id': id_, 'error': {'code': -32601, 'message': 'method not found'}}
+            if not isinstance(msg, dict):
+                reply = failure(None, -32600, 'invalid request')
+            elif msg.get('id') is None:
+                continue  # a notification takes no reply
+            else:
+                try:
+                    reply = respond(root, msg)
+                except Invalid as e:
+                    reply = failure(msg.get('id'), e.code, str(e))
+                except Exception:  # noqa: BLE001 - one bad request must not end the server
+                    reply = failure(msg.get('id'), -32603, 'internal error')
         sys.stdout.write(json.dumps(reply, ensure_ascii=False) + '\n')
         sys.stdout.flush()
 
