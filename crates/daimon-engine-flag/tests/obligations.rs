@@ -566,3 +566,42 @@ fn an_explicit_key_never_resolves_to_a_title() {
         Some(new)
     );
 }
+
+/// #1783 review: the request, its obligation and its content are written
+/// in one transaction: when the obligation cannot be recorded, nothing is,
+/// and no request is left taken with no executor.
+#[test]
+fn a_direct_request_is_written_whole_or_not_at_all() {
+    let mut s = FlagStore::memory().unwrap();
+    let asked = Request {
+        requester: alpha(),
+        consultation: "c1".into(),
+        body: json!({"selector": "Beta", "text": "?", "parent": null, "private": true}),
+        reason: None,
+    };
+    let direct = Obligation {
+        id: "direct:c1".into(),
+        instruction: "direct-c1".into(),
+        author: json!({"kind": "session_request", "consultation": "c1", "direct": true}),
+        epoch: String::new(),
+        ..obligation()
+    };
+    let content = json!({"text": "?", "parent": null, "report_to_topic": false});
+    // Its id already names another executor: the obligation is refused.
+    let mut other = direct.clone();
+    other.executor = ConversationKey::topic(100, 99);
+    other.author = json!({"kind": "session_request", "consultation": "zz"});
+    s.register_obligation(&other, 1).unwrap();
+    assert!(s.request_direct(&asked, &direct, &content, 2).is_err());
+    assert!(
+        s.requests(None, Some((&alpha(), "c1"))).unwrap().is_empty(),
+        "no request left taken without its obligation"
+    );
+    // Its content conflicts: nothing either.
+    let mut s = FlagStore::memory().unwrap();
+    s.register_obligation(&direct, 1).unwrap();
+    s.bind_request(&direct.id, &json!({"text": "other"}))
+        .unwrap();
+    assert!(s.request_direct(&asked, &direct, &content, 2).is_err());
+    assert!(s.requests(None, Some((&alpha(), "c1"))).unwrap().is_empty());
+}
