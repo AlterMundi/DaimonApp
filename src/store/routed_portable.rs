@@ -2948,6 +2948,10 @@ impl Store {
                                     AND json_extract(root.doc,'$.'||boundary.value||'.native')=exposed.native_thread_id
                                     AND json_extract(root.doc,'$.'||boundary.value||'.turn')=exposed.id
                               )
+                              -- So does a console loop-guard stop of the same session.
+                              AND NOT EXISTS (SELECT 1 FROM bot_state guard
+                                  WHERE guard.key='claude_loop_guard_stop:'||exposed.id
+                                    AND guard.value=json_quote(exposed.native_thread_id))
                               -- A later settled writer in the same session and scope
                               -- proves continuity independently of earlier reply outcomes.
                               AND NOT EXISTS (
@@ -2995,6 +2999,11 @@ impl Store {
                         OR (i.phase IN ('rejected','uncertain')
                             AND json_extract(i.doc,'$.native_claude_quota_resume_observed.native')=ranked.native_thread_id
                             AND json_extract(i.doc,'$.native_claude_quota_resume_observed.turn')=ranked.id))
+               -- A console loop-guard stop of this exact session is a confirmed
+               -- interrupt boundary, also for a turn with no root instruction.
+               ) OR EXISTS(SELECT 1 FROM bot_state guard
+                    WHERE guard.key='claude_loop_guard_stop:'||ranked.id
+                      AND guard.value=json_quote(ranked.native_thread_id)
                ))))
                AND scope IS NOT NULL
              ORDER BY id DESC LIMIT 8",
@@ -5659,6 +5668,7 @@ impl Store {
             "Routed result writer changed");
         if reply.is_none() {
             super::turn_failure_guard::retain_failure_reason_on(&tx, local, outcome)?;
+            super::retain_claude_loop_guard_stop_on(&tx, local, outcome)?;
         }
         tx.execute(
             "UPDATE sessions SET busy=0 WHERE id=?1 AND NOT EXISTS (SELECT 1 FROM turns WHERE session_id=?1 AND status='running')",
