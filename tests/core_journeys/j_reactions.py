@@ -15,6 +15,9 @@ R5. the relay lets a reaction only on a message of the person in its topic,
     and only with a stage emoji.
 R6. a restart between the answer and its publication: once the answer is
     published the message shows answered (it is not left on incorporated).
+R7. a 429 holds every process writing as that bot: another entry process
+    (here, the same entry restarted inside the hold) writes nothing until
+    it lifts.
 
 usage: j_reactions.py <daimon-test-entry> <daimon-reference-adapter>
 (daimon-entry and daimon-engine-flag are taken from beside them)
@@ -132,10 +135,28 @@ def restarted_before_publication():
         wait('answered', lambda: shown(x, asked)[-1:] == ['👌'], timeout=15)
 
 
+def hold_across_processes():
+    with Rig() as x:
+        x.bot.retry_after = 4
+        x.bot.limit_when = lambda method, body: method == 'sendMessage'
+        x.say('Hello')
+        wait('the answer refused', lambda: any(w['x_limited'] for w in x.bot.writes))
+        x.restart()
+        wait('the answer', lambda: x.bot.sent, timeout=30)
+        with x.bot.lock:
+            writes = list(x.bot.writes)
+        at = next(i for i, w in enumerate(writes) if w['x_limited'])
+        after = writes[at + 1:]
+        assert after, 'nothing written after the hold'
+        gap = after[0]['t'] - writes[at]['t']
+        assert gap >= 3.9, f'{after[0]["x_method"]} written {gap:.1f}s into a 4s hold by another process'
+
+
 if __name__ == '__main__':
     run([('R1 received, incorporated, answered; typing while it works', stages),
          ('R2 a quota refusal shows held', held),
          ('R3 a stop takes the reaction away', stopped),
          ('R4 a 429 holds every write; the answer goes first', rate_limited),
          ('R5 the relay reacts only on the person\'s messages here', relay_filter),
-         ('R6 a restart before the publication still shows answered', restarted_before_publication)])
+         ('R6 a restart before the publication still shows answered', restarted_before_publication),
+         ('R7 a 429 holds every process of the bot', hold_across_processes)])

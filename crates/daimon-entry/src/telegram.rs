@@ -15,16 +15,18 @@
 //! owed, only on a chat idle for two pacing intervals (every write, reply or
 //! not, keeps one interval from the last) and only within a bounded share of
 //! the account's writes. A reaction is
-//! coalesced: only the latest stage of a message is written. A 429 from any
-//! write holds every write until it lifts.
+//! coalesced: only the latest stage of a message is written. The bot's
+//! budget and the hold of a 429 are shared by every entry writing as that
+//! bot, through the flag store (`Account`): a 429 on any of them holds every
+//! write of the bot until it lifts.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write as _;
 use std::time::{Duration, Instant};
 
-use daimon_core::budget::{Permit, SurfaceBudget, WriteKind};
 use daimon_core::host::HostHandle;
 use daimon_core::ids::{OriginalId, Timestamp};
+use daimon_engine_flag::{BotBudget, FlagStore};
 use daimon_core::model::{Delivery, Surface, TurnFile};
 use daimon_core::observe::{ReceiptStage, SurfaceReceipt};
 use serde_json::{Value, json};
@@ -98,6 +100,79 @@ impl Pace {
     }
 }
 
+/// The bot account's writes, shared with every entry of the same bot
+/// through the flag store (review of #1777, item 2): its sliding window of
+/// 40 writes a minute, at most 24 of them projections, and the hold of a
+/// 429. A store this loop cannot read holds every write (it never writes
+/// past a limit it cannot see) and is opened again on the next ask.
+struct Account {
+    path: std::path::PathBuf,
+    bot: String,
+    store: Option<FlagStore>,
+}
+
+impl Account {
+    const BUDGET: BotBudget = BotBudget {
+        window_ms: 60_000,
+        capacity: 40,
+        projection_share: 24,
+    };
+    /// How long an unreadable store holds the writes.
+    const UNREADABLE: Duration = Duration::from_secs(1);
+
+    fn new(config: &Config) -> Self {
+        Self {
+            path: config.flag_store.clone(),
+            bot: config.telegram_bot.clone(),
+            store: None,
+        }
+    }
+
+    fn with<T>(
+        &mut self,
+        f: impl FnOnce(&mut FlagStore, &str, u64) -> Result<T, daimon_engine_flag::FlagError>,
+    ) -> Option<T> {
+        if self.store.is_none() {
+            match FlagStore::open(&self.path) {
+                Ok(s) => self.store = Some(s),
+                Err(e) => {
+                    eprintln!("daimon-entry: the bot's write budget is unreadable: {e}");
+                    return None;
+                }
+            }
+        }
+        let store = self.store.as_mut()?;
+        match f(store, &self.bot, Timestamp::now().0) {
+            Ok(v) => Some(v),
+            Err(e) => {
+                eprintln!("daimon-entry: the bot's write budget is unreadable: {e}");
+                self.store = None;
+                None
+            }
+        }
+    }
+
+    /// Until when no write of the bot may go, if any.
+    fn held(&mut self) -> Option<Instant> {
+        match self.with(|s, bot, now| Ok(s.bot_hold(bot, now)?.map(|t| t - now))) {
+            Some(left) => left.map(|ms| Instant::now() + Duration::from_millis(ms)),
+            None => Some(Instant::now() + Self::UNREADABLE),
+        }
+    }
+
+    /// Asks for one write; true when it is recorded and may go now.
+    fn write(&mut self, projection: bool) -> bool {
+        self.with(|s, bot, now| s.bot_write(bot, now, projection, Self::BUDGET))
+            == Some(None)
+    }
+
+    /// A 429 answered one of this entry's writes: every entry of the bot
+    /// holds its writes for `secs`.
+    fn rate_limited(&mut self, secs: u64) {
+        let _ = self.with(|s, bot, now| s.bot_rate_limited(bot, now + secs * 1_000));
+    }
+}
+
 /// What the person has been shown of their messages, and what may change.
 #[derive(Default)]
 struct Shown {
@@ -125,9 +200,7 @@ pub(crate) fn run(handle: &HostHandle, config: &Config) {
     };
     let pacing = Duration::from_millis(config.telegram_pacing_ms);
     let mut pace = Pace::new(pacing);
-    // 40 writes a minute for this account, at most 24 of them projections.
-    let mut budget = SurfaceBudget::new(60_000, 40, 24);
-    let mut blocked_until: Option<Instant> = None;
+    let mut account = Account::new(config);
     // On a start, the messages still in progress are shown their stage once
     // more (a reaction replaces the bot's earlier one); the history needs none.
     let mut shown = Shown {
@@ -142,12 +215,7 @@ pub(crate) fn run(handle: &HostHandle, config: &Config) {
         let mut held = false;
         let replies_owed = !pending.is_empty();
         for d in pending {
-            let now = Instant::now();
-            if blocked_until.is_some_and(|u| now < u) || !pace.reply() {
-                held = true;
-                break;
-            }
-            if let Permit::NotBefore(_) = budget.request(Timestamp::now(), &WriteKind::Reply) {
+            if account.held().is_some() || !pace.reply() || !account.write(false) {
                 held = true;
                 break;
             }
@@ -176,7 +244,7 @@ pub(crate) fn run(handle: &HostHandle, config: &Config) {
                     TEXT_WAIT,
                 )
             };
-            limit(&mut blocked_until, &mut budget, &sent);
+            limit(&mut account, &sent);
             let id = d.id.clone();
             // Known not written: no connection, or a refusal for the rate limit.
             let unsent = matches!(sent, Sent::Refused | Sent::Answered { status: 429, .. });
@@ -200,15 +268,12 @@ pub(crate) fn run(handle: &HostHandle, config: &Config) {
         }
         // What the person sees of their own messages: never while a reply is
         // owed, never in a rate limit.
-        if !replies_owed && blocked_until.is_none_or(|u| Instant::now() >= u) {
-            held |= project(
-                handle,
-                config,
-                &mut shown,
-                &mut pace,
-                &mut budget,
-                &mut blocked_until,
-            );
+        if !replies_owed {
+            if account.held().is_some() {
+                held = true;
+            } else {
+                held |= project(handle, config, &mut shown, &mut pace, &mut account);
+            }
         }
         let timeout = if held {
             Duration::from_millis(100)
@@ -223,20 +288,18 @@ pub(crate) fn run(handle: &HostHandle, config: &Config) {
     }
 }
 
-/// A 429 holds every write of the account until it lifts (F15).
-fn limit(blocked_until: &mut Option<Instant>, budget: &mut SurfaceBudget, sent: &Sent) {
+/// A 429 holds every write of the bot, in every entry, until it lifts (F15).
+fn limit(account: &mut Account, sent: &Sent) {
     if let Sent::Answered { status: 429, body } = sent {
         let v: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
         let secs = v["parameters"]["retry_after"].as_u64().unwrap_or(1).max(1);
-        *blocked_until = Some(Instant::now() + Duration::from_secs(secs));
-        budget.rate_limited(Timestamp::now().plus(secs * 1_000));
+        account.rate_limited(secs);
     }
 }
 
-/// Asks for one projection write: an idle chat and the account's share.
-fn may_project(pace: &mut Pace, budget: &mut SurfaceBudget, key: String) -> bool {
-    pace.projection()
-        && budget.request(Timestamp::now(), &WriteKind::Projection { key }) == Permit::Now
+/// Asks for one projection write: an idle chat and the bot's share.
+fn may_project(pace: &mut Pace, account: &mut Account) -> bool {
+    pace.projection() && account.write(true)
 }
 
 /// Writes what changed in the stages of the person's messages, then "typing"
@@ -246,8 +309,7 @@ fn project(
     config: &Config,
     shown: &mut Shown,
     pace: &mut Pace,
-    budget: &mut SurfaceBudget,
-    blocked_until: &mut Option<Instant>,
+    account: &mut Account,
 ) -> bool {
     // New messages, and changes the outbox names (a publication among
     // them), since the last pass.
@@ -276,12 +338,12 @@ fn project(
         if shown.stage.get(&r.original) == Some(&r.stage) {
             continue;
         }
-        if held || !may_project(pace, budget, format!("reaction:{}", r.original.0)) {
+        if held || !may_project(pace, account) {
             held = true;
             continue;
         }
         let sent = react(config, &r);
-        limit(blocked_until, budget, &sent);
+        limit(account, &sent);
         match sent {
             // Written; or refused for good (the message is gone, or not one
             // the relay lets this entry touch): never tried again.
@@ -308,7 +370,7 @@ fn project(
         shown.typing = None;
     } else if !held
         && shown.typing.is_none_or(|t| t.elapsed() >= TYPING_EVERY)
-        && may_project(pace, budget, "typing".into())
+        && may_project(pace, account)
     {
         let (chat, thread) = home.split_once(':').unwrap_or(("0", "0"));
         let body = json!({
@@ -323,7 +385,7 @@ fn project(
             body.to_string().as_bytes(),
             PROJECTION_WAIT,
         );
-        limit(blocked_until, budget, &sent);
+        limit(account, &sent);
         // Shown or not, the next one is due a full period later: "typing"
         // is never worth a retry storm.
         shown.typing = Some(Instant::now());
