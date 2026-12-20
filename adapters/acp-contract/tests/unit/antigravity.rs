@@ -449,3 +449,18 @@ fn an_image_is_read_by_its_digest_and_checked() {
     refused(&[&picture], "does not have this digest");
     assert!(images(&Args::default(), [&picture].into_iter()).is_err());
 }
+
+#[test]
+fn agy_keeps_its_default_customizations_unless_told_none() {
+    let with = |value: &str| Args {
+        options: vec![("customizations".into(), value.into())],
+        ..Args::default()
+    };
+    assert_eq!(customizations(&Args::default()), Ok(Vec::new()));
+    assert_eq!(customizations(&with("default")), Ok(Vec::new()));
+    assert_eq!(
+        customizations(&with("none")),
+        Ok(vec!["--include-default-customizations=false".to_string()])
+    );
+    assert!(customizations(&with("off")).is_err());
+}

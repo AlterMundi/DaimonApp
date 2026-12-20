@@ -302,15 +302,14 @@ Codex refuses every tool that declares no annotations (#1633).
 **Antigravity** (#1629) has no setting that turns off its own servers: in `agy`
 1.5.30 `--gemini-dir DIR` hides the user's, but the first turn still starts those
 of the workspace, and 1.5.32 names no switch for them either. So with a list,
-even an empty one, the adapter passes `--include-default-customizations=false`
-and starts or moves the session only where it finds no `mcp_config.json` with a
-server the list does not name, no `plugins/` with anything in it and no
-`plugins.json`: in `config/` of
+even an empty one, the adapter starts or moves the session only where it finds
+no `mcp_config.json` with a server the list does not name, no `plugins/` with
+anything in it and no `plugins.json`: in `config/` of
 the user's directory (`--gemini-dir`, `ANTIGRAVITY_GEMINI_DIR` or
 `HOME/.gemini`), and in `.agents/` and `_agents/` of the workspace and every
 directory above it. Otherwise the session does not open, and the reason names
-the place. `agy` 1.6.0 still starts the servers of those files with the
-switch above, so a server the list names (`daimon_drive` in the owner's
+the place. `agy` 1.6.0 starts the servers of those files with its default
+customizations or without them (below), so a server the list names (`daimon_drive` in the owner's
 `HOME`, for example) is left to it: it is not given again in the session, and
 its tools are granted like the others. The list selects by name: where agy's
 file defines a name the list also names, agy's definition (its command, its
@@ -318,13 +317,32 @@ environment) is the one that runs, not the owner's. The look is taken at each st
 while the agent runs. Where
 `agy` asks for permission, only the tools of the list are granted, whether
 called as `mcp_SERVER_TOOL` or through `call_mcp_tool`.
+
+agy keeps its default customizations: its builtin skills and its builtin
+`swarm` plugin, which its Orchestrator mode (plan and execute, teamwork) works
+with. As every harness, it keeps its native skills unless they compete with the
+shared skills, memory or orchestration. In `agy` 1.6.1 none of them declares an
+MCP server (the `swarm` plugin brings a local board, `swarm_board`, as a
+sidecar), and with a list only the list's tools are granted anyway. The owner may turn
+them off, with a list or without one:
+
+```
+--option customizations=default   the default: agy's own skills and plugins
+--option customizations=none      passes --include-default-customizations=false
+```
+
+Any other value refuses the start. Adapters released before this option
+ignore it and pass `--include-default-customizations=false` whenever there is
+a list, as #1629 made them do.
+
 The options of this profile: `model` and `effort` (selected in every native
 session and read back; a change is a new start of the adapter; a name as
 `agy models` gives it, `gemini-4-neon-high`, is the model and its effort, and
-one agy does not offer refuses the session at once), and
+one agy does not offer refuses the session at once),
 `attachments`, a directory where each original is named by its SHA-256, from
 which the images of a message are read; the entry fills it and names it in the
-adapter's command line (#1554); and `account`, for several accounts (#1691, below).
+adapter's command line (#1554); `account`, for several accounts (#1691, below);
+and `customizations` (above).
 
 **Muse** (#1631) refuses servers given per session, so each listed server is a
 setting of its process (`muse serve -c mcpServers.NAME={...}`), and Muse starts
