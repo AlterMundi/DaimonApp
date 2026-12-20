@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use daimon_core::contract::{
     AdapterConfig, AdapterEvent, CONTRACT_VERSION, Capabilities, ContinuationDecision,
     ControllerOp, ControllerReply, Descriptor, GoalView, IdentityCheck, ProbeResult, RecoveredTurn,
-    Request, SteerAck, TurnInput,
+    Request, SteerAck, TurnInput, WaitCondition,
 };
 use daimon_core::files::Root;
 use daimon_core::ids::{AttemptId, ConversationId, RequestId, SessionId, TurnId};
@@ -178,6 +178,10 @@ pub enum Native {
     /// Background work woke the native session: the tool that started it,
     /// where the harness names it.
     Woken(Option<String>),
+    /// The harness's own background work now, as it describes each task;
+    /// empty when none is left. The core parks a goal that would continue
+    /// while some is pending, and its end wakes the goal.
+    Background(Vec<String>),
     /// The native turn ended.
     Ended(End),
     /// The turn's prompt is proven refused before any work. Where the session
@@ -722,6 +726,8 @@ pub(crate) struct Driver<B: Backend> {
     /// The turn ended before the native result it is due (at its last message
     /// or its stop hook).
     result_due: bool,
+    /// The harness's background work as the core was last told.
+    background: Vec<String>,
 }
 
 /// Runs an adapter (or one of its helpers) with this backend; returns the
@@ -836,6 +842,7 @@ fn run<B: Backend>(b: B, args: Args) -> i32 {
             objective: String::new(),
             revision: 0,
             status: None,
+            waiting: None,
         },
         rev_seen: 0,
         active_seen: false,
@@ -858,8 +865,45 @@ fn run<B: Backend>(b: B, args: Args) -> i32 {
         outside_draft: String::new(),
         woken: Vec::new(),
         result_due: false,
+        background: Vec::new(),
     };
     d.run()
+}
+
+/// The `goal_wait` tool's arguments as a controller call: one condition at
+/// most, in seconds as the model gives them.
+fn goal_wait(args: &Value) -> Result<ControllerOp, String> {
+    let secs = |k: &str| args[k].as_u64().map(|s| s.saturating_mul(1000));
+    let mut on = Vec::new();
+    if let Some(after_ms) = secs("seconds") {
+        on.push(WaitCondition::Time { after_ms });
+    }
+    if let Some(unit) = args["unit"].as_str() {
+        on.push(WaitCondition::Unit {
+            unit: unit.to_string(),
+            user: args["user_unit"].as_bool().unwrap_or(false),
+        });
+    }
+    if let Some(path) = args["file"].as_str() {
+        on.push(WaitCondition::File {
+            path: path.to_string(),
+        });
+    }
+    if let Some(list) = args["command"].as_array() {
+        let words: Option<Vec<String>> = list.iter().map(|a| a.as_str().map(Into::into)).collect();
+        on.push(WaitCondition::Command {
+            argv: words.ok_or("command is a list of strings: the program and its arguments")?,
+        });
+    }
+    if on.len() > 1 {
+        return Err("give one condition at most: seconds, unit, file or command".into());
+    }
+    Ok(ControllerOp::GoalWait {
+        reason: args["reason"].as_str().unwrap_or_default().to_string(),
+        on: on.pop().unwrap_or_default(),
+        deadline_ms: secs("deadline_seconds"),
+        every_ms: secs("every_seconds"),
+    })
 }
 
 /// The answer to a controller call nobody will answer.
@@ -1711,6 +1755,12 @@ impl<B: Backend> Driver<B> {
                 self.busy = true;
             }
             Native::Busy => self.busy = true,
+            Native::Background(tasks) => {
+                if tasks != self.background {
+                    self.background.clone_from(&tasks);
+                    Kit::emit(&AdapterEvent::Background { tasks });
+                }
+            }
             Native::Woken(tool) => {
                 let turn = tool.and_then(|t| self.started_by.get(&t).cloned());
                 self.woken.push(turn);
@@ -2270,6 +2320,13 @@ impl<B: Backend> Driver<B> {
                 objective: s("objective"),
             },
             "goal_clear" => ControllerOp::GoalClear,
+            "goal_wait" => match goal_wait(args) {
+                Ok(op) => op,
+                Err(why) => {
+                    let _ = reply.send(json!({ "ok": false, "text": why }));
+                    return;
+                }
+            },
             "create_topic" => ControllerOp::CreateTopic { name: s("name") },
             "consult" => ControllerOp::Consult {
                 to: ConversationId::new(s("to")),

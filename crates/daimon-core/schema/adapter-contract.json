@@ -534,6 +534,27 @@
           "type": "object"
         },
         {
+          "description": "The harness's own background work now (Claude Code background tasks),\nsent whenever it changes; empty when none is left. A continuation\nrequested while some is pending parks the goal as waiting, and its end\nwakes it: the harness's notification reopens the native turn.",
+          "properties": {
+            "event": {
+              "const": "background",
+              "type": "string"
+            },
+            "tasks": {
+              "description": "The pending tasks, as the harness describes them.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "event",
+            "tasks"
+          ],
+          "type": "object"
+        },
+        {
           "description": "Input someone wrote directly into the native session. With an id it may\nbe sent again after a reopen, for a core that may have missed it (1.9).",
           "properties": {
             "event": {
@@ -833,6 +854,11 @@
           "const": "braked",
           "description": "The loop brake paused the conversation until a human message or a new\nexternal result (1.2, #1636).",
           "type": "string"
+        },
+        {
+          "const": "waiting",
+          "description": "The goal waits for a wake (background work of the harness, a timer or\na watch of the core, any inbound item): ending the native turn is\nright, and something deterministic reopens it.",
+          "type": "string"
         }
       ]
     },
@@ -902,6 +928,49 @@
           },
           "required": [
             "op"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Park the active goal as waiting until a deterministic wake: no\ncontinuation becomes a turn meanwhile (core `goal_wait`, #1790).",
+          "properties": {
+            "deadline_ms": {
+              "description": "Wake anyway after this long (milliseconds).",
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "every_ms": {
+              "description": "How often a polled condition is checked (milliseconds).",
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "on": {
+              "$ref": "#/$defs/WaitCondition",
+              "default": {
+                "kind": "message"
+              },
+              "description": "What wakes it, besides any inbound item."
+            },
+            "op": {
+              "const": "goal_wait",
+              "type": "string"
+            },
+            "reason": {
+              "description": "Why, as shown to the human.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "op",
+            "reason"
           ],
           "type": "object"
         },
@@ -1004,6 +1073,11 @@
         {
           "const": "invalid_arguments",
           "description": "The call's arguments are not acceptable (for example a topic name\nthat is empty, too long or has control characters).",
+          "type": "string"
+        },
+        {
+          "const": "no_goal",
+          "description": "The call needs an active goal and there is none.",
           "type": "string"
         }
       ]
@@ -1179,6 +1253,13 @@
             }
           ],
           "description": "Status; `None` when there is no goal."
+        },
+        "waiting": {
+          "description": "The goal is active and waits: `goal waiting: <reason>, wakes on\n<condition>` ([`crate::model::GoalWait::describe`]).",
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
       "required": [
@@ -2138,6 +2219,106 @@
           "const": "shared",
           "description": "The human of the owner may see the consulted text.",
           "type": "string"
+        }
+      ]
+    },
+    "WaitCondition": {
+      "description": "What wakes a goal parked by `goal_wait`, relative to the call; the core\nstores it as a [`crate::model::WakeOn`].",
+      "oneOf": [
+        {
+          "description": "Only an inbound item or the deadline.",
+          "properties": {
+            "kind": {
+              "const": "message",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "After this long.",
+          "properties": {
+            "after_ms": {
+              "description": "Milliseconds.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "kind": {
+              "const": "time",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "after_ms"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A systemd unit that is no longer active.",
+          "properties": {
+            "kind": {
+              "const": "unit",
+              "type": "string"
+            },
+            "unit": {
+              "description": "Unit name.",
+              "type": "string"
+            },
+            "user": {
+              "default": false,
+              "description": "The user's manager.",
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "kind",
+            "unit"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A file that appears or changes (absolute path).",
+          "properties": {
+            "kind": {
+              "const": "file",
+              "type": "string"
+            },
+            "path": {
+              "description": "Path.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "path"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A command (no shell) that exits 0.",
+          "properties": {
+            "argv": {
+              "description": "Program and arguments.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "kind": {
+              "const": "command",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "argv"
+          ],
+          "type": "object"
         }
       ]
     }

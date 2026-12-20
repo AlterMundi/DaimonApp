@@ -168,6 +168,7 @@ impl Core {
                     .is_some_and(|t| t.session == *sid)
                 {
                     self.count_idle(&turn, &result, ran_tool);
+                    self.back_off_idle(&turn, &result, ran_tool);
                     self.stopped_early(&turn, stopped_early);
                     self.finish(&turn, result);
                 }
@@ -210,6 +211,7 @@ impl Core {
             AdapterEvent::ExternalOriginal { id, label, text } => {
                 self.external_original(sid, id, label, text);
             }
+            AdapterEvent::Background { tasks } => self.on_background(sid, tasks),
         }
     }
 
@@ -1721,6 +1723,7 @@ impl Core {
 
     /// Deadlines, interrupts past their grace, retries, holds, consultations.
     pub(crate) fn on_tick(&mut self) {
+        self.wait_tick();
         let now = self.now;
         let due: Vec<OriginalId> = self
             .state

@@ -311,7 +311,10 @@ class Entry:
             'web': '127.0.0.1:0',
             'matrix': self.matrix.url if self.matrix else None,
             'conversations': conversations or default_conversations(),
-            'core': core or {'turn_deadline_ms': 4000, 'interrupt_grace_ms': 500, 'retry_backoff_ms': 400},
+            # The fixtures' goal steps run no tool: no back-off between them
+            # unless a journey asks for it (the core's own tests cover it).
+            'core': {'wait_backoff_ms': 0, **(core or {'turn_deadline_ms': 4000, 'interrupt_grace_ms': 500,
+                                                     'retry_backoff_ms': 400})},
             'ready_file': str(self.root / 'ready.json'),
             'telegram_poll': telegram_poll,
         }

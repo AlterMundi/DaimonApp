@@ -19,6 +19,7 @@ mod handover;
 mod queue;
 mod topics;
 mod turns;
+mod wait;
 mod words;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -47,6 +48,7 @@ pub use handover::{
     WriterYield,
 };
 pub use queue::{Incoming, Received};
+pub use wait::{Watch, look};
 
 /// Tunables of the core. Every bound of F12 is here.
 #[derive(Debug, Clone)]
@@ -113,6 +115,16 @@ pub struct CoreConfig {
     /// conversations to each other (M4) never issue the same id. Empty by
     /// default.
     pub id_space: String,
+    /// The first re-check after a continuation that ran no tool: the goal
+    /// waits this long, doubling with each such continuation in a row, up to
+    /// `wait_backoff_max_ms` (the loop brake stays the last resort). Zero:
+    /// no back-off, only the brake.
+    pub wait_backoff_ms: u64,
+    /// See `wait_backoff_ms`.
+    pub wait_backoff_max_ms: u64,
+    /// How long the harness's own turn is given after its background work
+    /// ended before the core continues the goal itself.
+    pub wait_background_grace_ms: u64,
 }
 
 impl Default for CoreConfig {
@@ -139,6 +151,9 @@ impl Default for CoreConfig {
             progress_keep: 8,
             adapter: AdapterConfig::default(),
             id_space: String::new(),
+            wait_backoff_ms: 60_000,
+            wait_backoff_max_ms: 30 * 60 * 1000,
+            wait_background_grace_ms: 10 * 60 * 1000,
         }
     }
 }
@@ -171,6 +186,16 @@ pub enum Effect {
         session: SessionId,
         /// Start a new worker afterwards.
         restart: bool,
+    },
+    /// Check a waiting goal's condition once, off the core's thread
+    /// ([`look`]), and report it with [`Core::watched`].
+    Watch {
+        /// The conversation whose goal waits.
+        conversation: ConversationId,
+        /// The check's number, given back in the report.
+        check: u64,
+        /// What to check.
+        watch: Watch,
     },
 }
 
@@ -309,6 +334,9 @@ pub(crate) struct Link {
     /// Its turn is over and a steer of it has no answer yet: how long that is
     /// waited for.
     pub steers_due: Option<Timestamp>,
+    /// The harness's own background work, as this worker last reported it
+    /// (`None`: it never did).
+    pub background: Option<Vec<String>>,
 }
 
 impl Link {
@@ -371,6 +399,9 @@ pub struct Core {
     /// Goals the core continues by itself once their conversation is idle
     /// (not stored: `recover` derives them again).
     pub(crate) resume: BTreeMap<ConversationId, Resume>,
+    /// The checks and wake prompts of waiting goals (not stored: derived
+    /// from the goals' durable waits).
+    pub(crate) waits: wait::Waits,
     effects: Vec<Effect>,
     events: Vec<CoreEvent>,
     dirty: BTreeSet<(&'static str, String)>,
@@ -531,6 +562,7 @@ impl Core {
             handover_evidence: BTreeMap::new(),
             yield_requested: BTreeMap::new(),
             resume: BTreeMap::new(),
+            waits: wait::Waits::default(),
             effects: Vec::new(),
             events: Vec::new(),
             dirty: BTreeSet::new(),
@@ -620,6 +652,7 @@ impl Core {
         let evidence = self.handover_evidence.clone();
         let requested = self.yield_requested.clone();
         let resume = self.resume.clone();
+        let waits = self.waits.clone();
         self.depth = 1;
         let outcome = f(self).and_then(|value| {
             self.pump();
@@ -650,6 +683,7 @@ impl Core {
             self.handover_evidence = evidence;
             self.yield_requested = requested;
             self.resume = resume;
+            self.waits = waits;
             self.state = State::load(&self.store)?;
         }
         outcome
@@ -755,6 +789,10 @@ impl Core {
         self.state.sessions.insert(v.id.clone(), v);
     }
     pub(crate) fn put_original(&mut self, v: Original) {
+        if !self.state.originals.contains_key(&v.id) {
+            // Any inbound item wakes a waiting goal.
+            self.inbound_arrived(&v.conversation);
+        }
         self.dirty.insert(("original", v.id.0.clone()));
         if let Some(key) = &v.dedup {
             self.state
