@@ -1370,9 +1370,10 @@ Codex also supports an
 explicit project-successor reservation for a missing rollout. A quota cut or an
 unconfirmed outcome does not authorize a new session.
 
-For an idle owned Claude work topic, the local owner may explicitly replace
-its native session without rotating the logical conversation generation or
-withdrawing pending session requests. First retain a held handoff to the
+For an idle owned Claude work topic, or the entry conversation while Claude
+serves it, the local owner may explicitly replace its native session without
+rotating the logical conversation generation or withdrawing pending session
+requests. The latest native turn may have completed or failed. First retain a held handoff to the
 topic under the exact accepted human authorization. Use
 `--control CONFIG topics renew-claude '{"topic":THREAD,"predecessor":"UUID","original":"UUID","handoff":"UUID"}'`
 with that handoff and the current Claude session. The command retains the
