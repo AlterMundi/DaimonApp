@@ -337,6 +337,19 @@ fn servers_of_the_agents_own_are_found_where_it_looks_for_them() {
         Ok(Vec::new()),
         "empty places start nothing"
     );
+    // As agy writes it with no servers: empty, or only blank.
+    for blank in ["", "\n  \n"] {
+        put("home/.gemini/config/mcp_config.json", blank);
+        assert_eq!(
+            own_servers(&plain, &workspace, &none),
+            Ok(Vec::new()),
+            "an empty mcp_config.json starts nothing: {blank:?}"
+        );
+    }
+    put(
+        "home/.gemini/config/mcp_config.json",
+        r#"{"mcpServers":{"off":{"disabled":true}}}"#,
+    );
 
     for (path, text) in [
         (
