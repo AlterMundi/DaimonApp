@@ -138,6 +138,12 @@ fn ambient(read: &Value) -> serde_json::Map<String, Value> {
     off
 }
 
+/// The text of a user item, as it was given (its pictures left out).
+fn user_text(item: &Value) -> String {
+    let content = item["content"].as_array().into_iter().flatten();
+    content.filter_map(|c| c["text"].as_str()).collect()
+}
+
 impl Codex {
     /// A message as Codex takes it, with its pictures.
     fn input(&self, text: &str) -> Value {
@@ -648,9 +654,12 @@ impl Backend for Codex {
                 match item["type"].as_str().unwrap_or_default() {
                     // The first of a turn is its prompt; a steer's says nothing
                     // that the answer to it did not.
+                    // A steer's is the moment the model reads it.
                     "userMessage" => {
                         let ours = self.turn.is_some() && p["turnId"] == json!(self.turn);
-                        out.extend(ours.then_some(Native::Echoed));
+                        if ours {
+                            out.extend([Native::Echoed, Native::SteerRead(user_text(item))]);
+                        }
                     }
                     "agentMessage" => {
                         self.draft.clear();
@@ -840,4 +849,26 @@ impl Backend for Codex {
 
 fn main() {
     std::process::exit(daimon_adapter_kit::main_with(Codex::default()));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A steer's user item is matched by the text that was sent, whatever
+    /// pictures went with it.
+    #[test]
+    fn a_user_item_reads_as_the_text_sent() {
+        let mut c = Codex::default();
+        c.pictures.insert(
+            "In red".into(),
+            vec![Picture {
+                path: PathBuf::from("/tmp/a.png"),
+                media_type: "image/png".into(),
+            }],
+        );
+        let item = json!({ "type": "userMessage", "id": "u1", "content": c.input("In red") });
+        assert_eq!(user_text(&item), "In red");
+        assert_eq!(user_text(&json!({ "type": "userMessage" })), "");
+    }
 }

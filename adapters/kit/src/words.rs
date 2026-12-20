@@ -37,6 +37,10 @@ pub struct Words {
     silent: bool,
     /// Messages completed in this turn.
     said: u32,
+    /// The texts of a person's steers the harness took that the model has
+    /// not read yet, where the harness tells when it reads one
+    /// ([`crate::Native::SteerRead`]).
+    unread: Vec<String>,
 }
 
 impl Words {
@@ -45,8 +49,15 @@ impl Words {
         *self = Self {
             owed: true,
             said: self.said,
+            unread: std::mem::take(&mut self.unread),
             ..Self::default()
         };
+    }
+
+    /// The harness took a steer with a person's message, by its text.
+    pub fn steered(&mut self, text: String) {
+        self.owe();
+        self.unread.push(text);
     }
 
     /// The model completed a message: its number in the turn.
@@ -151,6 +162,21 @@ impl<B: Backend> Driver<B> {
             .is_some_and(|(_, at, _)| at.elapsed() >= wait)
         {
             self.silent();
+        }
+    }
+
+    /// The model read a steer at its next step. A message it completed
+    /// between the harness taking a person's steer and reading it was
+    /// written without it: that person is owed words again.
+    pub(crate) fn steer_read(&mut self, text: &str) {
+        let Some(w) = self.turn.as_mut().map(|a| &mut a.words) else {
+            return;
+        };
+        if let Some(i) = w.unread.iter().position(|t| t == text) {
+            w.unread.remove(i);
+            if !w.owed {
+                w.owe();
+            }
         }
     }
 

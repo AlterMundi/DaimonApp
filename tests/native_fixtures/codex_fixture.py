@@ -494,10 +494,13 @@ class AppServer:
                 s = ''.join(i.get('text', '') for i in p.get('input', []))
                 steered.append(s)
                 self.native.received('steer', s)
-                turn['items'].append({'type': 'userMessage', 'id': str(uuid.uuid4()), 'content': [{'type': 'text', 'text': s}]})
-                self.save()
                 if not d.get('steer_silent'):
                     self.ok(msg, {'turnId': tid})
+                # Taken now, read at the model's next step: `said_before_read`
+                # completes a message written before that step.
+                if parse(s).get('said_before_read'):
+                    self.item(turn, {'type': 'agentMessage', 'id': str(uuid.uuid4()), 'text': 'Still on it', 'phase': 'commentary'})
+                self.item(turn, {'type': 'userMessage', 'id': str(uuid.uuid4()), 'content': [{'type': 'text', 'text': s}]})
                 self.first_work(turn, parse(s), s)
                 continue
             self.deferred.append(msg)

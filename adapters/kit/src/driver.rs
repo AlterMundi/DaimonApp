@@ -166,6 +166,9 @@ pub enum Native {
     },
     /// A tool started that the harness let nobody refuse.
     Unrefused,
+    /// The model read a steer of its turn, by its text: harnesses that take
+    /// a steer at the model's next step say when (Codex's user item).
+    SteerRead(String),
     /// Work happened (a tool ran) with this spend. Every backend reports it:
     /// a turn without it is told to the core as one that ran no tool.
     Work(Spend),
@@ -1773,6 +1776,7 @@ impl<B: Backend> Driver<B> {
                 self.answer_tools();
             }
             Native::Unrefused => self.unrefused(),
+            Native::SteerRead(text) => self.steer_read(&text),
             Native::Work(spend) => {
                 if self.in_turn() {
                     self.accept();
@@ -1953,7 +1957,7 @@ impl<B: Backend> Driver<B> {
         };
         let steer = a.steers.remove(i);
         if answer != SteerAnswer::Declined && render::from_person(&steer) {
-            a.words.owe();
+            a.words.steered(render::steer(&steer));
         }
         if answer == SteerAnswer::Queued {
             a.ended = false; // it runs next: another end follows
