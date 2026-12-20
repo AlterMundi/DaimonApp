@@ -14,9 +14,10 @@ use daimon_core::contract::{
     ControllerReply, Request, TurnInput, continuation_prompt,
 };
 use daimon_core::events::EventKind;
+use daimon_core::ids::Timestamp;
 use daimon_core::ids::{RequestId, SessionId, TurnId};
 use daimon_core::model::{
-    DeliveryKind, HoldScope, RefusalReason, ResultPart, Surface, TurnResult,
+    DeliveryKind, HoldScope, InterruptCause, RefusalReason, ResultPart, Surface, TurnResult,
 };
 use daimon_core::{CoreConfig, Store};
 
@@ -389,12 +390,20 @@ fn a_harness_without_a_native_goal_is_not_resumed() {
 /// Prepared and committed: the resume turn runs.
 fn commit(s: &mut Sim, sid: &SessionId, turn: &TurnId) {
     s.event(sid, AdapterEvent::Prepared { turn: turn.clone() });
-    let committed = s.take_request(sid, |r| matches!(r, Request::Commit { turn: t } if t == turn));
+    let committed = s.take_request(
+        sid,
+        |r| matches!(r, Request::Commit { turn: t } if t == turn),
+    );
     assert!(committed.is_some(), "committed");
 }
 
 fn state_of(s: &Sim, turn: &TurnId) -> String {
-    s.obs().turns.into_iter().find(|t| &t.id == turn).unwrap().state
+    s.obs()
+        .turns
+        .into_iter()
+        .find(|t| &t.id == turn)
+        .unwrap()
+        .state
 }
 
 /// The goal paused between Prepare and Commit: the old prompt is withdrawn,
@@ -441,4 +450,94 @@ fn a_goal_changed_before_commit_withdraws_the_resume() {
         "no commit"
     );
     assert_eq!(state_of(&s, &turn), "withdrawn");
+}
+
+/// A committed resume whose outcome is uncertain waits for a human, as the
+/// core says: not after its worker is replaced, nor after a restart.
+#[test]
+fn an_uncertain_resume_waits_for_a_human() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("core.db");
+    let (s, sid) = with_goal(&path);
+    let mut s = restart(s, &path, &sid);
+    let (turn, _) = resumed(&mut s, &sid).unwrap();
+    commit(&mut s, &sid, &turn);
+    s.outcome(&sid, &turn, TurnResult::Uncertain);
+    let told = s
+        .obs()
+        .deliveries
+        .iter()
+        .any(|d| d.text.contains("after your next message"));
+    assert!(told, "the core says it waits");
+    s.exit(&sid);
+    s.boot(&sid);
+    s.advance(5_000);
+    assert!(resumed(&mut s, &sid).is_none(), "not after a new worker");
+    let mut s = restart(s, &path, &sid);
+    s.advance(5_000);
+    assert!(resumed(&mut s, &sid).is_none(), "not after a restart");
+    // A human writes: the conversation goes on.
+    s.say("c1", "go on");
+    assert!(s.take_prepare(&sid).is_some());
+}
+
+/// A resume cut by the quota after work started is kept for
+/// reconciliation: the core does not repeat it, even after a restart.
+#[test]
+fn a_resume_under_reconciliation_is_not_repeated() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("core.db");
+    let (s, sid) = with_goal(&path);
+    let mut s = restart(s, &path, &sid);
+    let (turn, _) = resumed(&mut s, &sid).unwrap();
+    commit(&mut s, &sid, &turn);
+    s.outcome(
+        &sid,
+        &turn,
+        TurnResult::Interrupted {
+            cause: InterruptCause::QuotaAfterWork { observed_spend: 5 },
+            parts: Vec::new(),
+        },
+    );
+    s.advance(5_000);
+    assert!(resumed(&mut s, &sid).is_none());
+    let mut s = restart(s, &path, &sid);
+    s.advance(5_000);
+    assert!(resumed(&mut s, &sid).is_none(), "not after a restart");
+}
+
+/// A resume refused for a quota with a reset is tried again at the reset,
+/// not before: neither a restart nor a new worker brings it forward, and
+/// no early try counts for the loop brake.
+#[test]
+fn a_quota_reset_survives_a_restart_and_a_new_worker() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("core.db");
+    let (s, sid) = with_goal(&path);
+    let mut s = restart(s, &path, &sid);
+    let (turn, _) = resumed(&mut s, &sid).unwrap();
+    let reset = s.now + 3_600_000;
+    s.outcome(
+        &sid,
+        &turn,
+        TurnResult::RefusedBeforeWork {
+            reason: RefusalReason::Quota,
+            reset: Some(Timestamp(reset)),
+        },
+    );
+    let before = resumes(&s);
+    let mut s = restart(s, &path, &sid);
+    s.advance(60_000);
+    assert!(
+        resumed(&mut s, &sid).is_none(),
+        "not before the reset after a restart"
+    );
+    s.exit(&sid);
+    s.boot(&sid);
+    s.advance(60_000);
+    assert!(resumed(&mut s, &sid).is_none(), "nor after a new worker");
+    assert_eq!(resumes(&s), before, "no early try");
+    let wait = reset.saturating_sub(s.now) + 1;
+    s.advance(wait);
+    assert!(resumed(&mut s, &sid).is_some(), "tried again at the reset");
 }

@@ -19,8 +19,9 @@ use crate::ids::{
 use crate::model::{
     Author, BindingState, ConsultScope, Consultation, ConsultationState, Conversation, Delivery,
     DeliveryKind, DeliveryState, Embodiment, Goal, GoalStatus, Hold, HoldScope, InputKind,
-    InterruptReason, Obligation, ObligationState, Original, Phase, Receipts, ResolveAction,
-    Session, SessionState, Spend, StopRecord, Surface, Turn, TurnKind, TurnState,
+    InterruptCause, InterruptReason, Obligation, ObligationState, Original, Phase, Receipts,
+    ResolveAction, Session, SessionState, Spend, StopRecord, Surface, Turn, TurnKind, TurnResult,
+    TurnState,
 };
 
 /// How a resume turn ended (`Core::resume_ended`).
@@ -603,16 +604,70 @@ impl Core {
         if !active {
             return;
         }
+        // Derived from the stored turns, so that a restart or a new worker
+        // neither forgets a reset nor resumes a step that waits for a human.
         // A resume turn the gone worker ran is not waited for: it ended there.
-        let refused = self.resume.get(conversation).map_or(0, |r| r.refused);
-        self.resume.insert(
-            conversation.clone(),
-            Resume {
-                due: self.now,
-                refused,
-                turn: None,
-            },
-        );
+        match self.resume_record(conversation) {
+            Some((due, refused)) => {
+                self.resume.insert(
+                    conversation.clone(),
+                    Resume {
+                        due,
+                        refused,
+                        turn: None,
+                    },
+                );
+            }
+            None => {
+                self.resume.remove(conversation);
+            }
+        }
+    }
+
+    /// What the stored turns of a conversation say of resuming its goal.
+    /// `None` when the goal's last step is uncertain or kept for
+    /// reconciliation: the core said it does not repeat it, and the goal
+    /// goes on after the human's next message. Otherwise when the resume is
+    /// due and how many continuations were refused before work in a row: a
+    /// refusal's reset, or its backoff, holds across restarts.
+    fn resume_record(&self, conversation: &ConversationId) -> Option<(Timestamp, u32)> {
+        let mut turns: Vec<&Turn> = self
+            .state
+            .turns
+            .values()
+            .filter(|t| &t.conversation == conversation && t.state != TurnState::Withdrawn)
+            .collect();
+        turns.sort_by(|a, b| (b.started_at, &b.id).cmp(&(a.started_at, &a.id)));
+        let mut refused = 0u32;
+        let mut latest: Option<(Option<Timestamp>, Timestamp)> = None;
+        for t in turns {
+            let continuation = matches!(t.kind, TurnKind::Continuation { .. });
+            match &t.state {
+                TurnState::Finished {
+                    result: TurnResult::RefusedBeforeWork { reset, .. },
+                    at,
+                } if continuation => {
+                    latest.get_or_insert((*reset, *at));
+                    refused += 1;
+                }
+                TurnState::Finished {
+                    result:
+                        TurnResult::Uncertain
+                        | TurnResult::Interrupted {
+                            cause: InterruptCause::QuotaAfterWork { .. },
+                            ..
+                        },
+                    ..
+                } if continuation => return None,
+                _ => break,
+            }
+        }
+        let due = match latest {
+            Some((Some(reset), _)) => reset,
+            Some((None, at)) => at.plus(self.backoff(refused)),
+            None => self.now,
+        };
+        Some((due, refused))
     }
 
     /// The core resumes an active goal by itself, once per idle period: after
@@ -627,6 +682,12 @@ impl Core {
             return;
         };
         if resume.turn.is_some() || resume.due > self.now {
+            return;
+        }
+        // A step that ended uncertain or under reconciliation since it was
+        // armed (a recovered turn, say) waits for a human.
+        if self.resume_record(conversation).is_none() {
+            self.resume.remove(conversation);
             return;
         }
         // Only a harness that declares a native goal runs a goal's loop (its
