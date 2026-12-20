@@ -7,9 +7,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::Serialize;
 
 use crate::engine::Core;
+use crate::events::EventKind;
 use crate::ids::{ConversationId, OriginalId, SessionId, TurnId};
 use crate::model::{
-    Attempt, Author, Consultation, Delivery, DeliveryKind, EarlyStop, Goal, Hold, InputKind,
+    Attempt, Author, Consultation, Delivery, DeliveryKind, DeliveryState, EarlyStop, Goal, Hold, InputKind,
     KeptText, LoopPause, Obligation, Phase, Receipts, SessionState, Surface, TurnKind, TurnResult,
     TurnState,
 };
@@ -357,9 +358,65 @@ impl Core {
         self.state
             .originals
             .values()
-            .filter(|o| o.surface == surface && !o.phase.is_terminal())
+            .filter(|o| o.surface == surface)
+            .filter(|o| !o.phase.is_terminal() || self.awaits_publication(o))
             .filter_map(surface_receipt)
             .collect()
+    }
+
+    /// An answered original whose answer is not published yet: its stage
+    /// still changes, with the publication (review of #1777, item 1).
+    fn awaits_publication(&self, o: &crate::model::Original) -> bool {
+        matches!(o.phase, Phase::Answered)
+            && o.receipts.publication.is_none()
+            && self.state.deliveries.values().any(|d| {
+                matches!(d.kind, DeliveryKind::Answer | DeliveryKind::File)
+                    && d.covers.contains(&o.id)
+                    && !matches!(d.state, DeliveryState::Published { .. })
+            })
+    }
+
+    /// What changed on a person's messages from `surface` since the outbox
+    /// position `after` (a1): the stage of every original an event after it
+    /// names, and of those in `follow`; rebuilt from what is in progress
+    /// when the outbox was compacted past `after`. Returns the position read
+    /// up to.
+    pub fn surface_receipt_changes(
+        &self,
+        after: u64,
+        follow: Vec<OriginalId>,
+        surface: Surface,
+    ) -> (u64, Vec<SurfaceReceipt>) {
+        let (first, last) = self.store().outbox_bounds().unwrap_or((0, 0));
+        let mut ids = follow;
+        let next = if first > after + 1 {
+            ids.extend(
+                self.surface_receipts_in_progress(surface)
+                    .into_iter()
+                    .map(|r| r.original),
+            );
+            last
+        } else {
+            let events = self.store().events_after(after, 1_000).unwrap_or_default();
+            let next = events.last().map_or(after, |(seq, _)| *seq);
+            ids.extend(events.into_iter().flat_map(|(_, e)| match e.kind {
+                EventKind::OriginalReceived { original, .. }
+                | EventKind::PhaseChanged { original, .. } => vec![original],
+                // A publication settles the originals it covers without a
+                // phase change: the delivery event names them.
+                EventKind::Delivery { delivery, .. } => self
+                    .state
+                    .deliveries
+                    .get(&delivery)
+                    .map(|d| d.covers.clone())
+                    .unwrap_or_default(),
+                _ => Vec::new(),
+            }));
+            next
+        };
+        ids.sort();
+        ids.dedup();
+        (next, self.surface_receipts(&ids, surface))
     }
 
     /// The conversations where a turn serving a person's message from

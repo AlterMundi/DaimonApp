@@ -258,35 +258,13 @@ fn project(
     budget: &mut SurfaceBudget,
     blocked_until: &mut Option<Instant>,
 ) -> bool {
-    // New messages, and changes the outbox names, since the last pass.
+    // New messages, and changes the outbox names (a publication among
+    // them), since the last pass.
     let after = shown.cursor;
     let follow: Vec<OriginalId> = shown.follow.iter().cloned().collect();
-    let Some((next, receipts, working)) = call(handle, move |core, _| {
-        let (first, last) = core.store().outbox_bounds().unwrap_or((0, 0));
-        let mut ids = follow;
-        let next = if first > after + 1 {
-            // Compacted past the cursor: rebuild from what is in progress.
-            ids.extend(
-                core.surface_receipts_in_progress(Surface::Telegram)
-                    .into_iter()
-                    .map(|r| r.original),
-            );
-            last
-        } else {
-            let events = core.store().events_after(after, 1_000).unwrap_or_default();
-            let next = events.last().map_or(after, |(seq, _)| *seq);
-            ids.extend(events.into_iter().filter_map(|(_, e)| match e.kind {
-                daimon_core::events::EventKind::OriginalReceived { original, .. }
-                | daimon_core::events::EventKind::PhaseChanged { original, .. } => Some(original),
-                _ => None,
-            }));
-            next
-        };
-        ids.sort();
-        ids.dedup();
+    let Some(((next, receipts), working)) = call(handle, move |core, _| {
         (
-            next,
-            core.surface_receipts(&ids, Surface::Telegram),
+            core.surface_receipt_changes(after, follow, Surface::Telegram),
             core.working(Surface::Telegram),
         )
     }) else {
@@ -295,6 +273,13 @@ fn project(
     shown.cursor = next;
     let home = &config.conversation.id;
     let mut held = false;
+    // A followed message with no stage any more (settled by a resolve) is
+    // done with.
+    shown
+        .follow
+        .retain(|id| receipts.iter().any(|r| &r.original == id));
+    let followed = &shown.follow;
+    shown.stage.retain(|id, _| followed.contains(id));
     for r in receipts.into_iter().filter(|r| r.conversation.0 == *home) {
         shown.follow.insert(r.original.clone());
         if shown.stage.get(&r.original) == Some(&r.stage) {

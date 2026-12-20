@@ -13,6 +13,8 @@ R4. a 429 on the answer holds every write; the answer goes before any
     reaction or "typing" once it lifts.
 R5. the relay lets a reaction only on a message of the person in its topic,
     and only with a stage emoji.
+R6. a restart between the answer and its publication: once the answer is
+    published the message shows answered (it is not left on incorporated).
 
 usage: j_reactions.py <daimon-test-entry> <daimon-reference-adapter>
 (daimon-entry and daimon-engine-flag are taken from beside them)
@@ -116,9 +118,24 @@ def relay_filter():
         assert got == [403] * len(refused), got
 
 
+def restarted_before_publication():
+    with Rig() as x:
+        # The answer is refused once for the rate limit: generated, not yet
+        # published, when the entry restarts.
+        x.bot.retry_after = 3
+        x.bot.limit_when = lambda method, body: method == 'sendMessage'
+        asked = x.say('Think [fixture:slow_prepare=800,slow=1500]')
+        wait('working', lambda: '✍' in shown(x, asked))
+        wait('the answer refused', lambda: any(w['x_limited'] for w in x.bot.writes))
+        x.restart()
+        wait('the answer', lambda: x.texts('Think'), timeout=30)
+        wait('answered', lambda: shown(x, asked)[-1:] == ['👌'], timeout=15)
+
+
 if __name__ == '__main__':
     run([('R1 received, incorporated, answered; typing while it works', stages),
          ('R2 a quota refusal shows held', held),
          ('R3 a stop takes the reaction away', stopped),
          ('R4 a 429 holds every write; the answer goes first', rate_limited),
-         ('R5 the relay reacts only on the person\'s messages here', relay_filter)])
+         ('R5 the relay reacts only on the person\'s messages here', relay_filter),
+         ('R6 a restart before the publication still shows answered', restarted_before_publication)])
