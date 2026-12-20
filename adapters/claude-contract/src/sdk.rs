@@ -537,6 +537,9 @@ impl Sdk {
                 let can = can.is_some_and(|c| c.iter().any(|x| x == "interrupt_cancel_queued_v1"));
                 self.cancels = can;
             }
+            // Claude compacted its context (auto or /compact): the core
+            // gives the next prompt what the summary lost (#1802).
+            "system" if v["subtype"] == "compact_boundary" => out.push(Native::Compacted),
             "system"
                 if v["subtype"] == "task_notification"
                     || v["subtype"] == "background_tasks_changed" =>

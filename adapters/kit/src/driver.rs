@@ -196,6 +196,9 @@ pub enum Native {
     StopHook(String),
     /// The native process went away.
     Gone,
+    /// The harness compacted its context by itself (1.13, #1802): earlier
+    /// messages are now its own summary.
+    Compacted,
     /// The harness changed its own goal (a model tool): the session's
     /// controller call for it.
     Controller(ControllerOp),
@@ -716,6 +719,11 @@ pub(crate) struct Driver<B: Backend> {
     workspace: Option<Root>,
     output_root: Option<Root>,
     goal: GoalView,
+    /// The goal revision whose objective a continuation of this worker gave
+    /// in full; later ones of the same revision name it only (#1802).
+    goal_told: Option<u64>,
+    /// The harness compacted since: the next continuation gives it in full.
+    compacted: bool,
     rev_seen: u64,
     active_seen: bool,
     /// A goal revision the harness has not confirmed yet, and when to ask
@@ -873,6 +881,8 @@ fn run<B: Backend>(b: B, args: Args) -> i32 {
             status: None,
             waiting: None,
         },
+        goal_told: None,
+        compacted: false,
         rev_seen: 0,
         active_seen: false,
         sync_pending: None,
@@ -1200,7 +1210,11 @@ impl<B: Backend> Driver<B> {
                 *config,
                 &recovering,
             ),
-            Request::Prepare { turn, inputs } => self.prepare(turn, inputs),
+            Request::Prepare {
+                turn,
+                inputs,
+                continuity,
+            } => self.prepare(turn, inputs, continuity.as_deref()),
             Request::Commit { turn } => self.commit(&turn),
             Request::Steer { turn, input } => self.steer(&turn, input),
             Request::Interrupt { turn } => {
@@ -1442,7 +1456,7 @@ impl<B: Backend> Driver<B> {
         out
     }
 
-    fn prepare(&mut self, turn: TurnId, mut inputs: Vec<TurnInput>) {
+    fn prepare(&mut self, turn: TurnId, mut inputs: Vec<TurnInput>, continuity: Option<&str>) {
         if self.jpath.is_none() {
             // The session never opened: nothing is accepted here.
             return refuse(turn, RefusalReason::Unavailable, None);
@@ -1457,7 +1471,7 @@ impl<B: Backend> Driver<B> {
             std::process::exit(3);
         }
         self.kit.from_person = inputs.iter().any(render::from_person);
-        let prompt = match self.ready(&mut inputs) {
+        let prompt = match self.ready(&mut inputs, continuity) {
             Ok(prompt) => prompt,
             Err(e) => {
                 eprintln!("native unavailable: {e}");
@@ -1526,7 +1540,11 @@ impl<B: Backend> Driver<B> {
     /// Everything a prompt needs is there: its text. It begins with who the
     /// harness is and what came before this session until the harness showed
     /// that it took a turn, and so has read that: twice is harmless.
-    fn ready(&mut self, inputs: &mut [TurnInput]) -> Result<String, String> {
+    fn ready(
+        &mut self,
+        inputs: &mut [TurnInput],
+        continuity: Option<&str>,
+    ) -> Result<String, String> {
         let pictures = self.name_files(inputs)?;
         self.kit.choose_model()?;
         // What waits left in the stream is the old process's, and so before
@@ -1539,7 +1557,7 @@ impl<B: Backend> Driver<B> {
         let owed = !self.journal.taken();
         let seed = self.seed.as_deref().filter(|_| owed);
         let identity = (owed && self.b.identity_in_prompt()).then(|| self.standing());
-        let prompt = render::prompt(inputs, seed, identity.as_deref());
+        let prompt = render::prompt(inputs, seed, identity.as_deref(), continuity);
         self.b.show(&prompt, pictures, false)?;
         Ok(prompt)
     }
@@ -1965,6 +1983,11 @@ impl<B: Backend> Driver<B> {
                 let retry = Some(Instant::now() + Duration::from_millis(500));
                 self.sync_pending = Some((self.goal.revision, retry));
             }
+            Native::Compacted => {
+                self.compacted = true;
+                let turn = self.turn.as_ref().map(|a| a.id.clone());
+                Kit::emit(&AdapterEvent::Compacted { turn });
+            }
             Native::Controller(op) => {
                 let call = RequestId::new(self.kit.next_id("native"));
                 let turn = self
@@ -2339,7 +2362,7 @@ impl<B: Backend> Driver<B> {
             return;
         };
         match decision {
-            ContinuationDecision::Continue { turn } if self.turn.is_some() => {
+            ContinuationDecision::Continue { turn, .. } if self.turn.is_some() => {
                 // Another turn holds the session: this continuation cannot run.
                 self.b.answer_stop(&mut self.kit, &token, None);
                 Kit::emit(&AdapterEvent::Outcome {
@@ -2352,7 +2375,7 @@ impl<B: Backend> Driver<B> {
                     stopped_early: None,
                 });
             }
-            ContinuationDecision::Continue { turn } => {
+            ContinuationDecision::Continue { turn, continuity } => {
                 self.journal.push(JTurn {
                     turn: turn.clone(),
                     attempts: Vec::new(),
@@ -2363,7 +2386,15 @@ impl<B: Backend> Driver<B> {
                 });
                 self.journal.busy = Some(turn.clone());
                 let mut a = Active::new(turn.clone(), true);
-                a.prompt = render::continuation(&self.goal.objective);
+                // The objective in full on the first continuation of this
+                // worker, on a new revision and after a compaction; else its
+                // revision only (#1802).
+                let full = continuity.is_some()
+                    || self.compacted
+                    || self.goal_told != Some(self.goal.revision);
+                a.prompt = render::continuation(&self.goal, full, continuity.as_deref());
+                self.goal_told = Some(self.goal.revision);
+                self.compacted = false;
                 a.granted = Some(revision);
                 self.turn = Some(a);
                 self.kit.from_person = false;

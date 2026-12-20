@@ -460,7 +460,7 @@ fn the_goal_goes_on_after_the_message() {
         },
     );
     let Some(Request::Continuation {
-        decision: ContinuationDecision::Continue { turn: step },
+        decision: ContinuationDecision::Continue { turn: step, .. },
         ..
     }) = s.take_request(&sid, |r| matches!(r, Request::Continuation { .. }))
     else {

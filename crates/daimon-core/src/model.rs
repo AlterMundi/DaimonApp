@@ -1364,6 +1364,10 @@ pub struct Session {
     pub external_writes: bool,
     /// A relocation the adapter has not confirmed yet.
     pub relocating_to: Option<String>,
+    /// When the harness last compacted the native context, until a prompt
+    /// carried the continuity block that repairs it (1.13, #1802).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compacted: Option<Timestamp>,
 }
 
 /// A conversation stop requested by the human (C8).

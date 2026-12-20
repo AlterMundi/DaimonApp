@@ -61,7 +61,7 @@ fn ask(s: &mut Sim, sid: &SessionId) -> Result<TurnId, ContinuationRefusal> {
     );
     match s.take_request(sid, |r| matches!(r, Request::Continuation { .. })) {
         Some(Request::Continuation { decision, .. }) => match decision {
-            ContinuationDecision::Continue { turn } => Ok(turn),
+            ContinuationDecision::Continue { turn, .. } => Ok(turn),
             ContinuationDecision::Refuse { reason } => Err(reason),
         },
         other => panic!("no decision: {other:?}"),

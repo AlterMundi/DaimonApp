@@ -387,7 +387,7 @@ impl Sim {
             .iter()
             .position(|(s, r)| s == sid && matches!(r, Request::Prepare { .. }))?;
         match self.sent.remove(pos).1 {
-            Request::Prepare { turn, inputs } => Some((turn, inputs)),
+            Request::Prepare { turn, inputs, .. } => Some((turn, inputs)),
             _ => None,
         }
     }

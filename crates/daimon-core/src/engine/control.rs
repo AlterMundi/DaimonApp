@@ -226,6 +226,7 @@ impl Core {
             identity: None,
             external_writes: false,
             relocating_to: None,
+            compacted: None,
         });
         conv.harness = Some(harness.clone());
         conv.session = Some(sid.clone());
@@ -674,7 +675,13 @@ impl Core {
                     turn: turn.clone(),
                     conversation: session.conversation,
                 });
-                ContinuationDecision::Continue { turn }
+                // A grant reaches the harness at once: so does the block.
+                let continuity = self.continuity_due(sid).map(|(at, block)| {
+                    self.links.entry(sid.clone()).or_default().reseed = Some((turn.clone(), at));
+                    self.continuity_given(sid, at);
+                    block
+                });
+                ContinuationDecision::Continue { turn, continuity }
             }
             Err(reason) => {
                 if reason == ContinuationRefusal::Braked
@@ -893,11 +900,18 @@ impl Core {
             conversation: conversation.clone(),
             decision: "resume".into(),
         });
+        // After a native compaction the resumed turn, too, begins with what
+        // the harness lost, as a prepared turn of originals does (1.13, #1802).
+        let continuity = self.continuity_due(sid).map(|(at, block)| {
+            self.links.entry(sid.clone()).or_default().reseed = Some((turn.clone(), at));
+            block
+        });
         self.send(
             sid,
             Request::Prepare {
                 turn,
                 inputs: vec![input],
+                continuity,
             },
         );
     }

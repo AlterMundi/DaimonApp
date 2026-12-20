@@ -119,7 +119,7 @@ fn continued(s: &mut Sim, sid: &SessionId) -> TurnId {
     );
     match s.take_request(sid, |r| matches!(r, Request::Continuation { .. })) {
         Some(Request::Continuation {
-            decision: ContinuationDecision::Continue { turn },
+            decision: ContinuationDecision::Continue { turn, .. },
             ..
         }) => turn,
         other => panic!("not continued: {other:?}"),

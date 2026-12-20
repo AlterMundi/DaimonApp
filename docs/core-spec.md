@@ -908,7 +908,7 @@ or the adapter's configuration, never from the harness's ambient environment
 | Operation | Required | Meaning |
 |---|---|---|
 | `open(conversation, workspace, identity, seed?)` | yes | Create or resume the native session in that workspace; `config.outputs` (1.9) is a directory of this session alone for copies of the files its turns made; standing-identity readback (or attestation where no readback exists) is a precondition, once per session revision and not per turn; from 1.9 the configuration may carry the owner's `standing_identity` text, given to the harness while the adapter attests the name (#1605); a module (Matrix) is never a per-turn precondition, and only a body with no verified binding yet waits for its first check (F11); return `native_session` |
-| `submit(turn, originals[])` | yes | Each original names its author and, from 1.8, its `place`: equal names mean the same destination and readers; from 1.10, the `surface` where a person wrote it. Two-phase: adapter sends `prepare`, Gateway records exposure, replies `commit`; only then the prompt goes to the model |
+| `submit(turn, originals[])` | yes | Each original names its author and, from 1.8, its `place`: equal names mean the same destination and readers; from 1.10, the `surface` where a person wrote it; from 1.13, an optional `continuity` block given before the inputs after the harness compacted its context (*Continuity after compaction* below, #1802). Two-phase: adapter sends `prepare`, Gateway records exposure, replies `commit`; only then the prompt goes to the model |
 | `steer(attempt, original)` | if `steer` | Deliver into the running turn under a stable attempt id; answer `declined` (proven not sent; it stays queued), `incorporated`, or nothing (exposed, unconfirmed: never re-queued automatically, reconciled like `uncertain`) |
 | `interrupt(turn)` | yes, natively or by a proven equivalent | Stop that turn at the next safe boundary; never affects other sessions. An adapter without native interrupt proves another effective way to stop **that** turn (for example ending its worker and writing `interrupted`) in its conformance profile before it serves any conversation that promises C8 |
 | `goal_sync(goal)` | if `native_goal` | Mirror the core goal (with its revision) into the native goal; enforce a pause the harness lacks by suppressing native continuation; a continuation carrying an older revision is dropped |
@@ -919,7 +919,8 @@ or the adapter's configuration, never from the harness's ambient environment
 `work(spend)`, `controller_call(op, args)`, `outcome(result)`,
 `late_text(id, turn?, text)` (1.6), `message(turn, number, text)` and
 `silent(turn)` (1.7, optional), `steer_read(attempt)` and the `unread` flag
-of a steer's answer (1.12, optional, *Words before work* above). A
+of a steer's answer (1.12, optional, *Words before work* above),
+`compacted(turn?)` (1.13, optional). A
 completed `outcome` may carry `files` (1.9, *Files* above). `outcome` is the only terminal
 event; a missing outcome after exposure is `uncertain`. Quota is an `outcome` of
 kind `refused_before_work` or a `probe` field; the adapter never chooses another
@@ -939,6 +940,31 @@ any other gets the whole text. A file is removed only while more than
 (24 hours, twice the longest turn) and named neither by the running turn nor
 by the prompt being made; a reused file is made young again. A person's
 message always goes whole.
+### Continuity after compaction (contract 1.13, #1802)
+
+A harness compacts its own context: Claude replaces earlier messages with a
+summary (`compact_boundary`), and Codex keeps a summary plus its most recent
+user messages up to 20,000 tokens, dropping every assistant message and tool
+call. The summary is the harness's, and it loses the live conversation with
+the human. The core holds the whole record, so it repairs what the summary
+lost:
+
+- An adapter that sees a native compaction sends `compacted(turn?)`. The core
+  marks the session (`Session.compacted`, durable).
+- The next prompt of the session, a submitted turn (`prepare.continuity`) or
+  a granted continuation (`continue.continuity`), begins with a continuity
+  block the core builds from its record: the last exchanges with the human
+  (their words and the answers delivered to them, verbatim and trimmed),
+  their requests with no delivered answer, and the decisions they stated
+  (an answer to a question we asked them, or a sentence that decides). It is
+  bounded (`continuity::MAX_BYTES`, 12 KiB as the old engine's historySeed),
+  and the originals of the turn itself are not repeated in it.
+- The mark is cleared once the block reached the harness: a continuation at
+  its grant, a turn once it is prepared. A turn refused before that gives
+  the block to the next one.
+- A goal continuation carries the objective in full on the first one of a
+  worker, when the revision changes and after a compaction; otherwise a short
+  reference to the revision and `goal_get`.
 
 ### A.4 Minimal reference harness and conformance suite
 

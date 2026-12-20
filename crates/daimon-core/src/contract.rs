@@ -28,7 +28,7 @@ pub struct ContractVersion {
 /// The contract version this core implements.
 pub const CONTRACT_VERSION: ContractVersion = ContractVersion {
     major: 1,
-    minor: 12,
+    minor: 13,
 };
 
 impl ContractVersion {
@@ -230,6 +230,11 @@ pub enum ContinuationDecision {
     Continue {
         /// The continuation turn.
         turn: TurnId,
+        /// What the harness lost when it compacted its context, from the
+        /// core's record: given first in the continuation's prompt (1.13,
+        /// #1802). Absent: nothing to give.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        continuity: Option<String>,
     },
     /// Do not continue.
     Refuse {
@@ -475,6 +480,12 @@ pub enum Request {
         turn: TurnId,
         /// Originals.
         inputs: Vec<TurnInput>,
+        /// What the harness lost when it compacted its context, from the
+        /// core's record: the last exchanges with the human, their open
+        /// requests and the decisions they stated. Given before the inputs
+        /// (1.13, #1802). Absent: nothing to give.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        continuity: Option<String>,
     },
     /// Second phase of submit: exposure is recorded; send to the model.
     Commit {
@@ -721,6 +732,15 @@ pub enum AdapterEvent {
     Background {
         /// The pending tasks, as the harness describes them.
         tasks: Vec<String>,
+    },
+    /// The harness compacted the native session's context by itself: earlier
+    /// messages are now its own summary (1.13, #1802). The core gives the
+    /// next prompt of the session a continuity block from its record.
+    /// Optional: an adapter that cannot tell never sends it.
+    Compacted {
+        /// The turn that ran when it happened, if any.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        turn: Option<TurnId>,
     },
     /// Input someone wrote directly into the native session. With an id it may
     /// be sent again after a reopen, for a core that may have missed it (1.9).

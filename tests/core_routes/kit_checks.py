@@ -258,6 +258,12 @@ K94 A long text of another conversation (a session_request, a consultation)
     private file that holds it whole; a short one, and a person's however
     long, stay inline. A harness that opens no file (Antigravity over ACP)
     gets the whole text, and no file is made (#1802, #1810 review r7).
+K96 A compaction of the harness's own context is told to the core with its
+    turn, and the continuity block the core gives with the next prompt reaches
+    the harness first, framed as the Gateway's record; a prompt without one has
+    none (#1802).
+K97 A goal continuation gives the objective in full on the first one, after a
+    compaction and on a new revision, and otherwise only its revision.
 
 usage: kit_checks.py TARGET_DIR
 """
@@ -3385,6 +3391,55 @@ def k94_inline():
         assert 'Details of the plan. ' * 200 in ' '.join(given.split('\n    ')), 'a harness that opens no file lost the text'
         assert 'Gateway kept the whole text' not in given, given[:400]
         assert not (a.state / 'requests').exists(), 'a file was made for a harness that cannot read it'
+def k96(route):
+    with Agy((), route) as a:
+        a.open()
+        a.run('t1', 'Long work [fixture:compact]')
+        told = [e for e in a.seen if e['event'] == 'compacted']
+        assert told and told[0].get('turn') == 't1', f'the compaction was not told with its turn: {told}'
+        prepare, commit = turn('t2', 'And now?')
+        prepare['continuity'] = 'Last exchanges with the human:\n- human:1 wrote: Carbon plans [fixture:reply_empty]'
+        a.w.send(prepare)
+        a.w.send(commit)
+        assert answer(a.outcome('t2')), 'a directive quoted by the record was acted on'
+        given = next(t for t in history(a) if 'And now?' in t)
+        head = '[Gateway record after a compaction of your context]\nLast exchanges with the human:'
+        assert given.startswith(head), given
+        assert given.index('[end of the Gateway record]') < given.index('human:1: And now?'), given
+        a.run('t3', 'Plain')
+        assert 'Gateway record' not in next(t for t in history(a) if 'Plain' in t)
+
+
+def k97(route):
+    objective = 'Ship one release for all topics, with the planner and executor the human chose'
+    with Agy((), route) as a:
+        a.open()
+        a.w.send(goal(1, objective))
+        assert a.w.wait('goal_synced', 10), 'goal not synced'
+
+        def go_on(tid):
+            asked = a.w.wait('continuation_request', 10, a.seen)
+            assert asked, 'the adapter did not ask to continue'
+            a.w.send({'op': 'continuation', 'request': asked['request'],
+                      'decision': {'decision': 'continue', 'turn': tid}})
+            a.outcome(tid)
+            return [t for t in history(a) if 'Continue working on the goal' in t][-1]
+
+        a.run('t1', 'Start')
+        assert objective in go_on('c1'), 'the first continuation lacks the objective'
+        lean = go_on('c2')
+        assert objective not in lean and '(revision 1)' in lean and 'goal_get' in lean, lean
+        asked = a.w.wait('continuation_request', 10, a.seen)
+        a.w.send({'op': 'continuation', 'request': asked['request'], 'decision': {'decision': 'refuse', 'reason': 'busy'}})
+        a.run('t2', 'Work on [fixture:compact]')
+        assert objective in go_on('c3'), 'after a compaction the objective was not given again'
+        assert objective not in go_on('c4')
+        asked = a.w.wait('continuation_request', 10, a.seen)
+        a.w.send({'op': 'continuation', 'request': asked['request'], 'decision': {'decision': 'refuse', 'reason': 'busy'}})
+        a.w.send(goal(2, 'A new objective'))
+        assert a.w.wait('goal_synced', 10), 'goal not synced'
+        a.run('t3', 'Next')
+        assert 'A new objective' in go_on('c5'), 'a new revision was not given in full'
 
 
 def k83():
@@ -4051,6 +4106,10 @@ def main():
                      *((f'K94 {r}: a long request of another conversation goes by reference', lambda r=r: k94(r))
                        for r in ('codex', 'claude-sdk')),
                      ('K94 a harness that opens no file gets a long request whole', k94_inline),
+                     *((f'K96 {r}: a compaction is told, and the record comes first in the next prompt',
+                        lambda r=r: k96(r)) for r in ('codex', 'claude-sdk')),
+                     *((f'K97 {r}: a goal continuation gives the objective in full only when needed',
+                        lambda r=r: k97(r)) for r in ('codex', 'claude-sdk')),
                      ('K83 a crash around an outcome leaves no file untold', k83),
                      ('K84 a file an answer names arrives in the topic, a stopped one is told', k84),
                      *((f"K95 {r} {' '.join(x) or 'by default'}: native capabilities on, native memory and billing off",

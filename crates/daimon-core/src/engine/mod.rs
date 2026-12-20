@@ -12,6 +12,7 @@
 //! reloads from the store and drops the pending effects.
 
 mod brake;
+pub mod continuity;
 mod control;
 mod deadline;
 mod files;
@@ -348,6 +349,9 @@ pub(crate) struct Link {
     /// The harness's own background work, as this worker last reported it
     /// (`None`: it never did).
     pub background: Option<Vec<String>>,
+    /// The prepared turn that carries a continuity block, and the compaction
+    /// it repairs (1.13): given once that turn is committed.
+    pub reseed: Option<(TurnId, Timestamp)>,
 }
 
 impl Link {

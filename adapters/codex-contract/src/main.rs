@@ -694,6 +694,9 @@ impl Backend for Codex {
                         }
                     }
                     "reasoning" | "plan" => out.push(Native::Busy),
+                    // Codex compacted the thread: it kept its summary and the
+                    // latest user messages, none of its own answers (#1802).
+                    "contextCompaction" => out.push(Native::Compacted),
                     _ => {
                         let id = item["id"].as_str().unwrap_or_default();
                         out.push(Native::ToolEnd(id.to_string()));
@@ -709,7 +712,9 @@ impl Backend for Codex {
                 let item = &p["item"];
                 let tool = !matches!(
                     item["type"].as_str(),
-                    Some("userMessage" | "agentMessage" | "reasoning" | "plan") | None
+                    Some(
+                        "userMessage" | "agentMessage" | "reasoning" | "plan" | "contextCompaction"
+                    ) | None
                 );
                 let id = item["id"].as_str().unwrap_or_default();
                 out.extend(tool.then(|| Native::ToolStart(id.to_string())));
@@ -718,6 +723,9 @@ impl Backend for Codex {
                 }
             }
             "thread/tokenUsage/updated" => self.steps += 1,
+            // The older notice of a compaction (a second notice of the same
+            // one only marks the session again).
+            "thread/compacted" => out.push(Native::Compacted),
             m if m.starts_with("item/") => out.push(Native::Busy),
             "error" if p["willRetry"] != true => self.error = Some(p["error"].clone()),
             "turn/completed" => {

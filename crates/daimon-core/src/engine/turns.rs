@@ -180,6 +180,8 @@ impl Core {
                     self.count_idle(&turn, &result, ran_tool);
                     self.back_off_idle(&turn, &result, ran_tool);
                     self.stopped_early(&turn, stopped_early);
+                    let refused = matches!(result, TurnResult::RefusedBeforeWork { .. });
+                    self.continuity_refused(sid, &turn, refused);
                     self.finish(&turn, result);
                 }
             }
@@ -222,6 +224,7 @@ impl Core {
                 self.external_original(sid, id, label, text);
             }
             AdapterEvent::Background { tasks } => self.on_background(sid, tasks),
+            AdapterEvent::Compacted { .. } => self.on_compacted(sid),
         }
     }
 
@@ -460,6 +463,7 @@ impl Core {
         }
         t.state = TurnState::Running;
         self.put_turn(t);
+        self.continuity_prepared(sid, turn);
         self.send(sid, Request::Commit { turn: turn.clone() });
     }
 

@@ -244,7 +244,7 @@ fn goal_step(s: &mut Sim, sid: &SessionId) -> TurnId {
         },
     );
     let Some(Request::Continuation {
-        decision: ContinuationDecision::Continue { turn },
+        decision: ContinuationDecision::Continue { turn, .. },
         ..
     }) = s.take_request(sid, |r| matches!(r, Request::Continuation { .. }))
     else {

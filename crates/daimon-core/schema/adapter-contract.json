@@ -577,6 +577,30 @@
           "type": "object"
         },
         {
+          "description": "The harness compacted the native session's context by itself: earlier\nmessages are now its own summary (1.13, #1802). The core gives the\nnext prompt of the session a continuity block from its record.\nOptional: an adapter that cannot tell never sends it.",
+          "properties": {
+            "event": {
+              "const": "compacted",
+              "type": "string"
+            },
+            "turn": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/TurnId"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The turn that ran when it happened, if any."
+            }
+          },
+          "required": [
+            "event"
+          ],
+          "type": "object"
+        },
+        {
           "description": "Input someone wrote directly into the native session. With an id it may\nbe sent again after a reopen, for a core that may have missed it (1.9).",
           "properties": {
             "event": {
@@ -809,6 +833,13 @@
         {
           "description": "Continue as this turn.",
           "properties": {
+            "continuity": {
+              "description": "What the harness lost when it compacted its context, from the\ncore's record: given first in the continuation's prompt (1.13,\n#1802). Absent: nothing to give.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "decision": {
               "const": "continue",
               "type": "string"
@@ -1727,6 +1758,13 @@
         {
           "description": "First phase of submit: prepare; nothing reaches the model yet.",
           "properties": {
+            "continuity": {
+              "description": "What the harness lost when it compacted its context, from the\ncore's record: the last exchanges with the human, their open\nrequests and the decisions they stated. Given before the inputs\n(1.13, #1802). Absent: nothing to give.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "inputs": {
               "description": "Originals.",
               "items": {
