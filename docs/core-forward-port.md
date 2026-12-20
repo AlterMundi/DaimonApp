@@ -128,6 +128,7 @@ issue). Rows from #1560 on are added by each change's own PR (gate).
 
 | `1bd4367b` | #1752 | The legacy failure guard stores which receipt is missing when a failed turn has no typed cause; a specific worker reason remains authoritative | n/a | The fallback concerns missing evidence in the legacy resident writer and its turn-failure incident ledger. The new core records submission, native events and terminal outcomes directly; it does not read this ledger. | |
 | `e2f52762` | #1773 | Pool breaker: a declared human prompt counts as human when Claude Code sends its own plain text next to it ("The date has changed..."); the seat proxy matches the declaration against the whole last message and each typed message and block that starts the turn | covered | Both engines use the old engine's seat proxy and pool broker (`adapters/claude/seat-proxy.py`, `account-pool.py`); the core has no separate turn-origin matcher | |
+| `b2a9b868` | #1807 | Muse generation MCP: runs as a program also when started through a symlink (`realpathSync(argv[1])` compared with the module's real path, instead of `import.meta.url === file://argv[1]`) | ported | The same isMain realpath fix is made in the new core's Claude SDK bridge (`adapters/claude-contract/agent-sdk-bridge.mjs`, symlinked-release tests in `agent-sdk-bridge.test.mjs`) in the same PR | #1807 |
 
 Not listed (the rewrite's own crates, scripts and docs only): #1533 (M2),
 #1536 (M3), #1537 (M5 test move), #1545 (M5 re-run). Also not listed: #1553
