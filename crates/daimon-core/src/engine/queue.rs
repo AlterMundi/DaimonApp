@@ -61,6 +61,14 @@ fn first_class(o: &Original) -> bool {
     o.author.is_human() || o.refers_to.is_some()
 }
 
+/// Where an original's answer goes: its surface and conversation. One per
+/// turn, as one audience is: a turn's answer is one text, and an answer
+/// meant for the app is never also posted to Telegram, nor the reverse
+/// (SabioAstra r3 #1797-3).
+fn destination(o: &Original) -> (Surface, &str) {
+    (o.return_address.surface, o.return_address.conversation.as_str())
+}
+
 /// A request of another engine's conversation never shares a turn: its answer
 /// returns to that conversation alone (#1694). One of this core's has that
 /// conversation's own audience, which already keeps it apart.
@@ -453,7 +461,9 @@ impl Core {
         let mut fits = files_fit();
         class
             .iter()
-            .filter(|o| o.audience == lead.audience && !alone(o))
+            .filter(|o| {
+                o.audience == lead.audience && destination(o) == destination(lead) && !alone(o)
+            })
             .take_while(|o| fits(o))
             .map(|o| o.id.clone())
             .collect()
@@ -605,6 +615,11 @@ impl Core {
             return;
         }
         let turn_audience = lead.map_or(Audience::Everyone, |o| o.audience.clone());
+        // Nor into a turn whose answer goes elsewhere (SabioAstra r3 #1797-3).
+        let turn_destination = lead.map(|o| {
+            let (surface, conversation) = destination(o);
+            (surface, conversation.to_owned())
+        });
         let mut candidates: Vec<Original> = self
             .queued_of(conv)
             .filter(|o| {
@@ -613,6 +628,9 @@ impl Core {
                     && first_class(o)
                     && !self.waits_for_input(o)
                     && o.audience == turn_audience
+                    && turn_destination.as_ref().is_none_or(|(surface, conversation)| {
+                        destination(o) == (*surface, conversation.as_str())
+                    })
                     && !self.declined(o, &turn.id)
             })
             .cloned()

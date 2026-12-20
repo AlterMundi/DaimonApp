@@ -280,3 +280,52 @@ fn continuation_audience_fixed_before_first_ack() {
     assert_eq!(s.original(&public).answers, 1);
     assert_eq!(s.original(&private).answers, 1);
 }
+
+/// SabioAstra r3 #1797-3: a Web original and a Telegram original of the same
+/// audience never share a turn, by submit or steer: the app's answer is never
+/// also posted to Telegram, nor the reverse.
+#[test]
+fn originals_for_two_destinations_never_share_a_turn() {
+    use daimon_core::model::{Audience, InputKind, Surface};
+    let mut s = Sim::new();
+    let sid = s.conversation("c1", "alpha");
+    let web = |s: &mut Sim, text: &str| {
+        s.say_as("c1", text, Surface::Web, InputKind::Text, common::human(), Audience::Everyone)
+    };
+    // Both queued before the turn starts: one turn each.
+    let telegram = s.say("c1", "from Telegram");
+    let app = web(&mut s, "from the app");
+    let (t0, inputs) = s.start(&sid);
+    assert_eq!(inputs.len(), 1, "two destinations in one turn");
+    assert_eq!(inputs[0].original, telegram);
+    // One more from the app while the Telegram turn runs: not steered in.
+    let later = web(&mut s, "and this");
+    assert!(
+        s.take_request(&sid, |r| matches!(r, Request::Steer { .. }))
+            .is_none(),
+        "an original for another destination was steered into the turn"
+    );
+    s.complete(&sid, &t0, "telegram answer");
+    let (t1, inputs) = s.start(&sid);
+    let mut taken: Vec<_> = inputs.iter().map(|i| i.original.clone()).collect();
+    taken.sort();
+    let mut expected = vec![app.clone(), later.clone()];
+    expected.sort();
+    assert_eq!(taken, expected, "the app's originals share their own turn");
+    s.complete(&sid, &t1, "app answer");
+    for (original, surface, text) in [
+        (&telegram, Surface::Telegram, "telegram answer"),
+        (&app, Surface::Web, "app answer"),
+        (&later, Surface::Web, "app answer"),
+    ] {
+        assert_eq!(s.original(original).answers, 1);
+        let to: Vec<_> = s
+            .obs()
+            .deliveries
+            .into_iter()
+            .filter(|d| d.covers.contains(original))
+            .map(|d| (d.destination.surface, d.text))
+            .collect();
+        assert_eq!(to, vec![(surface, text.to_string())], "{original:?}");
+    }
+}

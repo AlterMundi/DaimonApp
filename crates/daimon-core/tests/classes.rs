@@ -498,35 +498,37 @@ fn f14_answer_from_the_originals() {
         );
     }
     s.complete(&sid, &t0, "first");
-    // One audience per turn: the two public originals together, the
-    // private one on its own.
-    let (t1, inputs) = s.start(&sid);
-    assert_eq!(
-        inputs
-            .iter()
-            .map(|i| i.original.clone())
-            .collect::<Vec<_>>(),
-        vec![tg.clone(), web.clone()]
-    );
-    s.outcome(
-        &sid,
-        &t1,
-        TurnResult::Completed {
-            parts: vec![
-                ResultPart {
-                    text: "for all".into(),
-                    audience: None,
-                },
-                ResultPart {
-                    text: "for 7 only".into(),
-                    audience: Some(Audience::Human {
-                        id: HumanId::new("7"),
-                    }),
-                },
-            ],
-            files: Vec::new(),
-        },
-    );
+    // One audience and one destination per turn (SabioAstra r3 #1797-3):
+    // the two public originals each in its own, the private one on its own.
+    for public in [&tg, &web] {
+        let (t1, inputs) = s.start(&sid);
+        assert_eq!(
+            inputs
+                .iter()
+                .map(|i| i.original.clone())
+                .collect::<Vec<_>>(),
+            vec![public.clone()]
+        );
+        s.outcome(
+            &sid,
+            &t1,
+            TurnResult::Completed {
+                parts: vec![
+                    ResultPart {
+                        text: "for all".into(),
+                        audience: None,
+                    },
+                    ResultPart {
+                        text: "for 7 only".into(),
+                        audience: Some(Audience::Human {
+                            id: HumanId::new("7"),
+                        }),
+                    },
+                ],
+                files: Vec::new(),
+            },
+        );
+    }
     let (t2, inputs) = s.start(&sid);
     assert_eq!(
         inputs

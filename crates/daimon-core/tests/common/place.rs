@@ -147,15 +147,28 @@ impl Place {
         self.s.core.delivery_published(t, &d.id, None).unwrap();
     }
 
+    /// Publishes it, unless it already is (a later original joined it).
+    pub fn publish_pending(&mut self, d: &Delivery) {
+        let current = self.s.obs().deliveries.into_iter().find(|k| k.id == d.id);
+        if current.is_some_and(|k| k.state == daimon_core::model::DeliveryState::Pending) {
+            self.publish(d);
+        }
+    }
+
     pub fn web(&mut self) -> OriginalId {
         let (surface, kind) = (Surface::Web, InputKind::Text);
         self.s
             .say_as("a", "and this", surface, kind, human(), Audience::Everyone)
     }
 
-    /// A web message offered to the turn that runs.
+    /// A message offered to the turn that runs: from the turn's own place,
+    /// the only one whose messages are steered into it (SabioAstra r3
+    /// #1797-3). Its answers are told apart by what they cover.
     pub fn steer(&mut self) -> (OriginalId, AttemptId) {
-        let id = self.web();
+        let (surface, kind) = (Surface::Telegram, InputKind::Text);
+        let id = self
+            .s
+            .say_as("a", "and this", surface, kind, human(), Audience::Everyone);
         (id, self.offered())
     }
 
@@ -181,6 +194,20 @@ impl Place {
         let attempt = attempt.clone();
         self.s
             .event(&self.sid, AdapterEvent::Steered { attempt, ack });
+    }
+
+    /// The files that answer `original`.
+    pub fn files_for(&self, original: &OriginalId) -> Vec<Delivery> {
+        let mut all = self.all(DeliveryKind::File);
+        all.retain(|d| d.covers.contains(original));
+        all
+    }
+
+    /// The files that answer something else than `original`.
+    pub fn files_besides(&self, original: &OriginalId) -> Vec<Delivery> {
+        let mut all = self.all(DeliveryKind::File);
+        all.retain(|d| !d.covers.contains(original));
+        all
     }
 
     pub fn files_to(&self, surface: Surface) -> Vec<Delivery> {

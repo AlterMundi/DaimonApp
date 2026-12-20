@@ -10,7 +10,7 @@ use daimon_core::Store;
 use daimon_core::contract::{AdapterEvent, Capabilities, Request, SteerAck};
 use daimon_core::events::EventKind;
 use daimon_core::files::{MAX_FILE_BYTES, digest};
-use daimon_core::ids::{HarnessName, HumanId};
+use daimon_core::ids::{HarnessName, HumanId, OriginalId};
 use daimon_core::model::{
     Audience, Delivery, DeliveryKind, DeliveryState, InputKind, ObligationState, RefusalReason,
     ResolveAction, Surface, TurnFile, TurnResult,
@@ -377,8 +377,9 @@ fn a_refused_file_stays_refused_for_a_late_steer() {
     p.s.outcome(&sid, &turn, done("Done", vec![outside]));
     p.acknowledge(&attempt, SteerAck::Incorporated);
     assert_eq!(p.one().audience, private);
+    // One place: it is told there once.
     let told = "[Not sent. x: it is outside the workspace.]";
-    assert_eq!(p.notices().iter().filter(|n| *n == told).count(), 2);
+    assert_eq!(p.notices().iter().filter(|n| *n == told).count(), 1);
 }
 
 #[test]
@@ -403,15 +404,16 @@ fn a_file_waits_for_a_steer_that_may_be_of_its_turn() {
         }
         p.acknowledge(&attempt, ack);
         p.acknowledge(&attempt, ack);
-        let web = p.files_to(Surface::Web);
+        // The steer shares the turn's place: the file sent there answers it
+        // too, and is never sent twice.
+        let web = p.files_for(&steer);
         if ack == SteerAck::Declined {
             assert!(web.is_empty());
         } else {
             assert_eq!(web.len(), 1, "{:?}", p.notices());
-            assert_eq!(web[0].covers, [steer]);
-            p.publish(&web[0]);
+            p.publish_pending(&web[0]);
         }
-        assert_eq!(p.files_to(Surface::Telegram).len(), 1);
+        assert_eq!(p.all(DeliveryKind::File).len(), 1);
         assert_eq!(p.kept(&f), None, "bytes nobody needs are still kept");
     }
 }
@@ -444,7 +446,7 @@ fn a_steer_nobody_settles_keeps_no_file_for_ever() {
     assert_eq!((p.s.outcome_of(&steer), told(&p)), ("unanswered".into(), 1));
     let o = p.s.original(&steer);
     assert_eq!(o.obligation.unwrap().state, ObligationState::Released);
-    assert!(p.files_to(Surface::Web).is_empty());
+    assert!(p.files_for(&steer).is_empty());
 }
 
 /// Review of #1711, round 7: sending a message again retires its earlier
@@ -480,7 +482,7 @@ fn a_steer_sent_again_is_answered_by_its_last_attempt_only() {
             File => done("", vec![f.clone()]),
         };
         p.s.outcome(&sid, &turn, result);
-        for d in p.files_to(Surface::Telegram) {
+        for d in p.files_besides(&steer) {
             p.publish(&d);
         }
         p.restart();
@@ -505,7 +507,7 @@ fn a_steer_sent_again_is_answered_by_its_last_attempt_only() {
         let web: Vec<Delivery> = p.s.obs().deliveries;
         let web: Vec<&Delivery> = web
             .iter()
-            .filter(|d| d.destination.surface == Surface::Web && d.kind != DeliveryKind::Notice)
+            .filter(|d| d.covers.contains(&steer) && d.kind != DeliveryKind::Notice)
             .collect();
         let [answer] = web[..] else {
             panic!("{first:?}: {web:?}");
@@ -537,10 +539,10 @@ fn a_late_word_about_another_turn_does_not_end_the_wait_for_a_steer() {
     p.acknowledge(&cut, SteerAck::Incorporated);
     assert!(p.s.take_prepare(&sid).is_none());
     p.acknowledge(&attempt, SteerAck::Incorporated);
-    let [file] = &p.files_to(Surface::Web)[..] else {
+    let [file] = &p.files_for(&steer)[..] else {
         panic!("{:?}", p.notices());
     };
-    assert_eq!(file.covers, [steer]);
+    assert!(file.covers.contains(&steer));
     assert!(p.s.take_prepare(&sid).is_some());
 }
 
@@ -569,10 +571,11 @@ fn a_late_steer_of_a_turn_without_an_answer_for_it_is_never_accepted() {
             })
             .collect();
         assert_eq!(phases, ["unanswered"]);
-        let of_web = |d: &Delivery| d.destination.surface == Surface::Web;
+        let of_web = |d: &Delivery| d.covers.contains(&steer);
         let told: Vec<Delivery> = p.s.obs().deliveries.into_iter().filter(of_web).collect();
         let without = told.iter().filter(|d| d.text.contains("has no answer"));
-        assert_eq!((without.count(), told.len()), (1, 1 + usize::from(refused)));
+        // A refused file is told once at the place, with the turn's answer.
+        assert_eq!((without.count(), told.len()), (1, 1));
     }
 }
 
@@ -585,8 +588,8 @@ fn a_steer_sent_again_waits_for_the_file_of_its_last_turn() {
         let sid = p.sid.clone();
         let f = file_at(&p.ws().join("f.glb"), b"the first");
         let g = file_at(&p.ws().join("g.glb"), b"the second");
-        let publish = |p: &mut Place| {
-            for d in p.files_to(Surface::Telegram) {
+        let publish = |p: &mut Place, steer: &OriginalId| {
+            for d in p.files_besides(steer) {
                 if d.state == DeliveryState::Pending {
                     p.publish(&d);
                 }
@@ -597,7 +600,7 @@ fn a_steer_sent_again_waits_for_the_file_of_its_last_turn() {
         let (steer, _) = p.steer();
         let files = older.then(|| f.clone()).into_iter().collect();
         p.s.outcome(&sid, &first, done("Done", files));
-        publish(&mut p);
+        publish(&mut p, &steer);
         p.restart();
         let t = p.s.t();
         p.s.core
@@ -615,15 +618,15 @@ fn a_steer_sent_again_waits_for_the_file_of_its_last_turn() {
         p.s.advance(600);
         let attempt = p.offered();
         p.s.outcome(&sid, &second, done("", vec![g.clone()]));
-        publish(&mut p);
+        publish(&mut p, &steer);
         p.restart();
         assert_eq!(p.kept(&f), None);
         assert!(p.kept(&g).is_some(), "with the older file: {older}");
         p.acknowledge(&attempt, SteerAck::Incorporated);
-        let web = p.files_to(Surface::Web);
+        let web = p.files_for(&steer);
         assert_eq!(web.len(), 1, "{:?}", p.notices());
         assert_eq!(web[0].file.as_ref().unwrap().digest, g.digest);
-        p.publish(&web[0]);
+        p.publish_pending(&web[0]);
         assert_eq!(
             (p.kept(&g), p.s.outcome_of(&steer)),
             (None, "settled".into())
@@ -671,7 +674,7 @@ fn a_resolved_steer_keeps_no_file() {
     assert_eq!(p.kept(&f), None);
     p.acknowledge(&attempt, SteerAck::Incorporated);
     assert_eq!(p.s.outcome_of(&steer), "resolved");
-    assert!(p.files_to(Surface::Web).is_empty());
+    assert!(p.files_for(&steer).is_empty());
 }
 
 #[test]
