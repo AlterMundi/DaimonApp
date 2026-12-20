@@ -32,7 +32,7 @@ KEYS = {'step_words', 'steer_late', 'steer_order', 'start_reply_late', 'reply', 
         # #1687: how the model starts to work (see `first_work`), in a turn
         # or after the steer that carries it.
         # work_after is how long it thinks before that.
-        'work_first', 'tool_ms', 'work_after',
+        'work_first', 'tool_ms', 'work_after', 'said_before_read', 'steer_seq',
         # #1791 review r2: the agent sends nothing for this long after it gets
         # a prompt (a cancel then finds it before any work).
         'quiet_start',

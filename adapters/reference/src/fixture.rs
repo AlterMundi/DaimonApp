@@ -874,6 +874,7 @@ impl Fixture {
             Self::emit(&AdapterEvent::Steered {
                 attempt,
                 ack: SteerAck::Declined,
+                unread: false,
             });
         };
         if self.profile.steer != SteerMode::Incorporate {
@@ -913,6 +914,7 @@ impl Fixture {
             Self::emit(&AdapterEvent::Steered {
                 attempt: input.attempt,
                 ack: SteerAck::Incorporated,
+                unread: false,
             });
         }
     }
@@ -1136,6 +1138,7 @@ impl Fixture {
             Self::emit(&AdapterEvent::Steered {
                 attempt,
                 ack: SteerAck::Incorporated,
+                unread: false,
             });
         }
         if let Some(text) = external {

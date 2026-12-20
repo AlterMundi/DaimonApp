@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """M3 parity journeys on each production adapter's route, through the test
 entry and the new core (core-spec §2.1, M3 gate): J4 in both directions
-between Claude and Codex, J8 to J18 per route and J19 on Antigravity (J6 needs the attention
+between Claude and Codex, J8 to J18 per route, J19 on Antigravity and J20 on Codex (J6 needs the attention
 module, M4). Outcomes only, observed on the fake surfaces, the fixture
 harnesses' native records and the core's observation view.
 
@@ -699,6 +699,60 @@ def j18(route):
         e.close()
 
 
+def j20_codex_read():
+    """#1795 review r5: Codex takes a correction at once and its model reads
+    it at its next step. What the person sees answers the correction only
+    from that read, whichever came first, the read or the answer; each
+    correction read without words has its own notice."""
+    e = entry('codex')
+
+    def reply(m):
+        return (m.get('reply_parameters') or {}).get('message_id')
+
+    def said(needle, to):
+        return [m for m in e.bot.messages(*TOPIC) if needle in m.get('text', '') and reply(m) == to]
+
+    updates = []
+
+    def round_(corrections, unread=()):
+        before = len([m for m in e.bot.messages(*TOPIC) if 'Understood: Long job' in m.get('text', '')])
+        u, m = e.bot.send(*TOPIC, 'Long job [fixture:work_first=speak,tool_ms=100,slow=6000]')
+        e.wait('words for the first message', lambda _: len(
+            [x for x in e.bot.messages(*TOPIC) if 'Understood: Long job' in x.get('text', '')]) > before)
+        time.sleep(0.5)
+        sent = [e.bot.send(*TOPIC, f'{name} [fixture:work_first=mute,tool_ms=100{more}]') for name, more in corrections]
+        for update in [u] + [x[0] for x, (name, _) in zip(sent, corrections) if name not in unread]:
+            tg_settled(e, update)
+        e.wait('the answer published', lambda _: len(
+            [x for x in e.bot.messages(*TOPIC) if 'Reply:' in x.get('text', '') and 'Long job' in x['text']]) > before, 20)
+        updates[:] = [x[0] for x in sent]
+        return m, [x[1] for x in sent]
+
+    try:
+        # The harness's answer, words written without the correction, the
+        # read, a tool without words: the words answer the first message,
+        # the correction gets its notice.
+        m, (red,) = round_([('In red', ',steer_seq=ack+said+read')])
+        assert said('Still on it', m) and not said('Still on it', red), e.bot.messages(*TOPIC)
+        assert len(said(NO_ANSWER_YET, red)) == 1, e.bot.messages(*TOPIC)
+        # The read, words, the harness's answer: the words answer the correction.
+        m, (gold,) = round_([('In gold', ',steer_seq=read+said+ack')])
+        assert said('Still on it', gold) and not said('Still on it', m), e.bot.messages(*TOPIC)
+        assert not said(NO_ANSWER_YET, gold), e.bot.messages(*TOPIC)
+        # Two corrections in a row without words: a notice for each.
+        m, (r, b) = round_([('Red', ''), ('Blue', '')])
+        assert len(said(NO_ANSWER_YET, r)) == 1 and len(said(NO_ANSWER_YET, b)) == 1, e.bot.messages(*TOPIC)
+        # Review r6: a correction the turn ends before its model read is not
+        # answered by that turn's result: it keeps its obligation, and is told.
+        m, (teal,) = round_([('In teal', ',steer_seq=ack')], unread=('In teal',))
+        e.wait('the correction told', lambda _: said('before your message was read', teal), 20)
+        assert not said('Reply:', teal), e.bot.messages(*TOPIC)
+        assert e.telegram_original(e.observe(), updates[0])['outcome'] != 'settled'
+        check_j1_invariants(e, e.observe())
+    finally:
+        e.close()
+
+
 def main():
     cases = []
     for claude in ('claude-sdk', 'claude-agent-sdk'):
@@ -708,6 +762,7 @@ def main():
     if 'codex' in SELECTED:
         cases.append(('J5 codex: the native goal runner is held by the core', j5_codex_runner))
         cases.append(('J3 codex: of two identical corrections, the one sent too late is submitted once next', j3_codex_identical))
+        cases.append(('J20 codex: words and notices answer a correction from its read', j20_codex_read))
     for r in ('claude-sdk', 'claude-agent-sdk'):
         if r in SELECTED:
             cases.append((f'J16 {r}: a background report goes to a certain request or is kept', lambda r=r: j16_wakes(r)))

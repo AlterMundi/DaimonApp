@@ -391,12 +391,34 @@
             "event": {
               "const": "steered",
               "type": "string"
+            },
+            "unread": {
+              "description": "The harness took it, and its model has not read it yet (1.12,\noptional, #1795): until [`AdapterEvent::SteerRead`] says it did,\nno words or notice of the turn answer its original. Absent: read\nwhen it is incorporated.",
+              "type": "boolean"
             }
           },
           "required": [
             "event",
             "attempt",
             "ack"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The model read this steer (1.12, optional, #1795), before or after\nits answer: from now the words and notices of its turn answer its\noriginal, and nothing the turn said before.",
+          "properties": {
+            "attempt": {
+              "$ref": "#/$defs/AttemptId",
+              "description": "Attempt."
+            },
+            "event": {
+              "const": "steer_read",
+              "type": "string"
+            }
+          },
+          "required": [
+            "event",
+            "attempt"
           ],
           "type": "object"
         },
