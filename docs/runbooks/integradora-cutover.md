@@ -139,7 +139,8 @@ and holds until `positioned`. Every step is resumable. If the entry dies
 during the import, start it again (`Restart=on-failure` does): it continues
 from the step the flag recorded (the import replaces its copy, the verify
 only reads). A driver that died runs `recover`, which aborts a handover that
-had not flipped (then: §6, before the flip) and releases one that had.
+had not flipped (then: §6, before the flip) and releases one that had (the
+entry then completes and serves).
 
 What carries over: originals with their outcomes, history, goal,
 consultations, stop and workspace path. The general's Codex thread is carried
@@ -250,29 +251,16 @@ is replaced by a later import. Resume the heartbeat (step 4) with the
 generation read after the pause. A restarted entry refuses to start while the
 flag names `old` and no handover is open.
 
-**After the flip** there is no switch back to the old engine except a
-handover: [R3: roll back a conversation](core-rollback-conversation.md).
-Pause the heartbeat first (step 2), then:
+**After the flip** there is no move back: the migration is one-way
+(Nicolás, 2026-12-13) and the entry offers no R3. Recovery is a forward fix
+on the new core: stop the conversation (`/stop` in the topic) if it must not
+act, fix the entry, its configuration or the core, restart the entry unit
+(it resumes the same conversation and native session) and `/resume`. The
+heartbeat can be paused meanwhile (step 2) and resumed after (step 4).
 
-1. `daimon-engine-flag "$FLAG" begin $KEY old 600000`; note `ID`. The entry
-   takes R3 steps 2-6 itself: hold, rest, the writer's evidence, its worker
-   ended, `at-rest`, `writer`, the export and `positioned`. Wait until
-   `handover $KEY` shows `positioned`; the export is
-   `$ST/handover/ID.core.json`.
-2. `daimon-continuity-bridge to-old $ST/handover/ID.core.json $WORK/base.json.gz $WORK/back.json.gz`,
-   journal its `carry`, `carry_web` and `carry_instructions` as R3 step 7
-   says, then `daimon-gateway continuity import $WORK/back.json.gz --config
-   $R/gateway.toml --handover ID` (must report `ok`), `imported ID`,
-   `verified ID clean`.
-3. `flip ID`: the entry retires its copy and ends (exit 0); `release ID`.
-4. Resume the heartbeat.
-
-Once the flag names `old`, every bridge disengages and the Gateway serves the
-conversation as before. Rows already in `gateway_answers` are still shown;
-nothing is replayed.
-
-Do not just stop the entry to roll back: with the flag on `new` the Gateway
-keeps journaling, and items wait for the entry (no loss, no answer).
+Stopping the entry is not a rollback: with the flag on `new` the Gateway
+keeps journaling, and items wait for the entry (no loss, no answer) until it
+is back.
 
 ## Known limits
 

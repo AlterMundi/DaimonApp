@@ -26,21 +26,21 @@ core (`crates/daimon-core`) for the conversations the engine flag names
 | A goal that outlives a restart | The core's goal and its pre-continuation check (B4). A goal continues only when the harness's stop hook asks, and no stop hook outlives the process: so when the core opens (an upgrade, a crash, an idle-gated restart), and when a worker that served goes away on its own, every active goal is marked to be resumed by the core itself. Once the session's new worker has opened and the conversation is idle (no turn, nothing queued), the core runs the same check a stop hook's request gets (paused, cleared, stopped, held, fenced, braked or a human message pending: no resume; held or busy: it waits) and starts a turn of kind continuation with the prompt the kit gives a granted continuation, `Continue working on the goal: OBJECTIVE` (now one function, `contract::continuation_prompt`), authored `core`, answered at the conversation's home. Once per idle period: any turn that starts (a queued message, a continuation the stop hook asked for) takes its place, a request beside it is refused as busy, and the loop brake counts it as any continuation, so restarts are no way around the brake. Refused before work it is tried again after the core's retry backoff (or the reset); a Stop drops it. Only harnesses that declare a native goal are resumed. The mark is not stored: the next open derives it again. Tests `crates/daimon-core/tests/goal_resume.rs`; journey `tests/core_journeys/j_goal_resume.py` |
 | Requests across engines | The obligation ledger (ADR 0008, r8-r12) in both directions (below) |
 | The harness | The Claude contract adapter (`adapters/claude-contract`, `sdk` profile), now also taking `--option effort=...` |
-| A conversation of the old engine, moved in place | The new core's steps of R2 and R3 (`src/handover.rs`), taken by the entry itself from the engine flag. Below, "Handover" |
+| A conversation of the old engine, moved in place | The new core's steps of R2 (`src/handover.rs`), taken by the entry itself from the engine flag. Below, "Handover" |
 | First-turn context | The core's continuity seed (`select_harness(.., seed)`): given to the first native session only. A start that finds the conversation created but with no harness (the process died between the two commits) binds it then, with the seed; a bound session is never selected or seeded again (review r4) |
 | A native session the provider no longer takes | The same seeded session change a harness change makes, on the same harness: `Core::renew_session(.., by, reason, seed)` opens a new session at a new revision with the continuity seed (or a given one), archives the old one read-only, journals `session_renewed {previous, session, by, reason}` and tells the human why. Only at rest: refused while a turn runs or a stop is still settling, never queued. The operator asks it of the running entry, never through a human's command: `daimon-entry renew ENTRY.json --reason TEXT [--seed-file PATH] [--session ID]`, or `POST /v1/renew {reason, seed?, session?}` on the status port with `Authorization: Bearer` and the secret in `control_secret` (a file of mode 0600; without it no control is served). `session` (the one `/v1/observe` showed) makes a request sent again renew once. Journey `tests/core_journeys/j_renew_session.py` |
 
 What it deliberately does not have: R2/R3 HTTP routes (the flag drives
-its handover steps), direct Telegram polling, a web ingress, drafts (the
+its import steps), a way back, direct Telegram polling, a web ingress, drafts (the
 text of a running turn), and the reading of video, stickers and files that
 are neither a picture nor sound.
 
-## Handover (R2 in, R3 out)
+## Handover (R2 in, one way)
 
-The steps the test entry exposes as `/v1/handover/...` for a driver, the
-production entry takes by itself from the flag, each recorded before the
-next, so a restart continues from the recorded step
-(docs/runbooks/core-move-conversation.md, core-rollback-conversation.md).
+The incoming steps the test entry exposes as `/v1/handover/...` for a
+driver, the production entry takes by itself from the flag, each recorded
+before the next, so a restart continues from the recorded step
+(docs/runbooks/core-move-conversation.md).
 
 **Held start (R2 into this core).** With the flag naming `old` the owner and
 a handover to `new` open, the entry starts held: it serves nothing (no
@@ -68,20 +68,14 @@ session is carried archived, read-only: a native session of another engine
 native session starts from the bridge's continuity seed, built from the
 conversation's history (its latest turns), given once.
 
-**The way back (R3).** While it serves, a handover begun from `new`
-(`begin KEY old`) is taken here: the handover hold, rest, the external
-writer's yield and evidence (kept as `DIR/handover/ID.writer.json` before
-the worker ends; no evidence within a minute aborts), `at-rest`, `writer`,
-the export (`DIR/handover/ID.core.json`, `exported` with its digest) and
-`positioned`. Once the driver flips, the copy retires (dormant, its worker
-ended) and the entry ends (exit 0). An aborted handover releases the hold and
-the worker comes back.
+There is no way back (R3) from this entry: the migration is one-way
+(Nicolás, 2026-12-13). After the flip, recovery is a forward fix on the new
+core.
 
 Tests: `src/handover.rs` (a held start, a wait for the outgoing steps, a
 crash at each point of the import, an abort, a verify not clean) and
 `tests/core_journeys/j_entry_handover.py` with the release build of the old
-engine (the move with a crash mid-import, R3 back, a rollback before the
-flip).
+engine (the move with a crash mid-import, a rollback before the flip).
 
 ## Pictures and voice of a message (#1554)
 

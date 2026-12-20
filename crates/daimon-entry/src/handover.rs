@@ -1,6 +1,5 @@
-//! The handover of the served conversation between the engines (R2/R3,
-//! docs/runbooks/core-move-conversation.md and core-rollback-conversation.md;
-//! mechanism in ADR 0008). The engine flag decides; this entry takes the new
+//! The handover of the served conversation into the new core (R2,
+//! docs/runbooks/core-move-conversation.md; mechanism in ADR 0008). The engine flag decides; this entry takes the new
 //! core's steps by itself, each one recorded in the flag before the next, so
 //! a restart at any point continues from the recorded step.
 //!
@@ -29,37 +28,21 @@
 //! `recover`, `abort`) leaves the conversation on the old engine and this
 //! entry ends without serving.
 //!
-//! **Outgoing (R3, the way back).** While this entry serves, a handover
-//! begun from the new engine (`begin KEY old`) is taken here: the handover
-//! hold, rest, the external writer's evidence (kept on disk before the
-//! worker ends), `at-rest`, `writer`, the export (written beside the store,
-//! `exported` with its digest) and `positioned`. The driver translates and
-//! imports it into the old engine and flips; once the flag names the old
-//! engine, this copy retires (its worker ends, it stays dormant) and the
-//! entry ends. An aborted handover releases the hold and the worker comes
-//! back.
+//! There is no way back: this entry offers no move of a conversation out of
+//! the new core (Nicolás, 2026-12-13; the milestone is a one-way migration).
+//! After the flip, recovery is a forward fix on the new core.
 
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
 
 use daimon_continuity_bridge::{Target, old_to_core, read_m1, write_carried_files};
 use daimon_core::Core;
-use daimon_core::engine::{ConversationBundle, HANDOVER_HOLD, WriterYield};
-use daimon_core::host::HostHandle;
+use daimon_core::engine::ConversationBundle;
 use daimon_core::ids::{ConversationId, Timestamp};
 use daimon_core::model::Embodiment;
-use daimon_engine_flag::{ConversationKey, Engine, FlagError, Handover, Step, WriterEvidence};
+use daimon_engine_flag::{ConversationKey, Engine, FlagError, Handover, Step};
 use serde::Deserialize;
 
-use crate::{Config, Flag, LOCAL, call, now};
-
-/// A handover hold's reason names its handover after this prefix.
-const HOLD_REASON: &str = "handover ";
-/// The owner name of a copy this core gave away.
-const MOVED: &str = "moved";
-/// How long the external writer has to yield before the handover is aborted
-/// (the conversation stays here).
-const WRITER_GRACE: Duration = Duration::from_secs(60);
+use crate::{Config, Flag, LOCAL, now};
 
 /// The `handover` section of the configuration: what a held start imports.
 #[derive(Debug, Clone, Deserialize)]
@@ -293,201 +276,6 @@ pub(crate) fn activate(core: &mut Core, conversation: &ConversationId) -> Result
     Ok(())
 }
 
-fn evidence_file(config: &Config, id: &str) -> PathBuf {
-    files(config).join(format!("{id}.writer.json"))
-}
-
-fn kept_evidence(config: &Config, id: &str) -> Option<WriterYield> {
-    std::fs::read(evidence_file(config, id))
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok())
-}
-
-/// The outgoing side's progress through one handover (in memory; what must
-/// survive a restart is in the flag or on disk).
-#[derive(Default)]
-pub(crate) struct Outgoing {
-    asked: Option<(String, Instant)>,
-}
-
-/// While the entry serves: the way back (R3) when the flag begins it, the
-/// hold of an aborted one released, and the end once the flag names the
-/// old engine.
-pub(crate) fn watch(handle: &HostHandle, config: &Config, flag: &Flag) {
-    let key = ConversationKey::new(&config.conversation.id);
-    let mut out = Outgoing::default();
-    loop {
-        std::thread::sleep(Duration::from_millis(200));
-        match state(flag, &key) {
-            Ok((owner, _)) if owner.engine != Engine::New => {
-                // Flipped back: this copy retires and the entry ends, so the
-                // native session has one writer, the old engine.
-                let conv = ConversationId::new(&config.conversation.id);
-                let retired = call(handle, move |core, now| {
-                    if core.is_retired(&conv, LOCAL) {
-                        return Ok(());
-                    }
-                    core.retire_conversation(now, &conv, MOVED)
-                });
-                if matches!(retired, Some(Ok(()))) {
-                    eprintln!(
-                        "daimon-entry: the engine flag names {} the owner of {key}: retired here, ending",
-                        owner.engine
-                    );
-                    std::process::exit(0);
-                }
-                eprintln!("daimon-entry: retirement of {key} not done yet: {retired:?}");
-            }
-            Ok((_, Some(h))) if h.from == Engine::New => {
-                if let Err(e) = step_out(handle, config, flag, &h, &mut out) {
-                    eprintln!("daimon-entry: handover {} on hold here: {e}", h.id);
-                }
-            }
-            Ok((_, current)) => release_orphans(handle, config, current.map(|h| h.id)),
-            Err(e) => eprintln!("daimon-entry: engine flag not readable: {e}"),
-        }
-    }
-}
-
-/// Releases a handover hold whose handover is no longer in progress (a
-/// stop, an expired lease, `recover`, `abort`): the worker comes back.
-fn release_orphans(handle: &HostHandle, config: &Config, current: Option<String>) {
-    let conv = ConversationId::new(&config.conversation.id);
-    let released = call(handle, move |core, now| {
-        let orphan = core.holds_of(&conv).iter().any(|h| {
-            h.owner == HANDOVER_HOLD
-                && h.reason
-                    .strip_prefix(HOLD_REASON)
-                    .is_some_and(|hid| Some(hid) != current.as_deref())
-        });
-        if orphan {
-            core.release_handover(now, &conv).map(|()| true)
-        } else {
-            Ok(false)
-        }
-    });
-    if let Some(Ok(true)) = released {
-        eprintln!(
-            "daimon-entry: a handover ended without its flip; the conversation serves here again"
-        );
-    }
-}
-
-/// One pass of the outgoing steps (R3 steps 2-6 on this core).
-fn step_out(
-    handle: &HostHandle,
-    config: &Config,
-    flag: &Flag,
-    h: &Handover,
-    out: &mut Outgoing,
-) -> Result<(), String> {
-    let conv = ConversationId::new(&config.conversation.id);
-    let id = h.id.clone();
-    let host_gone = || "host gone".to_string();
-    match h.step {
-        Step::Begun => {
-            // The hold: no new turn, no native continuation; a running turn
-            // finishes first.
-            let (c, reason) = (conv.clone(), format!("{HOLD_REASON}{id}"));
-            let rest = call(handle, move |core, now| {
-                core.hold_for_handover(now, &c, &reason)?;
-                core.rest(&c)
-            })
-            .ok_or_else(host_gone)?
-            .map_err(|e| e.to_string())?;
-            if !rest.quiet() {
-                return Ok(());
-            }
-            if kept_evidence(config, &id).is_none() {
-                if out.asked.as_ref().is_none_or(|(a, _)| *a != id) {
-                    let (c, hid) = (conv.clone(), id.clone());
-                    call(handle, move |core, now| core.yield_writer(now, &c, &hid))
-                        .ok_or_else(host_gone)?
-                        .map_err(|e| e.to_string())?;
-                    out.asked = Some((id.clone(), Instant::now()));
-                }
-                let c = conv.clone();
-                let evidence = call(handle, move |core, _| core.writer_yield(&c))
-                    .ok_or_else(host_gone)?
-                    .map_err(|e| e.to_string())?;
-                let Some(evidence) = evidence else {
-                    if out
-                        .asked
-                        .as_ref()
-                        .is_some_and(|(_, at)| at.elapsed() > WRITER_GRACE)
-                    {
-                        // No evidence: the conversation stays here.
-                        let _ = flag.with(|s| {
-                            s.abort(&id, "no evidence that the external writer yielded", now())
-                        });
-                    }
-                    return Ok(());
-                };
-                // Kept before the worker ends: a restart after it finds it.
-                write_whole(
-                    &evidence_file(config, &id),
-                    &serde_json::to_vec(&evidence).map_err(|e| e.to_string())?,
-                )?;
-            }
-            let c = conv.clone();
-            let rest = call(handle, move |core, now| {
-                if core.rest(&c)?.worker {
-                    core.end_writer(now, &c)?;
-                }
-                core.rest(&c)
-            })
-            .ok_or_else(host_gone)?
-            .map_err(|e| e.to_string())?;
-            if rest.at_rest() {
-                // Refused while a direct admission or a reserved item is
-                // unsettled: the next pass tries again.
-                flag.with(|s| s.at_rest(&id, now()).map(|_| ()))
-                    .ok_or("flag poisoned")?
-                    .map_err(|e| e.to_string())?;
-            }
-            Ok(())
-        }
-        Step::AtRest => {
-            let evidence = match kept_evidence(config, &id) {
-                Some(WriterYield::NotDeclared) => Some(WriterEvidence::NotDeclared),
-                Some(WriterYield::Yielded { evidence }) => {
-                    Some(WriterEvidence::Yielded { evidence })
-                }
-                None => None,
-            };
-            flag.with(|s| s.writer_yielded(&id, evidence, now()).map(|_| ()))
-                .ok_or("flag poisoned")?
-                .map_err(|e| e.to_string())
-        }
-        Step::WriterYielded => {
-            let c = conv.clone();
-            let bundle = call(handle, move |core, _| core.export_conversation(&c))
-                .ok_or_else(host_gone)?
-                .map_err(|e| e.to_string())?;
-            let path = files(config).join(format!("{id}.core.json"));
-            write_whole(
-                &path,
-                &serde_json::to_vec(&bundle).map_err(|e| e.to_string())?,
-            )?;
-            flag.with(|s| s.exported(&id, &bundle.digest, now()).map(|_| ()))
-                .ok_or("flag poisoned")?
-                .map_err(|e| e.to_string())?;
-            eprintln!(
-                "daimon-entry: handover {id} exported to {} ({})",
-                path.display(),
-                bundle.digest
-            );
-            Ok(())
-        }
-        Step::Exported => flag
-            .with(|s| s.positioned(&id, now()).map(|_| ()))
-            .ok_or("flag poisoned")?
-            .map_err(|e| e.to_string()),
-        // The driver's steps on the old engine; the hold stays.
-        Step::Positioned | Step::Imported | Step::Verified | Step::Flipped => Ok(()),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -495,7 +283,7 @@ mod tests {
     use daimon_core::ids::HumanId;
     use daimon_core::model::{Audience, Author, InputKind, ReturnAddress, Surface};
     use daimon_core::{CoreConfig, Store};
-    use daimon_engine_flag::FlagStore;
+    use daimon_engine_flag::{FlagStore, WriterEvidence};
     use std::sync::Mutex;
 
     const KEY: &str = "100:7";

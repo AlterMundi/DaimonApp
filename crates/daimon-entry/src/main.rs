@@ -22,12 +22,13 @@
 //!   their results as ledger events; it asks no other conversation yet;
 //! - refuses to start unless the flag names it the owner, or a handover
 //!   moves the conversation here: one writer;
-//! - takes the new core's steps of a handover (handover.rs): a conversation
-//!   of the old engine with its history moves here in place (R2, a *held*
-//!   start: nothing is served until the flag names this core the owner), and
-//!   the way back (R3) when the flag begins it.
+//! - takes the new core's steps of a handover into it (handover.rs): a
+//!   conversation of the old engine with its history moves here in place
+//!   (R2, a *held* start: nothing is served until the flag names this core
+//!   the owner).
 //!
-//! There is no direct ingress.
+//! There is no way back and no direct ingress: moving a conversation back is
+//! not a path this entry offers (Nicolás, 2026-12-13).
 //!
 //! `daimon-entry <config.json>`; see [`Config`]. When ready it writes
 //! `{"status": "127.0.0.1:PORT", "pid": N}` to `ready_file`.
@@ -592,12 +593,12 @@ fn run(config: Config) -> Result<(), String> {
     // held for the life of this process (released by the kernel when it ends).
     let _writer = writer_lock(&config.flag_store, &key)?;
     // One writer: the flag must name this core the owner before it serves,
-    // or a handover must be moving the conversation here (a held start). A
-    // handover from this core (R3) is continued once it serves.
+    // or a handover must be moving the conversation here (a held start).
     let owner = store.owner(&key).map_err(|e| e.to_string())?;
     let moving = store.handover(&key).map_err(|e| e.to_string())?;
     let held = match (&owner.engine, &moving) {
-        (Engine::New, _) => false,
+        (Engine::New, None) => false,
+        (Engine::New, Some(_)) => return Err(format!("{key} has a handover in progress")),
         (Engine::Old, Some(h)) if h.to == Engine::New => true,
         (Engine::Old, _) => {
             return Err(format!(
@@ -660,10 +661,6 @@ fn run(config: Config) -> Result<(), String> {
     {
         let (handle, config) = (handle.clone(), config.clone());
         std::thread::spawn(move || reap(&handle, &config));
-    }
-    {
-        let (handle, config, flag) = (handle.clone(), config.clone(), flag.clone());
-        std::thread::spawn(move || handover::watch(&handle, &config, &flag));
     }
     {
         let (handle, config, flag) = (handle.clone(), config.clone(), flag.clone());

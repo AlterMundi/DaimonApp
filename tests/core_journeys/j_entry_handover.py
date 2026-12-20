@@ -19,16 +19,14 @@ M. The move. The old engine answers a message (history). The driver takes
    history given to the new native session (the continuity seed); the old
    engine answers nothing more, and is refused as a writer (its admission
    is journaled for the new owner).
-B. The way back (R3), after the move: the driver begins it; the entry
-   holds, rests, ends its writer, exports, positions by itself; the driver
-   translates and imports into the old engine and flips; the entry retires
-   and ends; the old engine answers the message sent during the way back.
 A. Rollback before the flip: the entry is held (the driver has not
    positioned yet) and a message arrives; the operator aborts. The entry
    ends serving nothing, the old engine answers the message once, and a
    restarted entry refuses to start (the flag names the old engine).
 
-usage: j_entry_handover.py <daimon-entry> <daimon-reference-adapter> <telecodex> <daimon-engine-flag> <daimon-continuity-bridge>
+The move is one-way: the entry offers no way back after the flip.
+
+usage: j_entry_handover.py <daimon-entry> <daimon-reference-adapter> <telecodex> <daimon-engine-flag>
 """
 import gzip
 import json
@@ -45,7 +43,7 @@ sys.path.insert(0, str(HERE))
 from goals_io import Goals  # noqa: E402  the old engine's journey fixture
 from harness import run  # noqa: E402
 
-ENTRY, ADAPTER, OLD, FLAG, BRIDGE = (str(pathlib.Path(p).resolve()) for p in sys.argv[1:6])
+ENTRY, ADAPTER, OLD, FLAG = (str(pathlib.Path(p).resolve()) for p in sys.argv[1:5])
 KEY = '100:7'
 ANSWER = 'Initial goal turn delivered.'   # what the old fixture answers
 
@@ -189,7 +187,7 @@ class Rig:
         self.tmp.cleanup()
 
 
-def move_then_back():
+def move_in_place():
     x = Rig()
     old = x.old
     try:
@@ -239,35 +237,6 @@ def move_then_back():
                   'seeded_sessions': len(seeds), 'crash_mid_import_resumed': True}
         print(json.dumps({'row': 'M move with a held start', **counts}))
 
-        # ---- B: R3 back to the old engine ----------------------------
-        x.proc_wait = None
-        h = x.flag('begin', KEY, 'old', 600000)
-        wait('the entry exported and positioned by itself', lambda: (x.flag('handover', KEY) or {}).get('step') == 'positioned', 60)
-        core_file = x.root / 'entry' / 'handover' / f'{h["id"]}.core.json'
-        core = json.loads(core_file.read_text())
-        assert x.flag('handover', KEY)['bundle'] == core['digest']
-        back = x.root / 'back.json.gz'
-        carried = cli(BRIDGE, 'to-old', core_file, x.base, back)
-        for update in carried['carry']:
-            x.flag('admit', KEY, 'new', 'telegram', 'human', f'carry:tg:{update["update_id"]}', json.dumps(update))
-        report = cli(OLD, 'continuity', 'import', back, '--store', old.root / 'state.sqlite', '--handover', h['id'])
-        assert report['ok'] and not report['discrepancies'], report
-        x.flag('imported', h['id'])
-        x.flag('verified', h['id'], 'clean')
-        u4 = old.admit('A message during the way back')
-        x.journaled(f'tg:{u4}')
-        owner = x.flag('flip', h['id'])
-        assert owner['engine'] == 'old' and owner['revision'] == 2, owner
-        wait('the entry retires and ends', lambda: x.proc.poll() is not None, 30)
-        assert x.proc.returncode == 0, x.tail()
-        x.flag('release', h['id'])
-        wait('the old engine answers the message of the way back',
-             lambda: x.old_outcomes()[0].get(f'telegram:{u4}') == 'settled', 60)
-        # Its answer in the topic, from the old engine (this fixture answers
-        # without quoting the message, as before the move).
-        wait('the old engine posts its answer in the topic', lambda: x.old_answers() == 2, 30)
-        print(json.dumps({'row': 'B the way back (R3) from the production entry',
-                          'entry_exit': x.proc.returncode, 'old_engine_answers': x.old_answers()}))
     except Exception:
         print(x.tail())
         raise
@@ -308,6 +277,6 @@ def rollback_before_the_flip():
         x.close()
 
 
-run([('R2 into the production entry: held start, crash mid-import, resumed, history kept, old engine refused; then R3 back',
-      move_then_back),
+run([('R2 into the production entry: held start, crash mid-import, resumed, history kept, old engine refused',
+      move_in_place),
      ('Rollback before the flip: the held entry ends, the old engine keeps the conversation', rollback_before_the_flip)])
