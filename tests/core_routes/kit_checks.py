@@ -234,9 +234,6 @@ K89 A compaction of the harness's own context is told to the core with its
     turn, and the continuity block the core gives with the next prompt reaches
     the harness first, framed as the Gateway's record; a prompt without one has
     none (#1802).
-K90 A long text of another conversation (a session_request, a consultation)
-    reaches the harness as its first line and the path of a private file that
-    holds it whole; a short one, and a person's however long, stay inline.
 K91 A goal continuation gives the objective in full on the first one, after a
     compaction and on a new revision, and otherwise only its revision.
 
@@ -3195,25 +3192,6 @@ def k89(route):
         assert 'Gateway record' not in next(t for t in history(a) if 'Plain' in t)
 
 
-def k90(route):
-    with Agy((), route) as a:
-        a.open()
-        body = 'Please review the release plan for every topic.\n' + 'Details of the plan. ' * 200
-        a.run('t1', body, author='session_request r7 from Ratios (topic-ratios)')
-        given = next(t for t in history(a) if 'Please review the release plan' in t)
-        assert 'Details of the plan. ' * 50 not in given, f'the long request went inline: {len(given)} bytes'
-        path = re.search(r'Gateway kept the whole text of this request \((\d+) bytes\) in (\S+)\. ', given)
-        assert path, given
-        kept = pathlib.Path(path.group(2))
-        assert kept.read_text() == body and int(path.group(1)) == len(body.encode()), 'the file is not the request'
-        assert stat.S_IMODE(kept.stat().st_mode) == 0o600, oct(kept.stat().st_mode)
-        a.run('t2', 'Short question from a peer', author='conversation:peer')
-        assert any('conversation:peer: Short question from a peer' in t for t in history(a))
-        person = 'My own words. ' * 200
-        a.run('t3', person)
-        assert any(person.strip() in t for t in history(a)), "a person's long message did not go whole"
-
-
 def k91(route):
     objective = 'Ship one release for all topics, with the planner and executor the human chose'
     with Agy((), route) as a:
@@ -3867,8 +3845,6 @@ def main():
                        for r in ('codex', 'claude-sdk')),
                      *((f'K89 {r}: a compaction is told, and the record comes first in the next prompt',
                         lambda r=r: k89(r)) for r in ('codex', 'claude-sdk')),
-                     *((f'K90 {r}: a long request of another conversation goes by reference', lambda r=r: k90(r))
-                       for r in ('codex', 'claude-sdk')),
                      *((f'K91 {r}: a goal continuation gives the objective in full only when needed',
                         lambda r=r: k91(r)) for r in ('codex', 'claude-sdk')),
                      ('K83 a crash around an outcome leaves no file untold', k83),

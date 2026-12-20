@@ -1469,19 +1469,6 @@ impl<B: Backend> Driver<B> {
     /// Names the files of each message in its text, for a model that opens
     /// them. Returns the pictures.
     fn name_files(&self, inputs: &mut [TurnInput]) -> Result<Vec<Picture>, String> {
-        // A long request of another conversation goes by reference (#1802).
-        let most = self
-            .kit
-            .args
-            .option("inline-request-max")
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(crate::files::INLINE_REQUEST_MAX);
-        let kept = self.kit.args.state_dir.join("requests");
-        for i in inputs.iter_mut() {
-            if let Err(e) = crate::files::by_reference(&kept, i, most) {
-                eprintln!("request kept inline: {e}");
-            }
-        }
         let mut pictures = Vec::new();
         for i in inputs.iter_mut().filter(|_| self.b.opens_files()) {
             pictures.extend(crate::files::named(&self.kit.args, i)?);

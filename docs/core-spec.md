@@ -928,12 +928,6 @@ lost:
 - The mark is cleared once the block reached the harness: a continuation at
   its grant, a turn once it is prepared. A turn refused before that gives
   the block to the next one.
-- Long requests of other conversations (`session_request`, consultation
-  questions and returns: any input whose author is not a person) above
-  `--option inline-request-max` bytes (default 1500) reach the harness by
-  reference: the kit keeps the whole text in a private file and the prompt
-  carries its first line and the file's path, so they no longer use up what
-  a compaction keeps of user messages.
 - A goal continuation carries the objective in full on the first one of a
   worker, when the revision changes and after a compaction; otherwise a short
   reference to the revision and `goal_get`.
