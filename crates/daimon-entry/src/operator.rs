@@ -365,4 +365,38 @@ mod tests {
         };
         assert!(serve(&host.handle(), "100:8", None, &other).is_none());
     }
+
+    #[test]
+    fn only_the_secret_authorizes() {
+        let secret = "s".repeat(32);
+        assert!(authorized(&secret, Some(&format!("Bearer {secret}"))));
+        assert!(!authorized(&secret, None));
+        assert!(!authorized(&secret, Some(&secret)));
+        assert!(!authorized(
+            &secret,
+            Some(&format!("Bearer {}", "s".repeat(31)))
+        ));
+        assert!(!authorized(
+            &secret,
+            Some(&format!("Bearer {}t", "s".repeat(31)))
+        ));
+    }
+
+    #[test]
+    fn a_renewal_without_a_reason_is_a_bad_invocation() {
+        let args = |a: &[&str]| a.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+        assert_eq!(cli_inner(&args(&[])).unwrap_err().0, 2);
+        assert_eq!(cli_inner(&args(&["c.json"])).unwrap_err().0, 2);
+        assert_eq!(cli_inner(&args(&["c.json", "--reason"])).unwrap_err().0, 2);
+        assert_eq!(
+            cli_inner(&args(&["c.json", "--reason", " "]))
+                .unwrap_err()
+                .0,
+            2
+        );
+        assert_eq!(
+            cli_inner(&args(&["c.json", "--other", "x"])).unwrap_err().0,
+            2
+        );
+    }
 }
