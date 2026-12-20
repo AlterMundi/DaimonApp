@@ -21,10 +21,10 @@ pub(crate) const BOT_BUDGET: &str = "CREATE TABLE IF NOT EXISTS bot_writes(bot T
     CREATE INDEX IF NOT EXISTS bot_writes_at ON bot_writes(bot, at);
     CREATE TABLE IF NOT EXISTS bot_holds(bot TEXT PRIMARY KEY, until INTEGER NOT NULL);";
 
-/// A bot account's allowance: `capacity` writes per `window_ms`, at most
-/// `projection_share` of them projections (reactions, "typing"). A reply is
-/// refused only by a hold or a window full of replies: projections never
-/// take a reply's place (the rule of `daimon_core::budget::SurfaceBudget`).
+/// A bot account's allowance: `capacity` writes per `window_ms`, every kind
+/// counted, at most `projection_share` of them projections (reactions,
+/// "typing"), so `capacity - projection_share` places of every window are
+/// kept for replies (the rule of `daimon_core::budget::SurfaceBudget`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BotBudget {
     /// The window (milliseconds).
@@ -69,11 +69,12 @@ impl FlagStore {
         let (total, projections) = (u(total), u(projections));
         let capacity = budget.capacity.max(1);
         let share = budget.projection_share.min(capacity - 1);
-        let allowed = if projection {
-            projections < share && total < capacity
-        } else {
-            total - projections < capacity
-        };
+        // Never more than `capacity` writes of the bot in a window, of every
+        // kind (review of #1777, round 2: replies did not count the
+        // projections). Replies come first because projections never pass
+        // their share: `capacity - share` places of every window are kept
+        // for replies.
+        let allowed = total < capacity && (!projection || projections < share);
         if !allowed {
             return Ok(Some(first.map_or(now, u).saturating_add(budget.window_ms)));
         }
@@ -161,17 +162,55 @@ mod tests {
         );
         assert_eq!(a.bot_write("bot", 1_200, false, BUDGET)?, None);
         assert_eq!(b.bot_write("bot", 1_300, false, BUDGET)?, None);
-        assert_eq!(b.bot_write("bot", 1_400, false, BUDGET)?, None);
         assert_eq!(
-            a.bot_write("bot", 1_500, false, BUDGET)?,
+            b.bot_write("bot", 1_400, false, BUDGET)?,
             Some(61_000),
-            "a fourth reply in a window of three"
+            "a fourth write in a window of three"
         );
-        // The window moves on: a full window of replies holds a projection
-        // too; the first reply leaving it lets the next one in.
+        // The window moves on: the projection leaving it lets a reply in;
+        // a full window holds a projection too.
+        assert_eq!(a.bot_write("bot", 61_000, false, BUDGET)?, None);
         assert_eq!(a.bot_write("bot", 61_000, true, BUDGET)?, Some(61_200));
-        assert_eq!(a.bot_write("bot", 61_000, false, BUDGET)?, Some(61_200));
         assert_eq!(a.bot_write("bot", 61_200, false, BUDGET)?, None);
+        Ok(())
+    }
+
+    /// Review of #1777, round 2: two entries of one bot, 24 projections
+    /// then 41 replies in one window of 40 admitted 64 writes. Every write
+    /// counts: 40 at most, 16 of them replies.
+    #[test]
+    fn projections_and_replies_together_keep_the_capacity() -> Result<(), FlagError> {
+        let budget = BotBudget {
+            window_ms: 60_000,
+            capacity: 40,
+            projection_share: 24,
+        };
+        let (_dir, mut a, mut b) = two()?;
+        let mut projections = 0;
+        for k in 0..24 {
+            let store = if k % 2 == 0 { &mut a } else { &mut b };
+            if store.bot_write("bot", 1_000 + k, true, budget)?.is_none() {
+                projections += 1;
+            }
+        }
+        let mut replies = 0;
+        for k in 0..41 {
+            let store = if k % 2 == 0 { &mut b } else { &mut a };
+            if store.bot_write("bot", 2_000 + k, false, budget)?.is_none() {
+                replies += 1;
+            }
+        }
+        assert_eq!(projections, 24);
+        assert_eq!(
+            projections + replies,
+            40,
+            "writes admitted in a window of 40"
+        );
+        assert_eq!(
+            a.bot_write("bot", 3_000, false, budget)?,
+            Some(61_000),
+            "a reply in a full window waits for its first write to leave"
+        );
         Ok(())
     }
 }

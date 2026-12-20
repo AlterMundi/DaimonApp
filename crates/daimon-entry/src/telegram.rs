@@ -25,10 +25,10 @@ use std::io::Write as _;
 use std::time::{Duration, Instant};
 
 use daimon_core::host::HostHandle;
-use daimon_core::ids::{OriginalId, Timestamp};
-use daimon_engine_flag::{BotBudget, FlagStore};
+use daimon_core::ids::{DeliveryId, OriginalId, Timestamp};
 use daimon_core::model::{Delivery, Surface, TurnFile};
 use daimon_core::observe::{ReceiptStage, SurfaceReceipt};
+use daimon_engine_flag::{BotBudget, FlagStore};
 use serde_json::{Value, json};
 
 use crate::http::{self, Sent};
@@ -162,8 +162,7 @@ impl Account {
 
     /// Asks for one write; true when it is recorded and may go now.
     fn write(&mut self, projection: bool) -> bool {
-        self.with(|s, bot, now| s.bot_write(bot, now, projection, Self::BUDGET))
-            == Some(None)
+        self.with(|s, bot, now| s.bot_write(bot, now, projection, Self::BUDGET)) == Some(None)
     }
 
     /// A 429 answered one of this entry's writes: every entry of the bot
@@ -208,6 +207,8 @@ pub(crate) fn run(handle: &HostHandle, config: &Config) {
         cursor,
         ..Shown::default()
     };
+    // Pictures refused as photos, owed again as documents.
+    let mut as_document: BTreeSet<DeliveryId> = BTreeSet::new();
     let mut seen = wake.seen();
     loop {
         let pending =
@@ -232,7 +233,19 @@ pub(crate) fn run(handle: &HostHandle, config: &Config) {
                 None => return,
             }
             let sent = if let Some(file) = &d.file {
-                send_file(handle, config, &d, file)
+                let document = as_document.contains(&d.id);
+                let Some(sent) = send_file(handle, config, &d, file, document) else {
+                    // Refused as a photo, which proves it unpublished: owed
+                    // again, first, as a document; that POST asks the
+                    // pacing and the bot's budget like any other (review of
+                    // #1777, round 2).
+                    as_document.insert(d.id.clone());
+                    let id = d.id.clone();
+                    let _ = call(handle, move |core, now| core.delivery_unsent(now, &id));
+                    held = true;
+                    break;
+                };
+                sent
             } else {
                 let mut body = address(&d);
                 body["text"] = json!(d.text);
@@ -245,6 +258,7 @@ pub(crate) fn run(handle: &HostHandle, config: &Config) {
                 )
             };
             limit(&mut account, &sent);
+            as_document.remove(&d.id);
             let id = d.id.clone();
             // Known not written: no connection, or a refusal for the rate limit.
             let unsent = matches!(sent, Sent::Refused | Sent::Answered { status: 429, .. });
@@ -355,8 +369,27 @@ fn project(
                     );
                 }
                 if last(r.stage) {
-                    shown.follow.remove(&r.original);
-                    shown.stage.remove(&r.original);
+                    // Durable: a restart before this is recorded shows the
+                    // final stage again, never leaves it unshown (review of
+                    // #1777, round 2).
+                    let (id, stage) = (r.original.clone(), r.stage);
+                    match call(handle, move |core, now| {
+                        core.surface_receipt_shown(now, &id, stage)
+                    }) {
+                        Some(Ok(())) => {
+                            shown.follow.remove(&r.original);
+                            shown.stage.remove(&r.original);
+                        }
+                        Some(Err(e)) => {
+                            eprintln!(
+                                "daimon-entry: reaction on {} not recorded: {e}",
+                                r.original.0
+                            );
+                            // Shown again on a later pass, and recorded then.
+                            held = true;
+                        }
+                        None => return held,
+                    }
                 } else {
                     shown.stage.insert(r.original.clone(), r.stage);
                 }
@@ -443,27 +476,35 @@ fn address(d: &Delivery) -> Value {
     body
 }
 
-/// A picture goes as a photo. Telegram refuses some (their shape, or what it
-/// cannot decode) with a 400, which proves nothing was published: that one
-/// goes as a document.
-fn send_file(handle: &HostHandle, config: &Config, d: &Delivery, file: &TurnFile) -> Sent {
+/// One POST of a file. A picture goes as a photo. Telegram refuses some
+/// (their shape, or what it cannot decode) with a 400, which proves nothing
+/// was published: `None`, and the caller sends it again as a `document`,
+/// a POST of its own under the pacing and the budget.
+fn send_file(
+    handle: &HostHandle,
+    config: &Config,
+    d: &Delivery,
+    file: &TurnFile,
+    document: bool,
+) -> Option<Sent> {
     let digest = file.digest.clone();
     let Some(Ok(Some(bytes))) = call(handle, move |core, _| core.file(&digest)) else {
         eprintln!("daimon-entry: the bytes of {} are not here", d.id.0);
-        return Sent::Unacknowledged;
+        return Some(Sent::Unacknowledged);
     };
     let upload = |method: &str, field: &str| {
         let (kind, body) = form(&address(d), field, file, &bytes);
         post(config, method, &kind, &body, FILE_WAIT)
     };
     let photo = matches!(file.media_type.as_str(), "image/png" | "image/jpeg");
-    if photo && file.bytes <= MAX_PHOTO {
+    if photo && file.bytes <= MAX_PHOTO && !document {
         let sent = upload("sendPhoto", "photo");
-        if !matches!(sent, Sent::Answered { status: 400, .. }) {
-            return sent;
+        if matches!(sent, Sent::Answered { status: 400, .. }) {
+            return None;
         }
+        return Some(sent);
     }
-    upload("sendDocument", "document")
+    Some(upload("sendDocument", "document"))
 }
 
 /// The form of one upload and its content type. The boundary names the file's
@@ -510,7 +551,10 @@ mod tests {
         let mut pace = Pace::new(every);
         assert!(pace.reply());
         std::thread::sleep(every + Duration::from_millis(20));
-        assert!(!pace.projection(), "a projection one interval after a reply");
+        assert!(
+            !pace.projection(),
+            "a projection one interval after a reply"
+        );
         std::thread::sleep(every);
         assert!(pace.projection(), "a projection on an idle chat");
         assert!(!pace.reply(), "a reply right after a projection");

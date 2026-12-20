@@ -7,12 +7,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::Serialize;
 
 use crate::engine::Core;
+use crate::error::CoreError;
 use crate::events::EventKind;
-use crate::ids::{ConversationId, OriginalId, SessionId, TurnId};
+use crate::ids::{ConversationId, OriginalId, SessionId, Timestamp, TurnId};
 use crate::model::{
-    Attempt, Author, Consultation, Delivery, DeliveryKind, DeliveryState, EarlyStop, Goal, Hold, InputKind,
-    KeptText, LoopPause, Obligation, Phase, Receipts, SessionState, Surface, TurnKind, TurnResult,
-    TurnState,
+    Attempt, Author, Consultation, Delivery, DeliveryKind, DeliveryState, EarlyStop, Goal, Hold,
+    InputKind, KeptText, LoopPause, Obligation, Phase, Receipts, SessionState, Shown, Surface,
+    TurnKind, TurnResult, TurnState,
 };
 
 /// Everything observable about the core's state.
@@ -194,7 +195,18 @@ impl Observation {
 
 /// The stage a surface may show on a person's message (#1776), each backed
 /// by the core's own evidence, never by a guess.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Serialize,
+    serde::Deserialize,
+    schemars::JsonSchema,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum ReceiptStage {
     /// The core received it (its reception receipt).
@@ -251,6 +263,17 @@ fn surface_receipt(o: &crate::model::Original) -> Option<SurfaceReceipt> {
         message: o.return_address.message.clone(),
         stage,
     })
+}
+
+/// A message whose final stage its surface has not confirmed showing.
+fn owed_final(o: &crate::model::Original) -> Option<SurfaceReceipt> {
+    let shown = o.receipts.shown?;
+    let r = surface_receipt(o)?;
+    let final_stage = matches!(
+        r.stage,
+        ReceiptStage::Answered | ReceiptStage::Failed | ReceiptStage::Withdrawn
+    );
+    (final_stage && shown.stage != Some(r.stage)).then_some(r)
 }
 
 /// One turn.
@@ -361,7 +384,53 @@ impl Core {
             .filter(|o| o.surface == surface)
             .filter(|o| !o.phase.is_terminal() || self.awaits_publication(o))
             .filter_map(surface_receipt)
+            .chain(
+                // A final stage the surface has not confirmed it shows
+                // (review of #1777, round 2): a restart between the
+                // publication and the reaction loses nothing.
+                self.state
+                    .originals
+                    .values()
+                    .filter(|o| o.surface == surface && o.phase.is_terminal())
+                    .filter(|o| !self.awaits_publication(o))
+                    .filter_map(owed_final),
+            )
             .collect()
+    }
+
+    /// The surface confirms it shows `stage` on a person's message (review
+    /// of #1777, round 2). Only a final stage is recorded (the others are
+    /// rebuilt from what is in progress): once it is, the message is no
+    /// longer owed its reaction. A stage that is not the message's own is
+    /// ignored.
+    pub fn surface_receipt_shown(
+        &mut self,
+        now: Timestamp,
+        original: &OriginalId,
+        stage: ReceiptStage,
+    ) -> Result<(), CoreError> {
+        let final_stage = matches!(
+            stage,
+            ReceiptStage::Answered | ReceiptStage::Failed | ReceiptStage::Withdrawn
+        );
+        self.run(now, |core| {
+            let o = core
+                .state
+                .originals
+                .get(original)
+                .ok_or_else(|| CoreError::UnknownOriginal(original.clone()))?;
+            let current = surface_receipt(o).map(|r| r.stage);
+            if !final_stage
+                || current != Some(stage)
+                || o.receipts.shown.is_none_or(|s| s.stage == Some(stage))
+            {
+                return Ok(());
+            }
+            let mut o = o.clone();
+            o.receipts.shown = Some(Shown { stage: Some(stage) });
+            core.put_original(o);
+            Ok(())
+        })
     }
 
     /// An answered original whose answer is not published yet: its stage
@@ -399,18 +468,20 @@ impl Core {
         } else {
             let events = self.store().events_after(after, 1_000).unwrap_or_default();
             let next = events.last().map_or(after, |(seq, _)| *seq);
-            ids.extend(events.into_iter().flat_map(|(_, e)| match e.kind {
-                EventKind::OriginalReceived { original, .. }
-                | EventKind::PhaseChanged { original, .. } => vec![original],
-                // A publication settles the originals it covers without a
-                // phase change: the delivery event names them.
-                EventKind::Delivery { delivery, .. } => self
-                    .state
-                    .deliveries
-                    .get(&delivery)
-                    .map(|d| d.covers.clone())
-                    .unwrap_or_default(),
-                _ => Vec::new(),
+            ids.extend(events.into_iter().flat_map(|(_, e)| {
+                match e.kind {
+                    EventKind::OriginalReceived { original, .. }
+                    | EventKind::PhaseChanged { original, .. } => vec![original],
+                    // A publication settles the originals it covers without a
+                    // phase change: the delivery event names them.
+                    EventKind::Delivery { delivery, .. } => self
+                        .state
+                        .deliveries
+                        .get(&delivery)
+                        .map(|d| d.covers.clone())
+                        .unwrap_or_default(),
+                    _ => Vec::new(),
+                }
             }));
             next
         };
