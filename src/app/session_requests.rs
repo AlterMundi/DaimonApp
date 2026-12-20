@@ -729,7 +729,7 @@ pub(super) fn tool_call(
                         return Ok(json!({"kind":"session_request_rejected","admitted":false,
                             "reason":"Supply parent_instruction from inputs, a stable request_id, the destination and scoped text."}));
                     }
-                    let targets=selected(&cfg,&args.selector);
+                    let targets=selected(&app.shared.store,&cfg,&args.selector)?;
                     if targets.len()!=1{ return Ok(json!({"kind":"clarification_required","selector":args.selector,"candidates":targets,"admitted":false})); }
                     if targets[0]!=cfg.entry() && app.shared.store.session_archived(targets[0])? {
                         return Ok(json!({"kind":"session_request_rejected","admitted":false,
@@ -879,19 +879,21 @@ pub(super) fn tool_call(
     recv
 }
 
-/// The topics a selector names, as `session_request` reads it.
+/// The topics a selector names, as `session_request` reads it: the
+/// profile's selector, else a target's whole title (`interaction_select`).
 fn selected(
+    store: &Store,
     cfg: &crate::interaction::InteractionConfig,
     selector: &str,
-) -> Vec<crate::models::SessionKey> {
+) -> Result<Vec<crate::models::SessionKey>> {
     let selector = selector
         .strip_prefix("/self#")
         .or_else(|| selector.strip_prefix('#'))
         .unwrap_or(selector);
     if selector == "general" {
-        vec![cfg.entry()]
+        Ok(vec![cfg.entry()])
     } else {
-        cfg.resolve(selector)
+        store.interaction_select(cfg, selector)
     }
 }
 
@@ -942,7 +944,7 @@ async fn take(app: &App, r: &daimon_engine_flag::Request) -> Result<Option<Strin
     };
     let human = config.human_id;
     let cfg = app.shared.store.interaction_profile(config)?;
-    let targets = selected(&cfg, &asked.selector);
+    let targets = selected(&app.shared.store, &cfg, &asked.selector)?;
     let [target] = targets[..] else {
         return refused(&format!(
             "{} topics match {:?}.",
@@ -958,13 +960,27 @@ async fn take(app: &App, r: &daimon_engine_flag::Request) -> Result<Option<Strin
         .as_deref()
         .and_then(|p| p.strip_prefix("tg:")?.parse().ok());
     let store = &app.shared.store;
-    let parent = update.map(|u| store.new_engine_parent(caller, human, u, app.shared.bot_id));
+    // A conversation born on the new engine has no session here: its parent
+    // gets an inert anchor (`new_engine_parent`), only while the flag says
+    // the new engine owns it.
+    let anchor = flag
+        .foreign(caller)?
+        .then_some(&app.shared.session_defaults);
+    let parent =
+        update.map(|u| store.new_engine_parent(caller, human, u, app.shared.bot_id, anchor));
     let Some(parent) = parent.transpose()?.flatten() else {
         return refused(
             "The request stands on no message of the paired human in the asking topic.",
         );
     };
     let across = flag.door(target)?.is_some();
+    // The requests of the requester the ledger still holds open: the limit of
+    // its original counts those (`session_request_admission`).
+    let open: Vec<String> = flag
+        .open_obligations_of(caller)?
+        .into_iter()
+        .map(|o| o.id)
+        .collect();
     // Its native turn is the consultation.
     let admitted = app.shared.store.session_request_admission(
         caller,
@@ -983,6 +999,7 @@ async fn take(app: &App, r: &daimon_engine_flag::Request) -> Result<Option<Strin
         false,
         None,
         across,
+        Some(&open),
     );
     // Decided unless the store failed; no row: the topic has no session.
     let (call, i, fresh) = match admitted {

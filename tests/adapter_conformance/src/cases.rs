@@ -4,7 +4,7 @@
 use std::time::Duration;
 
 use daimon_core::contract::{
-    Capabilities, ControllerOp, ControllerRefusal, ControllerReply, InterruptSupport,
+    Capabilities, ControllerOp, ControllerRefusal, ControllerReply, DURING_TURN, InterruptSupport,
 };
 use daimon_core::ids::{ConversationId, HarnessName, HumanId, Timestamp};
 use daimon_core::model::{
@@ -126,6 +126,11 @@ pub fn all_cases() -> Vec<Case> {
             name: "interrupt_affects_one_turn",
             needs: |c| c.interrupt.is_some(),
             run: interrupt_one,
+        },
+        Case {
+            name: "steer_emulated_by_a_stop_at_rest",
+            needs: |c| !c.steer && c.interrupt_at_rest,
+            run: steer_by_rest,
         },
         Case {
             name: "relocate_settles_only_when_confirmed",
@@ -773,6 +778,57 @@ fn interrupt_one(a: &AdapterSpec, p: &str, c: &Capabilities) -> Outcome {
     Ok(())
 }
 
+/// Contract 1.11: a person's message during a turn ends it at rest, never
+/// while a tool runs, and runs next with the framing.
+fn steer_by_rest(a: &AdapterSpec, p: &str, c: &Capabilities) -> Outcome {
+    let mut x = ctx(a, p, c)?;
+    let framed = |o: &Observation| {
+        answers(o, "c1", DeliveryKind::Answer)
+            .iter()
+            .any(|t| t.contains(DURING_TURN))
+    };
+    // A tool runs for 1.5 s: the stop waits for its end, so the turn is not
+    // cut. (The reference fixture runs no tool and is always at rest.)
+    let tool = x.say("c1", "Long one [fixture:long_tool,slow=1500]")?;
+    x.wait("running", Duration::from_secs(5), |o| {
+        o.turns.iter().any(|t| t.state == "running")
+    })?;
+    x.idle(400)?;
+    let during = x.say("c1", "Meanwhile")?;
+    x.wait_outcome(&during, "settled")?;
+    let o = x.obs();
+    ensure!(
+        framed(&o),
+        "the message ran without the framing: {:?}",
+        answers(&o, "c1", DeliveryKind::Answer)
+    );
+    let first = x.original(&tool).outcome;
+    if p == "rest" {
+        ensure!(
+            first == "interrupted",
+            "the turn at rest was not stopped: {first}"
+        );
+    } else {
+        ensure!(first == "settled", "the running tool was cut: {first}");
+    }
+    // At rest (no tool): it is stopped, and the message runs at once.
+    let hold = x.say("c1", "Hold [fixture:hold]")?;
+    x.wait("holding", Duration::from_secs(5), |o| {
+        o.turns
+            .iter()
+            .any(|t| t.state == "running" && t.originals.contains(&hold))
+    })?;
+    x.idle(300)?;
+    let now = x.say("c1", "Now")?;
+    x.wait_outcome(&now, "settled")?;
+    ensure!(
+        x.original(&hold).outcome == "interrupted",
+        "the held turn was not stopped at rest: {}",
+        x.original(&hold).outcome
+    );
+    Ok(())
+}
+
 fn relocate(a: &AdapterSpec, p: &str, c: &Capabilities) -> Outcome {
     let mut x = ctx(a, p, c)?;
     let c1 = ConversationId::new("c1");
@@ -1254,7 +1310,17 @@ fn answer_each_surface(a: &AdapterSpec, p: &str, c: &Capabilities) -> Outcome {
             id: HumanId::new("200"),
         },
     )?;
-    for id in [&first, &tg, &web] {
+    // Without a steer, a stop at rest ends the first turn for them (1.11).
+    if !c.steer && c.interrupt_at_rest {
+        x.wait("the first turn over", Duration::from_secs(10), |o| {
+            o.originals
+                .iter()
+                .any(|x| x.id == first && matches!(x.outcome.as_str(), "settled" | "interrupted"))
+        })?;
+    } else {
+        x.wait_outcome(&first, "settled")?;
+    }
+    for id in [&tg, &web] {
         x.wait_outcome(id, "settled")?;
     }
     let o = x.obs();

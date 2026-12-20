@@ -5,15 +5,15 @@ use serde::{Deserialize, Serialize};
 
 use super::brake::waits_on_brake;
 use super::{Core, Effect, binding_key};
-use crate::contract::{Request, TurnInput};
+use crate::contract::{InterruptSupport, Request, TurnInput, during_turn};
 use crate::error::CoreError;
 use crate::events::EventKind;
-use crate::ids::{AttemptId, ConversationId, OriginalId, SessionId, TurnId};
+use crate::ids::{AttemptId, ConversationId, OriginalId, SessionId, Timestamp, TurnId};
 use crate::model::{
     Attachment, Attempt, AttemptState, AttemptVia, Audience, Author, BindingState, Delivery,
-    DeliveryKind, DeliveryState, Evidence, EvidenceKind, FenceReason, InputKind, Obligation,
-    ObligationState, Original, Phase, Receipts, ReturnAddress, Session, SessionState, Surface,
-    SurfaceEnvelope, Turn, TurnKind, TurnResult, TurnState,
+    DeliveryKind, DeliveryState, Evidence, EvidenceKind, FenceReason, InputKind, InterruptCause,
+    Obligation, ObligationState, Original, Phase, Receipts, ReturnAddress, Session, SessionState,
+    Surface, SurfaceEnvelope, Turn, TurnKind, TurnResult, TurnState,
 };
 
 /// An original as a transport hands it to the core.
@@ -66,6 +66,14 @@ fn first_class(o: &Original) -> bool {
 /// conversation's own audience, which already keeps it apart.
 fn alone(o: &Original) -> bool {
     matches!(o.author, Author::Session { .. })
+}
+
+/// Where an original's answer is read: its surface and conversation there.
+fn place(o: &Original) -> (Surface, String) {
+    (
+        o.return_address.surface,
+        o.return_address.conversation.clone(),
+    )
 }
 
 /// The files one turn brings together, as the harnesses take them in one prompt
@@ -288,10 +296,16 @@ impl Core {
         if let Some(turn) = self.live_turn(&sid) {
             if turn.state == TurnState::Running {
                 self.offer_steers(&conv.id, &sid, &turn);
+                self.steer_by_rest(&conv.id, &sid, &turn);
             }
             return;
         }
-        if conv.stop.is_some() || self.held(&conv.id, &sid) {
+        if conv.stop.is_some() {
+            // A stop ends the goal's loop too: a resume waits for no one.
+            self.resume.remove(id);
+            return;
+        }
+        if self.held(&conv.id, &sid) {
             return;
         }
         if self.chain_spent(&conv) && self.queued_of(id).any(waits_on_brake) {
@@ -299,7 +313,9 @@ impl Core {
         }
         let separate = !self.link(&sid).caps().part_audiences;
         let batch = self.next_batch(&conv.id, separate);
-        if !batch.is_empty() {
+        if batch.is_empty() {
+            self.resume_goal_turn(&conv.id, &sid);
+        } else {
             self.start_turn(&sid, &conv.id, &batch);
         }
     }
@@ -462,6 +478,7 @@ impl Core {
                 name,
                 request,
                 parent,
+                ..
             } => {
                 let from = name
                     .as_ref()
@@ -490,7 +507,11 @@ impl Core {
     }
 
     fn start_turn(&mut self, sid: &SessionId, conv: &ConversationId, batch: &[OriginalId]) {
+        // What was queued goes first; the stop hook at its end asks for the
+        // goal's continuation, so the core need not resume it.
+        self.resume.remove(conv);
         let cut = self.last_was_cut(conv);
+        let rested = self.rested_spans(conv);
         let turn_id = TurnId::new(self.next_id("t"));
         let mut inputs = Vec::new();
         for oid in batch {
@@ -506,7 +527,12 @@ impl Core {
                 state: AttemptState::Pending,
                 evidence: Vec::new(),
             });
-            inputs.push(Self::input_for(&o, &aid));
+            let mut input = Self::input_for(&o, &aid);
+            let at = o.receipts.reception;
+            if o.author.is_human() && rested.iter().any(|(from, to)| *from <= at && at <= *to) {
+                input.text = during_turn(&input.text);
+            }
+            inputs.push(input);
             o.attempts.push(aid);
             self.put_original(o);
             self.set_phase(oid, Phase::Submitting);
@@ -524,10 +550,15 @@ impl Core {
             started_at: self.now,
             deadline: self.now.plus(self.config.prepare_deadline_ms),
             interrupt_requested: None,
+            rest_requested: None,
             progress: Vec::new(),
             consultations: Vec::new(),
             stopped_early: None,
             refused: Vec::new(),
+            unread: Vec::new(),
+            read: Vec::new(),
+            heard: Vec::new(),
+            messages: 0,
         });
         self.emit(EventKind::TurnStarted {
             turn: turn_id.clone(),
@@ -587,13 +618,16 @@ impl Core {
             .originals
             .first()
             .and_then(|o| self.state.originals.get(o));
-        // A person's original is never steered into a turn that serves an
-        // internal item (a session-request instruction, a return): each gets
-        // its own turn, as in the old engine, so an internal answer never
-        // becomes the reply to a person (M5 finding 2).
-        if lead.is_some_and(|o| !first_class(o)) {
-            return;
-        }
+        // A person's original is steered only into a turn whose words are
+        // already said at the person's place: every internal item of it (not
+        // only the lead) is answered there, none at an internal address and
+        // none a request that never shares a turn. The harness says every
+        // completed part while the turn runs, the last one too, and each goes
+        // to every person of the turn, so an internal answer otherwise
+        // becomes the reply to a person (M5 finding 2): such a person waits
+        // for a turn of their own. A return of the conversation's own
+        // consultation, told at its home, is one such item: a person writing
+        // there is not left queued behind its run.
         let turn_audience = lead.map_or(Audience::Everyone, |o| o.audience.clone());
         let mut candidates: Vec<Original> = self
             .queued_of(conv)
@@ -603,6 +637,7 @@ impl Core {
                     && first_class(o)
                     && !self.waits_for_input(o)
                     && o.audience == turn_audience
+                    && !self.answered_elsewhere(turn, o)
                     && !self.declined(o, &turn.id)
             })
             .cloned()
@@ -634,6 +669,132 @@ impl Core {
                 },
             );
         }
+    }
+
+    /// Whether a running turn serves an internal item answered elsewhere
+    /// than this original's place: at an internal address, as a request
+    /// that never shares a turn, or at another place.
+    fn answered_elsewhere(&self, turn: &Turn, o: &Original) -> bool {
+        turn.originals
+            .iter()
+            .filter_map(|id| self.state.originals.get(id))
+            .filter(|i| !first_class(i))
+            .any(|i| {
+                alone(i) || i.return_address.surface == Surface::Internal || place(i) != place(o)
+            })
+    }
+
+    /// The emulated steer (contract 1.11): where the harness cannot take a
+    /// message into a running turn but can end one at rest, a person's
+    /// original that comes while a turn runs (received after it started) asks
+    /// that turn, once, to end as soon as nothing it started still runs. The
+    /// original stays queued and
+    /// is the next turn's, led by [`DURING_TURN`]; nothing that turn started
+    /// is cut, and the goal it served goes on after it as after any turn.
+    /// Only a person's own message asks: a consultation's return, a request
+    /// of another conversation or a module's event waits for the end, as
+    /// before. A stopped or held conversation, or a turn already asked to
+    /// stop, asks nothing.
+    fn steer_by_rest(&mut self, conv: &ConversationId, sid: &SessionId, turn: &Turn) {
+        let caps = self.link(sid).caps();
+        if caps.steer
+            || !caps.interrupt_at_rest
+            || caps.interrupt != Some(InterruptSupport::Native)
+            || turn.rest_requested.is_some()
+            || turn.interrupt_requested.is_some()
+        {
+            return;
+        }
+        let stopped = self.state.conversations.get(conv);
+        if stopped.is_none_or(|c| c.stop.is_some()) || self.held(conv, sid) {
+            return;
+        }
+        if !self.may_rest(conv, &turn.id) {
+            return;
+        }
+        let Some(asker) = self
+            .queued_of(conv)
+            .filter(|o| {
+                &o.conversation == conv
+                    && o.phase == Phase::Queued
+                    && o.author.is_human()
+                    && o.refers_to.is_none()
+                    && o.consultation.is_none()
+                    && !self.waits_for_input(o)
+                    // Came while it ran: one queued before it started was left
+                    // out of it on purpose (another audience, too many files)
+                    // and waits for its own turn.
+                    && o.receipts.reception > turn.started_at
+            })
+            .min_by(|a, b| admission(a).cmp(&admission(b)))
+            .map(|o| o.id.clone())
+        else {
+            return;
+        };
+        let mut t = turn.clone();
+        t.rest_requested = Some(self.now);
+        self.put_turn(t);
+        self.emit(EventKind::RestRequested {
+            turn: turn.id.clone(),
+            original: asker,
+        });
+        self.send(
+            sid,
+            Request::InterruptAtRest {
+                turn: turn.id.clone(),
+            },
+        );
+    }
+
+    /// Whether ending this turn at rest keeps every obligation and all known
+    /// work (#1791 review r2). Only a turn of persons' own messages of this
+    /// conversation is ended for a correction: one that answers a
+    /// consultation or a request of another conversation, integrates a
+    /// consultation's return or handles a module's event owes its result
+    /// elsewhere, and that result is not given up for a correction; it ends
+    /// by itself and the message runs after it. And only once the harness took
+    /// every prompt of the turn (accepted): a turn stopped before that ran
+    /// nothing of them, and the next turn would carry the correction alone as
+    /// if their work went on. Until then the request waits; the acceptance
+    /// asks it again.
+    fn may_rest(&self, conv: &ConversationId, turn: &TurnId) -> bool {
+        let attempts = self.attempts_of(turn);
+        let mut carried = attempts.iter().filter(|a| a.state != AttemptState::NotSent);
+        carried.all(|a| {
+            let own = self.state.originals.get(&a.original).is_some_and(|o| {
+                &o.conversation == conv
+                    && o.author.is_human()
+                    && o.consultation.is_none()
+                    && o.refers_to.is_none()
+            });
+            let taken = a.via != AttemptVia::Submit || a.state != AttemptState::ExposedUnconfirmed;
+            own && taken
+        })
+    }
+
+    /// The turns of a conversation that the core asked to end at rest and
+    /// that ended with nothing cut: by themselves, or stopped at rest. Their
+    /// spans: a person's message received within one came during a turn
+    /// whose work went on (`DURING_TURN`).
+    fn rested_spans(&self, conv: &ConversationId) -> Vec<(Timestamp, Timestamp)> {
+        self.state
+            .turns
+            .values()
+            .filter(|t| &t.conversation == conv && t.rest_requested.is_some())
+            .filter(|t| t.interrupt_requested.is_none())
+            .filter_map(|t| match &t.state {
+                TurnState::Finished {
+                    result:
+                        TurnResult::Completed { .. }
+                        | TurnResult::Interrupted {
+                            cause: InterruptCause::Requested,
+                            ..
+                        },
+                    at,
+                } => Some((t.started_at, *at)),
+                _ => None,
+            })
+            .collect()
     }
 
     /// The address a conversation's own notices and continuations go to: the

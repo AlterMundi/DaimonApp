@@ -17,6 +17,7 @@ mod deadline;
 mod files;
 mod handover;
 mod queue;
+mod topics;
 mod turns;
 mod words;
 
@@ -31,11 +32,11 @@ use crate::events::{CoreEvent, EventKind};
 use crate::files::Root;
 use crate::ids::{
     AttemptId, ConsultationId, ConversationId, DeliveryId, HarnessName, HoldId, OriginalId,
-    SessionId, Timestamp, TurnId,
+    SessionId, Timestamp, TopicCreationId, TurnId,
 };
 use crate::model::{
     Attempt, BindingState, Consultation, Conversation, Delivery, DeliveryState, Goal, Hold,
-    Original, Phase, Session, Turn,
+    Original, Phase, Session, TopicCreation, Turn,
 };
 use crate::store::{DocWrite, Store};
 use crate::wake::Wake;
@@ -198,6 +199,8 @@ pub(crate) struct State {
     pub consultations: BTreeMap<ConsultationId, Consultation>,
     pub goals: BTreeMap<ConversationId, Goal>,
     pub holds: BTreeMap<HoldId, Hold>,
+    /// Topics conversations asked to create (#1778).
+    pub topics: BTreeMap<TopicCreationId, TopicCreation>,
     pub bindings: BTreeMap<String, BindingState>,
     pub conformance: BTreeMap<String, ConformanceRecord>,
     pub counter: u64,
@@ -315,6 +318,20 @@ impl Link {
     }
 }
 
+/// A goal the core continues by itself (not stored: see `recover`). After
+/// the core opened, or after a worker that served went away on its own, no
+/// stop hook is left to ask for the goal's next continuation: the core asks
+/// itself once, when the conversation is idle (`Core::resume_goal_turn`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Resume {
+    /// Not before then: a refused resume is tried again later.
+    pub due: Timestamp,
+    /// Resumes refused before work in a row.
+    pub refused: u32,
+    /// The resume turn started for it, while it runs.
+    pub turn: Option<TurnId>,
+}
+
 /// A session that does not open (#1665).
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Failures {
@@ -351,6 +368,9 @@ pub struct Core {
     /// The handover a writer yield was asked for, by conversation (not
     /// stored: after a restart the yield is asked again).
     pub(crate) yield_requested: BTreeMap<ConversationId, String>,
+    /// Goals the core continues by itself once their conversation is idle
+    /// (not stored: `recover` derives them again).
+    pub(crate) resume: BTreeMap<ConversationId, Resume>,
     effects: Vec<Effect>,
     events: Vec<CoreEvent>,
     dirty: BTreeSet<(&'static str, String)>,
@@ -440,6 +460,9 @@ impl State {
         for h in decode::<Hold>(store, "hold")? {
             state.holds.insert(h.id.clone(), h);
         }
+        for t in decode::<TopicCreation>(store, "topic")? {
+            state.topics.insert(t.id.clone(), t);
+        }
         for b in decode::<Keyed<BindingState>>(store, "binding")? {
             state.bindings.insert(b.key, b.value);
         }
@@ -467,6 +490,7 @@ impl State {
             "consultation" => enc(self.consultations.get(&ConsultationId::new(id))),
             "goal" => enc(self.goals.get(&ConversationId::new(id))),
             "hold" => enc(self.holds.get(&HoldId::new(id))),
+            "topic" => enc(self.topics.get(&TopicCreationId::new(id))),
             "binding" => enc(self
                 .bindings
                 .get(id)
@@ -506,6 +530,7 @@ impl Core {
             left: BTreeSet::new(),
             handover_evidence: BTreeMap::new(),
             yield_requested: BTreeMap::new(),
+            resume: BTreeMap::new(),
             effects: Vec::new(),
             events: Vec::new(),
             dirty: BTreeSet::new(),
@@ -594,6 +619,7 @@ impl Core {
         let left = self.left.clone();
         let evidence = self.handover_evidence.clone();
         let requested = self.yield_requested.clone();
+        let resume = self.resume.clone();
         self.depth = 1;
         let outcome = f(self).and_then(|value| {
             self.pump();
@@ -623,6 +649,7 @@ impl Core {
             self.left = left;
             self.handover_evidence = evidence;
             self.yield_requested = requested;
+            self.resume = resume;
             self.state = State::load(&self.store)?;
         }
         outcome
@@ -778,6 +805,10 @@ impl Core {
     pub(crate) fn put_hold(&mut self, v: Hold) {
         self.dirty.insert(("hold", v.id.0.clone()));
         self.state.holds.insert(v.id.clone(), v);
+    }
+    pub(crate) fn put_topic(&mut self, v: TopicCreation) {
+        self.dirty.insert(("topic", v.id.0.clone()));
+        self.state.topics.insert(v.id.clone(), v);
     }
     pub(crate) fn drop_hold(&mut self, id: &HoldId) {
         self.dirty.insert(("hold", id.0.clone()));

@@ -165,6 +165,17 @@ class Agent:
             else:
                 self.update(sessionUpdate='tool_call', toolCallId='t1', title='run', status='completed')
             return self.fail(msg, self.QUOTA)
+        quiet, kept = time.monotonic() + float(d.get('quiet_start') or 0) / 1000.0, []
+        while time.monotonic() < quiet:
+            ev = self.get(0.02)
+            if isinstance(ev, dict) and ev.get('method') == 'session/cancel':
+                self.native.record.setdefault('cancels', []).append('before_work')
+                self.native.save()
+                self.deferred[:0] = kept
+                return self.ok(msg, {'stopReason': 'cancelled'})
+            if ev is not None:
+                kept.append(ev)
+        self.deferred[:0] = kept
         consulted, hook = controller(self.mcp, d, text)
         hold = bool(d.get('hold'))
         delay = float(d.get('slow') or 40) / 1000.0
@@ -198,6 +209,9 @@ class Agent:
             if ev.get('method') == 'session/cancel' and d.get('deaf'):
                 continue
             if ev.get('method') == 'session/cancel':
+                if d.get('quiet_start'):
+                    self.native.record.setdefault('cancels', []).append('at_work')
+                    self.native.save()
                 return self.ok(msg, {'stopReason': 'cancelled'})
             self.deferred.append(ev)
         if d.get('long_tool'):

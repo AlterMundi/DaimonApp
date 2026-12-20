@@ -28,8 +28,9 @@ K8  Codex's answer to an earlier turn/start, late, does not touch the next turn.
 K9  One owner's list of MCP servers (#1630) reaches Codex: a listed server is
     started by the harness with its secret and only its allowed tools, which
     run without an approval; one that fails custody, lacks its secret or its
-    program, or is for another harness is not there, the reason is reported by
-    name, the turn runs, and the secret is in no file, output or command line.
+    program, or is for another harness is not there (so is a DMK binding of
+    another harness's body), the reason is reported by name, the turn runs,
+    and the secret is in no file, output or command line.
     A server gets none of the harness's environment, one that repeats its secret
     in its errors and diagnostics does not expose it, and a reference to a pipe
     nobody writes to holds no turn. Every profile but Codex's, Antigravity's
@@ -199,6 +200,23 @@ K88 While a live Antigravity setter waits for its answer, what the agent sends
     review r5). When the agent dies while the setter waits, its exit comes
     after those reports, once, and the next turn, sent at once or later, and
     with a report of its own, gets only what is its own (#1758 review r6).
+K90 A turn asked to stop at rest (contract 1.11) is not stopped before the
+    agent took its prompt: Antigravity, which says nothing for a while after
+    a prompt, gets its cancel only once it works on it (#1791 review r2).
+K91 A daemon Antigravity was allowed to start between two turns, in a turn of
+    its own that tells nothing more of it, keeps a later turn from rest: a
+    stop at rest does not cut it (#1791 review r5).
+K89 A person's correction reaches the running Codex turn (`turn/steer`, joined)
+    and is owed its own words: the model's next tool is refused until it writes
+    them, also when it completed a message after Codex took the steer and
+    before it read it; a module's steer is owed nothing (#1687).
+K92 Codex tells the core which correction its model read (`steer_read`), and
+    whether its answer came before that read (`unread`), in either order: the
+    words and notices of the turn answer a correction only from its read
+    (#1795 review r5).
+K93 Two corrections to Codex in a row with no words between each have their
+    own refusals and their own notice; a late answer of one read before gives
+    neither again (#1795 review r5).
 K95 Claude and Codex run with their native capabilities; only what conflicts
     with a piece of ours is off: Codex's memories always (DMK), Claude's
     auto-memory when the owner says `auto-memory=off`, and Claude's fast mode,
@@ -258,6 +276,13 @@ import urllib.request
 
 from routes import FIXTURE, ROUTES, adapter_args, program
 
+sys.path.append(str(pathlib.Path(__file__).resolve().parents[1] / 'core_journeys'))
+import run_scope  # noqa: E402
+
+# Fixtures (tmux servers, native_fixture.py, adapters) run in this run's own
+# process group with a per-run TMPDIR; both are gone when the run ends.
+run_scope.isolate('kit')
+
 TARGET = sys.argv[1]
 
 
@@ -307,8 +332,15 @@ def open_req(ws, native=None, conversation='c'):
             'native_session': native, 'seed': None, 'config': {'routes': [], 'placeholders': []}, 'recovering': []}
 
 
+SHORT_FIRST = ('Before you start a long process or tool, first write a short message the person can read while you work: '
+               'what you understood and what you will do.')
+
+
 def own(standing):
-    """The owner's part of what a harness is told it is; the rest is the kit's."""
+    """The owner's part of what a harness is told it is; the rest is the kit's
+    (and the rule a profile adds after it, as ACP's short message first)."""
+    if standing.endswith(SHORT_FIRST):
+        standing = standing[:-len(SHORT_FIRST)].rstrip('\n')
     words, rule = standing.rsplit('\n\n', 1)
     assert rule.endswith('<daimon-file>PATH</daimon-file>'), standing
     return words
@@ -685,7 +717,16 @@ def k9():
     root = pathlib.Path(tempfile.mkdtemp(prefix='kit-k9-'))
     state, ws = root / 'state', root / 'ws'
     ws.mkdir()
-    servers = [*listed(root), {'name': 'elsewhere', 'command': sys.executable, 'args': [MCP_SERVER], 'harnesses': ['claude']}]
+    claude_body = {'schema': 'hmk.deep-recall.binding/v1', 'being_ref': 'b', 'body_ref': 'claude:host:being',
+                   'pools': [{'name': 'main', 'database': '/nonexistent/library.db'}]}
+    (root / 'claude-dmk.json').write_text(json.dumps(claude_body))
+    (root / 'claude-dmk.json').chmod(0o600)
+    # A DMK entry copied from a Claude topic: Codex would read as Claude's body.
+    copied = {'name': 'copied', 'command': sys.executable, 'args': [MCP_SERVER],
+              'custody': {'kind': 'dmk_recall', 'binding': str(root / 'claude-dmk.json'), 'being_ref': 'b',
+                          'body_ref': 'claude:host:being'}}
+    servers = [*listed(root), {'name': 'elsewhere', 'command': sys.executable, 'args': [MCP_SERVER], 'harnesses': ['claude']},
+               copied]
     with open(root / 'stderr', 'w') as err:
         w = Worker('codex', str(state), 'codex', ['--env', 'HARNESS_ONLY=1', '--env', 'HOME=/nonexistent',
                                                   '--mcp-servers', owner_list(root, servers)], err)
@@ -713,7 +754,8 @@ def k9():
         assert report['harness'] == 'codex', report
         got = {s['name']: (s['state'], s.get('reason', '')) for s in report['servers']}
         assert got['good'][0] == got['plain'][0] == 'configured' and got['elsewhere'][0] == 'not_selected', got
-        for name, reason in (('exposed', 'custody'), ('secretless', 'env'), ('stuck', 'env'), ('gone', 'command')):
+        for name, reason in (('exposed', 'custody'), ('secretless', 'env'), ('stuck', 'env'), ('gone', 'command'),
+                             ('copied', 'body of another harness')):
             assert got[name][0] == 'left_out' and reason in got[name][1], f'{name}: {got[name]}'
         assert str(root) not in json.dumps(report), f'a reason repeats a path: {got}'
         kept = [p for p in [*state.rglob('*'), root / 'stderr'] if p.is_file() and TOKEN in p.read_text(errors='replace')]
@@ -1226,6 +1268,116 @@ def k18():
         shutil.rmtree(root, ignore_errors=True)
 
 
+def k89():
+    root = pathlib.Path(tempfile.mkdtemp(prefix='kit-k89-'))
+    state, ws = root / 'state', root / 'ws'
+    ws.mkdir()
+    w = Worker('codex', str(state), 'codex')
+
+    def effects(name):
+        return [x for p in state.glob('native-*.json') for x in json.loads(p.read_text()).get('effects', [])
+                if x['for'] == name]
+    try:
+        w.send(open_req(str(ws)))
+        assert w.wait('opened', 30), 'did not open'
+        # The answer (ack), the read, a message and a tool in any order
+        # (review r2): owed from the read, a tool before it runs, a late ack
+        # owes nothing words already answered. `early`: whether that tool ran.
+        cases = (('t1', 'In red', '', 'human:1', 1, None), ('t2', 'In blue', ',said_before_read', 'human:1', 1, None),
+                 ('t3', 'Look around', '', 'module:heartbeat', 0, None),
+                 ('t4', 'In green', ',steer_seq=read+tool+ack', 'human:1', 1, False),
+                 ('t5', 'In gold', ',steer_seq=read+said+ack', 'human:1', 0, None),
+                 ('t6', 'In grey', ',steer_seq=ack+tool+read', 'human:1', 1, True),
+                 ('t7', 'In pink', ',steer_seq=ack+said+tool+read', 'human:1', 1, True))
+        for tid, name, more, author, refusals, early in cases:
+            submit(w, tid, 'Long job [fixture:work_first=speak,tool_ms=100,slow=2500]')
+            seen = []
+            assert w.wait('message', 10, seen), 'no words for the first message'
+            s = steer(tid, 'a-' + name, f'{name} [fixture:work_first=obey,tool_ms=100{more}]')
+            s['input']['author'] = author
+            w.send(s)
+            assert w.wait('outcome', 20, seen), 'no outcome'
+            acks = [e['ack'] for e in seen if e['event'] == 'steered']
+            assert acks == ['incorporated'], seen
+            did = [x for x in effects(name) if 'refusals' in x]
+            assert did and did[0]['refusals'] == refusals, did
+            assert [x['early'] for x in effects(name) if 'early' in x] == ([] if early is None else [early]), did
+            texts = [e['text'] for e in seen if e['event'] == 'message']
+            assert (f'Understood: {name}' in texts) == bool(refusals or early is False), texts
+            assert not [e for e in seen if e['event'] == 'silent'], seen
+    finally:
+        w.close()
+        shutil.rmtree(root, ignore_errors=True)
+
+
+def k92_worker(body):
+    root = pathlib.Path(tempfile.mkdtemp(prefix='kit-k92-'))
+    state, ws = root / 'state', root / 'ws'
+    ws.mkdir()
+    w = Worker('codex', str(state), 'codex')
+
+    def effects(name):
+        return [x for p in state.glob('native-*.json') for x in json.loads(p.read_text()).get('effects', [])
+                if x['for'] == name]
+
+    def run(tid, steers):
+        submit(w, tid, 'Long job [fixture:work_first=speak,tool_ms=100,slow=6000]')
+        seen = []
+        assert w.wait('message', 10, seen), 'no words for the first message'
+        for name, more in steers:
+            w.send(steer(tid, f'a-{tid}-{name}', f'{name} [fixture:work_first=mute,tool_ms=100{more}]'))
+        assert w.wait('outcome', 30, seen), 'no outcome'
+        return seen
+    try:
+        w.send(open_req(str(ws)))
+        assert w.wait('opened', 30), 'did not open'
+        body(run, effects)
+    finally:
+        w.close()
+        shutil.rmtree(root, ignore_errors=True)
+
+
+def k92_order(seen):
+    out = []
+    for e in seen:
+        if e['event'] == 'steered':
+            out.append('ack-unread' if e.get('unread') else 'ack')
+        elif e['event'] == 'steer_read':
+            out.append('read')
+        elif e['event'] == 'message' and e['text'] == 'Still on it':
+            out.append('said')
+        elif e['event'] == 'silent':
+            out.append('silent')
+    return out
+
+
+def k92():
+    def body(run, effects):
+        # ACK, earlier words, read, a silent tool.
+        seen = run('t1', [('In red', ',steer_seq=ack+said+read')])
+        assert k92_order(seen) == ['ack-unread', 'said', 'read', 'silent'], k92_order(seen)
+        assert [e['attempt'] for e in seen if e['event'] == 'steer_read'] == ['a-t1-In red'], seen
+        # Read, words, ACK: the answer says nothing is unread, and nothing
+        # is left without words.
+        seen = run('t2', [('In gold', ',steer_seq=read+said+ack')])
+        assert k92_order(seen) == ['read', 'said', 'ack'], k92_order(seen)
+    k92_worker(body)
+
+
+def k93():
+    def body(run, effects):
+        # Two corrections in a row, no words between.
+        seen = run('t1', [('Red', ''), ('Blue', '')])
+        assert [x['refusals'] for x in effects('Red')] == [2], effects('Red')
+        assert [x['refusals'] for x in effects('Blue')] == [2], effects('Blue')
+        assert len([e for e in seen if e['event'] == 'silent']) == 2, k92_order(seen)
+        # A late answer of a correction read and told before it.
+        seen = run('t2', [('Rose', ''), ('Navy', ',steer_seq=read+tool+tool+tool+ack')])
+        assert [x['early'] for x in effects('Navy') if 'early' in x] == [False, False, True], effects('Navy')
+        assert [e['event'] for e in seen if e['event'] in ('silent', 'steered')] == ['steered', 'silent', 'silent', 'steered'], seen
+    k92_worker(body)
+
+
 def k20():
     def body(w, state, ws, native):
         for r in turn('t1', 'One'):
@@ -1661,6 +1813,33 @@ def k87():
                 assert len(said) == steps and bool(answer(got)) == (steps > 0 or not empty), (case, got)
                 assert len(a.record()['prompts']) == 1, 'a prompt reached agy while it worked'
                 assert 'Include the cost' in answer(a.run('t2', 'Include the cost please'))[0], a.seen
+
+
+def k90():
+    with Agy() as a:
+        a.open()
+        a.submit('t1', 'Job [fixture:quiet_start=800,step_words=1,slow=1500]')
+        a.w.send({'op': 'interrupt_at_rest', 'turn': 't1'})
+        got = a.outcome('t1')
+        cancels = a.record().get('cancels', [])
+        assert 'before_work' not in cancels, (cancels, got)
+        # At rest once it works on it: stopped then, nothing cut.
+        assert cancels == ['at_work'] and got['result'] == 'interrupted', (cancels, got)
+
+
+def k91():
+    with Agy() as a:
+        a.open()
+        assert answer(a.run('t1', 'Hello [fixture:own_daemon=1]')), a.seen
+        end = time.time() + 10
+        while time.time() < end and a.record().get('own_daemon') is None:
+            time.sleep(0.05)
+        assert a.record().get('own_daemon') == 'allow_once', a.record()
+        a.submit('t2', 'Job [fixture:quiet_start=200,step_words=1,slow=1500]')
+        a.w.send({'op': 'interrupt_at_rest', 'turn': 't2'})
+        got = a.outcome('t2')
+        # Not at rest: the daemon would end with a cancel.
+        assert a.record().get('cancels', []) == [] and got['result'] == 'completed', (a.record().get('cancels'), got)
 
 
 def k88():
@@ -3780,6 +3959,11 @@ def main():
                      ('K86 Antigravity\'s words reach the person when its step ends', k86),
                      ('K87 a correction for Antigravity waits for the next turn', k87),
                      ('K88 what agy sends while a setter waits keeps its turn', k88),
+                     ('K90 a turn asked to rest is not stopped before the agent took its prompt', k90),
+                     ('K91 a daemon allowed between turns keeps a later turn from rest', k91),
+                     ('K89 a person\'s correction to Codex is owed its own words', k89),
+                     ('K92 the core learns which correction Codex read, in either order', k92),
+                     ('K93 each correction Codex read has its own refusals and notice', k93),
                      ('K30 images reach Antigravity', k30),
                      ('K40 Muse has its identity at system rank and runs on the subscription only', k40),
                      ('K41 the owner\'s MCP servers reach Muse, and no others', k41),
