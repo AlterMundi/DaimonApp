@@ -228,6 +228,8 @@ impl Core {
                 });
             }
             core.pause_goal_inner(conversation, by);
+            // A check out for its goal's wait is part of what may still run.
+            core.cancel_checks(conversation);
             if let Some(t) = core.live_turn_of(conversation) {
                 core.request_interrupt(&t, InterruptReason::Human);
             }
@@ -345,6 +347,7 @@ impl Core {
             updated_at: self.now,
             braked: None,
             waiting: None,
+            woken: None,
         };
         let view = goal_view(Some(&goal));
         self.put_goal(goal.clone());
@@ -402,10 +405,10 @@ impl Core {
             if let Some(mut g) = core.state.goals.get(conversation).cloned() {
                 let braked = g.braked.take().is_some();
                 // A human's resume of a waiting goal ends the wait: go on now.
-                let waited = g.waiting.take().is_some();
+                let waited = g.waiting.take();
                 core.outside_input(conversation, &by);
                 if g.status == GoalStatus::Paused
-                    || (g.status == GoalStatus::Active && (braked || waited))
+                    || (g.status == GoalStatus::Active && (braked || waited.is_some()))
                 {
                     g.status = GoalStatus::Active;
                     g.paused_by = None;
@@ -419,6 +422,18 @@ impl Core {
                         revision,
                     });
                     core.sync_goal(&session);
+                    // The goal goes on now, on every harness: no stop hook
+                    // of an idle one would ask for it.
+                    if let Some(wait) = waited {
+                        core.cancel_checks(conversation);
+                        core.oblige(
+                            conversation,
+                            "a person resumed the goal",
+                            &wait.reason,
+                            core.now,
+                            false,
+                        );
+                    }
                 }
             }
             Ok(())
@@ -539,6 +554,7 @@ impl Core {
                 };
                 // The stop hook asked: the core need not resume this goal.
                 self.resume.remove(&session.conversation);
+                self.native_took_wake(&session.conversation, goal_revision);
                 let turn = TurnId::new(self.next_id("t"));
                 self.put_turn(Turn {
                     id: turn.clone(),
@@ -617,6 +633,8 @@ impl Core {
     /// the pump with the session open and ready, no turn live and nothing in
     /// the queue to run.
     pub(crate) fn resume_goal_turn(&mut self, conversation: &ConversationId, sid: &SessionId) {
+        // A wake no turn took is continued, also after a restart.
+        self.arm_wake(conversation);
         let Some(resume) = self.resume.get(conversation).cloned() else {
             return;
         };
@@ -671,10 +689,11 @@ impl Core {
             place,
             surface: None,
             kind: InputKind::Text,
-            text: wake.unwrap_or_else(|| continuation_prompt(&goal.objective)),
+            text: wake
+                .clone()
+                .unwrap_or_else(|| continuation_prompt(&goal.objective)),
             attachments: Vec::new(),
         };
-        self.waits.prompts.remove(conversation);
         self.put_turn(Turn {
             id: turn.clone(),
             session: sid.clone(),
@@ -692,6 +711,9 @@ impl Core {
             stopped_early: None,
             refused: Vec::new(),
         });
+        if wake.is_some() {
+            self.wake_carried(conversation, &turn);
+        }
         self.count_continuation(conversation, &turn);
         self.resume.insert(
             conversation.clone(),

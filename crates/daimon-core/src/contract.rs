@@ -293,11 +293,6 @@ pub enum WaitCondition {
         /// Path.
         path: String,
     },
-    /// A command (no shell) that exits 0.
-    Command {
-        /// Program and arguments.
-        argv: Vec<String>,
-    },
 }
 
 /// Reply to a controller call.

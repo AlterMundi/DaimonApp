@@ -873,6 +873,11 @@ fn run<B: Backend>(b: B, args: Args) -> i32 {
 /// The `goal_wait` tool's arguments as a controller call: one condition at
 /// most, in seconds as the model gives them.
 fn goal_wait(args: &Value) -> Result<ControllerOp, String> {
+    // Not offered (v1): a model-chosen program on the host. Said, not
+    // ignored, so the call is not taken as a wait for a message only.
+    if !args["command"].is_null() {
+        return Err("command is not a goal_wait condition: wait on seconds, unit or file".into());
+    }
     let secs = |k: &str| args[k].as_u64().map(|s| s.saturating_mul(1000));
     let mut on = Vec::new();
     if let Some(after_ms) = secs("seconds") {
@@ -889,14 +894,8 @@ fn goal_wait(args: &Value) -> Result<ControllerOp, String> {
             path: path.to_string(),
         });
     }
-    if let Some(list) = args["command"].as_array() {
-        let words: Option<Vec<String>> = list.iter().map(|a| a.as_str().map(Into::into)).collect();
-        on.push(WaitCondition::Command {
-            argv: words.ok_or("command is a list of strings: the program and its arguments")?,
-        });
-    }
     if on.len() > 1 {
-        return Err("give one condition at most: seconds, unit, file or command".into());
+        return Err("give one condition at most: seconds, unit or file".into());
     }
     Ok(ControllerOp::GoalWait {
         reason: args["reason"].as_str().unwrap_or_default().to_string(),
@@ -2363,5 +2362,33 @@ impl<B: Backend> Driver<B> {
             .filter(|a| a.committed)
             .map(|a| a.id.clone());
         Kit::emit(&AdapterEvent::ControllerCall { call, turn, op });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use daimon_core::contract::{ControllerOp, WaitCondition};
+    use serde_json::json;
+
+    use super::goal_wait;
+
+    #[test]
+    fn goal_wait_takes_one_condition_and_no_command() {
+        let op =
+            goal_wait(&json!({ "reason": "CI", "unit": "ci.service", "deadline_seconds": 60 }));
+        assert_eq!(
+            op,
+            Ok(ControllerOp::GoalWait {
+                reason: "CI".into(),
+                on: WaitCondition::Unit {
+                    unit: "ci.service".into(),
+                    user: false
+                },
+                deadline_ms: Some(60_000),
+                every_ms: None,
+            })
+        );
+        assert!(goal_wait(&json!({ "reason": "x", "command": ["gh", "pr", "checks"] })).is_err());
+        assert!(goal_wait(&json!({ "reason": "x", "seconds": 5, "file": "/a" })).is_err());
     }
 }

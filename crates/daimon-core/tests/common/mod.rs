@@ -32,6 +32,8 @@ pub struct Sim {
     seq: u32,
     /// Conditions of waiting goals handed to the host, for the test to answer.
     pub watches: Vec<(ConversationId, u64, daimon_core::engine::Watch)>,
+    /// Checks the core cancelled.
+    pub unwatched: Vec<u64>,
 }
 
 pub fn caps() -> Capabilities {
@@ -89,6 +91,7 @@ impl Sim {
             version: "v1".into(),
             seq: 0,
             watches: Vec::new(),
+            unwatched: Vec::new(),
         };
         sim.drain();
         sim
@@ -108,6 +111,7 @@ impl Sim {
             // Never the keys of an earlier run: time moves faster than them.
             seq: u32::try_from(now).unwrap(),
             watches: Vec::new(),
+            unwatched: Vec::new(),
         };
         sim.drain();
         sim
@@ -135,6 +139,7 @@ impl Sim {
                     check,
                     watch,
                 } => self.watches.push((conversation, check, watch)),
+                Effect::Unwatch { check } => self.unwatched.push(check),
             }
         }
     }

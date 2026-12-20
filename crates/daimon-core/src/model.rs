@@ -1047,6 +1047,35 @@ pub struct Goal {
     /// a waiting goal resumes as waiting after a restart.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub waiting: Option<GoalWait>,
+    /// A wake not yet taken by a turn: what woke the goal, bound to the
+    /// revision it woke at. Stored, so neither a restart nor a turn refused
+    /// before work loses it; a new revision (a new goal, a pause) voids it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub woken: Option<GoalWake>,
+}
+
+/// What woke a goal, until a turn takes it ([`Goal::woken`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct GoalWake {
+    /// The goal revision it woke at: only a continuation of that revision
+    /// takes it.
+    pub revision: u64,
+    /// What woke it.
+    pub evidence: String,
+    /// Why it had waited.
+    pub reason: String,
+    /// Not before then: after its background work the harness's own turn
+    /// comes first.
+    pub due: Timestamp,
+    /// The harness's own notification reopens the native turn, so a
+    /// continuation the harness asks for takes it too.
+    #[serde(default)]
+    pub native: bool,
+    /// The core's turn that carries it, once one started. A turn that ended
+    /// without taking it (withdrawn, refused before work, lost in a restart)
+    /// leaves it to the next one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn: Option<TurnId>,
 }
 
 /// Why and until when a goal waits ([`Goal::waiting`]).
@@ -1059,7 +1088,7 @@ pub struct GoalWait {
     /// It wakes then anyway, whatever the condition.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deadline: Option<Timestamp>,
-    /// How often a polled condition (unit, file, command) is checked.
+    /// How often a polled condition (unit, file) is checked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub every_ms: Option<u64>,
     /// Who parked it.
@@ -1113,12 +1142,6 @@ pub enum WakeOn {
         /// Absolute path.
         path: String,
     },
-    /// A command that exits 0, run without a shell in the conversation's
-    /// workspace, with a minimal environment and a bounded time.
-    Command {
-        /// Program and arguments.
-        argv: Vec<String>,
-    },
 }
 
 impl WakeOn {
@@ -1139,7 +1162,6 @@ impl WakeOn {
                 if *user { " (user)" } else { "" }
             ),
             Self::File { path } => format!("file {path} present or changed"),
-            Self::Command { argv } => format!("command `{}` exiting 0", argv.join(" ")),
         }
     }
 }
@@ -1395,6 +1417,10 @@ pub struct Automatic {
     pub turn: Option<TurnId>,
     /// The pause, until something new arrives.
     pub paused: Option<LoopPause>,
+    /// What the last continuation that ran no tool said, reduced to its
+    /// letters: one that says the same again made no progress.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub said: Option<String>,
 }
 
 impl Automatic {

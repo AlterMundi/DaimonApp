@@ -361,7 +361,24 @@ impl Core {
             .conversations
             .get(&t.conversation)
             .is_some_and(|c| c.stop.is_some());
-        if stopped || t.interrupt_requested.is_some() || self.held(&t.conversation, sid) {
+        // A continuation is exposed only for the goal as it is now: active,
+        // not waiting, at the revision it was checked against (a pause, a new
+        // goal or a wait between Prepare and Prepared withdraws it).
+        let stale_goal = match t.kind {
+            crate::model::TurnKind::Continuation { goal_revision } => {
+                !self.state.goals.get(&t.conversation).is_some_and(|g| {
+                    g.status == crate::model::GoalStatus::Active
+                        && g.waiting.is_none()
+                        && g.revision == goal_revision
+                })
+            }
+            crate::model::TurnKind::Originals => false,
+        };
+        if stopped
+            || stale_goal
+            || t.interrupt_requested.is_some()
+            || self.held(&t.conversation, sid)
+        {
             self.finish_withdrawn(&t);
             self.send(sid, Request::Interrupt { turn: turn.clone() });
             return;
@@ -568,6 +585,7 @@ impl Core {
         let TurnState::Finished { result, .. } = &turn.state else {
             return;
         };
+        self.wake_ended(&turn, result);
         self.resume_ended(
             &turn,
             match result {

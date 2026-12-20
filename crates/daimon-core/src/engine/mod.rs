@@ -125,6 +125,10 @@ pub struct CoreConfig {
     /// How long the harness's own turn is given after its background work
     /// ended before the core continues the goal itself.
     pub wait_background_grace_ms: u64,
+    /// The longest a goal waits for the harness's background work: it is
+    /// checked again then, whatever the harness reported (a process that
+    /// died without its worker reports nothing more).
+    pub wait_background_max_ms: u64,
 }
 
 impl Default for CoreConfig {
@@ -154,6 +158,7 @@ impl Default for CoreConfig {
             wait_backoff_ms: 60_000,
             wait_backoff_max_ms: 30 * 60 * 1000,
             wait_background_grace_ms: 10 * 60 * 1000,
+            wait_background_max_ms: 2 * 60 * 60 * 1000,
         }
     }
 }
@@ -196,6 +201,12 @@ pub enum Effect {
         check: u64,
         /// What to check.
         watch: Watch,
+    },
+    /// Cancel that check: its report is not taken. The host still reports
+    /// its end ([`Core::watched`]), which a stop waits for.
+    Unwatch {
+        /// The check's number.
+        check: u64,
     },
 }
 

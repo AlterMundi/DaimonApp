@@ -2298,27 +2298,6 @@
             "path"
           ],
           "type": "object"
-        },
-        {
-          "description": "A command (no shell) that exits 0.",
-          "properties": {
-            "argv": {
-              "description": "Program and arguments.",
-              "items": {
-                "type": "string"
-              },
-              "type": "array"
-            },
-            "kind": {
-              "const": "command",
-              "type": "string"
-            }
-          },
-          "required": [
-            "kind",
-            "argv"
-          ],
-          "type": "object"
         }
       ]
     }

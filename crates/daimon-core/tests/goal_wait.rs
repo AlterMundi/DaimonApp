@@ -153,7 +153,9 @@ fn background_work_parks_the_goal_and_its_end_wakes_it() {
     assert_eq!(
         line,
         "goal waiting: 1 background task of the harness pending, wakes on the end of the \
-         harness's background work (Review the PR (local_agent)) or any message"
+         harness's background work (Review the PR (local_agent)) or at 1970-01-01T02:00:01Z \
+         or any message",
+        "a wait for background work has its deadline"
     );
     let goal = &s.obs().goals[0];
     assert_eq!(goal.status, GoalStatus::Active, "waiting is not paused");
@@ -191,7 +193,7 @@ fn the_core_continues_when_no_notification_reopens_the_turn() {
     s.advance(61_000);
     let (_, input) = woken(&mut s, &sid).expect("the core continues");
     assert!(
-        input.text.contains("background work ended"),
+        input.text.contains("no background work left"),
         "{}",
         input.text
     );
@@ -317,17 +319,18 @@ fn a_failed_check_is_tried_again() {
     let (mut s, sid) = with_goal();
     wait(
         &mut s,
-        WaitCondition::Command {
-            argv: vec!["gh".into(), "pr".into(), "checks".into()],
+        WaitCondition::File {
+            path: "/run/ci/done".into(),
         },
         None,
     );
     s.advance(1_000);
     let (_, check, watch) = s.watches.pop().unwrap();
-    assert!(matches!(watch, Watch::Command { workspace, .. } if workspace == "/w/c1"));
+    assert!(matches!(watch, Watch::File { path, .. } if path == "/run/ci/done"));
+    // Also what the host reports when it has no thread to run the check.
     let t = s.t();
     s.core
-        .watched(t, &c("c1"), check, Err("gh: not found".into()))
+        .watched(t, &c("c1"), check, Err("no thread for the check".into()))
         .unwrap();
     s.drain();
     assert!(waiting(&s).is_some());
@@ -376,7 +379,6 @@ fn goal_wait_needs_an_active_goal_and_sane_arguments() {
         WaitCondition::File {
             path: "relative/path".into(),
         },
-        WaitCondition::Command { argv: Vec::new() },
     ] {
         assert_eq!(
             refused(wait(&mut s, on, None)),
@@ -412,7 +414,14 @@ fn a_pause_or_a_human_resume_ends_the_wait() {
     s.core.resume_goal(t, &c("c1"), human()).unwrap();
     s.drain();
     assert_eq!(waiting(&s), None);
-    assert!(ask(&mut s, &sid).is_ok());
+    // It goes on at once, in the core's own turn: no stop hook of an idle
+    // harness would ask.
+    let (_, input) = woken(&mut s, &sid).expect("continued");
+    assert!(
+        input.text.contains("a person resumed the goal"),
+        "{}",
+        input.text
+    );
 }
 
 /// A harness with no native goal (no stop hook asks) is still woken by a
@@ -432,17 +441,27 @@ fn a_wait_wakes_a_harness_without_a_native_goal() {
 
 // ---- the safety net -----------------------------------------------------
 
-/// A continuation that ran no tool does not get another one at once: the
-/// goal waits, twice as long after each one in a row, capped. A turn that
-/// works ends the streak.
+/// A continuation that ran no tool and says the same again ("sin
+/// novedades") does not get another one at once: the goal waits, twice as
+/// long after each one in a row, capped. The first one, and one that says
+/// something new, go on as before (the absence of tools is a weak signal).
 #[test]
-fn an_idle_continuation_backs_off_exponentially() {
+fn a_repeated_idle_continuation_backs_off_exponentially() {
     let (mut s, sid) = with_goal();
     let turn = ask(&mut s, &sid).expect("granted");
     idle_outcome(&mut s, &sid, &turn);
-    let w = s.obs().goals[0].waiting.clone().expect("it waits");
+    assert!(s.obs().goals[0].waiting.is_none(), "one alone says nothing");
+    let turn = ask(&mut s, &sid).expect("granted");
+    idle_outcome(&mut s, &sid, &turn);
+    let w = s.obs().goals[0]
+        .waiting
+        .clone()
+        .expect("the same again: it waits");
     assert_eq!(w.by, WaitBy::Core);
-    assert_eq!(w.reason, "the last continuation ran no tool");
+    assert_eq!(
+        w.reason,
+        "the last 2 continuations ran no tool and said nothing new"
+    );
     assert_eq!(
         w.on,
         WakeOn::Time {
@@ -452,16 +471,19 @@ fn an_idle_continuation_backs_off_exponentially() {
     // The stop hook asks right after: refused, no turn.
     assert_eq!(ask(&mut s, &sid), Err(ContinuationRefusal::Waiting));
     let mut expected = BACKOFF;
-    for n in 2..=4u32 {
+    for n in 3..=4u32 {
         s.advance(expected - 1_000);
         assert!(s.take_prepare(&sid).is_none(), "not before {expected} ms");
         s.advance(1_000);
         let (turn, input) = woken(&mut s, &sid).expect("re-checked");
-        assert!(input.text.contains("ran no tool"), "{}", input.text);
+        assert!(input.text.contains("said nothing new"), "{}", input.text);
         prepared_and_committed(&mut s, &sid, &turn);
         idle_outcome(&mut s, &sid, &turn);
         let w = s.obs().goals[0].waiting.clone().expect("it waits again");
-        assert_eq!(w.reason, format!("the last {n} continuations ran no tool"));
+        assert_eq!(
+            w.reason,
+            format!("the last {n} continuations ran no tool and said nothing new")
+        );
         expected *= 2;
         assert_eq!(
             w.on,
@@ -476,6 +498,35 @@ fn an_idle_continuation_backs_off_exponentially() {
     prepared_and_committed(&mut s, &sid, &turn);
     idle_outcome(&mut s, &sid, &turn);
     assert!(s.obs().goals[0].waiting.is_none());
+    assert_eq!(ask(&mut s, &sid), Err(ContinuationRefusal::Braked));
+}
+
+/// Decision (a): continuations that run no tool but say something new each
+/// time are treated as before the back-off: granted at once, and paused only
+/// by the loop brake's idle bound.
+#[test]
+fn text_only_steps_are_not_slowed_by_the_back_off() {
+    let (mut s, sid) = with_goal();
+    for n in 1..=5 {
+        let turn = ask(&mut s, &sid).unwrap_or_else(|r| panic!("step {n} refused: {r:?}"));
+        s.event(
+            &sid,
+            AdapterEvent::Outcome {
+                turn,
+                result: TurnResult::Completed {
+                    parts: vec![ResultPart {
+                        text: format!("Section {} drafted: {}", n, "abcdefgh".get(..n).unwrap()),
+                        audience: None,
+                    }],
+                    files: Vec::new(),
+                },
+                ran_tool: Some(false),
+                stopped_early: None,
+            },
+        );
+        assert!(s.obs().goals[0].waiting.is_none(), "step {n} was slowed");
+        s.advance(30_000);
+    }
     assert_eq!(ask(&mut s, &sid), Err(ContinuationRefusal::Braked));
 }
 
@@ -554,4 +605,269 @@ fn a_background_wait_becomes_a_timed_recheck_after_a_restart() {
     assert!(w.reason.contains("ended with the worker"), "{}", w.reason);
     s.advance(BACKOFF);
     assert!(woken(&mut s, &sid).is_some(), "checked again");
+}
+
+// ---- review round 3 (#1798): the wake is durable and bound to its revision ----
+
+/// Finding 1: a wake is bound to the goal revision it woke at. The goal is
+/// replaced while a hold keeps the wake's turn from starting: no turn ever
+/// carries the old goal's evidence or objective.
+#[test]
+fn a_replaced_goal_never_receives_the_old_wake() {
+    let (mut s, sid) = with_goal();
+    wait(&mut s, WaitCondition::Time { after_ms: 5_000 }, None);
+    let t = s.t();
+    let hold = s
+        .core
+        .place_hold(
+            t,
+            &daimon_core::model::HoldScope::Conversation { id: c("c1") },
+            "test".into(),
+            "test".into(),
+            600_000,
+            false,
+        )
+        .unwrap();
+    s.advance(6_000);
+    assert!(s.obs().goals[0].woken.is_some(), "the wake is stored");
+    assert!(s.take_prepare(&sid).is_none(), "held");
+    let t = s.t();
+    s.core
+        .set_goal(t, &c("c1"), "write the docs".into(), human())
+        .unwrap();
+    s.drain();
+    let t = s.t();
+    s.core.release_hold(t, &hold).unwrap();
+    s.drain();
+    s.advance(60_000);
+    while let Some((_, inputs)) = s.take_prepare(&sid) {
+        for input in inputs {
+            assert!(!input.text.contains("CI of the PR runs"), "{}", input.text);
+            assert!(!input.text.contains("ship it"), "{}", input.text);
+        }
+    }
+    assert!(s.obs().goals[0].woken.is_none(), "the old wake is void");
+}
+
+/// Finding 2: a pause between the wake turn's Prepare and its Prepared:
+/// the turn is withdrawn, nothing is committed.
+#[test]
+fn a_pause_before_commit_withdraws_the_wake_turn() {
+    let (mut s, sid) = with_goal();
+    wait(&mut s, WaitCondition::Time { after_ms: 5_000 }, None);
+    s.advance(6_000);
+    let (turn, _) = woken(&mut s, &sid).expect("prepared");
+    let t = s.t();
+    s.core.pause_goal(t, &c("c1"), &human()).unwrap();
+    s.drain();
+    s.event(&sid, AdapterEvent::Prepared { turn: turn.clone() });
+    assert!(
+        s.take_request(&sid, |r| matches!(r, Request::Commit { .. }))
+            .is_none(),
+        "nothing committed for a paused goal"
+    );
+    assert!(
+        s.take_request(
+            &sid,
+            |r| matches!(r, Request::Interrupt { turn: t } if t == &turn)
+        )
+        .is_some(),
+        "the adapter drops what it prepared"
+    );
+    let t = s.obs().turns.into_iter().find(|t| t.id == turn).unwrap();
+    assert_eq!(t.state, "withdrawn", "{t:?}");
+}
+
+/// Finding 2, same piece: a goal replaced between Prepare and Prepared.
+#[test]
+fn a_new_goal_before_commit_withdraws_the_continuation() {
+    let (mut s, sid) = with_goal();
+    wait(&mut s, WaitCondition::Time { after_ms: 5_000 }, None);
+    s.advance(6_000);
+    let (turn, _) = woken(&mut s, &sid).expect("prepared");
+    let t = s.t();
+    s.core
+        .set_goal(t, &c("c1"), "something else".into(), human())
+        .unwrap();
+    s.drain();
+    s.event(&sid, AdapterEvent::Prepared { turn });
+    assert!(
+        s.take_request(&sid, |r| matches!(r, Request::Commit { .. }))
+            .is_none()
+    );
+}
+
+fn plain() -> Capabilities {
+    Capabilities {
+        native_goal: None,
+        ..caps()
+    }
+}
+
+/// Finding 3 (i): the core restarts between the wake turn's Prepare and its
+/// Commit, on a harness without a native goal: the wake is not lost.
+#[test]
+fn a_wake_survives_a_restart_before_commit() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("core.db");
+    let (mut s, sid) = with_goal_in(Store::open(&path).unwrap(), plain());
+    wait(&mut s, WaitCondition::Time { after_ms: 5_000 }, None);
+    s.advance(6_000);
+    assert!(woken(&mut s, &sid).is_some(), "prepared, never committed");
+    let now = s.now + 10;
+    drop(s);
+    let mut s = Sim::reopen(&path, cfg(), plain(), now);
+    s.boot(&sid);
+    s.advance(10_000);
+    let (_, input) = woken(&mut s, &sid).expect("the wake is carried again");
+    assert!(input.text.contains("its time came"), "{}", input.text);
+}
+
+/// Finding 3 (ii): the wake turn is refused before any work (busy, quota):
+/// the next one carries the wake, on a harness without a native goal.
+#[test]
+fn a_wake_refused_before_work_is_carried_again() {
+    let (mut s, sid) = with_goal_in(Store::memory().unwrap(), plain());
+    wait(&mut s, WaitCondition::Time { after_ms: 5_000 }, None);
+    s.advance(6_000);
+    let (turn, _) = woken(&mut s, &sid).unwrap();
+    prepared_and_committed(&mut s, &sid, &turn);
+    s.outcome(
+        &sid,
+        &turn,
+        TurnResult::RefusedBeforeWork {
+            reason: daimon_core::model::RefusalReason::Busy,
+            reset: None,
+        },
+    );
+    assert!(s.obs().goals[0].woken.is_some(), "not taken");
+    s.advance(10 * 60 * 1000);
+    let (turn, input) = woken(&mut s, &sid).expect("carried again");
+    assert!(input.text.contains("its time came"));
+    prepared_and_committed(&mut s, &sid, &turn);
+    s.complete(&sid, &turn, "done");
+    assert!(s.obs().goals[0].woken.is_none(), "taken once it ran");
+    s.advance(10 * 60 * 1000);
+    assert!(s.take_prepare(&sid).is_none());
+}
+
+/// Finding 3 (iii): a person resumes a waiting goal on a harness without a
+/// native goal (no stop hook would ask): the core continues it.
+#[test]
+fn a_person_resuming_a_waiting_goal_continues_it_on_every_harness() {
+    let (mut s, sid) = with_goal_in(Store::memory().unwrap(), plain());
+    wait(&mut s, WaitCondition::Message, None);
+    let t = s.t();
+    s.core.resume_goal(t, &c("c1"), human()).unwrap();
+    s.drain();
+    let (_, input) = woken(&mut s, &sid).expect("continued");
+    assert!(
+        input.text.contains("a person resumed the goal"),
+        "{}",
+        input.text
+    );
+}
+
+/// Finding 4: a stop with a check out is not confirmed until the check
+/// ends; the check is cancelled and its report not taken.
+#[test]
+fn a_stop_waits_for_and_cancels_a_check_out() {
+    let (mut s, _) = with_goal();
+    wait(
+        &mut s,
+        WaitCondition::Unit {
+            unit: "ci.service".into(),
+            user: false,
+        },
+        None,
+    );
+    s.advance(1_000);
+    let (_, check, _) = s.watches.pop().expect("a check out");
+    let t = s.t();
+    s.core.stop(t, &c("c1"), &human()).unwrap();
+    s.drain();
+    assert_eq!(s.unwatched, vec![check], "the host is told to cancel it");
+    let state = |s: &Sim| s.obs().conversations[0].stop_state.clone();
+    assert_eq!(state(&s).as_deref(), Some("stopping"));
+    let t = s.t();
+    s.core
+        .watched(
+            t,
+            &c("c1"),
+            check,
+            Ok(Some("unit ci.service is inactive".into())),
+        )
+        .unwrap();
+    s.drain();
+    assert_eq!(state(&s).as_deref(), Some("stopped"));
+    assert!(
+        s.obs().goals[0].woken.is_none(),
+        "a cancelled check wakes nothing"
+    );
+}
+
+/// Finding 4: a wait replaced while its check is out: no second check runs
+/// beside it, and the old one's report is not taken.
+#[test]
+fn a_replaced_wait_never_runs_two_checks_at_once() {
+    let (mut s, sid) = with_goal();
+    wait(
+        &mut s,
+        WaitCondition::Unit {
+            unit: "a.service".into(),
+            user: false,
+        },
+        None,
+    );
+    s.advance(1_000);
+    let (_, first, _) = s.watches.pop().unwrap();
+    wait(
+        &mut s,
+        WaitCondition::File {
+            path: "/run/b".into(),
+        },
+        None,
+    );
+    assert_eq!(s.unwatched, vec![first]);
+    s.advance(60_000);
+    assert!(s.watches.is_empty(), "not beside the one out");
+    let t = s.t();
+    s.core
+        .watched(t, &c("c1"), first, Ok(Some("a is inactive".into())))
+        .unwrap();
+    s.drain();
+    assert!(
+        waiting(&s).unwrap().contains("/run/b"),
+        "the old report is not taken"
+    );
+    assert!(s.take_prepare(&sid).is_none());
+    s.advance(1_000);
+    let (_, _, watch) = s.watches.pop().expect("the new wait is checked");
+    assert!(matches!(watch, Watch::File { .. }));
+}
+
+/// Finding 5: a wait for background work always has a deadline: if Claude
+/// died without its worker and nothing reports the end, the goal is checked
+/// again then.
+#[test]
+fn a_background_wait_is_timeboxed() {
+    let mut config = cfg();
+    config.wait_background_max_ms = 30 * 60 * 1000;
+    let mut s = Sim::with(config, Store::memory().unwrap(), caps());
+    let sid = s.conversation("c1", "alpha");
+    s.say("c1", "start");
+    s.serve(&sid, "started");
+    let t = s.t();
+    s.core
+        .set_goal(t, &c("c1"), "ship it".into(), human())
+        .unwrap();
+    s.drain();
+    background(&mut s, &sid, &["agent"]);
+    assert_eq!(ask(&mut s, &sid), Err(ContinuationRefusal::Waiting));
+    assert!(waiting(&s).unwrap().contains(" or at "));
+    s.advance(29 * 60 * 1000);
+    assert!(s.take_prepare(&sid).is_none());
+    s.advance(61_000);
+    let (_, input) = woken(&mut s, &sid).expect("checked again at its deadline");
+    assert!(input.text.contains("deadline"), "{}", input.text);
 }

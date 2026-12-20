@@ -77,6 +77,9 @@ pub struct Host {
     unreaped: Vec<Killed>,
     /// Fault injection: reaping attempts that fail.
     fail_waits: u32,
+    /// Checks of waiting goals running on their threads, with the flag that
+    /// cancels each.
+    watches: HashMap<u64, std::sync::Arc<std::sync::atomic::AtomicBool>>,
 }
 
 /// A worker killed and not yet seen to end.
@@ -142,6 +145,7 @@ impl Host {
             resync: Vec::new(),
             unreaped: Vec::new(),
             fail_waits: 0,
+            watches: HashMap::new(),
         };
         host.apply();
         host
@@ -218,6 +222,11 @@ impl Host {
                         check,
                         watch,
                     } => self.watch(conversation, check, watch),
+                    Effect::Unwatch { check } => {
+                        if let Some(cancel) = self.watches.get(&check) {
+                            cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                        }
+                    }
                 }
             }
         }
@@ -228,19 +237,34 @@ impl Host {
     fn watch(&mut self, conversation: ConversationId, check: u64, watch: Watch) {
         self.note(format!("?? {conversation} watch {check}: {watch:?}"));
         let tx = self.tx.clone();
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.watches.insert(check, cancel.clone());
+        let whose = conversation.clone();
         let spawned = std::thread::Builder::new()
             .name("goal-watch".into())
             .spawn(move || {
-                let outcome = look(&watch);
+                let outcome = look(&watch, &cancel);
                 let _ = tx.send(Inbound::Call(Box::new(move |host: &mut Host| {
-                    let now = host.now();
-                    if let Err(e) = host.core.watched(now, &conversation, check, outcome) {
-                        host.note(format!("!! watch {conversation}: {e}"));
-                    }
+                    host.watch_ended(&conversation, check, outcome);
                 })));
             });
+        // No thread: the check ends now, not checked, and is tried again.
         if let Err(e) = spawned {
-            self.note(format!("!! watch thread: {e}"));
+            self.watch_ended(&whose, check, Err(format!("no thread for the check: {e}")));
+        }
+    }
+
+    /// A check ended (or never ran): the core is told, which frees its place.
+    fn watch_ended(
+        &mut self,
+        conversation: &ConversationId,
+        check: u64,
+        outcome: Result<Option<String>, String>,
+    ) {
+        self.watches.remove(&check);
+        let now = self.now();
+        if let Err(e) = self.core.watched(now, conversation, check, outcome) {
+            self.note(format!("!! watch {conversation}: {e}"));
         }
     }
 

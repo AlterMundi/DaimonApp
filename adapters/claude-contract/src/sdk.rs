@@ -702,9 +702,23 @@ impl Sdk {
         let ours = self.proc.as_ref().map(|p| p.generation == generation);
         if ours == Some(true) {
             self.proc = None;
-            return vec![Native::Gone];
+            return self.process_ended();
         }
         Vec::new()
+    }
+
+    /// Claude's process ended (the adapter goes on): its background work
+    /// ended with it, and the core is told, so no goal waits for a
+    /// notification that cannot come.
+    fn process_ended(&mut self) -> Vec<Native> {
+        self.working = false;
+        let mut out = Vec::new();
+        if !self.background.is_empty() {
+            self.background.clear();
+            out.push(Native::Background(Vec::new()));
+        }
+        out.push(Native::Gone);
+        out
     }
 
     pub fn relocate(&mut self, kit: &mut Kit, workspace: &str) -> Result<(), String> {
@@ -833,6 +847,23 @@ mod tests {
             "type": "system", "subtype": "background_tasks_changed", "tasks": [],
         }));
         assert_eq!(background(&none), vec![Vec::<String>::new()]);
+    }
+
+    /// Claude's process dies while the adapter lives: its background tasks
+    /// died with it, and the core is told before the process is gone.
+    #[test]
+    fn a_dead_process_leaves_no_background_work() {
+        let mut sdk = Sdk::default();
+        sdk.background_frame(&json!({
+            "type": "system", "subtype": "background_tasks_changed",
+            "tasks": [{ "task_id": "t1", "description": "agent" }],
+        }));
+        let out = sdk.process_ended();
+        assert_eq!(background(&out), vec![Vec::<String>::new()]);
+        assert!(matches!(out.last(), Some(Native::Gone)));
+        assert!(sdk.idle());
+        // Nothing was pending: only the end.
+        assert_eq!(sdk.process_ended().len(), 1);
     }
 
     fn echo(blocks: &[&str], text: &str) -> bool {
