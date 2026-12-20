@@ -539,3 +539,73 @@ fn a_direct_request_is_taken_by_its_obligation_at_once() {
         "its key holds the withdrawn request"
     );
 }
+
+/// #1783 review: an explicit `CHAT:THREAD` key resolves only as a key,
+/// never to another conversation whose title is that key.
+#[test]
+fn an_explicit_key_never_resolves_to_a_title() {
+    let mut s = FlagStore::memory().unwrap();
+    let old = ConversationKey::topic(100, 8);
+    let new = ConversationKey::topic(100, 9);
+    s.register_conversation(&new, "100:8", 1).unwrap();
+    s.assign(&new, Engine::New, 2).unwrap();
+    assert_eq!(
+        s.conversation_named("100:8").unwrap(),
+        None,
+        "100:8 is the old engine's own conversation"
+    );
+    s.register_conversation(&old, "Old", 3).unwrap();
+    s.assign(&old, Engine::New, 4).unwrap();
+    assert_eq!(
+        s.conversation_named("100:8").unwrap().map(|(k, _)| k),
+        Some(old),
+        "the key, not the title, and not ambiguous"
+    );
+    assert_eq!(
+        s.conversation_named("100:9").unwrap().map(|(k, _)| k),
+        Some(new)
+    );
+}
+
+/// #1783 review: the request, its obligation and its content are written
+/// in one transaction: when the obligation cannot be recorded, nothing is,
+/// and no request is left taken with no executor.
+#[test]
+fn a_direct_request_is_written_whole_or_not_at_all() {
+    let mut s = FlagStore::memory().unwrap();
+    let asked = Request {
+        requester: alpha(),
+        consultation: "c1".into(),
+        body: json!({"selector": "Beta", "text": "?", "parent": null, "private": true}),
+        reason: None,
+    };
+    let direct = Obligation {
+        id: "direct:c1".into(),
+        instruction: "direct-c1".into(),
+        author: json!({"kind": "session_request", "consultation": "c1", "direct": true}),
+        epoch: String::new(),
+        ..obligation()
+    };
+    let content = json!({"text": "?", "parent": null, "report_to_topic": false});
+    // Its id already names another executor: the obligation is refused.
+    let mut other = direct.clone();
+    other.executor = ConversationKey::topic(100, 99);
+    other.author = json!({"kind": "session_request", "consultation": "zz"});
+    s.register_obligation(&other, 1).unwrap();
+    assert!(s.request_direct(&asked, &direct, &content, 2).is_err());
+    assert_eq!(
+        s.requests(None, Some((&alpha(), "c1"))).unwrap(),
+        Vec::<Request>::new(),
+        "no request left taken without its obligation"
+    );
+    // Its content conflicts: nothing either.
+    let mut s = FlagStore::memory().unwrap();
+    s.register_obligation(&direct, 1).unwrap();
+    s.bind_request(&direct.id, &json!({"text": "other"}))
+        .unwrap();
+    assert!(s.request_direct(&asked, &direct, &content, 2).is_err());
+    assert_eq!(
+        s.requests(None, Some((&alpha(), "c1"))).unwrap(),
+        Vec::<Request>::new()
+    );
+}

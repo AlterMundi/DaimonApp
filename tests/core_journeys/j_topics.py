@@ -10,6 +10,11 @@ T2. the answer to a creation is lost and the entry restarts: it is not
     posted again; the conversation is told it is not known.
 T3. a rate limit holds the creation; an answer owed goes first.
 T4. the relay lets a creation only into its chat, and only with a name.
+T5. Telegram creates the topic and recording its owner fails: it stays
+    created with its thread (never "not created", never posted again);
+    only the record is retried, and the conversation hears the same thread.
+G0. a turn with no human message before it creates the topic on its
+    conversation's configured surface (Telegram).
 G1. no human authority is needed (2026-12-19): a turn that serves another
     session's request, with no human original behind it, consults a
     conversation this core does not serve; the request is published in the
@@ -96,6 +101,42 @@ def rate_limited():
         assert len(topics(x)) == 1
 
 
+def owner_conflict():
+    with Rig() as x:
+        key = f'{CHAT}:500'
+        # The next thread the bot gives is already the old engine's.
+        x.flag('assign', key, 'old')
+        x.say('Open a room [fixture:create_topic=Contested]')
+        [made] = wait('the topic', lambda: topics(x))
+        assert made['message_thread_id'] == 500, made
+        [c] = wait('posted, owner not recorded', lambda: [
+            c for c in creations(x) if c['state']['state'] == 'posted' and c['state'].get('assign_error')])
+        assert c['state']['thread'] == '500', c
+        wait('told it exists and the record is retried', lambda: x.texts(f'conversation {key}, thread 500'))
+        assert not x.texts('was not created'), x.texts('Contested')
+        # The cause clears: the record is retried alone.
+        with contextlib.closing(sqlite3.connect(x.root / 'flag.sqlite', timeout=10)) as db:
+            db.execute('DELETE FROM owners WHERE conversation = ?', (key,))
+            db.execute('DELETE FROM journal WHERE conversation = ?', (key,))
+            db.commit()
+        [c] = wait('created', lambda: [c for c in creations(x) if c['state']['state'] == 'created'], 30)
+        assert c['state']['thread'] == '500', c
+        assert owner(x, key)['engine'] == 'new'
+        wait('told created', lambda: x.texts(f'was created: conversation {key}'))
+        assert len(topics(x)) == 1, topics(x)
+
+
+def first_without_human():
+    with Rig(cross_engine=True) as x:
+        x.flag('admit', KEY, 'old', 'session_request', 'return', 'instruction:i1', json.dumps({
+            'instruction': 'i1', 'text': 'Open a room [fixture:create_topic=Quiet]', 'from': f'{CHAT}:7',
+            'from_name': 'Integradora', 'obligation': 'ob1', 'parent': None}))
+        [made] = wait('the topic', lambda: topics(x), 30)
+        assert made['name'] == 'Quiet', made
+        [c] = wait('created', lambda: [c for c in creations(x) if c['state']['state'] == 'created'], 30)
+        assert c['surface'] == 'telegram', c
+
+
 def relay_filter():
     with Rig() as x:
         def post(body):
@@ -137,4 +178,6 @@ if __name__ == '__main__':
          ('T2 a lost answer is never posted again and is told', lost),
          ('T3 a rate limit holds the creation; the answer goes first', rate_limited),
          ('T4 the relay creates topics only in its chat, with a name', relay_filter),
+         ('T5 a failed owner record keeps the created topic; only the record is retried', owner_conflict),
+         ('G0 a turn with no human message creates on the configured surface', first_without_human),
          ('G1 a session request\'s turn consults with no human original', request_consults)])

@@ -174,3 +174,112 @@ fn a_restart_never_posts_again() {
     assert!(s.core.indexes_consistent());
     let _ = c("c1");
 }
+
+/// Review of #1779, finding 1: a conversation whose turn serves only an
+/// inside request (no human has written yet) still creates its topic on its
+/// own configured surface, so the surface's writer posts it.
+#[test]
+fn created_on_the_configured_surface_with_no_human_message() {
+    let mut s = Sim::new();
+    let sid = s.conversation("c1", "alpha");
+    s.session_request("c1", "open a room for the sabios");
+    let (turn, _) = s.start(&sid);
+    let tc = id(&create(&mut s, &sid, &turn, "k1", "SabioAstra"));
+    let pending = s.core.pending_topic_creations(Surface::Telegram);
+    assert_eq!(pending.len(), 1, "{:?}", s.core.topic_creations());
+    assert_eq!(pending[0].id, tc);
+}
+
+/// Review of #1779, finding 2: a Stop before the writer posts withdraws the
+/// creation in the stop's own write: it is never posted, and told once.
+#[test]
+fn a_stop_before_posting_withdraws_it() {
+    let mut s = Sim::new();
+    let sid = s.conversation("c1", "alpha");
+    s.say("c1", "make a room");
+    let (turn, _) = s.start(&sid);
+    let tc = id(&create(&mut s, &sid, &turn, "k", "Room"));
+    assert_eq!(s.core.pending_topic_creations(Surface::Telegram).len(), 1);
+    let t = s.t();
+    s.core
+        .stop(
+            t,
+            &c("c1"),
+            &Author::Human {
+                id: daimon_core::ids::HumanId::new("100"),
+            },
+        )
+        .unwrap();
+    assert_eq!(s.core.pending_topic_creations(Surface::Telegram).len(), 0);
+    let t = s.t();
+    assert!(s.core.topic_creating(t, &tc).is_err());
+    assert!(matches!(state(&s, &tc), TopicCreationState::Failed { .. }));
+    let msgs = told(&s);
+    assert_eq!(msgs.len(), 1, "{msgs:?}");
+    assert!(msgs[0].contains("stopped"), "{msgs:?}");
+}
+
+/// Review of #1779, finding 3: the surface created the topic and the record
+/// of its owner failed. It stays created with its thread (never "not
+/// created", never posted again, even across a restart); only the record
+/// is retried, and when it succeeds the conversation is told the same
+/// thread.
+#[test]
+fn a_failed_owner_record_keeps_the_created_topic() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("core.sqlite");
+    let tc = {
+        let mut s = Sim::with(config(), Store::open(&path).unwrap(), caps());
+        let sid = s.conversation("c1", "alpha");
+        s.say("c1", "make a room");
+        let (turn, _) = s.start(&sid);
+        let tc = id(&create(&mut s, &sid, &turn, "k", "Room"));
+        let t = s.t();
+        s.core.topic_creating(t, &tc).unwrap();
+        let t = s.t();
+        s.core.topic_posted(t, &tc, "501".into()).unwrap();
+        let t = s.t();
+        s.core
+            .topic_assign_failed(t, &tc, "conflict on 100:501".into())
+            .unwrap();
+        // Created: the surface's refusal or a lost answer cannot apply now.
+        let t = s.t();
+        assert!(s.core.topic_failed(t, &tc, "late".into()).is_err());
+        let t = s.t();
+        assert!(s.core.topic_unacknowledged(t, &tc).is_err());
+        let msgs = told(&s);
+        assert_eq!(msgs.len(), 1, "{msgs:?}");
+        assert!(
+            msgs[0].contains("501") && msgs[0].contains("retried"),
+            "{msgs:?}"
+        );
+        // A second failure is not told again.
+        let t = s.t();
+        s.core
+            .topic_assign_failed(t, &tc, "conflict again".into())
+            .unwrap();
+        assert_eq!(told(&s).len(), 1);
+        tc
+    };
+    let mut s = Sim::reopen(&path, config(), caps(), 50_000);
+    assert!(matches!(
+        state(&s, &tc),
+        TopicCreationState::Posted { ref thread, assign_error: Some(_), .. } if thread == "501"
+    ));
+    assert_eq!(s.core.pending_topic_creations(Surface::Telegram).len(), 0);
+    let retry = s.core.pending_topic_assignments(Surface::Telegram);
+    assert_eq!(retry.len(), 1);
+    // A different thread is not this creation.
+    let t = s.t();
+    assert!(s.core.topic_created(t, &tc, "502".into()).is_err());
+    let t = s.t();
+    s.core.topic_created(t, &tc, "501".into()).unwrap();
+    assert!(
+        matches!(state(&s, &tc), TopicCreationState::Created { ref thread, .. } if thread == "501")
+    );
+    assert_eq!(s.core.pending_topic_assignments(Surface::Telegram).len(), 0);
+    let msgs = told(&s);
+    assert_eq!(msgs.len(), 2, "{msgs:?}");
+    assert!(msgs[1].contains("was created: conversation"), "{msgs:?}");
+    assert!(s.core.indexes_consistent());
+}

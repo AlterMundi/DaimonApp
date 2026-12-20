@@ -28,8 +28,8 @@ use daimon_core::engine::Incoming;
 use daimon_core::host::HostHandle;
 use daimon_core::ids::{ConsultationId, ConversationId, Timestamp};
 use daimon_core::model::{
-    Audience, Author, Consultation, ConsultationState, InputKind, ReturnAddress, Surface,
-    Visibility,
+    Audience, Author, ConsultScope, Consultation, ConsultationState, InputKind, ReturnAddress,
+    Surface, Visibility,
 };
 use daimon_core::observe::{LogicalAnswer, Observation};
 use daimon_core::{Core, CoreError};
@@ -112,8 +112,11 @@ fn direct_obligation(c: &Consultation, r: &Request, to: &ConversationKey) -> (Ob
         requester: r.requester.clone(),
         executor: to.clone(),
         instruction: format!("direct-{plain}-{}", c.id),
+        // The chain goes with it (#1783 review): the receiver keeps the
+        // five-hop limit and an arbiter's scope across entries.
         author: json!({"kind": "session_request", "consultation": c.id.as_str(), "from": from,
-            "direct": true, "parent_original": r.body["parent"]}),
+            "direct": true, "parent_original": r.body["parent"], "depth": c.depth,
+            "arbiter": c.scope == ConsultScope::Arbiter}),
         state: "open".into(),
         epoch: String::new(),
     };
@@ -589,6 +592,8 @@ mod tests {
             name: None,
             request: request.into(),
             parent: None,
+            depth: 0,
+            arbiter: false,
         }
     }
 
@@ -730,6 +735,8 @@ mod tests {
                     name: None,
                     request: "r1".into(),
                     parent: None,
+                    depth: 0,
+                    arbiter: false,
                 },
             );
             let (turn, _) = s.start(&sid);
@@ -801,6 +808,29 @@ mod tests {
             receipt: None,
             delivered_by: None,
         }
+    }
+
+    /// #1783 review: a consultation asked directly carries its chain to the
+    /// receiver: its depth and whether it is an arbiter's.
+    #[test]
+    fn a_direct_request_carries_the_consultation_chain() {
+        let store = daimon_core::Store::memory().unwrap_or_else(|e| panic!("{e}"));
+        let (s, _) = asking(store);
+        let view = s.obs();
+        let mut c = view.consultations[0].clone();
+        let to = ConversationKey::new("100:9");
+        let (o, _) = direct_obligation(&c, &request_of(&c, &view), &to);
+        assert_eq!(
+            (o.author["depth"].clone(), o.author["arbiter"].clone()),
+            (json!(0), json!(false))
+        );
+        c.depth = 3;
+        c.scope = ConsultScope::Arbiter;
+        let (o, _) = direct_obligation(&c, &request_of(&c, &view), &to);
+        assert_eq!(
+            (o.author["depth"].clone(), o.author["arbiter"].clone()),
+            (json!(3), json!(true))
+        );
     }
 
     /// A progress leaves the consultation open; the final answer is its
