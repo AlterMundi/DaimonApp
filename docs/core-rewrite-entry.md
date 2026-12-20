@@ -954,7 +954,20 @@ items wait (order kept).
   Gateway takes pending requests on its engine-flag pass through its own
   `session_request`, with the consultation's audience (private: no topic
   report, on any route): it resolves the selector and decides as for any
-  session. What it decides (no such topic, a topic with no session,
+  session. A selector is the profile's own (a stable `tID` or a one-token
+  name) or, when none matches, a target's whole display title, without case
+  and with runs of spaces as one ("Wiggle Stash"); several targets with that
+  title are a clarification, never a pick. A requester born on the new
+  engine (a topic the new core created) has no session in the old store:
+  the human message its request stands on is retained against an inert
+  anchor session made for it then (no native thread, a fresh start forced,
+  no title), only while the flag says the new engine owns it; no worker of
+  the old engine runs it. The limit of local dependencies of one original
+  counts, for a requester of the new engine, only the requests the ledger
+  still holds open (a returned or withdrawn one frees its place): the core
+  bounds its own chains (depth, loop brake, budget), and one human message
+  may drive a long goal of sequential rounds (Ratios, 2026-12-20). The old
+  engine's own turns keep the lifetime bound of 16. What it decides (no such topic, a topic with no session,
   itself, an arbiter, the limit) is final: the request is `refused` in the ledger. An admitted request's
   obligation (`author.consultation`) takes the request in the same ledger
   transaction; a store failure leaves it pending. A Stop withdraws the
