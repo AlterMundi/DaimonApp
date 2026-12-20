@@ -52,6 +52,16 @@ impl Profile {
                 },
                 SteerMode::None,
             ),
+            // As Antigravity over ACP: no steer, but a stop at rest, so the
+            // core emulates the steer (contract 1.11).
+            "rest" => (
+                Capabilities {
+                    part_audiences: false,
+                    interrupt_at_rest: true,
+                    ..minimal
+                },
+                SteerMode::None,
+            ),
             "steer" => (
                 Capabilities {
                     steer: true,

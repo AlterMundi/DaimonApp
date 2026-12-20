@@ -75,6 +75,14 @@ pub enum Author {
         /// read it from its own record. Shown and kept; it gives the
         /// receiver no authority of a human's (#1634).
         parent: Option<HumanParent>,
+        /// How many consultations led to the request on the sender's side
+        /// (#1783 review): the chain-length limit holds across entries.
+        #[serde(default, skip_serializing_if = "is_zero")]
+        depth: u32,
+        /// The request is an arbiter consultation (#1783 review): the turn
+        /// that serves it answers once, with no goal and no forwarding.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        arbiter: bool,
     },
     /// Someone who wrote into the native session directly (`external_writer`).
     ExternalWriter {
@@ -540,6 +548,12 @@ pub struct Turn {
     pub deadline: Timestamp,
     /// When an interrupt was requested and why, if one was.
     pub interrupt_requested: Option<(Timestamp, InterruptReason)>,
+    /// When the core asked it to end at rest for a person's message that
+    /// came meanwhile, where the harness cannot take one into a running turn
+    /// (contract 1.11, emulated steer). Asked once; nothing is stopped by it
+    /// before the turn is at rest, and it may end by itself first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rest_requested: Option<Timestamp>,
     /// Latest progress drafts (bounded).
     pub progress: Vec<String>,
     /// Consultations opened from this turn.

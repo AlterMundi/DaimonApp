@@ -33,6 +33,12 @@ KEYS = {'step_words', 'steer_late', 'steer_order', 'start_reply_late', 'reply', 
         # or after the steer that carries it.
         # work_after is how long it thinks before that.
         'work_first', 'tool_ms', 'work_after',
+        # #1791 review r2: the agent sends nothing for this long after it gets
+        # a prompt (a cancel then finds it before any work).
+        'quiet_start',
+        # #1791 review r5: Antigravity, after the turn, asks to start a daemon
+        # in a turn of its own and sends no update of it.
+        'own_daemon',
         # #1665: a hook of a tool ends Claude's turn (`continue: false`).
         'hook_stop',
         # #1629, Antigravity's face: `asks` asks permission for these MCP

@@ -22,8 +22,9 @@ const QUOTA_REFUSAL: &str = "You have exhausted your quota on this model.";
 const MAX_QUOTA_MESSAGE: usize = 2048;
 const USAGE_DEADLINE: Duration = Duration::from_secs(8);
 const MAX_USAGE_BYTES: u64 = 64 * 1024;
-/// The entry's limit for the owner's words, and the kit's line.
-const MAX_IDENTITY_BYTES: usize = 16 * 1024 + 2 + daimon_adapter_kit::files::RULE.len();
+/// The entry's limit for the owner's words, the kit's line and the adapter's.
+const MAX_IDENTITY_BYTES: usize =
+    16 * 1024 + 2 + daimon_adapter_kit::files::RULE.len() + 2 + crate::SHORT_FIRST.len();
 /// The images a harness takes, and their bounds in one prompt.
 pub(crate) const IMAGES: [&str; 2] = ["image/png", "image/jpeg"];
 const MAX_IMAGES: usize = 8;
@@ -341,13 +342,29 @@ pub(crate) fn allowed(call: &Value, servers: &[Server]) -> bool {
     }
 }
 
+/// What `agy` starts with of its own default customizations (`--option
+/// customizations=`): `default`, or no option, keeps them: its builtin skills
+/// and its swarm plugin, which its Orchestrator mode works with (owner's
+/// policy: a harness keeps its native skills unless they compete with ours).
+/// `none` passes `--include-default-customizations=false`. Either way the
+/// agent starts no MCP server of its own beyond `own_servers`, and only the
+/// tools of the list are granted (`allowed`).
+pub(crate) fn customizations(args: &Args) -> Result<Vec<String>, String> {
+    match args.option("customizations") {
+        None | Some("default") => Ok(Vec::new()),
+        Some("none") => Ok(vec!["--include-default-customizations=false".into()]),
+        Some(other) => Err(format!("customizations {other:?}: default or none")),
+    }
+}
+
 /// The MCP servers the agent would start by itself, from where it looks for
 /// them (see `docs/core-rewrite-entry.md`): their names, when each is one the
 /// owner selected for this harness (`listed`), so that the agent runs nothing
 /// else. Otherwise the place of the first one that is not, or that cannot be
 /// read as a list of servers: a plugin, a file that is not plain JSON.
-/// `agy` 1.6.0 starts the servers of `config/mcp_config.json` also with
-/// `--include-default-customizations=false`.
+/// `agy` 1.6.0 starts the servers of `config/mcp_config.json` with its
+/// default customizations or without them (`customizations`). An empty
+/// `mcp_config.json`, as agy writes it with no servers, starts none.
 pub(crate) fn own_servers(
     args: &Args,
     workspace: &Path,
@@ -393,6 +410,11 @@ pub(crate) fn own_servers(
             }
             continue;
         };
+        // agy writes `mcp_config.json` empty when it has no servers: it starts
+        // none from it (Ratios, 2026-12-19).
+        if path.ends_with("mcp_config.json") && text.iter().all(u8::is_ascii_whitespace) {
+            continue;
+        }
         let servers = path
             .ends_with("mcp_config.json")
             .then(|| serde_json::from_slice::<Value>(&text).ok())

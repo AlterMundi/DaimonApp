@@ -105,6 +105,7 @@ K30 The images of a message reach Antigravity; one that is not at hand refuses
 K31 With an owner's list Antigravity gets the servers of it, and permission for
     their tools only, whether it calls them by name or through call_mcp_tool;
     where it would start servers of its own it is not started (#1629, #1620).
+    It keeps agy's default customizations unless `customizations=none`.
 K40 Muse gets the standing identity at system rank at every start, resume and
     workspace change, never in a prompt, and a turn whose log does not show it
     is uncertain. Without the subscription account no prompt is sent (#1631).
@@ -198,6 +199,12 @@ K88 While a live Antigravity setter waits for its answer, what the agent sends
     review r5). When the agent dies while the setter waits, its exit comes
     after those reports, once, and the next turn, sent at once or later, and
     with a report of its own, gets only what is its own (#1758 review r6).
+K90 A turn asked to stop at rest (contract 1.11) is not stopped before the
+    agent took its prompt: Antigravity, which says nothing for a while after
+    a prompt, gets its cancel only once it works on it (#1791 review r2).
+K91 A daemon Antigravity was allowed to start between two turns, in a turn of
+    its own that tells nothing more of it, keeps a later turn from rest: a
+    stop at rest does not cut it (#1791 review r5).
 K70 If the power goes once the harness has a prompt or a steer, the journal that
     the disk still has says that it may have been given.
 K77 A worker dies after its journal says that the prompt may have been given,
@@ -301,8 +308,15 @@ def open_req(ws, native=None, conversation='c'):
             'native_session': native, 'seed': None, 'config': {'routes': [], 'placeholders': []}, 'recovering': []}
 
 
+SHORT_FIRST = ('Before you start a long process or tool, first write a short message the person can read while you work: '
+               'what you understood and what you will do.')
+
+
 def own(standing):
-    """The owner's part of what a harness is told it is; the rest is the kit's."""
+    """The owner's part of what a harness is told it is; the rest is the kit's
+    (and the rule a profile adds after it, as ACP's short message first)."""
+    if standing.endswith(SHORT_FIRST):
+        standing = standing[:-len(SHORT_FIRST)].rstrip('\n')
     words, rule = standing.rsplit('\n\n', 1)
     assert rule.endswith('<daimon-file>PATH</daimon-file>'), standing
     return words
@@ -1537,7 +1551,8 @@ def k31():
         assert a.record()['asked'] == {'run_command': 'allow_once', 'malformed': 'reject_once', 'daimon/goal_get': yes,
                                        'good/digest': yes, 'good/other': no, 'elsewhere/x': no}, a.record()['asked']
         given = ['daimon', 'good', 'leaky', 'plain', 'remote']
-        assert a.record()['argv'] == ['--include-default-customizations=false'], a.record()['argv']
+        # agy keeps its default customizations (its skills, its swarm plugin).
+        assert a.record()['argv'] == [], a.record()['argv']
         a.w.send({'op': 'relocate', 'workspace': str(a.ws)})
         assert a.w.wait('relocated', 10), 'not relocated'
         a.open(native)
@@ -1554,6 +1569,22 @@ def k31():
         assert a.open(native, [])['event'] == 'opened'
         a.run('t2', 'Work [fixture:asks=mine/x]')
         assert a.record()['asked']['mine/x'] == yes, a.record()['asked']
+
+
+def k31_customizations():
+    """`customizations=none` turns agy's default customizations off, with a
+    list or without one; another value refuses the start."""
+    with Agy() as a:
+        listed_none = ['--mcp-servers', owner_list(a.root, []), '--env', f'HOME={a.root}']
+        off = ['--include-default-customizations=false']
+        for extra in (listed_none, []):
+            for value, argv in (('none', off), ('default', [])):
+                for old in a.state.glob('native-*.json'):
+                    old.unlink()
+                assert a.open(None, [*extra, '--option', f'customizations={value}'])['event'] == 'opened'
+                assert a.record()['argv'] == argv, (value, a.record()['argv'])
+        refused = a.open(None, ['--option', 'customizations=off'])
+        assert refused['event'] == 'open_failed' and 'customizations' in refused.get('reason', ''), refused
 
 
 def k31_early():
@@ -1638,6 +1669,33 @@ def k87():
                 assert len(said) == steps and bool(answer(got)) == (steps > 0 or not empty), (case, got)
                 assert len(a.record()['prompts']) == 1, 'a prompt reached agy while it worked'
                 assert 'Include the cost' in answer(a.run('t2', 'Include the cost please'))[0], a.seen
+
+
+def k90():
+    with Agy() as a:
+        a.open()
+        a.submit('t1', 'Job [fixture:quiet_start=800,step_words=1,slow=1500]')
+        a.w.send({'op': 'interrupt_at_rest', 'turn': 't1'})
+        got = a.outcome('t1')
+        cancels = a.record().get('cancels', [])
+        assert 'before_work' not in cancels, (cancels, got)
+        # At rest once it works on it: stopped then, nothing cut.
+        assert cancels == ['at_work'] and got['result'] == 'interrupted', (cancels, got)
+
+
+def k91():
+    with Agy() as a:
+        a.open()
+        assert answer(a.run('t1', 'Hello [fixture:own_daemon=1]')), a.seen
+        end = time.time() + 10
+        while time.time() < end and a.record().get('own_daemon') is None:
+            time.sleep(0.05)
+        assert a.record().get('own_daemon') == 'allow_once', a.record()
+        a.submit('t2', 'Job [fixture:quiet_start=200,step_words=1,slow=1500]')
+        a.w.send({'op': 'interrupt_at_rest', 'turn': 't2'})
+        got = a.outcome('t2')
+        # Not at rest: the daemon would end with a cancel.
+        assert a.record().get('cancels', []) == [] and got['result'] == 'completed', (a.record().get('cancels'), got)
 
 
 def k88():
@@ -3699,6 +3757,7 @@ def main():
                      ('K25 a worker that could not finish writing who it is can still be ended', k25_short),
                      ('K31 the owner\'s MCP servers reach Antigravity, and no other\'s tools are allowed', k31),
                      ('K31 nothing is granted before the session is set up', k31_early),
+                     ('K31 customizations=none turns agy\'s default customizations off', k31_customizations),
                      ('K26 Antigravity has its identity at system rank, also after a resume', k26),
                      ('K27 Antigravity runs the chosen model and effort', k27),
                      ('K28 Antigravity\'s own turns are published once, with their owner or none', k28),
@@ -3719,6 +3778,8 @@ def main():
                      ('K86 Antigravity\'s words reach the person when its step ends', k86),
                      ('K87 a correction for Antigravity waits for the next turn', k87),
                      ('K88 what agy sends while a setter waits keeps its turn', k88),
+                     ('K90 a turn asked to rest is not stopped before the agent took its prompt', k90),
+                     ('K91 a daemon allowed between turns keeps a later turn from rest', k91),
                      ('K30 images reach Antigravity', k30),
                      ('K40 Muse has its identity at system rank and runs on the subscription only', k40),
                      ('K41 the owner\'s MCP servers reach Muse, and no others', k41),

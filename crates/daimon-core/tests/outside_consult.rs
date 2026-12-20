@@ -173,6 +173,8 @@ fn a_turn_that_serves_another_sessions_request_asks_outside() {
         name: None,
         request: "r1".into(),
         parent: None,
+        depth: 0,
+        arbiter: false,
     };
     s.request_from("c1", "and you?", author);
     let (turn, _) = s.start(&sid);
@@ -202,4 +204,40 @@ fn outside_the_deadline_tells_whether_it_is_still_asked() {
         let told = "No answer yet. Unless a Stop withdrew it, it is still asked; a later answer comes as a session result.";
         assert!(obs.originals.iter().any(|o| o.text == told), "{stopped}");
     }
+}
+
+/// #1783 review: a request from another entry carries the sender's chain.
+/// Its depth counts toward the chain-length limit, so five hops hold across
+/// entries; an arbiter request is answered once, never forwarded.
+#[test]
+fn a_session_request_keeps_its_chain_depth_and_arbiter_scope() {
+    let ask = |depth: u32, arbiter: bool| {
+        let mut s = sim(true);
+        let sid = s.conversation("c1", "alpha");
+        let author = Author::Session {
+            id: "100:7".into(),
+            name: None,
+            request: "r1".into(),
+            parent: None,
+            depth,
+            arbiter,
+        };
+        s.request_from("c1", "and you?", author);
+        let (turn, _) = s.start(&sid);
+        op(&mut s, &sid, &turn, ask_c9())
+    };
+    let limit = config().consult_chain_limit;
+    assert!(matches!(ask(limit - 2, false), ControllerReply::Ok { .. }));
+    assert_eq!(
+        ask(limit - 1, false),
+        ControllerReply::Refused {
+            reason: ControllerRefusal::ConsultationChainTooLong
+        }
+    );
+    assert_eq!(
+        ask(0, true),
+        ControllerReply::Refused {
+            reason: ControllerRefusal::OutOfScope
+        }
+    );
 }
