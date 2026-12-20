@@ -19,6 +19,7 @@
 //! | `consult=CONV` / `arbiter=CONV` | consult another conversation, then say so |
 //! | `consulted_slow=MS` | the consulted side answers after MS |
 //! | `goal=OBJECTIVE` | set the session goal through the controller |
+//! | `goal_consult=CONV` | with `goal=`: the goal's first continuation consults CONV (#1778) |
 //! | `goal_clear` | clear it |
 //! | `create_topic=NAME` | ask the core to create a topic named NAME (#1778) |
 //! | `hook_delay=MS` | the stop hook asks to continue only after MS |
@@ -80,6 +81,7 @@ struct Directives {
     crash_after_accept_once: bool,
     lost_outcome_once: bool,
     consult: Option<(String, ConsultScope)>,
+    goal_consult: Option<String>,
     consulted_slow: Option<u64>,
     goal: Option<String>,
     goal_clear: bool,
@@ -128,6 +130,7 @@ fn parse(text: &str) -> Directives {
                 "arbiter" => d.consult = Some((value, ConsultScope::Arbiter)),
                 "consulted_slow" => d.consulted_slow = value.parse().ok(),
                 "goal" => d.goal = Some(value),
+                "goal_consult" => d.goal_consult = Some(value),
                 "goal_clear" => d.goal_clear = true,
                 "create_topic" => d.create_topic = Some(value),
                 "hook_delay" => d.hook_delay_ms = value.parse().ok(),
@@ -251,6 +254,8 @@ pub struct Fixture {
     current: Option<Current>,
     timers: Vec<(Instant, Timer)>,
     goal: GoalView,
+    /// What the goal's next continuation consults (`goal_consult`, #1778).
+    goal_consult: Option<String>,
     calls: HashMap<RequestId, TurnId>,
     seq: u64,
 }
@@ -270,6 +275,7 @@ impl Fixture {
             lock: None,
             current: None,
             timers: Vec::new(),
+            goal_consult: None,
             goal: GoalView {
                 objective: String::new(),
                 revision: 0,
@@ -432,13 +438,31 @@ impl Fixture {
                 decision,
             } => match decision {
                 ContinuationDecision::Continue { turn } => {
+                    // A goal turn consults on its first continuation (#1778).
+                    let consult = self.goal_consult.take();
+                    let mut waiting = 0;
+                    if let Some(to) = consult {
+                        let call = RequestId::new(self.next("call"));
+                        self.calls.insert(call.clone(), turn.clone());
+                        waiting = 1;
+                        Self::emit(&AdapterEvent::ControllerCall {
+                            call,
+                            turn: Some(turn.clone()),
+                            op: ControllerOp::Consult {
+                                to: ConversationId::new(to),
+                                question: strip(&self.goal.objective),
+                                scope: ConsultScope::Conversation,
+                                visibility: Visibility::Private,
+                            },
+                        });
+                    }
                     self.current = Some(Current {
                         turn: turn.clone(),
                         inputs: Vec::new(),
                         steered: Vec::new(),
                         directives: Directives::default(),
                         committed: true,
-                        waiting: 0,
+                        waiting,
                         consulted: None,
                         continuation: true,
                         lost: false,
@@ -748,6 +772,9 @@ impl Fixture {
                     visibility: Visibility::Private,
                 },
             });
+        }
+        if let Some(to) = c.directives.goal_consult.clone() {
+            self.goal_consult = Some(to);
         }
         if let Some(objective) = c.directives.goal.clone() {
             let call = RequestId::new(self.next("call"));
