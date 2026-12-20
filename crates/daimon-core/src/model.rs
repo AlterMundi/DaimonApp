@@ -896,6 +896,12 @@ pub struct TopicCreation {
     /// be recorded yet (once).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub told_unowned: bool,
+    /// A Stop of its conversation came while it was being posted (review of
+    /// #1779, round 2): if the surface's answer then proves it was never
+    /// posted, it is withdrawn, not asked again (a Resume in between
+    /// included). A confirmed or uncertain post keeps its own outcome.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stopped_while_posting: bool,
 }
 
 /// The consulted side's scope.

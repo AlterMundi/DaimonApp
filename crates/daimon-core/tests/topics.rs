@@ -219,6 +219,103 @@ fn a_stop_before_posting_withdraws_it() {
     assert!(msgs[0].contains("stopped"), "{msgs:?}");
 }
 
+fn human() -> Author {
+    Author::Human {
+        id: daimon_core::ids::HumanId::new("100"),
+    }
+}
+
+/// Review of #1779, round 2: the creation is being posted; a Stop comes;
+/// Telegram answers 429 (the writer reports it unsent); a Resume comes. It
+/// is withdrawn and told, never asked again: the Stop reaches an attempt
+/// in flight whose later answer proves it was never posted. Also across a
+/// restart of the core between the Stop and the answer.
+#[test]
+fn a_stop_reaches_a_creation_in_flight_that_proves_unsent() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("core.sqlite");
+    let mut s = Sim::with(config(), Store::open(&path).unwrap(), caps());
+    let sid = s.conversation("c1", "alpha");
+    s.say("c1", "make a room");
+    let (turn, _) = s.start(&sid);
+    let tc = id(&create(&mut s, &sid, &turn, "k", "Room"));
+    let t = s.t();
+    s.core.topic_creating(t, &tc).unwrap();
+    let t = s.t();
+    s.core.stop(t, &c("c1"), &human()).unwrap();
+    // Still in flight: the Stop does not decide what the surface did.
+    assert!(matches!(
+        state(&s, &tc),
+        TopicCreationState::Creating { .. }
+    ));
+    s.drain();
+    s.exit(&sid);
+    s.boot(&sid);
+    let t = s.t();
+    s.core.resume(t, &c("c1")).unwrap();
+    let t = s.t();
+    s.core.topic_unsent(t, &tc).unwrap();
+    assert!(
+        matches!(state(&s, &tc), TopicCreationState::Failed { ref reason } if reason.contains("stopped")),
+        "{:?}",
+        state(&s, &tc)
+    );
+    assert_eq!(s.core.pending_topic_creations(Surface::Telegram).len(), 0);
+    let msgs: Vec<_> = told(&s)
+        .into_iter()
+        .filter(|m| m.contains("Room"))
+        .collect();
+    assert_eq!(msgs.len(), 1, "{msgs:?}");
+    assert!(msgs[0].contains("not created"), "{msgs:?}");
+    // The mark survives a reopen of the store (a later creation of the same
+    // conversation, posted after the Resume, is asked again as before).
+    s.say("c1", "another room");
+    let (turn, _) = s.start(&sid);
+    let tc2 = id(&create(&mut s, &sid, &turn, "k2", "Room 2"));
+    let t = s.t();
+    s.core.topic_creating(t, &tc2).unwrap();
+    let t = s.t();
+    s.core.topic_unsent(t, &tc2).unwrap();
+    assert_eq!(state(&s, &tc2), TopicCreationState::Requested);
+    let now = s.now + 10;
+    drop(s);
+    let s = Sim::reopen(&path, config(), caps(), now);
+    assert!(matches!(state(&s, &tc), TopicCreationState::Failed { .. }));
+    assert_eq!(state(&s, &tc2), TopicCreationState::Requested);
+}
+
+/// Round 2: a Stop during the post keeps a confirmed post confirmed and a
+/// lost answer uncertain, as before.
+#[test]
+fn a_stop_during_the_post_keeps_confirmed_and_uncertain_outcomes() {
+    let mut s = Sim::new();
+    let sid = s.conversation("c1", "alpha");
+    s.say("c1", "make a room");
+    let (turn, _) = s.start(&sid);
+    let made = id(&create(&mut s, &sid, &turn, "k1", "Made"));
+    let lost = id(&create(&mut s, &sid, &turn, "k2", "Lost"));
+    for tc in [&made, &lost] {
+        let t = s.t();
+        s.core.topic_creating(t, tc).unwrap();
+    }
+    let t = s.t();
+    s.core.stop(t, &c("c1"), &human()).unwrap();
+    let t = s.t();
+    s.core.topic_posted(t, &made, "77".into()).unwrap();
+    let t = s.t();
+    s.core.topic_created(t, &made, "77".into()).unwrap();
+    let t = s.t();
+    s.core.topic_unacknowledged(t, &lost).unwrap();
+    assert!(matches!(
+        state(&s, &made),
+        TopicCreationState::Created { ref thread, .. } if thread == "77"
+    ));
+    assert!(matches!(
+        state(&s, &lost),
+        TopicCreationState::Uncertain { .. }
+    ));
+}
+
 /// Review of #1779, finding 3: the surface created the topic and the record
 /// of its owner failed. It stays created with its thread (never "not
 /// created", never posted again, even across a restart); only the record

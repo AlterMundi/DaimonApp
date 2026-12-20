@@ -20,6 +20,9 @@ use crate::model::{
 
 use super::Core;
 
+/// Why a creation a Stop withdrew was not created.
+const WITHDRAWN: &str = "the conversation was stopped before it was posted";
+
 /// The longest topic name Telegram takes.
 pub(crate) const MAX_TOPIC_NAME: usize = 128;
 
@@ -91,6 +94,7 @@ impl Core {
             created_at: self.now,
             told: false,
             told_unowned: false,
+            stopped_while_posting: false,
         });
         self.emit(EventKind::Topic {
             topic: id.clone(),
@@ -235,9 +239,19 @@ impl Core {
         })
     }
 
-    /// Known not posted (no connection, a rate limit): asked again later.
+    /// Known not posted (no connection, a rate limit): asked again later;
+    /// withdrawn instead when a Stop came while it was being posted (review
+    /// of #1779, round 2), whatever came after the Stop.
     pub fn topic_unsent(&mut self, now: Timestamp, id: &TopicCreationId) -> Result<(), CoreError> {
+        let stopped = self
+            .state
+            .topics
+            .get(id)
+            .is_some_and(|t| t.stopped_while_posting);
         self.topic_transition(now, id, |s, _| match s {
+            TopicCreationState::Creating { .. } if stopped => Some(TopicCreationState::Failed {
+                reason: WITHDRAWN.into(),
+            }),
             TopicCreationState::Creating { .. } => Some(TopicCreationState::Requested),
             _ => None,
         })
@@ -294,8 +308,22 @@ impl Core {
 
     /// A Stop withdraws, in its own write, the creations of the stopped
     /// conversation that were not posted yet: they never start, and the
-    /// conversation is told. One already posted goes on to its answer.
+    /// conversation is told. One being posted goes on to its answer, marked:
+    /// an answer proving it was never posted withdraws it then (review of
+    /// #1779, round 2); a confirmed or uncertain one keeps its outcome.
     pub(crate) fn withdraw_topics(&mut self, conversation: &ConversationId) {
+        let posting: Vec<TopicCreation> = self
+            .state
+            .topics
+            .values()
+            .filter(|t| &t.conversation == conversation && !t.stopped_while_posting)
+            .filter(|t| matches!(t.state, TopicCreationState::Creating { .. }))
+            .cloned()
+            .collect();
+        for mut t in posting {
+            t.stopped_while_posting = true;
+            self.put_topic(t);
+        }
         let requested: Vec<TopicCreation> = self
             .state
             .topics
@@ -305,7 +333,7 @@ impl Core {
             .collect();
         for mut t in requested {
             t.state = TopicCreationState::Failed {
-                reason: "the conversation was stopped before it was posted".into(),
+                reason: WITHDRAWN.into(),
             };
             self.emit(EventKind::Topic {
                 topic: t.id.clone(),

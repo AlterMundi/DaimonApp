@@ -22,7 +22,7 @@ use serde_json::Value;
 
 use crate::door::SessionRequest;
 use crate::media::{self, Brought, Media};
-use crate::{Config, Flag, call, human, ledger, now};
+use crate::{Config, Flag, StartGate, call, human, ledger, now};
 
 /// What one journal item asks of the core.
 #[derive(Debug, Clone, PartialEq)]
@@ -53,15 +53,15 @@ fn unavailable(command: &str) -> Item {
 
 /// The loop: unapplied items first (a crash after the reservation), then
 /// new ones; the ledger's work after each pass.
-pub(crate) fn run(handle: &HostHandle, config: &Config, flag: &Flag) {
+pub(crate) fn run(handle: &HostHandle, config: &Config, flag: &Flag, gate: &StartGate) {
     let mut media = Media::new(handle, config);
     let mut read = None;
     loop {
         // Only this conversation's items: another conversation owned by the
         // new engine belongs to its own entry.
         let key = ConversationKey::new(&config.conversation.id);
-        let items = match flag.with(|s| gather(s, &key)) {
-            Some(Ok(items)) => items,
+        let (items, drained) = match flag.with(|s| gather(s, &key)) {
+            Some(Ok(got)) => got,
             failed => {
                 // The reserved items could not be read: nothing is claimed or
                 // applied (and no ledger work runs) until they can, so a Stop
@@ -73,6 +73,13 @@ pub(crate) fn run(handle: &HostHandle, config: &Config, flag: &Flag) {
         };
         media.sweep(&items);
         let asked: Vec<_> = items.iter().map(|e| (e, item(config, e))).collect();
+        // The Stops of this pass: the writer starts only once the journal
+        // is drained and none is left unapplied (review of #1779, round 2).
+        let mut stops: Vec<u64> = asked
+            .iter()
+            .filter(|(_, i)| matches!(i, Item::Control(op) if op == "stop"))
+            .map(|(e, _)| e.seq)
+            .collect();
         let mut asked = asked.into_iter();
         while let Some((e, mut what)) = asked.next() {
             if let Item::Media(message, brought) = what {
@@ -116,6 +123,10 @@ pub(crate) fn run(handle: &HostHandle, config: &Config, flag: &Flag) {
                 break;
             }
             settle(flag, &media, e.seq);
+            stops.retain(|s| *s != e.seq);
+        }
+        if drained && stops.is_empty() && !gate.is_open() {
+            gate.open();
         }
         ledger::pass(handle, config, flag, &mut read);
         std::thread::sleep(Duration::from_millis(100));
@@ -141,13 +152,26 @@ fn item_key(e: &JournalEntry) -> String {
 /// may be a Stop that a later item must not overtake (review r4, item 1). A
 /// failed fresh claim reserves nothing (one transaction): the reserved items
 /// go on alone.
-fn gather(s: &mut FlagStore, key: &ConversationKey) -> Result<Vec<JournalEntry>, FlagError> {
+/// The items of a pass, and whether its claim took every fresh item there
+/// was (the journal is drained up to now).
+fn gather(
+    s: &mut FlagStore,
+    key: &ConversationKey,
+) -> Result<(Vec<JournalEntry>, bool), FlagError> {
+    const CLAIM: usize = 50;
     let mut items = s.unapplied_conversation(Engine::New, key)?;
-    match s.claim_conversation(Engine::New, key, now(), 50) {
-        Ok(fresh) => items.extend(fresh),
-        Err(e) => eprintln!("daimon-entry: no fresh claim this pass: {e}"),
-    }
-    Ok(items)
+    let drained = match s.claim_conversation(Engine::New, key, now(), CLAIM) {
+        Ok(fresh) => {
+            let drained = fresh.len() < CLAIM;
+            items.extend(fresh);
+            drained
+        }
+        Err(e) => {
+            eprintln!("daimon-entry: no fresh claim this pass: {e}");
+            false
+        }
+    };
+    Ok((items, drained))
 }
 
 /// Whether a core call's outcome settles its item: applied, or refused for
@@ -841,7 +865,7 @@ mod tests {
         }
         let reserved = s.claim_conversation(Engine::New, &key, 3, 2);
         assert_eq!(reserved.map(|r| r.len()).ok(), Some(2));
-        let items = gather(&mut s, &key).unwrap_or_else(|e| panic!("{e}"));
+        let (items, _) = gather(&mut s, &key).unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(items.iter().map(|e| e.seq).collect::<Vec<_>>(), [1, 2, 3]);
         assert_eq!(item(&config(), &items[1]), Item::Control("stop".into()));
     }
