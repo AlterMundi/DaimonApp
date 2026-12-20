@@ -760,6 +760,29 @@ attempts, and the existing worker makes the next bounded attempt. A known
 unsent attempt also keeps that receipt when a later generic worker settlement
 reports `uncertain` for the same attempt.
 
+An original whose automatic attempts are exhausted is never admitted again.
+When it is proved unsent, explicit global resume or a resume of the batch's own
+lane retires it as `retired_unsent`, unless an owner window/production retry is
+selected for it; resuming another lane never does. Proof is the unlinked return
+itself or, once linked to a local turn, an execution receipt for the same source
+and native thread with phase `terminal`, an explicit null physical turn and
+`not_submitted`, and no review. Its originals were never accepted, so the
+attempted-source cursor did not advance; retiring also releases them to the busy
+bound and the stall detector, and the next check offers them once in a fresh
+batch, together with any later mail. An admitted, `attention_failed` or genuinely
+uncertain return is never retired or re-offered. A return only labeled
+`uncertain` qualifies only after the stricter reconciliation above has made it
+`retained_unsent`.
+
+Production 2026-12-20: after a console loop-guard stop the Integradora native
+session was unavailable; three Messaging attempts failed in 90 seconds as
+`topic_native_session_unavailable`, and the still-current original held the lane
+pending for nineteen hours (`retained_batch_undispatched`,
+`input_taken_without_offer`), while self-healing could only make the check due.
+On a release without this fix, `pause-lane messaging` lets the next check of
+another unpaused lane retire the no-longer-current unsent batch; confirm
+`retired_unsent` in the store before `resume-lane messaging`.
+
 ### Missed physical terminal callbacks
 
 The existing serial maintenance pass observes at most one exact retained owned,
