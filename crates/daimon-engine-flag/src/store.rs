@@ -618,9 +618,16 @@ impl FlagStore {
 
 /// Whether a selector is a conversation key, `CHAT:THREAD` (integers).
 fn is_key(selector: &str) -> bool {
-    selector
-        .split_once(':')
-        .is_some_and(|(chat, thread)| chat.parse::<i64>().is_ok() && thread.parse::<i64>().is_ok())
+    explicit_key(selector).is_some()
+}
+
+/// The chat and thread a selector names when it is an explicit conversation
+/// key, `CHAT:THREAD` (integers, with or without a leading `#`): such a
+/// selector is only ever a key, never a title that reads like one, on every
+/// route it takes (#1783 review).
+pub fn explicit_key(selector: &str) -> Option<(i64, i64)> {
+    let (chat, thread) = selector.trim().trim_start_matches('#').split_once(':')?;
+    Some((chat.parse().ok()?, thread.parse().ok()?))
 }
 
 #[allow(clippy::too_many_arguments)]

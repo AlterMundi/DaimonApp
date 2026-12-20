@@ -192,7 +192,7 @@ fn request_of(c: &Consultation, view: &Observation) -> Request {
         .iter()
         .find(|o| c.original.as_ref() == Some(&o.id));
     let private = c.visibility == Visibility::Private;
-    let body = json!({"selector": c.to.as_str(), "text": c.question,
+    let body = json!({"selector": selector_of(c), "text": c.question,
         "parent": parent.and_then(|o| o.dedup.clone()), "private": private});
     let (requester, consultation) = (ConversationKey::new(c.from.as_str()), c.id.0.clone());
     Request {
@@ -201,6 +201,35 @@ fn request_of(c: &Consultation, view: &Observation) -> Request {
         body,
         reason: None,
     }
+}
+
+/// The selector a consultation's request carries. An explicit key keeps its
+/// meaning on every route (#1783 review): one of the requester's own chat
+/// is written as the old engine's stable topic id (`tTHREAD`), which it
+/// resolves only as that topic, never as a title that reads like the key.
+/// A key of another chat stays as it is; the old engine is never asked
+/// with it (see [`unresolvable`]).
+fn selector_of(c: &Consultation) -> String {
+    let home_chat = c.from.as_str().split_once(':').map(|(chat, _)| chat);
+    match daimon_engine_flag::explicit_key(c.to.as_str()) {
+        Some((chat, thread)) if home_chat == Some(chat.to_string().as_str()) => {
+            format!("t{thread}")
+        }
+        _ => c.to.as_str().to_string(),
+    }
+}
+
+/// Why the old engine cannot be asked with this consultation's selector:
+/// an explicit key of another chat, which it can only read as a title.
+fn unresolvable(c: &Consultation) -> Option<String> {
+    let key = daimon_engine_flag::explicit_key(c.to.as_str())?;
+    (selector_of(c) == c.to.as_str()).then(|| {
+        format!(
+            "Not asked: {}:{} names a conversation of another chat that is not one of this \
+             engine's, and the old engine cannot resolve it as that key.",
+            key.0, key.1
+        )
+    })
 }
 
 /// Whether the ledger's request is this core's consultation: only then does
@@ -231,11 +260,25 @@ fn publish(core: &mut Core, now: Timestamp, view: &Observation, home: &str, flag
         let request = request_of(c, view);
         // A conversation of this engine is asked directly (#1778); any other
         // through the old engine, which resolves the selector.
-        let direct = flag
-            .with(|s| s.conversation_named(c.to.as_str()))
-            .and_then(Result::ok)
-            .flatten()
-            .filter(|(to, _)| to.as_str() != home);
+        // A catalog that cannot be read now is not an absence (#1783
+        // review): nothing is written for it this pass.
+        let Some(Ok(named)) = flag.with(|s| s.conversation_named(c.to.as_str())) else {
+            all = false;
+            continue;
+        };
+        let direct = named.filter(|(to, _)| to.as_str() != home);
+        if direct.is_none()
+            && let Some(text) = unresolvable(c)
+        {
+            let told = internal(
+                home,
+                "session_request",
+                text,
+                format!("unresolvable:{}", c.id),
+            );
+            all &= receive(core, now, told, Some(&c.id), None, None).is_ok();
+            continue;
+        }
         let held = match direct {
             Some((to, _)) => {
                 let (o, content) = direct_obligation(c, &request, &to);
@@ -762,6 +805,10 @@ mod tests {
     /// #1728: conversation 100:8 of a core that asks outside, with an open
     /// consultation of Alpha made in a turn that serves a human message.
     fn asking(store: daimon_core::Store) -> (sim::Sim, ConsultationId) {
+        asking_to(store, "Alpha")
+    }
+
+    fn asking_to(store: daimon_core::Store, to: &str) -> (sim::Sim, ConsultationId) {
         let config = daimon_core::CoreConfig {
             outside_consult: true,
             ..sim::config()
@@ -771,7 +818,7 @@ mod tests {
         s.say("100:8", "ask Alpha");
         let (turn, _) = s.start(&sid);
         let ask = daimon_core::contract::ControllerOp::Consult {
-            to: sim::c("Alpha"),
+            to: sim::c(to),
             question: "what do you know?".into(),
             scope: daimon_core::model::ConsultScope::Conversation,
             visibility: daimon_core::model::Visibility::Private,
@@ -808,6 +855,114 @@ mod tests {
             receipt: None,
             delivered_by: None,
         }
+    }
+
+    fn pending_for_the_old_engine(flag: &Flag) -> Vec<Request> {
+        flag.with(|s| s.requests(Some("pending"), None))
+            .and_then(Result::ok)
+            .unwrap_or_default()
+    }
+
+    /// #1783 review, round 2: topic 7 «Beta» is the old engine's and topic
+    /// 9 is titled "100:7". The key `100:7` reaches the old engine as its
+    /// stable topic id `t7`, which it resolves only as topic 7 (never as
+    /// the title of topic 9); a key of another chat, which it could only
+    /// read as a title, is refused and told, never asked.
+    #[test]
+    fn an_explicit_key_keeps_its_meaning_on_the_old_engines_route() {
+        let memory = || daimon_core::Store::memory().unwrap_or_else(|e| panic!("{e}"));
+        let ledger = flag();
+        ledger.with(|s| {
+            s.assign(&ConversationKey::new("100:8"), Engine::New, 1)?;
+            s.register_conversation(&ConversationKey::new("100:7"), "Beta", 2)?;
+            s.register_conversation(&ConversationKey::new("100:9"), "100:7", 3)
+        });
+        let (mut s, cid) = asking_to(memory(), "100:7");
+        let (t, view) = (s.t(), s.obs());
+        assert!(publish(&mut s.core, t, &view, "100:8", &ledger));
+        let requests = pending_for_the_old_engine(&ledger);
+        let [r] = &requests[..] else {
+            panic!("not one request: {requests:?}");
+        };
+        assert_eq!(r.consultation, cid.as_str());
+        assert_eq!(
+            r.body["selector"].as_str(),
+            Some("t7"),
+            "the key reached the old engine as text it reads as a title"
+        );
+        assert!(ours(r, &s.obs()), "the published request is not recognized");
+
+        // Another chat: not asked, told, settled.
+        let other = flag();
+        other.with(|s| s.assign(&ConversationKey::new("100:8"), Engine::New, 1));
+        let (mut s, _) = asking_to(memory(), "-200:7");
+        let (t, view) = (s.t(), s.obs());
+        assert!(publish(&mut s.core, t, &view, "100:8", &other));
+        s.drain();
+        assert_eq!(pending_for_the_old_engine(&other), Vec::new());
+        assert!(matches!(
+            s.obs().consultations[0].state,
+            ConsultationState::Returned { .. }
+        ));
+        assert!(
+            s.obs()
+                .originals
+                .iter()
+                .any(|o| o.text.contains("Not asked: -200:7")),
+            "not told"
+        );
+    }
+
+    /// #1783 review, round 2: the catalog cannot be read for a moment while
+    /// the ledger can be written. Nothing is written for the consultation
+    /// then (it is not handed to the old engine as if the target were
+    /// absent); once the catalog reads again it goes directly to the new
+    /// engine's conversation.
+    #[test]
+    fn an_unreadable_catalog_is_not_an_absence() {
+        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let path = dir.path().join("flag.sqlite");
+        let store = FlagStore::open(&path).unwrap_or_else(|e| panic!("{e}"));
+        let ledger = Flag(std::sync::Mutex::new(store));
+        ledger.with(|s| {
+            s.assign(&ConversationKey::new("100:8"), Engine::New, 1)?;
+            s.register_conversation(&ConversationKey::new("100:9"), "Alpha", 2)?;
+            s.assign(&ConversationKey::new("100:9"), Engine::New, 3)
+        });
+        let raw = rusqlite::Connection::open(&path).unwrap_or_else(|e| panic!("{e}"));
+        let rename = |from: &str, to: &str| {
+            raw.execute_batch(&format!("ALTER TABLE {from} RENAME TO {to}"))
+                .unwrap_or_else(|e| panic!("{e}"));
+        };
+        let memory = daimon_core::Store::memory().unwrap_or_else(|e| panic!("{e}"));
+        let (mut s, cid) = asking(memory);
+        rename("conversations", "conversations_away");
+        let (t, view) = (s.t(), s.obs());
+        assert!(
+            !publish(&mut s.core, t, &view, "100:8", &ledger),
+            "a request still to be written"
+        );
+        let all = ledger
+            .with(|s| s.requests(None, None))
+            .and_then(Result::ok)
+            .unwrap_or_default();
+        assert_eq!(all, Vec::new(), "written while the catalog was unreadable");
+        rename("conversations_away", "conversations");
+        let (t, view) = (s.t(), s.obs());
+        assert!(publish(&mut s.core, t, &view, "100:8", &ledger));
+        assert_eq!(pending_for_the_old_engine(&ledger), Vec::new());
+        let taken = ledger
+            .with(|s| s.requests(Some("taken"), None))
+            .and_then(Result::ok)
+            .unwrap_or_default();
+        assert_eq!(
+            taken
+                .iter()
+                .map(|r| r.consultation.as_str())
+                .collect::<Vec<_>>(),
+            [cid.as_str()],
+            "not asked directly"
+        );
     }
 
     /// #1783 review: a consultation asked directly carries its chain to the
