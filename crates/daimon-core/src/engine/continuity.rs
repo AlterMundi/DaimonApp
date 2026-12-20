@@ -1,7 +1,7 @@
 //! Continuity after a native compaction (contract 1.13, #1802).
 //!
-//! A harness compacts its own context: Claude replaces the conversation with
-//! a summary, Codex keeps a summary and its most recent user messages and
+//! A harness compacts its own context: one replaces the conversation with
+//! a summary, another keeps a summary and its most recent user messages and
 //! drops every answer of its own. Either way the live conversation with the
 //! human is what goes. The core holds the whole record, so the next prompt of
 //! the session begins with a block built from it: the last exchanges with
