@@ -9,7 +9,8 @@
 //! topic recorded as the new engine's in the flag store before the
 //! conversation hears of it, so the old engine never serves it. A creation
 //! is marked before it is posted; one posted without an answer is never
-//! posted again.
+//! posted again. One Telegram confirmed keeps its thread even if recording
+//! its owner fails: only that record is retried.
 //!
 //! A long answer arrives here already split: the core writes it as ordered
 //! parts within Telegram's 4,096-unit limit, each a delivery with its own
@@ -21,7 +22,7 @@ use std::io::Write as _;
 use std::time::{Duration, Instant};
 
 use daimon_core::host::HostHandle;
-use daimon_core::model::{Delivery, Surface, TopicCreation, TurnFile};
+use daimon_core::model::{Delivery, Surface, TopicCreation, TopicCreationState, TurnFile};
 use daimon_engine_flag::{ConversationKey, Engine};
 use serde_json::{Value, json};
 
@@ -108,6 +109,15 @@ pub(crate) fn run(handle: &HostHandle, config: &Config, flag: &Flag) {
                 break;
             }
         }
+        // A created topic whose owner is not recorded yet: only the record
+        // is retried (nothing is written to Telegram).
+        for t in call(handle, |core, _| {
+            core.pending_topic_assignments(Surface::Telegram)
+        })
+        .unwrap_or_default()
+        {
+            assign_owner(handle, config, flag, &t);
+        }
         // Topics, only once no reply is owed and within the same pace.
         if !replies_owed && !held {
             let topics = call(handle, |core, _| {
@@ -174,29 +184,26 @@ fn create_topic(
                 let _ = call(handle, move |core, now| core.topic_unacknowledged(now, &id));
                 return false;
             };
-            // The new topic is the new engine's before anyone hears of it.
-            let key = ConversationKey::new(format!("{chat}:{thread}"));
-            let owned = flag.with(|s| s.assign(&key, Engine::New, now()));
+            // It exists, with this identity, whatever happens next: durable
+            // before its owner is recorded, so a failed record is retried
+            // alone and the topic is never created again.
             let thread = thread.to_string();
-            let _ = call(handle, move |core, now| match owned {
-                Some(Ok(_)) => core.topic_created(now, &id, thread),
-                Some(Err(e)) => core.topic_failed(
-                    now,
-                    &id,
-                    format!(
-                        "the topic was created (thread {thread}) but its owner could not be \
-                         recorded as the new engine ({e}); the old engine may serve it"
-                    ),
-                ),
-                None => core.topic_failed(
-                    now,
-                    &id,
-                    format!(
-                        "the topic was created (thread {thread}) but the flag store could not \
-                         be read to record its owner; the old engine may serve it"
-                    ),
-                ),
-            });
+            let posted = thread.clone();
+            match call(handle, move |core, now| core.topic_posted(now, &id, posted)) {
+                Some(Ok(())) => {}
+                Some(Err(e)) => {
+                    eprintln!("daimon-entry: topic {} not marked posted: {e}", t.id.0);
+                    return false;
+                }
+                None => return false,
+            }
+            let mut posted = t.clone();
+            posted.state = TopicCreationState::Posted {
+                thread,
+                at: daimon_core::ids::Timestamp(now()),
+                assign_error: None,
+            };
+            assign_owner(handle, config, flag, &posted);
             false
         }
         Sent::Answered { status: 429, body } => {
@@ -225,6 +232,48 @@ fn create_topic(
             false
         }
     }
+}
+
+/// Records a created topic as the new engine's before anyone hears of it.
+/// A failure keeps it created and is retried on a later pass; a repeated
+/// failure for the same reason is not recorded again.
+fn assign_owner(handle: &HostHandle, config: &Config, flag: &Flag, t: &TopicCreation) {
+    let TopicCreationState::Posted {
+        thread,
+        assign_error,
+        ..
+    } = &t.state
+    else {
+        return;
+    };
+    let chat = config
+        .conversation
+        .id
+        .split_once(':')
+        .map_or("0", |(c, _)| c);
+    let key = ConversationKey::new(format!("{chat}:{thread}"));
+    let error = match flag.with(|s| s.assign(&key, Engine::New, now())) {
+        Some(Ok(_)) => {
+            let (id, thread) = (t.id.clone(), thread.clone());
+            let _ = call(handle, move |core, now| {
+                core.topic_created(now, &id, thread)
+            });
+            return;
+        }
+        Some(Err(e)) => format!("{e}; the old engine may serve it meanwhile"),
+        None => "the flag store could not be read".to_string(),
+    };
+    if assign_error.as_ref() == Some(&error) {
+        return;
+    }
+    eprintln!(
+        "daimon-entry: topic {} created, owner not recorded: {error}",
+        t.id.0
+    );
+    let id = t.id.clone();
+    let _ = call(handle, move |core, now| {
+        core.topic_assign_failed(now, &id, error)
+    });
 }
 
 fn post(config: &Config, method: &str, kind: &str, body: &[u8], wait: Duration) -> Sent {

@@ -836,6 +836,17 @@ pub enum TopicCreationState {
         /// Since when.
         since: Timestamp,
     },
+    /// Created on the surface (its identity is known) and its owner not
+    /// recorded yet: never posted again; only the owner's record is retried.
+    Posted {
+        /// The new topic (its thread on Telegram).
+        thread: String,
+        /// When the surface confirmed it.
+        at: Timestamp,
+        /// Why the last record of its owner failed, if one did.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        assign_error: Option<String>,
+    },
     /// Created, and owned by this core.
     Created {
         /// The new topic (its thread on Telegram).
@@ -843,7 +854,8 @@ pub enum TopicCreationState {
         /// When.
         at: Timestamp,
     },
-    /// The surface refused it; nothing was created.
+    /// Not created: the surface refused it, or a Stop withdrew it before it
+    /// was posted.
     Failed {
         /// Why, as the surface said it.
         reason: String,
@@ -888,6 +900,10 @@ pub struct TopicCreation {
     /// The conversation was told how it ended.
     #[serde(default)]
     pub told: bool,
+    /// The conversation was told it was created but its owner could not
+    /// be recorded yet (once).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub told_unowned: bool,
 }
 
 /// The consulted side's scope.
@@ -1240,6 +1256,11 @@ pub struct Conversation {
     /// certain: never published, shown by `observe` (#1680).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub kept_texts: Vec<KeptText>,
+    /// The surface it lives on, as its host configured it: where what it
+    /// makes on its own (a topic) is made, whoever wrote last or if nobody
+    /// has written yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub home_surface: Option<Surface>,
 }
 
 /// A text a native session wrote outside any turn, kept until the request

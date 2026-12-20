@@ -77,6 +77,7 @@ impl Core {
                 automatic: crate::model::Automatic::default(),
                 untold_pause: None,
                 kept_texts: Vec::new(),
+                home_surface: None,
             });
             Ok(())
         })
@@ -176,6 +177,24 @@ impl Core {
         })
     }
 
+    /// Records the surface a conversation lives on, from its host's
+    /// configuration (see [`Conversation::home_surface`]).
+    pub fn set_home_surface(
+        &mut self,
+        now: Timestamp,
+        conversation: &ConversationId,
+        surface: Surface,
+    ) -> Result<(), CoreError> {
+        self.run(now, |core| {
+            let mut conv = core.conversation(conversation)?;
+            if conv.home_surface != Some(surface) {
+                conv.home_surface = Some(surface);
+                core.put_conversation(conv);
+            }
+            Ok(())
+        })
+    }
+
     // ---- stop (C8) ------------------------------------------------------
 
     /// The human stops one conversation: its running turn is interrupted
@@ -217,6 +236,8 @@ impl Core {
                 });
             }
             core.pause_goal_inner(conversation, by);
+            // What it asked for and was not started yet never starts.
+            core.withdraw_topics(conversation);
             if let Some(t) = core.live_turn_of(conversation) {
                 core.request_interrupt(&t, InterruptReason::Human);
             }
