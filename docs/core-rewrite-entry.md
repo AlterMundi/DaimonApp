@@ -20,7 +20,7 @@ core (`crates/daimon-core`) for the conversations the engine flag names
 | Telegram and DaimonApp reach the same owner | The old engine stays the only Telegram poller and DaimonApp backend; every one of its entry points already resolves the owner from the flag (M4) and journals the conversation's items for `new` |
 | Ingress held while the entry is down, recovered there | The flag's ingress journal: claim, apply once under the transport's key, ack; reserved-and-unapplied items are applied again on start. A pass whose reserved items cannot be read is aborted before any fresh claim (and no ledger work runs), so a reserved Stop is never overtaken; an item the host did not answer stays pending (review r4) |
 | Reply to the surface it came from | The core's return address; Telegram replies go through the M5 loopback relay (`scripts/m5/telegram_relay.py`, token in a file, only this chat and thread). A long answer is written by the core as ordered, Unicode-safe parts within Telegram's 4,096 UTF-16-unit limit (`daimon_core::segment`), each a delivery with the answer's destination and coverage and its own receipt, before anything is posted; the covered original settles only once every part is published, and a part is never reposted after a restart or an ambiguous answer (review r4) |
-| Topics a conversation creates (#1778) | The controller's `create_topic {name}` (an MCP tool), from any turn of the conversation, with no human original: the core records the creation at once (`requested`); the entry, after every reply owed and within the same pace and 429 hold, marks it `creating`, posts `createForumTopic` in its own chat through the relay, records the new topic's owner as the new engine in the flag store (`assign CHAT:THREAD new`) before the conversation hears of it, and reports `created {thread}`; a refusal is `failed`, a lost answer (or a restart while posting) is `uncertain`, never posted again. A Stop withdraws a creation not posted yet; one being posted keeps its answer, except that an answer proving it was never posted (a 429, no connection) withdraws it then, a Resume in between included. On a start the writer waits until the ingress has drained the journal and applied every Stop in it, so it never posts ahead of a Stop admitted while the entry was down. However it ends, the conversation is told once with a message of the core. The relay lets `createForumTopic` only in its chat, with a name and an optional icon. Provisioning the new topic's entry is a host step (a state directory with `entry.json`, `mcp-servers.json` with DMK for the topic's harness ([below](#dmk-of-a-topic-one-body-per-harness)) and `relay.env`, its two units and its door, and the door in the Gateway's `[engine_flag] doors` while the old engine runs). Journey `tests/core_journeys/j_topics.py` |
+| Topics a conversation creates (#1778) | The controller's `create_topic {name}` (an MCP tool), from any turn of the conversation, with no human original: the core records the creation at once (`requested`); the entry, after every reply owed and within the same pace and 429 hold, marks it `creating`, posts `createForumTopic` in its own chat through the relay, records the new topic's owner as the new engine in the flag store (`assign CHAT:THREAD new`) before the conversation hears of it, and reports `created {thread}`; a refusal is `failed`, a lost answer (or a restart while posting) is `uncertain`, never posted again. A Stop withdraws a creation not posted yet; one being posted keeps its answer, except that an answer proving it was never posted (a 429, no connection) withdraws it then, a Resume in between included. On a start the writer waits until the ingress has drained the journal and applied every Stop in it, so it never posts ahead of a Stop admitted while the entry was down. However it ends, the conversation is told once with a message of the core. The relay lets `createForumTopic` only in its chat, with a name and an optional icon. Provisioning the new topic's entry is a host step (a state directory with `entry.json`, `mcp-servers.json` with DMK for the topic's harness ([below](#dmk-of-a-topic-one-body-per-harness)) and `relay.env`, its two units ([below](#the-entrys-units)) and its door, and the door in the Gateway's `[engine_flag] doors` while the old engine runs). Journey `tests/core_journeys/j_topics.py` |
 | Files a turn made (#1555) | Deliveries of the core after the text (A.3, *Files*): a PNG or JPEG up to 10 MB as `sendPhoto`, anything else, or a picture Telegram refuses with a 400, as `sendDocument`, through the same relay, which lets an upload only into its own chat and thread. A lost answer leaves the file `uncertain`: told, never sent again by itself. Journey `tests/core_journeys/j_files.py` |
 | Requests across engines | The obligation ledger (ADR 0008, r8-r12) in both directions (below) |
 | The harness | The Claude contract adapter (`adapters/claude-contract`, `sdk` profile), now also taking `--option effort=...` |
@@ -551,6 +551,56 @@ connection, even a `mode=ro` one, must create `library.db-wal` and
 refuses that with `EROFS`. While another process holds them it may read, and
 any write still fails. The `dmk` MCP server is not inside that sandbox (Codex
 starts it), so `dmk_recall` is the supported route for a Codex topic.
+
+## The entry's units
+
+A topic's entry runs as two user units, `daimon-NAME-relay.service` and
+`daimon-NAME.service`, in `work.slice`, written like this (`N`, `PORT`, `THREAD` per topic):
+
+```ini
+# ~/.config/systemd/user/daimon-N.service
+[Unit]
+Description=N on the new core
+After=daimon-N-relay.service
+ConditionPathExists=%h/.local/state/daimon-N/entry.json
+
+[Service]
+Slice=work.slice
+WorkingDirectory=%h
+ExecStart=/srv/development/debian/releases/daimon-core/current/bin/daimon-entry %h/.local/state/daimon-N/entry.json
+Restart=on-failure
+KillMode=process
+
+[Install]
+WantedBy=default.target
+```
+
+```ini
+# ~/.config/systemd/user/daimon-N-relay.service
+[Unit]
+Description=Telegram relay of N: only its own topic
+Before=daimon-N.service
+ConditionPathExists=%h/.local/state/daimon-N/relay.env
+
+[Service]
+Slice=work.slice
+EnvironmentFile=%h/.local/state/daimon-N/relay.env
+ExecStart=/usr/bin/python3 -I /srv/development/debian/releases/daimon-core/current/scripts/telegram_relay.py --token-file TOKEN_FILE --listen 127.0.0.1:PORT --chat CHAT --thread ${THREAD} --journal FLAG --human CHAT --secret-file %h/.local/state/daimon-N/relay.secret --log %h/.local/state/daimon-N/relay.log
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=default.target
+```
+
+Neither unit sets a memory limit: no `MemoryHigh` and no `MemoryMax` per
+topic. The harness and every command of its turns (builds, tests, media
+rendering with ffmpeg) run inside the entry unit's cgroup, and a cap there
+makes systemd-oomd kill the whole unit under pressure: the entry, the
+harness and every turn of the conversation, not only the command that grew.
+That is what happened to BrainStorm on 2026-12-20: its unit had
+`MemoryHigh=2G`, one ffmpeg render went over it and three turns were cut.
+Protecting the host is a separate concern, not a per-topic setting.
 
 ## The Claude account pool (#1628)
 
