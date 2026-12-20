@@ -35,6 +35,16 @@ pub(super) fn empty_topic_profile_on(
         .transpose()
 }
 
+/// A title as a selector compares it: trimmed, runs of whitespace as one
+/// space, without case.
+fn title_key(title: &str) -> String {
+    title
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
 fn topic_selector(topic: i64, title: Option<String>) -> String {
     title
         .filter(|name| selectable_title(name))
@@ -129,6 +139,38 @@ impl Store {
     pub fn interaction_profile(&self, base: &InteractionConfig) -> Result<InteractionConfig> {
         let conn = self.conn.lock().expect("store mutex poisoned");
         interaction_profile_on(&conn, base)
+    }
+
+    /// The targets a selector names: the profile's own selector (a stable
+    /// `tID` or a one-token name), else a target's display title read whole,
+    /// as `interaction_target_labels` shows it ("Wiggle Stash"): compared
+    /// without case and with runs of spaces as one. A title only selects
+    /// among the profile's targets, so it grants nothing a stable selector
+    /// would not; several targets with the same title are all returned (the
+    /// caller asks to clarify).
+    pub fn interaction_select(
+        &self,
+        cfg: &InteractionConfig,
+        selector: &str,
+    ) -> Result<Vec<SessionKey>> {
+        let named = cfg.resolve(selector);
+        let wanted = title_key(selector);
+        if !named.is_empty() || wanted.is_empty() {
+            return Ok(named);
+        }
+        Ok(self
+            .interaction_target_labels(cfg)?
+            .into_iter()
+            .filter(|label| label["display_name"].as_str().map(title_key) == Some(wanted.clone()))
+            .filter_map(|label| {
+                let topic = label["stable_selector"]
+                    .as_str()?
+                    .strip_prefix('t')?
+                    .parse()
+                    .ok()?;
+                cfg.target(topic)
+            })
+            .collect())
     }
 
     pub fn interaction_target_labels(&self, cfg: &InteractionConfig) -> Result<Vec<Value>> {
