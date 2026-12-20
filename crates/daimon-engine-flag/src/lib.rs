@@ -53,7 +53,7 @@ pub use result::{
     Declaration, Disposition as EventKind, disposition as declared_disposition,
     rule as disposition, split as declaration,
 };
-pub use store::FlagStore;
+pub use store::{FlagStore, explicit_key};
 
 /// An engine that can own a conversation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]

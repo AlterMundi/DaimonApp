@@ -13,6 +13,9 @@ T4. the relay lets a creation only into its chat, and only with a name.
 T5. Telegram creates the topic and recording its owner fails: it stays
     created with its thread (never "not created", never posted again);
     only the record is retried, and the conversation hears the same thread.
+T6. a creation held by a rate limit when the entry stops; a Stop is admitted
+    while it is down. Started again, the writer never posts it ahead of
+    the Stop: it is withdrawn and told (review of #1779, round 2).
 G0. a turn with no human message before it creates the topic on its
     conversation's configured surface (Telegram).
 G1. no human authority is needed (2026-12-19): a turn that serves another
@@ -126,6 +129,31 @@ def owner_conflict():
         assert len(topics(x)) == 1, topics(x)
 
 
+def stop_while_down():
+    with Rig() as x:
+        x.bot.retry_after = 60
+        x.bot.limit_when = lambda method, body: method == 'createForumTopic'
+        x.say('Open a room [fixture:create_topic=Pending]')
+        wait('the creation held', lambda: any(w['x_limited'] for w in x.bot.writes))
+        wait('asked again later', lambda: [c for c in creations(x) if c['state']['state'] == 'requested'])
+        x.entry.kill()
+        x.entry.wait(10)
+        # The Stop comes behind other messages, as a busy topic has them:
+        # the ingress takes a while to reach it.
+        for n in range(150):
+            x.say(f'meanwhile {n}')
+        x.say('/stop', control={'command': '/stop', 'args': ''})
+        x.start()
+        wait('withdrawn', lambda: [c for c in creations(x) if c['state']['state'] == 'failed'])
+        wait('told', lambda: [o for o in x.observe()['originals']
+                              if o['author']['kind'] == 'core' and '"Pending" was not created' in o['text']])
+        time.sleep(1)
+        assert topics(x) == [], topics(x)
+        with x.bot.lock:
+            posts = [w for w in x.bot.writes if w['x_method'] == 'createForumTopic']
+        assert len(posts) == 1, posts
+
+
 def first_without_human():
     with Rig(cross_engine=True) as x:
         x.flag('admit', KEY, 'old', 'session_request', 'return', 'instruction:i1', json.dumps({
@@ -179,5 +207,6 @@ if __name__ == '__main__':
          ('T3 a rate limit holds the creation; the answer goes first', rate_limited),
          ('T4 the relay creates topics only in its chat, with a name', relay_filter),
          ('T5 a failed owner record keeps the created topic; only the record is retried', owner_conflict),
+         ('T6 a Stop admitted while the entry is down goes before the writer', stop_while_down),
          ('G0 a turn with no human message creates on the configured surface', first_without_human),
          ('G1 a session request\'s turn consults with no human original', request_consults)])
