@@ -122,8 +122,37 @@ pub fn approved(servers: &[Server]) -> Vec<String> {
 /// own home, as in the old engine (#1616).
 const PUBLICATION_TOOLS: &str = "Artifact,ArtifactData,ArtifactComments,ArtifactCheck";
 
+/// Claude Code's native capabilities stay on (Nicolás, 2026-12-20: every
+/// harness runs with all it has unless it conflicts with a piece of ours).
+/// Subagents (`Agent`), background shells and their wakes, skills, the
+/// owner's plugins, web search and fetch, todos and tasks, workflows, slash
+/// commands, pictures and compaction are Claude's defaults and are left so.
+/// What follows are the conflicts, each kept off for its reason.
+///
+/// Fast mode is billed to the account's extra usage, never to the plan: a
+/// `/fast` in a person's message must not turn it on.
+pub const BILLED_ELSEWHERE: [(&str, &str); 1] = [("CLAUDE_CODE_DISABLE_FAST_MODE", "1")];
+
+/// Claude Code's auto-memory (its own memory directory under the seat's
+/// configuration, and its background consolidation, auto-dream) competes
+/// with DMK, our memory, which the daimon reads through the DMK MCP server.
+/// The old engine's SDK turns keep it off (`adapters/claude/turn.mjs`);
+/// its consoles leave it on. The new core has left it on so far, and
+/// daimons write durable feedback there, so the default stays as it was
+/// until those records move to DMK: `--option auto-memory=off` turns it off,
+/// `on` (or no option) leaves Claude's default.
+pub fn flag_settings(kit: &Kit) -> Result<Option<serde_json::Value>, String> {
+    match kit.args.option("auto-memory") {
+        None | Some("on") => Ok(None),
+        Some("off") => Ok(Some(
+            json!({ "autoMemoryEnabled": false, "autoDreamEnabled": false }),
+        )),
+        Some(other) => Err(format!("auto-memory is on or off, not {other}")),
+    }
+}
+
 /// The arguments for a new session.
-pub fn common_args(kit: &Kit, req: &OpenReq, native: &str) -> Vec<String> {
+pub fn common_args(kit: &Kit, req: &OpenReq, native: &str) -> Result<Vec<String>, String> {
     let mut a = vec![
         "--session-id".to_string(),
         native.to_string(),
@@ -152,7 +181,11 @@ pub fn common_args(kit: &Kit, req: &OpenReq, native: &str) -> Vec<String> {
         a.push("--effort".into());
         a.push(e.into());
     }
-    a
+    if let Some(settings) = flag_settings(kit)? {
+        a.push("--settings".into());
+        a.push(settings.to_string());
+    }
+    Ok(a)
 }
 
 #[derive(Default)]
@@ -243,6 +276,11 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fast_mode_is_kept_off() {
+        assert!(BILLED_ELSEWHERE.contains(&("CLAUDE_CODE_DISABLE_FAST_MODE", "1")));
+    }
 
     #[test]
     fn only_the_listed_servers_are_approved() {

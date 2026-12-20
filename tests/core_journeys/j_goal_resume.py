@@ -34,8 +34,12 @@ def humans(x):
     return [o for o in x.observe()['originals'] if o['author']['kind'] == 'human']
 
 
+# The reference fixture's goal steps run no tool: no back-off between them.
+STEADY = {'wait_backoff_ms': 0}
+
+
 def resumes_after_restart():
-    with Rig() as x:
+    with Rig(core=STEADY) as x:
         # The stop hook asks only after 6 s: the entry dies before it does.
         x.say('Go [fixture:goal=Keep going,finish_after=2,hook_delay=6000]')
         wait('the goal', lambda: (goal(x) or {}).get('status') == 'active')
@@ -47,6 +51,9 @@ def resumes_after_restart():
         wait('the prompt the harness received', lambda: x.texts(PROMPT))
         wait('the goal completed by its loop', lambda: (goal(x) or {}).get('status') == 'complete', 20)
         assert len(humans(x)) == 1, f'a message was written: {humans(x)}'
+        # The goal can read complete before the last step's words are
+        # published: wait for them (bounded), then there are exactly two.
+        wait('the second step published', lambda: len(x.texts('Continuing goal: Keep going')) >= 2, 10)
         steps = x.texts('Continuing goal: Keep going')
         assert len(steps) == 2, steps
         # Every continuation ran alone: no two at once, none after the end.

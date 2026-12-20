@@ -72,6 +72,15 @@ test("the owner's servers with the approval of their tools, and the owner's plug
   assert.deepEqual(o.allowedTools, ['mcp__docs', 'mcp__drive__drive_search']);
 });
 
+test("the adapter's flag settings reach the SDK; without them none are given", () => {
+  const off = { autoMemoryEnabled: false, autoDreamEnabled: false };
+  const o = sdkOptions(parse([...base, '--session-id', 's-3', '--settings', JSON.stringify(off)]), ctx);
+  assert.deepEqual(o.settings, off);
+  assert.deepEqual(o.settingSources, []);
+  assert.ok(!('settings' in sdkOptions(parse([...base, '--session-id', 's-3']), ctx)));
+  assert.throws(() => parse([...base, '--settings', '{not json']));
+});
+
 test('an unknown argument, or a missing module or executable, stops the bridge', () => {
   assert.throws(() => parse([...base, '--dangerously-skip-permissions']), /unknown argument/);
   assert.throws(() => parse(['--claude-executable', '/bin/claude']), /--agent-sdk-module is required/);

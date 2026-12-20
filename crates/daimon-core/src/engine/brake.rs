@@ -185,7 +185,7 @@ impl Core {
     /// background ended and woke it. That is a new result, so the turns that
     /// did nothing until then are forgotten, and a pause they caused is
     /// lifted. The backstops stay counted, or it could feed itself for ever.
-    fn background_ended(&mut self, conversation: &ConversationId) {
+    pub(crate) fn background_ended(&mut self, conversation: &ConversationId) {
         let Some(conv) = self.state.conversations.get(conversation) else {
             return;
         };

@@ -152,6 +152,10 @@ class AppServer:
         if not self.chatgpt_only or params.get('modelProvider') != 'openai':
             return 'this thread could use the API key: a route billed per use'
         config = params.get('config') or {}
+        # What the thread was configured with, for the checks.
+        (self.state / 'codex-thread-params.json').write_text(json.dumps(
+            {'sandbox': params.get('sandbox'), 'features': config.get('features'),
+             'memories': config.get('memories')}))
         user, project, plugins = self.ambient(params.get('cwd') or self.cwd)
         servers = merge(merge(user, project), config.get('mcp_servers') or {})
         if (config.get('features') or {}).get('plugins') is not False:
@@ -166,6 +170,7 @@ class AppServer:
         state = (params.get('config') or {}).get('hooks.state') or {}
         self.trusted = state.get(HOOK_KEY, {}).get('trusted_hash') == HOOK_HASH
         # Full access runs every tool; any other sandbox asks, and `never` refuses.
+        # Without one, the fixture's own configuration has no full access.
         self.ask = params.get('approvalPolicy') == 'never' and params.get('sandbox') != 'danger-full-access'
         self.use_servers(servers, self.ask)
         if params.get('cwd'):

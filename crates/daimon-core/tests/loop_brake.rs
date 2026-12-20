@@ -23,8 +23,19 @@ fn limited() -> CoreConfig {
     CoreConfig {
         automatic_limit: LIMIT,
         human_goal_limit: LIMIT,
+        // The brake on its own: the back-off before it is goal_wait.rs's.
+        wait_backoff_ms: 0,
         ..config()
     }
+}
+
+/// The default configuration, with the brake alone (no back-off).
+fn brake_only() -> Sim {
+    let config = CoreConfig {
+        wait_backoff_ms: 0,
+        ..config()
+    };
+    Sim::with(config, Store::memory().unwrap(), caps())
 }
 
 fn sim(caps: Capabilities) -> Sim {
@@ -842,7 +853,7 @@ fn a_stopped_session_changes_nothing() {
 #[test]
 fn a_corrected_continuation_is_not_idle() {
     for ack in [SteerAck::Incorporated, SteerAck::Declined] {
-        let mut s = Sim::new();
+        let mut s = brake_only();
         let sid = with_goal(&mut s);
         let turn = ask(&mut s, &sid).unwrap();
         s.say("c1", "use the other file");
@@ -886,7 +897,7 @@ fn a_corrected_continuation_is_not_idle() {
 /// far past 50, also when one now and then only talks. The backstop is 500.
 #[test]
 fn a_human_goal_that_works_goes_on_past_fifty() {
-    let mut s = Sim::new();
+    let mut s = brake_only();
     let sid = with_goal(&mut s);
     for _ in 0..100 {
         work_times(&mut s, &sid, 1, Some(true));
@@ -901,7 +912,7 @@ fn a_human_goal_that_works_goes_on_past_fifty() {
 #[test]
 fn an_idle_goal_is_paused_after_five() {
     for own in [false, true] {
-        let mut s = Sim::new();
+        let mut s = brake_only();
         let sid = with_goal(&mut s);
         if own {
             set_own_goal(&mut s);
@@ -925,7 +936,7 @@ fn an_idle_goal_is_paused_after_five() {
 #[test]
 fn quick_continuations_are_paused_also_when_each_runs_a_tool() {
     for ran_tool in [Some(true), None] {
-        let mut s = Sim::new();
+        let mut s = brake_only();
         let sid = with_goal(&mut s);
         paced(&mut s, &sid, 21, ran_tool, 2_000);
         assert_eq!(paused(&s), None);
@@ -948,7 +959,7 @@ fn quick_continuations_are_paused_also_when_each_runs_a_tool() {
 /// the ones around it are, and so does a wait between two turns.
 #[test]
 fn quick_continuations_around_a_wait_are_not_a_loop() {
-    let mut s = Sim::new();
+    let mut s = brake_only();
     let sid = with_goal(&mut s);
     for _ in 0..5 {
         paced(&mut s, &sid, 20, Some(true), 2_000);
@@ -989,7 +1000,7 @@ fn background_ends(s: &mut Sim, sid: &SessionId, id: &str) {
 #[test]
 fn background_work_that_ends_lifts_a_stalled_pause() {
     for (ran_tool, n, again) in [(Some(true), 21, 20), (Some(false), 5, 5)] {
-        let mut s = Sim::new();
+        let mut s = brake_only();
         let sid = with_goal(&mut s);
         paced(&mut s, &sid, n, ran_tool, 2_000);
         assert_eq!(ask(&mut s, &sid), Err(ContinuationRefusal::Braked));
@@ -1009,7 +1020,7 @@ fn background_work_that_ends_lifts_a_stalled_pause() {
 /// meets the backstop, which that work does not lift.
 #[test]
 fn background_work_does_not_lift_a_backstop() {
-    let mut s = Sim::new();
+    let mut s = brake_only();
     let sid = with_goal(&mut s);
     for i in 0..50 {
         work_times(&mut s, &sid, 1, Some(false));
@@ -1026,7 +1037,7 @@ fn background_work_does_not_lift_a_backstop() {
 /// neither adds to the streak nor ends it, and only the backstop applies.
 #[test]
 fn unknown_is_never_idle() {
-    let mut s = Sim::new();
+    let mut s = brake_only();
     let sid = with_goal(&mut s);
     work_times(&mut s, &sid, 4, Some(false));
     work_times(&mut s, &sid, 100, None);
@@ -1039,7 +1050,7 @@ fn unknown_is_never_idle() {
 /// turns it ran for the human's goal before that are not held against it.
 #[test]
 fn a_goal_the_session_set_itself_is_paused_at_fifty() {
-    let mut s = Sim::new();
+    let mut s = brake_only();
     let sid = with_goal(&mut s);
     work_times(&mut s, &sid, 60, Some(true));
     for _ in 0..50 {

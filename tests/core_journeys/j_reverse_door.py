@@ -26,6 +26,13 @@ R6. Alpha served by a portable session: one request, one answer.
 R7. Alpha moves to the new core too, with its own entry, and asks #Rewrite:
    through #Rewrite's door, the request is Alpha's (never the human's) on the
    human original, and its answer returns to Alpha's consultation once.
+N1. Delta, a conversation born on the new core (it never had a session in
+   the old engine), asks Alpha by its whole title, "Alpha Stash": the
+   request waits while the Gateway cannot admit it, the Gateway made no
+   session of Delta's own messages, and once it admits again the request
+   goes, one, and its answer returns to Delta's consultation once
+   (BrainStorm, 2026-12-20: "Interaction target is not an owned bound
+   session"; Ratios: 0 topics match "Wiggle Stash").
 L1. Late: the request is held across the deadline (restarts on both sides
    of the notice); it goes once the Gateway admits again, and the answer is
    read as a session result.
@@ -149,12 +156,12 @@ def ask(x, marker, to='Alpha'):
     return wait('#Rewrite opened its consultation', lambda: consultations(x, marker), 40)[0]
 
 
-def alpha_answers(x, cid, marker, text, meanwhile=lambda: None):
+def alpha_answers(x, cid, marker, text, meanwhile=lambda: None, requester=None):
     """Alpha's turn took the request (a new turn or a steer of the running
     one) and answers it, declaring that request, and only it, complete."""
     wait('Alpha took the request', lambda: x.old_read(marker) >= 1, 60)
     meanwhile()
-    [(obligation, _)] = obligations(x, cid)
+    [(obligation, _)] = obligations(x, cid, requester)
     with sqlite3.connect(x.store) as db:
         [(instruction,)] = db.execute('SELECT instruction FROM obligations WHERE id = ?', (obligation,)).fetchall()
     # Alpha's own record names the request by its instruction.
@@ -303,19 +310,20 @@ def portable(x):
     report('R6 #Rewrite asks a portable topic: one request, one answer', counts)
 
 
-def alpha_entry(x):
-    """Alpha's own entry, once Alpha moved to the new core: its process and
-    its observation."""
+def alpha_entry(x, key=None, name='Alpha'):
+    """Alpha's own entry, once Alpha moved to the new core (or another
+    conversation's of the new core): its process and its observation."""
     import subprocess
     import urllib.request
-    config = dict(x.config, dir=str(x.root / 'alpha-entry'), ready_file=str(x.root / 'alpha-ready.json'),
-                  conversation={'id': x.alpha, 'name': 'Alpha', 'harness': 'reference'})
+    low = name.lower()
+    config = dict(x.config, dir=str(x.root / f'{low}-entry'), ready_file=str(x.root / f'{low}-ready.json'),
+                  conversation={'id': key or x.alpha, 'name': name, 'harness': 'reference'})
     config.pop('door', None)
-    (x.root / 'alpha.json').write_text(json.dumps(config))
+    (x.root / f'{low}.json').write_text(json.dumps(config))
     ready = pathlib.Path(config['ready_file'])
     ready.unlink(missing_ok=True)
-    proc = subprocess.Popen([base.ENTRY, str(x.root / 'alpha.json')], stdout=x.log, stderr=x.log)
-    wait('Alpha\'s entry is ready', lambda: ready.exists() and ready.read_text().strip(), 20)
+    proc = subprocess.Popen([base.ENTRY, str(x.root / f'{low}.json')], stdout=x.log, stderr=x.log)
+    wait(f'{name}\'s entry is ready', lambda: ready.exists() and ready.read_text().strip(), 20)
     status = 'http://' + json.loads(ready.read_text())['status']
 
     def observe():
@@ -350,6 +358,57 @@ def moved(x):
         assert counts == {'author': ('session', x.alpha), 'parent': True, 'originals_in_rewrite': 1,
                           'obligations': 1, 'returned': True, 'private_question_posted': []}, counts
         report('R7 a moved topic asks another through its door: the session asks, one answer', counts)
+    finally:
+        down(proc)
+
+
+def born_new(x):
+    """N1: a conversation born on the new core asks an old topic by its
+    whole title."""
+    delta = f'{x.chat}:12'
+    # The fixture's routed worker checks where a request came from.
+    x.j.routed_source_topics = (*x.j.routed_source_topics, 12)
+    assert cli(x.store, 'assign', delta, 'new')['engine'] == 'new'
+    old_store = x.j.root / 'state.sqlite'
+
+    def sessions_of(thread):
+        with sqlite3.connect(old_store, timeout=20) as db:
+            return db.execute('SELECT codex_thread_id, force_fresh_thread FROM sessions WHERE thread_id = ?',
+                              (thread,)).fetchall()
+    with sqlite3.connect(old_store, timeout=20) as db:
+        db.execute("UPDATE sessions SET session_title = 'Alpha Stash' WHERE thread_id = 7")
+    proc, observe = alpha_entry(x, delta, 'Delta')
+    try:
+        def delta_asked(marker):
+            return [c for c in observe()['consultations'] if marker in c['question']]
+
+        def delta_requests(cid):
+            with sqlite3.connect(x.store) as db:
+                return [s for (s,) in db.execute('SELECT state FROM requests WHERE consultation = ? AND requester = ?',
+                                                 (cid, delta))]
+        # Held: the Gateway cannot write Delta's anchor, so nothing of Delta
+        # is in its sessions but what its own messages made (nothing).
+        trigger(old_store, 'unanchored', 'BEFORE INSERT ON sessions WHEN NEW.thread_id = 12')
+        m = f'reverse-born-{time.time_ns()}'
+        x.j.admit(f'{m} [fixture:consult=Alpha Stash]', topic=12)
+        [c] = wait('Delta opened its consultation', lambda: delta_asked(m), 60)
+        wait('the request is in the ledger', lambda: delta_requests(c['id']), 30)
+        time.sleep(3)  # passes, each of which finds it held
+        while_held = {'request': delta_requests(c['id']), 'delta_sessions': sessions_of(12)}
+        trigger(old_store, 'unanchored')
+        alpha_answers(x, c['id'], m, f'Alpha answers {m}', requester=delta)
+        wait('the answer returned to Delta', lambda: [
+            d for d in delta_asked(m) if 'returned' in json.dumps(d['state'])], 60)
+        time.sleep(2)
+        [c] = delta_asked(m)
+        counts = {'while_held': while_held, 'requests_in_alpha': x.old_read(m), 'request': delta_requests(c['id']),
+                  'obligations': len(obligations(x, c['id'], delta)), 'returned': 'returned' in json.dumps(c['state']),
+                  'delta_sessions': sessions_of(12), 'private_question_posted': len(shown(x, m))}
+        assert counts == {'while_held': {'request': ['pending'], 'delta_sessions': []}, 'requests_in_alpha': 1,
+                          'request': ['taken'], 'obligations': 1, 'returned': True, 'delta_sessions': [(None, 1)],
+                          'private_question_posted': 0}, counts
+        report('N1 a conversation born on the new core asks an old topic by its title: one request, one answer',
+               counts)
     finally:
         down(proc)
 
@@ -742,7 +801,7 @@ def plant(x, cid, state, to, text='planted'):
 def main():
     # Alpha moves in R7 and is served by a portable session in R6; the late
     # rows have a short deadline: three rigs.
-    for rows, deadline in (('native,gateway_down,refused,moved,offline', None), ('portable', None), ('late', 8000),
+    for rows, deadline in (('native,gateway_down,refused,born_new,moved,offline', None), ('portable', None), ('late', 8000),
                            ('commits', None)):
         x = base.Rig(cross_engine=False, door=True)
         try:

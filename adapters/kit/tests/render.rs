@@ -83,6 +83,7 @@ fn the_record_after_a_compaction_comes_first_and_a_known_goal_is_named() {
         objective: "Ship one release for all topics".into(),
         revision: 17,
         status: None,
+        waiting: None,
     };
     let full = continuation(&goal, true, None);
     assert_eq!(
