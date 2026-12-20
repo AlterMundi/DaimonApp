@@ -284,11 +284,13 @@ pub(super) async fn command(
         let request: Renewal = serde_json::from_str(raw)?;
         let cfg = routing::profile(&app.shared)?;
         let key = crate::models::SessionKey::new(cfg.chat_id, Some(request.topic));
-        let portable_claude = routing::portable_topic(&app.shared, key)
-            .is_some_and(|(engine, _)| engine == crate::interaction::ForegroundEngine::Claude);
         anyhow::ensure!(
-            claude_renewal_target(&cfg, human, key, portable_claude),
-            "Expected an owned Claude work topic or a Claude-served entry"
+            cfg.human_id == human
+                && key != cfg.entry()
+                && routing::portable_topic(&app.shared, key).is_some_and(
+                    |(engine, _)| engine == crate::interaction::ForegroundEngine::Claude
+                ),
+            "Expected an owned Claude work topic"
         );
         let store = &app.shared.store;
         let id = request.original.to_string();
@@ -1618,53 +1620,6 @@ pub(super) async fn start_control_socket(app: App) -> Result<()> {
         bail!("Owner-local session control requires Unix");
     }
     Ok(())
-}
-
-/// A topic whose Claude session the owner may renew explicitly: an owned
-/// Claude work topic, or the entry conversation while Claude serves it.
-fn claude_renewal_target(
-    cfg: &crate::interaction::InteractionConfig,
-    human: i64,
-    key: crate::models::SessionKey,
-    portable_claude: bool,
-) -> bool {
-    cfg.human_id == human && (portable_claude || cfg.general_claude(key).is_some())
-}
-
-#[cfg(test)]
-mod claude_renewal_target_tests {
-    use super::claude_renewal_target;
-    use crate::models::SessionKey;
-    use serde_json::json;
-
-    #[test]
-    fn the_claude_served_entry_is_renewable_like_a_claude_work_topic() {
-        let mut cfg: crate::interaction::InteractionConfig =
-            serde_json::from_value(json!({"human_id":100,"chat_id":100,"topic_id":1})).unwrap();
-        let entry = cfg.entry();
-        let work = SessionKey::new(100, Some(7));
-        // A Codex-served entry is not a Claude session to renew.
-        assert!(!claude_renewal_target(&cfg, 100, entry, false));
-        assert!(claude_renewal_target(&cfg, 100, work, true));
-        assert!(!claude_renewal_target(&cfg, 100, work, false));
-        cfg.claude_foreground = Some(
-            serde_json::from_value(json!({
-                "transport":{"command":["/bin/true"],
-                    "source":{"kind":"body","being_ref":format!("dm:being:v1:{}", "A".repeat(43)),
-                        "embodiment_id":"fixture-receiver"},"timeout_seconds":5},
-                "worker_command":["/bin/true"],
-                "interaction_direct": true
-            }))
-            .unwrap(),
-        );
-        cfg.general_harness = Some(crate::execution::Harness::Claude);
-        // The Claude-served entry (incident 2026-12-20, session 28) renews too.
-        assert!(claude_renewal_target(&cfg, 100, entry, false));
-        assert!(!claude_renewal_target(&cfg, 100, work, false));
-        // Only the owner renews.
-        assert!(!claude_renewal_target(&cfg, 101, entry, false));
-        assert!(!claude_renewal_target(&cfg, 101, work, true));
-    }
 }
 
 #[cfg(test)]
