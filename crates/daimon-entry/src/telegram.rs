@@ -967,7 +967,9 @@ pub(crate) mod writer_tests {
             Writer::start(
                 "topic-stop-429",
                 move |core| {
-                    let token = core.controller_token(&mine).expect("a session");
+                    let token = core
+                        .controller_token(&mine)
+                        .unwrap_or_else(|| panic!("a session"));
                     let reply = core
                         .controller(
                             Timestamp::now(),
@@ -1023,7 +1025,9 @@ pub(crate) mod writer_tests {
         let w = Writer::start(
             "topic-created",
             move |core| {
-                let token = core.controller_token(&home).expect("a session");
+                let token = core
+                    .controller_token(&home)
+                    .unwrap_or_else(|| panic!("a session"));
                 let op = ControllerOp::CreateTopic {
                     name: "Nuevo".into(),
                 };
