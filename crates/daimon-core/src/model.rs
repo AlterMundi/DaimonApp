@@ -835,7 +835,8 @@ pub enum TopicCreationState {
         /// When.
         at: Timestamp,
     },
-    /// The surface refused it; nothing was created.
+    /// Not created: the surface refused it, or a Stop withdrew it before it
+    /// was posted.
     Failed {
         /// Why, as the surface said it.
         reason: String,

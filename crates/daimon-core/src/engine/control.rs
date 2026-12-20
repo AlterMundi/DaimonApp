@@ -236,6 +236,8 @@ impl Core {
                 });
             }
             core.pause_goal_inner(conversation, by);
+            // What it asked for and was not started yet never starts.
+            core.withdraw_topics(conversation);
             if let Some(t) = core.live_turn_of(conversation) {
                 core.request_interrupt(&t, InterruptReason::Human);
             }

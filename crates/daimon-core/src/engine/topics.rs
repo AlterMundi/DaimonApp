@@ -12,7 +12,7 @@
 use crate::contract::{ControllerRefusal, ControllerReply};
 use crate::error::CoreError;
 use crate::events::EventKind;
-use crate::ids::{OriginalId, Timestamp, TopicCreationId, TurnId};
+use crate::ids::{ConversationId, OriginalId, Timestamp, TopicCreationId, TurnId};
 use crate::model::{
     Audience, Author, Conversation, InputKind, Original, Phase, Receipts, ReturnAddress, Surface,
     TopicCreation, TopicCreationState,
@@ -122,11 +122,22 @@ impl Core {
     }
 
     /// The creation is being posted. Must be committed before the post.
+    /// Refused once its conversation is stopped: nothing it asked for
+    /// starts after a Stop.
     pub fn topic_creating(
         &mut self,
         now: Timestamp,
         id: &TopicCreationId,
     ) -> Result<(), CoreError> {
+        let stopped = self
+            .state
+            .topics
+            .get(id)
+            .and_then(|t| self.state.conversations.get(&t.conversation))
+            .is_some_and(|c| c.stop.is_some());
+        if stopped {
+            return Err(CoreError::TopicTransition(id.clone()));
+        }
         self.topic_transition(now, id, |s, now| match s {
             TopicCreationState::Requested => Some(TopicCreationState::Creating { since: now }),
             _ => None,
@@ -156,7 +167,9 @@ impl Core {
         reason: String,
     ) -> Result<(), CoreError> {
         self.topic_transition(now, id, |s, _| match s {
-            TopicCreationState::Creating { .. } => Some(TopicCreationState::Failed { reason }),
+            TopicCreationState::Creating { .. } => Some(TopicCreationState::Failed {
+                reason: format!("the surface refused it ({reason})"),
+            }),
             _ => None,
         })
     }
@@ -210,6 +223,30 @@ impl Core {
         })
     }
 
+    /// A Stop withdraws, in its own write, the creations of the stopped
+    /// conversation that were not posted yet: they never start, and the
+    /// conversation is told. One already posted goes on to its answer.
+    pub(crate) fn withdraw_topics(&mut self, conversation: &ConversationId) {
+        let requested: Vec<TopicCreation> = self
+            .state
+            .topics
+            .values()
+            .filter(|t| &t.conversation == conversation && t.state == TopicCreationState::Requested)
+            .cloned()
+            .collect();
+        for mut t in requested {
+            t.state = TopicCreationState::Failed {
+                reason: "the conversation was stopped before it was posted".into(),
+            };
+            self.emit(EventKind::Topic {
+                topic: t.id.clone(),
+                state: state_name(&t.state).into(),
+            });
+            self.put_topic(t.clone());
+            self.tell_topic(&t);
+        }
+    }
+
     /// At open: a creation posted by the last process without an answer may
     /// exist; it is never posted again.
     pub(crate) fn recover_topics(&mut self) {
@@ -247,10 +284,9 @@ impl Core {
                     t.name
                 )
             }
-            TopicCreationState::Failed { reason } => format!(
-                "[core] The topic \"{}\" was not created: the surface refused it ({reason}).",
-                t.name
-            ),
+            TopicCreationState::Failed { reason } => {
+                format!("[core] The topic \"{}\" was not created: {reason}.", t.name)
+            }
             TopicCreationState::Uncertain { .. } => format!(
                 "[core] It is not known whether the topic \"{}\" was created: the surface's answer was lost. \
                  It is not asked again by itself; look before asking for it again.",

@@ -190,3 +190,31 @@ fn created_on_the_configured_surface_with_no_human_message() {
     assert_eq!(pending[0].id, tc);
 }
 
+/// Review of #1779, finding 2: a Stop before the writer posts withdraws the
+/// creation in the stop's own write: it is never posted, and told once.
+#[test]
+fn a_stop_before_posting_withdraws_it() {
+    let mut s = Sim::new();
+    let sid = s.conversation("c1", "alpha");
+    s.say("c1", "make a room");
+    let (turn, _) = s.start(&sid);
+    let tc = id(&create(&mut s, &sid, &turn, "k", "Room"));
+    assert_eq!(s.core.pending_topic_creations(Surface::Telegram).len(), 1);
+    let t = s.t();
+    s.core
+        .stop(
+            t,
+            &c("c1"),
+            &Author::Human {
+                id: daimon_core::ids::HumanId::new("100"),
+            },
+        )
+        .unwrap();
+    assert_eq!(s.core.pending_topic_creations(Surface::Telegram).len(), 0);
+    let t = s.t();
+    assert!(s.core.topic_creating(t, &tc).is_err());
+    assert!(matches!(state(&s, &tc), TopicCreationState::Failed { .. }));
+    let msgs = told(&s);
+    assert_eq!(msgs.len(), 1, "{msgs:?}");
+    assert!(msgs[0].contains("stopped"), "{msgs:?}");
+}
