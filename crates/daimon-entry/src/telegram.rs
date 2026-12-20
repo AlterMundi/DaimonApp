@@ -12,8 +12,9 @@
 //!
 //! One loop owns the bot's writes for this chat (F15, J13). Replies go first:
 //! a reaction or "typing" is written only in a pass that leaves no reply
-//! owed, only with a full allowance (so the next reply never waits for it)
-//! and only within a bounded share of the account's writes. A reaction is
+//! owed, only on a chat idle for two pacing intervals (every write, reply or
+//! not, keeps one interval from the last) and only within a bounded share of
+//! the account's writes. A reaction is
 //! coalesced: only the latest stage of a message is written. A 429 from any
 //! write holds every write until it lifts.
 
@@ -63,47 +64,37 @@ fn last(stage: ReceiptStage) -> bool {
     )
 }
 
-/// The chat's write allowance: a bucket of two writes refilled at one per
-/// `telegram_pacing_ms`. A reply takes one; a projection needs the whole
-/// bucket and takes one, so it never takes the write a reply needs next.
+/// The chat's pacing: one write per `telegram_pacing_ms` at most, whatever
+/// it is (review of #1777, item 3: a bucket let two replies out at once). A
+/// reply needs one interval since the last write; a projection needs the
+/// chat idle for two, so it fills a quiet chat and never a run of replies.
 struct Pace {
     every: Duration,
-    tokens: f64,
-    at: Instant,
+    last: Option<Instant>,
 }
 
 impl Pace {
-    const CAPACITY: f64 = 2.0;
-
     fn new(every: Duration) -> Self {
-        Self {
-            every,
-            tokens: Self::CAPACITY,
-            at: Instant::now(),
-        }
+        Self { every, last: None }
     }
 
-    fn take(&mut self, need: f64) -> bool {
+    fn take(&mut self, idle: Duration) -> bool {
         if self.every.is_zero() {
             return true;
         }
-        let now = Instant::now();
-        let refill = now.duration_since(self.at).as_secs_f64() / self.every.as_secs_f64();
-        self.tokens = (self.tokens + refill).min(Self::CAPACITY);
-        self.at = now;
-        if self.tokens + 1e-9 < need {
+        if self.last.is_some_and(|at| at.elapsed() < idle) {
             return false;
         }
-        self.tokens -= 1.0;
+        self.last = Some(Instant::now());
         true
     }
 
     fn reply(&mut self) -> bool {
-        self.take(1.0)
+        self.take(self.every)
     }
 
     fn projection(&mut self) -> bool {
-        self.take(Self::CAPACITY)
+        self.take(self.every.saturating_mul(2))
     }
 }
 
@@ -242,7 +233,7 @@ fn limit(blocked_until: &mut Option<Instant>, budget: &mut SurfaceBudget, sent: 
     }
 }
 
-/// Asks for one projection write: a full allowance and the account's share.
+/// Asks for one projection write: an idle chat and the account's share.
 fn may_project(pace: &mut Pace, budget: &mut SurfaceBudget, key: String) -> bool {
     pace.projection()
         && budget.request(Timestamp::now(), &WriteKind::Projection { key }) == Permit::Now
@@ -431,4 +422,35 @@ fn form(address: &Value, field: &str, file: &TurnFile, bytes: &[u8]) -> (String,
     body.extend_from_slice(bytes);
     let _ = write!(body, "\r\n--{boundary}--\r\n");
     (format!("multipart/form-data; boundary={boundary}"), body)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Review of #1777, item 3: two replies in a row keep the configured
+    /// interval; nothing lets the second one through at once.
+    #[test]
+    fn two_replies_keep_the_interval() {
+        let every = Duration::from_millis(150);
+        let mut pace = Pace::new(every);
+        assert!(pace.reply(), "the first reply");
+        assert!(!pace.reply(), "a second reply inside the interval");
+        std::thread::sleep(every + Duration::from_millis(20));
+        assert!(pace.reply(), "a reply after the interval");
+    }
+
+    /// A projection goes only on a chat idle for two intervals, and counts
+    /// as a write: the next reply waits one interval after it.
+    #[test]
+    fn a_projection_needs_an_idle_chat_and_counts() {
+        let every = Duration::from_millis(150);
+        let mut pace = Pace::new(every);
+        assert!(pace.reply());
+        std::thread::sleep(every + Duration::from_millis(20));
+        assert!(!pace.projection(), "a projection one interval after a reply");
+        std::thread::sleep(every);
+        assert!(pace.projection(), "a projection on an idle chat");
+        assert!(!pace.reply(), "a reply right after a projection");
+    }
 }
