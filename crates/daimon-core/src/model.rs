@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::ids::{
     AttemptId, ConsultationId, ConversationId, DeliveryId, HarnessName, HoldId, HumanId,
-    OriginalId, SessionId, Timestamp, TurnId,
+    OriginalId, SessionId, Timestamp, TopicCreationId, TurnId,
 };
 
 /// Where an original came from and where its answer goes.
@@ -75,6 +75,14 @@ pub enum Author {
         /// read it from its own record. Shown and kept; it gives the
         /// receiver no authority of a human's (#1634).
         parent: Option<HumanParent>,
+        /// How many consultations led to the request on the sender's side
+        /// (#1783 review): the chain-length limit holds across entries.
+        #[serde(default, skip_serializing_if = "is_zero")]
+        depth: u32,
+        /// The request is an arbiter consultation (#1783 review): the turn
+        /// that serves it answers once, with no goal and no forwarding.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        arbiter: bool,
     },
     /// Someone who wrote into the native session directly (`external_writer`).
     ExternalWriter {
@@ -525,6 +533,12 @@ pub struct Turn {
     pub deadline: Timestamp,
     /// When an interrupt was requested and why, if one was.
     pub interrupt_requested: Option<(Timestamp, InterruptReason)>,
+    /// When the core asked it to end at rest for a person's message that
+    /// came meanwhile, where the harness cannot take one into a running turn
+    /// (contract 1.11, emulated steer). Asked once; nothing is stopped by it
+    /// before the turn is at rest, and it may end by itself first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rest_requested: Option<Timestamp>,
     /// Latest progress drafts (bounded).
     pub progress: Vec<String>,
     /// Consultations opened from this turn.
@@ -537,6 +551,21 @@ pub struct Turn {
     /// outcome.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub refused: Vec<Option<String>>,
+    /// Steers it took whose model has not read them yet (1.12, #1795): its
+    /// words and notices do not answer them yet.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unread: Vec<OriginalId>,
+    /// Steers its model read before the harness acknowledged them: its words
+    /// and notices answer them from that read.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub read: Vec<OriginalId>,
+    /// For each steer its model read, how many messages the turn had
+    /// completed then: only those after it may answer it (#1795 review r6).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub heard: Vec<(OriginalId, u32)>,
+    /// How many messages the turn completed while it ran (`message`).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub messages: u32,
 }
 
 impl Turn {
@@ -813,6 +842,95 @@ pub struct Delivery {
     /// (#1687).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub said: Option<u32>,
+}
+
+/// Where a topic creation stands (#1778). It follows a delivery's rule: it
+/// is marked `creating` before it is posted, and one that was posted
+/// without an answer is never posted again.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum TopicCreationState {
+    /// Asked; not yet posted.
+    Requested,
+    /// Posted to the surface; no answer yet.
+    Creating {
+        /// Since when.
+        since: Timestamp,
+    },
+    /// Created on the surface (its identity is known) and its owner not
+    /// recorded yet: never posted again; only the owner's record is retried.
+    Posted {
+        /// The new topic (its thread on Telegram).
+        thread: String,
+        /// When the surface confirmed it.
+        at: Timestamp,
+        /// Why the last record of its owner failed, if one did.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        assign_error: Option<String>,
+    },
+    /// Created, and owned by this core.
+    Created {
+        /// The new topic (its thread on Telegram).
+        thread: String,
+        /// When.
+        at: Timestamp,
+    },
+    /// Not created: the surface refused it, or a Stop withdrew it before it
+    /// was posted.
+    Failed {
+        /// Why, as the surface said it.
+        reason: String,
+    },
+    /// Posted and the answer was lost: it may exist. Never posted again.
+    Uncertain {
+        /// Since when.
+        since: Timestamp,
+    },
+}
+
+impl TopicCreationState {
+    /// True once nothing more happens to it.
+    pub fn is_terminal(&self) -> bool {
+        matches!(
+            self,
+            Self::Created { .. } | Self::Failed { .. } | Self::Uncertain { .. }
+        )
+    }
+}
+
+/// A topic a conversation asked the core to create on its own surface.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct TopicCreation {
+    /// Identifier.
+    pub id: TopicCreationId,
+    /// The conversation that asked.
+    pub conversation: ConversationId,
+    /// The surface it is created on (the asking conversation's).
+    pub surface: Surface,
+    /// The topic's name.
+    pub name: String,
+    /// The call that asked, within its turn or session: the same call
+    /// asked again is the same creation.
+    pub call: String,
+    /// The turn that asked, if one ran.
+    pub turn: Option<TurnId>,
+    /// State.
+    pub state: TopicCreationState,
+    /// When it was asked.
+    pub created_at: Timestamp,
+    /// The conversation was told how it ended.
+    #[serde(default)]
+    pub told: bool,
+    /// The conversation was told it was created but its owner could not
+    /// be recorded yet (once).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub told_unowned: bool,
+    /// A Stop of its conversation came while it was being posted (review of
+    /// #1779, round 2): if the surface's answer then proves it was never
+    /// posted, it is withdrawn, not asked again (a Resume in between
+    /// included). A confirmed or uncertain post keeps its own outcome.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stopped_while_posting: bool,
 }
 
 /// The consulted side's scope.
@@ -1169,6 +1287,11 @@ pub struct Conversation {
     /// certain: never published, shown by `observe` (#1680).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub kept_texts: Vec<KeptText>,
+    /// The surface it lives on, as its host configured it: where what it
+    /// makes on its own (a topic) is made, whoever wrote last or if nobody
+    /// has written yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub home_surface: Option<Surface>,
 }
 
 /// A text a native session wrote outside any turn, kept until the request

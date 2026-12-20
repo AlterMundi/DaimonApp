@@ -857,7 +857,25 @@ until then. Nothing is told early once the turn was asked to stop. While a human
 of the turn (or one whose correction entered it) has no words, the adapter
 refuses each tool call with a reason that asks for them, at most twice in a
 row, parallel calls being one; where the harness cannot refuse, it steers once
-with the same text. After that the tool runs and the adapter reports
+with the same text. A harness that takes a steer at once but gives it to the
+model only at its next step (Codex) says when the model reads it: the human
+is owed words from that read, whether it comes before or after the harness's
+answer to the steer; a tool called before the read is not refused for it, a
+message completed before the read is not that human's words, and an answer
+that comes after the read and after those words owes nothing more. The
+adapter tells the core of the read (1.12): `steered {attempt, ack, unread}`
+with `unread` says the harness took the steer and its model has not read it,
+and `steer_read {attempt}` that the model read it now, before or after that
+answer. The words and notices of the turn answer the steer's original only
+from its read: a message completed before it replies to the others, one after
+it replies to the first original no words answered yet (a notice is no
+answer). Each human message read anew has its own right to words, to the two
+refusals and to its notice, whatever the one before it used up; an answer that
+comes after the read gives none of them again. When the turn ends, its result answers
+such a steer only with a part completed after the read; a steer still unread
+then, or read after the turn's last words, is not answered by it: its
+obligation stays open (`unanswered`) and the human is told so.
+After that the tool runs and the adapter reports
 `silent {turn}`: the core tells the human, as the system, that the message
 arrived and has no answer yet, once per original. The only delay is 60 seconds
 after such a steer (`words-wait-ms`), because a harness reads it only between
@@ -900,7 +918,9 @@ or the adapter's configuration, never from the harness's ambient environment
 **Events, adapter → Gateway:** `accepted(original)`, `progress(text|draft)`,
 `work(spend)`, `controller_call(op, args)`, `outcome(result)`,
 `late_text(id, turn?, text)` (1.6), `message(turn, number, text)` and
-`silent(turn)` (1.7, optional), `compacted(turn?)` (1.13, optional). A
+`silent(turn)` (1.7, optional), `steer_read(attempt)` and the `unread` flag
+of a steer's answer (1.12, optional, *Words before work* above),
+`compacted(turn?)` (1.13, optional). A
 completed `outcome` may carry `files` (1.9, *Files* above). `outcome` is the only terminal
 event; a missing outcome after exposure is `uncertain`. Quota is an `outcome` of
 kind `refused_before_work` or a `probe` field; the adapter never chooses another

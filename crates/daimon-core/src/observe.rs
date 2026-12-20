@@ -31,6 +31,8 @@ pub struct Observation {
     pub goals: Vec<Goal>,
     /// Holds.
     pub holds: Vec<Hold>,
+    /// Topics conversations asked to create (#1778).
+    pub topics: Vec<crate::model::TopicCreation>,
     /// Attachment bytes still reserved.
     pub reserved_attachment_bytes: u64,
 }
@@ -216,6 +218,9 @@ pub struct TurnView {
     /// The harness stopped its answer early, as reported (#1637).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stopped_early: Option<EarlyStop>,
+    /// The core asked it to end at rest for a person's message that came
+    /// meanwhile (emulated steer, contract 1.11).
+    pub rest_requested: bool,
 }
 
 /// A running turn's latest draft, for a surface's projection.
@@ -408,6 +413,7 @@ impl Core {
                 originals: t.originals.clone(),
                 progress: t.progress.clone(),
                 stopped_early: t.stopped_early.clone(),
+                rest_requested: t.rest_requested.is_some(),
             })
             .collect();
         Observation {
@@ -418,6 +424,7 @@ impl Core {
             consultations: s.consultations.values().cloned().collect(),
             goals: s.goals.values().cloned().collect(),
             holds: s.holds.values().cloned().collect(),
+            topics: s.topics.values().cloned().collect(),
             reserved_attachment_bytes: self.reserved_attachment_bytes(),
         }
     }

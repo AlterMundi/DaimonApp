@@ -78,6 +78,7 @@ fn steered(s: &mut Sim, sid: &SessionId) {
         AdapterEvent::Steered {
             attempt: input.attempt,
             ack: SteerAck::Incorporated,
+            unread: false,
         },
     );
 }

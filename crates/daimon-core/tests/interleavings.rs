@@ -344,7 +344,11 @@ impl World {
                     self.steers.push(attempt);
                 } else {
                     let ack = SteerAck::Declined;
-                    self.event(AdapterEvent::Steered { attempt, ack });
+                    self.event(AdapterEvent::Steered {
+                        attempt,
+                        ack,
+                        unread: false,
+                    });
                 }
             }
             Step::Took | Step::Declined if !self.steers.is_empty() => {
@@ -356,7 +360,11 @@ impl World {
                     SteerAck::Declined
                 };
                 self.acks.insert(attempt.clone(), ack);
-                self.event(AdapterEvent::Steered { attempt, ack });
+                self.event(AdapterEvent::Steered {
+                    attempt,
+                    ack,
+                    unread: false,
+                });
             }
             Step::Done | Step::Failed | Step::Uncertain | Step::ExitDone
                 if self.run.as_ref().is_some_and(|r| r.committed) =>

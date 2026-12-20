@@ -856,6 +856,7 @@ fn a_corrected_continuation_is_not_idle() {
             AdapterEvent::Steered {
                 attempt: input.attempt,
                 ack,
+                unread: false,
             },
         );
         s.event(
@@ -1056,6 +1057,8 @@ fn session() -> Author {
         name: Some("Integradora".into()),
         request: "r1".into(),
         parent: None,
+        depth: 0,
+        arbiter: false,
     }
 }
 
@@ -1110,8 +1113,9 @@ fn another_engines_request_waits_for_resume() {
     assert_eq!(inputs[0].original, request);
 }
 
-/// It is a step of a chain, and gives no human authority: named, its turn
-/// cannot consult; unnamed, the consultation counts one step more.
+/// It is a step of a chain, and gives no human authority; its turn consults
+/// all the same (2026-12-19), and unnamed, the consultation counts one step
+/// more.
 #[test]
 fn another_engines_request_is_a_step_with_no_human_authority() {
     let mut s = sim(caps());
@@ -1119,13 +1123,14 @@ fn another_engines_request_is_a_step_with_no_human_authority() {
     consultable(&mut s);
     s.request_from("c1", "the request", session());
     let (turn, _) = s.start(&sid);
-    assert!(matches!(
-        op(&mut s, &sid, &turn, consult_c2()),
-        ControllerReply::Refused {
-            reason: ControllerRefusal::NoOriginal
-        }
-    ));
+    let named = op(&mut s, &sid, &turn, consult_c2());
+    assert!(matches!(named, ControllerReply::Ok { .. }), "{named:?}");
     let reply = by_token(&mut s, consult_c2());
     assert!(matches!(reply, ControllerReply::Ok { .. }), "{reply:?}");
-    assert_eq!(s.obs().consultations[0].depth, 1);
+    let obs = s.obs();
+    assert!(
+        obs.consultations.iter().all(|c| c.depth == 1),
+        "{:?}",
+        obs.consultations
+    );
 }

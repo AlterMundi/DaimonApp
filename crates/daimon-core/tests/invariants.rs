@@ -185,6 +185,7 @@ fn declined_steer_stays_queued() {
         AdapterEvent::Steered {
             attempt: input.attempt,
             ack: SteerAck::Declined,
+            unread: false,
         },
     );
     assert_eq!(s.outcome_of(&steer), "queued");
@@ -408,6 +409,7 @@ fn consultation_has_one_owner() {
         AdapterEvent::Steered {
             attempt: input.attempt,
             ack: SteerAck::Incorporated,
+            unread: false,
         },
     );
     s.complete(&owner, &turn, "asking the arbiter");
@@ -1125,6 +1127,7 @@ fn dissociated_receipts_change_nothing() {
         AdapterEvent::Steered {
             attempt: other_attempt.clone(),
             ack: SteerAck::Declined,
+            unread: false,
         },
     );
     s.event(
@@ -1225,6 +1228,7 @@ fn return_before_the_consulting_turn_ends_answers_once() {
                 AdapterEvent::Steered {
                     attempt: input.attempt,
                     ack: SteerAck::Incorporated,
+                    unread: false,
                 },
             );
             s.complete(&owner, &turn, "final answer");
@@ -1286,6 +1290,7 @@ fn late_steer_ack_without_an_authorized_part_stays_open() {
         AdapterEvent::Steered {
             attempt: input.attempt,
             ack: SteerAck::Incorporated,
+            unread: false,
         },
     );
     let o = s.original(&steer);

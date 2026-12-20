@@ -273,13 +273,11 @@ fn a_goal_the_conversation_set_carries_no_human_authority() {
     assert_eq!(first.goal_revision, None);
     s.serve(&beta, "Beta's part");
     let (ret, _) = s.start(&alpha);
-    assert_eq!(
-        consult(&mut s, &alpha, &ret, "c3"),
-        ControllerReply::Refused {
-            reason: ControllerRefusal::NoOriginal
-        }
-    );
-    assert_eq!(to_gamma(&s), 0);
+    // No human authority is needed to consult (2026-12-19): it asks, and
+    // carries no human original or goal of a human.
+    let next = opened(&consult(&mut s, &alpha, &ret, "c3"));
+    let next = consultation(&s, &next);
+    assert_eq!((next.original.clone(), next.goal_revision), (None, None));
 }
 
 /// Review of #1671: a consultation request that reaches Beta (the
@@ -308,13 +306,10 @@ fn a_consultation_request_lends_no_authority_at_the_destination() {
     s.complete(&alpha, &turn, "asking Beta");
     let (question, inputs) = s.start(&beta);
     assert!(inputs.iter().any(|i| i.text.contains("hop to c2")));
-    assert_eq!(
-        consult(&mut s, &beta, &question, "c3"),
-        ControllerReply::Refused {
-            reason: ControllerRefusal::NoOriginal
-        }
-    );
-    assert_eq!(to_gamma(&s), 0);
+    // It asks (2026-12-19), lending Beta no human authority.
+    let hop = opened(&consult(&mut s, &beta, &question, "c3"));
+    let hop = consultation(&s, &hop);
+    assert_eq!((hop.original.clone(), hop.goal_revision), (None, None));
     s.complete(&beta, &question, "Beta's part");
     let (ret, _) = s.start(&alpha);
     let next = opened(&consult(&mut s, &alpha, &ret, "c3"));

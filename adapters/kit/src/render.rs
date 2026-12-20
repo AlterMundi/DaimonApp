@@ -116,7 +116,7 @@ pub const COMPACTED_END: &str = "[end of the Gateway record]";
 pub fn continuation(goal: &GoalView, full: bool, continuity: Option<&str>) -> String {
     let mut out = continuity.map(compacted).unwrap_or_default();
     if full {
-        let _ = write!(out, "{CONTINUE}{}", goal.objective);
+        out.push_str(&daimon_core::contract::continuation_prompt(&goal.objective));
     } else {
         let _ = write!(
             out,

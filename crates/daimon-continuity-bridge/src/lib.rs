@@ -376,6 +376,8 @@ pub fn old_to_core(m1: &Value, target: &Target) -> Result<ConversationBundle, Br
             untold_pause: None,
             kept_texts: Vec::new(),
             arbiter: false,
+            // The entry sets it at every start (#1779 review).
+            home_surface: None,
         },
     )?;
     // The topic's durable stop decides whether it is stopped (crosscheck 7a

@@ -23,7 +23,7 @@ N8. an item the journal cannot mark as done, and a restart while a clip is
     read is told and nothing is asked.
 N9. the members of an album, which the old engine journals as controls, arrive
     each with its picture and caption.
-N10. only the paired human's files are read.
+N10. the files anyone sends in this conversation are read (2026-12-19).
 N11. the relay gives only the file of a message of this conversation that waits.
 N12. a file goes a day after the last message that needs it, without another
     one arriving.
@@ -305,13 +305,13 @@ def album():
 def another_sender():
     with In() as x:
         other = {'from': {'id': 200}}
-        x.send('v1', b'spend it', **other)
-        wait('the notice', lambda: x.texts('The voice was not read: '))
+        x.send('v1', b'spend it|1.5', **other)
+        wait('the transcript', lambda: x.texts('Automatic voice transcript:\nspend it'))
         x.send('p1', JPEG, 'photo', caption='Look', **other)
         wait('the answer', lambda: [t for t in x.texts('Look') if t.startswith('Reply')])
-        assert x.bot.looked_up == [] and x.asked() == [], (x.bot.looked_up, x.asked())
-        [o] = x.originals()
-        assert o['attachments'] == [] and 'was not read' in o['text'], o
+        assert x.bot.looked_up == ['v1', 'p1'] and x.asked() == ['spend it'], (x.bot.looked_up, x.asked())
+        first, second = x.originals()
+        assert first['text'] == 'spend it' and len(second['attachments']) == 1, (first, second)
 
 
 def relay_files():
@@ -337,15 +337,16 @@ def relay_files():
         got = [get(f) for f in ('other', 'there', 'quoted', 'mine', None, ['mine'])]
         assert got == [403] * 6 and x.bot.looked_up == ['mine'], (got, x.bot.looked_up)
 
-        # While both wait: only the entry gets one, and only the paired human's.
+        # While both wait: only the entry gets one, of anyone in this conversation.
         x.command('/stop')
         wait('the stop', lambda: x.texts('Stopped'))
         x.send('waits', b'x')
         x.send('theirs', b'x', **{'from': {'id': 200}})
         wait('both', lambda: len(x.journal("SELECT 1 FROM journal WHERE taken_by = 'new' AND applied = 0")) == 2)
-        got = [get('waits', None), get('waits', 'x' * 64), get('theirs', None), get('theirs')]
-        assert got == [403] * 4 and x.bot.looked_up == ['mine'], (got, x.bot.looked_up)
-        assert get('waits') == 200 and x.bot.looked_up == ['mine', 'waits'], x.bot.looked_up
+        got = [get('waits', None), get('waits', 'x' * 64), get('theirs', None)]
+        assert got == [403] * 3 and x.bot.looked_up == ['mine'], (got, x.bot.looked_up)
+        assert get('waits') == 200 and get('theirs') == 200, x.bot.looked_up
+        assert x.bot.looked_up == ['mine', 'waits', 'theirs'], x.bot.looked_up
         assert x.secret not in x.relay_log.read_text() + (x.root / 'entry.log').read_text()
 
 
@@ -388,6 +389,6 @@ if __name__ == '__main__':
          ('N7 nothing is written down once the person stopped', stopped_first),
          ('N8 nothing is done twice, whatever fails', once_whatever_fails),
          ('N9 the members of an album arrive', album),
-         ('N10 only the paired human\'s files are read', another_sender),
+         ('N10 the files anyone sends in this conversation are read', another_sender),
          ('N11 the relay gives only the file of a message that waits', relay_files),
          ('N12 a file goes a day after it was last needed', kept_a_day)])

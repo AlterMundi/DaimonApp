@@ -4,13 +4,16 @@
 
 use std::collections::BTreeMap;
 
+use super::control::ResumeEnd;
 use super::{Core, Effect, conformance_key};
 use crate::contract::{
     AdapterEvent, CONTRACT_VERSION, InterruptSupport, RecoveredTurn, Request, SteerAck,
 };
 use crate::error::CoreError;
 use crate::events::EventKind;
-use crate::ids::{AttemptId, ConsultationId, DeliveryId, OriginalId, SessionId, Timestamp, TurnId};
+use crate::ids::{
+    AttemptId, ConsultationId, ConversationId, DeliveryId, OriginalId, SessionId, Timestamp, TurnId,
+};
 use crate::model::{
     AttemptState, AttemptVia, Audience, Author, ConsultationState, Delivery, DeliveryKind,
     DeliveryState, EarlyStop, Evidence, EvidenceKind, FenceReason, InputKind, InterruptCause,
@@ -128,7 +131,17 @@ impl Core {
             AdapterEvent::Accepted { turn, attempt } => {
                 self.acknowledge(sid, Some(&turn), &attempt, SteerAck::Incorporated);
             }
-            AdapterEvent::Steered { attempt, ack } => self.acknowledge(sid, None, &attempt, ack),
+            AdapterEvent::Steered {
+                attempt,
+                ack,
+                unread,
+            } => {
+                if unread && self.unread_after(&attempt, ack) {
+                    self.taken_unread(sid, &attempt);
+                }
+                self.acknowledge(sid, None, &attempt, ack);
+            }
+            AdapterEvent::SteerRead { attempt } => self.steer_read(sid, &attempt),
             AdapterEvent::Progress { turn, text } => self.draft(sid, &turn, text),
             AdapterEvent::Message { turn, number, text } => {
                 self.message(sid, &turn, number, text);
@@ -176,7 +189,7 @@ impl Core {
             }
             AdapterEvent::ControllerCall { call, turn, op } => {
                 let reply = if self.link(sid).caps().controller_tools {
-                    self.controller_op(sid, turn.as_ref(), op)
+                    self.controller_op(sid, turn.as_ref(), Some(call.0.as_str()), op)
                 } else {
                     crate::contract::ControllerReply::Refused {
                         reason: crate::contract::ControllerRefusal::NotDeclared,
@@ -273,9 +286,17 @@ impl Core {
             });
             return;
         }
-        if version_changed {
+        let needs_probe = SessionState::Fenced {
+            reason: FenceReason::NeedsProbe,
+        };
+        if version_changed || session.state == needs_probe {
             // F16: a harness version change re-runs probe and the profile.
-            self.fence(&sid, FenceReason::NeedsProbe);
+            // A session still fenced for its probe is probed by every new
+            // worker, also of the same version: the probe that fenced it may
+            // have failed for a cause this worker no longer has.
+            if session.state != needs_probe {
+                self.fence(&sid, FenceReason::NeedsProbe);
+            }
             self.send(&sid, Request::Probe);
             return;
         }
@@ -322,7 +343,38 @@ impl Core {
             return;
         }
         if !result.healthy || result.version != d.version {
+            // It stays fenced, and is not silent: it is tried again with a
+            // new worker (and so a new probe), later each time, at once when
+            // its human writes, and its human is told (#1665).
+            let shown = |v: &str| {
+                if v.trim().is_empty() {
+                    "unknown".to_string()
+                } else {
+                    v.to_string()
+                }
+            };
+            let why = if result.healthy {
+                format!(
+                    "its harness probe reports version {} where its worker declared {}",
+                    shown(&result.version),
+                    shown(&d.version)
+                )
+            } else {
+                format!(
+                    "its harness probe is unhealthy (version {})",
+                    shown(&result.version)
+                )
+            };
+            self.emit(EventKind::SessionState {
+                session: sid.clone(),
+                state: "probe failed".into(),
+            });
+            self.did_not_open_told(sid, &why, 1);
             return;
+        }
+        if let Some(f) = self.failures.get_mut(sid) {
+            // It passed: no new worker is due for it.
+            f.retry_at = None;
         }
         let conformant = !self.config.require_conformance
             || self
@@ -363,6 +415,21 @@ impl Core {
             self.finish_withdrawn(&t);
             self.send(sid, Request::Interrupt { turn: turn.clone() });
             return;
+        }
+        // A continuation goes only to the goal it was decided for, as it is
+        // now: paused, cleared or changed while the adapter prepared, its
+        // prompt is withdrawn, and what comes next is the human's (as the
+        // kit's own check before it gives a granted continuation).
+        if let crate::model::TurnKind::Continuation { goal_revision } = t.kind {
+            let current = self.state.goals.get(&t.conversation).is_some_and(|g| {
+                g.status == crate::model::GoalStatus::Active && g.revision == goal_revision
+            });
+            if !current {
+                self.finish_withdrawn(&t);
+                self.resume.remove(&t.conversation);
+                self.send(sid, Request::Interrupt { turn: turn.clone() });
+                return;
+            }
         }
         // Exposure is recorded (and committed) before commit is sent.
         for mut a in self.attempts_of(turn) {
@@ -461,9 +528,13 @@ impl Core {
             o.receipts.incorporation = Some(self.now);
         }
         self.put_original(o.clone());
-        if !turn.originals.contains(&oid) {
+        if !turn.originals.contains(&oid) || turn.read.contains(&oid) {
             let mut t = turn.clone();
-            t.originals.push(oid.clone());
+            if !t.originals.contains(&oid) {
+                t.originals.push(oid.clone());
+            }
+            // Read before this answer: it is one of the turn's like any other.
+            t.read.retain(|o| o != &oid);
             self.put_turn(t);
         }
         if !late {
@@ -531,7 +602,7 @@ impl Core {
     }
 
     /// The wait after so many failures in a row.
-    fn backoff(&self, failures: u32) -> u64 {
+    pub(crate) fn backoff(&self, failures: u32) -> u64 {
         let doublings = failures.saturating_sub(1).min(32);
         let base = self.config.retry_backoff_ms;
         base.saturating_mul(1u64 << doublings)
@@ -567,6 +638,13 @@ impl Core {
         let TurnState::Finished { result, .. } = &turn.state else {
             return;
         };
+        self.resume_ended(
+            &turn,
+            match result {
+                TurnResult::RefusedBeforeWork { reset, .. } => ResumeEnd::Refused(*reset),
+                _ => ResumeEnd::Done,
+            },
+        );
         if *result == TurnResult::Uncertain {
             self.left.insert(turn.session.clone());
         }
@@ -925,6 +1003,10 @@ impl Core {
                     continue;
                 }
             }
+            if !self.answers_it(turn, parts, &o) {
+                self.not_read_in_time(&o, &turn.id);
+                continue;
+            }
             let target = o.refers_to.clone().unwrap_or_else(|| oid.clone());
             // The original waits for its consultation's return, whatever the
             // consultation's state when this turn ends: only the turn that
@@ -1145,6 +1227,10 @@ impl Core {
         let Some(whole) = self.state.turns.get(turn).cloned() else {
             return;
         };
+        if !self.answers_it(&whole, parts, &o) {
+            self.not_read_in_time(&o, turn);
+            return;
+        }
         // The same audience decision as a normal finish: with no part
         // authorized for this original, its obligation stays open.
         if !self.has_for(&whole, parts, files, &o) {
@@ -1528,12 +1614,18 @@ impl Core {
     /// worker, later each time, and its human is told once, from the second
     /// time on (#1665).
     fn did_not_open(&mut self, sid: &SessionId, reason: &str) {
+        self.did_not_open_told(sid, reason, 2);
+    }
+
+    /// [`Self::did_not_open`], its human told from failure `tell_from` on: a
+    /// failed probe is no chance, it is told the first time.
+    fn did_not_open_told(&mut self, sid: &SessionId, reason: &str, tell_from: u32) {
         let mut f = self.failures.remove(sid).unwrap_or_default();
         f.count += 1;
         let wait = self.backoff(f.count);
         f.retry_at = Some(self.now.plus(wait));
         let reason: String = reason.chars().take(200).collect();
-        if f.count > 1
+        if f.count >= tell_from
             && !f.told
             && let Some(s) = self.state.sessions.get(sid).cloned()
         {
@@ -1609,6 +1701,11 @@ impl Core {
         if !restart || session.state == SessionState::Archived {
             return;
         }
+        // A worker that served and went away on its own took its stop hook
+        // with it: the core resumes the goal once the next one opened.
+        if link.opened && link.ending.is_none() {
+            self.arm_resume(&session.conversation);
+        }
         let waits = |core: &Self| core.failures.get(sid).is_some_and(|f| f.retry_at.is_some());
         if !link.opened && link.ending.is_none() && !waits(self) {
             self.did_not_open(sid, "its worker ended before it opened");
@@ -1635,6 +1732,7 @@ impl Core {
         let mut t = t.clone();
         t.state = TurnState::Withdrawn;
         self.put_turn(t.clone());
+        self.resume_ended(&t, ResumeEnd::Withdrawn);
         for mut a in self.attempts_of(&t.id) {
             if a.state == AttemptState::Pending {
                 a.state = AttemptState::NotSent;
@@ -1666,6 +1764,7 @@ impl Core {
             matches!(&t.state, TurnState::Finished { result, .. } if *result == TurnResult::Uncertain)
         });
         self.left = newest.into_keys().collect();
+        self.recover_topics();
         let sending: Vec<Delivery> = self
             .state
             .deliveries
@@ -1696,6 +1795,12 @@ impl Core {
             } else if t.state == TurnState::Running {
                 self.recovering(t);
             }
+        }
+        // No stop hook outlives the process: every active goal is resumed by
+        // the core once its conversation is idle (`resume_goal_turn`).
+        let goals: Vec<ConversationId> = self.state.goals.keys().cloned().collect();
+        for conversation in goals {
+            self.arm_resume(&conversation);
         }
         self.start_workers();
     }
