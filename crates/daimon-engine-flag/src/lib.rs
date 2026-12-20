@@ -27,6 +27,7 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+mod bot;
 mod handover;
 mod intent;
 mod journal;
@@ -41,6 +42,7 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
+pub use bot::BotBudget;
 pub use handover::{Handover, Step, StopOutcome, WriterEvidence};
 pub use intent::WithdrawalIntent;
 pub use journal::{Admission, EntryPoint, IngressKind, JournalEntry};
