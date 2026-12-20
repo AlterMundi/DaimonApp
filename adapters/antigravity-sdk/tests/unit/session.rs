@@ -348,6 +348,139 @@ fn a_subagent_waiting_for_a_confirmation_is_answered() {
     assert_eq!(c, vec![(3, true), (4, false)]);
 }
 
+fn pre_tool(s: &mut Session, id: &str, trajectory: &str, step: u64) -> Vec<Native> {
+    s.hook(&json!({ "requestId": id, "type": "LIFECYCLE_HOOK_PRE_TOOL",
+                    "preToolArgs": { "trajectoryId": trajectory, "stepIndex": step } }))
+}
+
+fn asks(out: &[Native]) -> bool {
+    out.iter().any(|n| matches!(n, Native::ToolAsk { .. }))
+}
+
+/// The pre-tool decisions written, in order, by request.
+fn decisions(w: &[Value]) -> Vec<(String, String)> {
+    w.iter()
+        .filter_map(|v| {
+            let r = v.get("callHookResponse")?;
+            Some((
+                r["requestId"].as_str()?.to_string(),
+                r["preToolResult"]["decision"].as_str()?.to_string(),
+            ))
+        })
+        .collect()
+}
+
+fn d(a: &str, b: &str) -> (String, String) {
+    (a.to_string(), b.to_string())
+}
+
+/// Round 10 (the reviewer's scenario): prompt, echo, Stop, and the main
+/// trajectory's `STATE_CANCELLED` ends the turn. Late work then, with no new
+/// prompt, is refused on every trajectory: the main one (never handed to
+/// the kit, whose answer outside a turn is to allow) and a child.
+#[test]
+fn late_work_after_a_stop_resolved_is_refused_on_every_trajectory() {
+    let (mut s, sent) = wired(1);
+    s.submit("the prompt").unwrap();
+    assert!(echoed(&s.step_update(&user_step(0, "the prompt"))));
+    s.interrupt();
+    let out = s.trajectory(&json!({ "trajectoryId": "cid", "state": "STATE_CANCELLED" }));
+    assert!(matches!(out.last(), Some(Native::Ended(End::Interrupted))));
+    assert!(s.prompt.is_none());
+    assert!(!asks(&pre_tool(&mut s, "late-main", "cid", 5)));
+    assert!(!asks(&pre_tool(&mut s, "late-child", "child", 1)));
+    // A hook the kit answers late (asked before) cannot allow it either.
+    s.answer_tool("kit-late", None);
+    s.step_update(
+        &json!({ "trajectoryId": "child", "parentTrajectoryId": "cid",
+        "stepIndex": 2, "state": "STATE_WAITING_FOR_USER", "source": "SOURCE_MODEL",
+        "runCommand": {}, "toolConfirmationRequest": {} }),
+    );
+    let w = written(&mut s, &sent);
+    assert_eq!(
+        decisions(&w),
+        vec![
+            d("late-main", "DENY"),
+            d("late-child", "DENY"),
+            d("kit-late", "DENY")
+        ]
+    );
+    assert!(!w.iter().any(|v| v["toolConfirmation"]["accepted"] == true));
+}
+
+/// Round 10: an idle Stop (no turn to halt, and a core that may not even
+/// tell the adapter), then a restart of localharness: nothing runs on any
+/// trajectory until the core commits a fresh prompt, which is allowed again.
+#[test]
+fn an_idle_stop_holds_across_a_restart_until_a_fresh_prompt() {
+    let dir = std::env::temp_dir().join(format!("agy-sdk-session-{}", new_id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut s = Session {
+        native: "cid".into(),
+        ..Session::default()
+    };
+    let sent = rewire(&mut s, &dir, 1);
+    // Idle, never told: a native wake-up has no turn of the core.
+    assert!(!asks(&pre_tool(&mut s, "idle-main", "cid", 1)));
+    assert!(!asks(&pre_tool(&mut s, "idle-child", "child", 1)));
+    // The idle Stop: nothing to halt.
+    s.interrupt();
+    assert!(!asks(&pre_tool(&mut s, "stopped-main", "cid", 2)));
+    let w = written(&mut s, &sent);
+    assert!(!w.iter().any(|v| v.get("haltRequest").is_some()));
+    assert_eq!(
+        decisions(&w),
+        vec![
+            d("idle-main", "DENY"),
+            d("idle-child", "DENY"),
+            d("stopped-main", "DENY")
+        ]
+    );
+    // A restart keeps the Stop.
+    let sent = rewire(&mut s, &dir, 2);
+    assert!(!asks(&pre_tool(&mut s, "restarted-child", "child", 1)));
+    s.step_update(&json!({ "trajectoryId": "cid", "stepIndex": 3,
+        "state": "STATE_WAITING_FOR_USER", "source": "SOURCE_MODEL",
+        "runCommand": {}, "toolConfirmationRequest": {} }));
+    // The core's fresh prompt authorizes its turn again.
+    s.submit("a fresh prompt").unwrap();
+    assert!(echoed(&s.step_update(&user_step(4, "a fresh prompt"))));
+    assert!(asks(&pre_tool(&mut s, "fresh-main", "cid", 5)));
+    s.answer_tool("fresh-main", None);
+    assert!(!asks(&pre_tool(&mut s, "fresh-child", "child", 2)));
+    let w = written(&mut s, &sent);
+    assert_eq!(
+        decisions(&w),
+        vec![
+            d("restarted-child", "DENY"),
+            d("fresh-main", "ALLOW"),
+            d("fresh-child", "ALLOW")
+        ]
+    );
+    let c: Vec<bool> = w
+        .iter()
+        .filter_map(|v| v["toolConfirmation"]["accepted"].as_bool())
+        .collect();
+    assert_eq!(c, vec![false]);
+}
+
+/// Round 10: a turn that completed leaves nothing authorized behind it: a
+/// subagent still working, or a wake-up, is refused.
+#[test]
+fn nothing_runs_after_a_turn_completed() {
+    let (mut s, sent) = wired(1);
+    s.submit("the prompt").unwrap();
+    s.step_update(&user_step(0, "the prompt"));
+    let out = s.trajectory(&json!({ "trajectoryId": "cid", "state": "STATE_FULLY_IDLE" }));
+    assert!(matches!(out.last(), Some(Native::Ended(End::Completed))));
+    assert!(!asks(&pre_tool(&mut s, "after-main", "cid", 3)));
+    assert!(!asks(&pre_tool(&mut s, "after-child", "child", 3)));
+    assert_eq!(
+        decisions(&written(&mut s, &sent)),
+        vec![d("after-main", "DENY"), d("after-child", "DENY")]
+    );
+}
+
 /// A specialist's model refusing (Claude's third-party quota, say) is the
 /// specialist's failure: the main turn's end is not decided by it.
 #[test]
@@ -359,9 +492,65 @@ fn a_specialists_refusal_does_not_end_the_main_turn_as_quota() {
     s.upstream_seen(
         &json!({ "relay": "upstream", "status": 429, "model": "claude-opus-5-5-high", "reset": 9 }),
     );
-    assert!(s.upstream.is_none());
+    assert!(s.main_upstream("Error 429, Message: x").is_none());
     s.upstream_seen(
         &json!({ "relay": "upstream", "status": 429, "model": "gemini-4-carbon-high", "reset": 9 }),
     );
-    assert!(s.upstream.is_some());
+    assert!(s.main_upstream("Error 429, Message: x").is_some());
+}
+
+/// Round 10: a specialist on the main agent's own model. Its refusals are
+/// taken by its trajectory's failure (once, with the retries before it), so
+/// the main agent's later failure of another kind is not called a quota.
+#[test]
+fn a_same_model_specialists_refusal_is_attributed_to_its_trajectory() {
+    let (mut s, _sent) = wired(1);
+    s.model = "gemini-3-flash".into();
+    s.submit("the prompt").unwrap();
+    s.step_update(&user_step(0, "the prompt"));
+    let refusal =
+        json!({ "relay": "upstream", "status": 429, "model": "gemini-3-flash", "reset": 9 });
+    for _ in 0..3 {
+        s.upstream_seen(&refusal);
+    }
+    let failed = json!({ "trajectoryId": "spec", "parentTrajectoryId": "cid", "stepIndex": 4,
+        "state": "STATE_ERROR", "source": "SOURCE_SYSTEM",
+        "errorMessage": "model unreachable: Error 429, Message: quota" });
+    assert!(matches!(s.step_update(&failed).as_slice(), [Native::Busy]));
+    // Told again (its stop, its state): still one failure.
+    s.hook(
+        &json!({ "requestId": "spec-stop", "type": "LIFECYCLE_HOOK_STOP",
+        "stopArgs": { "trajectoryId": "spec",
+                      "errorMessage": "model unreachable: Error 429, Message: quota" } }),
+    );
+    assert!(s.failures.is_empty());
+    assert!(s.main_upstream("something broke").is_none());
+    // The main agent's own refusal still decides its end.
+    s.upstream_seen(&refusal);
+    s.step_update(
+        &json!({ "trajectoryId": "cid", "stepIndex": 6, "state": "STATE_ERROR",
+        "source": "SOURCE_SYSTEM", "errorMessage": "model unreachable: Error 429, Message: q" }),
+    );
+    let out = s.trajectory(&json!({ "trajectoryId": "cid", "state": "STATE_FULLY_IDLE" }));
+    assert!(matches!(
+        out.last(),
+        Some(Native::Ended(End::Quota { reset: Some(9), .. }))
+    ));
+}
+
+/// Round 10: the status the main agent's error names wins over a refusal of
+/// another status the bridge saw.
+#[test]
+fn the_main_error_s_own_status_chooses_its_refusal() {
+    let (mut s, _sent) = wired(1);
+    s.model = "gemini-3-flash".into();
+    s.submit("the prompt").unwrap();
+    s.upstream_seen(&json!({ "relay": "upstream", "status": 429, "model": "gemini-3-flash" }));
+    assert!(s.main_upstream("Error 503, Message: overloaded").is_none());
+    s.step_update(
+        &json!({ "trajectoryId": "cid", "stepIndex": 2, "state": "STATE_ERROR",
+        "source": "SOURCE_SYSTEM", "errorMessage": "Error 503, Message: overloaded" }),
+    );
+    let out = s.trajectory(&json!({ "trajectoryId": "cid", "state": "STATE_FULLY_IDLE" }));
+    assert!(matches!(out.last(), Some(Native::Ended(End::Busy))));
 }

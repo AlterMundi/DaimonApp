@@ -66,6 +66,28 @@ pub fn parse_version(printed: &str) -> Result<String, String> {
     }
 }
 
+/// The most bytes of `agy --version`'s output kept: its first line is read.
+pub const MAX_VERSION_BYTES: usize = 4096;
+
+/// Reads `from` to its end, keeping in `kept` only its first `max` bytes:
+/// the rest is read and dropped, so the writer never blocks on a full pipe
+/// and what is retained stays bounded.
+pub fn keep_first(from: &mut impl Read, kept: &std::sync::Mutex<Vec<u8>>, max: usize) {
+    let mut chunk = [0u8; 4096];
+    loop {
+        match from.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                let mut kept = kept
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let room = max.saturating_sub(kept.len());
+                kept.extend_from_slice(&chunk[..n.min(room)]);
+            }
+        }
+    }
+}
+
 /// Runs `agy --version`, for at most ten seconds.
 pub fn version_of(agy: &Path) -> Result<String, String> {
     version_within(agy, Duration::from_secs(10))
@@ -93,16 +115,7 @@ pub fn version_within(agy: &Path, limit: Duration) -> Result<String, String> {
     if let Some(mut stdout) = child.stdout.take() {
         let printed = Arc::clone(&printed);
         std::thread::spawn(move || {
-            let mut chunk = [0u8; 4096];
-            loop {
-                match stdout.read(&mut chunk) {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => printed
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .extend_from_slice(&chunk[..n]),
-                }
-            }
+            keep_first(&mut stdout, &printed, MAX_VERSION_BYTES);
             let _ = eof_tx.send(());
         });
     }

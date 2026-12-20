@@ -125,8 +125,11 @@ daimon-agy-sdk-adapter --harness antigravity --profile sdk --state-dir STATE \
   - `oauth-client`: the OAuth client file described above.
   - `agy-home`: the HOME of agy's account (token, built-in skills), when it
     is not the harness's `HOME`.
+  - `subagents`: `on` gives `invoke_subagent` and the specialists below.
+    Off when omitted (or any other value).
   - `subagent`: `NAME:MODEL[:DESCRIPTION]`, repeatable: a specialist the main
-    agent may call with `invoke_subagent` on that model (see below).
+    agent may call with `invoke_subagent` on that model (see below), when
+    `subagents=on`.
   - `subagents-file`: a JSON file `[{"name", "model", "description"}]` of
     more specialists.
   - `image-model`: the model of `generate_image` (default
@@ -138,6 +141,8 @@ daimon-agy-sdk-adapter --harness antigravity --profile sdk --state-dir STATE \
   - `storage-dir`: where conversations live (default `STATE/agy-sdk`).
   - `agy-skills`: agy's built-in skills directory (default
     `AGY_HOME/.gemini/antigravity-cli/builtin/skills`).
+  - `schedule`: not followed. Native schedules stay off whatever it says
+    (health `schedule.refused` tells why).
   - `start-timeout-ms`: default 60000.
   - `relocate-confirm-ms`: default 1500.
   - `upstream` and `token-url`: loopback URLs for tests only.
@@ -152,7 +157,7 @@ daimon-agy-sdk-adapter --harness antigravity --profile sdk --state-dir STATE \
 |---|---|
 | `resume` | `sessionContinuationMode` RESUME of the same cascade id in the same storage. A new session uses CREATE_ONLY with an id the adapter picks |
 | `steer` | a mid-turn message is plain `userInput` with no framing. localharness takes it after the running step, in the same trajectory (acknowledged `incorporated`). After the run is idle it is `queued`. Its user step carries only its text, so a steer is answered by the step with its text: an unanswered steer with the same text is declined, and steers written before the one taken and still unanswered were passed over (`declined`). Step indices are each localharness process's own |
-| `interrupt: native` | `haltRequest`. From then on until the run is idle every tool is refused: the PRE_TOOL hook is denied (also an answer the kit gives for a hook asked before), and a tool confirmation is `accepted: false` |
+| `interrupt: native` | `haltRequest`. From the Stop until the core commits a fresh prompt (after the run is idle or cancelled, and across a restart of localharness), every tool of every trajectory is refused: the PRE_TOOL hook is denied (also an answer the kit gives for a hook asked before), and a tool confirmation is `accepted: false`. Outside a turn of the core (an idle Stop the adapter is not told of, a subagent still working after its turn, a wake-up) the same holds |
 | `native_goal {set, clear}` | the blocking STOP hook. The core's continuation is `CONTINUE` with the objective as reason |
 | `controller_tools`, receipts, image attachments | the kit, `media` parts |
 
@@ -171,23 +176,29 @@ with something of ours:
 | Capability | State | Why |
 |---|---|---|
 | find, run command (and daemons), file edit/view/write, grep, list dir, web search, read URL, task list | on | |
-| `invoke_subagent` (the built-in `self` clone with the MCP servers, `research`, the specialists below, and `define_subagent`/`manage_subagents`) | on | |
+| `invoke_subagent` (the built-in `self` clone with the MCP servers, `research`, the specialists below, and `define_subagent`/`manage_subagents`) | off unless `subagents=on` | the previous adapter had none; on by explicit choice only |
 | `run_workflow` (needs Python 3 on `PATH`) | on | |
-| `schedule` | on | a wake-up after the turn reaches the core as work outside a turn, which the kit delivers late |
+| `schedule` | off, also when an option asks for it | a native wake-up runs outside the core's turns: the core neither owns nor can cancel it, so a Stop could not reach it (and its tools would be refused anyway) |
 | `generate_image` | on | through the bridge on the subscription (`imageGenerationModelIds` of the account); files land in the app data dir |
 | `ask_question` (`userQuestions`) | off | the surfaces are headless (Telegram): nobody answers it |
 | agy memory / knowledge | off | DMK is the daimon's memory (the `memory` skill is off; localharness has no other memory tool) |
 | policy auto-judge, budgets, sandbox, workspace containment | not set | localharness's defaults: no limit beyond the hooks |
 
-The `PRE_TOOL` hook gates every tool of every trajectory (after a Stop all are
-denied, a subagent's included). A subagent's tool is never held for the first
+The `PRE_TOOL` hook gates every tool of every trajectory: after a Stop, and
+outside a turn of the core, all are denied, a subagent's included, until the
+core commits a fresh prompt. A subagent's tool is never held for the first
 words (it speaks to nobody), a subagent's `STOP` hook is allowed at once (its
 result is its parent's), and a subagent waiting for a confirmation is answered
 like the main agent. A specialist's model refusal (a 429 of a Claude quota,
-say) is its parent's tool result and does not decide how the turn ends.
+say) is its parent's tool result and does not decide how the turn ends: the
+refusals the bridge tells are attributed to the subagent trajectory that
+failed with their status (once per trajectory, its retries included; another
+model than the main agent's first, else the same model), and the main
+agent's end is classified only by a refusal of its own model left over,
+with the status its error names.
 
-**Specialists.** Each `--option subagent=NAME:MODEL[:DESCRIPTION]` is a
-`customSubagents` entry: the owner's identity plus a section "Especialista"
+**Specialists.** With `subagents=on`, each
+`--option subagent=NAME:MODEL[:DESCRIPTION]` is a `customSubagents` entry: the owner's identity plus a section "Especialista"
 (it works for the main agent, its answer goes back to it), the model by name
 (localharness runs it on the main agent's endpoint, the bridge), the main
 agent's skills (`inheritConfig`), and full tools (not localharness's
@@ -217,7 +228,7 @@ reset given) through `:streamGenerateContent`, i.e. routable, while a made-up
 | `swarm_pane` | enable | a swarm role; competes with nothing of ours |
 | `memory` | disable | conflict: agy's own memory competes with DMK, the daimon's memory |
 | `conversations` | disable | conflict: creates and deletes agy conversations, which the core and DaimonGateway own |
-| `automation` | disable | conflict: cron automations start agy conversations outside the core (and need agy's language server); in-turn timers use the schedule tool, which is on |
+| `automation` | disable | conflict: cron automations start agy conversations outside the core (and need agy's language server); the schedule tool is off too |
 | `generative_ui` | disable | conflict: inline HTML widgets would reach the person's surfaces (Telegram) as raw markup |
 | `migrate-agent-settings` | disable | conflict: writes an agy plugin into ~/.gemini/config of the commands' HOME, over the owner's selection of skills and servers |
 | `migrate-workflows` | disable | conflict: rewrites workflows into skills in ~/.gemini/config of the commands' HOME, over the owner's selection |
@@ -243,7 +254,8 @@ agy localharness has not (`BUILTIN_SKILLS` in `src/config.rs`).
   message, quota reset). When the `User-Agent` could not be derived and Code
   Assist answers 404, the turn's failure says so too.
 - `agy --version` is bounded to 10 s, reading included: a descendant of agy
-  holding its output open cannot hold the relay.
+  holding its output open cannot hold the relay. At most 4 KiB of its output
+  is kept; the rest is drained and dropped.
 - A 429 ends the turn as a quota refusal with the reset from
   `fetchAvailableModels`. A 503 or 529 is `busy`, and a 401 or 403 that a
   refresh did not fix is `unavailable`. localharness retries a model call at
@@ -265,7 +277,7 @@ localharness has no planner/executor orchestration of its own. Its
 `customSubagents[].model`. agy's `settings.json` `orchestrator` is a feature of
 the agy CLI and does not reach localharness. The split is made with
 specialists: the main model plans and calls a specialist on another model
-(`--option subagent=...`) for each task.
+(`--option subagent=...`, with `subagents=on`) for each task.
 
 ## Fallback
 

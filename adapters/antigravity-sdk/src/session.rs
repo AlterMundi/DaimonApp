@@ -45,6 +45,9 @@ const HELD: &str = "denied by pre-tool hook";
 /// Why a tool is refused once the turn is being stopped.
 const STOPPED: &str = "The person stopped this turn.";
 
+/// Why a tool is refused when no turn of the core runs.
+const NO_TURN: &str = "No turn is running: nothing runs outside one.";
+
 /// A new native session id, as localharness names its own (32 hexadecimal digits).
 pub fn new_id() -> String {
     let mut b = [0u8; 16];
@@ -57,15 +60,25 @@ pub fn new_id() -> String {
     })
 }
 
+/// The status localharness names in an error's text (`Error 429, ...`).
+fn status_in(error: &str) -> Option<u64> {
+    let at = error.find("Error ")?;
+    error[at + 6..].get(..3)?.parse().ok()
+}
+
+/// The most refusals of Code Assist one model call is told in: the call and
+/// localharness's retries (`retryConfig`).
+const CALL_TRIES: usize = 3;
+
+/// The refusals of Code Assist kept for attribution within a turn.
+const MAX_FAILURES: usize = 32;
+
 /// How a turn that ended with an error ends for the kit: the error's text from
 /// localharness and what the bridge saw of Code Assist.
 pub fn classify(error: &str, upstream: Option<&Value>) -> End {
     let status = upstream
         .and_then(|u| u["status"].as_u64())
-        .or_else(|| {
-            let at = error.find("Error ")?;
-            error[at + 6..].get(..3)?.parse().ok()
-        })
+        .or_else(|| status_in(error))
         .unwrap_or(0);
     match status {
         429 => End::Quota {
@@ -119,8 +132,16 @@ pub struct Session {
     /// A tool was held for the first words and none ran since.
     held: bool,
     interrupting: bool,
+    /// A Stop was asked and no prompt came since: no native work of any
+    /// trajectory is authorized, after the halt resolved and across a
+    /// restart of localharness, until the core commits a fresh prompt.
+    stopped: bool,
     error: Option<String>,
-    upstream: Option<Value>,
+    /// Code Assist's refusals told by the bridge in this turn, oldest first,
+    /// not yet attributed to a subagent's failure.
+    failures: VecDeque<Value>,
+    /// The subagents' trajectories whose failure took its refusals.
+    failed_children: HashSet<String>,
     /// The process whose steps the keys below name: a new one (a revival,
     /// a move) numbers its trajectory again, so its keys are its own.
     incarnation: Option<u64>,
@@ -263,11 +284,23 @@ impl Session {
             .iter()
             .map(|s| json!({ "name": s.name, "model": s.model }))
             .collect();
+        // Subagents only when asked for (`subagents=on`); native schedules
+        // never, whatever the options say.
+        let subagents = config::subagents_on(&kit.args.options);
+        let schedule = config::schedule_refused(&kit.args.options);
+        if let Some(why) = &schedule {
+            eprintln!("{why}");
+        }
         self.report(
             kit,
             "subagents",
-            &json!({ "ok": errors.is_empty(),
+            &json!({ "ok": errors.is_empty(), "enabled": subagents,
             "custom": names, "errors": errors }),
+        );
+        self.report(
+            kit,
+            "schedule",
+            &json!({ "enabled": false, "refused": schedule }),
         );
         // `image-model=off` makes no images.
         let image = match Self::option(kit, "image-model") {
@@ -288,6 +321,7 @@ impl Session {
             skills: &skills,
             image_model: image,
             specialists: &specialists,
+            subagents,
         });
         if !p.send(&init) {
             p.kill();
@@ -400,9 +434,12 @@ impl Session {
     }
 
     pub fn submit(&mut self, text: &str) -> Result<(), String> {
+        // The core's fresh prompt: the one authority after a Stop.
+        self.stopped = false;
         self.interrupting = false;
         self.error = None;
-        self.upstream = None;
+        self.failures.clear();
+        self.failed_children.clear();
         self.echoed = false;
         self.idle_seen = false;
         self.steers.clear();
@@ -440,6 +477,7 @@ impl Session {
     }
 
     pub fn interrupt(&mut self) {
+        self.stopped = true;
         if self.prompt.is_some() || !self.steers.is_empty() {
             self.interrupting = true;
             self.send(&json!({ "haltRequest": true }));
@@ -451,7 +489,8 @@ impl Session {
             Some(p) => {
                 // The continuation answers for itself.
                 self.error = None;
-                self.upstream = None;
+                self.failures.clear();
+                self.failed_children.clear();
                 self.prompt = Some(p.to_string());
                 self.echoed = true;
                 json!({ "decision": "CONTINUE", "reason": p })
@@ -461,10 +500,26 @@ impl Session {
         self.send(&json!({ "callHookResponse": { "requestId": token, "stopResult": result } }));
     }
 
+    /// Why no native work may run now, if it may not: a Stop was asked
+    /// since the last prompt, or no turn of the core runs. A wake-up of
+    /// localharness outside a turn, or work of any trajectory left over
+    /// from one, has no authority of the core.
+    fn gate(&self) -> Option<&'static str> {
+        if self.stopped || self.interrupting {
+            Some(STOPPED)
+        } else if self.prompt.is_none() {
+            Some(NO_TURN)
+        } else {
+            None
+        }
+    }
+
     pub fn answer_tool(&mut self, token: &str, refuse: Option<&str>) {
-        // After a Stop nothing is authorized, whatever was decided before it.
-        let refuse = refuse.or_else(|| self.interrupting.then_some(STOPPED));
-        self.held |= refuse.is_some() && !self.interrupting;
+        // After a Stop, or outside a turn, nothing is authorized, whatever
+        // was decided before.
+        let gate = self.gate();
+        self.held |= refuse.is_some() && gate.is_none();
+        let refuse = gate.or(refuse);
         let result = match refuse {
             Some(r) => json!({ "decision": "DENY", "reason": r }),
             None => json!({ "decision": "ALLOW" }),
@@ -591,13 +646,76 @@ impl Session {
         Vec::new()
     }
 
-    /// What Code Assist answered, kept to classify the turn's end when it is
-    /// the main agent's model's. A specialist's model refused (a third-party
-    /// quota, say) is the specialist's failure, told to the main agent as its
-    /// tool's result: it does not decide how the turn ends.
+    /// What Code Assist refused, kept to classify the turn's end. The bridge
+    /// tells it before localharness reads the answer, on the same stream, so
+    /// it comes before the failure it causes.
     fn upstream_seen(&mut self, v: &Value) {
-        if v["model"].as_str().is_none_or(|m| m == self.model) {
-            self.upstream = Some(v.clone());
+        if self.failures.len() == MAX_FAILURES {
+            self.failures.pop_front();
+        }
+        self.failures.push_back(v.clone());
+    }
+
+    /// A subagent's trajectory failed with this error: the refusals that
+    /// caused it are its own (once per trajectory), told to the main agent
+    /// as its tool's result, and do not decide how the turn ends. They are
+    /// the latest with the error's status, of one model — another model
+    /// than the main agent's first, else the main agent's (a specialist on
+    /// the same model) — and the retries just before them.
+    fn child_failed(&mut self, trajectory: &str, error: &str) {
+        if error.trim().is_empty() || !self.failed_children.insert(trajectory.to_string()) {
+            return;
+        }
+        let status = status_in(error);
+        let fits = |u: &Value| status.is_none_or(|st| u["status"].as_u64() == Some(st));
+        let main = self.model.clone();
+        let other = |u: &Value| u["model"].as_str().is_some_and(|m| m != main);
+        let Some(last) = self
+            .failures
+            .iter()
+            .rposition(|u| fits(u) && other(u))
+            .or_else(|| self.failures.iter().rposition(fits))
+        else {
+            return;
+        };
+        let (model, st) = (
+            self.failures[last]["model"].clone(),
+            self.failures[last]["status"].clone(),
+        );
+        let mut first = last;
+        while first > 0
+            && last - first + 1 < CALL_TRIES
+            && self.failures[first - 1]["model"] == model
+            && self.failures[first - 1]["status"] == st
+        {
+            first -= 1;
+        }
+        self.failures.drain(first..=last);
+    }
+
+    /// The refusal that explains the main agent's failure: the latest of its
+    /// model not taken by a subagent, with the status the error names, if it
+    /// names one.
+    fn main_upstream(&self, error: &str) -> Option<&Value> {
+        let status = status_in(error);
+        self.failures.iter().rev().find(|u| {
+            u["model"].as_str().is_none_or(|m| m == self.model)
+                && status.is_none_or(|st| u["status"].as_u64() == Some(st))
+        })
+    }
+
+    /// A subagent's step or state that names a failure of its own (not a
+    /// tool's result, nor a tool held by the hook).
+    fn child_error(&mut self, trajectory: &str, s: &Value) {
+        let error = s["errorMessage"]
+            .as_str()
+            .or_else(|| s["error"].as_str())
+            .filter(|e| !e.is_empty())
+            .or_else(|| s["text"].as_str())
+            .unwrap_or_default()
+            .to_string();
+        if !error.contains(HELD) {
+            self.child_failed(trajectory, &error);
         }
     }
 
@@ -656,7 +774,7 @@ impl Session {
             if s.get("toolConfirmationRequest").is_some() {
                 // The PRE_TOOL hook is the gate; confirmations follow it,
                 // within a turn that is not being stopped.
-                let accepted = self.prompt.is_some() && !self.interrupting;
+                let accepted = self.gate().is_none();
                 let c = json!({ "trajectoryId": t, "stepIndex": i, "accepted": accepted });
                 self.send(&json!({ "toolConfirmation": c }));
             }
@@ -666,6 +784,11 @@ impl Session {
             }
         }
         if !self.main(&trajectory, &str_of("parentTrajectoryId")) {
+            let action =
+                ACTIONS.iter().any(|a| s.get(*a).is_some()) || s["target"] == "TARGET_ENVIRONMENT";
+            if state == "STATE_ERROR" && !action {
+                self.child_error(&trajectory, s);
+            }
             return vec![Native::Busy]; // a subagent works
         }
         let mut out = Vec::new();
@@ -738,10 +861,10 @@ impl Session {
             "LIFECYCLE_HOOK_PRE_TOOL" => {
                 let a = &r["preToolArgs"];
                 let trajectory = a["trajectoryId"].as_str().unwrap_or_default();
-                if self.interrupting {
-                    // The turn is being stopped: no tool of it runs, on any
+                if let Some(why) = self.gate() {
+                    // Stopped, or outside a turn: no tool runs, on any
                     // trajectory — a subagent's included.
-                    let deny = json!({ "decision": "DENY", "reason": STOPPED });
+                    let deny = json!({ "decision": "DENY", "reason": why });
                     self.hook_reply(&id, &json!({ "preToolResult": deny }));
                     return Vec::new();
                 }
@@ -763,6 +886,8 @@ impl Session {
             "LIFECYCLE_HOOK_STOP" => {
                 let trajectory = r["stopArgs"]["trajectoryId"].as_str().unwrap_or_default();
                 if !self.main(trajectory, "") {
+                    let trajectory = trajectory.to_string();
+                    self.child_error(&trajectory, &r["stopArgs"]);
                     // A subagent ends its own task: its result goes to the
                     // main agent, whose stop alone is the core's to decide
                     // (goal continuations, the first-words rule).
@@ -775,7 +900,7 @@ impl Session {
                 if failed && self.error.is_none() {
                     self.error = r["stopArgs"]["errorMessage"].as_str().map(String::from);
                 }
-                if !failed && !self.interrupting && self.prompt.is_some() && self.held {
+                if !failed && self.gate().is_none() && self.held {
                     // It wrote its first words and stopped there: the tool it
                     // was held from is still to call (once per hold).
                     self.held = false;
@@ -785,7 +910,7 @@ impl Session {
                     self.hook_reply(&id, &r);
                     return Vec::new();
                 }
-                if failed || self.interrupting || self.prompt.is_none() {
+                if failed || self.gate().is_some() {
                     // No continuation after an error or a Stop, nor outside a turn.
                     self.hook_reply(&id, &json!({ "stopResult": { "decision": "ALLOW_STOP" } }));
                     return Vec::new();
@@ -809,6 +934,10 @@ impl Session {
     fn trajectory(&mut self, t: &Value) -> Vec<Native> {
         let s = |k: &str| t[k].as_str().unwrap_or_default();
         if !self.main(s("trajectoryId"), s("parentTrajectoryId")) {
+            if !s("error").is_empty() {
+                let trajectory = s("trajectoryId").to_string();
+                self.child_error(&trajectory, t);
+            }
             return vec![Native::Busy];
         }
         match s("state") {
@@ -830,10 +959,11 @@ impl Session {
                 let end = if self.interrupting || s("state") == "STATE_CANCELLED" {
                     End::Interrupted
                 } else if let Some(e) = error {
-                    let end = classify(&e, self.upstream.as_ref());
+                    let upstream = self.main_upstream(&e);
+                    let end = classify(&e, upstream);
                     match (&end, &self.ua_error) {
                         (End::Failed(text), Some(why))
-                            if self.upstream.as_ref().is_some_and(|u| u["status"] == 404) =>
+                            if upstream.is_some_and(|u| u["status"] == 404) =>
                         {
                             // Code Assist serves Gemini 4 only to agy's own
                             // User-Agent: the person sees why, not only "404".
@@ -853,7 +983,8 @@ impl Session {
                 }
                 self.interrupting = false;
                 self.error = None;
-                self.upstream = None;
+                self.failures.clear();
+                self.failed_children.clear();
                 self.idle_seen = true;
                 if self.steers.is_empty() {
                     self.prompt = None;

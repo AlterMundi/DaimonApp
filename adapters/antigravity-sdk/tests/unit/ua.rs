@@ -149,3 +149,25 @@ fn a_silent_agy_is_bounded_by_the_limit() {
         );
     }
 }
+
+/// Round 10: what `agy --version` prints is kept only up to a bound, however
+/// much it prints; the rest is drained, so agy is not blocked and exits.
+#[test]
+fn the_version_output_kept_is_bounded() {
+    let kept = std::sync::Mutex::new(Vec::new());
+    let mut flood = std::io::Read::take(std::io::repeat(b'x'), 64 * 1024 * 1024);
+    keep_first(&mut flood, &kept, MAX_VERSION_BYTES);
+    assert_eq!(kept.lock().unwrap().len(), MAX_VERSION_BYTES);
+    let d = tempfile::tempdir().unwrap();
+    let agy = script(
+        d.path(),
+        "agy",
+        "echo 1.6.1\nhead -c 16777216 /dev/zero\nexit 0",
+    );
+    let t = Instant::now();
+    assert_eq!(
+        version_within(&agy, Duration::from_secs(10)).unwrap(),
+        "1.6.1"
+    );
+    assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
+}

@@ -203,7 +203,7 @@ pub const BUILTIN_SKILLS: [(&str, Skill, &str); 22] = [
     (
         "automation",
         Skill::Off,
-        "conflict: cron automations start agy conversations outside the core (and need agy's language server); in-turn timers use the schedule tool, which is on",
+        "conflict: cron automations start agy conversations outside the core (and need agy's language server); the schedule tool is off too",
     ),
     (
         "generative_ui",
@@ -317,6 +317,8 @@ pub struct Setup<'a> {
     pub image_model: Option<&'a str>,
     /// The specialists the main agent may call, besides `self`.
     pub specialists: &'a [Specialist],
+    /// `invoke_subagent` is given (and with it the specialists).
+    pub subagents: bool,
 }
 
 fn mcp(s: &Server) -> Value {
@@ -350,14 +352,39 @@ fn specialist_tools(images: bool) -> Value {
     })
 }
 
-/// The main agent's tools: a specialist's, plus subagents, workflows and
-/// schedules.
-fn main_tools(images: bool) -> Value {
+/// The main agent's tools: a specialist's, plus workflows and, when the
+/// options ask for them, subagents. Never schedules: a native wake-up runs
+/// outside any turn of the core, which can neither own nor cancel it, so a
+/// Stop could not reach it.
+fn main_tools(images: bool, subagents: bool) -> Value {
     let mut t = specialist_tools(images);
-    t["subagents"] = json!({ "enabled": true });
+    t["subagents"] = json!({ "enabled": subagents });
     t["runWorkflow"] = json!({ "enabled": true });
-    t["schedule"] = json!({ "enabled": true });
     t
+}
+
+/// Whether the options ask for subagents (`subagents=on`): off unless asked.
+pub fn subagents_on(options: &[(String, String)]) -> bool {
+    options
+        .iter()
+        .rev()
+        .find(|(k, _)| k == "subagents")
+        .is_some_and(|(_, v)| matches!(v.trim(), "on" | "true" | "yes" | "1"))
+}
+
+/// Why an option that asks for native schedules is not followed, if one does.
+pub fn schedule_refused(options: &[(String, String)]) -> Option<String> {
+    options
+        .iter()
+        .rev()
+        .find(|(k, _)| k == "schedule")
+        .filter(|(_, v)| !matches!(v.trim(), "" | "off" | "false" | "no" | "0"))
+        .map(|(_, v)| {
+            format!(
+                "schedule={v} not followed: native wake-ups run outside the core's turns, \
+                 where a Stop cannot reach them"
+            )
+        })
 }
 
 /// One `CustomAgent`: the owner's identity (the same as the main agent's)
@@ -414,14 +441,16 @@ pub fn initialize(s: &Setup) -> Value {
         } },
         "models": models,
         "workspaces": [{ "filesystemWorkspace": { "directory": s.workspace } }],
-        // Every native tool of localharness, but one: questions to a person
-        // (`ask_question`) wait for an answer nobody relays, the surfaces
-        // being headless (Telegram). Subagents (`invoke_subagent`, its
-        // `self` clone that inherits the MCP servers, and those defined at
-        // run time), workflows, schedules (their wake-ups reach the core as
-        // work outside a turn) and images (when a model of images is
-        // configured) are on. Hooks gate every tool of every trajectory.
-        "harnessSideTools": main_tools(s.image_model.is_some()),
+        // Every native tool of localharness but these: questions to a
+        // person (`ask_question`) wait for an answer nobody relays, the
+        // surfaces being headless (Telegram); schedules (`schedule`) wake the
+        // agent outside the core's turns, where neither the core owns the
+        // wake-up nor a Stop reaches it. Subagents (`invoke_subagent`, its
+        // `self` clone that inherits the MCP servers, those defined at run
+        // time and the specialists) only when the options ask for them.
+        // Workflows and images (when a model of images is configured) are
+        // on. Hooks gate every tool of every trajectory.
+        "harnessSideTools": main_tools(s.image_model.is_some(), s.subagents),
         "appDataDir": s.app_data,
         "mcpServers": s.servers.iter().map(mcp).collect::<Vec<_>>(),
         "enabledHooks": ["LIFECYCLE_HOOK_PRE_TOOL", "LIFECYCLE_HOOK_STOP"],
@@ -430,7 +459,7 @@ pub fn initialize(s: &Setup) -> Value {
         "retryConfig": { "apiRetry": { "maxRetries": 2, "initialSleepDurationMs": 1000 } },
         "agentBehavior": "AGENT_BEHAVIOR_AUTONOMOUS",
     });
-    if !s.specialists.is_empty() {
+    if s.subagents && !s.specialists.is_empty() {
         config["customSubagents"] = json!(
             s.specialists
                 .iter()
@@ -450,247 +479,5 @@ pub fn initialize(s: &Setup) -> Value {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn setup<'a>(servers: &'a [Server], skills: &'a [PathBuf]) -> Setup<'a> {
-        with(servers, skills, Some(DEFAULT_IMAGE_MODEL), &[])
-    }
-
-    fn with<'a>(
-        servers: &'a [Server],
-        skills: &'a [PathBuf],
-        image_model: Option<&'a str>,
-        specialists: &'a [Specialist],
-    ) -> Setup<'a> {
-        Setup {
-            cascade: "c1",
-            continuation: Continuation::Resume,
-            identity: "I am Ratios.",
-            model: "gemini-3-flash",
-            effort: Some("high"),
-            bridge: "http://127.0.0.1:9",
-            workspace: "/w",
-            app_data: "/a",
-            servers,
-            skills,
-            image_model,
-            specialists,
-        }
-    }
-
-    #[test]
-    fn the_identity_is_at_system_rank_and_the_model_goes_to_the_bridge() {
-        let v = initialize(&setup(&[], &[]));
-        let c = &v["config"];
-        assert_eq!(c["sessionContinuationMode"], "RESUME");
-        assert_eq!(
-            c["systemInstructions"]["appended"]["customIdentity"],
-            "I am Ratios."
-        );
-        let rule = &c["systemInstructions"]["appended"]["appendedSections"][0]["content"];
-        assert_eq!(rule, WORDS_FIRST_ES);
-        let m = &c["models"][0];
-        assert_eq!(m["geminiApiEndpoint"]["baseUrl"], "http://127.0.0.1:9");
-        assert_eq!(m["geminiApiEndpoint"]["apiKey"], "dummy");
-        assert_eq!(m["geminiApiEndpoint"]["options"]["thinkingLevel"], "high");
-        assert!(c.get("skillsPaths").is_none());
-        assert_eq!(c["harnessSideTools"]["subagents"]["enabled"], true);
-        assert!(c.get("customSubagents").is_none());
-    }
-
-    #[test]
-    fn every_native_tool_is_on_but_questions_to_nobody() {
-        let v = initialize(&setup(&[], &[]));
-        let t = v["config"]["harnessSideTools"].as_object().unwrap();
-        for (name, cfg) in t {
-            let on = cfg["enabled"] == true;
-            assert_eq!(on, name != "userQuestions", "{name}");
-        }
-        for name in [
-            "find",
-            "runCommand",
-            "fileEdit",
-            "viewFile",
-            "writeToFile",
-            "grepSearch",
-            "listDir",
-            "searchWeb",
-            "readUrlContent",
-            "manageTask",
-            "subagents",
-            "runWorkflow",
-            "schedule",
-            "generateImage",
-            "userQuestions",
-        ] {
-            assert!(t.contains_key(name), "{name}");
-        }
-        // Images through the bridge, with the dummy key: no paid route.
-        let models = v["config"]["models"].as_array().unwrap();
-        assert_eq!(models.len(), 2);
-        assert_eq!(models[1]["name"], DEFAULT_IMAGE_MODEL);
-        assert_eq!(models[1]["types"][0], "MODEL_TYPE_IMAGE");
-        assert_eq!(
-            models[1]["geminiApiEndpoint"]["baseUrl"],
-            "http://127.0.0.1:9"
-        );
-        assert_eq!(models[1]["geminiApiEndpoint"]["apiKey"], "dummy");
-        let text = v.to_string();
-        for paid in [
-            "vertexEndpoint",
-            "enabledCreditTypes",
-            "useG1Credits",
-            "authProviderType",
-        ] {
-            assert!(!text.contains(paid), "{paid}");
-        }
-        // No model of images, no image tool.
-        let v = initialize(&with(&[], &[], None, &[]));
-        assert_eq!(
-            v["config"]["harnessSideTools"]["generateImage"]["enabled"],
-            false
-        );
-        assert_eq!(v["config"]["models"].as_array().unwrap().len(), 1);
-    }
-
-    #[test]
-    fn specialists_have_full_tools_the_identity_and_the_skills() {
-        let sp = [
-            Specialist::parse("opus:claude-opus-5-5-high:Hard reviews").unwrap(),
-            Specialist::parse("helium:gemini-helium-high").unwrap(),
-        ];
-        let v = initialize(&with(&[], &[], Some(DEFAULT_IMAGE_MODEL), &sp));
-        let c = &v["config"]["customSubagents"];
-        assert_eq!(c.as_array().unwrap().len(), 2);
-        assert_eq!(c[0]["name"], "opus");
-        assert_eq!(c[0]["description"], "Hard reviews");
-        assert_eq!(c[0]["model"]["name"], "claude-opus-5-5-high");
-        // Its model by name only: it runs on the main agent's endpoint.
-        assert!(c[0]["model"].get("geminiApiEndpoint").is_none());
-        assert!(
-            c[1]["description"]
-                .as_str()
-                .unwrap()
-                .contains("gemini-helium-high")
-        );
-        let tools = c[0]["harnessSideTools"].as_object().unwrap();
-        for name in [
-            "viewFile",
-            "fileEdit",
-            "writeToFile",
-            "runCommand",
-            "find",
-            "grepSearch",
-            "listDir",
-            "searchWeb",
-            "readUrlContent",
-            "manageTask",
-            "generateImage",
-        ] {
-            assert_eq!(tools[name]["enabled"], true, "{name}");
-        }
-        for name in ["userQuestions", "subagents", "runWorkflow", "schedule"] {
-            assert_eq!(tools[name]["enabled"], false, "{name}");
-        }
-        assert_eq!(c[0]["skillsConfig"], json!({ "inheritConfig": {} }));
-        let si = &c[0]["systemInstructions"]["appended"];
-        assert_eq!(si["customIdentity"], "I am Ratios.");
-        assert_eq!(si["appendedSections"][0]["content"], SPECIALIST_ES);
-    }
-
-    #[test]
-    fn specialists_come_from_options_and_a_file() {
-        let d = tempfile::tempdir().unwrap();
-        let file = d.path().join("subagents.json");
-        std::fs::write(
-            &file,
-            r#"[{"name":"neon","model":"gemini-4-neon-xhigh","description":"Deep reasoning"},
-                {"name":"opus","model":"claude-opus-5-5-high"},
-                {"name":"","model":"x"}]"#,
-        )
-        .unwrap();
-        let o = |k: &str, v: &str| (k.to_string(), v.to_string());
-        let options = [
-            o("model", "gemini-4-carbon-high"),
-            o("subagent", "opus:claude-opus-5-5-high:Reviews: hard ones"),
-            o("subagent", "self:gemini-3-flash"),
-            o("subagent", "bad name:gemini-3-flash"),
-            o("subagent", "nomodel"),
-            o("subagents-file", &file.display().to_string()),
-            o("subagents-file", "/nonexistent/subagents.json"),
-        ];
-        let (sp, errors) = specialists(&options);
-        let names: Vec<_> = sp.iter().map(|s| s.name.as_str()).collect();
-        assert_eq!(names, ["opus", "neon"]);
-        // A description may hold colons.
-        assert_eq!(sp[0].description, "Reviews: hard ones");
-        assert_eq!(errors.len(), 6, "{errors:?}");
-        assert!(errors.iter().any(|e| e.contains("given twice")));
-        assert!(errors.iter().any(|e| e.contains("\"self\"")));
-        assert!(specialists(&[]).0.is_empty());
-    }
-
-    #[test]
-    fn servers_never_take_google_credentials_and_keep_their_allowlist() {
-        let servers = [
-            Server {
-                name: "daimon".into(),
-                transport: Transport::Stdio {
-                    command: "/a".into(),
-                    args: vec!["--mcp".into()],
-                },
-                tools: vec![],
-            },
-            Server {
-                name: "drive".into(),
-                transport: Transport::Http {
-                    url: "http://x".into(),
-                },
-                tools: vec!["drive_search".into()],
-            },
-        ];
-        let skills = [PathBuf::from("/s")];
-        let v = initialize(&setup(&servers, &skills));
-        let text = v.to_string();
-        assert!(!text.contains("GOOGLE_CREDENTIALS") && !text.contains("authProviderType"));
-        let s = &v["config"]["mcpServers"];
-        assert_eq!(s[0]["stdio"]["command"], "/a");
-        assert!(s[0].get("enabledTools").is_none());
-        assert_eq!(s[1]["enabledTools"][0], "drive_search");
-        assert_eq!(v["config"]["skillsPaths"][0], "/s");
-    }
-
-    #[test]
-    fn only_the_given_builtin_skills_are_linked() {
-        let d = tempfile::tempdir().unwrap();
-        let builtin = d.path().join("builtin");
-        for n in ["memory", "document_deliverables", "theme"] {
-            std::fs::create_dir_all(builtin.join(n)).unwrap();
-            std::fs::write(builtin.join(n).join("SKILL.md"), "x").unwrap();
-        }
-        let at = d.path().join("given");
-        assert_eq!(link_builtin(&builtin, &at).unwrap(), Some(at.clone()));
-        let mut names: Vec<_> = std::fs::read_dir(&at)
-            .unwrap()
-            .map(|e| e.unwrap().file_name().into_string().unwrap())
-            .collect();
-        names.sort();
-        assert_eq!(names, ["document_deliverables"]);
-        let on: Vec<_> = builtin_on().collect();
-        assert!(on.contains(&"run-workflow") && on.contains(&"native_swarm"));
-        for off in [
-            "memory",
-            "conversations",
-            "automation",
-            "migrate-agent-settings",
-        ] {
-            assert!(!on.contains(&off), "{off}");
-        }
-        assert!(
-            BUILTIN_SKILLS
-                .iter()
-                .all(|(n, s, _)| *n != "memory" || *s == Skill::Off)
-        );
-    }
-}
+#[path = "../tests/unit/config.rs"]
+mod tests;
