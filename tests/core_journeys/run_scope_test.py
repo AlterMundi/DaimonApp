@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""run_scope: a harness run leaves no process and no temp dir behind.
+"""run_scope: a harness run leaves no process and no temp dir behind, and
+signals nothing that is not its own.
 
 usage: run_scope_test.py   (Linux; uses tmux when it is installed)
 """
@@ -61,6 +62,43 @@ class RunScope(unittest.TestCase):
             self.assertFalse(os.path.exists(run_dir))
             for marker in ('sleep 1000', 'sleep 1001', 'sleep 1002'):
                 self.assertEqual(alive(f'^{marker}$'), [], marker)
+
+    def test_unrelated_process_naming_the_run_dir_survives(self):
+        """An observer in another session that only names the run dir (argument, cwd,
+        an open file) is not the run's and is never signalled."""
+        script = textwrap.dedent(f'''
+            import os, sys, time
+            sys.path.insert(0, {str(HERE)!r})
+            import run_scope
+            run_scope.isolate('scope-test')
+            run_dir = os.environ['DAIMON_TEST_RUN_DIR']
+            open(os.path.join(run_dir, 'log'), 'w').close()
+            print(run_dir, flush=True)
+            while not os.path.exists(os.path.join(run_dir, 'go')):
+                time.sleep(0.05)
+        ''')
+        env = {k: v for k, v in os.environ.items() if k != 'DAIMON_TEST_RUN_DIR'}
+        run = subprocess.Popen([sys.executable, '-B', '-c', script], stdout=subprocess.PIPE, text=True, env=env)
+        observer = None
+        try:
+            run_dir = run.stdout.readline().strip()
+            self.assertTrue(os.path.isdir(run_dir))
+            observer = subprocess.Popen(['setsid', 'tail', '-f', os.path.join(run_dir, 'log'), run_dir],
+                                        cwd=run_dir, env=env, stdout=subprocess.DEVNULL,
+                                        stderr=subprocess.DEVNULL)
+            time.sleep(0.3)
+            open(os.path.join(run_dir, 'go'), 'w').close()
+            self.assertEqual(run.wait(timeout=30), 0)
+            time.sleep(0.5)
+            self.assertIsNone(observer.poll(), 'an unrelated observer was signalled')
+            self.assertFalse(os.path.exists(run_dir))
+        finally:
+            run.kill()
+            run.wait()
+            run.stdout.close()
+            if observer:
+                observer.kill()
+                observer.wait()
 
     def test_nested_run_joins_outer(self):
         env = dict(os.environ, DAIMON_TEST_RUN_DIR='/nonexistent/outer')
