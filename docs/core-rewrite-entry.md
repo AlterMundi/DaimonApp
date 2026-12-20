@@ -640,7 +640,15 @@ items wait (order kept).
   involved; a new entry is reachable as soon as it starts. Any other
   selector (a conversation the old engine owns, an unknown or ambiguous
   name) is published for the old engine as below. Journey
-  `tests/core_journeys/j_direct.py`.
+  `tests/core_journeys/j_direct.py`. Review of #1783: a selector in key
+  form (`CHAT:THREAD`) matches only keys, never a title that reads like
+  one; the request, its obligation and its content are one transaction;
+  the asked entry applies `on_behalf` to the requester before it takes the
+  request (a Stop in the requester's journal goes first); and the
+  obligation's author carries the consultation's `depth` and whether it is
+  an `arbiter` consultation, which the received original keeps
+  (`Author::Session`): the five-hop limit holds across entries and an
+  arbiter request is answered once, never forwarded.
 - **New asks another** (#1728; `ask_outside` in the configuration; off
   without it). The core opens a consultation of a conversation it does not
   serve as any other (`outside_consult`) and queues nothing for it. Any turn

@@ -57,6 +57,12 @@ pub(crate) struct SessionRequest {
     /// journal was shown, or not, by the old engine.
     #[serde(default, rename = "report_to_topic")]
     pub visible: bool,
+    /// The sender's consultation chain (#1783 review): never what a caller
+    /// says, only what the ledger's record of the request says (`take`).
+    #[serde(skip)]
+    pub depth: u32,
+    #[serde(skip)]
+    pub arbiter: bool,
 }
 
 /// Opens the socket: mode 0600 in a directory only this user enters.
@@ -209,11 +215,25 @@ pub(crate) fn take(
         _ if o.author["direct"] == true && !behalf => {
             Err("earlier items of the sender come first".into())
         }
-        _ => match ingress::receive_request(handle, config, request) {
+        _ => match ingress::receive_request(handle, config, &chained(request, &o.author)) {
             Some(Ok(original)) => Ok(original),
             Some(Err(e)) => Err(format!("not accepted: {e}")),
             None => Err("the core did not answer".into()),
         },
+    }
+}
+
+/// The request with the sender's chain its ledger record carries (#1783
+/// review): how many consultations led to it and whether it is an
+/// arbiter's. None recorded (the old engine's own): a first hop.
+fn chained(request: &SessionRequest, author: &Value) -> SessionRequest {
+    SessionRequest {
+        depth: author["depth"]
+            .as_u64()
+            .and_then(|d| u32::try_from(d).ok())
+            .unwrap_or(0),
+        arbiter: author["arbiter"] == true,
+        ..request.clone()
     }
 }
 
@@ -621,6 +641,57 @@ mod tests {
         let taken = dir.ledger(|s| s.claim_conversation(Engine::New, &from, 3, 50));
         dir.ledger(|s| s.ack(Engine::New, taken[0].seq));
         assert!(entry.ask(&r)["accepted"].is_string());
+        entry.end();
+    }
+
+    /// #1783 review: the chain a direct request's ledger record carries
+    /// reaches the original it becomes, whatever the caller says.
+    #[test]
+    fn a_direct_request_brings_its_chain_from_the_ledger() {
+        let dir = Dir::new("chain");
+        let from = ConversationKey::new("100:7");
+        let r = request("r1");
+        dir.ledger(|s| {
+            s.assign(&from, Engine::New, 1)?;
+            s.register_obligation(
+                &Obligation {
+                    id: "r1".into(),
+                    requester: from.clone(),
+                    executor: ConversationKey::new("100:8"),
+                    instruction: "i-r1".into(),
+                    author: json!({"kind": "session_request", "consultation": "c1",
+                        "direct": true, "depth": 3, "arbiter": true}),
+                    state: "open".into(),
+                    epoch: String::new(),
+                },
+                1,
+            )?;
+            s.bind_request(
+                "r1",
+                &request_content("Check the pull request.", &r["parent"], true),
+            )
+        });
+        let entry = Entry::start(&dir);
+        let mut forged = r.clone();
+        forged["depth"] = json!(0);
+        assert!(
+            entry.ask(&forged)["refused"].is_string(),
+            "a caller says no chain"
+        );
+        assert!(entry.ask(&r)["accepted"].is_string());
+        let view = entry.observe();
+        assert!(
+            matches!(
+                view.originals[0].author,
+                Author::Session {
+                    depth: 3,
+                    arbiter: true,
+                    ..
+                }
+            ),
+            "{:?}",
+            view.originals[0].author
+        );
         entry.end();
     }
 

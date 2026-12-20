@@ -593,8 +593,9 @@ fn a_direct_request_is_written_whole_or_not_at_all() {
     other.author = json!({"kind": "session_request", "consultation": "zz"});
     s.register_obligation(&other, 1).unwrap();
     assert!(s.request_direct(&asked, &direct, &content, 2).is_err());
-    assert!(
-        s.requests(None, Some((&alpha(), "c1"))).unwrap().is_empty(),
+    assert_eq!(
+        s.requests(None, Some((&alpha(), "c1"))).unwrap(),
+        Vec::<Request>::new(),
         "no request left taken without its obligation"
     );
     // Its content conflicts: nothing either.
@@ -603,5 +604,8 @@ fn a_direct_request_is_written_whole_or_not_at_all() {
     s.bind_request(&direct.id, &json!({"text": "other"}))
         .unwrap();
     assert!(s.request_direct(&asked, &direct, &content, 2).is_err());
-    assert!(s.requests(None, Some((&alpha(), "c1"))).unwrap().is_empty());
+    assert_eq!(
+        s.requests(None, Some((&alpha(), "c1"))).unwrap(),
+        Vec::<Request>::new()
+    );
 }

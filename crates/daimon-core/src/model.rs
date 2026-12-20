@@ -75,6 +75,14 @@ pub enum Author {
         /// read it from its own record. Shown and kept; it gives the
         /// receiver no authority of a human's (#1634).
         parent: Option<HumanParent>,
+        /// How many consultations led to the request on the sender's side
+        /// (#1783 review): the chain-length limit holds across entries.
+        #[serde(default, skip_serializing_if = "is_zero")]
+        depth: u32,
+        /// The request is an arbiter consultation (#1783 review): the turn
+        /// that serves it answers once, with no goal and no forwarding.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        arbiter: bool,
     },
     /// Someone who wrote into the native session directly (`external_writer`).
     ExternalWriter {

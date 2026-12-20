@@ -261,6 +261,8 @@ fn author(request: &SessionRequest) -> Author {
         }),
         request: request.obligation.clone(),
         parent: request.parent.clone(),
+        depth: request.depth,
+        arbiter: request.arbiter,
     }
 }
 
@@ -743,6 +745,8 @@ mod tests {
                 name: Some("Integradora".into()),
                 request: "r1".into(),
                 parent: None,
+                depth: 0,
+                arbiter: false,
             }
         );
     }
