@@ -174,7 +174,7 @@ impl Core {
             }
             AdapterEvent::ControllerCall { call, turn, op } => {
                 let reply = if self.link(sid).caps().controller_tools {
-                    self.controller_op(sid, turn.as_ref(), op)
+                    self.controller_op(sid, turn.as_ref(), Some(call.0.as_str()), op)
                 } else {
                     crate::contract::ControllerReply::Refused {
                         reason: crate::contract::ControllerRefusal::NotDeclared,
@@ -1663,6 +1663,7 @@ impl Core {
             matches!(&t.state, TurnState::Finished { result, .. } if *result == TurnResult::Uncertain)
         });
         self.left = newest.into_keys().collect();
+        self.recover_topics();
         let sending: Vec<Delivery> = self
             .state
             .deliveries

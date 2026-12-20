@@ -4,6 +4,14 @@
 //! (#1776): a reaction on each one for each stage the core has evidence of,
 //! and "typing" while a turn works on them.
 //!
+//! The same loop creates the topics this conversation asked for (#1778),
+//! after every reply owed: `createForumTopic` in this chat, then the new
+//! topic recorded as the new engine's in the flag store before the
+//! conversation hears of it, so the old engine never serves it. A creation
+//! is marked before it is posted; one posted without an answer is never
+//! posted again. One Telegram confirmed keeps its thread even if recording
+//! its owner fails: only that record is retried.
+//!
 //! A long answer arrives here already split: the core writes it as ordered
 //! parts within Telegram's 4,096-unit limit, each a delivery with its own
 //! receipt (`daimon_core::segment`), so this loop posts one part per write
@@ -26,13 +34,13 @@ use std::time::{Duration, Instant};
 
 use daimon_core::host::HostHandle;
 use daimon_core::ids::{DeliveryId, OriginalId, Timestamp};
-use daimon_core::model::{Delivery, Surface, TurnFile};
+use daimon_core::model::{Delivery, Surface, TopicCreation, TopicCreationState, TurnFile};
 use daimon_core::observe::{ReceiptStage, SurfaceReceipt};
-use daimon_engine_flag::{BotBudget, FlagStore};
+use daimon_engine_flag::{BotBudget, ConversationKey, Engine, FlagStore};
 use serde_json::{Value, json};
 
 use crate::http::{self, Sent};
-use crate::{Config, call};
+use crate::{Config, Flag, call, now};
 
 const TEXT_WAIT: Duration = Duration::from_secs(10);
 /// How long an upload may take, through the relay and to Telegram.
@@ -187,7 +195,7 @@ struct Shown {
 
 /// The send loop: woken by every core change.
 #[allow(clippy::too_many_lines)]
-pub(crate) fn run(handle: &HostHandle, config: &Config) {
+pub(crate) fn run(handle: &HostHandle, config: &Config, flag: &Flag) {
     let Some((wake, cursor, owed)) = call(handle, |core, _| {
         (
             core.wake(),
@@ -280,9 +288,34 @@ pub(crate) fn run(handle: &HostHandle, config: &Config) {
                 break;
             }
         }
-        // What the person sees of their own messages: never while a reply is
-        // owed, never in a rate limit.
-        if !replies_owed {
+        // A created topic whose owner is not recorded yet: only the record
+        // is retried (nothing is written to Telegram).
+        for t in call(handle, |core, _| {
+            core.pending_topic_assignments(Surface::Telegram)
+        })
+        .unwrap_or_default()
+        {
+            assign_owner(handle, config, flag, &t);
+        }
+        // Topics the conversation asked for: once no reply is owed, a write
+        // of the same send control as a reply (the pacing, the bot's budget
+        // and its 429 hold), ahead of any projection.
+        if !replies_owed && !held {
+            let topics = call(handle, |core, _| {
+                core.pending_topic_creations(Surface::Telegram)
+            })
+            .unwrap_or_default();
+            if let Some(t) = topics.into_iter().next() {
+                if account.held().is_some() || !pace.reply() || !account.write(false) {
+                    held = true;
+                } else {
+                    held |= create_topic(handle, config, flag, &t, &mut account);
+                }
+            }
+        }
+        // What the person sees of their own messages: never while a reply or
+        // a topic is owed, never in a rate limit.
+        if !replies_owed && !held {
             if account.held().is_some() {
                 held = true;
             } else {
@@ -300,6 +333,136 @@ pub(crate) fn run(handle: &HostHandle, config: &Config) {
         };
         seen = wake.wait(seen, timeout);
     }
+}
+
+/// Creates one topic this conversation asked for. True when it waits for
+/// a later pass (a rate limit, no connection).
+fn create_topic(
+    handle: &HostHandle,
+    config: &Config,
+    flag: &Flag,
+    t: &TopicCreation,
+    account: &mut Account,
+) -> bool {
+    let id = t.id.clone();
+    match call(handle, move |core, now| core.topic_creating(now, &id)) {
+        Some(Ok(())) => {}
+        Some(Err(e)) => {
+            eprintln!("daimon-entry: topic {} not marked creating: {e}", t.id.0);
+            return false;
+        }
+        None => return false,
+    }
+    let chat = config
+        .conversation
+        .id
+        .split_once(':')
+        .map_or("0", |(c, _)| c);
+    let body = json!({ "chat_id": chat.parse::<i64>().unwrap_or(0), "name": t.name });
+    let sent = post(
+        config,
+        "createForumTopic",
+        "application/json",
+        body.to_string().as_bytes(),
+        TEXT_WAIT,
+    );
+    limit(account, &sent);
+    let id = t.id.clone();
+    match sent {
+        Sent::Answered { status: 200, body } => {
+            let v: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+            let Some(thread) = v["result"]["message_thread_id"].as_i64() else {
+                let _ = call(handle, move |core, now| core.topic_unacknowledged(now, &id));
+                return false;
+            };
+            // It exists, with this identity, whatever happens next: durable
+            // before its owner is recorded, so a failed record is retried
+            // alone and the topic is never created again.
+            let thread = thread.to_string();
+            let posted = thread.clone();
+            match call(handle, move |core, now| core.topic_posted(now, &id, posted)) {
+                Some(Ok(())) => {}
+                Some(Err(e)) => {
+                    eprintln!("daimon-entry: topic {} not marked posted: {e}", t.id.0);
+                    return false;
+                }
+                None => return false,
+            }
+            let mut posted = t.clone();
+            posted.state = TopicCreationState::Posted {
+                thread,
+                at: Timestamp(now()),
+                assign_error: None,
+            };
+            assign_owner(handle, config, flag, &posted);
+            false
+        }
+        // The 429 holds every write of the bot (`limit` above).
+        Sent::Answered { status: 429, .. } => {
+            let _ = call(handle, move |core, now| core.topic_unsent(now, &id));
+            true
+        }
+        Sent::Refused => {
+            let _ = call(handle, move |core, now| core.topic_unsent(now, &id));
+            true
+        }
+        // Refused by Telegram or the relay: nothing was created.
+        Sent::Answered { status, body } if (400..500).contains(&status) => {
+            let v: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+            let reason = v["description"]
+                .as_str()
+                .map_or_else(|| format!("status {status}"), str::to_string);
+            let _ = call(handle, move |core, now| core.topic_failed(now, &id, reason));
+            false
+        }
+        // It may exist: never posted again.
+        _ => {
+            let _ = call(handle, move |core, now| core.topic_unacknowledged(now, &id));
+            false
+        }
+    }
+}
+
+/// Records a created topic as the new engine's before anyone hears of it.
+/// A failure keeps it created and is retried on a later pass; a repeated
+/// failure for the same reason is not recorded again.
+fn assign_owner(handle: &HostHandle, config: &Config, flag: &Flag, t: &TopicCreation) {
+    let TopicCreationState::Posted {
+        thread,
+        assign_error,
+        ..
+    } = &t.state
+    else {
+        return;
+    };
+    let chat = config
+        .conversation
+        .id
+        .split_once(':')
+        .map_or("0", |(c, _)| c);
+    let key = ConversationKey::new(format!("{chat}:{thread}"));
+    let error = match flag.with(|s| s.assign(&key, Engine::New, now())) {
+        Some(Ok(_)) => {
+            let (id, thread) = (t.id.clone(), thread.clone());
+            let _ = call(handle, move |core, now| {
+                core.topic_created(now, &id, thread)
+            });
+            return;
+        }
+        Some(Err(e)) => format!("{e}; the old engine may serve it meanwhile"),
+        None => "the flag store could not be read".to_string(),
+    };
+    if assign_error.as_ref() == Some(&error) {
+        return;
+    }
+    eprintln!(
+        "daimon-entry: topic {} created, owner not recorded: {error}",
+        t.id.0
+    );
+    let id = t.id.clone();
+    let _ = call(handle, move |core, now| {
+        core.topic_assign_failed(now, &id, error)
+    });
 }
 
 /// A 429 holds every write of the bot, in every entry, until it lifts (F15).

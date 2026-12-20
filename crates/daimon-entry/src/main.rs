@@ -37,14 +37,14 @@ use std::io::Write as _;
 use std::net::TcpListener;
 use std::path::PathBuf;
 use std::process::Command;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use daimon_core::contract::AdapterConfig;
 use daimon_core::engine::NewConversation;
 use daimon_core::host::{Host, HostHandle, Launcher};
 use daimon_core::ids::{ConversationId, HarnessName, HumanId, SessionId, SystemClock, Timestamp};
-use daimon_core::model::{Author, Embodiment};
+use daimon_core::model::{Author, Embodiment, Surface};
 use daimon_core::{Core, CoreConfig, CoreError, Store};
 use daimon_engine_flag::{ConversationKey, Engine, FlagStore};
 use serde::Deserialize;
@@ -286,6 +286,46 @@ impl Flag {
     }
 }
 
+/// Opened once the ingress has applied every Stop the journal held for this
+/// conversation at start (review of #1779, round 2): the Telegram writer
+/// waits for it, so a restart never posts a creation or a reply ahead of a
+/// Stop admitted while the entry was down.
+#[derive(Default)]
+pub(crate) struct StartGate {
+    open: Mutex<bool>,
+    changed: Condvar,
+}
+
+impl StartGate {
+    /// Lets the writer start.
+    pub fn open(&self) {
+        if let Ok(mut open) = self.open.lock()
+            && !*open
+        {
+            *open = true;
+            self.changed.notify_all();
+        }
+    }
+
+    /// Whether it is open.
+    pub fn is_open(&self) -> bool {
+        self.open.lock().is_ok_and(|o| *o)
+    }
+
+    /// Waits until it is open.
+    pub fn wait(&self) {
+        let Ok(mut open) = self.open.lock() else {
+            return;
+        };
+        while !*open {
+            match self.changed.wait(open) {
+                Ok(o) => open = o,
+                Err(_) => return,
+            }
+        }
+    }
+}
+
 /// Milliseconds since the epoch.
 pub(crate) fn now() -> u64 {
     Timestamp::now().0
@@ -393,6 +433,9 @@ fn bind_home(
         Ok(()) | Err(CoreError::ConversationExists(_)) => {}
         Err(e) => return Err(e),
     }
+    // It lives on Telegram: what it makes on its own (a topic) is made
+    // there even before any human has written.
+    core.set_home_surface(now, &home, Surface::Telegram)?;
     // It asks no other conversation until #1728 gives a route: an earlier
     // entry may have saved some it could, and nobody would take the question.
     core.set_reachable(now, &home, Vec::new())?;
@@ -510,17 +553,23 @@ fn run(config: Config) -> Result<(), String> {
     let handle = host.handle();
     let config = Arc::new(config);
 
+    let gate = Arc::new(StartGate::default());
     {
-        let (handle, config, flag) = (handle.clone(), config.clone(), flag.clone());
-        std::thread::spawn(move || ingress::run(&handle, &config, &flag));
+        let (handle, config, flag, gate) =
+            (handle.clone(), config.clone(), flag.clone(), gate.clone());
+        std::thread::spawn(move || ingress::run(&handle, &config, &flag, &gate));
     }
     {
         let (handle, config) = (handle.clone(), config.clone());
         std::thread::spawn(move || reap(&handle, &config));
     }
     {
-        let (handle, config) = (handle.clone(), config.clone());
-        std::thread::spawn(move || telegram::run(&handle, &config));
+        let (handle, config, flag) = (handle.clone(), config.clone(), flag.clone());
+        std::thread::spawn(move || {
+            // Never ahead of a Stop the journal held at start.
+            gate.wait();
+            telegram::run(&handle, &config, &flag);
+        });
     }
     if let Some(identity) = standing.clone() {
         let (handle, config) = (handle.clone(), config.clone());

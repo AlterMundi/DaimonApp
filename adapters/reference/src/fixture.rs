@@ -20,6 +20,7 @@
 //! | `consulted_slow=MS` | the consulted side answers after MS |
 //! | `goal=OBJECTIVE` | set the session goal through the controller |
 //! | `goal_clear` | clear it |
+//! | `create_topic=NAME` | ask the core to create a topic named NAME (#1778) |
 //! | `hook_delay=MS` | the stop hook asks to continue only after MS |
 //! | `external=TEXT` | after the turn, someone types TEXT into the console |
 //! | `env_probe` | run a helper process with a stripped environment (F16) |
@@ -82,6 +83,7 @@ struct Directives {
     consulted_slow: Option<u64>,
     goal: Option<String>,
     goal_clear: bool,
+    create_topic: Option<String>,
     hook_delay_ms: Option<u64>,
     external: Option<String>,
     env_probe: bool,
@@ -127,6 +129,7 @@ fn parse(text: &str) -> Directives {
                 "consulted_slow" => d.consulted_slow = value.parse().ok(),
                 "goal" => d.goal = Some(value),
                 "goal_clear" => d.goal_clear = true,
+                "create_topic" => d.create_topic = Some(value),
                 "hook_delay" => d.hook_delay_ms = value.parse().ok(),
                 "external" => d.external = Some(value),
                 "env_probe" => d.env_probe = true,
@@ -764,6 +767,16 @@ impl Fixture {
                 call,
                 turn: Some(turn.clone()),
                 op: ControllerOp::GoalClear,
+            });
+        }
+        if let Some(name) = c.directives.create_topic.clone() {
+            let call = RequestId::new(self.next("call"));
+            self.calls.insert(call.clone(), turn.clone());
+            c.waiting += 1;
+            Self::emit(&AdapterEvent::ControllerCall {
+                call,
+                turn: Some(turn.clone()),
+                op: ControllerOp::CreateTopic { name },
             });
         }
         if c.directives.env_probe {
