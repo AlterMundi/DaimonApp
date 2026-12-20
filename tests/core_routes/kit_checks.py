@@ -1236,9 +1236,16 @@ def k89():
     try:
         w.send(open_req(str(ws)))
         assert w.wait('opened', 30), 'did not open'
-        cases = (('t1', 'In red', '', 'human:1', 1), ('t2', 'In blue', ',said_before_read', 'human:1', 1),
-                 ('t3', 'Look around', '', 'module:heartbeat', 0))
-        for tid, name, more, author, refusals in cases:
+        # The answer (ack), the read, a message and a tool in any order
+        # (review r2): owed from the read, a tool before it runs, a late ack
+        # owes nothing words already answered. `early`: whether that tool ran.
+        cases = (('t1', 'In red', '', 'human:1', 1, None), ('t2', 'In blue', ',said_before_read', 'human:1', 1, None),
+                 ('t3', 'Look around', '', 'module:heartbeat', 0, None),
+                 ('t4', 'In green', ',steer_seq=read+tool+ack', 'human:1', 1, False),
+                 ('t5', 'In gold', ',steer_seq=read+said+ack', 'human:1', 0, None),
+                 ('t6', 'In grey', ',steer_seq=ack+tool+read', 'human:1', 1, True),
+                 ('t7', 'In pink', ',steer_seq=ack+said+tool+read', 'human:1', 1, True))
+        for tid, name, more, author, refusals, early in cases:
             submit(w, tid, 'Long job [fixture:work_first=speak,tool_ms=100,slow=2500]')
             seen = []
             assert w.wait('message', 10, seen), 'no words for the first message'
@@ -1248,10 +1255,11 @@ def k89():
             assert w.wait('outcome', 20, seen), 'no outcome'
             acks = [e['ack'] for e in seen if e['event'] == 'steered']
             assert acks == ['incorporated'], seen
-            did = effects(name)
+            did = [x for x in effects(name) if 'refusals' in x]
             assert did and did[0]['refusals'] == refusals, did
+            assert [x['early'] for x in effects(name) if 'early' in x] == ([] if early is None else [early]), did
             texts = [e['text'] for e in seen if e['event'] == 'message']
-            assert (f'Understood: {name}' in texts) == bool(refusals), texts
+            assert (f'Understood: {name}' in texts) == bool(refusals or early is False), texts
             assert not [e for e in seen if e['event'] == 'silent'], seen
     finally:
         w.close()

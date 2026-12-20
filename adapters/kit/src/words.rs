@@ -41,6 +41,9 @@ pub struct Words {
     /// not read yet, where the harness tells when it reads one
     /// ([`crate::Native::SteerRead`]).
     unread: Vec<String>,
+    /// The texts of a person's steers the model read before the harness's
+    /// answer to them: that answer owes nothing more.
+    read_early: Vec<String>,
 }
 
 impl Words {
@@ -50,14 +53,48 @@ impl Words {
             owed: true,
             said: self.said,
             unread: std::mem::take(&mut self.unread),
+            read_early: std::mem::take(&mut self.read_early),
             ..Self::default()
         };
     }
 
     /// The harness took a steer with a person's message, by its text.
-    pub fn steered(&mut self, text: String) {
-        self.owe();
+    /// `at_read`: the harness says when the model reads it, and the words
+    /// are owed from then; otherwise from now. Where the model already read
+    /// it, the debt was made then and is not made again, even if words
+    /// answered it since.
+    pub fn steered(&mut self, text: String, at_read: bool) {
+        if let Some(i) = self.read_early.iter().position(|t| *t == text) {
+            self.read_early.remove(i);
+            return;
+        }
+        if !at_read {
+            self.owe();
+        }
         self.unread.push(text);
+    }
+
+    /// The model read a steer, by its text; `pending` says that it is a
+    /// person's steer whose answer has not come yet. A message completed
+    /// before the read was written without it: that person is owed words
+    /// from the read, whichever came first, the read or the answer.
+    pub fn read(&mut self, text: &str, pending: bool) {
+        if let Some(i) = self.unread.iter().position(|t| t == text) {
+            self.unread.remove(i);
+        } else if pending {
+            self.read_early.push(text.to_owned());
+        } else {
+            return;
+        }
+        if !self.owed {
+            self.owe();
+        }
+    }
+
+    /// A person still waits for words.
+    #[cfg(test)]
+    fn owes(&self) -> bool {
+        self.owed
     }
 
     /// The model completed a message: its number in the turn.
@@ -169,15 +206,9 @@ impl<B: Backend> Driver<B> {
     /// between the harness taking a person's steer and reading it was
     /// written without it: that person is owed words again.
     pub(crate) fn steer_read(&mut self, text: &str) {
-        let Some(w) = self.turn.as_mut().map(|a| &mut a.words) else {
-            return;
-        };
-        if let Some(i) = w.unread.iter().position(|t| t == text) {
-            w.unread.remove(i);
-            if !w.owed {
-                w.owe();
-            }
-        }
+        let Some(a) = self.turn.as_mut() else { return };
+        let pending = (a.steers.iter()).any(|s| render::from_person(s) && render::steer(s) == text);
+        a.words.read(text, pending);
     }
 
     /// Work goes on without words: the core is told once.
@@ -188,5 +219,73 @@ impl<B: Backend> Driver<B> {
         {
             Kit::emit(&AdapterEvent::Silent { turn: a.id.clone() });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Words;
+
+    /// After the turn's first words, as when a person corrects it.
+    fn spoken() -> Words {
+        let mut w = Words::default();
+        w.owe();
+        w.said();
+        w
+    }
+
+    /// ACK, a message written before the read, the read: owed (review r2).
+    #[test]
+    fn a_message_before_the_read_is_not_the_words() {
+        let mut w = spoken();
+        w.steered("In red".into(), true);
+        assert!(!w.owes(), "nothing is owed before the model reads it");
+        w.said();
+        w.read("In red", false);
+        assert!(w.owes());
+        w.said();
+        assert!(!w.owes());
+    }
+
+    /// The read, then the ACK: owed from the read, and the late ACK makes no
+    /// new debt once words answered it (review r2, row 2).
+    #[test]
+    fn a_read_before_the_answer_counts_and_the_answer_owes_nothing_more() {
+        let mut w = spoken();
+        w.read("In red", true);
+        assert!(w.owes(), "the read makes the debt, before the answer");
+        w.said();
+        w.steered("In red".into(), true);
+        assert!(!w.owes(), "a late answer recreated a satisfied debt");
+        // Without words in between, the late answer leaves the debt as it is.
+        let mut w = spoken();
+        w.read("In blue", true);
+        w.refused = 1;
+        w.steered("In blue".into(), true);
+        assert!(w.owes() && w.refused == 1, "the refusals start over");
+    }
+
+    /// ACK, then a tool, then the read: the tool is not refused before the
+    /// model reads the correction (review r2, row 3).
+    #[test]
+    fn nothing_is_owed_between_the_answer_and_the_read() {
+        let mut w = spoken();
+        w.steered("In red".into(), true);
+        assert!(!w.owes());
+        w.read("In red", false);
+        assert!(w.owes());
+    }
+
+    /// A harness that does not say when the model reads a steer owes from its
+    /// answer; a read of anything not pending (the prompt, a module's steer)
+    /// owes nothing.
+    #[test]
+    fn without_reads_the_answer_owes() {
+        let mut w = spoken();
+        w.steered("In red".into(), false);
+        assert!(w.owes());
+        let mut w = spoken();
+        w.read("Look around", false);
+        assert!(!w.owes());
     }
 }

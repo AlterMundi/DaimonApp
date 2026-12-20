@@ -292,6 +292,12 @@ pub trait Backend {
     }
     /// Writes a committed prompt.
     fn submit(&mut self, kit: &mut Kit, text: &str) -> Result<(), String>;
+    /// The harness says when the model reads a steer it joined
+    /// ([`Native::SteerRead`]): a person's correction is owed words from that
+    /// read, not from the harness taking it.
+    fn reports_steer_reads(&self) -> bool {
+        false
+    }
     /// Writes a steer; `Err` means proven not sent. The harness's answer
     /// names its attempt ([`Native::SteerAck`]).
     fn steer(&mut self, _kit: &mut Kit, _attempt: &AttemptId, _text: &str) -> Result<(), String> {
@@ -584,7 +590,7 @@ pub(crate) struct Active {
     /// The harness took the prompt, which was committed before.
     echoed: bool,
     accepted: bool,
-    steers: Vec<TurnInput>,
+    pub(crate) steers: Vec<TurnInput>,
     /// Steers that came before the prompt reached the model. The journal does
     /// not name them: if this worker ends first, they were never sent.
     waiting: Vec<TurnInput>,
@@ -1951,13 +1957,14 @@ impl<B: Backend> Driver<B> {
         if self.words_steered(attempt, answer != SteerAnswer::Declined) {
             return;
         }
+        let at_read = answer == SteerAnswer::Joined && self.b.reports_steer_reads();
         let Some(a) = self.turn.as_mut() else { return };
         let Some(i) = a.steers.iter().position(|s| &s.attempt == attempt) else {
             return;
         };
         let steer = a.steers.remove(i);
         if answer != SteerAnswer::Declined && render::from_person(&steer) {
-            a.words.steered(render::steer(&steer));
+            a.words.steered(render::steer(&steer), at_read);
         }
         if answer == SteerAnswer::Queued {
             a.ended = false; // it runs next: another end follows

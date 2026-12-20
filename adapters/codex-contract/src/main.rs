@@ -398,6 +398,11 @@ impl Backend for Codex {
         "codex"
     }
 
+    /// A steer's user item is the moment the model reads it.
+    fn reports_steer_reads(&self) -> bool {
+        true
+    }
+
     fn takes_mcp_servers(&self, _profile: &str) -> bool {
         true
     }

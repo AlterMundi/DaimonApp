@@ -32,7 +32,7 @@ KEYS = {'step_words', 'steer_late', 'steer_order', 'start_reply_late', 'reply', 
         # #1687: how the model starts to work (see `first_work`), in a turn
         # or after the steer that carries it.
         # work_after is how long it thinks before that.
-        'work_first', 'tool_ms', 'work_after', 'said_before_read',
+        'work_first', 'tool_ms', 'work_after', 'said_before_read', 'steer_seq',
         # #1665: a hook of a tool ends Claude's turn (`continue: false`).
         'hook_stop',
         # #1629, Antigravity's face: `asks` asks permission for these MCP
