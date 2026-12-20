@@ -413,7 +413,11 @@ impl Core {
         self.state.deliveries.values().any(open) || self.state.attempts.values().any(brings)
     }
 
-    /// Nobody knows whether a file arrived: its human is told, once.
+    /// Nobody knows whether a file arrived: its human is told, once, in
+    /// Spanish and in English. The core does not know a conversation's
+    /// language, and this notice is the only word the person gets of it
+    /// (the `BrainStorm` conversation, 2026-12-20: an English-only notice in a Spanish
+    /// conversation).
     pub(crate) fn file_unconfirmed(&mut self, d: &Delivery) {
         if let Some(f) = &d.file {
             self.create_delivery(
@@ -424,10 +428,7 @@ impl Core {
                 0,
                 1,
                 DeliveryKind::Notice,
-                format!(
-                    "[I cannot confirm that {} arrived. It is kept and not sent again by itself.]",
-                    f.name
-                ),
+                unconfirmed_notice(&f.name),
             );
         }
     }
@@ -437,6 +438,14 @@ impl Core {
     pub(crate) fn sendable(&self, d: &Delivery) -> bool {
         d.file.as_ref().is_none_or(|f| self.kept(&f.digest))
     }
+}
+
+/// What the person is told of a file nobody knows arrived.
+pub(crate) fn unconfirmed_notice(name: &str) -> String {
+    format!(
+        "[No puedo confirmar que {name} haya llegado. Queda guardado y no lo vuelvo a enviar por mi cuenta.]\n\
+         [I cannot confirm that {name} arrived. It is kept and not sent again by itself.]"
+    )
 }
 
 fn megabytes(bytes: u64) -> String {

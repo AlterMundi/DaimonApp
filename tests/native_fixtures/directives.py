@@ -72,7 +72,11 @@ KEYS = {'step_words', 'steer_late', 'steer_order', 'start_reply_late', 'reply', 
         'sends', 'early', 'quoted', 'message', 'tail', 'aside',
         # #1802: the harness compacts its context during the turn (Claude's
         # compact_boundary, Codex's contextCompaction item).
-        'compact'}
+        'compact',
+        # Codex's face (#BrainStorm, 2026-12-20): the model spawns a subagent,
+        # which works and answers in its own thread; it is sent a followup and
+        # answers again, all before the turn's own answer.
+        'subagent'}
 
 # What the Gateway gives after a compaction quotes earlier messages, their
 # directives with them: a model does not act on a quote (#1802).
