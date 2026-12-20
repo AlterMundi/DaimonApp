@@ -34,6 +34,7 @@ fn state_name(s: &TopicCreationState) -> &'static str {
     match s {
         TopicCreationState::Requested => "requested",
         TopicCreationState::Creating { .. } => "creating",
+        TopicCreationState::Posted { .. } => "posted",
         TopicCreationState::Created { .. } => "created",
         TopicCreationState::Failed { .. } => "failed",
         TopicCreationState::Uncertain { .. } => "uncertain",
@@ -89,6 +90,7 @@ impl Core {
             state: TopicCreationState::Requested,
             created_at: self.now,
             told: false,
+            told_unowned: false,
         });
         self.emit(EventKind::Topic {
             topic: id.clone(),
@@ -144,7 +146,62 @@ impl Core {
         })
     }
 
-    /// The surface created the topic and this core owns it.
+    /// The creations a surface's writer created whose owner it has still to
+    /// record, oldest first. Only the record is retried, never the post.
+    pub fn pending_topic_assignments(&self, surface: Surface) -> Vec<TopicCreation> {
+        let mut out: Vec<TopicCreation> = self
+            .state
+            .topics
+            .values()
+            .filter(|t| {
+                t.surface == surface && matches!(t.state, TopicCreationState::Posted { .. })
+            })
+            .cloned()
+            .collect();
+        out.sort_by(|a, b| (a.created_at, &a.id).cmp(&(b.created_at, &b.id)));
+        out
+    }
+
+    /// The surface confirmed the topic: it exists, with this identity,
+    /// whatever happens to the record of its owner. Committed before that
+    /// record is made.
+    pub fn topic_posted(
+        &mut self,
+        now: Timestamp,
+        id: &TopicCreationId,
+        thread: String,
+    ) -> Result<(), CoreError> {
+        self.topic_transition(now, id, |s, now| match s {
+            TopicCreationState::Creating { .. } => Some(TopicCreationState::Posted {
+                thread,
+                at: now,
+                assign_error: None,
+            }),
+            _ => None,
+        })
+    }
+
+    /// The record of a created topic's owner failed: it stays created, with
+    /// its identity, and the record is retried. The conversation is told
+    /// once.
+    pub fn topic_assign_failed(
+        &mut self,
+        now: Timestamp,
+        id: &TopicCreationId,
+        reason: String,
+    ) -> Result<(), CoreError> {
+        self.topic_transition(now, id, |s, _| match s {
+            TopicCreationState::Posted { thread, at, .. } => Some(TopicCreationState::Posted {
+                thread: thread.clone(),
+                at: *at,
+                assign_error: Some(reason),
+            }),
+            _ => None,
+        })
+    }
+
+    /// The surface created the topic and this core owns it. After
+    /// [`Core::topic_posted`], with the same thread.
     pub fn topic_created(
         &mut self,
         now: Timestamp,
@@ -153,6 +210,9 @@ impl Core {
     ) -> Result<(), CoreError> {
         self.topic_transition(now, id, |s, now| match s {
             TopicCreationState::Creating { .. } => {
+                Some(TopicCreationState::Created { thread, at: now })
+            }
+            TopicCreationState::Posted { thread: posted, .. } if *posted == thread => {
                 Some(TopicCreationState::Created { thread, at: now })
             }
             _ => None,
@@ -166,10 +226,11 @@ impl Core {
         id: &TopicCreationId,
         reason: String,
     ) -> Result<(), CoreError> {
+        let mut reason = reason;
+        reason.insert_str(0, "the surface refused it (");
+        reason.push(')');
         self.topic_transition(now, id, |s, _| match s {
-            TopicCreationState::Creating { .. } => Some(TopicCreationState::Failed {
-                reason: format!("the surface refused it ({reason})"),
-            }),
+            TopicCreationState::Creating { .. } => Some(TopicCreationState::Failed { reason }),
             _ => None,
         })
     }
@@ -218,6 +279,14 @@ impl Core {
             core.put_topic(t.clone());
             if t.state.is_terminal() {
                 core.tell_topic(&t);
+            } else if matches!(
+                t.state,
+                TopicCreationState::Posted {
+                    assign_error: Some(_),
+                    ..
+                }
+            ) {
+                core.tell_topic_unowned(&t);
             }
             Ok(())
         })
@@ -268,6 +337,33 @@ impl Core {
         }
     }
 
+    /// Tells the asking conversation, once, that its topic was created but
+    /// its owner is not recorded yet (it is retried).
+    fn tell_topic_unowned(&mut self, t: &TopicCreation) {
+        let TopicCreationState::Posted {
+            thread,
+            assign_error: Some(error),
+            ..
+        } = &t.state
+        else {
+            return;
+        };
+        if t.told_unowned || !self.state.conversations.contains_key(&t.conversation) {
+            return;
+        }
+        let chat = t.conversation.0.split_once(':').map_or("", |(c, _)| c);
+        let text = format!(
+            "[core] The topic \"{}\" was created (conversation {chat}:{thread}, thread {thread}), but \
+             its owner could not be recorded as the new core yet ({error}). It is not created again; \
+             the record is retried, and you are told when it is done.",
+            t.name
+        );
+        self.tell_conversation(&t.conversation, text);
+        let mut told = t.clone();
+        told.told_unowned = true;
+        self.put_topic(told);
+    }
+
     /// Tells the asking conversation how its creation ended, once, as an
     /// input of the core.
     fn tell_topic(&mut self, t: &TopicCreation) {
@@ -294,15 +390,23 @@ impl Core {
             ),
             _ => return,
         };
-        let return_address = self.home_address(&t.conversation).unwrap_or(ReturnAddress {
+        self.tell_conversation(&t.conversation, text);
+        let mut told = t.clone();
+        told.told = true;
+        self.put_topic(told);
+    }
+
+    /// Queues a message of the core to a conversation, as its input.
+    fn tell_conversation(&mut self, conversation: &ConversationId, text: String) {
+        let return_address = self.home_address(conversation).unwrap_or(ReturnAddress {
             surface: Surface::Internal,
-            conversation: t.conversation.0.clone(),
+            conversation: conversation.0.clone(),
             message: None,
         });
         let oid = OriginalId::new(self.next_id("o"));
         self.put_original(Original {
             id: oid.clone(),
-            conversation: t.conversation.clone(),
+            conversation: conversation.clone(),
             author: Author::Core,
             surface: Surface::Internal,
             kind: InputKind::Text,
@@ -326,10 +430,7 @@ impl Core {
         });
         self.emit(EventKind::OriginalReceived {
             original: oid,
-            conversation: t.conversation.clone(),
+            conversation: conversation.clone(),
         });
-        let mut told = t.clone();
-        told.told = true;
-        self.put_topic(told);
     }
 }

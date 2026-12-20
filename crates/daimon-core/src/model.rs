@@ -828,6 +828,17 @@ pub enum TopicCreationState {
         /// Since when.
         since: Timestamp,
     },
+    /// Created on the surface (its identity is known) and its owner not
+    /// recorded yet: never posted again; only the owner's record is retried.
+    Posted {
+        /// The new topic (its thread on Telegram).
+        thread: String,
+        /// When the surface confirmed it.
+        at: Timestamp,
+        /// Why the last record of its owner failed, if one did.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        assign_error: Option<String>,
+    },
     /// Created, and owned by this core.
     Created {
         /// The new topic (its thread on Telegram).
@@ -881,6 +892,10 @@ pub struct TopicCreation {
     /// The conversation was told how it ended.
     #[serde(default)]
     pub told: bool,
+    /// The conversation was told it was created but its owner could not
+    /// be recorded yet (once).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub told_unowned: bool,
 }
 
 /// The consulted side's scope.
