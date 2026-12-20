@@ -152,7 +152,19 @@ fn exchange(
         .read_line(&mut line)
         .map_err(|_| "the request did not arrive whole")?;
     let request = read(&line)?;
-    check(config, &request)?;
+    take(handle, config, flag, &request)
+}
+
+/// Takes a request the ledger holds for this conversation, from the door or
+/// straight from the store (a conversation of this engine asking directly):
+/// the same checks and the same reception either way.
+pub(crate) fn take(
+    handle: &HostHandle,
+    config: &Config,
+    flag: &Flag,
+    request: &SessionRequest,
+) -> Result<String, String> {
+    check(config, request)?;
     let _admission = admission(config, flag)?;
     let (owner, recorded, bound, settling) = flag
         .with(|s| {
@@ -189,7 +201,7 @@ fn exchange(
     match o.state.as_str() {
         "withdrawn" => Err("the sender withdrew this request".into()),
         _ if settling => Err("a stop of the sender is settling".into()),
-        _ => match ingress::receive_request(handle, config, &request) {
+        _ => match ingress::receive_request(handle, config, request) {
             Some(Ok(original)) => Ok(original),
             Some(Err(e)) => Err(format!("not accepted: {e}")),
             None => Err("the core did not answer".into()),

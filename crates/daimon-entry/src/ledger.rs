@@ -14,8 +14,15 @@
 //!   as a request in the ledger, which the old Gateway takes through its own
 //!   `session_request` (#1728; docs/core-rewrite-entry.md, "Requests across
 //!   engines").
+//! - **Direct (#1778).** When the asked conversation is one of this engine
+//!   (the store names it and the new engine owns it), the asking entry
+//!   writes the request, its obligation and its content itself, and the
+//!   asked entry takes it from the store with the door's checks
+//!   (`door::take`). No old engine is between them; answers come back as
+//!   the same ledger events.
 
-use std::sync::{Arc, OnceLock};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use daimon_core::engine::Incoming;
 use daimon_core::host::HostHandle;
@@ -31,6 +38,7 @@ use daimon_engine_flag::{
 };
 use serde_json::{Value, json};
 
+use crate::door::{self, SessionRequest};
 use crate::{Config, Flag, call, now};
 
 static LEDGER: OnceLock<Arc<Flag>> = OnceLock::new();
@@ -87,6 +95,89 @@ pub(crate) fn pass(handle: &HostHandle, config: &Config, flag: &Flag, read: &mut
         *read = Some(at);
     }
     deliver(handle, config, flag);
+    take_direct(handle, config, flag);
+}
+
+/// The obligation of a consultation asked directly (#1778): stable ids,
+/// built from the requester and its consultation, so a retry writes the same
+/// record; and the content the asked entry checks before it takes it.
+fn direct_obligation(c: &Consultation, r: &Request, to: &ConversationKey) -> (Obligation, Value) {
+    let from = c.from.as_str();
+    let plain: String = from
+        .chars()
+        .map(|ch| if ch.is_ascii_alphanumeric() { ch } else { '_' })
+        .collect();
+    let o = Obligation {
+        id: format!("direct:{from}:{}", c.id),
+        requester: r.requester.clone(),
+        executor: to.clone(),
+        instruction: format!("direct-{plain}-{}", c.id),
+        author: json!({"kind": "session_request", "consultation": c.id.as_str(), "from": from,
+            "direct": true, "parent_original": r.body["parent"]}),
+        state: "open".into(),
+        epoch: String::new(),
+    };
+    let visible = c.visibility == Visibility::Shared;
+    let content = daimon_engine_flag::request_content(&c.question, &Value::Null, visible);
+    (o, content)
+}
+
+/// What this entry already took of the direct requests (#1778), and the
+/// last reason one still waits, said once. A restart takes again: the
+/// reception is idempotent under the request's instruction.
+fn taken() -> &'static Mutex<HashMap<String, Option<String>>> {
+    static TAKEN: OnceLock<Mutex<HashMap<String, Option<String>>>> = OnceLock::new();
+    TAKEN.get_or_init(Mutex::default)
+}
+
+/// Executor (#1778): the open requests other conversations of this engine
+/// asked this one directly, taken from the store as the door takes the old
+/// engine's (`door::take`: the same checks, ordering and reception).
+fn take_direct(handle: &HostHandle, config: &Config, flag: &Flag) {
+    let home = config.conversation.id.as_str();
+    let Some(Ok(open)) = flag.with(|s| s.obligations_in("open")) else {
+        return;
+    };
+    for o in open {
+        if o.executor.as_str() != home || o.author["direct"] != true {
+            continue;
+        }
+        let done = taken()
+            .lock()
+            .is_ok_and(|t| t.get(&o.id).is_some_and(Option::is_none));
+        if done {
+            continue;
+        }
+        // Taken only once its content is bound (the requester's last write).
+        let Some(Ok(Some(content))) = flag.with(|s| s.bound_request(&o.id)) else {
+            continue;
+        };
+        let name = flag
+            .with(|s| s.conversation_named(o.requester.as_str()))
+            .and_then(Result::ok)
+            .flatten()
+            .map(|(_, n)| n);
+        let request: Result<SessionRequest, _> = serde_json::from_value(json!({
+            "instruction": o.instruction, "text": content["text"], "from": o.requester.as_str(),
+            "from_name": name, "obligation": o.id, "to": home, "parent": null,
+            "report_to_topic": content["report_to_topic"].as_bool().unwrap_or(false),
+        }));
+        let Ok(request) = request else { continue };
+        let outcome = door::take(handle, config, flag, &request);
+        if let Ok(mut t) = taken().lock() {
+            match outcome {
+                Ok(_) => {
+                    t.insert(o.id.clone(), None);
+                }
+                Err(why) => {
+                    if t.get(&o.id) != Some(&Some(why.clone())) {
+                        eprintln!("daimon-entry: direct request {} waits: {why}", o.id);
+                    }
+                    t.insert(o.id.clone(), Some(why));
+                }
+            }
+        }
+    }
 }
 
 /// The request a consultation is in the ledger (#1728): its one identity,
@@ -121,7 +212,8 @@ fn ours(held: &Request, view: &Observation) -> bool {
 
 /// Requester (#1728): each committed consultation of `home` for a
 /// conversation this core does not serve, and not revoked by a Stop, is a
-/// request in the ledger for the old Gateway. Published on the core's thread
+/// request in the ledger: for the old Gateway, or taken directly by the
+/// asked entry when it is a conversation of this engine (#1778). Published on the core's thread
 /// after the commit and only under a direct admission, so behind any item of
 /// the journal not applied yet (a Stop whose commit failed, also after a
 /// restart). A key the ledger holds for another request refuses it. False
@@ -133,7 +225,22 @@ fn publish(core: &mut Core, now: Timestamp, view: &Observation, home: &str, flag
         if c.from.as_str() != home || !asked || view.conversations.iter().any(|v| v.id == c.to) {
             continue;
         }
-        all &= match flag.with(|s| s.request(&request_of(c, view), crate::now())) {
+        let request = request_of(c, view);
+        // A conversation of this engine is asked directly (#1778); any other
+        // through the old engine, which resolves the selector.
+        let direct = flag
+            .with(|s| s.conversation_named(c.to.as_str()))
+            .and_then(Result::ok)
+            .flatten()
+            .filter(|(to, _)| to.as_str() != home);
+        let held = match direct {
+            Some((to, _)) => {
+                let (o, content) = direct_obligation(c, &request, &to);
+                flag.with(|s| s.request_direct(&request, &o, &content, crate::now()))
+            }
+            None => flag.with(|s| s.request(&request, crate::now())),
+        };
+        all &= match held {
             Some(Ok(held)) if held.first().is_some_and(|h| ours(h, view)) => true,
             Some(Ok(_)) => {
                 let text = format!("Not asked: another request holds {} in the ledger.", c.id);

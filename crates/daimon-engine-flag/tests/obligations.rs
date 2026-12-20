@@ -443,3 +443,99 @@ fn a_request_of_the_new_engine_is_ordered_against_its_stop() {
     assert_eq!(listed(&s, "closed"), ["c3"]);
     assert!(!s.settle_request(&asked("c3"), false, "o2").unwrap());
 }
+
+/// #1778: an entry of the new engine names its conversation; the others
+/// find it by key or name (case-insensitive, with or without `#`), only
+/// while the new engine owns it, and only when one matches.
+#[test]
+fn a_conversation_of_the_new_engine_is_found_by_its_name() {
+    let mut s = FlagStore::memory().unwrap();
+    let beta = ConversationKey::topic(100, 8);
+    s.register_conversation(&beta, "Beta", 1).unwrap();
+    assert_eq!(
+        s.conversation_named("Beta").unwrap(),
+        None,
+        "still the old engine's"
+    );
+    s.assign(&beta, Engine::New, 2).unwrap();
+    for selector in ["Beta", "#beta", " BETA ", "100:8"] {
+        assert_eq!(
+            s.conversation_named(selector).unwrap(),
+            Some((beta.clone(), "Beta".into())),
+            "{selector}"
+        );
+    }
+    assert_eq!(s.conversation_named("Gamma").unwrap(), None);
+    assert_eq!(s.conversation_named("#").unwrap(), None);
+    // Two of the same name: the old engine resolves it.
+    let other = ConversationKey::topic(100, 9);
+    s.register_conversation(&other, "beta", 3).unwrap();
+    s.assign(&other, Engine::New, 4).unwrap();
+    assert_eq!(s.conversation_named("Beta").unwrap(), None);
+    // A rename at the next start replaces the name.
+    s.register_conversation(&other, "Gamma", 5).unwrap();
+    assert_eq!(
+        s.conversation_named("beta").unwrap().map(|(k, _)| k),
+        Some(beta)
+    );
+}
+
+/// #1778: a direct request is never pending for the old engine; it is
+/// taken by its obligation with its content bound, once; another request
+/// under its key is left alone; a Stop first leaves its obligation
+/// withdrawn.
+#[test]
+fn a_direct_request_is_taken_by_its_obligation_at_once() {
+    let mut s = FlagStore::memory().unwrap();
+    let asked = |c: &str| Request {
+        requester: alpha(),
+        consultation: c.into(),
+        body: json!({"selector": "Beta", "text": "?", "parent": null, "private": true}),
+        reason: None,
+    };
+    let direct = |c: &str| Obligation {
+        id: format!("direct:{c}"),
+        instruction: format!("direct-{c}"),
+        author: json!({"kind": "session_request", "consultation": c, "direct": true}),
+        epoch: String::new(),
+        ..obligation()
+    };
+    let content = json!({"text": "?", "parent": null, "report_to_topic": false});
+    let held = s
+        .request_direct(&asked("c1"), &direct("c1"), &content, 1)
+        .unwrap();
+    assert_eq!(held[0].body, asked("c1").body);
+    assert!(
+        s.requests(Some("pending"), None).unwrap().is_empty(),
+        "never pending"
+    );
+    assert_eq!(s.requests(Some("taken"), None).unwrap().len(), 1);
+    assert_eq!(s.obligation("direct:c1").unwrap().unwrap().state, "open");
+    assert_eq!(s.bound_request("direct:c1").unwrap(), Some(content.clone()));
+    // Again: the same records.
+    s.request_direct(&asked("c1"), &direct("c1"), &content, 2)
+        .unwrap();
+    assert_eq!(s.obligations_in("open").unwrap().len(), 1);
+    // Another request under the key: nothing written for it.
+    let mut other = asked("c1");
+    other.body["text"] = json!("!");
+    let held = s
+        .request_direct(&other, &direct("c1-other"), &content, 3)
+        .unwrap();
+    assert_ne!(held[0].body, other.body);
+    assert!(s.obligation("direct:c1-other").unwrap().is_none());
+    // A Stop withdraws it; one asked after a withdrawn request is withdrawn.
+    s.withdraw(&alpha(), None, 4).unwrap();
+    assert_eq!(
+        s.obligation("direct:c1").unwrap().unwrap().state,
+        "withdrawn"
+    );
+    s.request(&asked("c2"), 5).unwrap();
+    s.withdraw(&alpha(), None, 6).unwrap();
+    s.request_direct(&asked("c2"), &direct("c2"), &content, 7)
+        .unwrap();
+    assert!(
+        s.obligation("direct:c2").unwrap().is_none(),
+        "its key holds the withdrawn request"
+    );
+}

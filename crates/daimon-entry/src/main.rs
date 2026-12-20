@@ -165,9 +165,9 @@ pub(crate) struct AdapterFile {
 pub(crate) struct Home {
     /// `CHAT:THREAD`, the key the flag and the old engine use.
     pub id: String,
-    /// Its title, for the conversations it will ask (#1728). Not read yet.
-    #[expect(dead_code)]
-    name: String,
+    /// Its title: how the other conversations of this engine ask it by
+    /// name (#1778).
+    pub name: String,
     /// The harness name the adapter serves.
     pub harness: String,
     /// The continuity seed of its first native session (read once, when the
@@ -525,6 +525,10 @@ fn run(config: Config) -> Result<(), String> {
     // conversation's admissions belong to its own entry.
     store
         .release_conversation_admissions(Engine::New, &key)
+        .map_err(|e| e.to_string())?;
+    // The other entries of this engine find it by its name (#1778).
+    store
+        .register_conversation(&key, &config.conversation.name, now())
         .map_err(|e| e.to_string())?;
     let flag = Arc::new(Flag(Mutex::new(store)));
     ledger::install(flag.clone());
