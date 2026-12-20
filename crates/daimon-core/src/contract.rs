@@ -228,6 +228,13 @@ pub enum ControllerOp {
         /// Agreed visibility.
         visibility: Visibility,
     },
+    /// Create a topic on this conversation's surface, owned by this core from
+    /// its first moment (#1778). No human original is needed; the result
+    /// comes back to the conversation as an input.
+    CreateTopic {
+        /// The topic's name.
+        name: String,
+    },
 }
 
 /// Reply to a controller call.
@@ -240,6 +247,9 @@ pub enum ControllerReply {
         goal: Option<GoalView>,
         /// A consultation opened by the call.
         consultation: Option<crate::ids::ConsultationId>,
+        /// A topic creation the call requested (#1778).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        topic: Option<crate::ids::TopicCreationId>,
     },
     /// Refused, with a typed reason.
     Refused {
@@ -275,6 +285,9 @@ pub enum ControllerRefusal {
     /// consultations as are allowed, each opened to serve the one before:
     /// answer it without forwarding it (1.7, #1679).
     ConsultationChainTooLong,
+    /// The call's arguments are not acceptable (for example a topic name
+    /// that is empty, too long or has control characters).
+    InvalidArguments,
 }
 
 /// How the harness answered a steer.

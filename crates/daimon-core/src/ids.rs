@@ -69,6 +69,10 @@ ident!(
     HoldId
 );
 ident!(
+    /// A topic a conversation asked the core to create on its surface (#1778).
+    TopicCreationId
+);
+ident!(
     /// A human participant as known to the transport that admitted them.
     HumanId
 );

@@ -937,6 +937,24 @@
             "visibility"
           ],
           "type": "object"
+        },
+        {
+          "description": "Create a topic on this conversation's surface, owned by this core from\nits first moment (#1778). No human original is needed; the result\ncomes back to the conversation as an input.",
+          "properties": {
+            "name": {
+              "description": "The topic's name.",
+              "type": "string"
+            },
+            "op": {
+              "const": "create_topic",
+              "type": "string"
+            }
+          },
+          "required": [
+            "op",
+            "name"
+          ],
+          "type": "object"
         }
       ]
     },
@@ -982,6 +1000,11 @@
           "const": "consultation_chain_too_long",
           "description": "The question this turn serves already comes from a chain of as many\nconsultations as are allowed, each opened to serve the one before:\nanswer it without forwarding it (1.7, #1679).",
           "type": "string"
+        },
+        {
+          "const": "invalid_arguments",
+          "description": "The call's arguments are not acceptable (for example a topic name\nthat is empty, too long or has control characters).",
+          "type": "string"
         }
       ]
     },
@@ -1016,6 +1039,17 @@
             "reply": {
               "const": "ok",
               "type": "string"
+            },
+            "topic": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/TopicCreationId"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "A topic creation the call requested (#1778)."
             }
           },
           "required": [
@@ -1878,6 +1912,10 @@
       "format": "uint64",
       "minimum": 0,
       "type": "integer"
+    },
+    "TopicCreationId": {
+      "description": "A topic a conversation asked the core to create on its surface (#1778).",
+      "type": "string"
     },
     "TurnFile": {
       "description": "A file a turn made (contract 1.9, #1555). The digest binds the content:\nthe core sends exactly these bytes or none.",

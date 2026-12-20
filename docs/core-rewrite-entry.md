@@ -20,6 +20,7 @@ core (`crates/daimon-core`) for the conversations the engine flag names
 | Telegram and DaimonApp reach the same owner | The old engine stays the only Telegram poller and DaimonApp backend; every one of its entry points already resolves the owner from the flag (M4) and journals the conversation's items for `new` |
 | Ingress held while the entry is down, recovered there | The flag's ingress journal: claim, apply once under the transport's key, ack; reserved-and-unapplied items are applied again on start. A pass whose reserved items cannot be read is aborted before any fresh claim (and no ledger work runs), so a reserved Stop is never overtaken; an item the host did not answer stays pending (review r4) |
 | Reply to the surface it came from | The core's return address; Telegram replies go through the M5 loopback relay (`scripts/m5/telegram_relay.py`, token in a file, only this chat and thread). A long answer is written by the core as ordered, Unicode-safe parts within Telegram's 4,096 UTF-16-unit limit (`daimon_core::segment`), each a delivery with the answer's destination and coverage and its own receipt, before anything is posted; the covered original settles only once every part is published, and a part is never reposted after a restart or an ambiguous answer (review r4) |
+| Topics a conversation creates (#1778) | The controller's `create_topic {name}` (an MCP tool), from any turn of the conversation, with no human original: the core records the creation at once (`requested`); the entry, after every reply owed and within the same pace and 429 hold, marks it `creating`, posts `createForumTopic` in its own chat through the relay, records the new topic's owner as the new engine in the flag store (`assign CHAT:THREAD new`) before the conversation hears of it, and reports `created {thread}`; a refusal is `failed`, a lost answer (or a restart while posting) is `uncertain`, never posted again. A Stop withdraws a creation not posted yet; one being posted keeps its answer, except that an answer proving it was never posted (a 429, no connection) withdraws it then, a Resume in between included. On a start the writer waits until the ingress has drained the journal and applied every Stop in it, so it never posts ahead of a Stop admitted while the entry was down. However it ends, the conversation is told once with a message of the core. The relay lets `createForumTopic` only in its chat, with a name and an optional icon. Provisioning the new topic's entry is a host step (a state directory with `entry.json`, `mcp-servers.json` and `relay.env`, its two units and its door, and the door in the Gateway's `[engine_flag] doors` while the old engine runs). Journey `tests/core_journeys/j_topics.py` |
 | Files a turn made (#1555) | Deliveries of the core after the text (A.3, *Files*): a PNG or JPEG up to 10 MB as `sendPhoto`, anything else, or a picture Telegram refuses with a 400, as `sendDocument`, through the same relay, which lets an upload only into its own chat and thread. A lost answer leaves the file `uncertain`: told, never sent again by itself. Journey `tests/core_journeys/j_files.py` |
 | Requests across engines | The obligation ledger (ADR 0008, r8-r12) in both directions (below) |
 | The harness | The Claude contract adapter (`adapters/claude-contract`, `sdk` profile), now also taking `--option effort=...` |
@@ -35,12 +36,13 @@ are neither a picture nor sound.
 Telegram's photos, picture documents, voice and audio are read before their
 message is received; the conversation's later messages wait, in order, and a Stop
 does not: it ends the commands at work, and a download that comes later is let go
-and not kept (the file is then told as not read), and what is sent before Resume is read after it. Only what the
-paired human sends is fetched; from anybody else the caption arrives. The members
+and not kept (the file is then told as not read), and what is sent before Resume is read after it. What anyone
+sends in this conversation's own chat and thread is fetched (Nicolás, 2026-12-19;
+the old engine fetched only its human's). The members
 of an album arrive as one message each, with its picture and caption (the old
 engine journals them as controls). The relay's `downloadFile` takes a file id
 and gives the bytes back, so neither the token nor Telegram's path leaves it, and
-only for the file of a message of the paired human (`--human`) that waits in this
+only for the file of a message (of anyone) that waits in this
 conversation's journal (`--journal`, the flag store), and only to who brings the
 secret both read from one file of mode 0600 (`relay_secret` in the entry's
 configuration, `--secret-file` of the relay): another program of the host gets
@@ -173,15 +175,16 @@ network.
 
 What the entry checks before it takes a request: the caller is this user
 (the peer's uid; the socket is 0600 in a directory 0700); there is no author
-field; the human is the paired one; the old engine owns the sender; and the
+field; the old engine owns the sender; and the
 ledger has that same request for this conversation, with that same content,
 not withdrawn and with no Stop of the sender settling. It takes the
 conversation's direct admission first, as a returned result does: while an
 earlier journal item (a Stop) or a handover is pending, the request is refused
 and comes again. The
-verification of the human original is the old engine's. The entry never takes
-a request as the human's: it gives #Rewrite's turn no human authority, so a
-`consult` from it is refused.
+human original a request names, if any, is the old engine's record; none is
+needed (Nicolás, 2026-12-19). The entry never takes a request as the human's:
+it gives #Rewrite's turn no human authority, and its turn consults all the
+same.
 
 It waits as any other input: for a Stop, for the loop brake (it does not lift
 a pause, and counts as one step of a consultation chain), and behind the
@@ -660,11 +663,13 @@ items wait (order kept).
   <key>`.
 - **New asks another** (#1728; `ask_outside` in the configuration; off
   without it). The core opens a consultation of a conversation it does not
-  serve as any other (`outside_consult`) and queues nothing for it. Only a
-  turn with its own human original asks (a goal's continuation or a turn
-  serving another session's request is refused `NoOriginal`, so a chain
-  across engines ends at the first request); that original is the request's
-  parent, fixed when it opens. Once the core committed it, the entry
+  serve as any other (`outside_consult`) and queues nothing for it. Any turn
+  asks, with or without a human original behind it (the gate was removed on
+  2026-12-19); the chain-length limit and the loop brake bound a chain across
+  engines, and a human Stop still revokes it. The turn's human original, when
+  it has one, is the request's parent, fixed when it opens; without one the
+  request has no parent (the old Gateway, which is to be switched off, still
+  refuses a request with no human message behind it). Once the core committed it, the entry
   publishes it on the core's thread, when the outbox moved, as a pending
   request in the ledger keyed by the requester and the consultation id:
   only a committed consultation is published, and one a Stop revoked never

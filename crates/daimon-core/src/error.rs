@@ -45,6 +45,9 @@ pub enum CoreError {
     /// refuses (an unknown control).
     #[error("refused: {0}")]
     Rejected(String),
+    /// A topic creation that cannot take that step (#1778).
+    #[error("topic creation {0} cannot take that step")]
+    TopicTransition(crate::ids::TopicCreationId),
     /// The external writer gave no evidence that it yielded (M4 handover):
     /// the conversation stays on its engine.
     #[error("conversation {0}: no evidence that the external writer yielded")]
@@ -59,4 +62,15 @@ pub enum CoreError {
     /// A delivery receipt arrived in a state that cannot take it.
     #[error("delivery {0} cannot take this receipt in its current state")]
     DeliveryTransition(DeliveryId),
+}
+
+impl CoreError {
+    /// The core could not write the record (the store, an encoding, a file):
+    /// nothing of the operation was kept, and the same record may land on a
+    /// later try. Every other error is the core's answer to the operation
+    /// itself (unknown, or not in a state that takes it), which a retry
+    /// cannot change (see [`crate::report`]).
+    pub fn unrecorded(&self) -> bool {
+        matches!(self, Self::Store(_) | Self::Encoding(_) | Self::Io(_))
+    }
 }

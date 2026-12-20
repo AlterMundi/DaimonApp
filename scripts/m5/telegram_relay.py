@@ -5,11 +5,11 @@ The test entry (the new core's host) speaks plain HTTP only. This relay listens
 on loopback, adds the bot token read from a file (it never appears in a
 command line or in the core's configuration) and forwards only the writes the
 entry makes (messages and drafts, never reactions), only to the one test
-conversation. A file goes as multipart/form-data, with the same filter.
+conversation, and the creation of a topic in its chat (#1778). A file goes as multipart/form-data, with the same filter.
 `downloadFile` gives the bytes of a file, by its file id (getFile and the
 download in one; only the bytes come back), only to who sends the secret of
 --secret-file (a file of 0600 that the entry reads too), and only of one that a
-message of --human in this conversation brings while it waits in the engine
+message in this conversation (of anyone) brings while it waits in the engine
 flag's journal for the new engine. Without these three no file is given, and what
 is refused is not looked up:
 
@@ -39,6 +39,10 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 # No reactions (M5 review r1): a reaction carries no topic, so the per-topic
 # filter below could not keep it inside the test topic.
 ALLOWED = {'sendMessage', 'sendMessageDraft'}
+# A new topic in this chat (#1778): a topic has no thread yet, so it is let
+# through on the chat alone, with only these fields.
+CREATE_TOPIC = 'createForumTopic'
+CREATE_TOPIC_FIELDS = {'chat_id', 'name', 'icon_color', 'icon_custom_emoji_id'}
 # The methods that upload a file, and the field that carries it.
 UPLOADS = {'sendPhoto': 'photo', 'sendDocument': 'document'}
 # The largest file a bot may download.
@@ -65,25 +69,25 @@ def form(content_type, body):
     return fields
 
 
-def brings(update, human, file_id):
-    """Whether the message of an update is this person's and brings this file,
-    itself: what it quotes or answers does not count."""
+def brings(update, file_id):
+    """Whether the message of an update brings this file, itself: what it
+    quotes or answers does not count. Anyone's message in this conversation
+    counts (2026-12-19); the journal holds only this conversation's."""
     message = update.get('message') or update.get('edited_message') or {}
-    if (message.get('from') or {}).get('id') != human:
-        return False
     files = [f for v in message.values() for f in (v if isinstance(v, list) else [v]) if isinstance(f, dict)]
     return any(f.get('file_id') == file_id for f in files)
 
 
 def waits(journal, conversation, human, file_id):
-    """Whether a message of this person that this conversation's entry has not
-    settled yet brings this file."""
-    if not journal or human is None or not isinstance(file_id, str):
+    """Whether a message in this conversation, of anyone, that its entry has
+    not settled yet brings this file. `human` is kept for the reactions'
+    check and the command line; it no longer limits downloads."""
+    if not journal or not isinstance(file_id, str):
         return False
     with contextlib.closing(sqlite3.connect(pathlib.Path(journal).resolve().as_uri() + '?mode=ro', uri=True, timeout=10)) as db:
         found = db.execute("SELECT payload FROM journal WHERE conversation = ? AND entry = 'telegram'"
                            " AND taken_by = 'new' AND applied = 0", (conversation,))
-        return any(brings(json.loads(payload), human, file_id) for payload, in found)
+        return any(brings(json.loads(payload), file_id) for payload, in found)
 
 
 def shared(path):
@@ -191,10 +195,17 @@ def main():
                     payload = json.loads(body or b'{}')
             except (TypeError, ValueError):
                 return self.reply(400, {'ok': False, 'description': 'relay: bad request'})
-            if method not in ALLOWED | set(UPLOADS) or not self.path.startswith('/bot/'):
+            if method == CREATE_TOPIC and self.path == '/bot/' + CREATE_TOPIC:
+                name = payload.get('name') if isinstance(payload, dict) else None
+                if (not isinstance(payload, dict) or payload.get('chat_id') != a.chat
+                        or set(payload) - CREATE_TOPIC_FIELDS
+                        or not isinstance(name, str) or not name.strip() or len(name) > 128):
+                    note({'refused': method, 'reason': 'not a topic of this chat'})
+                    return self.reply(403, {'ok': False, 'description': 'relay: not a topic of this chat'})
+            elif method not in ALLOWED | set(UPLOADS) or not self.path.startswith('/bot/'):
                 note({'refused': method})
                 return self.reply(403, {'ok': False, 'description': f'relay: {method} not allowed'})
-            if payload.get('chat_id') != a.chat or payload.get('message_thread_id') != a.thread:
+            elif payload.get('chat_id') != a.chat or payload.get('message_thread_id') != a.thread:
                 note({'refused': method, 'reason': 'not the test conversation'})
                 return self.reply(403, {'ok': False, 'description': 'relay: not the test conversation'})
             req = urllib.request.Request(f'{a.api}/bot{token}/{method}', data=body,
