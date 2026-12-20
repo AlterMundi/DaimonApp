@@ -166,7 +166,7 @@ pub(crate) fn take(
 ) -> Result<String, String> {
     check(config, request)?;
     let _admission = admission(config, flag)?;
-    let (owner, recorded, bound, settling) = flag
+    let (owner, recorded, bound, settling, behalf) = flag
         .with(|s| {
             let from = ConversationKey::new(&request.from);
             Ok::<_, daimon_engine_flag::FlagError>((
@@ -174,6 +174,7 @@ pub(crate) fn take(
                 s.obligation(&request.obligation)?,
                 s.bound_request(&request.obligation)?,
                 s.settling(&request.obligation)?,
+                s.on_behalf(&from, &request.obligation)?,
             ))
         })
         .and_then(Result::ok)
@@ -201,6 +202,13 @@ pub(crate) fn take(
     match o.state.as_str() {
         "withdrawn" => Err("the sender withdrew this request".into()),
         _ if settling => Err("a stop of the sender is settling".into()),
+        // Asked directly by a conversation of this engine (#1783 review):
+        // no old engine applied `on_behalf` to the requester, so it is
+        // applied here, before the target executes: an earlier item of the
+        // requester's journal (its Stop) goes first.
+        _ if o.author["direct"] == true && !behalf => {
+            Err("earlier items of the sender come first".into())
+        }
         _ => match ingress::receive_request(handle, config, request) {
             Some(Ok(original)) => Ok(original),
             Some(Err(e)) => Err(format!("not accepted: {e}")),
@@ -566,6 +574,53 @@ mod tests {
         assert!(entry.ask(&request("r1"))["refused"].is_string());
         dir.ledger(|s| s.resolve_withdrawal("stop-1", 3));
         assert!(entry.ask(&request("r1"))["accepted"].is_string());
+        entry.end();
+    }
+
+    /// #1783 review: a request one conversation of this engine asked
+    /// directly waits while a Stop of its requester waits in the
+    /// requester's journal, as the old engine's `on_behalf` makes it wait:
+    /// the target never executes ahead of the requester's Stop.
+    #[test]
+    fn a_direct_request_waits_behind_a_stop_in_its_requesters_journal() {
+        use daimon_engine_flag::{EntryPoint, IngressKind};
+        let dir = Dir::new("on-behalf");
+        let from = ConversationKey::new("100:7");
+        let r = request("r1");
+        dir.ledger(|s| {
+            s.assign(&from, Engine::New, 1)?;
+            s.register_obligation(
+                &Obligation {
+                    id: "r1".into(),
+                    requester: from.clone(),
+                    executor: ConversationKey::new("100:8"),
+                    instruction: "i-r1".into(),
+                    author: json!({"kind": "session_request", "consultation": "c1", "direct": true}),
+                    state: "open".into(),
+                    epoch: String::new(),
+                },
+                1,
+            )?;
+            s.bind_request("r1", &request_content("Check the pull request.", &r["parent"], true))
+        });
+        let entry = Entry::start(&dir);
+        dir.ledger(|s| {
+            s.admit(
+                &from,
+                Engine::Old,
+                EntryPoint::Web,
+                IngressKind::Control,
+                "stop",
+                &json!({"op": "stop"}),
+                2,
+            )
+        });
+        let answer = entry.ask(&r);
+        assert!(answer["refused"].is_string(), "{answer}");
+        assert!(entry.observe().originals.is_empty());
+        let taken = dir.ledger(|s| s.claim_conversation(Engine::New, &from, 3, 50));
+        dir.ledger(|s| s.ack(Engine::New, taken[0].seq));
+        assert!(entry.ask(&r)["accepted"].is_string());
         entry.end();
     }
 
