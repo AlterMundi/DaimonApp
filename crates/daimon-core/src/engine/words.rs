@@ -71,7 +71,7 @@ impl Core {
 
     /// What this turn already told these originals, in words or by a notice
     /// (`words`: in words only).
-    pub(crate) fn told(&self, turn: &TurnId, original: &OriginalId, words: bool) -> bool {
+    fn told(&self, turn: &TurnId, original: &OriginalId, words: bool) -> bool {
         self.state.deliveries.values().any(|d| {
             d.turn.as_ref() == Some(turn)
                 && d.covers.contains(original)

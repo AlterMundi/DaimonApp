@@ -46,52 +46,79 @@ fn long_turns() -> Sim {
 
 const NOT_DONE: &str = "Not done.\n\n<daimon-result>{\"requests\":[\"r\"],\"covered\":[\"i\"],\"completed\":[],\"deferred\":[\"i\"]}</daimon-result>";
 
-/// Finding 2, with a person who writes while an internal instruction runs
-/// (a conversation at work must take a person's
-/// message): the message reaches the running turn, the words the turn says
-/// to the person answer it at once, and the instruction's answer and its
-/// `<daimon-result>` declaration never reach the person: the internal
-/// return keeps them.
-#[test]
-fn a_person_writes_into_an_internal_turn_and_is_answered_before_it_ends() {
-    let mut a = long_turns();
-    let sid = a.conversation("t", "alpha");
-    let instruction = a.module("t", "#t run the synthetic check");
-    let (turn, inputs) = a.start(&sid);
-    assert!(inputs.iter().any(|i| i.original == instruction));
-    // Hours of work; then a person writes.
-    a.advance(3 * 60 * 60 * 1000);
-    let person = a.say("t", "are you alive?");
-    steer_read(&mut a, &sid, &turn, &person);
-    // The turn answers the person while it goes on.
-    a.event(
-        &sid,
-        AdapterEvent::Message {
-            turn: turn.clone(),
-            number: 1,
-            text: "Yes, still on the check; nearly done.".into(),
-        },
+/// The kit's real order at the end of a turn: every completed part is said
+/// as a message while the turn runs (the last one too), then the outcome.
+fn say_then_complete(a: &mut Sim, sid: &SessionId, turn: &TurnId, parts: &[&str]) {
+    for (n, text) in (1u32..).zip(parts) {
+        a.event(
+            sid,
+            AdapterEvent::Message {
+                turn: turn.clone(),
+                number: n,
+                text: (*text).into(),
+            },
+        );
+    }
+    a.complete(sid, turn, parts.last().copied().unwrap_or_default());
+}
+
+/// No steer is offered to this session.
+fn no_steer(a: &mut Sim, sid: &SessionId) {
+    assert!(
+        a.take_request(sid, |r| matches!(r, Request::Steer { .. }))
+            .is_none(),
+        "a person's original was steered into a turn answered elsewhere"
     );
-    let early: Vec<_> = a
-        .obs()
-        .deliveries
-        .into_iter()
-        .filter(|d| d.covers.contains(&person))
-        .collect();
+}
+
+/// Finding 2: a person who writes while an internal item answered elsewhere
+/// runs is not steered into its turn, which says every part while it runs
+/// (the kit's order): nothing of that turn reaches the person, whose
+/// message waits for a turn of its own; the instruction's `<daimon-result>`
+/// declaration never reaches a person and the internal return keeps it.
+fn internal_lead_keeps_the_person_apart(a: &mut Sim, sid: &SessionId, internal: &OriginalId) {
+    let (turn, inputs) = a.start(sid);
+    assert!(inputs.iter().any(|i| &i.original == internal));
+    let person = a.say("t", "remember the word lapacho");
+    no_steer(a, sid);
+    say_then_complete(
+        a,
+        sid,
+        &turn,
+        &["Step 3 of the check passed, running step 4.", NOT_DONE],
+    );
+    assert!(
+        a.obs()
+            .deliveries
+            .iter()
+            .all(|d| !d.covers.contains(&person)),
+        "a word of the internal turn reached the person"
+    );
+    assert_ne!(
+        a.outcome_of(&person),
+        "settled",
+        "answered by a turn that was not its own"
+    );
+    let (turn2, inputs2) = a.start(sid);
     assert_eq!(
-        early.len(),
-        1,
-        "the person was answered before the turn ended"
+        inputs2.iter().map(|i| &i.original).collect::<Vec<_>>(),
+        vec![&person]
     );
-    assert_eq!(early[0].destination.surface, Surface::Telegram);
-    assert_eq!(early[0].text, "Yes, still on the check; nearly done.");
-    a.complete(&sid, &turn, NOT_DONE);
+    say_then_complete(
+        a,
+        sid,
+        &turn2,
+        &[
+            "Got it.\n<daimon-result>{\"requests\":[\"x\"],\"covered\":[],\"completed\":[],\"deferred\":[]}</daimon-result>",
+        ],
+    );
     let obs = a.obs();
     let to_person: Vec<_> = obs
         .deliveries
         .iter()
-        .filter(|d| d.covers.contains(&person))
+        .filter(|d| d.covers.contains(&person) || d.turn.as_ref() == Some(&turn2))
         .collect();
+    assert!(!to_person.is_empty());
     for d in &to_person {
         assert_ne!(d.destination.surface, Surface::Internal);
         assert!(!d.text.contains("daimon-result"), "{}", d.text);
@@ -99,13 +126,16 @@ fn a_person_writes_into_an_internal_turn_and_is_answered_before_it_ends() {
             !d.text.contains("Not done"),
             "the internal answer reached a person"
         );
+        assert!(
+            !d.text.contains("Step 3"),
+            "the internal work reached a person"
+        );
+        assert_eq!(d.text, "Got it.");
     }
-    assert_eq!(a.outcome_of(&person), "settled");
-    // The internal return keeps its declaration (evidence for the requester).
     let internal: Vec<_> = obs
         .deliveries
         .iter()
-        .filter(|d| d.covers.contains(&instruction))
+        .filter(|d| d.covers.contains(internal))
         .collect();
     assert!(
         internal
@@ -113,78 +143,22 @@ fn a_person_writes_into_an_internal_turn_and_is_answered_before_it_ends() {
             .all(|d| d.destination.surface == Surface::Internal)
     );
     assert!(internal.iter().any(|d| d.text.contains("<daimon-result>")));
-    // Nothing is left for another turn.
-    assert!(a.take_prepare(&sid).is_none());
 }
 
-/// The same, where the turn said nothing to the person: the person's
-/// message, read, runs next in a turn of its own, and still no internal
-/// answer reaches them.
 #[test]
-fn a_person_unanswered_in_an_internal_turn_gets_a_turn_of_their_own() {
-    let mut a = Sim::new();
+fn a_module_instruction_turn_takes_no_person_steer() {
+    let mut a = long_turns();
     let sid = a.conversation("t", "alpha");
     let instruction = a.module("t", "#t run the synthetic check");
-    let (turn, _) = a.start(&sid);
-    let person = a.say("t", "remember the word lapacho");
-    steer_read(&mut a, &sid, &turn, &person);
-    a.complete(&sid, &turn, NOT_DONE);
-    let (turn2, inputs2) = a.start(&sid);
-    assert_eq!(
-        inputs2.iter().map(|i| &i.original).collect::<Vec<_>>(),
-        vec![&person]
-    );
-    a.complete(
-        &sid,
-        &turn2,
-        "Got it.\n<daimon-result>{\"requests\":[\"x\"],\"covered\":[],\"completed\":[],\"deferred\":[]}</daimon-result>",
-    );
-    let obs = a.obs();
-    let to_person: Vec<_> = obs
-        .deliveries
-        .iter()
-        .filter(|d| d.covers.contains(&person))
-        .collect();
-    assert_eq!(to_person.len(), 1);
-    assert_eq!(to_person[0].text, "Got it.");
-    assert_ne!(to_person[0].destination.surface, Surface::Internal);
-    assert!(
-        obs.deliveries
-            .iter()
-            .filter(|d| d.covers.contains(&instruction))
-            .all(|d| d.destination.surface == Surface::Internal)
-    );
-    let _ = c("t");
+    internal_lead_keeps_the_person_apart(&mut a, &sid, &instruction);
 }
 
-/// A session request of another engine's conversation: the person's
-/// message reaches its turn too, and the request's answer stays its own.
 #[test]
-fn a_person_writes_into_a_session_request_turn() {
+fn a_session_request_turn_takes_no_person_steer() {
     let mut a = long_turns();
     let sid = a.conversation("t", "alpha");
     let request = a.session_request("t", "do the thing");
-    let (turn, inputs) = a.start(&sid);
-    assert_eq!(inputs[0].original, request);
-    let person = a.say("t", "what are you doing?");
-    steer_read(&mut a, &sid, &turn, &person);
-    a.event(
-        &sid,
-        AdapterEvent::Message {
-            turn: turn.clone(),
-            number: 1,
-            text: "A request of another conversation; back to you soon.".into(),
-        },
-    );
-    a.complete(&sid, &turn, NOT_DONE);
-    let obs = a.obs();
-    assert!(
-        obs.deliveries
-            .iter()
-            .filter(|d| d.covers.contains(&person))
-            .all(|d| !d.text.contains("Not done") && d.destination.surface == Surface::Telegram)
-    );
-    assert_eq!(a.outcome_of(&person), "settled");
+    internal_lead_keeps_the_person_apart(&mut a, &sid, &request);
 }
 
 /// A report of another conversation's work, told at this conversation's
@@ -222,31 +196,20 @@ fn report(a: &mut Sim, conv: &str, home: &str, text: &str) -> OriginalId {
 
 #[test]
 fn a_report_told_at_home_takes_a_person_steer() {
-    let mut a = Sim::new();
+    let mut a = long_turns();
     let sid = a.conversation("t", "alpha");
     let fyi = report(&mut a, "t", "t@Telegram", "other finished its audit");
     let (turn, inputs) = a.start(&sid);
     assert_eq!(inputs.len(), 1);
     assert_eq!(inputs[0].original, fyi);
     let person = a.say("t", "are you there?");
-    let Some(Request::Steer {
-        turn: steered,
-        input,
-    }) = a.take_request(&sid, |r| matches!(r, Request::Steer { .. }))
-    else {
-        panic!("the person's original was not steered into the report's turn");
-    };
-    assert_eq!(steered, turn);
-    assert_eq!(input.original, person);
-    a.event(
+    steer_read(&mut a, &sid, &turn, &person);
+    say_then_complete(
+        &mut a,
         &sid,
-        AdapterEvent::Steered {
-            attempt: input.attempt,
-            ack: SteerAck::Incorporated,
-            unread: false,
-        },
+        &turn,
+        &["Yes: the audit is in, and I am on it."],
     );
-    a.complete(&sid, &turn, "Yes: the audit is in, and I am on it.");
     let obs = a.obs();
     let to_person: Vec<_> = obs
         .deliveries
@@ -256,15 +219,15 @@ fn a_report_told_at_home_takes_a_person_steer() {
     assert!(!to_person.is_empty());
     for d in &to_person {
         assert_eq!(d.destination.surface, Surface::Telegram);
-        assert!(d.covers.contains(&fyi), "one answer at one place");
     }
+    assert_eq!(a.outcome_of(&person), "settled");
 }
 
-/// The same report told at another place than the person's: the person
-/// is steered in too, and answered apart from the report's answer.
+/// The same report told at another place than the person's: its words
+/// would go there, so the person waits for a turn of their own.
 #[test]
-fn a_report_told_elsewhere_answers_the_person_apart() {
-    let mut a = Sim::new();
+fn a_report_told_elsewhere_takes_no_person_steer() {
+    let mut a = long_turns();
     let sid = a.conversation("t", "alpha");
     report(
         &mut a,
@@ -274,15 +237,13 @@ fn a_report_told_elsewhere_answers_the_person_apart() {
     );
     let (turn, _) = a.start(&sid);
     let person = a.say("t", "are you there?");
-    steer_read(&mut a, &sid, &turn, &person);
-    a.complete(&sid, &turn, "Noted.");
+    no_steer(&mut a, &sid);
+    say_then_complete(&mut a, &sid, &turn, &["Noted."]);
     assert!(
         a.obs()
             .deliveries
             .iter()
-            .filter(|d| d.covers.contains(&person))
-            .all(|d| d.text != "Noted."),
-        "the report's answer reached a person elsewhere"
+            .all(|d| !d.covers.contains(&person))
     );
     let (_, inputs) = a.start(&sid);
     assert_eq!(
@@ -328,7 +289,7 @@ fn a_return_of_an_own_consultation_takes_a_person_steer() {
     use daimon_core::contract::{ControllerOp, ControllerReply};
     use daimon_core::ids::RequestId;
     use daimon_core::model::{ConsultScope, Visibility};
-    let mut a = Sim::new();
+    let mut a = long_turns();
     let alpha = a.conversation("c1", "alpha");
     let _beta = a.conversation("c2", "alpha");
     let t = a.t();
@@ -373,9 +334,24 @@ fn a_return_of_an_own_consultation_takes_a_person_steer() {
         vec![&ret]
     );
     let person = a.say("c1", "are you there?");
-    let steer = a.take_request(&alpha, |r| matches!(r, Request::Steer { .. }));
-    assert!(
-        matches!(steer, Some(Request::Steer { turn: ref t, ref input }) if *t == turn && input.original == person),
-        "the person's original was not steered into the return's turn"
+    steer_read(&mut a, &alpha, &turn, &person);
+    say_then_complete(
+        &mut a,
+        &alpha,
+        &turn,
+        &["The audit is in; and yes, I am here."],
     );
+    let obs = a.obs();
+    let to_person: Vec<_> = obs
+        .deliveries
+        .iter()
+        .filter(|d| d.covers.contains(&person))
+        .collect();
+    assert!(!to_person.is_empty(), "the person was not answered");
+    assert!(
+        to_person
+            .iter()
+            .all(|d| d.destination.surface == Surface::Telegram)
+    );
+    assert_eq!(a.outcome_of(&person), "settled");
 }

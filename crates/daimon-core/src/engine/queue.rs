@@ -618,13 +618,16 @@ impl Core {
             .originals
             .first()
             .and_then(|o| self.state.originals.get(o));
-        // A person's message reaches the running turn whatever leads it: a
-        // person can always write to a conversation at work. Where the turn
-        // owes an internal item its answer elsewhere (a module's or another
-        // conversation's instruction, a session request), the person is
-        // answered only by the words the turn says to them while it runs;
-        // its final answer stays the internal item's and never becomes the
-        // reply to a person (M5 finding 2, see `answered_apart`).
+        // A person's original is steered only into a turn whose words are
+        // already said at the person's place: every internal item of it (not
+        // only the lead) is answered there, none at an internal address and
+        // none a request that never shares a turn. The harness says every
+        // completed part while the turn runs, the last one too, and each goes
+        // to every person of the turn, so an internal answer otherwise
+        // becomes the reply to a person (M5 finding 2): such a person waits
+        // for a turn of their own. A return of the conversation's own
+        // consultation, told at its home, is one such item: a person writing
+        // there is not left queued behind its run.
         let turn_audience = lead.map_or(Audience::Everyone, |o| o.audience.clone());
         let mut candidates: Vec<Original> = self
             .queued_of(conv)
@@ -634,6 +637,7 @@ impl Core {
                     && first_class(o)
                     && !self.waits_for_input(o)
                     && o.audience == turn_audience
+                    && !self.answered_elsewhere(turn, o)
                     && !self.declined(o, &turn.id)
             })
             .cloned()
@@ -667,23 +671,17 @@ impl Core {
         }
     }
 
-    /// Whether this first-class original, steered into a turn, is answered
-    /// apart from the turn's final answer: the turn also serves an internal
-    /// item whose answer goes elsewhere than this original's place (an
-    /// internal address, a request that never shares a turn, or another
-    /// place). Its final answer is then that item's alone (M5 finding 2).
-    pub(crate) fn answered_apart(&self, turn: &Turn, o: &Original) -> bool {
-        first_class(o)
-            && turn
-                .originals
-                .iter()
-                .filter_map(|id| self.state.originals.get(id))
-                .filter(|i| !first_class(i))
-                .any(|i| {
-                    alone(i)
-                        || i.return_address.surface == Surface::Internal
-                        || place(i) != place(o)
-                })
+    /// Whether a running turn serves an internal item answered elsewhere
+    /// than this original's place: at an internal address, as a request
+    /// that never shares a turn, or at another place.
+    fn answered_elsewhere(&self, turn: &Turn, o: &Original) -> bool {
+        turn.originals
+            .iter()
+            .filter_map(|id| self.state.originals.get(id))
+            .filter(|i| !first_class(i))
+            .any(|i| {
+                alone(i) || i.return_address.surface == Surface::Internal || place(i) != place(o)
+            })
     }
 
     /// The emulated steer (contract 1.11): where the harness cannot take a
