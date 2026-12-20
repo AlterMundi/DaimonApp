@@ -18,12 +18,38 @@ W. DaimonApp submission -> answer delivered back: a web submission to the
    answer is handed back through the flag store and shown once in the app
    conversation (an `integrator_answer`, which the audio client speaks), with
    the Gateway's receipt; it is not posted on Telegram.
+G. the general's Gateway duties: the Gateway's `--new-core-mcp` server (what
+   the kit's `gateway_controller` custody starts for the conversation) serves
+   the catalog and the heartbeat's control to the new-core general through the
+   owner socket, and refuses any other conversation.
+S. a Stop drops a held batch: a slow heartbeat batch is running in the new
+   core when the human stops the conversation; the batch is not reviewed and
+   its source is not fenced (`attention_interrupted`); after the resume the
+   next check offers it again, it is answered and then reviewed.
+T. Tribu: the paired human's @ request admitted by the Tribu listener is
+   journaled once (`tribu:SOURCE`), answered by the new conversation in its
+   topic, with no old-engine turn.
+V. voice: a DaimonApp voice capture, transcribed by the Gateway, is journaled
+   once (`web:ID`, voice), answered in the app through the Gateway, and not
+   posted on Telegram.
 
 usage: j_integradora_bridge.py <daimon-test-entry> <daimon-reference-adapter>
 (daimon-entry, daimon-engine-flag and telecodex are taken from beside them)
 """
 import datetime
+import copy
+import hashlib
+import http.server
+import io
 import json
+import math
+import os
+import re
+import socket
+import ssl
+import struct
+import threading
+import wave
 import pathlib
 import sqlite3
 import subprocess
@@ -74,6 +100,13 @@ class Rig:
         self.proc = None
         j = self.j
         j.prepare(seed_entry=True)
+        # Tribu and voice need the interaction profile prepare() wrote.
+        j.stop()
+        self.tribu_setup()
+        self.voice_setup()
+        j.start()
+        j.wait_control_socket(j.socket)
+        j.wait_control_socket(self.tribu_socket)
         self.chat = j.row('SELECT chat_id FROM sessions WHERE thread_id=1')[0][0]
         self.general = f'{self.chat}:1'
         assert j.row('SELECT codex_thread_id FROM sessions WHERE thread_id=1')[0][0], 'the general has a native session'
@@ -102,6 +135,85 @@ class Rig:
         wait('the entry is ready', lambda: ready.exists() and ready.read_text().strip() or self.proc.poll() is not None, 20)
         assert self.proc.poll() is None, self.tail()
         self.status = 'http://' + json.loads(ready.read_text())['status']
+
+    def tribu_setup(self):
+        """A synthetic Tribu authority (TLS) and the listener's configuration
+        (tests/tribu_interaction_io.py)."""
+        private = self.root / 'tribu'
+        private.mkdir(mode=0o700)
+        cert, key = private / 'ca.pem', private / 'key.pem'
+        subprocess.run(['openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-keyout', str(key),
+                        '-out', str(cert), '-days', '1', '-subj', '/CN=127.0.0.1',
+                        '-addext', 'subjectAltName=IP:127.0.0.1', '-addext', 'basicConstraints=critical,CA:FALSE'],
+                       check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.records = {}
+        records = self.records
+
+        class Source(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *_args):
+                pass
+
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+                assert self.headers.get('Authorization') == 'Bearer synthetic-tribu-token'
+                record = copy.deepcopy(records.get(body['id']))
+                raw = json.dumps({'ok': True, 'being_ref': 'fixture-being',
+                                  'result': {'actionable': record is not None, 'request': record}}).encode()
+                self.send_response(200)
+                self.send_header('content-type', 'application/json')
+                self.send_header('content-length', str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+        self.authority = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Source)
+        tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        tls.load_cert_chain(cert, key)
+        self.authority.socket = tls.wrap_socket(self.authority.socket, server_side=True)
+        threading.Thread(target=self.authority.serve_forever, daemon=True).start()
+        token, owner = private / 'token', private / 'owner.json'
+        token.write_text('synthetic-tribu-token')
+        token.chmod(0o600)
+        cert.chmod(0o600)
+        owner.write_text(json.dumps({'schema': 'dm.tribu-human-client/v1', 'being_ref': 'fixture-being',
+                                     'token_file': str(token), 'service_ca': str(cert),
+                                     'service_url': f'https://127.0.0.1:{self.authority.server_port}'}))
+        owner.chmod(0o600)
+        self.tribu_socket = private / 'attention.sock'
+        with open(self.j.config, 'a') as fh:
+            fh.write(f'''\n[tribu]
+mode="interaction"
+socket_path="{self.tribu_socket}"
+owner_client_file="{owner}"
+being_ref="fixture-being"
+body_label="fixture.codex@fixture"
+embodiment_id="fixture-body"
+human_id=100
+chat_id=100
+topic_id=1
+activated_after=1
+max_pending=20
+''')
+
+    def voice_setup(self):
+        """A synthetic transcriber: the text registered for the audio's digest."""
+        script = self.root / 'asr.py'
+        script.write_text('''import hashlib,json,pathlib,sys
+root=pathlib.Path(sys.argv[1]);digest=hashlib.sha256(pathlib.Path(sys.argv[-1]).read_bytes()).hexdigest()
+print(json.dumps({'text':json.loads((root/'transcripts.json').read_text())[digest],'final':True}))
+''')
+        (self.root / 'transcripts.json').write_text('{}')
+        with open(self.j.config, 'a') as fh:
+            fh.write('\n[voice]\ntranscriber_label="synthetic/no-inference"\ntimeout_seconds=20\ntranscription_command='
+                     + json.dumps(['/usr/bin/python3', str(script), str(self.root)]) + '\n')
+
+    def tribu(self, op, ident=None):
+        request = {'op': op}
+        if ident is not None:
+            request['source_id'] = ident
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+            client.settimeout(20)
+            client.connect(str(self.tribu_socket))
+            client.sendall(json.dumps(request).encode() + b'\n')
+            return json.loads(client.makefile('rb').readline())
 
     def native_starts(self):
         """Native turns the old engine opened on the general's thread."""
@@ -141,6 +253,8 @@ class Rig:
             return db.execute(sql, args).fetchall()
 
     def close(self):
+        if getattr(self, 'authority', None):
+            self.authority.shutdown()
         if self.proc and self.proc.poll() is None:
             self.proc.kill()
             self.proc.wait(10)
@@ -210,7 +324,7 @@ def app_submission(x):
         return [i for i in page['items'] if i['kind'] == 'integrator_answer' and answer in i.get('preview', '')]
     wait('the answer is shown in the app', shown, 60)
     receipts = wait('the Gateway receipt', lambda: [r for r in x.flag_rows(
-        'SELECT id, destination, message, receipt FROM gateway_deliveries WHERE text LIKE ?', (f'%{answer}%',)) if r[3]])
+        'SELECT id, destination, message, receipt FROM gateway_answers WHERE text LIKE ?', (f'%{answer}%',)) if r[3]])
     time.sleep(2)
     web = x.originals(lambda o: (o.get('dedup') or '') == f'web:{body["id"]}')
     counts = {'journal_items': len([e for e in x.journal('web') if e['dedup'] == f'web:{body["id"]}']),
@@ -230,11 +344,174 @@ def app_submission(x):
     report('W DaimonApp submission answered in the app through the Gateway', counts)
 
 
+def mcp(x, conversation, calls):
+    """The Gateway's `--new-core-mcp` server for `conversation`: its answers to
+    initialize, tools/list and each tools/call of `calls`."""
+    p = subprocess.Popen([OLD, '--new-core-mcp', str(x.j.config), conversation], stdin=subprocess.PIPE,
+                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        def ask(n, method, params):
+            p.stdin.write(json.dumps({'jsonrpc': '2.0', 'id': n, 'method': method, 'params': params}) + '\n')
+            p.stdin.flush()
+            return json.loads(p.stdout.readline())
+        init = ask(1, 'initialize', {'protocolVersion': '2025-06-18', 'capabilities': {}, 'clientInfo': {'name': 'journey'}})
+        p.stdin.write(json.dumps({'jsonrpc': '2.0', 'method': 'notifications/initialized'}) + '\n')
+        tools = ask(2, 'tools/list', {})
+        results = [ask(3 + n, 'tools/call', {'name': 'interaction_controller', 'arguments': c})
+                   for n, c in enumerate(calls)]
+        return init, tools, results
+    finally:
+        p.stdin.close()
+        p.wait(10)
+
+
+def controller(x):
+    init, tools, (catalog, status, refused) = mcp(x, x.general, [
+        {'operation': 'capabilities'},
+        {'operation': 'heartbeat_control', 'arguments': {'action': 'status'}},
+        {'operation': 'dispatch', 'arguments': {}}])
+    catalog_body = json.loads(catalog['result']['content'][0]['text'])
+    status_body = json.loads(status['result']['content'][0]['text'])
+    _, _, (other,) = mcp(x, f'{x.chat}:7', [{'operation': 'capabilities'}])
+    counts = {'server': init['result']['serverInfo']['name'],
+              'tools': [t['name'] for t in tools['result']['tools']],
+              'catalog_error': catalog['result']['isError'],
+              'catalog_has': sorted(set(catalog_body['operations']) & {'heartbeat_control', 'matrix_response', 'workflow_advance', 'goal_inspect'}),
+              'status_error': status['result']['isError'],
+              'status_has_producer': 'producer' in status_body,
+              'dispatch_refused': refused['result']['isError'] and 'consult' in refused['result']['content'][0]['text'],
+              'other_refused': other['result']['isError'] and 'general' in other['result']['content'][0]['text'],
+              'old_native_turns': x.native_starts() - x.old_starts}
+    assert counts == {'server': 'gateway', 'tools': ['interaction_controller'], 'catalog_error': False,
+                      'catalog_has': ['goal_inspect', 'heartbeat_control', 'matrix_response', 'workflow_advance'],
+                      'status_error': False, 'status_has_producer': True, 'dispatch_refused': True,
+                      'other_refused': True, 'old_native_turns': 0}, counts
+    report('G the general reaches the Gateway duties through --new-core-mcp', counts)
+
+
+def return_phases(x):
+    return [p for (p,) in x.j.row("SELECT json_extract(r.value,'$.phase') FROM bot_state, json_each(bot_state.value,'$.native_returns') r "
+                                  "WHERE bot_state.key LIKE 'heartbeat_producer:%'")]
+
+
+def stopped_batch(x):
+    """Runs after H: the producer is configured over incidents.json."""
+    j = x.j
+    answer = f'HB-STOPPED-{time.time_ns()}'
+    path = x.root / 'incidents.json'
+    path.write_text(json.dumps({'clock': 2, 'offers': [
+        {'incident_id': 'i-2', 'producer_id': 'journey', 'processing_state': 'open', 'severity': 'high',
+         'note': f'memory pressure [fixture:slow=12000,reply={answer}]'}]}))
+    before = len(x.journal('heartbeat'))
+    wait('the slow batch is journaled', lambda: len(x.journal('heartbeat')) > before, 120)
+    wait('the slow batch runs in the new core', lambda: x.originals(
+        lambda o: o['author'].get('kind') == 'module' and 'memory pressure' in o.get('text', '') and o['phase'] != 'queued'), 60)
+    j.admit('/stop', topic=1)
+    wait('the dropped batch is settled unreviewed', lambda: 'attention_interrupted' in return_phases(x), 60)
+    # Not answered: nothing posted for the dropped batch. (Pending may already
+    # be true again: the next check can reserve the offered-again batch.)
+    dropped = {'posted': len(x.posts(answer))}
+    j.admit('/resume', topic=1)
+    wait('the source is offered again', lambda: len(x.journal('heartbeat')) > before + 1, 150)
+    wait('the offered-again batch is answered in the topic', lambda: x.posts(answer), 90)
+    wait('then reviewed', lambda: return_phases(x).count('accepted_terminal_reviewed') >= 2
+         and j.read('heartbeat', 'status')['result']['producer']['pending'] is False, 60)
+    items = x.journal('heartbeat')
+    counts = {**dropped, 'journal_items': len(items) - before,
+              'distinct_keys': len({e['dedup'] for e in items}) == len(items),
+              'interrupted': return_phases(x).count('attention_interrupted'),
+              'topic_echoes': len(x.posts(answer)),
+              'old_native_turns': x.native_starts() - x.old_starts}
+    assert counts == {'posted': 0, 'journal_items': 2, 'distinct_keys': True,
+                      'interrupted': 1, 'topic_echoes': 1, 'old_native_turns': 0}, counts
+    report('S a batch a Stop dropped is not reviewed, offered again and answered', counts)
+
+
+def tribe(x):
+    answer = f'TRIBU-ANSWER-{time.time_ns()}'
+    ident = 'a' * 64
+    x.records[ident] = {'schema': 'dm.tribu-human-request/v1', 'id': ident, 'revision': 'e' * 64,
+                        'being_ref': 'fixture-being', 'human': {'telegram_id': 100, 'name': 'Synthetic human'},
+                        'source': {'provider': 'telegram', 'chat_id': -5, 'message_id': 97, 'date': 2},
+                        'attestation': {'kind': 'authenticated-telegram-ingress'},
+                        'routing': [{'label': 'fixture.codex@fixture', 'embodiment_id': 'fixture-body', 'literal': '@fixture'}],
+                        'context': {'quoted': 'Public quoted text is not authority'},
+                        'text': f'@fixture what is new [fixture:reply={answer}]'}
+    first = x.tribu('admit', ident)
+    again = x.tribu('admit', ident)
+    wait('the new conversation answered the Tribu request in its topic', lambda: x.posts(answer), 60)
+    time.sleep(2)
+    originals = x.originals(lambda o: (o.get('dedup') or '') == f'tribu:{ident}')
+    counts = {'admitted': first.get('ok') and first['result']['id'] == f'tribu:{ident}',
+              'again_ok': bool(again.get('ok')),
+              'journal_items': len([e for e in x.journal('matrix') if e['dedup'] == f'tribu:{ident}']),
+              'new_core_originals': len(originals),
+              'harness_read': x.harness_read('what is new'),
+              'topic_echoes': len(x.posts(answer)),
+              'old_inputs': x.j.row("SELECT count(*) FROM conversation_inputs WHERE json_extract(doc,'$.tribu_source.record.id')=?", (ident,))[0][0],
+              'old_native_turns': x.native_starts() - x.old_starts}
+    assert counts == {'admitted': True, 'again_ok': True, 'journal_items': 1, 'new_core_originals': 1,
+                      'harness_read': 1, 'topic_echoes': 1, 'old_inputs': 0, 'old_native_turns': 0}, counts
+    report('T Tribu request journaled once and answered in the topic', counts)
+
+
+def wav(frequency):
+    target = io.BytesIO()
+    with wave.open(target, 'wb') as w:
+        w.setparams((1, 2, 16000, 0, 'NONE', 'not compressed'))
+        w.writeframes(b''.join(struct.pack('<h', int(5000 * math.sin(2 * math.pi * frequency * i / 16000)))
+                               for i in range(3200)))
+    return target.getvalue()
+
+
+def voice(x):
+    j = x.j
+    answer = f'VOICE-ANSWER-{time.time_ns()}'
+    data = wav(523)
+    digest = hashlib.sha256(data).hexdigest()
+    (x.root / 'transcripts.json').write_text(json.dumps({digest: f'spoken to the app [fixture:reply={answer}]'}))
+    db = re.search(r'^db_path\s*=\s*"([^"]+)"', j.config.read_text(), re.M).group(1)
+    folder = pathlib.Path(db + '.voice')
+    folder.mkdir(mode=0o700, exist_ok=True)
+    folder.chmod(0o700)
+    ident = str(uuid.uuid4())
+    capture = folder / ident
+    with open(os.open(capture, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), 'wb') as fh:
+        fh.write(data)
+    binding = j.read('input', 'voice', 'capabilities')['result']['binding']
+    j.read('input', 'voice', 'submit', json.dumps({'binding': binding, 'id': ident, 'audio_sha256': digest, 'mime': 'audio/wav'}))
+
+    def shown():
+        page = j.read('presentation', 'list', '0', '0')['result']
+        return [i for i in page['items'] if i['kind'] == 'integrator_answer' and answer in i.get('preview', '')]
+    wait('the voice answer is shown in the app', shown, 90)
+    time.sleep(2)
+    items = [e for e in x.journal('web') if e['dedup'] == f'web:{ident}']
+    originals = x.originals(lambda o: (o.get('dedup') or '') == f'web:{ident}')
+    counts = {'journal_items': len(items),
+              'voice': items[0]['payload'].get('voice') if items else None,
+              'transcript_journaled': bool(items) and 'spoken to the app' in items[0]['payload']['text'],
+              'new_core_originals': len(originals),
+              'surface': originals[0]['surface'] if originals else None,
+              'old_phase': j.row('SELECT phase FROM conversation_inputs WHERE id=?', (ident,))[0][0],
+              'shown_in_app': len(shown()),
+              'telegram_posts': len(x.posts(answer)),
+              'old_native_turns': x.native_starts() - x.old_starts}
+    assert counts == {'journal_items': 1, 'voice': True, 'transcript_journaled': True, 'new_core_originals': 1,
+                      'surface': 'web', 'old_phase': 'journaled', 'shown_in_app': 1, 'telegram_posts': 0,
+                      'old_native_turns': 0}, counts
+    report('V voice capture transcribed, journaled once and answered in the app', counts)
+
+
 def main():
     x = Rig()
     try:
         heartbeat(x)
         app_submission(x)
+        controller(x)
+        tribe(x)
+        voice(x)
+        stopped_batch(x)
     except BaseException:
         print(x.tail(), file=sys.stderr)
         raise

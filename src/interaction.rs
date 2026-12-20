@@ -1759,6 +1759,11 @@ pub struct Instruction {
     /// The owner retired this never-exposed original (`input retire-unsent`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) owner_retirement: Option<serde_json::Value>,
+    /// The new core owns the target and took this original from the flag
+    /// journal (#1785): `{journal, previous_phase, at}`. It is settled here,
+    /// so no queue recovery of this engine admits it again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) new_core_journal: Option<serde_json::Value>,
 }
 
 impl Instruction {

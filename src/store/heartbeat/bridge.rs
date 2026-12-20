@@ -33,7 +33,8 @@ Decide responses, selected work, deferral or a human decision yourself. Answer a
 Your answer to this batch is posted in this conversation's Telegram topic so the human sees it: report there the replies you sent \
 (to whom, which message, what you said) and the heartbeat-caused actions and useful results, distinguishing planned, submitted, delivered and unconfirmed effects. \
 Do not publish private peer material. For an original that needs neither a response nor further work, say so briefly with its message_id and the reason. \
-Keep unresolved work explicitly deferred. The Gateway records this batch as reviewed once you hold it; there is no acknowledgement to call.";
+Keep unresolved work explicitly deferred. The Gateway records this batch as reviewed once you have answered it; there is no acknowledgement to call. \
+A batch a Stop interrupted is offered again: before replying to a source again, check what you already replied (your conversation, messaging_delivery).";
 
 /// The most text inlined for one source read through `heartbeat_source`.
 const MAX_INLINED: usize = 64 * 1024;
@@ -166,6 +167,83 @@ impl Store {
         r.phase = JOURNALED.into();
         r.native_turn = Some("flag-journal".into());
         r.retry_after = None;
+        save(&tx, &p)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Batches that may be in the flag journal without this store knowing it
+    /// (a crash between the admission and [`Store::heartbeat_journaled`]):
+    /// never submitted to a native turn, not reviewed. `(id, revision)`.
+    pub(crate) fn heartbeat_unmarked_returns(
+        &self,
+        human: i64,
+        entry: SessionKey,
+    ) -> Result<Vec<(String, String)>> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let (session, _) = super::super::presentation::entry_on(&conn, human, entry)?;
+        let Some(p) = load(&conn, human, session)? else {
+            return Ok(Vec::new());
+        };
+        Ok(p.native_returns
+            .iter()
+            .filter(|r| {
+                r.reported_revision.is_none()
+                    && r.native_turn.is_none()
+                    && matches!(
+                        r.phase.as_str(),
+                        "reserved" | "retained_unsent" | "uncertain" | "retired_unsent"
+                    )
+            })
+            .map(|r| {
+                let revision = r.envelope["revision"].as_str().unwrap_or_default();
+                (r.id.clone(), revision.to_owned())
+            })
+            .collect())
+    }
+
+    /// The flag holds this batch under its key: it was journaled, whatever
+    /// this store recorded since (a retirement included). Idempotent.
+    pub(crate) fn heartbeat_journal_found(&self, id: &str, revision: &str) -> Result<()> {
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction()?;
+        let (mut p, index) = load_return(&tx, id)?.context("Unknown heartbeat batch")?;
+        let r = &mut p.native_returns[index];
+        if r.reported_revision.is_some()
+            || r.native_turn.is_some()
+            || r.envelope["revision"] != revision
+            || !matches!(
+                r.phase.as_str(),
+                "reserved" | "retained_unsent" | "uncertain" | "retired_unsent"
+            )
+        {
+            return Ok(());
+        }
+        tracing::warn!(batch = %id, "Heartbeat batch found in the flag journal unmarked; held for the new core");
+        r.phase = JOURNALED.into();
+        r.native_turn = Some("flag-journal".into());
+        r.retry_after = None;
+        save(&tx, &p)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// A Stop of the new core interrupted the batch before any result covered
+    /// it: settled without review and without fencing its sources, so the
+    /// next check offers them again (idempotent).
+    pub(crate) fn heartbeat_journal_dropped(&self, id: &str, revision: &str) -> Result<()> {
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction()?;
+        let (mut p, index) = load_return(&tx, id)?.context("Unknown heartbeat batch")?;
+        let r = &mut p.native_returns[index];
+        if r.phase != JOURNALED || r.reported_revision.is_some() {
+            return Ok(());
+        }
+        anyhow::ensure!(
+            r.envelope["revision"] == revision,
+            "Heartbeat batch was not journaled at this exact revision"
+        );
+        r.phase = "attention_interrupted".into();
         save(&tx, &p)?;
         tx.commit()?;
         Ok(())
@@ -383,6 +461,63 @@ mod tests {
         assert_ne!(next.id, selected.id);
         let next = s.heartbeat_bridge_batch(&next.id).unwrap().unwrap();
         assert!(next.to_string().contains("r2"));
+    }
+
+    /// #1785: a batch a Stop dropped is settled unreviewed and its sources
+    /// come again at the next check; nothing of it is fenced.
+    #[test]
+    fn a_dropped_batch_is_offered_again() {
+        let (_file, s, entry, _report) = setup();
+        let selected = s.heartbeat_produce(100, entry).unwrap().unwrap();
+        let batch = s.heartbeat_bridge_batch(&selected.id).unwrap().unwrap();
+        let revision = batch["revision"].as_str().unwrap().to_owned();
+        s.heartbeat_journaled(&selected.id, selected.attempts)
+            .unwrap();
+        s.heartbeat_journal_dropped(&selected.id, &revision).unwrap();
+        s.heartbeat_journal_dropped(&selected.id, &revision).unwrap();
+        // Not reviewed: a later review of the same batch is refused.
+        assert!(s.heartbeat_journal_reported(&selected.id, &revision).is_err());
+        let status = s
+            .heartbeat_control(100, entry, crate::store::HeartbeatCommand::Status)
+            .unwrap();
+        assert_eq!(status["producer"]["pending"], false, "{status}");
+        due(&s, entry);
+        let again = s.heartbeat_produce(100, entry).unwrap().unwrap();
+        assert_ne!(again.id, selected.id);
+        let again = s.heartbeat_bridge_batch(&again.id).unwrap().unwrap();
+        assert!(again.to_string().contains("Eko"), "the same source again");
+    }
+
+    /// #1785: a batch journaled by a Gateway that crashed before marking it,
+    /// then retired as stale, is recognized by its key and held, not offered
+    /// again under another id.
+    #[test]
+    fn an_unmarked_journaled_batch_is_found_before_it_is_offered_again() {
+        let (_file, s, entry, report) = setup();
+        let selected = s.heartbeat_produce(100, entry).unwrap().unwrap();
+        let batch = s.heartbeat_bridge_batch(&selected.id).unwrap().unwrap();
+        let revision = batch["revision"].as_str().unwrap().to_owned();
+        // Crash here: journaled in the flag, never marked. Its source moves
+        // on, so the producer retires it.
+        std::fs::write(
+            report.path(),
+            br#"{"offers":[{"publisher":"Eko","revision":"r9"}]}"#,
+        )
+        .unwrap();
+        assert!(s.heartbeat_bridge_batch(&selected.id).unwrap().is_none());
+        let unmarked = s.heartbeat_unmarked_returns(100, entry).unwrap();
+        assert!(unmarked.contains(&(selected.id.clone(), revision.clone())), "{unmarked:?}");
+        s.heartbeat_journal_found(&selected.id, &revision).unwrap();
+        s.heartbeat_journal_found(&selected.id, &revision).unwrap();
+        assert_eq!(
+            s.heartbeat_journaled_returns(100, entry).unwrap(),
+            vec![(selected.id.clone(), revision.clone())]
+        );
+        assert!(s.heartbeat_unmarked_returns(100, entry).unwrap().is_empty());
+        // Held: the lane waits for the core, as for any journaled batch.
+        due(&s, entry);
+        assert!(s.heartbeat_produce(100, entry).unwrap().is_none());
+        s.heartbeat_journal_reported(&selected.id, &revision).unwrap();
     }
 
     /// A late callback of another attempt changes nothing; a batch whose

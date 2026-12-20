@@ -76,18 +76,32 @@ pub(super) async fn journal_heartbeat(app: &App, selected: ReturnDispatch) -> Re
     store.heartbeat_journaled(&id, attempt)
 }
 
-/// Records as reviewed every journaled batch the new core's entry applied.
+/// Settles the journaled batches by what became of them in the new core:
+/// reviewed once answered, offered again once a Stop dropped them, held
+/// otherwise. First, a batch a crashed Gateway journaled without marking it
+/// is recognized by its key in the flag, so it is never offered again under
+/// another id (store::heartbeat::bridge).
 pub(super) fn settle_heartbeat(app: &App, human: i64, entry: SessionKey) -> Result<()> {
     let store = &app.shared.store;
-    for (id, revision) in store.heartbeat_journaled_returns(human, entry)? {
-        match app
-            .shared
-            .engine_flag
-            .journal_applied(entry, &batch_key(&id, &revision))?
+    let flag = &app.shared.engine_flag;
+    for (id, revision) in store.heartbeat_unmarked_returns(human, entry)? {
+        let key = batch_key(&id, &revision);
+        if flag.journal_applied(entry, &key)?.is_some() || flag.journal_outcome(entry, &key)?.is_some()
         {
-            Some(false) => {}
-            // Applied, or compacted (only an applied item is).
-            Some(true) | None => store.heartbeat_journal_reported(&id, &revision)?,
+            store.heartbeat_journal_found(&id, &revision)?;
+        }
+    }
+    for (id, revision) in store.heartbeat_journaled_returns(human, entry)? {
+        match flag.journal_outcome(entry, &batch_key(&id, &revision))? {
+            Some(daimon_engine_flag::JournalOutcome::Reviewed) => {
+                store.heartbeat_journal_reported(&id, &revision)?;
+            }
+            Some(daimon_engine_flag::JournalOutcome::Dropped) => {
+                tracing::info!(batch = %id, "Heartbeat batch dropped by a Stop of the new core; its sources are offered again");
+                store.heartbeat_journal_dropped(&id, &revision)?;
+            }
+            // Held: queued, running, or waiting for a resume.
+            None => {}
         }
     }
     Ok(())
@@ -201,13 +215,32 @@ pub(super) fn show_answers(app: &App) {
                 .unwrap_or_else(|| from.to_owned());
             format!("#{title}: {}", d.text)
         };
-        match app
+        // A file travels with its answer: retained as an artifact of it, or,
+        // where this Gateway keeps no files for the app, said so in the text.
+        let text = match (&d.file, &cfg.artifact_store) {
+            (Some(file), None) => format!(
+                "{text}\n[file {}: this Gateway keeps no files for the app; it is not shown here]",
+                file.name
+            ),
+            _ => text,
+        };
+        let shown = app
             .shared
             .store
             .new_core_answer_show(cfg.human_id, to, &d.id, from, &text)
-        {
+            .and_then(|receipt| {
+                if let (Some(file), Some(store)) = (&d.file, &cfg.artifact_store) {
+                    retain_file(app, cfg.human_id, store, &d, file)?;
+                }
+                Ok(receipt)
+            });
+        match shown {
             Ok(receipt) => {
-                if let Err(error) = app.shared.engine_flag.gateway_delivered(&d.id, &receipt) {
+                if let Err(error) = app
+                    .shared
+                    .engine_flag
+                    .gateway_delivered(&d.conversation, &d.id, &receipt)
+                {
                     tracing::warn!(delivery = %d.id, "New-core answer shown, receipt not recorded yet: {error:#}");
                 }
             }
@@ -216,4 +249,63 @@ pub(super) fn show_answers(app: &App) {
             }
         }
     }
+}
+
+/// Retains the staged bytes of a new-core answer's file in the app's
+/// artifact store and registers them on the answer (idempotent): the file is
+/// downloadable in the app as any answer's file.
+fn retain_file(
+    app: &App,
+    human: i64,
+    store: &crate::interaction::ArtifactConfig,
+    d: &daimon_engine_flag::GatewayDelivery,
+    file: &daimon_engine_flag::GatewayFile,
+) -> Result<()> {
+    use std::io::Write as _;
+    use std::os::unix::fs::PermissionsExt as _;
+    let (local, native, turn, item) = app
+        .shared
+        .store
+        .new_core_answer_item(d.conversation.as_str(), &d.id)?
+        .context("The answer has no native item to carry its file")?;
+    let bytes = app
+        .shared
+        .engine_flag
+        .gateway_file(&file.sha256, store.max_file_bytes)?;
+    anyhow::ensure!(bytes.len() as u64 == file.bytes, "The staged file's size changed");
+    let destination = store.directory.join(&file.sha256);
+    if !destination.exists() {
+        let occupied = std::fs::read_dir(&store.directory)?
+            .filter_map(|e| e.ok())
+            .filter_map(|e| e.metadata().ok())
+            .map(|m| m.len())
+            .sum::<u64>();
+        anyhow::ensure!(
+            occupied + file.bytes <= store.max_total_bytes,
+            "Artifact storage limit reached"
+        );
+        let mut temporary = tempfile::NamedTempFile::new_in(&store.directory)?;
+        temporary.write_all(&bytes)?;
+        temporary.as_file().sync_all()?;
+        temporary
+            .as_file()
+            .set_permissions(std::fs::Permissions::from_mode(0o400))?;
+        if let Err(e) = temporary.persist_noclobber(&destination) {
+            anyhow::ensure!(destination.exists(), "The file could not be retained: {}", e.error);
+        }
+    }
+    let expires =
+        (chrono::Utc::now() + chrono::Duration::hours(store.retention_hours as i64)).to_rfc3339();
+    app.shared.store.artifact_register(
+        local,
+        human,
+        &native,
+        &turn,
+        &item,
+        &file.name,
+        &file.sha256,
+        file.bytes as i64,
+        &expires,
+    )?;
+    Ok(())
 }

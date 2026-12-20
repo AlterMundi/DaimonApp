@@ -12,18 +12,159 @@
 //! again (its projection is keyed by it too) and receipts never change once
 //! written.
 
+use std::io::{Read as _, Write as _};
+use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _};
+use std::path::{Path, PathBuf};
+
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
 
 use crate::store::{i, u};
 use crate::{ConversationKey, FlagError, FlagStore};
 
-/// The table, created with the store (schema 3).
+/// The table, created with the store (schema 3). A delivery is named by the
+/// conversation that produced it and the core's id: each entry numbers its
+/// own deliveries, so the id alone repeats across conversations.
 pub(crate) const GATEWAY_DELIVERIES: &str =
-    "CREATE TABLE IF NOT EXISTS gateway_deliveries(id TEXT PRIMARY KEY, conversation TEXT NOT NULL,
+    "CREATE TABLE IF NOT EXISTS gateway_answers(conversation TEXT NOT NULL, id TEXT NOT NULL,
     surface TEXT NOT NULL, destination TEXT NOT NULL, message TEXT, text TEXT NOT NULL,
     part INTEGER NOT NULL, parts INTEGER NOT NULL, at INTEGER NOT NULL,
-    receipt TEXT, delivered_at INTEGER)";
+    receipt TEXT, delivered_at INTEGER, file_name TEXT, file_type TEXT, file_sha256 TEXT,
+    file_bytes INTEGER, PRIMARY KEY(conversation, id))";
+
+/// The file a delivery sends (#1785, SabioAstra r3 #1797-4): its bytes are
+/// staged beside the flag store ([`stage_gateway_file`]) before the delivery
+/// is handed over, so handing it over transfers the file, not its name.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GatewayFile {
+    /// The name the person sees.
+    pub name: String,
+    /// Media type.
+    pub media_type: String,
+    /// SHA-256 of the bytes, lower-case hexadecimal.
+    pub sha256: String,
+    /// Size in bytes.
+    pub bytes: u64,
+}
+
+/// The directory where the files of Gateway deliveries are staged: beside
+/// the flag store both engines open, private to their user.
+pub fn gateway_files(store: &Path) -> PathBuf {
+    let mut dir = store.as_os_str().to_owned();
+    dir.push(".files");
+    PathBuf::from(dir)
+}
+
+fn file_error(what: &str, e: impl std::fmt::Display) -> FlagError {
+    FlagError::File(format!("{what}: {e}"))
+}
+
+fn private_dir(dir: &Path) -> Result<(), FlagError> {
+    match std::fs::DirBuilder::new().mode(0o700).create(dir) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(file_error("the staging directory cannot be made", e)),
+    }
+    let meta = std::fs::symlink_metadata(dir).map_err(|e| file_error("the staging directory", e))?;
+    if !meta.is_dir() || meta.mode() & 0o077 != 0 {
+        return Err(FlagError::File("the staging directory is not private to its user".into()));
+    }
+    Ok(())
+}
+
+fn hex(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+/// Stages the bytes of a delivery's file beside `store`, named by their
+/// SHA-256 (returned). Idempotent: bytes already there are checked whole.
+pub fn stage_gateway_file(store: &Path, bytes: &[u8]) -> Result<String, FlagError> {
+    let dir = gateway_files(store);
+    private_dir(&dir)?;
+    let sha = hex(bytes);
+    let path = dir.join(&sha);
+    if path.exists() {
+        let kept = read_gateway_file(store, &sha, bytes.len() as u64)?;
+        return if kept == bytes {
+            Ok(sha)
+        } else {
+            Err(FlagError::File("a staged file changed".into()))
+        };
+    }
+    let tmp = dir.join(format!(".{sha}.{}", std::process::id()));
+    let _ = std::fs::remove_file(&tmp);
+    let mut out = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp)
+        .map_err(|e| file_error("the staged file cannot be written", e))?;
+    out.write_all(bytes)
+        .and_then(|()| out.sync_all())
+        .map_err(|e| file_error("the staged file cannot be written", e))?;
+    std::fs::rename(&tmp, &path).map_err(|e| file_error("the staged file cannot be kept", e))?;
+    Ok(sha)
+}
+
+/// Reads a staged file whole and checks its digest: a regular private file
+/// of at most `limit` bytes, reached by no link.
+pub fn read_gateway_file(store: &Path, sha256: &str, limit: u64) -> Result<Vec<u8>, FlagError> {
+    if sha256.len() != 64 || !sha256.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
+        return Err(FlagError::File("not a digest".into()));
+    }
+    let path = gateway_files(store).join(sha256);
+    let meta = std::fs::symlink_metadata(&path).map_err(|e| file_error("the staged file", e))?;
+    if !meta.is_file() || meta.mode() & 0o077 != 0 || meta.len() > limit {
+        return Err(FlagError::File("the staged file is not a private bounded file".into()));
+    }
+    let mut bytes = Vec::new();
+    std::fs::File::open(&path)
+        .and_then(|f| f.take(limit + 1).read_to_end(&mut bytes))
+        .map_err(|e| file_error("the staged file cannot be read", e))?;
+    if bytes.len() as u64 > limit || hex(&bytes) != sha256 {
+        return Err(FlagError::File("the staged file does not match its digest".into()));
+    }
+    Ok(bytes)
+}
+
+/// What became of the original the new core took from a journal item the
+/// Gateway handed over (a heartbeat batch), written once by the entry when
+/// the original reaches a terminal phase (schema 3).
+pub(crate) const JOURNAL_OUTCOMES: &str =
+    "CREATE TABLE IF NOT EXISTS journal_outcomes(conversation TEXT NOT NULL, dedup TEXT NOT NULL,
+    outcome TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY(conversation, dedup))";
+
+/// The terminal fate of an original the new core took from the journal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JournalOutcome {
+    /// A turn covered it (answered, or its result had nothing to say for it),
+    /// or it was exposed with no outcome: the work is done or may have had
+    /// effects, so it is never offered again.
+    Reviewed,
+    /// Its turn was interrupted (a human Stop or a hold) before any result
+    /// covered it: the work was dropped, and its producer offers it again.
+    Dropped,
+}
+
+impl JournalOutcome {
+    /// The stored name.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Reviewed => "reviewed",
+            Self::Dropped => "dropped",
+        }
+    }
+
+    fn parse(s: &str) -> Option<Self> {
+        match s {
+            "reviewed" => Some(Self::Reviewed),
+            "dropped" => Some(Self::Dropped),
+            _ => None,
+        }
+    }
+}
 
 /// One answer of a new-core conversation for a surface the Gateway serves.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -47,9 +188,13 @@ pub struct GatewayDelivery {
     pub parts: u32,
     /// The Gateway's receipt, once shown.
     pub receipt: Option<String>,
+    /// The file it sends, staged beside the store.
+    #[serde(default)]
+    pub file: Option<GatewayFile>,
 }
 
-const COLUMNS: &str = "id, conversation, surface, destination, message, text, part, parts, receipt";
+const COLUMNS: &str = "id, conversation, surface, destination, message, text, part, parts, receipt,
+    file_name, file_type, file_sha256, file_bytes";
 
 fn row(r: &rusqlite::Row<'_>) -> rusqlite::Result<GatewayDelivery> {
     Ok(GatewayDelivery {
@@ -62,16 +207,39 @@ fn row(r: &rusqlite::Row<'_>) -> rusqlite::Result<GatewayDelivery> {
         part: u32::try_from(u(r.get(6)?)).unwrap_or(0),
         parts: u32::try_from(u(r.get(7)?)).unwrap_or(1),
         receipt: r.get(8)?,
+        file: match (r.get::<_, Option<String>>(9)?, r.get::<_, Option<String>>(10)?, r.get::<_, Option<String>>(11)?) {
+            (Some(name), Some(media_type), Some(sha256)) => Some(GatewayFile {
+                name,
+                media_type,
+                sha256,
+                bytes: u(r.get::<_, Option<i64>>(12)?.unwrap_or(0)),
+            }),
+            _ => None,
+        },
     })
 }
 
 impl FlagStore {
-    /// The entry hands one delivery to the Gateway (idempotent by id: the
-    /// first content stays). Returns this store's receipt for it.
+    /// The entry hands one delivery to the Gateway, idempotent by its
+    /// conversation and id. The same delivery handed again changes nothing;
+    /// other content under the same identity is refused
+    /// ([`FlagError::DeliveryConflict`]), never acknowledged. Returns this
+    /// store's receipt for it.
     pub fn hand_to_gateway(&mut self, d: &GatewayDelivery, now: u64) -> Result<String, FlagError> {
+        let receipt = format!("gateway:{}:{}", d.conversation.as_str(), d.id);
+        if let Some(known) = self.gateway_delivery(&d.conversation, &d.id)? {
+            let same = (&known.surface, &known.destination, &known.message, &known.text, known.part, known.parts, &known.file)
+                == (&d.surface, &d.destination, &d.message, &d.text, d.part, d.parts, &d.file);
+            return if same {
+                Ok(receipt)
+            } else {
+                Err(FlagError::DeliveryConflict(d.conversation.clone(), d.id.clone()))
+            };
+        }
         self.conn.execute(
-            "INSERT OR IGNORE INTO gateway_deliveries(id, conversation, surface, destination, message,
-               text, part, parts, at) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            "INSERT INTO gateway_answers(id, conversation, surface, destination, message,
+               text, part, parts, at, file_name, file_type, file_sha256, file_bytes)
+               VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
             params![
                 d.id,
                 d.conversation.as_str(),
@@ -81,28 +249,36 @@ impl FlagStore {
                 d.text,
                 i64::from(d.part),
                 i64::from(d.parts),
-                i(now)
+                i(now),
+                d.file.as_ref().map(|f| f.name.as_str()),
+                d.file.as_ref().map(|f| f.media_type.as_str()),
+                d.file.as_ref().map(|f| f.sha256.as_str()),
+                d.file.as_ref().map(|f| i(f.bytes)),
             ],
         )?;
-        Ok(format!("gateway:{}", d.id))
+        Ok(receipt)
     }
 
     /// Deliveries the Gateway has not shown yet, oldest first.
     pub fn gateway_pending(&self, limit: usize) -> Result<Vec<GatewayDelivery>, FlagError> {
         let mut q = self.conn.prepare(&format!(
-            "SELECT {COLUMNS} FROM gateway_deliveries WHERE receipt IS NULL ORDER BY at, rowid LIMIT ?1"
+            "SELECT {COLUMNS} FROM gateway_answers WHERE receipt IS NULL ORDER BY at, rowid LIMIT ?1"
         ))?;
         let rows = q.query_map(params![i64::try_from(limit).unwrap_or(i64::MAX)], row)?;
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
-    /// One delivery, by id.
-    pub fn gateway_delivery(&self, id: &str) -> Result<Option<GatewayDelivery>, FlagError> {
+    /// One delivery, by its conversation and id.
+    pub fn gateway_delivery(
+        &self,
+        conversation: &ConversationKey,
+        id: &str,
+    ) -> Result<Option<GatewayDelivery>, FlagError> {
         Ok(self
             .conn
             .query_row(
-                &format!("SELECT {COLUMNS} FROM gateway_deliveries WHERE id = ?1"),
-                params![id],
+                &format!("SELECT {COLUMNS} FROM gateway_answers WHERE conversation = ?1 AND id = ?2"),
+                params![conversation.as_str(), id],
                 row,
             )
             .optional()?)
@@ -111,13 +287,15 @@ impl FlagStore {
     /// The Gateway showed the delivery: its receipt, written once.
     pub fn gateway_delivered(
         &mut self,
+        conversation: &ConversationKey,
         id: &str,
         receipt: &str,
         now: u64,
     ) -> Result<(), FlagError> {
         self.conn.execute(
-            "UPDATE gateway_deliveries SET receipt = ?2, delivered_at = ?3 WHERE id = ?1 AND receipt IS NULL",
-            params![id, receipt, i(now)],
+            "UPDATE gateway_answers SET receipt = ?3, delivered_at = ?4
+             WHERE conversation = ?1 AND id = ?2 AND receipt IS NULL",
+            params![conversation.as_str(), id, receipt, i(now)],
         )?;
         Ok(())
     }
@@ -140,6 +318,42 @@ impl FlagStore {
             .optional()?
             .map(|a| a != 0))
     }
+
+    /// The entry records the terminal fate of the original it took from the
+    /// conversation's journal item under `dedup`. The first one stays: an
+    /// original is terminal once.
+    pub fn record_outcome(
+        &mut self,
+        key: &ConversationKey,
+        dedup: &str,
+        outcome: JournalOutcome,
+        now: u64,
+    ) -> Result<(), FlagError> {
+        self.conn.execute(
+            "INSERT OR IGNORE INTO journal_outcomes(conversation, dedup, outcome, at) VALUES(?1, ?2, ?3, ?4)",
+            params![key.as_str(), dedup, outcome.as_str(), i(now)],
+        )?;
+        Ok(())
+    }
+
+    /// The terminal fate of the original taken from the item under `dedup`,
+    /// once the entry recorded it (`None`: not yet terminal, or never taken).
+    pub fn journal_outcome(
+        &self,
+        key: &ConversationKey,
+        dedup: &str,
+    ) -> Result<Option<JournalOutcome>, FlagError> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT outcome FROM journal_outcomes WHERE conversation = ?1 AND dedup = ?2",
+                params![key.as_str(), dedup],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+            .as_deref()
+            .and_then(JournalOutcome::parse))
+    }
 }
 
 #[cfg(test)]
@@ -159,28 +373,78 @@ mod tests {
             part: 0,
             parts: 1,
             receipt: None,
+            file: None,
         }
+    }
+
+    /// SabioAstra r3 #1797-4: a file is transferred with its delivery: its
+    /// bytes are staged privately, read back whole and checked by digest.
+    #[test]
+    fn a_file_is_staged_whole_and_read_back_by_its_digest() -> Result<(), FlagError> {
+        let dir = std::env::temp_dir().join(format!("flag-files-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).map_err(|e| file_error("test", e))?;
+        let store = dir.join("flag.sqlite");
+        let sha = stage_gateway_file(&store, b"%PDF bytes")?;
+        assert_eq!(stage_gateway_file(&store, b"%PDF bytes")?, sha, "idempotent");
+        assert_eq!(read_gateway_file(&store, &sha, 1024)?, b"%PDF bytes");
+        assert!(read_gateway_file(&store, &sha, 3).is_err(), "bounded");
+        std::fs::write(gateway_files(&store).join(&sha), b"other").map_err(|e| file_error("test", e))?;
+        assert!(read_gateway_file(&store, &sha, 1024).is_err(), "checked by digest");
+        let mut s = FlagStore::memory()?;
+        let mut d = answer("d-f", "here");
+        d.file = Some(GatewayFile { name: "r.pdf".into(), media_type: "application/pdf".into(), sha256: sha.clone(), bytes: 10 });
+        s.hand_to_gateway(&d, 1)?;
+        let kept = s.gateway_delivery(&ConversationKey::topic(100, 8), "d-f")?;
+        assert_eq!(kept.and_then(|d| d.file).map(|f| f.sha256), Some(sha));
+        std::fs::remove_dir_all(&dir).map_err(|e| file_error("test", e))?;
+        Ok(())
     }
 
     #[test]
     fn a_delivery_is_handed_and_shown_once() -> Result<(), FlagError> {
         let mut s = FlagStore::memory()?;
+        let k = ConversationKey::topic(100, 8);
         let receipt = s.hand_to_gateway(&answer("d-1", "hello"), 1)?;
-        assert_eq!(receipt, "gateway:d-1");
-        // Handed again after a crash, with whatever text: the first stays.
-        s.hand_to_gateway(&answer("d-1", "other"), 2)?;
+        assert_eq!(receipt, "gateway:100:8:d-1");
+        // Handed again after a crash: the same receipt, nothing new.
+        assert_eq!(s.hand_to_gateway(&answer("d-1", "hello"), 2)?, receipt);
         let pending = s.gateway_pending(10)?;
         assert_eq!(pending.len(), 1);
         assert_eq!(pending[0].text, "hello");
-        s.gateway_delivered("d-1", "native:7", 3)?;
-        s.gateway_delivered("d-1", "native:8", 4)?;
+        s.gateway_delivered(&k, "d-1", "native:7", 3)?;
+        s.gateway_delivered(&k, "d-1", "native:8", 4)?;
         assert!(s.gateway_pending(10)?.is_empty());
-        let shown = s.gateway_delivery("d-1")?.map(|d| d.receipt);
+        let shown = s.gateway_delivery(&k, "d-1")?.map(|d| d.receipt);
         assert_eq!(
             shown,
             Some(Some("native:7".into())),
             "the first receipt stays"
         );
+        Ok(())
+    }
+
+    /// SabioAstra r3 #1797-1: two entries number their deliveries alike; the
+    /// same id from 100:8 and 100:9 are two deliveries, each shown and
+    /// acknowledged on its own. Other content under the same conversation
+    /// and id is a conflict, not a silent acknowledgement.
+    #[test]
+    fn a_delivery_is_named_by_its_conversation_and_a_mismatch_is_a_conflict() -> Result<(), FlagError> {
+        let mut s = FlagStore::memory()?;
+        let mut other = answer("d-e0000000007", "from nine");
+        other.conversation = ConversationKey::topic(100, 9);
+        let eight = s.hand_to_gateway(&answer("d-e0000000007", "from eight"), 1)?;
+        let nine = s.hand_to_gateway(&other, 1)?;
+        assert_ne!(eight, nine);
+        let pending = s.gateway_pending(10)?;
+        assert_eq!(pending.len(), 2, "{pending:?}");
+        s.gateway_delivered(&ConversationKey::topic(100, 9), "d-e0000000007", "native:1", 2)?;
+        let left = s.gateway_pending(10)?;
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].text, "from eight");
+        let clash = s.hand_to_gateway(&answer("d-e0000000007", "changed"), 3);
+        assert!(matches!(clash, Err(FlagError::DeliveryConflict(..))), "{clash:?}");
+        let kept = s.gateway_delivery(&ConversationKey::topic(100, 8), "d-e0000000007")?;
+        assert_eq!(kept.map(|d| d.text).as_deref(), Some("from eight"));
         Ok(())
     }
 
@@ -204,6 +468,41 @@ mod tests {
         assert_eq!(s.journal_applied(&k, "heartbeat:b-1")?, Some(false));
         s.ack(Engine::New, taken[0].seq)?;
         assert_eq!(s.journal_applied(&k, "heartbeat:b-1")?, Some(true));
+        Ok(())
+    }
+
+    #[test]
+    fn an_outcome_is_recorded_once() -> Result<(), FlagError> {
+        let mut s = FlagStore::memory()?;
+        let k = ConversationKey::topic(100, 1);
+        assert_eq!(s.journal_outcome(&k, "heartbeat:b-1")?, None);
+        s.record_outcome(&k, "heartbeat:b-1", JournalOutcome::Dropped, 1)?;
+        s.record_outcome(&k, "heartbeat:b-1", JournalOutcome::Reviewed, 2)?;
+        assert_eq!(
+            s.journal_outcome(&k, "heartbeat:b-1")?,
+            Some(JournalOutcome::Dropped),
+            "the first stays"
+        );
+        let other = ConversationKey::topic(100, 2);
+        assert_eq!(s.journal_outcome(&other, "heartbeat:b-1")?, None);
+        Ok(())
+    }
+
+    /// #1785: a heartbeat batch journaled twice under its key (a Gateway that
+    /// crashed before it marked the batch) is one journal item: the repeated
+    /// admission is reported as a duplicate and nothing new is journaled.
+    #[test]
+    fn a_repeated_heartbeat_key_is_one_journal_item() -> Result<(), FlagError> {
+        let mut s = FlagStore::memory()?;
+        let k = ConversationKey::topic(100, 1);
+        s.assign(&k, Engine::New, 1)?;
+        let first = s.admit(&k, Engine::Old, EntryPoint::Heartbeat, IngressKind::Return,
+            "heartbeat:b-1:r", &json!({"text": "batch"}), 2)?;
+        let again = s.admit(&k, Engine::Old, EntryPoint::Heartbeat, IngressKind::Return,
+            "heartbeat:b-1:r", &json!({"text": "batch"}), 3)?;
+        assert!(matches!(first, crate::Admission::Journaled { duplicate: false, .. }), "{first:?}");
+        assert!(matches!(again, crate::Admission::Journaled { duplicate: true, .. }), "{again:?}");
+        assert_eq!(s.journal(&k)?.len(), 1);
         Ok(())
     }
 }

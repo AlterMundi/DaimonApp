@@ -120,6 +120,9 @@ pub(crate) struct EngineFlag {
     cross_engine: bool,
     /// `EngineFlagConfig::doors`.
     doors: BTreeMap<String, PathBuf>,
+    /// `EngineFlagConfig::store`: beside it, the files the new core hands to
+    /// this Gateway (daimon_engine_flag::gateway_files).
+    path: Option<PathBuf>,
     /// The instructions this process sent through a door. A restart sends
     /// the open ones once more, and the door finds the same originals.
     handed: Mutex<BTreeMap<String, (Handed, Instant)>>,
@@ -166,6 +169,7 @@ impl EngineFlag {
             topics: std::collections::BTreeSet::new(),
             cross_engine: false,
             doors: BTreeMap::new(),
+            path: None,
             handed: Mutex::default(),
         }
     }
@@ -186,6 +190,7 @@ impl EngineFlag {
             topics: config.topics.iter().cloned().collect(),
             cross_engine: config.cross_engine,
             doors: config.doors.clone(),
+            path: Some(config.store.clone()),
             handed: Mutex::default(),
         })
     }
@@ -588,8 +593,20 @@ impl EngineFlag {
     }
 
     /// One of them is shown: this Gateway's receipt, written once.
-    pub(crate) fn gateway_delivered(&self, id: &str, receipt: &str) -> Result<()> {
-        self.with(|s| s.gateway_delivered(id, receipt, now()))?;
+    /// The bytes of a file the new core handed with an answer, by digest,
+    /// read whole and checked (at most `limit` bytes).
+    pub(crate) fn gateway_file(&self, sha256: &str, limit: u64) -> Result<Vec<u8>> {
+        let path = self.path.as_ref().context("Engine flag not configured")?;
+        Ok(daimon_engine_flag::read_gateway_file(path, sha256, limit)?)
+    }
+
+    pub(crate) fn gateway_delivered(
+        &self,
+        conversation: &ConversationKey,
+        id: &str,
+        receipt: &str,
+    ) -> Result<()> {
+        self.with(|s| s.gateway_delivered(conversation, id, receipt, now()))?;
         Ok(())
     }
 
@@ -597,6 +614,16 @@ impl EngineFlag {
     /// its owner (`None`: no such item, or compacted once applied).
     pub(crate) fn journal_applied(&self, k: SessionKey, dedup: &str) -> Result<Option<bool>> {
         Ok(self.with(|s| s.journal_applied(&key(k), dedup))?.flatten())
+    }
+
+    /// What became of the original the owner took from that item, once its
+    /// entry recorded it (#1785).
+    pub(crate) fn journal_outcome(
+        &self,
+        k: SessionKey,
+        dedup: &str,
+    ) -> Result<Option<daimon_engine_flag::JournalOutcome>> {
+        Ok(self.with(|s| s.journal_outcome(&key(k), dedup))?.flatten())
     }
 }
 

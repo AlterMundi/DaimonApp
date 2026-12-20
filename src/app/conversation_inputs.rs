@@ -1052,35 +1052,6 @@ async fn command_input_inner(app: &App, human: i64, args: &str) -> Result<Value>
         )
     };
     let request: Submit = serde_json::from_str(raw)?;
-    // Core M4: the web client and the Gateway client API resolve the owning
-    // engine of the entry conversation before anything is captured.
-    let route = app.shared.engine_flag.admit(
-        cfg.entry(),
-        crate::engine_flag::EntryPoint::Web,
-        crate::engine_flag::IngressKind::Human,
-        &format!("web:{}", request.id),
-        // One representation per entry point: the canonical web fields
-        // (text, client id, author, audience) and, for this engine's own
-        // replay, the request itself.
-        || {
-            serde_json::json!({
-                "text": request.text, "client_id": request.id, "author": human,
-                "audience": serde_json::Value::Null,
-                "submit": raw, "private_host_access": private_host_access,
-                // #1785: where the new core's answer is shown.
-                "return": super::new_core::web_return(cfg.entry(), &request.id),
-            })
-        },
-    )?;
-    if route == crate::engine_flag::Route::Journaled {
-        return Ok(serde_json::json!({ "id": request.id, "phase": "journaled" }));
-    }
-    let _confirm = app.shared.engine_flag.confirm_on_drop(route);
-    // A Claude-served general takes every original through its Claude route,
-    // files and a visual selection included (the routed Claude attachments
-    // contract), except the deploy canary's explicit #target probe (see
-    // takes_general_claude_route). An explicit Claude target of a Codex
-    // general stays text.
     // A reply that selects something (a topic view's session destination, a
     // result card's session, a live question's answer, a handoff
     // acknowledgement) is routed by Gateway itself, as before the general was
@@ -1094,6 +1065,52 @@ async fn command_input_inner(app: &App, human: i64, args: &str) -> Result<Value>
         !(selects && matches!(request.target, Some(InputTarget::Claude))),
         "An explicit Claude target cannot also select a session; send it without the selection"
     );
+    // Core M4: the web client and the Gateway client API resolve the owning
+    // engine of the entry conversation before anything is captured. What the
+    // submission is comes first (SabioAstra r3 #1797-2): a typed stop is the
+    // conversation's Stop, journaled as a control as Telegram's is, never a
+    // message for the owning engine's turn; a selecting reply goes where it
+    // selects, and that session's own route resolves its owner
+    // (routing::dispatch), never the entry's turn.
+    let dedup = format!("web:{}", request.id);
+    let route = if selects {
+        crate::engine_flag::Route::Here(None)
+    } else if web_stop(&request.text, request.files.is_empty() && request.visual.is_none()) {
+        app.shared.engine_flag.stop_first(
+            cfg.entry(),
+            crate::engine_flag::EntryPoint::Web,
+            &dedup,
+            || serde_json::json!({ "op": "stop", "client_id": request.id, "author": human }),
+        )?
+    } else {
+        app.shared.engine_flag.admit(
+            cfg.entry(),
+            crate::engine_flag::EntryPoint::Web,
+            crate::engine_flag::IngressKind::Human,
+            &dedup,
+            // One representation per entry point: the canonical web fields
+            // (text, client id, author, audience) and, for this engine's own
+            // replay, the request itself.
+            || {
+                serde_json::json!({
+                    "text": request.text, "client_id": request.id, "author": human,
+                    "audience": serde_json::Value::Null,
+                    "submit": raw, "private_host_access": private_host_access,
+                    // #1785: where the new core's answer is shown.
+                    "return": super::new_core::web_return(cfg.entry(), &request.id),
+                })
+            },
+        )?
+    };
+    if route == crate::engine_flag::Route::Journaled {
+        return Ok(serde_json::json!({ "id": request.id, "phase": "journaled" }));
+    }
+    let _confirm = app.shared.engine_flag.confirm_on_drop(route);
+    // A Claude-served general takes every original through its Claude route,
+    // files and a visual selection included (the routed Claude attachments
+    // contract), except the deploy canary's explicit #target probe (see
+    // takes_general_claude_route). An explicit Claude target of a Codex
+    // general stays text.
     if !selects
         && takes_general_claude_route(
             matches!(request.target, Some(InputTarget::Claude)),
@@ -1299,15 +1316,23 @@ fn general_steerable(app: &App, input: &ConversationInput) -> bool {
 /// confirmed it. It is consumed as a control, never a prompt or a steer.
 /// False keeps it an ordinary original (no running turn).
 async fn stop_general(app: &App, input: &ConversationInput) -> Result<bool> {
-    let body = input.text.trim();
     if !general_plain_text(app, input)
-        || !(body == "/interrupt" || crate::stop_phrase::is_stop_order(body))
+        || !web_stop(&input.text, true)
         || !app.stop_order_interrupt(input.entry, None).await
     {
         return Ok(false);
     }
     app.shared.store.portable_input_interruption(input)?;
     Ok(true)
+}
+
+/// A typed stop order of the app: `/interrupt`, `/stop` or a stop phrase,
+/// with nothing attached. One rule for the conversation's owning engine,
+/// whichever it is (SabioAstra r3 #1797-2).
+pub(super) fn web_stop(text: &str, plain: bool) -> bool {
+    let body = text.trim();
+    plain
+        && (body == "/interrupt" || body == "/stop" || crate::stop_phrase::is_stop_order(body))
 }
 
 /// Whether the worker proved a steer never reached the native session: a

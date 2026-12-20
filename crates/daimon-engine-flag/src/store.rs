@@ -23,7 +23,7 @@ use crate::{ConversationKey, Engine, FlagError, Owner};
 /// `obligation_log` (cross-check items 5 and 9). 3: `obligations.content`;
 /// later in 3, the `conversations` the new engine's entries name (#1778), a
 /// table of its own that no earlier reader touches; later still in 3, the
-/// `gateway_deliveries` an entry hands to the old Gateway (#1785), likewise.
+/// `gateway_answers` an entry hands to the old Gateway (#1785), likewise.
 const SCHEMA_VERSION: &str = "3";
 
 const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS owners(conversation TEXT PRIMARY KEY, engine TEXT NOT NULL,
@@ -318,6 +318,7 @@ impl FlagStore {
         tx.execute_batch(SCHEMA)?;
         tx.execute_batch(crate::intent::INTENTS)?;
         tx.execute_batch(crate::gateway::GATEWAY_DELIVERIES)?;
+        tx.execute_batch(crate::gateway::JOURNAL_OUTCOMES)?;
         // Columns added after the table was first created: `CREATE TABLE IF
         // NOT EXISTS` leaves an existing table as it was (cross-check item
         // 9). Existing rows, their ids and receipts, stay as they are.

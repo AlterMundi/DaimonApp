@@ -13,6 +13,10 @@ impl Store {
     /// delivery id: showing the same delivery again changes nothing. Returns
     /// the receipt (`native:ROWID`). A conversation with no native thread to
     /// read it on gets a visible original notice instead (`notice:ID`).
+    ///
+    /// A delivery is named by the producing conversation and its id (each
+    /// entry numbers its own). The same name with other text is refused: an
+    /// explicit conflict, never the receipt of what was shown before.
     pub(crate) fn new_core_answer_show(
         &self,
         human: i64,
@@ -25,28 +29,37 @@ impl Store {
             !delivery.is_empty(),
             "A new-core answer needs its delivery id"
         );
-        let item = format!("newcore:{delivery}");
+        let item = format!("newcore:{conversation}:{delivery}");
         let mut conn = self.conn.lock().expect("store mutex poisoned");
         let tx = conn.transaction()?;
-        let shown: Option<i64> = tx
+        let shown: Option<(i64, String)> = tx
             .query_row(
-                "SELECT rowid FROM interaction_native_messages WHERE item_id=?1",
+                "SELECT rowid, text FROM interaction_native_messages WHERE item_id=?1",
                 [&item],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
-        if let Some(rowid) = shown {
+        if let Some((rowid, shown)) = shown {
+            anyhow::ensure!(
+                shown == text,
+                "New-core delivery {delivery} of {conversation} was shown with other text"
+            );
             return Ok(format!("native:{rowid}"));
         }
-        let noticed: Option<i64> = tx
+        let noticed: Option<(i64, String)> = tx
             .query_row(
-                "SELECT id FROM audit_log WHERE action='canonical_routing_notice'
-                 AND json_extract(details_json,'$.new_core_delivery')=?1",
-                [delivery],
-                |r| r.get(0),
+                "SELECT id, json_extract(details_json,'$.text') FROM audit_log WHERE action='canonical_routing_notice'
+                 AND json_extract(details_json,'$.new_core_delivery')=?1
+                 AND json_extract(details_json,'$.conversation')=?2",
+                params![delivery, conversation],
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
-        if let Some(id) = noticed {
+        if let Some((id, shown)) = noticed {
+            anyhow::ensure!(
+                shown == text,
+                "New-core delivery {delivery} of {conversation} was shown with other text"
+            );
             return Ok(format!("notice:{id}"));
         }
         let (session, native) = super::presentation::entry_on(&tx, human, entry)?;
@@ -85,7 +98,7 @@ impl Store {
             &tx,
             local,
             &native,
-            &format!("newcore-turn:{delivery}"),
+            &format!("newcore-turn:{conversation}:{delivery}"),
             &item,
             Some("final_answer"),
             text,
@@ -97,6 +110,26 @@ impl Store {
         )?;
         tx.commit()?;
         Ok(format!("native:{rowid}"))
+    }
+
+    /// The native item that shows a new-core answer: `(local turn, native
+    /// thread, native turn, item)`, to carry its file. None for a notice.
+    pub(crate) fn new_core_answer_item(
+        &self,
+        conversation: &str,
+        delivery: &str,
+    ) -> Result<Option<(i64, String, String, String)>> {
+        let item = format!("newcore:{conversation}:{delivery}");
+        Ok(self
+            .conn
+            .lock()
+            .expect("store mutex poisoned")
+            .query_row(
+                "SELECT local_turn, native_thread, native_turn, item_id FROM interaction_native_messages WHERE item_id=?1",
+                [&item],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?)
     }
 
     /// An app original (a voice capture, once transcribed) now waits in the
@@ -156,6 +189,38 @@ mod tests {
         // Readable as the spoken source the audio client asks for.
         assert_ne!(answers[0]["current"], false, "{page}");
         assert_ne!(answers[0]["native_binding_current"], false, "{page}");
+    }
+
+    /// SabioAstra r3 #1797-1: the same delivery id from two conversations is
+    /// two answers, each shown once; other text under the same conversation
+    /// and id is refused.
+    #[test]
+    fn a_new_core_answer_is_named_by_its_conversation() {
+        let (_file, s, entry) = store();
+        s.set_session_codex_thread(entry, "entry-native").unwrap();
+        let eight = s
+            .new_core_answer_show(100, entry, "d-e0000000007", "100:8", "from eight")
+            .unwrap();
+        let nine = s
+            .new_core_answer_show(100, entry, "d-e0000000007", "100:9", "from nine")
+            .unwrap();
+        assert_ne!(eight, nine);
+        assert!(
+            s.new_core_answer_show(100, entry, "d-e0000000007", "100:8", "changed")
+                .is_err()
+        );
+        let page = s
+            .interaction_presentation_page_publications(
+                100, entry, 0, 0, None, None, None, None, false,
+            )
+            .unwrap();
+        let answers = page["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|i| i["kind"] == "integrator_answer")
+            .count();
+        assert_eq!(answers, 2, "{page}");
     }
 
     #[test]

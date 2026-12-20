@@ -2495,8 +2495,10 @@ pub(super) async fn dispatch(app: &App, id: &str, human: i64) -> Result<()> {
     let door = app.shared.engine_flag.door(i.target)?;
     // #1785: the human's message routed from DaimonApp (web or voice) is
     // journaled with its return address: the new core answers it in the app,
-    // through this Gateway. It stays queued here (queue recovery admits it
-    // again, a duplicate in the journal), as a journaled request does.
+    // through this Gateway. Once journaled it is settled here (its journal
+    // receipt kept), so no queue recovery admits it again; a crash before
+    // that admits it again under the same key, which the flag and the core
+    // refuse.
     if request.is_none() && app.shared.engine_flag.foreign(i.target)? {
         let source = app.shared.store.interaction_source(&i.id, human)?;
         if source.channel == "conversation" && source.origin.message_id.is_none() {
@@ -2516,6 +2518,9 @@ pub(super) async fn dispatch(app: &App, id: &str, human: i64) -> Result<()> {
             )?;
             let _confirm = app.shared.engine_flag.confirm_on_drop(route);
             if route == crate::engine_flag::Route::Journaled {
+                app.shared
+                    .store
+                    .interaction_journaled_for_new_core(&i.id, human, &dedup)?;
                 return Ok(());
             }
         }
