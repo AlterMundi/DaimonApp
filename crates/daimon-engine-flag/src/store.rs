@@ -367,9 +367,10 @@ impl FlagStore {
 
     /// The conversation of the new engine a selector names: its key
     /// (`CHAT:THREAD`) or its name, case-insensitive, with or without a
-    /// leading `#`. Only one the new engine owns, with no handover in
-    /// progress, and only when exactly one matches; otherwise `None` (the
-    /// old engine resolves it).
+    /// leading `#`. A selector in the form of a key is only a key, never
+    /// a title that reads like one (#1783 review). Only one the new engine
+    /// owns, with no handover in progress, and only when exactly one
+    /// matches; otherwise `None` (the old engine resolves it).
     pub fn conversation_named(
         &self,
         selector: &str,
@@ -384,10 +385,17 @@ impl FlagStore {
         let rows = q
             .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
             .collect::<Result<Vec<_>, _>>()?;
+        // A key is compared in its canonical form (#1783 review, round 4):
+        // `100:007`, `+100:7` and `100:7` name the same conversation.
+        let explicit = canonical_key(&wanted);
         let mut found = Vec::new();
         for (id, name) in rows {
-            if id.to_lowercase() != wanted && name.trim_start_matches('#').to_lowercase() != wanted
-            {
+            let named = if explicit.is_some() {
+                canonical_key(&id) == explicit
+            } else {
+                name.trim_start_matches('#').to_lowercase() == wanted
+            };
+            if !named {
                 continue;
             }
             let key = ConversationKey::new(&id);
@@ -608,6 +616,25 @@ impl FlagStore {
         tx.commit()?;
         Ok((outcome, admission))
     }
+}
+
+/// The chat and thread a selector names when it is an explicit conversation
+/// key, `CHAT:THREAD` (integers, with or without a leading `#`): such a
+/// selector is only ever a key, never a title that reads like one, on every
+/// route it takes (#1783 review).
+pub fn explicit_key(selector: &str) -> Option<(i64, i64)> {
+    let (chat, thread) = selector.trim().trim_start_matches('#').split_once(':')?;
+    Some((chat.parse().ok()?, thread.parse().ok()?))
+}
+
+/// The one canonical form of a selector that is an explicit conversation
+/// key (#1783 review, round 4): `CHAT:THREAD` with both integers written as
+/// decimals with no sign but a minus and no leading zeros, so `100:007`,
+/// `+100:7` and `#100:7` are all `100:7`. Every route compares keys in this
+/// form, the catalog and the requester alike. `None` when the selector is
+/// not a key.
+pub fn canonical_key(selector: &str) -> Option<String> {
+    explicit_key(selector).map(|(chat, thread)| format!("{chat}:{thread}"))
 }
 
 #[allow(clippy::too_many_arguments)]

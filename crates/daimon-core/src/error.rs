@@ -63,3 +63,14 @@ pub enum CoreError {
     #[error("delivery {0} cannot take this receipt in its current state")]
     DeliveryTransition(DeliveryId),
 }
+
+impl CoreError {
+    /// The core could not write the record (the store, an encoding, a file):
+    /// nothing of the operation was kept, and the same record may land on a
+    /// later try. Every other error is the core's answer to the operation
+    /// itself (unknown, or not in a state that takes it), which a retry
+    /// cannot change (see [`crate::report`]).
+    pub fn unrecorded(&self) -> bool {
+        matches!(self, Self::Store(_) | Self::Encoding(_) | Self::Io(_))
+    }
+}

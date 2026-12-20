@@ -105,6 +105,7 @@ K30 The images of a message reach Antigravity; one that is not at hand refuses
 K31 With an owner's list Antigravity gets the servers of it, and permission for
     their tools only, whether it calls them by name or through call_mcp_tool;
     where it would start servers of its own it is not started (#1629, #1620).
+    It keeps agy's default customizations unless `customizations=none`.
 K40 Muse gets the standing identity at system rank at every start, resume and
     workspace change, never in a prompt, and a turn whose log does not show it
     is uncertain. Without the subscription account no prompt is sent (#1631).
@@ -1537,7 +1538,8 @@ def k31():
         assert a.record()['asked'] == {'run_command': 'allow_once', 'malformed': 'reject_once', 'daimon/goal_get': yes,
                                        'good/digest': yes, 'good/other': no, 'elsewhere/x': no}, a.record()['asked']
         given = ['daimon', 'good', 'leaky', 'plain', 'remote']
-        assert a.record()['argv'] == ['--include-default-customizations=false'], a.record()['argv']
+        # agy keeps its default customizations (its skills, its swarm plugin).
+        assert a.record()['argv'] == [], a.record()['argv']
         a.w.send({'op': 'relocate', 'workspace': str(a.ws)})
         assert a.w.wait('relocated', 10), 'not relocated'
         a.open(native)
@@ -1554,6 +1556,22 @@ def k31():
         assert a.open(native, [])['event'] == 'opened'
         a.run('t2', 'Work [fixture:asks=mine/x]')
         assert a.record()['asked']['mine/x'] == yes, a.record()['asked']
+
+
+def k31_customizations():
+    """`customizations=none` turns agy's default customizations off, with a
+    list or without one; another value refuses the start."""
+    with Agy() as a:
+        listed_none = ['--mcp-servers', owner_list(a.root, []), '--env', f'HOME={a.root}']
+        off = ['--include-default-customizations=false']
+        for extra in (listed_none, []):
+            for value, argv in (('none', off), ('default', [])):
+                for old in a.state.glob('native-*.json'):
+                    old.unlink()
+                assert a.open(None, [*extra, '--option', f'customizations={value}'])['event'] == 'opened'
+                assert a.record()['argv'] == argv, (value, a.record()['argv'])
+        refused = a.open(None, ['--option', 'customizations=off'])
+        assert refused['event'] == 'open_failed' and 'customizations' in refused.get('reason', ''), refused
 
 
 def k31_early():
@@ -3699,6 +3717,7 @@ def main():
                      ('K25 a worker that could not finish writing who it is can still be ended', k25_short),
                      ('K31 the owner\'s MCP servers reach Antigravity, and no other\'s tools are allowed', k31),
                      ('K31 nothing is granted before the session is set up', k31_early),
+                     ('K31 customizations=none turns agy\'s default customizations off', k31_customizations),
                      ('K26 Antigravity has its identity at system rank, also after a resume', k26),
                      ('K27 Antigravity runs the chosen model and effort', k27),
                      ('K28 Antigravity\'s own turns are published once, with their owner or none', k28),

@@ -364,6 +364,21 @@ impl Core {
             self.send(sid, Request::Interrupt { turn: turn.clone() });
             return;
         }
+        // A continuation goes only to the goal it was decided for, as it is
+        // now: paused, cleared or changed while the adapter prepared, its
+        // prompt is withdrawn, and what comes next is the human's (as the
+        // kit's own check before it gives a granted continuation).
+        if let crate::model::TurnKind::Continuation { goal_revision } = t.kind {
+            let current = self.state.goals.get(&t.conversation).is_some_and(|g| {
+                g.status == crate::model::GoalStatus::Active && g.revision == goal_revision
+            });
+            if !current {
+                self.finish_withdrawn(&t);
+                self.resume.remove(&t.conversation);
+                self.send(sid, Request::Interrupt { turn: turn.clone() });
+                return;
+            }
+        }
         // Exposure is recorded (and committed) before commit is sent.
         for mut a in self.attempts_of(turn) {
             if a.state == AttemptState::Pending {
