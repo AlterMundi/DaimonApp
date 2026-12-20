@@ -250,7 +250,11 @@ impl Acp {
                             .map_or_else(|| Ok(value["result"].clone()), |e| Err(e.clone()));
                     }
                     if value.get("id").is_some() && value.get("method").is_some() {
-                        self.answer_request(&value);
+                        // No prompt runs here: what it lets start is known
+                        // work all the same (#1791 review r5).
+                        if self.answer_request(&value) {
+                            self.note_daemon(&value["params"]["toolCall"]);
+                        }
                     }
                 }
                 Waited::Took(_) => {}
@@ -649,6 +653,21 @@ impl Acp {
         self.note_daemon(call);
     }
 
+    /// A request of the agent, answered. A daemon it lets run is known work
+    /// from that moment, also when no prompt of ours is open (a turn of the
+    /// agent's own): no update may ever tell of it (#1791 review r5).
+    fn request(&mut self, v: &Value, out: &mut Vec<Native>) {
+        if !self.answer_request(v) {
+            return;
+        }
+        let call = &v["params"]["toolCall"];
+        if self.prompt.is_some() {
+            self.allowed(call, out);
+        } else {
+            self.note_daemon(call);
+        }
+    }
+
     /// The open prompt is over. `unfinished`: not in order, and its work in
     /// the background may go on.
     fn prompt_over(&mut self, unfinished: bool) {
@@ -908,9 +927,7 @@ impl Backend for Acp {
             if v["method"] == "session/request_permission" {
                 self.reached(&mut out);
             }
-            if self.answer_request(&v) && self.prompt.is_some() {
-                self.allowed(&v["params"]["toolCall"], &mut out);
-            }
+            self.request(&v, &mut out);
             return out;
         }
         if v["method"] == "session/update" {

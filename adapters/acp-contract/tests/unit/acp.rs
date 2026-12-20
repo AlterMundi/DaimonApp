@@ -189,3 +189,54 @@ fn a_tool_allowed_to_run_keeps_the_prompt_from_rest_until_it_is_seen() {
     acp.prompt_over(false);
     assert!(acp.granted.is_empty());
 }
+
+/// Review r5 of #1791: a daemon the agent was allowed to run between our
+/// prompts, in a turn of its own that tells nothing more of it, is known work
+/// for the life of the process: a later prompt that works is not at rest.
+#[test]
+fn a_daemon_allowed_between_prompts_keeps_a_later_prompt_from_rest() {
+    let mut acp = Acp {
+        grants: Grants::All,
+        ..prompting()
+    };
+    let mut out = Vec::new();
+    // t1 ends.
+    acp.prompt_over(false);
+    // In its own turn the agent asks to run a daemon, is allowed once, and
+    // sends no update of it.
+    let ask = json!({ "jsonrpc": "2.0", "id": "ask-1", "method": "session/request_permission",
+        "params": { "sessionId": "s", "toolCall": { "toolCallId": "ask-1", "name": "run_command",
+                    "rawInput": { "CommandLine": "npm run dev", "IsDaemon": true } },
+                    "options": [{ "optionId": "allow_once", "kind": "allow_once", "name": "Allow" },
+                                { "optionId": "reject_once", "kind": "reject_once", "name": "Reject" }] } });
+    acp.request(&ask, &mut out);
+    assert!(acp.own_daemons.contains("ask-1"), "{:?}", acp.own_daemons);
+    // t2 enters, and the agent works on it.
+    acp.prompt = Some("p2".into());
+    acp.now = Some(Left {
+        asker: None,
+        unfinished: false,
+        daemons: HashSet::new(),
+    });
+    acp.started = false;
+    acp.reached(&mut out);
+    assert!(!acp.at_rest(), "a cancel would end the daemon");
+    acp.prompt_over(false);
+    assert!(!acp.own_daemons.is_empty(), "it goes on after t2 as well");
+    // A refused one, or one that is no daemon, leaves nothing.
+    for (grants, name, daemon) in [
+        (Grants::Nothing, "run_command", true),
+        (Grants::All, "read_file", false),
+    ] {
+        let mut acp = Acp {
+            grants,
+            antigravity: true,
+            ..Acp::default()
+        };
+        let mut ask = ask.clone();
+        ask["params"]["toolCall"]["name"] = json!(name);
+        ask["params"]["toolCall"]["rawInput"]["IsDaemon"] = json!(daemon);
+        acp.request(&ask, &mut out);
+        assert!(acp.own_daemons.is_empty(), "{name}");
+    }
+}

@@ -201,6 +201,9 @@ K88 While a live Antigravity setter waits for its answer, what the agent sends
 K90 A turn asked to stop at rest (contract 1.11) is not stopped before the
     agent took its prompt: Antigravity, which says nothing for a while after
     a prompt, gets its cancel only once it works on it (#1791 review r2).
+K91 A daemon Antigravity was allowed to start between two turns, in a turn of
+    its own that tells nothing more of it, keeps a later turn from rest: a
+    stop at rest does not cut it (#1791 review r5).
 K70 If the power goes once the harness has a prompt or a steer, the journal that
     the disk still has says that it may have been given.
 K77 A worker dies after its journal says that the prompt may have been given,
@@ -1660,6 +1663,21 @@ def k90():
         assert 'before_work' not in cancels, (cancels, got)
         # At rest once it works on it: stopped then, nothing cut.
         assert cancels == ['at_work'] and got['result'] == 'interrupted', (cancels, got)
+
+
+def k91():
+    with Agy() as a:
+        a.open()
+        assert answer(a.run('t1', 'Hello [fixture:own_daemon=1]')), a.seen
+        end = time.time() + 10
+        while time.time() < end and a.record().get('own_daemon') is None:
+            time.sleep(0.05)
+        assert a.record().get('own_daemon') == 'allow_once', a.record()
+        a.submit('t2', 'Job [fixture:quiet_start=200,step_words=1,slow=1500]')
+        a.w.send({'op': 'interrupt_at_rest', 'turn': 't2'})
+        got = a.outcome('t2')
+        # Not at rest: the daemon would end with a cancel.
+        assert a.record().get('cancels', []) == [] and got['result'] == 'completed', (a.record().get('cancels'), got)
 
 
 def k88():
@@ -3742,6 +3760,7 @@ def main():
                      ('K87 a correction for Antigravity waits for the next turn', k87),
                      ('K88 what agy sends while a setter waits keeps its turn', k88),
                      ('K90 a turn asked to rest is not stopped before the agent took its prompt', k90),
+                     ('K91 a daemon allowed between turns keeps a later turn from rest', k91),
                      ('K30 images reach Antigravity', k30),
                      ('K40 Muse has its identity at system rank and runs on the subscription only', k40),
                      ('K41 the owner\'s MCP servers reach Muse, and no others', k41),

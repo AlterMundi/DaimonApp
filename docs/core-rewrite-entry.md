@@ -117,7 +117,9 @@ every topic of every daimon whose adapter declares `interrupt_at_rest` and not
   call the harness reported is open; the ACP adapter also until the agent
   sent something for the prompt, the prompt is not held behind a turn of the
   agent's own, no tool call the agent was allowed to run is still unreported,
-  and no daemon (`IsDaemon`, also one started by a turn of the agent's own)
+  and no daemon (`IsDaemon`, also one started by a turn of the agent's own,
+  known from the moment the agent was allowed to run it, with or without a
+  prompt open, for the life of the process, #1791 review r5)
   or unfinished work of any prompt is in the background. Then it sends
   `session/cancel`. Where that moment does not come, the turn ends by
   itself, and the message runs after it, as before.
