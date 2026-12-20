@@ -86,7 +86,10 @@ cannot act out.
    nothing more; but that end is the same as an empty end of its own, and a
    cancelled answer to the later prompt says nothing of a Stop. With no
    evidence that names the steer, a message written while agy works waits
-   for the next turn (#1758 review). ACP marks no end of a message either:
+   for the next turn (#1758 review). From contract 1.11 that turn comes at
+   once: the core asks the running one to end at rest, and the adapter sends
+   `session/cancel` only once no tool, daemon or held prompt would be cut
+   (`docs/core-rewrite-entry.md`, "A message during a turn"). ACP marks no end of a message either:
    agy ends each model step with its `usage_update`, and what the step
    wrote is delivered then, also while the turn waits on a command or a
    subagent. (Qwen Code and MiniMax Code are dropped from the

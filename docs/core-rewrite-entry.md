@@ -20,7 +20,7 @@ core (`crates/daimon-core`) for the conversations the engine flag names
 | Telegram and DaimonApp reach the same owner | The old engine stays the only Telegram poller and DaimonApp backend; every one of its entry points already resolves the owner from the flag (M4) and journals the conversation's items for `new` |
 | Ingress held while the entry is down, recovered there | The flag's ingress journal: claim, apply once under the transport's key, ack; reserved-and-unapplied items are applied again on start. A pass whose reserved items cannot be read is aborted before any fresh claim (and no ledger work runs), so a reserved Stop is never overtaken; an item the host did not answer stays pending (review r4) |
 | Reply to the surface it came from | The core's return address; Telegram replies go through the M5 loopback relay (`scripts/m5/telegram_relay.py`, token in a file, only this chat and thread). A long answer is written by the core as ordered, Unicode-safe parts within Telegram's 4,096 UTF-16-unit limit (`daimon_core::segment`), each a delivery with the answer's destination and coverage and its own receipt, before anything is posted; the covered original settles only once every part is published, and a part is never reposted after a restart or an ambiguous answer (review r4) |
-| Topics a conversation creates (#1778) | The controller's `create_topic {name}` (an MCP tool), from any turn of the conversation, with no human original: the core records the creation at once (`requested`); the entry, after every reply owed and within the same pace and 429 hold, marks it `creating`, posts `createForumTopic` in its own chat through the relay, records the new topic's owner as the new engine in the flag store (`assign CHAT:THREAD new`) before the conversation hears of it, and reports `created {thread}`; a refusal is `failed`, a lost answer (or a restart while posting) is `uncertain`, never posted again. However it ends, the conversation is told once with a message of the core. The relay lets `createForumTopic` only in its chat, with a name and an optional icon. Provisioning the new topic's entry is a host step (a state directory with `entry.json`, `mcp-servers.json` and `relay.env`, its two units and its door, and the door in the Gateway's `[engine_flag] doors` while the old engine runs). Journey `tests/core_journeys/j_topics.py` |
+| Topics a conversation creates (#1778) | The controller's `create_topic {name}` (an MCP tool), from any turn of the conversation, with no human original: the core records the creation at once (`requested`); the entry, after every reply owed and within the same pace and 429 hold, marks it `creating`, posts `createForumTopic` in its own chat through the relay, records the new topic's owner as the new engine in the flag store (`assign CHAT:THREAD new`) before the conversation hears of it, and reports `created {thread}`; a refusal is `failed`, a lost answer (or a restart while posting) is `uncertain`, never posted again. A Stop withdraws a creation not posted yet; one being posted keeps its answer, except that an answer proving it was never posted (a 429, no connection) withdraws it then, a Resume in between included. On a start the writer waits until the ingress has drained the journal and applied every Stop in it, so it never posts ahead of a Stop admitted while the entry was down. However it ends, the conversation is told once with a message of the core. The relay lets `createForumTopic` only in its chat, with a name and an optional icon. Provisioning the new topic's entry is a host step (a state directory with `entry.json`, `mcp-servers.json` and `relay.env`, its two units and its door, and the door in the Gateway's `[engine_flag] doors` while the old engine runs). Journey `tests/core_journeys/j_topics.py` |
 | Files a turn made (#1555) | Deliveries of the core after the text (A.3, *Files*): a PNG or JPEG up to 10 MB as `sendPhoto`, anything else, or a picture Telegram refuses with a 400, as `sendDocument`, through the same relay, which lets an upload only into its own chat and thread. A lost answer leaves the file `uncertain`: told, never sent again by itself. Journey `tests/core_journeys/j_files.py` |
 | A goal that outlives a restart | The core's goal and its pre-continuation check (B4). A goal continues only when the harness's stop hook asks, and no stop hook outlives the process: so when the core opens (an upgrade, a crash, an idle-gated restart), and when a worker that served goes away on its own, every active goal is marked to be resumed by the core itself. Once the session's new worker has opened and the conversation is idle (no turn, nothing queued), the core runs the same check a stop hook's request gets (paused, cleared, stopped, held, fenced, braked or a human message pending: no resume; held or busy: it waits) and starts a turn of kind continuation with the prompt the kit gives a granted continuation, `Continue working on the goal: OBJECTIVE` (now one function, `contract::continuation_prompt`), authored `core`, answered at the conversation's home. Once per idle period: any turn that starts (a queued message, a continuation the stop hook asked for) takes its place, a request beside it is refused as busy, and the loop brake counts it as any continuation, so restarts are no way around the brake. Refused before work it is tried again after the core's retry backoff (or the reset); a Stop drops it. Only harnesses that declare a native goal are resumed. The mark is not stored: the next open derives it again. Tests `crates/daimon-core/tests/goal_resume.rs`; journey `tests/core_journeys/j_goal_resume.py` |
 | Requests across engines | The obligation ledger (ADR 0008, r8-r12) in both directions (below) |
@@ -66,7 +66,8 @@ there a picture has a copy with its ending, by which Claude's tools know it, mad
 anew from the checked file for each message.
 With Claude and Codex such a message is also steered into a running turn, with
 its picture. With the others it waits for the next turn: with Antigravity a
-message of text too (ADR 0009, point 5).
+message of text too (ADR 0009, point 5), but that turn comes at once where the
+harness can stop at rest (see "A message during a turn" below).
 
 Only a voice message is written down, as in the old engine and by the same command.
 `audio` messages and sound sent as documents are files like another, whatever
@@ -91,6 +92,66 @@ shorter clip is. Unlike in the old engine, a caption may come with a clip.
 What is not read is told with its reason, and the caption still arrives.
 Photos sent as an album are separate messages. Journey
 `tests/core_journeys/j_files_in.py`.
+
+## A message during a turn (contract 1.11)
+
+Antigravity and Goose over ACP take no message into a running turn, and a turn
+can run for many minutes (a `cargo test`). So the core emulates the steer, for
+every topic of every daimon whose adapter declares `interrupt_at_rest` and not
+`steer`:
+
+- A person's own message that arrives while a turn runs (received after it
+  started) asks that turn, once, to end at rest (`interrupt_at_rest`, event
+  `rest_requested`, the turn's `rest_requested` in `/v1/observe`). Nothing
+  stops then: the turn goes on, shows its drafts and messages, and is bounded
+  by its deadline as before, with no grace that ends the worker.
+- The core asks only a turn whose originals are all a person's own messages
+  of that conversation, and only once the harness accepted its prompt. A turn
+  that answers a consultation or another conversation's request, integrates a
+  consultation's return or handles a module's event is never ended for a
+  correction: what it owes elsewhere is not given up; it ends by itself and
+  the message runs after it (#1791 review r2). A correction that arrives
+  before the prompt was accepted asks once it is.
+- The adapter stops it only once the harness took the prompt and nothing it
+  started still runs. The kit waits until the turn is accepted and no tool
+  call the harness reported is open; the ACP adapter also until the agent
+  sent something for the prompt, the prompt is not held behind a turn of the
+  agent's own, no tool call the agent was allowed to run is still unreported,
+  and no daemon (`IsDaemon`, also one started by a turn of the agent's own,
+  known from the moment the agent was allowed to run it, with or without a
+  prompt open, for the life of the process, #1791 review r5)
+  or unfinished work of any prompt is in the background. Then it sends
+  `session/cancel`. Where that moment does not come, the turn ends by
+  itself, and the message runs after it, as before.
+- The next turn runs at once with the message(s), each led by
+  `contract::DURING_TURN`: "Este mensaje llegó durante un turno activo; el
+  trabajo en curso no se interrumpió. Evaluálo y seguí según tus instrucciones
+  previas y lo que te dice el mensaje." It is framed only where the turn ended
+  with nothing cut (completed, or stopped at rest); not after a Stop, a hold,
+  the deadline, or a worker lost with the turn.
+- The turn it ended is `interrupted`; what it published stays, and its
+  messages are released as for a Stop, with no notice. The goal it served goes
+  on after the message as after any turn; the core starts no resume beside it.
+- A consultation's return, a request of another conversation and a module's
+  event never ask: they wait for the end. A stopped or held conversation asks
+  nothing; a Stop after the request stops the turn at once.
+
+Why at rest: agy's own change log says that `session/cancel` stops the
+prompt's running tool calls and its subagents and background tasks ("such as
+dev servers"), and a spike on Antigravity's SDK runtime saw a cancel kill the
+running command. The fake agents of the suite do the same
+(`tests/native_fixtures`), and the conformance case
+`steer_emulated_by_a_stop_at_rest` proves on them that a tool running when the
+message arrives is not cut. Limit: a command agy sent to the background whose
+tool call it reports as completed, or a background subagent it does not report
+as a tool call, is not seen by the adapter, and a cancel at rest would end it.
+
+The ACP adapter also adds to the standing identity of Antigravity and Goose:
+"Before you start a long process or tool, first write a short message the
+person can read while you work: what you understood and what you will do." A
+tool call closes the message written before it, which goes out at once as a
+message of the turn (contract 1.7) and reaches Telegram as a progress message.
+Journey `tests/core_journeys/j_emulated_steer.py`.
 
 ## One writer
 
@@ -306,15 +367,14 @@ Codex refuses every tool that declares no annotations (#1633).
 **Antigravity** (#1629) has no setting that turns off its own servers: in `agy`
 1.5.30 `--gemini-dir DIR` hides the user's, but the first turn still starts those
 of the workspace, and 1.5.32 names no switch for them either. So with a list,
-even an empty one, the adapter passes `--include-default-customizations=false`
-and starts or moves the session only where it finds no `mcp_config.json` with a
-server the list does not name, no `plugins/` with anything in it and no
-`plugins.json`: in `config/` of
+even an empty one, the adapter starts or moves the session only where it finds
+no `mcp_config.json` with a server the list does not name, no `plugins/` with
+anything in it and no `plugins.json`: in `config/` of
 the user's directory (`--gemini-dir`, `ANTIGRAVITY_GEMINI_DIR` or
 `HOME/.gemini`), and in `.agents/` and `_agents/` of the workspace and every
 directory above it. Otherwise the session does not open, and the reason names
-the place. `agy` 1.6.0 still starts the servers of those files with the
-switch above, so a server the list names (`daimon_drive` in the owner's
+the place. `agy` 1.6.0 starts the servers of those files with its default
+customizations or without them (below), so a server the list names (`daimon_drive` in the owner's
 `HOME`, for example) is left to it: it is not given again in the session, and
 its tools are granted like the others. The list selects by name: where agy's
 file defines a name the list also names, agy's definition (its command, its
@@ -322,13 +382,32 @@ environment) is the one that runs, not the owner's. The look is taken at each st
 while the agent runs. Where
 `agy` asks for permission, only the tools of the list are granted, whether
 called as `mcp_SERVER_TOOL` or through `call_mcp_tool`.
+
+agy keeps its default customizations: its builtin skills and its builtin
+`swarm` plugin, which its Orchestrator mode (plan and execute, teamwork) works
+with. As every harness, it keeps its native skills unless they compete with the
+shared skills, memory or orchestration. In `agy` 1.6.1 none of them declares an
+MCP server (the `swarm` plugin brings a local board, `swarm_board`, as a
+sidecar), and with a list only the list's tools are granted anyway. The owner may turn
+them off, with a list or without one:
+
+```
+--option customizations=default   the default: agy's own skills and plugins
+--option customizations=none      passes --include-default-customizations=false
+```
+
+Any other value refuses the start. Adapters released before this option
+ignore it and pass `--include-default-customizations=false` whenever there is
+a list, as #1629 made them do.
+
 The options of this profile: `model` and `effort` (selected in every native
 session and read back; a change is a new start of the adapter; a name as
 `agy models` gives it, `gemini-4-neon-high`, is the model and its effort, and
-one agy does not offer refuses the session at once), and
+one agy does not offer refuses the session at once),
 `attachments`, a directory where each original is named by its SHA-256, from
 which the images of a message are read; the entry fills it and names it in the
-adapter's command line (#1554); and `account`, for several accounts (#1691, below).
+adapter's command line (#1554); `account`, for several accounts (#1691, below);
+and `customizations` (above).
 
 **Muse** (#1631) refuses servers given per session, so each listed server is a
 setting of its process (`muse serve -c mcpServers.NAME={...}`), and Muse starts
@@ -453,6 +532,24 @@ start only the listed servers refuses to start with one, even an empty one:
 
 `goose`, which is pending for the next stage (#1632, do not start before
 Nicolás launches it); it needs the same proof with its real program.
+
+### Shared skills for harnesses without plugins
+
+Claude takes the owner's skill catalog as a plugin (`adapter.plugins`).
+Antigravity and Codex take no Claude plugin, so the catalog is given to them
+as one more MCP server of the owner's list:
+`scripts/core/shared_skills_mcp.py --skills DIR`, with one read-only tool,
+`shared_skill`. Without a name it lists the catalog (name and description);
+with a name it gives that skill's `SKILL.md`. This is what the old engine's
+worker gave agy (`adapters/acp/shared-skills.mjs`), with the same bounds:
+a catalog of this user's that others cannot write, at most 128 skills, and
+32 KiB per skill. Nothing outside the catalog is given.
+
+```json
+{"name": "shared_skills", "command": "/usr/bin/python3",
+ "args": ["-I", "-B", "RELEASE/scripts/shared_skills_mcp.py", "--skills", "/home/debian/.agents/skills"],
+ "harnesses": ["antigravity", "codex"]}
+```
 
 ## The Claude account pool (#1628)
 
@@ -641,7 +738,15 @@ items wait (order kept).
   involved; a new entry is reachable as soon as it starts. Any other
   selector (a conversation the old engine owns, an unknown or ambiguous
   name) is published for the old engine as below. Journey
-  `tests/core_journeys/j_direct.py`.
+  `tests/core_journeys/j_direct.py`. Review of #1783: a selector in key
+  form (`CHAT:THREAD`) matches only keys, never a title that reads like
+  one; the request, its obligation and its content are one transaction;
+  the asked entry applies `on_behalf` to the requester before it takes the
+  request (a Stop in the requester's journal goes first); and the
+  obligation's author carries the consultation's `depth` and whether it is
+  an `arbiter` consultation, which the received original keeps
+  (`Author::Session`): the five-hop limit holds across entries and an
+  arbiter request is answered once, never forwarded.
 - **New asks another** (#1728; `ask_outside` in the configuration; off
   without it). The core opens a consultation of a conversation it does not
   serve as any other (`outside_consult`) and queues nothing for it. Any turn

@@ -712,6 +712,11 @@
           ],
           "description": "How a turn is stopped. Required: an adapter without it is refused."
         },
+        "interrupt_at_rest": {
+          "default": false,
+          "description": "The adapter can stop a turn at rest (1.11): once nothing that the turn\nstarted still runs, so that no command, tool or work in the background\nis cut ([`Request::InterruptAtRest`]). Without `steer`, the core\nemulates a steer with it: a person's message that comes while a turn\nruns ends that turn at rest, and runs at once in the next one, led by\n[`DURING_TURN`].",
+          "type": "boolean"
+        },
         "native_goal": {
           "anyOf": [
             {
@@ -1705,6 +1710,24 @@
           "properties": {
             "op": {
               "const": "interrupt",
+              "type": "string"
+            },
+            "turn": {
+              "$ref": "#/$defs/TurnId",
+              "description": "Turn."
+            }
+          },
+          "required": [
+            "op",
+            "turn"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Contract 1.11, where `interrupt_at_rest` is declared: stop that turn\nonce the harness took its prompt (accepted) and nothing it started\nstill runs (no tool, command, subagent or work in the background that\na stop would cut, including what the harness was allowed to run and\nhas not reported yet, and daemons of its own turns), and not before. Where that\nmoment does not come, the turn ends by itself. A later\n[`Request::Interrupt`] stops it at once.",
+          "properties": {
+            "op": {
+              "const": "interrupt_at_rest",
               "type": "string"
             },
             "turn": {
