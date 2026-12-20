@@ -644,6 +644,30 @@ items wait (order kept).
   engine before it moved is answered by an event whose requester is
   #Rewrite. The entry receives it once, as an original by `session_result from
   <key>`.
+- **New asks new, directly** (#1778). Each entry names its conversation in
+  the shared flag store at start (`conversations`: id and name). When a
+  consultation's selector names exactly one conversation the new engine owns
+  (its key, or its name case-insensitive, with or without `#`), the asking
+  entry writes it itself in one step: the request already `taken` (the old
+  engine never sees it pending), its obligation (`direct:<requester>:<consultation>`,
+  author with `direct: true` and the consultation) and its bound content.
+  The asked entry's ledger pass takes the open direct obligations addressed
+  to it with the door's checks and reception (`door::take`): ordered behind
+  its journal, refused while a Stop of the requester settles or after it
+  withdrew. Answers return as the same ledger events, delivered by the
+  requester's entry. No old engine, no door and no Gateway restart are
+  involved; a new entry is reachable as soon as it starts. Any other
+  selector (a conversation the old engine owns, an unknown or ambiguous
+  name) is published for the old engine as below. Journey
+  `tests/core_journeys/j_direct.py`. Review of #1783: a selector in key
+  form (`CHAT:THREAD`) matches only keys, never a title that reads like
+  one; the request, its obligation and its content are one transaction;
+  the asked entry applies `on_behalf` to the requester before it takes the
+  request (a Stop in the requester's journal goes first); and the
+  obligation's author carries the consultation's `depth` and whether it is
+  an `arbiter` consultation, which the received original keeps
+  (`Author::Session`): the five-hop limit holds across entries and an
+  arbiter request is answered once, never forwarded.
 - **New asks another** (#1728; `ask_outside` in the configuration; off
   without it). The core opens a consultation of a conversation it does not
   serve as any other (`outside_consult`) and queues nothing for it. Any turn
