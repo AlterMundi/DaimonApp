@@ -114,6 +114,15 @@ pub enum EventKind {
         /// State name.
         state: String,
     },
+    /// A person's message came while a turn ran, on a harness that cannot
+    /// take it into that turn: the core asked the turn to end at rest, so the
+    /// message runs next (contract 1.11, emulated steer).
+    RestRequested {
+        /// The running turn.
+        turn: TurnId,
+        /// The message that asked for it.
+        original: OriginalId,
+    },
     /// A hold was placed, renewed or released.
     Hold {
         /// Hold.

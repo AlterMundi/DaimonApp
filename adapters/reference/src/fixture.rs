@@ -396,6 +396,17 @@ impl Fixture {
             Request::Commit { turn } => self.commit(&turn),
             Request::Steer { turn, input } => self.steer(&turn, input),
             Request::Interrupt { turn } => self.interrupt(&turn),
+            // The fixture runs no tool: a committed turn is always at rest.
+            Request::InterruptAtRest { turn } if self.profile.caps.interrupt_at_rest => {
+                if self
+                    .current
+                    .as_ref()
+                    .is_some_and(|c| c.turn == turn && c.committed)
+                {
+                    self.interrupt(&turn);
+                }
+            }
+            Request::InterruptAtRest { .. } => {}
             Request::GoalSync { goal } => {
                 let revision = goal.revision;
                 self.goal = goal;
