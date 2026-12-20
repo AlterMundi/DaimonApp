@@ -856,6 +856,7 @@ fn a_corrected_continuation_is_not_idle() {
             AdapterEvent::Steered {
                 attempt: input.attempt,
                 ack,
+                unread: false,
             },
         );
         s.event(
@@ -1056,6 +1057,8 @@ fn session() -> Author {
         name: Some("Integradora".into()),
         request: "r1".into(),
         parent: None,
+        depth: 0,
+        arbiter: false,
     }
 }
 

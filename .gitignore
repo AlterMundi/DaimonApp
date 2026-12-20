@@ -10,3 +10,4 @@ tmp-config.toml
 .build-number
 clients/ios/.build/
 clients/ios/.swiftpm/
+__pycache__/

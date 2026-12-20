@@ -26,7 +26,7 @@ pub const CONTROLLER: &str = "daimon";
 /// The report of the latest native start, in the state directory.
 pub const REPORT: &str = "mcp-servers.json";
 /// The harnesses a server can be limited to.
-const HARNESSES: [&str; 5] = ["claude", "codex", "goose", "antigravity", "muse"];
+pub(crate) const HARNESSES: [&str; 5] = ["claude", "codex", "goose", "antigravity", "muse"];
 
 /// How a harness reaches a server.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -388,13 +388,18 @@ impl Kit {
                 .is_none_or(|h| h.iter().any(|h| h == harness));
             let ready = match &unread {
                 Some(e) => Err(e.clone()),
-                None if chosen => s.ready(&helper, home, conversation).and_then(|s| {
-                    let size = s.as_ref().map_or(0, Server::size);
-                    room = room.checked_sub(size).ok_or(
-                        "with the servers before it, it is too long to start a harness with",
-                    )?;
-                    Ok(s)
-                }),
+                None if chosen => s
+                    .custody
+                    .as_ref()
+                    .map_or(Ok(()), |c| c.serves(harness))
+                    .and_then(|()| s.ready(&helper, home, conversation))
+                    .and_then(|s| {
+                        let size = s.as_ref().map_or(0, Server::size);
+                        room = room.checked_sub(size).ok_or(
+                            "with the servers before it, it is too long to start a harness with",
+                        )?;
+                        Ok(s)
+                    }),
                 None => Ok(None),
             };
             offer.report.push(match ready {

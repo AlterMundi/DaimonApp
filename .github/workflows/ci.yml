@@ -1023,6 +1023,10 @@ jobs:
           cargo test --locked -p daimon-entry -p daimon-test-entry -p daimon-adapter-reference -p daimon-adapter-kit -p daimon-adapter-claude -p daimon-adapter-codex -p daimon-adapter-acp -p daimon-attention 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-core.txt" cargo
       - name: The shared skills MCP server for harnesses without plugins
         run: python3 -B tests/shared_skills_mcp_io.py
+      - name: DMK of a new-core topic reads as the body of its own harness
+        run: python3 -B tests/topic_dmk_io.py
+      - name: DMK curation for every harness, attributed to the binding's body
+        run: python3 -B tests/dmk_curate_mcp_io.py
       - name: Parity journeys J1-J7, J16 and the flip journeys through the test entry (M2, M3, M4 gates)
         run: |
           set -o pipefail

@@ -28,7 +28,11 @@ standard library (the selector also imports the release's own `dashboard/` and
   `gateway/carry/` (for example `claude-owner-profile.json` and
   `teledaimon.toml`) are copied into each release with the same substitution.
   `daimon-deploy gateway adopt` creates both from the serving profile. It prints
-  any path that still points outside the release root.
+  any path that still points outside the release root. The DMK recall bindings
+  of the being's harness bodies are carried files too (`agy-dmk.json`,
+  `codex-dmk.json`, `claude-dmk.json`): every release has them, and new-core
+  topics name them through `current/` ([DMK of a
+  topic](core-rewrite-entry.md#dmk-of-a-topic-one-body-per-harness)).
 - **Copies outside the release.** A profile path outside the release that names
   a file the release ships (for example another directory's
   `scripts/matrix_operator.py`) serves that copy instead of the tag. The build logs
