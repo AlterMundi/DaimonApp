@@ -5,6 +5,8 @@ use crate::token::{OAuthClient, TokenSource, token_file};
 #[path = "fake.rs"]
 mod fake;
 
+const AGY_UA: &str = "antigravity/cli/1.6.1 (aidev_client; os_type=linux; arch=amd64; cl=1048171266; auth_method=consumer)";
+
 fn token_at(dir: &std::path::Path, access: &str, expiry: &str) {
     let file = token_file(dir);
     std::fs::create_dir_all(file.parent().unwrap()).unwrap();
@@ -35,6 +37,7 @@ fn bridge(
             source,
             upstream,
             None,
+            AGY_UA,
             Arc::new(move |v| t.lock().unwrap().push(v)),
         )
         .unwrap(),
@@ -147,9 +150,11 @@ fn a_stream_goes_to_code_assist_wrapped_and_comes_back_unwrapped() {
     assert!(events[0].get("response").is_none() && events[0].get("traceId").is_none());
     let seen = seen.lock().unwrap();
     assert_eq!(seen[0].0, "/v1internal:loadCodeAssist");
-    let (path, auth, sent) = &seen[1];
+    let (path, auth, sent, agent) = &seen[1];
     assert_eq!(path, "/v1internal:streamGenerateContent?alt=sse");
     assert_eq!(auth, "Bearer ya29.file");
+    assert_eq!(agent, AGY_UA, "the model call carries agy's User-Agent");
+    assert_eq!(seen[0].3, AGY_UA, "loadCodeAssist carries agy's User-Agent");
     let sent: Value = serde_json::from_str(sent).unwrap();
     assert_eq!(sent["project"], "aicode-consumers");
     assert_eq!(sent["model"], "gemini-3-flash");
@@ -244,4 +249,60 @@ fn nothing_but_generate_content_is_served() {
     assert_eq!(post(&b, "/v1beta/models/m:countTokens", "{}").0, 404);
     assert_eq!(post(&b, "/v1beta/files", "{}").0, 404);
     assert!(seen.lock().unwrap().is_empty());
+}
+
+#[test]
+fn every_call_carries_the_user_agent_given() {
+    let d = tempfile::tempdir().unwrap();
+    token_at(d.path(), "ya29.file", "2999-01-01T00:00:00Z");
+    let (up, seen) = fake::serve(|path, _, _| match path {
+        "/v1internal:loadCodeAssist" => (
+            200,
+            "application/json",
+            r#"{"cloudaicompanionProject":"p"}"#.into(),
+        ),
+        "/v1internal:fetchAvailableModels" => (200, "application/json", r#"{"models":{}}"#.into()),
+        _ => (
+            200,
+            "application/json",
+            r#"{"response":{"candidates":[]}}"#.into(),
+        ),
+    });
+    let (b, _) = bridge(d.path(), &up, "https://oauth2.googleapis.com/token");
+    assert_eq!(
+        post(&b, "/v1beta/models/gemini-4-neon:generateContent", "{}").0,
+        200
+    );
+    let source = TokenSource::new(
+        token_file(d.path()),
+        None,
+        "https://oauth2.googleapis.com/token",
+    )
+    .unwrap();
+    let direct = Bridge::new(source, &up, None, AGY_UA, Arc::new(|_| {})).unwrap();
+    direct.models().unwrap();
+    let seen = seen.lock().unwrap();
+    let paths: Vec<&str> = seen.iter().map(|s| s.0.as_str()).collect();
+    assert_eq!(
+        paths,
+        [
+            "/v1internal:loadCodeAssist",
+            "/v1internal:generateContent",
+            "/v1internal:loadCodeAssist",
+            "/v1internal:fetchAvailableModels",
+        ]
+    );
+    assert!(seen.iter().all(|s| s.3 == AGY_UA), "{seen:?}");
+}
+
+#[test]
+fn a_user_agent_that_is_no_header_value_is_refused() {
+    let d = tempfile::tempdir().unwrap();
+    let source = TokenSource::new(
+        token_file(d.path()),
+        None,
+        "https://oauth2.googleapis.com/token",
+    )
+    .unwrap();
+    assert!(Bridge::new(source, "http://127.0.0.1:9", None, "a\nb", Arc::new(|_| {})).is_err());
 }

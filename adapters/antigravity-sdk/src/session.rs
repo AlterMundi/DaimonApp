@@ -192,6 +192,8 @@ impl Session {
         for (option, flag) in [
             ("oauth-client", "--oauth-client"),
             ("project", "--project"),
+            ("agy", "--agy"),
+            ("user-agent", "--user-agent"),
             ("upstream", "--upstream"),
             ("token-url", "--token-url"),
         ] {
@@ -211,6 +213,10 @@ impl Session {
         });
         let bridge = match ready {
             Some(v) if v["relay"] == "ready" => {
+                // Which User-Agent the bridge sends (agy's, or why not).
+                if v["user_agent"].is_object() {
+                    self.report(kit, "user_agent", &v["user_agent"]);
+                }
                 v["bridge"].as_str().unwrap_or_default().to_string()
             }
             Some(v) => {

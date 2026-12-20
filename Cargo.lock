@@ -267,6 +267,7 @@ dependencies = [
  "base64",
  "daimon-adapter-kit",
  "daimon-core",
+ "memchr",
  "reqwest",
  "serde",
  "serde_json",

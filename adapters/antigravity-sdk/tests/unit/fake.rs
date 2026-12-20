@@ -5,8 +5,9 @@ use std::io::{BufReader, Write};
 use std::net::TcpListener;
 use std::sync::{Arc, Mutex};
 
-/// A recorded request: its path, its authorization header and its body.
-pub type Seen = Arc<Mutex<Vec<(String, String, String)>>>;
+/// A recorded request: its path, its authorization header, its body and its
+/// `User-Agent`.
+pub type Seen = Arc<Mutex<Vec<(String, String, String, String)>>>;
 
 /// Starts the server; its base URL and what it saw.
 pub fn serve(
@@ -20,10 +21,10 @@ pub fn serve(
         for conn in listener.incoming() {
             let Ok(mut conn) = conn else { continue };
             let mut reader = BufReader::new(conn.try_clone().unwrap());
-            let (path, auth, body) = read(&mut reader);
+            let (path, auth, body, agent) = read(&mut reader);
             let n = {
                 let mut l = log.lock().unwrap();
-                l.push((path.clone(), auth, body.clone()));
+                l.push((path.clone(), auth, body.clone(), agent));
                 l.len()
             };
             let (status, kind, out) = answer(&path, &body, n);
@@ -37,7 +38,7 @@ pub fn serve(
     (base, seen)
 }
 
-fn read(r: &mut impl std::io::BufRead) -> (String, String, String) {
+fn read(r: &mut impl std::io::BufRead) -> (String, String, String, String) {
     let mut line = String::new();
     r.read_line(&mut line).unwrap();
     let path = line
@@ -45,7 +46,7 @@ fn read(r: &mut impl std::io::BufRead) -> (String, String, String) {
         .nth(1)
         .unwrap_or_default()
         .to_string();
-    let (mut len, mut auth) = (0, String::new());
+    let (mut len, mut auth, mut agent) = (0, String::new(), String::new());
     loop {
         line.clear();
         r.read_line(&mut line).unwrap();
@@ -57,10 +58,11 @@ fn read(r: &mut impl std::io::BufRead) -> (String, String, String) {
         match k.to_ascii_lowercase().as_str() {
             "content-length" => len = v.trim().parse().unwrap(),
             "authorization" => auth = v.trim().to_string(),
+            "user-agent" => agent = v.trim().to_string(),
             _ => {}
         }
     }
     let mut body = vec![0; len];
     std::io::Read::read_exact(r, &mut body).unwrap();
-    (path, auth, String::from_utf8(body).unwrap())
+    (path, auth, String::from_utf8(body).unwrap(), agent)
 }

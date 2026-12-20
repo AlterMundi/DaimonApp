@@ -32,5 +32,9 @@ tungstenite = { version = "0.28.0", default-features = false, features = ["hands
 # in the lock file through the old engine. MIT OR Apache-2.0.
 reqwest = { version = "0.12.24", default-features = false, features = ["blocking", "json", "rustls-tls"] }
 
+# Finding agy's build stamp in its binary (the User-Agent); already in the
+# lock file. Unlicense OR MIT.
+memchr = "2.8.0"
+
 [dev-dependencies]
 tempfile = "3.23.0"

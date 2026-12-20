@@ -7,7 +7,11 @@
 //! runs here, one per localharness process, on the loopback.
 //!
 //! `--relay LOCALHARNESS [--sha256 HEX] [--storage DIR] [--oauth-client FILE]
-//! [--project P] [--upstream URL] [--token-url URL]`
+//! [--project P] [--agy PATH] [--user-agent UA] [--upstream URL] [--token-url URL]`
+//!
+//! The bridge sends agy's own `User-Agent`: `--user-agent` when given, or
+//! else the one read from the installed agy (`--agy`, or `agy` on `PATH`, or
+//! `$HOME/.local/bin/agy`). Which one is told in the `ready` line.
 //!
 //! localharness gets this process's environment, which is exactly the
 //! adapter's configured one (F16), without any variable that could route a
@@ -30,6 +34,7 @@ use tungstenite::client::IntoClientRequest as _;
 use crate::bridge::{Bridge, CODE_ASSIST};
 use crate::proto;
 use crate::token::{GOOGLE_TOKEN_URL, OAuthClient, TokenSource, token_file};
+use crate::ua;
 
 /// Variables that never reach localharness: each could send a model call to
 /// a billed route (an API key, Vertex, a service account) instead of the
@@ -64,6 +69,10 @@ pub struct RelayArgs {
     pub oauth_client: Option<PathBuf>,
     /// The Code Assist project, when given.
     pub project: Option<String>,
+    /// The installed agy, when given.
+    pub agy: Option<PathBuf>,
+    /// The whole `User-Agent`, when given instead of agy's.
+    pub user_agent: Option<String>,
     /// Code Assist (tests: a loopback server).
     pub upstream: String,
     /// The OAuth token endpoint (tests: a loopback server).
@@ -86,6 +95,8 @@ pub fn parse(argv: &[String]) -> Result<RelayArgs, String> {
             "--storage" => a.storage = value()?,
             "--oauth-client" => a.oauth_client = Some(PathBuf::from(value()?)),
             "--project" => a.project = Some(value()?).filter(|p| !p.is_empty()),
+            "--agy" => a.agy = Some(PathBuf::from(value()?)),
+            "--user-agent" => a.user_agent = Some(value()?).filter(|u| !u.trim().is_empty()),
             "--upstream" => a.upstream = value()?,
             "--token-url" => a.token_url = value()?,
             other => return Err(format!("unknown relay argument {other}")),
@@ -145,7 +156,11 @@ pub fn main(argv: &[String]) -> i32 {
     else {
         return fail("no HOME: the account's token is found by it".into());
     };
-    let bridge = match start_bridge(&relay, &home, &out) {
+    let path = env
+        .iter()
+        .find(|(k, _)| k == "PATH")
+        .map(|(_, v)| v.as_str());
+    let (bridge, user_agent) = match start_bridge(&relay, &home, path, &out) {
         Ok(b) => b,
         Err(e) => return fail(e),
     };
@@ -170,33 +185,49 @@ pub fn main(argv: &[String]) -> i32 {
     };
     line(
         &out,
-        &json!({ "relay": "ready", "bridge": format!("http://127.0.0.1:{bridge}"), "pid": child.id() }),
+        &json!({ "relay": "ready", "bridge": format!("http://127.0.0.1:{bridge}"), "pid": child.id(),
+                 "user_agent": user_agent }),
     );
     let code = pump(ws, &mut child, &out);
     end(&mut child);
     code
 }
 
-fn start_bridge(args: &RelayArgs, home: &Path, out: &Out) -> Result<u16, String> {
+fn start_bridge(
+    args: &RelayArgs,
+    home: &Path,
+    path: Option<&str>,
+    out: &Out,
+) -> Result<(u16, Value), String> {
     let client = args
         .oauth_client
         .as_deref()
         .map(OAuthClient::load)
         .transpose()?;
     let token = TokenSource::new(token_file(home), client, &args.token_url)?;
+    let (user_agent, why_not) =
+        ua::resolve(args.user_agent.as_deref(), args.agy.as_deref(), path, home);
+    let mut chosen = json!({ "user_agent": user_agent, "given": args.user_agent.is_some() });
+    if let Some(e) = &why_not {
+        eprintln!(
+            "relay: agy's User-Agent could not be read, Gemini 4 models will be refused: {e}"
+        );
+        chosen["error"] = json!(e);
+    }
     let told = Arc::clone(out);
     let tell = Arc::new(move |v: Value| line(&told, &v));
     let bridge = Arc::new(Bridge::new(
         token,
         &args.upstream,
         args.project.clone(),
+        &user_agent,
         tell,
     )?);
     let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| format!("the bridge: {e}"))?;
     let port = listener.local_addr().map_err(|e| e.to_string())?.port();
     Arc::clone(&bridge).keep_fresh();
     bridge.serve(listener);
-    Ok(port)
+    Ok((port, chosen))
 }
 
 type Ws = tungstenite::WebSocket<TcpStream>;
@@ -382,6 +413,10 @@ mod tests {
             "/s",
             "--project",
             "p",
+            "--agy",
+            "/bin/agy",
+            "--user-agent",
+            "antigravity/cli/9",
         ]
         .map(String::from)
         .to_vec();
@@ -390,6 +425,8 @@ mod tests {
         assert_eq!(a.sha256.as_deref(), Some("abc"));
         assert_eq!(a.storage, "/s");
         assert_eq!(a.project.as_deref(), Some("p"));
+        assert_eq!(a.agy, Some(PathBuf::from("/bin/agy")));
+        assert_eq!(a.user_agent.as_deref(), Some("antigravity/cli/9"));
         assert_eq!(a.upstream, CODE_ASSIST);
         assert_eq!(a.token_url, GOOGLE_TOKEN_URL);
         assert!(parse(&["/lh".into(), "--what".into()]).is_err());

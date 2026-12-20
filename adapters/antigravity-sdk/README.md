@@ -22,6 +22,32 @@ agy 1.6.1 does for Code Assist (`project`, `model`, `userAgent`, `requestId`,
 `request`), sends it to `daily-cloudcode-pa.googleapis.com` with the account's
 OAuth token, and unwraps `response` from every SSE event on the way back.
 
+## agy's User-Agent
+
+Every call to Code Assist carries agy's own `User-Agent` header. Code Assist
+offers the Gemini 4 models (Carbon, Neon, Hydrogen, Helium) only to it: with a
+bare `antigravity`, `fetchAvailableModels` does not list them and a call to
+`gemini-4-neon-high` answers `404 NOT_FOUND`. agy 1.6.1 sends
+
+```
+antigravity/cli/1.6.1 (aidev_client; os_type=linux; arch=amd64; cl=1048171266; auth_method=consumer)
+```
+
+The relay reads it from the installed agy when it starts, so an update of agy
+needs no change here: the version from `agy --version`, the changelist from
+the build stamp in agy's binary (`changelist N with baseline N`), the system
+and architecture from its Go build settings (`GOOS`, `GOARCH`).
+`auth_method=consumer` is agy's value for a signed-in Google account, the only
+login the bridge uses. agy is `--option agy=PATH`, or else `agy` on the
+adapter's `PATH`, or else `$HOME/.local/bin/agy`. `--option user-agent=...`
+gives the whole header instead. If neither works, the bridge sends
+`antigravity`, says why on stderr, and Gemini 4 models are refused. The header
+chosen (or the reason) is in `agy-sdk-health.json` under `user_agent`.
+`--check-bridge` asks with the same header and lists the models it gets.
+
+Code Assist names Gemini 4 models with their level (`gemini-4-neon-high`, not
+`gemini-4-neon`). The plain name answers 404 with any header.
+
 ## Paid routes are never used
 
 - localharness and every command it runs start with `GEMINI_*`, `GOOGLE_*`
@@ -91,6 +117,9 @@ daimon-agy-sdk-adapter --harness antigravity --profile sdk --state-dir STATE \
   - `effort`: the thinking level.
   - `oauth-client`: the OAuth client file described above.
   - `project`: a Code Assist project instead of the one `loadCodeAssist` gives.
+  - `agy`: the installed agy, read for its `User-Agent` (default: `agy` on
+    `PATH`, then `$HOME/.local/bin/agy`).
+  - `user-agent`: the whole `User-Agent` header, instead of the one read from agy.
   - `storage-dir`: where conversations live (default `STATE/agy-sdk`).
   - `agy-skills`: agy's built-in skills directory (default
     `$HOME/.gemini/antigravity-cli/builtin/skills`).

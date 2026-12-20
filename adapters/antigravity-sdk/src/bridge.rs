@@ -9,7 +9,9 @@
 //! to `https://daily-cloudcode-pa.googleapis.com/v1internal:…` (the host agy
 //! 1.6.1 itself uses) with the account's OAuth bearer, and gives back each
 //! event's `response`. The project is the one `v1internal:loadCodeAssist`
-//! names for the account. Nothing else is served, and the bridge reaches
+//! names for the account. Every call carries agy's own `User-Agent`, read
+//! from the installed agy (`ua`): Code Assist serves Gemini 4 only to it.
+//! Nothing else is served, and the bridge reaches
 //! nothing else than that host and Google's OAuth token endpoint: no Gemini
 //! API key, no Vertex, no Application Default Credentials.
 
@@ -165,6 +167,7 @@ pub struct Bridge {
     token: TokenSource,
     upstream: String,
     project: Mutex<Option<String>>,
+    user_agent: String,
     http: reqwest::blocking::Client,
     tell: Tell,
 }
@@ -172,14 +175,18 @@ pub struct Bridge {
 impl Bridge {
     /// A bridge to `upstream` (Code Assist, or a test server on the loopback)
     /// with this account's token; `project` when the owner gave it, or else
-    /// the one `loadCodeAssist` names.
+    /// the one `loadCodeAssist` names; every call with `user_agent` (agy's
+    /// own, see `ua`).
     pub fn new(
         token: TokenSource,
         upstream: &str,
         project: Option<String>,
+        user_agent: &str,
         tell: Tell,
     ) -> Result<Self, String> {
         allowed_url(upstream, CODE_ASSIST)?;
+        reqwest::header::HeaderValue::from_str(user_agent)
+            .map_err(|_| format!("{user_agent:?} is no header value"))?;
         let http = reqwest::blocking::Client::builder()
             .connect_timeout(Duration::from_secs(15))
             .timeout(None)
@@ -189,6 +196,7 @@ impl Bridge {
             token,
             upstream: upstream.into(),
             project: Mutex::new(project),
+            user_agent: user_agent.into(),
             http,
             tell,
         })
@@ -326,7 +334,7 @@ impl Bridge {
                 .post(&url)
                 .bearer_auth(&token)
                 .header("Content-Type", "application/json")
-                .header("User-Agent", "antigravity")
+                .header("User-Agent", &self.user_agent)
                 .body(body.to_string())
                 .send()
                 .map_err(|e| format!("{method}: {e}"))?;

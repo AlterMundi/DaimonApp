@@ -29,6 +29,7 @@ mod proto;
 mod relay;
 mod session;
 mod token;
+mod ua;
 
 use std::sync::Arc;
 
@@ -130,9 +131,11 @@ impl Backend for AgySdk {
     }
 }
 
-/// `--check-bridge HOME [--oauth-client FILE] [--model M] [--upstream URL]
-/// [--token-url URL]`: whether the account's token can be had (refreshed if
-/// due), its project and the model's quota. No model is called.
+/// `--check-bridge HOME [--oauth-client FILE] [--model M] [--agy PATH]
+/// [--user-agent UA] [--upstream URL] [--token-url URL]`: whether the
+/// account's token can be had (refreshed if due), its project and the
+/// model's quota, asked with the `User-Agent` the relay would send. No model
+/// is called.
 fn check_bridge(argv: &[String]) -> i32 {
     let mut it = argv.iter();
     let Some(home) = it.next() else {
@@ -140,6 +143,7 @@ fn check_bridge(argv: &[String]) -> i32 {
         return 2;
     };
     let (mut client, mut model) = (None, config::DEFAULT_MODEL.to_string());
+    let (mut agy, mut user_agent) = (None::<std::path::PathBuf>, None::<String>);
     let (mut upstream, mut token_url) = (
         bridge::CODE_ASSIST.to_string(),
         token::GOOGLE_TOKEN_URL.to_string(),
@@ -152,6 +156,8 @@ fn check_bridge(argv: &[String]) -> i32 {
         match flag.as_str() {
             "--oauth-client" => client = Some(std::path::PathBuf::from(v)),
             "--model" => model.clone_from(v),
+            "--agy" => agy = Some(v.into()),
+            "--user-agent" => user_agent = Some(v.clone()),
             "--upstream" => upstream.clone_from(v),
             "--token-url" => token_url.clone_from(v),
             _ => {
@@ -169,7 +175,14 @@ fn check_bridge(argv: &[String]) -> i32 {
         let stored = token::read_stored(&file)?;
         let source = token::TokenSource::new(file.clone(), client, &token_url)?;
         let (_, origin) = source.access(None)?;
-        let b = bridge::Bridge::new(source, &upstream, None, Arc::new(|_| {}))?;
+        let path = std::env::var("PATH").ok();
+        let (ua, why_not) = ua::resolve(
+            user_agent.as_deref(),
+            agy.as_deref(),
+            path.as_deref(),
+            std::path::Path::new(home),
+        );
+        let b = bridge::Bridge::new(source, &upstream, None, &ua, Arc::new(|_| {}))?;
         let project = b.project()?;
         let models = b.models()?;
         let m = &models["models"][&model];
@@ -179,6 +192,8 @@ fn check_bridge(argv: &[String]) -> i32 {
                        "file_expiry_ms": stored.expiry, "refreshable": stored.refresh.is_some() },
             "project": project,
             "model": model,
+            "user_agent": ua,
+            "user_agent_error": why_not,
             "quota": m["quotaInfo"],
             "models": models["models"].as_object().map(|o| o.keys().cloned().collect::<Vec<_>>()),
         }))
