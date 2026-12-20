@@ -1766,6 +1766,7 @@ impl Store {
             claude_goal,
             None,
             false,
+            None,
         )
     }
 
@@ -1806,6 +1807,7 @@ impl Store {
             false,
             None,
             true,
+            None,
         )
     }
 
@@ -1851,6 +1853,7 @@ impl Store {
             false,
             Some(arbiter),
             false,
+            None,
         )
     }
 
@@ -1873,6 +1876,7 @@ impl Store {
         claude_goal: bool,
         arbiter: Option<&crate::interaction::arbiter::ArbiterRequest>,
         across: bool,
+        ledger_open: Option<&[String]>,
     ) -> Result<(SessionRequest, Instruction, bool)> {
         // Consult-only arbiter topics: refuse before any durable effect.
         let arbiter_policy = config.and_then(|cfg| cfg.arbiter(target));
@@ -2102,11 +2106,21 @@ impl Store {
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
+        // A conversation of the new engine stands every request on the human
+        // original of its turn, and one original may drive a long goal with
+        // many sequential rounds (Ratios, 2026-12-20). The core bounds its own
+        // consultations (chain depth, loop brake, budget), so for it the limit
+        // is how many are still open on that original, as the ledger says
+        // (`ledger_open`), not how many it ever made: a returned or withdrawn
+        // one frees its place. This engine's own turns keep the lifetime
+        // bound of their original.
+        let open = ledger_open.map(serde_json::to_string).transpose()?;
         let count: i64 = tx.query_row(
             "SELECT count(*) FROM interaction_session_requests
-             WHERE parent_instruction=?1 OR parent_instruction IN (
-                 SELECT target_instruction FROM interaction_session_requests WHERE parent_instruction=?1)",
-            [&root.id],
+             WHERE (parent_instruction=?1 OR parent_instruction IN (
+                 SELECT target_instruction FROM interaction_session_requests WHERE parent_instruction=?1))
+             AND (?2 IS NULL OR (phase='requested' AND id IN (SELECT value FROM json_each(?2))))",
+            params![&root.id, open],
             |r| r.get(0),
         )?;
         if existing.is_none() && count >= MAX_LOCAL_SESSION_DEPENDENCIES {
@@ -3038,12 +3052,20 @@ impl Store {
     /// The human original a request of a conversation the new engine serves
     /// stands on (#1728): the paired human's own Telegram message in that
     /// topic, retained here as its accepted parent. None when it is not one.
+    ///
+    /// `anchor`: the caller is a conversation the new engine owns. One born
+    /// there (a topic the new core created) never had a session in this
+    /// store, and the parent is retained against one: it gets an inert
+    /// anchor, with no native thread and a fresh start forced, which no
+    /// worker of this engine ever runs (the flag routes the topic's input to
+    /// the new engine). A session of another owner is never taken over.
     pub(crate) fn new_engine_parent(
         &self,
         caller: SessionKey,
         human: i64,
         update: i64,
         bot: i64,
+        anchor: Option<&SessionDefaults>,
     ) -> Result<Option<String>> {
         use crate::engine_flag::NEW_ENGINE;
         let mut conn = self.conn.lock().expect("store mutex poisoned");
@@ -3062,6 +3084,9 @@ impl Store {
         else {
             return Ok(None);
         };
+        if let Some(defaults) = anchor {
+            new_engine_anchor_on(&tx, caller, human, defaults)?;
+        }
         let (mut parent, fresh) =
             super::interaction::retain_direct_parent_on(&tx, &source, caller, &self.instance_id)?;
         parent.phase = crate::interaction::TransportPhase::Accepted;
@@ -3082,6 +3107,44 @@ impl Store {
         tx.commit()?;
         Ok(Some(parent.id))
     }
+}
+
+/// The inert session a conversation born on the new engine stands on here
+/// (see [`Store::new_engine_parent`]): created once, only when the topic has
+/// no session at all, for its paired human; no native thread, a fresh start
+/// forced, no title. Nothing when one exists (of any owner: the parent's own
+/// checks then decide).
+fn new_engine_anchor_on(
+    tx: &Connection,
+    key: SessionKey,
+    human: i64,
+    defaults: &SessionDefaults,
+) -> Result<()> {
+    let now = now_string();
+    let add_dirs = serde_json::to_string(&path_vec_to_strings(&defaults.add_dirs))?;
+    tx.execute(
+        "INSERT INTO sessions(
+            chat_id, thread_id, session_title, codex_thread_id, force_fresh_thread, cwd, model, reasoning_effort,
+            session_prompt, sandbox_mode, approval_policy, search_mode, add_dirs_json, creator_user_id, busy,
+            last_assistant_text, created_at, updated_at)
+         SELECT ?1, ?2, NULL, NULL, 1, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 0, NULL, ?12, ?12
+         WHERE ?2 > 0 AND NOT EXISTS(SELECT 1 FROM sessions WHERE chat_id=?1 AND thread_id=?2)",
+        params![
+            key.chat_id,
+            key.thread_id,
+            defaults.cwd.display().to_string(),
+            defaults.model,
+            defaults.reasoning_effort,
+            defaults.session_prompt,
+            defaults.sandbox_mode,
+            defaults.approval_policy,
+            defaults.search_mode.as_codex_value(),
+            add_dirs,
+            human,
+            now
+        ],
+    )?;
+    Ok(())
 }
 
 /// Core M4 (review r11): open session requests (`requested`), of one
@@ -5767,6 +5830,120 @@ mod tests {
             .unwrap();
         assert_eq!(human_parent(&call.id), None);
         assert_eq!(human_parent(&onward.id), None);
+    }
+
+    /// A conversation born on the new engine (a topic the new core created,
+    /// BrainStorm, 2026-12-20) has no session in this store. Its request to
+    /// a topic of this engine, named by that topic's whole title, stands on
+    /// the human's message through an inert anchor, created once; a long
+    /// round of requests on that one message is bounded by those still open
+    /// in the ledger, not by all it ever made.
+    #[test]
+    fn a_conversation_born_on_the_new_engine_asks_a_topic_by_its_title() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let defaults = super::super::tests::defaults();
+        let store = Store::open(file.path(), &[100], &defaults).unwrap();
+        let (topic, _, _, profile) = paired_codex_handoff_fixture(&store);
+        let born = SessionKey::new(100, Some(20));
+        let update: crate::telegram::Update = serde_json::from_value(json!({
+        "update_id": 900, "direct_human_text": true, "message": {
+            "message_id": 900, "message_thread_id": 20,
+            "from": {"id": 100, "is_bot": false, "first_name": "Human"},
+            "chat": {"id": 100, "type": "supergroup"}, "text": "Send this to Wiggle Stash.",
+        }}))
+        .unwrap();
+        store.admit_update(&update).unwrap();
+        let parent = |anchor| store.new_engine_parent(born, 100, 900, 1, anchor);
+        let refused = parent(None).unwrap_err().to_string();
+        assert!(refused.contains("not an owned bound session"), "{refused}");
+        let first = parent(Some(&defaults)).unwrap().unwrap();
+        assert_eq!(parent(Some(&defaults)).unwrap(), Some(first.clone()));
+        let anchors = store
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT count(*), max(codex_thread_id IS NULL AND force_fresh_thread=1)
+                 FROM sessions WHERE chat_id=100 AND thread_id=20",
+                [],
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, bool>(1)?)),
+            )
+            .unwrap();
+        assert_eq!(anchors, (1, true));
+
+        // Named by its whole title, as the human calls it.
+        store
+            .set_session_title(topic.key, Some("Wiggle Stash"))
+            .unwrap();
+        assert_eq!(
+            store
+                .interaction_select(&profile, "wiggle   STASH")
+                .unwrap(),
+            vec![topic.key]
+        );
+        assert_eq!(
+            store.interaction_select(&profile, "SysOps").unwrap(),
+            vec![topic.key]
+        );
+        assert!(
+            store
+                .interaction_select(&profile, "Wiggle")
+                .unwrap()
+                .is_empty()
+        );
+        // #1815 review: a selector shaped like a stable one, or the entry
+        // alias, that names no target is never read as a title, even one
+        // that is exactly that text.
+        for shaped in ["t9999", "T9999", " t9999 ", "general", "GENERAL"] {
+            store
+                .set_session_title(topic.key, Some(shaped.trim()))
+                .unwrap();
+            assert!(
+                store
+                    .interaction_select(&profile, shaped)
+                    .unwrap()
+                    .is_empty(),
+                "{shaped:?} was read as a title"
+            );
+        }
+        store
+            .set_session_title(topic.key, Some("Wiggle Stash"))
+            .unwrap();
+
+        let ask = |n: usize, open: &[String]| {
+            store.session_request_admission(
+                born,
+                100,
+                crate::engine_flag::NEW_ENGINE,
+                &format!("c-{n}"),
+                &first,
+                &format!("c-{n}"),
+                topic.key,
+                "A question of the round.",
+                &Default::default(),
+                None,
+                Some(&profile),
+                Some(false),
+                None,
+                false,
+                None,
+                false,
+                Some(open),
+            )
+        };
+        let mut ids = Vec::new();
+        for n in 0..(MAX_LOCAL_SESSION_DEPENDENCIES as usize + 4) {
+            // The ledger closed every earlier one.
+            let (call, _, fresh) = ask(n, &[]).unwrap();
+            assert!(fresh && call.caller == born);
+            ids.push(call.id);
+        }
+        // All still open: the limit holds.
+        let over = ask(99, &ids).unwrap_err();
+        assert!(
+            over.downcast_ref::<SessionDependencyLimit>().is_some(),
+            "{over:#}"
+        );
     }
 
     /// #1694: a result longer than the sender's adapter takes in one handoff

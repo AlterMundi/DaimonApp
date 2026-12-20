@@ -14,11 +14,12 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
 use crate::contract::AdapterEvent;
-use crate::engine::{Core, Effect};
+use crate::engine::{Core, Effect, Watch, look};
 use crate::error::CoreError;
-use crate::ids::{Clock, HarnessName, SessionId, Timestamp};
+use crate::ids::{Clock, ConversationId, HarnessName, SessionId, Timestamp};
 use crate::model::TurnState;
 use crate::process::ProcessId;
+use crate::report::{PendingReports, Report};
 
 /// Builds the command of a session's adapter worker. The command gets an
 /// explicit environment only: nothing ambient reaches the adapter (F16).
@@ -77,6 +78,29 @@ pub struct Host {
     unreaped: Vec<Killed>,
     /// Fault injection: reaping attempts that fail.
     fail_waits: u32,
+    /// Checks of waiting goals running on their threads, with the flag that
+    /// cancels each.
+    watches: HashMap<u64, std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    /// Checks that ended and whose end the core has not recorded yet
+    /// ([`crate::report`]): only the record is retried, never the check.
+    watched: PendingReports<Watched>,
+}
+
+/// The end of one check of a waiting goal's condition, as the host saw it.
+struct Watched {
+    conversation: ConversationId,
+    check: u64,
+    outcome: Result<Option<String>, String>,
+}
+
+impl Report for Watched {
+    fn operation(&self) -> String {
+        format!("check {} of {}", self.check, self.conversation)
+    }
+
+    fn record(&self, core: &mut Core, now: Timestamp) -> Result<(), CoreError> {
+        core.watched(now, &self.conversation, self.check, self.outcome.clone())
+    }
 }
 
 /// A worker killed and not yet seen to end.
@@ -142,6 +166,8 @@ impl Host {
             resync: Vec::new(),
             unreaped: Vec::new(),
             fail_waits: 0,
+            watches: HashMap::new(),
+            watched: PendingReports::new(),
         };
         host.apply();
         host
@@ -213,8 +239,74 @@ impl Host {
                             self.report_end(&session);
                         }
                     }
+                    Effect::Watch {
+                        conversation,
+                        check,
+                        watch,
+                    } => self.watch(conversation, check, watch),
+                    Effect::Unwatch { check } => {
+                        if let Some(cancel) = self.watches.get(&check) {
+                            cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                        }
+                    }
                 }
             }
+        }
+    }
+
+    /// Checks a waiting goal's condition on a thread of its own (a command
+    /// may take its bounded time) and reports it on the host thread.
+    fn watch(&mut self, conversation: ConversationId, check: u64, watch: Watch) {
+        self.note(format!("?? {conversation} watch {check}: {watch:?}"));
+        let tx = self.tx.clone();
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.watches.insert(check, cancel.clone());
+        let whose = conversation.clone();
+        let spawned = std::thread::Builder::new()
+            .name("goal-watch".into())
+            .spawn(move || {
+                let outcome = look(&watch, &cancel);
+                let _ = tx.send(Inbound::Call(Box::new(move |host: &mut Host| {
+                    host.watch_ended(&conversation, check, outcome);
+                })));
+            });
+        // No thread: the check ends now, not checked, and is tried again.
+        if let Err(e) = spawned {
+            self.watch_ended(&whose, check, Err(format!("no thread for the check: {e}")));
+        }
+    }
+
+    /// A check ended (or never ran): the core is told, which frees its place.
+    /// Its end is held until the core records it (review of #1798, round 4):
+    /// a failed record is retried on every step, and the check is not run
+    /// again for it.
+    fn watch_ended(
+        &mut self,
+        conversation: &ConversationId,
+        check: u64,
+        outcome: Result<Option<String>, String>,
+    ) {
+        self.watches.remove(&check);
+        self.watched.hold(Watched {
+            conversation: conversation.clone(),
+            check,
+            outcome,
+        });
+        self.record_watched();
+    }
+
+    /// Asks the core to record the ends of checks it has not recorded yet.
+    fn record_watched(&mut self) {
+        if self.watched.is_empty() {
+            return;
+        }
+        let now = self.now();
+        let done = self.watched.record(&mut self.core, now);
+        for (operation, e) in done.settled {
+            self.note(format!("!! {operation}: settled already ({e})"));
+        }
+        if let Some((operation, e)) = done.failed {
+            self.note(format!("!! {operation}: {e}; its end is reported again"));
         }
     }
 
@@ -384,6 +476,7 @@ impl Host {
             }
         }
         self.reap();
+        self.record_watched();
         for session in std::mem::take(&mut self.resync) {
             if let Err(e) = self.core.on_adapter_exit(now, &session) {
                 self.note(format!("!! resync {session}: {e}"));

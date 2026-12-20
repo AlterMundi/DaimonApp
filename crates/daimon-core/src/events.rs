@@ -93,6 +93,20 @@ pub enum EventKind {
         /// New session.
         session: SessionId,
     },
+    /// A conversation's native session was renewed on the same harness: a
+    /// new session at a new revision, the old one archived read-only.
+    SessionRenewed {
+        /// Conversation.
+        conversation: ConversationId,
+        /// The archived session.
+        previous: SessionId,
+        /// New session.
+        session: SessionId,
+        /// Who decided it.
+        by: crate::model::Author,
+        /// Why.
+        reason: String,
+    },
     /// A session changed state.
     SessionState {
         /// Session.

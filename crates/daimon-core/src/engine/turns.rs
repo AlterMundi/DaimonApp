@@ -178,6 +178,7 @@ impl Core {
                     .is_some_and(|t| t.session == *sid)
                 {
                     self.count_idle(&turn, &result, ran_tool);
+                    self.back_off_idle(&turn, &result, ran_tool);
                     self.stopped_early(&turn, stopped_early);
                     self.finish(&turn, result);
                 }
@@ -220,6 +221,7 @@ impl Core {
             AdapterEvent::ExternalOriginal { id, label, text } => {
                 self.external_original(sid, id, label, text);
             }
+            AdapterEvent::Background { tasks } => self.on_background(sid, tasks),
         }
     }
 
@@ -408,7 +410,24 @@ impl Core {
             .conversations
             .get(&t.conversation)
             .is_some_and(|c| c.stop.is_some());
-        if stopped || t.interrupt_requested.is_some() || self.held(&t.conversation, sid) {
+        // A continuation is exposed only for the goal as it is now: active,
+        // not waiting, at the revision it was checked against (a pause, a new
+        // goal or a wait between Prepare and Prepared withdraws it).
+        let stale_goal = match t.kind {
+            crate::model::TurnKind::Continuation { goal_revision } => {
+                !self.state.goals.get(&t.conversation).is_some_and(|g| {
+                    g.status == crate::model::GoalStatus::Active
+                        && g.waiting.is_none()
+                        && g.revision == goal_revision
+                })
+            }
+            crate::model::TurnKind::Originals => false,
+        };
+        if stopped
+            || stale_goal
+            || t.interrupt_requested.is_some()
+            || self.held(&t.conversation, sid)
+        {
             self.finish_withdrawn(&t);
             self.send(sid, Request::Interrupt { turn: turn.clone() });
             return;
@@ -634,6 +653,7 @@ impl Core {
         let TurnState::Finished { result, .. } = &turn.state else {
             return;
         };
+        self.wake_ended(&turn, result);
         self.resume_ended(
             &turn,
             match result {
@@ -1804,6 +1824,7 @@ impl Core {
 
     /// Deadlines, interrupts past their grace, retries, holds, consultations.
     pub(crate) fn on_tick(&mut self) {
+        self.wait_tick();
         let now = self.now;
         let due: Vec<OriginalId> = self
             .state

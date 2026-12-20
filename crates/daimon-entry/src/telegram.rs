@@ -1135,7 +1135,7 @@ pub(crate) mod writer_tests {
         let effects = core.take_effects();
         let prepare = effects.into_iter().find_map(|e| match e {
             Effect::Send {
-                request: Request::Prepare { turn, inputs },
+                request: Request::Prepare { turn, inputs, .. },
                 ..
             } => Some((turn, inputs)),
             _ => None,

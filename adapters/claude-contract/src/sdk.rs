@@ -31,6 +31,31 @@ fn woken_by(prompt: &str) -> impl Iterator<Item = Native> {
         })
 }
 
+/// Claude Code's list of background tasks: each one's id, and how it is
+/// described (its description and kind).
+fn background_tasks(tasks: &Value) -> Vec<(String, String)> {
+    let Some(tasks) = tasks.as_array() else {
+        return Vec::new();
+    };
+    tasks
+        .iter()
+        .enumerate()
+        .map(|(n, t)| {
+            let id = t["task_id"]
+                .as_str()
+                .map_or_else(|| format!("#{n}"), Into::into);
+            let what = t["description"].as_str().filter(|d| !d.trim().is_empty());
+            let described = match (what, t["task_type"].as_str()) {
+                (Some(d), Some(kind)) => format!("{} ({kind})", d.trim()),
+                (Some(d), None) => d.trim().to_string(),
+                (None, Some(kind)) => format!("{kind} {id}"),
+                (None, None) => id.clone(),
+            };
+            (id, described)
+        })
+        .collect()
+}
+
 #[derive(Default)]
 pub struct Sdk {
     proc: Option<Proc>,
@@ -72,8 +97,9 @@ pub struct Sdk {
     unserved: bool,
     /// That prompt reached Claude.
     reached: bool,
-    /// Work Claude keeps in the background; it ends with its process.
-    background: bool,
+    /// Work Claude keeps in the background, by task id with how it is
+    /// described; it ends with its process.
+    background: Vec<(String, String)>,
     /// Claude is in a turn, ours or one its background work woke.
     working: bool,
     /// The pictures of this turn's messages, by the text they go with.
@@ -91,7 +117,8 @@ impl Sdk {
     fn start(&mut self, kit: &mut Kit, workspace: &PathBuf) -> Result<(), String> {
         self.proc = None; // nothing of the process before it is left
         self.cancels = false;
-        (self.background, self.working) = (false, false);
+        self.background.clear();
+        self.working = false;
         let mut extra = vec![
             "-p".into(),
             "--input-format".into(),
@@ -136,8 +163,14 @@ impl Sdk {
         for directory in &plugins.directories {
             extra.extend(["--plugin-dir".into(), directory.display().to_string()]);
         }
-        // Nothing of the seat's or the workspace's settings: no plugin or hook
-        // of theirs. The bridge tells the SDK the same.
+        // Nothing of the seat's or the workspace's settings, a conflict with
+        // ours on each count: their hooks (a Stop hook of theirs would decide
+        // continuations that are the core's, J5/J7), their `apiKeyHelper`
+        // and `env` (a route to usage billing instead of the seat's plan),
+        // their CLAUDE.md, agents and output styles (words beside the
+        // owner's identity), their plugins and MCP servers (the owner's
+        // selection). Claude's own skills, agents and tools stay; the owner's
+        // plugins come with `--plugin-dir`. The bridge tells the SDK the same.
         if !bridged {
             extra.extend(["--setting-sources".into(), String::new()]);
         }
@@ -200,7 +233,11 @@ impl Sdk {
             .or_else(|| req.fresh.clone())
             .unwrap_or_else(crate::new_id);
         self.native.clone_from(&native);
-        self.args = crate::common_args(kit, req, &native);
+        self.args = crate::common_args(kit, req, &native)?;
+        for (name, value) in crate::BILLED_ELSEWHERE {
+            kit.args.env.retain(|(k, _)| k != name);
+            kit.args.env.push((name.into(), value.into()));
+        }
         self.started = req.started;
         self.mcp = Some((req.mcp.clone(), req.conversation.clone()));
         self.pool = Pool::configured(&mut kit.args, &native)?;
@@ -248,7 +285,32 @@ impl Sdk {
     /// Claude does nothing that would end with it: no work in the background
     /// and no turn of its own.
     fn idle(&self) -> bool {
-        self.proc.is_none() || !(self.background || self.working)
+        self.proc.is_none() || (self.background.is_empty() && !self.working)
+    }
+
+    /// A frame about Claude's background tasks: a new list of them, or one
+    /// task's notification (it wakes the session, and the task is over
+    /// whether or not a new list follows).
+    fn background_frame(&mut self, v: &Value) -> Vec<Native> {
+        let mut out = Vec::new();
+        if v["subtype"] == "background_tasks_changed" {
+            self.background = background_tasks(&v["tasks"]);
+            out.push(Native::Background(self.tasks()));
+            return out;
+        }
+        out.push(Native::Woken(v["tool_use_id"].as_str().map(Into::into)));
+        let id = v["task_id"].as_str().unwrap_or_default();
+        let before = self.background.len();
+        self.background.retain(|(task, _)| task != id);
+        if self.background.len() != before {
+            out.push(Native::Background(self.tasks()));
+        }
+        out
+    }
+
+    /// The background tasks, as the core is told of them.
+    fn tasks(&self) -> Vec<String> {
+        self.background.iter().map(|(_, d)| d.clone()).collect()
     }
 
     /// The model answers: the turn's prompt is served.
@@ -276,7 +338,7 @@ impl Sdk {
     /// nothing that would end with it.
     fn follow_model(&mut self, kit: &Kit) {
         let model = self.args.iter().position(|a| a == "--model");
-        if (self.proc.is_none() || !(self.background || self.working))
+        if self.idle()
             && let Some(given) = model.and_then(|at| self.args.get_mut(at + 1))
             && let Some(now) = kit.args.option("model").filter(|now| *given != **now)
         {
@@ -469,15 +531,17 @@ impl Sdk {
                 out.extend(v["uuid"].as_str().and_then(|id| self.settled(id, true)));
             }
             "system" if v["subtype"] == "init" => {
+                // A new process: nothing of the old one's background is left.
+                out.push(Native::Background(Vec::new()));
                 let can = v["capabilities"].as_array();
                 let can = can.is_some_and(|c| c.iter().any(|x| x == "interrupt_cancel_queued_v1"));
                 self.cancels = can;
             }
-            "system" if v["subtype"] == "task_notification" => {
-                out.push(Native::Woken(v["tool_use_id"].as_str().map(Into::into)));
-            }
-            "system" if v["subtype"] == "background_tasks_changed" => {
-                self.background = v["tasks"].as_array().is_some_and(|t| !t.is_empty());
+            "system"
+                if v["subtype"] == "task_notification"
+                    || v["subtype"] == "background_tasks_changed" =>
+            {
+                out.extend(self.background_frame(v));
             }
             // A subagent works: its frames say nothing else about this
             // turn's answer or end. A message's end is not the turn's.
@@ -648,9 +712,23 @@ impl Sdk {
         let ours = self.proc.as_ref().map(|p| p.generation == generation);
         if ours == Some(true) {
             self.proc = None;
-            return vec![Native::Gone];
+            return self.process_ended();
         }
         Vec::new()
+    }
+
+    /// Claude's process ended (the adapter goes on): its background work
+    /// ended with it, and the core is told, so no goal waits for a
+    /// notification that cannot come.
+    fn process_ended(&mut self) -> Vec<Native> {
+        self.working = false;
+        let mut out = Vec::new();
+        if !self.background.is_empty() {
+            self.background.clear();
+            out.push(Native::Background(Vec::new()));
+        }
+        out.push(Native::Gone);
+        out
     }
 
     pub fn relocate(&mut self, kit: &mut Kit, workspace: &str) -> Result<(), String> {
@@ -731,7 +809,72 @@ fn echoes(blocks: &[String], text: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::echoes;
+    use daimon_adapter_kit::Native;
+    use serde_json::json;
+
+    use super::{Sdk, echoes};
+
+    fn background(n: &[Native]) -> Vec<Vec<String>> {
+        n.iter()
+            .filter_map(|n| match n {
+                Native::Background(t) => Some(t.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Claude Code lists its background tasks: the core is told of each list,
+    /// and a task's notification ends that task even before the next list.
+    #[test]
+    fn background_tasks_are_reported_and_a_notification_ends_its_task() {
+        let mut sdk = Sdk::default();
+        let listed = sdk.background_frame(&json!({
+            "type": "system", "subtype": "background_tasks_changed",
+            "tasks": [
+                { "task_id": "t1", "task_type": "local_agent", "description": "Review the PR" },
+                { "task_id": "t2", "task_type": "local_bash" },
+            ],
+        }));
+        assert_eq!(
+            background(&listed),
+            vec![vec![
+                "Review the PR (local_agent)".to_string(),
+                "local_bash t2".to_string()
+            ]]
+        );
+        let woke = sdk.background_frame(&json!({
+            "type": "system", "subtype": "task_notification",
+            "task_id": "t1", "tool_use_id": "toolu_1", "status": "completed",
+        }));
+        assert!(matches!(woke.first(), Some(Native::Woken(Some(t))) if t == "toolu_1"));
+        assert_eq!(background(&woke), vec![vec!["local_bash t2".to_string()]]);
+        // A notification of a task not listed changes nothing.
+        let other = sdk.background_frame(&json!({
+            "type": "system", "subtype": "task_notification", "task_id": "t9",
+        }));
+        assert!(background(&other).is_empty());
+        let none = sdk.background_frame(&json!({
+            "type": "system", "subtype": "background_tasks_changed", "tasks": [],
+        }));
+        assert_eq!(background(&none), vec![Vec::<String>::new()]);
+    }
+
+    /// Claude's process dies while the adapter lives: its background tasks
+    /// died with it, and the core is told before the process is gone.
+    #[test]
+    fn a_dead_process_leaves_no_background_work() {
+        let mut sdk = Sdk::default();
+        sdk.background_frame(&json!({
+            "type": "system", "subtype": "background_tasks_changed",
+            "tasks": [{ "task_id": "t1", "description": "agent" }],
+        }));
+        let out = sdk.process_ended();
+        assert_eq!(background(&out), vec![Vec::<String>::new()]);
+        assert!(matches!(out.last(), Some(Native::Gone)));
+        assert!(sdk.idle());
+        // Nothing was pending: only the end.
+        assert_eq!(sdk.process_ended().len(), 1);
+    }
 
     fn echo(blocks: &[&str], text: &str) -> bool {
         let blocks: Vec<String> = blocks.iter().map(|b| (*b).to_string()).collect();

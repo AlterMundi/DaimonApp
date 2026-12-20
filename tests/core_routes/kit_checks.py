@@ -28,8 +28,9 @@ K8  Codex's answer to an earlier turn/start, late, does not touch the next turn.
 K9  One owner's list of MCP servers (#1630) reaches Codex: a listed server is
     started by the harness with its secret and only its allowed tools, which
     run without an approval; one that fails custody, lacks its secret or its
-    program, or is for another harness is not there, the reason is reported by
-    name, the turn runs, and the secret is in no file, output or command line.
+    program, or is for another harness is not there (so is a DMK binding of
+    another harness's body), the reason is reported by name, the turn runs,
+    and the secret is in no file, output or command line.
     A server gets none of the harness's environment, one that repeats its secret
     in its errors and diagnostics does not expose it, and a reference to a pipe
     nobody writes to holds no turn. Every profile but Codex's, Antigravity's
@@ -216,6 +217,11 @@ K92 Codex tells the core which correction its model read (`steer_read`), and
 K93 Two corrections to Codex in a row with no words between each have their
     own refusals and their own notice; a late answer of one read before gives
     neither again (#1795 review r5).
+K95 Claude and Codex run with their native capabilities; only what conflicts
+    with a piece of ours is off: Codex's memories always (DMK), Claude's
+    auto-memory when the owner says `auto-memory=off`, and Claude's fast mode,
+    billed to extra usage. Codex's sandbox is its own configuration's unless
+    the owner gives `sandbox`.
 K70 If the power goes once the harness has a prompt or a steer, the journal that
     the disk still has says that it may have been given.
 K77 A worker dies after its journal says that the prompt may have been given,
@@ -247,6 +253,11 @@ K83 Wherever the worker dies around an outcome, the next one knows of each file:
     sent with the outcome, or told once for a turn that was stopped.
 K84 Through the production entry: such a file arrives in the topic after its
     answer, once, also across a restart; a stopped turn's does not, and is told.
+K94 A long text of another conversation (a session_request, a consultation)
+    reaches a harness that opens files as its first line and the path of a
+    private file that holds it whole; a short one, and a person's however
+    long, stay inline. A harness that opens no file (Antigravity over ACP)
+    gets the whole text, and no file is made (#1802, #1810 review r7).
 
 usage: kit_checks.py TARGET_DIR
 """
@@ -711,7 +722,16 @@ def k9():
     root = pathlib.Path(tempfile.mkdtemp(prefix='kit-k9-'))
     state, ws = root / 'state', root / 'ws'
     ws.mkdir()
-    servers = [*listed(root), {'name': 'elsewhere', 'command': sys.executable, 'args': [MCP_SERVER], 'harnesses': ['claude']}]
+    claude_body = {'schema': 'hmk.deep-recall.binding/v1', 'being_ref': 'b', 'body_ref': 'claude:host:being',
+                   'pools': [{'name': 'main', 'database': '/nonexistent/library.db'}]}
+    (root / 'claude-dmk.json').write_text(json.dumps(claude_body))
+    (root / 'claude-dmk.json').chmod(0o600)
+    # A DMK entry copied from a Claude topic: Codex would read as Claude's body.
+    copied = {'name': 'copied', 'command': sys.executable, 'args': [MCP_SERVER],
+              'custody': {'kind': 'dmk_recall', 'binding': str(root / 'claude-dmk.json'), 'being_ref': 'b',
+                          'body_ref': 'claude:host:being'}}
+    servers = [*listed(root), {'name': 'elsewhere', 'command': sys.executable, 'args': [MCP_SERVER], 'harnesses': ['claude']},
+               copied]
     with open(root / 'stderr', 'w') as err:
         w = Worker('codex', str(state), 'codex', ['--env', 'HARNESS_ONLY=1', '--env', 'HOME=/nonexistent',
                                                   '--mcp-servers', owner_list(root, servers)], err)
@@ -739,7 +759,8 @@ def k9():
         assert report['harness'] == 'codex', report
         got = {s['name']: (s['state'], s.get('reason', '')) for s in report['servers']}
         assert got['good'][0] == got['plain'][0] == 'configured' and got['elsewhere'][0] == 'not_selected', got
-        for name, reason in (('exposed', 'custody'), ('secretless', 'env'), ('stuck', 'env'), ('gone', 'command')):
+        for name, reason in (('exposed', 'custody'), ('secretless', 'env'), ('stuck', 'env'), ('gone', 'command'),
+                             ('copied', 'body of another harness')):
             assert got[name][0] == 'left_out' and reason in got[name][1], f'{name}: {got[name]}'
         assert str(root) not in json.dumps(report), f'a reason repeats a path: {got}'
         kept = [p for p in [*state.rglob('*'), root / 'stderr'] if p.is_file() and TOKEN in p.read_text(errors='replace')]
@@ -3331,6 +3352,41 @@ def k82(route):
         assert [(f['name'], f['path']) for f in got['files']] == [('x.txt', f'{a.ws}/x.txt')], got
 
 
+def history(a):
+    return [h['text'] for h in a.record()['history']]
+
+
+LONG = 'Please review the release plan for every topic.\n' + 'Details of the plan. ' * 200
+
+
+def k94(route):
+    with Agy((), route) as a:
+        a.open()
+        a.run('t1', LONG, author='session_request r7 from Ratios (topic-ratios)')
+        given = next(t for t in history(a) if 'Please review the release plan' in t)
+        assert 'Details of the plan. ' * 50 not in given, f'the long request went inline: {len(given)} bytes'
+        path = re.search(r'Gateway kept the whole text of this request \((\d+) bytes\) in (\S+)\. ', given)
+        assert path, given
+        kept = pathlib.Path(path.group(2))
+        assert kept.read_text() == LONG and int(path.group(1)) == len(LONG.encode()), 'the file is not the request'
+        assert stat.S_IMODE(kept.stat().st_mode) == 0o600, oct(kept.stat().st_mode)
+        a.run('t2', 'Short question from a peer', author='conversation:peer')
+        assert any('conversation:peer: Short question from a peer' in t for t in history(a))
+        person = 'My own words. ' * 200
+        a.run('t3', person)
+        assert any(person.strip() in t for t in history(a)), "a person's long message did not go whole"
+
+
+def k94_inline():
+    with Agy() as a:
+        a.open()
+        a.run('t1', LONG, author='session_request r7 from Ratios (topic-ratios)')
+        given = ' '.join(history(a))
+        assert 'Details of the plan. ' * 200 in ' '.join(given.split('\n    ')), 'a harness that opens no file lost the text'
+        assert 'Gateway kept the whole text' not in given, given[:400]
+        assert not (a.state / 'requests').exists(), 'a file was made for a harness that cannot read it'
+
+
 def k83():
     seen = set()
     for how in ('sends=a.txt', 'sends=a.txt,slow=1600,deaf', 'hold,sends=a.txt,early'):
@@ -3803,6 +3859,43 @@ def k80():
             shutil.rmtree(root, ignore_errors=True)
 
 
+def k95(route, extra=()):
+    """Native capabilities stay on; only what conflicts with ours is off:
+    native memory (DMK), and on Claude the fast mode billed to extra usage.
+    Claude's auto-memory stays as it was unless the owner turns it off;
+    Codex's sandbox is its own configuration's unless the owner chooses."""
+    root = pathlib.Path(tempfile.mkdtemp(prefix='kit-k95-'))
+    state, ws = root / 'state', root / 'ws'
+    ws.mkdir()
+    w = Worker(route, str(state), route, extra=extra)
+    try:
+        w.send(open_req(str(ws)))
+        assert w.wait('opened', 30), f'{route}: not opened'
+        runs(w, 't1')
+        options = ' '.join(extra)
+        if route == 'codex':
+            params = json.loads((state / 'codex-thread-params.json').read_text())
+            assert params['features']['memories'] is False, params
+            assert params['features']['external_agent_memory_import'] is False, params
+            assert params['memories'] == {'generate_memories': False, 'use_memories': False}, params
+            want = extra[1].split('=', 1)[1] if extra else None
+            assert params['sandbox'] == want, f'{options}: {params}'
+        else:
+            switches = json.loads((state / 'claude-switches.json').read_text())
+            assert switches.get('CLAUDE_CODE_DISABLE_FAST_MODE') == '1', switches
+            argv = json.loads((state / 'claude-argv.json').read_text())
+            flat = [x for a in argv for x in (a.split('=', 1) if a.startswith('--settings=') else [a])]
+            settings = flat[flat.index('--settings') + 1] if '--settings' in flat else None
+            if 'auto-memory=off' in options:
+                assert json.loads(settings) == {'autoMemoryEnabled': False, 'autoDreamEnabled': False}, argv
+            else:
+                assert settings is None, argv
+    finally:
+        w.close()
+        subprocess.run(['pkill', '-f', str(root)], check=False)
+        shutil.rmtree(root, ignore_errors=True)
+
+
 def k68_unknown():
     """A record that cannot be read does not say that nobody is there."""
     def as_is(record):  # without the time of reading
@@ -3955,8 +4048,17 @@ def main():
                        for r in ROUTES if r != 'acp-goose'),
                      *((f'K82 {r}: a continuation sends the file it names', lambda r=r: k82(r))
                        for r in ('codex', 'claude-sdk')),
+                     *((f'K94 {r}: a long request of another conversation goes by reference', lambda r=r: k94(r))
+                       for r in ('codex', 'claude-sdk')),
+                     ('K94 a harness that opens no file gets a long request whole', k94_inline),
                      ('K83 a crash around an outcome leaves no file untold', k83),
-                     ('K84 a file an answer names arrives in the topic, a stopped one is told', k84)]:
+                     ('K84 a file an answer names arrives in the topic, a stopped one is told', k84),
+                     *((f"K95 {r} {' '.join(x) or 'by default'}: native capabilities on, native memory and billing off",
+                        lambda r=r, x=x: k95(r, x))
+                       for r, x in (('claude-sdk', ()), ('claude-agent-sdk', ()),
+                                    ('claude-sdk', ('--option', 'auto-memory=off')),
+                                    ('claude-agent-sdk', ('--option', 'auto-memory=off')),
+                                    ('codex', ()), ('codex', ('--option', 'sandbox=workspace-write'))))]:
         if not name.startswith(only):
             continue
         try:

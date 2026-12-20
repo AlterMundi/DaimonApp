@@ -21,7 +21,9 @@
 //!
 //! `daimon-entry <config.json>`; see [`Config`]. When ready it writes
 //! `{"status": "127.0.0.1:PORT", "pid": N}` to `ready_file`.
-//! Status (loopback): `GET /v1/health`, `GET /v1/observe`.
+//! Status (loopback): `GET /v1/health`, `GET /v1/observe`; with a
+//! `control_secret`, the operator's controls (`POST /v1/renew`, also
+//! `daimon-entry renew <config.json> --reason TEXT`; see [`operator`]).
 
 #![forbid(unsafe_code)]
 
@@ -31,6 +33,7 @@ mod identity;
 mod ingress;
 mod ledger;
 mod media;
+mod operator;
 mod telegram;
 
 use std::io::Write as _;
@@ -118,6 +121,10 @@ pub(crate) struct Config {
     /// this conversation asks no other.
     #[serde(default)]
     pub ask_outside: bool,
+    /// The file with the secret of the operator's controls on the status
+    /// port (only the entry's user can read it). None: no control is served.
+    #[serde(default)]
+    pub control_secret: Option<PathBuf>,
 }
 
 impl Config {
@@ -206,6 +213,8 @@ pub(crate) struct Tunables {
     interrupt_grace_ms: Option<u64>,
     retry_backoff_ms: Option<u64>,
     consultation_deadline_ms: Option<u64>,
+    /// The first re-check after a goal continuation that ran no tool (0: none).
+    wait_backoff_ms: Option<u64>,
 }
 
 struct EntryLauncher {
@@ -381,8 +390,12 @@ pub(crate) fn human(config: &Config) -> Author {
 }
 
 fn main() {
-    let path = std::env::args().nth(1).unwrap_or_else(|| {
-        eprintln!("usage: daimon-entry <config.json>");
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("renew") {
+        std::process::exit(operator::cli(&args[1..]));
+    }
+    let path = args.first().cloned().unwrap_or_else(|| {
+        eprintln!("usage: daimon-entry <config.json> | renew <config.json> --reason TEXT");
         std::process::exit(2);
     });
     let config: Config = match std::fs::read(&path)
@@ -409,6 +422,7 @@ fn core_config(config: &Config) -> CoreConfig {
         turn_max_ms: t.turn_max_ms.unwrap_or(d.turn_max_ms),
         interrupt_grace_ms: t.interrupt_grace_ms.unwrap_or(d.interrupt_grace_ms),
         retry_backoff_ms: t.retry_backoff_ms.unwrap_or(d.retry_backoff_ms),
+        wait_backoff_ms: t.wait_backoff_ms.unwrap_or(d.wait_backoff_ms),
         consultation_deadline_ms: t
             .consultation_deadline_ms
             .unwrap_or(d.consultation_deadline_ms),
@@ -536,6 +550,7 @@ fn run(config: Config) -> Result<(), String> {
     if let Some(file) = &config.relay_secret {
         media::secret(file)?;
     }
+    let control = operator::control_secret(&config)?;
     let standing = config
         .standing_identity
         .as_ref()
@@ -619,9 +634,11 @@ fn run(config: Config) -> Result<(), String> {
     let addr = listener.local_addr().map_err(|e| e.to_string())?;
     {
         let (handle, state) = (handle.clone(), adapter_state(&config));
+        let home = config.conversation.id.clone();
         std::thread::spawn(move || {
             http::serve(&listener, move |req| {
-                status(&handle, &state, &reports, standing.as_deref(), req)
+                operator::serve(&handle, &home, control.as_deref(), req)
+                    .unwrap_or_else(|| status(&handle, &state, &reports, standing.as_deref(), req))
             });
         });
     }

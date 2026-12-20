@@ -70,6 +70,9 @@ pub struct ConversationView {
     /// Paused by the loop brake, with its reason, until a human message or
     /// a new external result (#1636).
     pub loop_paused: Option<LoopPause>,
+    /// Its goal waits: `goal waiting: <reason>, wakes on <condition>`, so
+    /// the human sees the state without the model saying anything.
+    pub goal_waiting: Option<String>,
     /// Texts written outside any turn and kept, unpublished, because the
     /// request that started the work is not certain (#1680).
     pub kept_texts: Vec<KeptText>,
@@ -569,6 +572,12 @@ impl Core {
                     identity: session.and_then(|s| s.identity.clone()),
                     external_writes: session.is_some_and(|s| s.external_writes),
                     loop_paused: c.automatic.paused.clone(),
+                    goal_waiting: s
+                        .goals
+                        .get(&c.id)
+                        .filter(|g| g.status == crate::model::GoalStatus::Active)
+                        .and_then(|g| g.waiting.as_ref())
+                        .map(crate::model::GoalWait::describe),
                     kept_texts: c.kept_texts.clone(),
                 }
             })

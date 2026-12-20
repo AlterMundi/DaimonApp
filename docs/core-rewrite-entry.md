@@ -21,12 +21,13 @@ core (`crates/daimon-core`) for the conversations the engine flag names
 | Ingress held while the entry is down, recovered there | The flag's ingress journal: claim, apply once under the transport's key, ack; reserved-and-unapplied items are applied again on start. A pass whose reserved items cannot be read is aborted before any fresh claim (and no ledger work runs), so a reserved Stop is never overtaken; an item the host did not answer stays pending (review r4) |
 | Reply to the surface it came from | The core's return address; Telegram replies go through the M5 loopback relay (`scripts/m5/telegram_relay.py`, token in a file, only this chat and thread). A long answer is written by the core as ordered, Unicode-safe parts within Telegram's 4,096 UTF-16-unit limit (`daimon_core::segment`), each a delivery with the answer's destination and coverage and its own receipt, before anything is posted; the covered original settles only once every part is published, and a part is never reposted after a restart or an ambiguous answer (review r4) |
 | What the person sees of their message (#1776) | A reaction on each human Telegram message, from the core's evidence only (`Core::surface_receipts`): 👀 received, ✍ incorporated (the harness's receipt), 👌 answered (published), 😴 held (retained unsent), 😱 failed (uncertain, reconciliation, unanswered), none when withdrawn; the old engine's vocabulary. "typing" in the topic every 4 s while a live turn that may speak works on a human's message (`Core::working`). Replies go first: a reaction or "typing" is written only in a pass with no reply owed, only on a chat idle for two pacing intervals (every write keeps one interval from the last), within 40 writes a minute of the bot account, every kind counted, at most 24 of them projections (so 16 places of every window stay for replies), coalesced to the latest stage; a final stage (👌, 😱, none) is owed until the entry records in the core that it is shown (`Core::surface_receipt_shown`), so a restart between the publication and the reaction loses nothing; the window and the hold of a 429 are shared by every entry of the same bot (`telegram_bot`, default one per flag store) in the flag store, so a 429 on any entry holds every write of the bot until it lifts (J13, F15). The relay lets `sendChatAction` only into its chat and thread, and `setMessageReaction` only on a message of `--human` in its thread that the flag's journal holds for the new engine, with one stage emoji or none. Journey `tests/core_journeys/j_reactions.py` |
-| Topics a conversation creates (#1778) | The controller's `create_topic {name}` (an MCP tool), from any turn of the conversation, with no human original: the core records the creation at once (`requested`); the entry, after every reply owed and within the same pacing, bot budget and 429 hold as a reply, marks it `creating`, posts `createForumTopic` in its own chat through the relay, records the new topic's owner as the new engine in the flag store (`assign CHAT:THREAD new`) before the conversation hears of it, and reports `created {thread}`; a refusal is `failed`, a lost answer (or a restart while posting) is `uncertain`, never posted again. A Stop withdraws a creation not posted yet; one being posted keeps its answer, except that an answer proving it was never posted (a 429, no connection) withdraws it then, a Resume in between included. On a start the writer waits until the ingress has drained the journal and applied every Stop in it, so it never posts ahead of a Stop admitted while the entry was down. However it ends, the conversation is told once with a message of the core. The relay lets `createForumTopic` only in its chat, with a name and an optional icon. Provisioning the new topic's entry is a host step (a state directory with `entry.json`, `mcp-servers.json` and `relay.env`, its two units and its door, and the door in the Gateway's `[engine_flag] doors` while the old engine runs). Journey `tests/core_journeys/j_topics.py` |
+| Topics a conversation creates (#1778) | The controller's `create_topic {name}` (an MCP tool), from any turn of the conversation, with no human original: the core records the creation at once (`requested`); the entry, after every reply owed and within the same pacing, bot budget and 429 hold as a reply, marks it `creating`, posts `createForumTopic` in its own chat through the relay, records the new topic's owner as the new engine in the flag store (`assign CHAT:THREAD new`) before the conversation hears of it, and reports `created {thread}`; a refusal is `failed`, a lost answer (or a restart while posting) is `uncertain`, never posted again. A Stop withdraws a creation not posted yet; one being posted keeps its answer, except that an answer proving it was never posted (a 429, no connection) withdraws it then, a Resume in between included. On a start the writer waits until the ingress has drained the journal and applied every Stop in it, so it never posts ahead of a Stop admitted while the entry was down. However it ends, the conversation is told once with a message of the core. The relay lets `createForumTopic` only in its chat, with a name and an optional icon. Provisioning the new topic's entry is a host step (a state directory with `entry.json`, `mcp-servers.json` with DMK for the topic's harness ([below](#dmk-of-a-topic-one-body-per-harness)) and `relay.env`, its two units ([below](#the-entrys-units)) and its door, and the door in the Gateway's `[engine_flag] doors` while the old engine runs). Journey `tests/core_journeys/j_topics.py` |
 | Files a turn made (#1555) | Deliveries of the core after the text (A.3, *Files*): a PNG or JPEG up to 10 MB as `sendPhoto`, anything else, or a picture Telegram refuses with a 400, as `sendDocument` (a POST of its own, under the pacing and the bot's budget), through the same relay, which lets an upload only into its own chat and thread. A lost answer leaves the file `uncertain`: told, never sent again by itself. Journey `tests/core_journeys/j_files.py` |
 | A goal that outlives a restart | The core's goal and its pre-continuation check (B4). A goal continues only when the harness's stop hook asks, and no stop hook outlives the process: so when the core opens (an upgrade, a crash, an idle-gated restart), and when a worker that served goes away on its own, every active goal is marked to be resumed by the core itself. Once the session's new worker has opened and the conversation is idle (no turn, nothing queued), the core runs the same check a stop hook's request gets (paused, cleared, stopped, held, fenced, braked or a human message pending: no resume; held or busy: it waits) and starts a turn of kind continuation with the prompt the kit gives a granted continuation, `Continue working on the goal: OBJECTIVE` (now one function, `contract::continuation_prompt`), authored `core`, answered at the conversation's home. Once per idle period: any turn that starts (a queued message, a continuation the stop hook asked for) takes its place, a request beside it is refused as busy, and the loop brake counts it as any continuation, so restarts are no way around the brake. Refused before work it is tried again after the core's retry backoff (or the reset); a Stop drops it. Only harnesses that declare a native goal are resumed. The mark is not stored: the next open derives it again. Tests `crates/daimon-core/tests/goal_resume.rs`; journey `tests/core_journeys/j_goal_resume.py` |
 | Requests across engines | The obligation ledger (ADR 0008, r8-r12) in both directions (below) |
 | The harness | The Claude contract adapter (`adapters/claude-contract`, `sdk` profile), now also taking `--option effort=...` |
 | First-turn context | The core's continuity seed (`select_harness(.., seed)`): given to the first native session only. A start that finds the conversation created but with no harness (the process died between the two commits) binds it then, with the seed; a bound session is never selected or seeded again (review r4) |
+| A native session the provider no longer takes | The same seeded session change a harness change makes, on the same harness: `Core::renew_session(.., by, reason, seed)` opens a new session at a new revision with the continuity seed (or a given one), archives the old one read-only, journals `session_renewed {previous, session, by, reason}` and tells the human why. Only at rest: refused while a turn runs or a stop is still settling, never queued. The operator asks it of the running entry, never through a human's command: `daimon-entry renew ENTRY.json --reason TEXT [--seed-file PATH] [--session ID]`, or `POST /v1/renew {reason, seed?, session?}` on the status port with `Authorization: Bearer` and the secret in `control_secret` (a file of mode 0600; without it no control is served). `session` (the one `/v1/observe` showed) makes a request sent again renew once. Journey `tests/core_journeys/j_renew_session.py` |
 
 What it deliberately does not have: R2/R3 routes, handover holds, a way
 back, direct Telegram polling, a web ingress, drafts (the text of a running
@@ -325,7 +326,7 @@ result in its harness's own format. The file is JSON, private to the user
 |---|---|---|
 | `private_file` | `path` | the path, last |
 | `shared_skills` | `directory` | the directory, last |
-| `dmk_recall` | `binding`, `being_ref`, `body_ref` | `--binding` |
+| `dmk_recall` | `binding`, `being_ref`, `body_ref` | `--binding`. A body that begins with a harness name is given to that harness only ([DMK of a topic](#dmk-of-a-topic-one-body-per-harness)) |
 | `home_publisher` | `chat_id`, `base`, `grants` | `--base`, and `--credential GRANTS/TOPIC.json` for the conversation's own topic. Another chat does not get the server; a topic without a current grant is left out |
 | `matrix_chat` | `connection`, `observation`, `being_ref`, `embodiment_id`, `incarnation_id`, `object_tool_schemas` (default false) | the connection is the whole command, plus `mcp`: give no `command` |
 
@@ -383,6 +384,12 @@ environment) is the one that runs, not the owner's. The look is taken at each st
 while the agent runs. Where
 `agy` asks for permission, only the tools of the list are granted, whether
 called as `mcp_SERVER_TOOL` or through `call_mcp_tool`.
+
+`agy` 1.6.1 writes an empty `config/mcp_config.json` in its user directory at
+every start, and the adapter refuses an empty file.
+So that file holds `{"mcpServers": {}}`. If it is deleted or emptied, the
+entry stops opening sessions (OpenFailed) with "the agent would start others
+too": check it first (Ratios, 2026-12-19).
 
 agy keeps its default customizations: its builtin skills and its builtin
 `swarm` plugin, which its Orchestrator mode (plan and execute, teamwork) works
@@ -528,6 +535,23 @@ none. The hooks a skill names in its own header run while the skill is in
 use, as in the old engine. The MCP servers of a plugin do not start
 (`--strict-mcp-config`).
 
+**Native capabilities (Claude and Codex).** Each harness runs with all it
+has unless a capability conflicts with a piece of ours (Nicolás, 2026-12-20).
+Claude keeps subagents, background shells, skills, the owner's plugins, web
+search and fetch, todos, workflows, slash commands, pictures and compaction;
+Codex keeps subagents, web search, its skills (`~/.agents/skills`,
+`$CODEX_HOME/skills`), image generation, apply_patch and the plan tool. Off,
+each for its conflict: Codex's memories, always (DMK is our memory, read
+through the DMK MCP server); Claude's fast mode
+(`CLAUDE_CODE_DISABLE_FAST_MODE`), billed to extra usage; the settings files of
+the seat, user and workspace (hooks, key helpers, instructions, servers); the
+plugins and apps of Codex (servers beside the owner's selection). Claude's
+auto-memory also competes with DMK, but daimons of the new core write durable
+feedback there today, so it stays as it was until that moves to DMK:
+`--option auto-memory=off` turns it and auto-dream off. Codex's sandbox is the
+one its own configuration gives (`sandbox_mode`) unless the owner chooses one
+with `--option sandbox=read-only|workspace-write|danger-full-access`.
+
 **The other profile takes no list.** A profile whose harness is not proven to
 start only the listed servers refuses to start with one, even an empty one:
 
@@ -551,6 +575,181 @@ a catalog of this user's that others cannot write, at most 128 skills, and
  "args": ["-I", "-B", "RELEASE/scripts/shared_skills_mcp.py", "--skills", "/home/debian/.agents/skills"],
  "harnesses": ["antigravity", "codex"]}
 ```
+
+### DMK of a topic: one body per harness
+
+DMK's reader answers as the body its binding names, so every topic gets the
+`dmk` server with the binding of the harness that serves it: body
+`HARNESS:HOST:BEING` (`codex:itaca:compaii`), the being's own `being_ref`
+and pools. A `dmk_recall` custody whose `body_ref` begins with a harness name
+is given to that harness only; for any other it is left out with
+`custody: body_ref names the body of another harness`. That is what a `dmk`
+entry copied from another harness's topic gets, instead of reading under the
+other body's name.
+
+The bindings are the Gateway's carried files
+(`~/.config/daimon-deploy/gateway/carry/`, copied into every release; see
+[daimon-deploy](daimon-deploy.md)), one per harness body:
+
+| Harness | Body | Binding |
+|---|---|---|
+| `claude` | `claude:HOST:BEING` | `CUR/claude-dmk.json` |
+| `codex` | `codex:HOST:BEING` | `CUR/codex-dmk.json` |
+| `antigravity` | `antigravity:HOST:BEING` | `CUR/agy-dmk.json` (the old engine's name, kept) |
+| `muse`, `goose` | `muse:...`, `goose:...` | issued when the owner gives that harness DMK |
+
+`CUR` is `/srv/development/debian/releases/daimon-gateway/current`. A body's
+binding is issued from one the being already has, never over another file
+(`scripts/core/topic_dmk.py`, from a DaimonApp checkout):
+
+```sh
+C=~/.config/daimon-deploy/gateway/carry
+python3 -I -B scripts/core/topic_dmk.py bind --from $C/agy-dmk.json --harness codex --out $C/codex-dmk.json
+# the serving release has no copy until its next build: issue it there as well
+python3 -I -B scripts/core/topic_dmk.py bind --from $CUR/agy-dmk.json --harness codex --out $CUR/codex-dmk.json
+```
+
+The topic's `mcp-servers.json` has the `dmk` server with the DMK runtime's
+`dmk_mcp.py` as its command (the same as the old engine's `sharedMemory`), and
+`select` points it at its harness's binding, keeping a copy of the list:
+
+```sh
+python3 -I -B scripts/core/topic_dmk.py select --list $ST/mcp-servers.json \
+  --harness codex --binding $CUR/codex-dmk.json --backup .before-dmk-$(date -u +%Y%m%d)
+```
+
+The adapter reads the list again at each native start; an entry restart makes
+a running conversation take it at once.
+
+DMK's own MCP server (`dmk_mcp.py`, which is `hmk_mcp.py`) only reads: it has
+`dmk_recall` and its alias `hmk_recall`, both `readOnlyHint`, and the binding
+schema has no mode that adds writing. The old engine let Claude write through
+Bash with the owner's `dmk` wrapper (`~/.local/bin/dmk`, the profile's
+`hostToolDirectory`): it runs any DMK runtime script by name on the pool, with
+no body attribution of its own, and only full-access Claude turns had it
+(`adapters/claude/gateway-worker.mjs`). Codex in `workspace-write` cannot use
+it (below), and agy never had it.
+
+So the write route is one more server of the list, for every harness:
+`scripts/core/dmk_curate_mcp.py` (in the core package as
+`scripts/dmk_curate_mcp.py`), under the same `dmk_recall` custody and binding
+as the reader. The harness starts it with its other MCP servers, outside its
+command sandbox, and the model gets two tools and no path or database:
+
+| Tool | DMK command | Rules |
+|---|---|---|
+| `dmk_remember` | `memoryctl.py add-text --create-only` | Shelf `identity`, `library` or `episodes`. DMK checks the title and inserts in one writer transaction: a title already on the shelf, one a concurrent caller has just committed included, is a conflict and that record is left as it was (correct it instead) |
+| `dmk_correct` | `memoryctl.py update --record-uid ... --if-revision ...` | By `record_uid` as `dmk_recall` gives it, at the `expected_revision` read. DMK resolves the UID and compares it with the revision under its writer lock, so a record removed meanwhile (whose integer row id another record may get) is a conflict and nothing changes. DMK keeps the earlier revision and refuses Matrix projections |
+
+Both answer with the `record_uid` and revision from DMK's own receipt of the
+write, not from a read afterwards. The two commands are DMK's
+([daimon-memory-kit#136](https://github.com/AlterMundi/daimon-memory-kit/pull/136),
+the release after v3.13.0). On a runtime without them (v3.13.0 and earlier,
+v3.10.0 as the entries select today) the server checks `memoryctl.py
+add-text --help` and `update --help` first and refuses every write with
+`cannot write safely`: nothing reaches DMK. So `dmk_curate` is added to an
+entry only after its `dmk` reader runs such a release; the reader's per-harness
+binding does not depend on it and can be deployed alone.
+
+Every write carries `source_instance` = the binding's `body_ref` and
+`source_version` = `daimonapp-dmk-curate-mcp/1`, whatever the model sends;
+the model may add `subject`, `mode`, `reported_at`, `date_precision`,
+`evidence` and `correction_of`, and a correction keeps the record's earlier
+provenance. Writes go to the binding's one pool (`--pool NAME` when it has
+several: `curate` refuses a binding of several pools without `--pool NAME`),
+through DMK's own `memoryctl.py` of the reader's runtime, so its
+revisions, history, secret scan and projection guards hold. There is no
+delete, link, file import, embedding or maintenance tool. Lexical search
+finds a new record at once; its vectors follow the configured embedding
+refresh.
+
+`topic_dmk.py curate` adds it beside a reader that `select` has pointed at the
+topic's harness, with the reader's DMK environment and interpreter, so a
+topic gets reading and curation with its harness's body. `select` run again
+later moves the curation server with the reader in the same write (harness,
+custody, binding), or, when the pool it writes is not a single pool of the new
+binding, changes nothing:
+
+```sh
+python3 -I -B scripts/core/topic_dmk.py curate --list $ST/mcp-servers.json \
+  --script /srv/development/debian/releases/daimon-core/current/scripts/dmk_curate_mcp.py \
+  --backup .before-dmk-curation-$(date -u +%Y%m%d)
+```
+
+Which harness gets a custody named for a harness body is decided by the
+adapter, in Rust (`adapters/kit`, compiled into `daimon-claude-adapter`,
+`daimon-codex-adapter` and `daimon-acp-adapter`), not by these scripts.
+Copying `topic_dmk.py` or `dmk_curate_mcp.py` into a release does not install
+it: an adapter built before this change gives a `dmk` or `dmk_curate` entry to
+every harness its `harnesses` list names. Deploying it is building the core
+package from this commit (`cargo build --locked --release` of the entry and
+the adapters, as for any new-core package) and moving `daimon-core/current` to
+it, then restarting the entries.
+
+With it, a harness's own memory folder is no longer the daimon's memory: the
+Claude adapter's `auto-memory=off` can be turned on for the entries that have
+`dmk_curate`.
+
+A Codex topic runs its commands in Codex's `workspace-write` sandbox (the
+adapter's default `sandbox` option), where the pool's directory is read-only.
+So `dmk memoryctl.py hybrid-search` (and any `memoryctl.py` command run by the model) fails
+there with `unable to open database file`: the pool is in WAL mode, and a
+connection, even a `mode=ro` one, must create `library.db-wal` and
+`library.db-shm` beside it when no other process has them open; the sandbox
+refuses that with `EROFS`. While another process holds them it may read, and
+any write still fails. The `dmk` MCP server is not inside that sandbox (Codex
+starts it), and neither is `dmk_curate`: `dmk_recall` and `dmk_curate` are the
+supported routes for a Codex topic.
+
+## The entry's units
+
+A topic's entry runs as two user units, `daimon-NAME-relay.service` and
+`daimon-NAME.service`, in `work.slice`, written like this (`N`, `PORT`, `THREAD` per topic):
+
+```ini
+# ~/.config/systemd/user/daimon-N.service
+[Unit]
+Description=N on the new core
+After=daimon-N-relay.service
+ConditionPathExists=%h/.local/state/daimon-N/entry.json
+
+[Service]
+Slice=work.slice
+WorkingDirectory=%h
+ExecStart=/srv/development/debian/releases/daimon-core/current/bin/daimon-entry %h/.local/state/daimon-N/entry.json
+Restart=on-failure
+KillMode=process
+
+[Install]
+WantedBy=default.target
+```
+
+```ini
+# ~/.config/systemd/user/daimon-N-relay.service
+[Unit]
+Description=Telegram relay of N: only its own topic
+Before=daimon-N.service
+ConditionPathExists=%h/.local/state/daimon-N/relay.env
+
+[Service]
+Slice=work.slice
+EnvironmentFile=%h/.local/state/daimon-N/relay.env
+ExecStart=/usr/bin/python3 -I /srv/development/debian/releases/daimon-core/current/scripts/telegram_relay.py --token-file TOKEN_FILE --listen 127.0.0.1:PORT --chat CHAT --thread ${THREAD} --journal FLAG --human CHAT --secret-file %h/.local/state/daimon-N/relay.secret --log %h/.local/state/daimon-N/relay.log
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=default.target
+```
+
+Neither unit sets a memory limit: no `MemoryHigh` and no `MemoryMax` per
+topic. The harness and every command of its turns (builds, tests, media
+rendering with ffmpeg) run inside the entry unit's cgroup, and a cap there
+makes systemd-oomd kill the whole unit under pressure: the entry, the
+harness and every turn of the conversation, not only the command that grew.
+That is what happened to BrainStorm on 2026-12-20: its unit had
+`MemoryHigh=2G`, one ffmpeg render went over it and three turns were cut.
+Protecting the host is a separate concern, not a per-topic setting.
 
 ## The Claude account pool (#1628)
 
@@ -674,6 +873,16 @@ names it there, with the owner's own commands:
 take turns on their store with a lock of their own (`holders/`), which this
 adapter does not take: give the entry a store that the old engine does not use.
 
+## Antigravity through its SDK runtime (#1789)
+
+`daimon-agy-sdk-adapter` drives `localharness` (the runtime of PyPI
+`google-antigravity`, pinned at 0.1.24) instead of `agy acp`. It uses the
+signed-in Google subscription through an in-process bridge to Code Assist, with
+agy's token refreshed in memory before it expires. It never uses an API key,
+Vertex or ADC. For the configuration, the pinned binary, health
+(`--check-bridge`, `agy-sdk-health.json`), the built-in skills, risks and the
+fallback to the ACP route, see `adapters/antigravity-sdk/README.md`.
+
 ## Processes that can outlive their starter (#1635)
 
 The unit runs with `KillMode=process`, so a restart ends the entry only.
@@ -774,7 +983,20 @@ items wait (order kept).
   Gateway takes pending requests on its engine-flag pass through its own
   `session_request`, with the consultation's audience (private: no topic
   report, on any route): it resolves the selector and decides as for any
-  session. What it decides (no such topic, a topic with no session,
+  session. A selector is the profile's own (a stable `tID` or a one-token
+  name) or, when none matches, a target's whole display title, without case
+  and with runs of spaces as one ("Wiggle Stash"); several targets with that
+  title are a clarification, never a pick. A requester born on the new
+  engine (a topic the new core created) has no session in the old store:
+  the human message its request stands on is retained against an inert
+  anchor session made for it then (no native thread, a fresh start forced,
+  no title), only while the flag says the new engine owns it; no worker of
+  the old engine runs it. The limit of local dependencies of one original
+  counts, for a requester of the new engine, only the requests the ledger
+  still holds open (a returned or withdrawn one frees its place): the core
+  bounds its own chains (depth, loop brake, budget), and one human message
+  may drive a long goal of sequential rounds (Ratios, 2026-12-20). The old
+  engine's own turns keep the lifetime bound of 16. What it decides (no such topic, a topic with no session,
   itself, an arbiter, the limit) is final: the request is `refused` in the ledger. An admitted request's
   obligation (`author.consultation`) takes the request in the same ledger
   transaction; a store failure leaves it pending. A Stop withdraws the

@@ -68,6 +68,14 @@ fn alone(o: &Original) -> bool {
     matches!(o.author, Author::Session { .. })
 }
 
+/// Where an original's answer is read: its surface and conversation there.
+fn place(o: &Original) -> (Surface, String) {
+    (
+        o.return_address.surface,
+        o.return_address.conversation.clone(),
+    )
+}
+
 /// The files one turn brings together, as the harnesses take them in one prompt
 /// (#1554): the first that has any, then in order while they fit.
 fn files_fit() -> impl FnMut(&Original) -> bool {
@@ -204,6 +212,7 @@ impl Core {
     pub(crate) fn may_run(&self, id: &ConversationId) -> bool {
         let conv = self.state.conversations.get(id);
         self.live_turn_of(id).is_some()
+            || self.checks_out(id)
             || conv.and_then(|c| c.session.as_ref()).is_some_and(|sid| {
                 self.left.contains(sid)
                     || self.links.get(sid).is_some_and(|l| l.leaving().is_some())
@@ -230,6 +239,8 @@ impl Core {
             )
         } else if self.live_turn_of(id).is_some() {
             "the current turn was asked to stop and it has not ended".into()
+        } else if self.checks_out(id) {
+            "a check for its goal's wait is still running".into()
         } else {
             "the last turn has not said whether it took a message".into()
         }
@@ -614,13 +625,16 @@ impl Core {
             .originals
             .first()
             .and_then(|o| self.state.originals.get(o));
-        // A person's original is never steered into a turn that serves an
-        // internal item (a session-request instruction, a return): each gets
-        // its own turn, as in the old engine, so an internal answer never
-        // becomes the reply to a person (M5 finding 2).
-        if lead.is_some_and(|o| !first_class(o)) {
-            return;
-        }
+        // A person's original is steered only into a turn whose words are
+        // already said at the person's place: every internal item of it (not
+        // only the lead) is answered there, none at an internal address and
+        // none a request that never shares a turn. The harness says every
+        // completed part while the turn runs, the last one too, and each goes
+        // to every person of the turn, so an internal answer otherwise
+        // becomes the reply to a person (M5 finding 2): such a person waits
+        // for a turn of their own. A return of the conversation's own
+        // consultation, told at its home, is one such item: a person writing
+        // there is not left queued behind its run.
         let turn_audience = lead.map_or(Audience::Everyone, |o| o.audience.clone());
         let mut candidates: Vec<Original> = self
             .queued_of(conv)
@@ -630,6 +644,7 @@ impl Core {
                     && first_class(o)
                     && !self.waits_for_input(o)
                     && o.audience == turn_audience
+                    && !self.answered_elsewhere(turn, o)
                     && !self.declined(o, &turn.id)
             })
             .cloned()
@@ -661,6 +676,19 @@ impl Core {
                 },
             );
         }
+    }
+
+    /// Whether a running turn serves an internal item answered elsewhere
+    /// than this original's place: at an internal address, as a request
+    /// that never shares a turn, or at another place.
+    fn answered_elsewhere(&self, turn: &Turn, o: &Original) -> bool {
+        turn.originals
+            .iter()
+            .filter_map(|id| self.state.originals.get(id))
+            .filter(|i| !first_class(i))
+            .any(|i| {
+                alone(i) || i.return_address.surface == Surface::Internal || place(i) != place(o)
+            })
     }
 
     /// The emulated steer (contract 1.11): where the harness cannot take a

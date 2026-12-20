@@ -33,6 +33,7 @@ function cliArgs(o) {
   if (o.disallowedTools) a.push(`--disallowedTools=${o.disallowedTools.join(',')}`);
   if (o.allowedTools?.length) a.push(`--allowedTools=${o.allowedTools.join(',')}`);
   if (o.settingSources) a.push(`--setting-sources=${o.settingSources.join(',')}`);
+  if (o.settings) a.push(`--settings=${typeof o.settings === 'string' ? o.settings : JSON.stringify(o.settings)}`);
   for (const p of o.plugins ?? []) a.push('--plugin-dir', p.path);
   if (o.permissionMode) a.push(`--permission-mode=${o.permissionMode}`);
   for (const [k, v] of Object.entries(o.extraArgs ?? {})) a.push(v === null ? `--${k}` : `--${k}=${v}`);
