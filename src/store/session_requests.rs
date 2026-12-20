@@ -5891,6 +5891,24 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+        // #1815 review: a selector shaped like a stable one, or the entry
+        // alias, that names no target is never read as a title, even one
+        // that is exactly that text.
+        for shaped in ["t9999", "T9999", " t9999 ", "general", "GENERAL"] {
+            store
+                .set_session_title(topic.key, Some(shaped.trim()))
+                .unwrap();
+            assert!(
+                store
+                    .interaction_select(&profile, shaped)
+                    .unwrap()
+                    .is_empty(),
+                "{shaped:?} was read as a title"
+            );
+        }
+        store
+            .set_session_title(topic.key, Some("Wiggle Stash"))
+            .unwrap();
 
         let ask = |n: usize, open: &[String]| {
             store.session_request_admission(
