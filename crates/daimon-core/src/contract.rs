@@ -28,7 +28,7 @@ pub struct ContractVersion {
 /// The contract version this core implements.
 pub const CONTRACT_VERSION: ContractVersion = ContractVersion {
     major: 1,
-    minor: 10,
+    minor: 12,
 };
 
 impl ContractVersion {
@@ -94,6 +94,14 @@ pub struct Capabilities {
     /// was not written for (J4).
     #[serde(default)]
     pub part_audiences: bool,
+    /// The adapter can stop a turn at rest (1.11): once nothing that the turn
+    /// started still runs, so that no command, tool or work in the background
+    /// is cut ([`Request::InterruptAtRest`]). Without `steer`, the core
+    /// emulates a steer with it: a person's message that comes while a turn
+    /// runs ends that turn at rest, and runs at once in the next one, led by
+    /// [`DURING_TURN`].
+    #[serde(default)]
+    pub interrupt_at_rest: bool,
 }
 
 /// Returned by the adapter when it starts, versioned.
@@ -172,6 +180,17 @@ pub struct GoalView {
 /// (after a restart) in a turn of its own.
 pub fn continuation_prompt(objective: &str) -> String {
     format!("Continue working on the goal: {objective}")
+}
+
+/// What leads a person's message that came while a turn ran, where the
+/// harness cannot take it into that turn: the core ended the turn at rest
+/// ([`Request::InterruptAtRest`]), with nothing it started cut, and runs the
+/// message in the next turn at once (1.11).
+pub const DURING_TURN: &str = "Este mensaje llegó durante un turno activo; el trabajo en curso no se interrumpió. Evaluálo y seguí según tus instrucciones previas y lo que te dice el mensaje.";
+
+/// A person's message as the harness reads it after [`DURING_TURN`].
+pub fn during_turn(text: &str) -> String {
+    format!("{DURING_TURN}\n\n{text}")
 }
 
 /// Why a continuation was refused.
@@ -417,6 +436,17 @@ pub enum Request {
         /// Turn.
         turn: TurnId,
     },
+    /// Contract 1.11, where `interrupt_at_rest` is declared: stop that turn
+    /// once the harness took its prompt (accepted) and nothing it started
+    /// still runs (no tool, command, subagent or work in the background that
+    /// a stop would cut, including what the harness was allowed to run and
+    /// has not reported yet, and daemons of its own turns), and not before. Where that
+    /// moment does not come, the turn ends by itself. A later
+    /// [`Request::Interrupt`] stops it at once.
+    InterruptAtRest {
+        /// Turn.
+        turn: TurnId,
+    },
     /// Mirror the core goal.
     GoalSync {
         /// Goal.
@@ -573,6 +603,19 @@ pub enum AdapterEvent {
         attempt: AttemptId,
         /// Answer.
         ack: SteerAck,
+        /// The harness took it, and its model has not read it yet (1.12,
+        /// optional, #1795): until [`AdapterEvent::SteerRead`] says it did,
+        /// no words or notice of the turn answer its original. Absent: read
+        /// when it is incorporated.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        unread: bool,
+    },
+    /// The model read this steer (1.12, optional, #1795), before or after
+    /// its answer: from now the words and notices of its turn answer its
+    /// original, and nothing the turn said before.
+    SteerRead {
+        /// Attempt.
+        attempt: AttemptId,
     },
     /// The goal was mirrored.
     GoalSynced {

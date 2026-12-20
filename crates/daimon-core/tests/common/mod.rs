@@ -26,6 +26,8 @@ pub struct Sim {
     pub sent: Vec<(SessionId, Request)>,
     pub ended: Vec<SessionId>,
     pub started: Vec<(SessionId, HarnessName)>,
+    /// The seed of every `open` the worker took, in order.
+    pub seeds: Vec<(SessionId, Option<String>)>,
     pub caps: BTreeMap<SessionId, Capabilities>,
     pub default_caps: Capabilities,
     pub version: String,
@@ -82,6 +84,7 @@ impl Sim {
             sent: Vec::new(),
             ended: Vec::new(),
             started: Vec::new(),
+            seeds: Vec::new(),
             caps: BTreeMap::new(),
             default_caps: caps,
             version: "v1".into(),
@@ -99,6 +102,7 @@ impl Sim {
             sent: Vec::new(),
             ended: Vec::new(),
             started: Vec::new(),
+            seeds: Vec::new(),
             caps: BTreeMap::new(),
             default_caps: caps,
             version: "v1".into(),
@@ -212,7 +216,11 @@ impl Sim {
             .sent
             .iter()
             .position(|(s, r)| s == sid && matches!(r, Request::Open { .. }));
-        pos.map(|p| self.sent.remove(p)).is_some()
+        let Some((_, Request::Open { seed, .. })) = pos.map(|p| self.sent.remove(p)) else {
+            return false;
+        };
+        self.seeds.push((sid.clone(), seed));
+        true
     }
 
     pub fn event(&mut self, sid: &SessionId, event: AdapterEvent) {

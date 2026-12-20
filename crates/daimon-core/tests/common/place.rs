@@ -179,8 +179,14 @@ impl Place {
 
     pub fn acknowledge(&mut self, attempt: &AttemptId, ack: SteerAck) {
         let attempt = attempt.clone();
-        self.s
-            .event(&self.sid, AdapterEvent::Steered { attempt, ack });
+        self.s.event(
+            &self.sid,
+            AdapterEvent::Steered {
+                attempt,
+                ack,
+                unread: false,
+            },
+        );
     }
 
     pub fn files_to(&self, surface: Surface) -> Vec<Delivery> {

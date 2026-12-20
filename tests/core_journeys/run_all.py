@@ -12,8 +12,12 @@ import pathlib
 import subprocess
 import sys
 
+import run_scope
+
+run_scope.isolate('core-journeys')  # the journeys join this run (one group, one TMPDIR)
+
 HERE = pathlib.Path(__file__).parent
-JOURNEYS = ['j01_originals.py', 'j02_faults.py', 'j03_steer.py', 'j04_answers.py', 'j05_j07_goals_stop.py', 'j06_attention.py', 'j16_first_delivery.py', 'j17_rate_limit.py', 'j_files.py', 'j_files_in.py', 'j_flip.py', 'j_direct.py', 'j_goal_resume.py', 'j_leases.py', 'j_topics.py']
+JOURNEYS = ['j01_originals.py', 'j02_faults.py', 'j03_steer.py', 'j04_answers.py', 'j05_j07_goals_stop.py', 'j06_attention.py', 'j16_first_delivery.py', 'j17_rate_limit.py', 'j_files.py', 'j_files_in.py', 'j_flip.py', 'j_direct.py', 'j_goal_resume.py', 'j_emulated_steer.py', 'j_leases.py', 'j_topics.py', 'j_renew_session.py']
 
 
 BINARIES = [str(pathlib.Path(p).resolve()) for p in sys.argv[1:3]]

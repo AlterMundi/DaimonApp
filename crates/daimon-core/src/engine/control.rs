@@ -107,70 +107,141 @@ impl Core {
         seed: Option<String>,
     ) -> Result<SessionId, CoreError> {
         self.run(now, |core| {
-            let mut conv = core.conversation(conversation)?;
+            let conv = core.conversation(conversation)?;
             if let (Some(current), Some(sid)) = (&conv.harness, &conv.session) {
                 if current == &harness {
                     return Ok(sid.clone());
                 }
             }
-            core.still_stopping(&conv)?;
-            if core.live_turn_of(conversation).is_some() {
-                return Err(CoreError::Busy(conversation.clone()));
-            }
-            let previous = conv.session.clone().and_then(|s| core.state.sessions.get(&s).cloned());
-            if let Some(mut old) = previous.clone() {
-                old.state = SessionState::Archived;
-                core.put_session(old.clone());
-                core.close_attempts(&old.id);
-                core.effect(Effect::End {
-                    session: old.id.clone(),
-                    restart: false,
-                });
-                core.links.remove(&old.id);
-                core.failures.remove(&old.id);
-            }
-            conv.revision += 1;
-            let sid = SessionId::new(format!("{}~{}", conv.id, conv.revision));
-            let seed = seed.or_else(|| {
-                previous.map(|p| {
-                    format!(
-                        "Continuity seed: this conversation continues from native session {} (archived read-only).",
-                        p.native_session.unwrap_or_else(|| "unknown".into())
-                    )
-                })
-            });
-            core.put_session(Session {
-                id: sid.clone(),
-                conversation: conv.id.clone(),
-                harness: harness.clone(),
-                native_session: None,
-                revision: conv.revision,
-                state: SessionState::Opening,
-                seed,
-                harness_version: None,
-                identity: None,
-                external_writes: false,
-                relocating_to: None,
-            });
-            conv.harness = Some(harness.clone());
-            conv.session = Some(sid.clone());
-            core.put_conversation(conv.clone());
-            if let Some(mut g) = core.state.goals.get(conversation).cloned() {
-                g.session = sid.clone();
-                g.revision += 1;
-                g.updated_at = core.now;
-                core.put_goal(g);
-            }
+            core.at_rest(&conv)?;
+            let sid = core.open_session(conv, harness, seed);
             core.emit(EventKind::HarnessSelected {
                 conversation: conversation.clone(),
                 session: sid.clone(),
             });
-            core.effect(Effect::Start {
+            Ok(sid)
+        })
+    }
+
+    /// Renews the conversation's native session on the same harness, by an
+    /// explicit, attributed decision: a new session at a new revision,
+    /// seeded as a harness change is (the continuity seed when none is
+    /// given), and the old one archived read-only. The way out of a native
+    /// thread the provider no longer takes (one it refuses as a whole).
+    /// Needs the conversation at rest: refused while a turn runs or a stop
+    /// is still settling, never queued. The human is told why at the
+    /// conversation's home.
+    pub fn renew_session(
+        &mut self,
+        now: Timestamp,
+        conversation: &ConversationId,
+        by: Author,
+        reason: String,
+        seed: Option<String>,
+    ) -> Result<SessionId, CoreError> {
+        self.run(now, |core| {
+            let conv = core.conversation(conversation)?;
+            let (Some(harness), Some(previous)) = (conv.harness.clone(), conv.session.clone())
+            else {
+                return Err(CoreError::NoHarness(conversation.clone()));
+            };
+            if reason.trim().is_empty() {
+                return Err(CoreError::Rejected(
+                    "a session renewal names its reason".into(),
+                ));
+            }
+            core.at_rest(&conv)?;
+            let sid = core.open_session(conv, harness, seed);
+            core.notice_home(
+                conversation,
+                Vec::new(),
+                format!(
+                    "Session renewed: this conversation continues in a new native session on the same harness; the previous one is archived read-only. Reason: {reason}"
+                ),
+            );
+            core.emit(EventKind::SessionRenewed {
+                conversation: conversation.clone(),
+                previous,
                 session: sid.clone(),
-                harness,
+                by,
+                reason,
             });
             Ok(sid)
         })
+    }
+
+    /// Refuses a session change beside something that runs: a live turn or
+    /// a stop still settling.
+    fn at_rest(&self, conv: &Conversation) -> Result<(), CoreError> {
+        self.still_stopping(conv)?;
+        if self.live_turn_of(&conv.id).is_some() {
+            return Err(CoreError::Busy(conv.id.clone()));
+        }
+        Ok(())
+    }
+
+    /// Opens a new session of this harness at the conversation's next
+    /// revision, seeded (the continuity seed when none is given), archives
+    /// the old one read-only and moves the goal to the new one.
+    fn open_session(
+        &mut self,
+        mut conv: Conversation,
+        harness: HarnessName,
+        seed: Option<String>,
+    ) -> SessionId {
+        let previous = conv
+            .session
+            .clone()
+            .and_then(|s| self.state.sessions.get(&s).cloned());
+        if let Some(mut old) = previous.clone() {
+            old.state = SessionState::Archived;
+            self.put_session(old.clone());
+            self.close_attempts(&old.id);
+            self.effect(Effect::End {
+                session: old.id.clone(),
+                restart: false,
+            });
+            self.links.remove(&old.id);
+            self.failures.remove(&old.id);
+        }
+        conv.revision += 1;
+        let sid = SessionId::new(format!("{}~{}", conv.id, conv.revision));
+        let seed = seed.or_else(|| {
+            previous.map(|p| {
+                format!(
+                    "Continuity seed: this conversation continues from native session {} (archived read-only).",
+                    p.native_session.unwrap_or_else(|| "unknown".into())
+                )
+            })
+        });
+        self.put_session(Session {
+            id: sid.clone(),
+            conversation: conv.id.clone(),
+            harness: harness.clone(),
+            native_session: None,
+            revision: conv.revision,
+            state: SessionState::Opening,
+            seed,
+            harness_version: None,
+            identity: None,
+            external_writes: false,
+            relocating_to: None,
+        });
+        conv.harness = Some(harness.clone());
+        conv.session = Some(sid.clone());
+        let id = conv.id.clone();
+        self.put_conversation(conv);
+        if let Some(mut g) = self.state.goals.get(&id).cloned() {
+            g.session = sid.clone();
+            g.revision += 1;
+            g.updated_at = self.now;
+            self.put_goal(g);
+        }
+        self.effect(Effect::Start {
+            session: sid.clone(),
+            harness,
+        });
+        sid
     }
 
     /// Sets the conversations this one may consult, from signed membership
@@ -557,10 +628,15 @@ impl Core {
                     started_at: self.now,
                     deadline: self.turn_deadline(self.now),
                     interrupt_requested: None,
+                    rest_requested: None,
                     progress: Vec::new(),
                     consultations: Vec::new(),
                     stopped_early: None,
                     refused: Vec::new(),
+                    unread: Vec::new(),
+                    read: Vec::new(),
+                    heard: Vec::new(),
+                    messages: 0,
                 });
                 self.count_continuation(&session.conversation, &turn);
                 self.emit(EventKind::TurnStarted {
@@ -751,10 +827,15 @@ impl Core {
             started_at: self.now,
             deadline: self.now.plus(self.config.prepare_deadline_ms),
             interrupt_requested: None,
+            rest_requested: None,
             progress: Vec::new(),
             consultations: Vec::new(),
             stopped_early: None,
             refused: Vec::new(),
+            unread: Vec::new(),
+            read: Vec::new(),
+            heard: Vec::new(),
+            messages: 0,
         });
         self.count_continuation(conversation, &turn);
         self.resume.insert(

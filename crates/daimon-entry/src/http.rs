@@ -1,5 +1,6 @@
 //! A minimal HTTP/1.1 client and server over `std::net` (one request per
-//! connection): the loopback Bot API relay and the status port.
+//! connection): the loopback Bot API relay and the status port with its
+//! operator controls.
 //! Taken from the test entry's; the two binaries share no library.
 
 use std::io::{BufRead, BufReader, Read, Write};
@@ -103,7 +104,14 @@ pub struct Request {
     pub method: String,
     /// Path with query.
     pub path: String,
+    /// The `Authorization` header, when there is one.
+    pub authorization: Option<String>,
+    /// The body (at most [`MAX_BODY`] bytes; a longer one is not read).
+    pub body: Vec<u8>,
 }
+
+/// The largest request body the server reads.
+pub const MAX_BODY: usize = 64 * 1024;
 
 /// Serves requests on a listener, one thread per connection.
 pub fn serve(
@@ -121,18 +129,39 @@ pub fn serve(
 }
 
 fn handle(stream: TcpStream, handler: &dyn Fn(&Request) -> (u16, String)) -> std::io::Result<()> {
+    // A client that never sends what it announced does not hold a thread.
+    stream.set_read_timeout(Some(Duration::from_secs(10)))?;
     let mut reader = BufReader::new(stream.try_clone()?);
     let mut line = String::new();
     reader.read_line(&mut line)?;
     let mut parts = line.split_whitespace();
     let method = parts.next().unwrap_or("").to_string();
     let path = parts.next().unwrap_or("/").to_string();
-    // Only reads are served: the headers say nothing this needs.
+    let mut authorization = None;
+    let mut length = 0;
     let mut header = String::new();
     while reader.read_line(&mut header)? > 0 && !header.trim_end().is_empty() {
+        if let Some((k, v)) = header.trim_end().split_once(':') {
+            if k.eq_ignore_ascii_case("authorization") {
+                authorization = Some(v.trim().to_string());
+            } else if k.eq_ignore_ascii_case("content-length") {
+                length = v.trim().parse::<usize>().unwrap_or(usize::MAX);
+            }
+        }
         header.clear();
     }
-    let (status, out) = handler(&Request { method, path });
+    let (status, out) = if length > MAX_BODY {
+        (413, r#"{"error":"body too large"}"#.to_string())
+    } else {
+        let mut body = vec![0; length];
+        reader.read_exact(&mut body)?;
+        handler(&Request {
+            method,
+            path,
+            authorization,
+            body,
+        })
+    };
     let mut stream = stream;
     write!(
         stream,

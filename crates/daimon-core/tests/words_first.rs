@@ -88,6 +88,7 @@ fn steered(s: &mut Sim, sid: &SessionId) {
         AdapterEvent::Steered {
             attempt: input.attempt,
             ack: SteerAck::Incorporated,
+            unread: false,
         },
     );
 }
@@ -470,4 +471,226 @@ fn a_stopped_turn_shows_no_draft() {
     message(&mut s, &sid, &turn, 0, "after the stop");
     assert_eq!(drafts(&s), [""; 0]);
     assert!(seen(&mut s).iter().all(|t| !t.contains("after")));
+}
+
+/// The steer the core sent last, not answered yet.
+fn steer_attempt(s: &mut Sim, sid: &SessionId) -> daimon_core::ids::AttemptId {
+    let Some(Request::Steer { input, .. }) =
+        s.take_request(sid, |r| matches!(r, Request::Steer { .. }))
+    else {
+        panic!("no steer");
+    };
+    input.attempt
+}
+
+fn ack(s: &mut Sim, sid: &SessionId, attempt: &daimon_core::ids::AttemptId, unread: bool) {
+    s.event(
+        sid,
+        AdapterEvent::Steered {
+            attempt: attempt.clone(),
+            ack: SteerAck::Incorporated,
+            unread,
+        },
+    );
+}
+
+fn read(s: &mut Sim, sid: &SessionId, attempt: &daimon_core::ids::AttemptId) {
+    s.event(
+        sid,
+        AdapterEvent::SteerRead {
+            attempt: attempt.clone(),
+        },
+    );
+}
+
+/// Where each delivery replies, and whether it is a notice.
+fn replies(told: &[Delivery]) -> Vec<(String, Option<String>)> {
+    told.iter()
+        .map(|d| (d.text.clone(), d.destination.message.clone()))
+        .collect()
+}
+
+/// Review r5 of #1795, finding 1, first order: the harness takes the
+/// correction, completes a message written without it, the model reads it,
+/// and a tool runs without words. The message is no answer to the
+/// correction, which gets its notice; later words answer it.
+#[test]
+fn words_written_before_the_read_do_not_answer_the_correction() {
+    let mut s = sim();
+    let sid = s.conversation("c1", "alpha");
+    s.say("c1", "build it");
+    let (turn, _) = s.start(&sid);
+    message(&mut s, &sid, &turn, 0, "I will build it.");
+    s.say("c1", "in red");
+    let attempt = steer_attempt(&mut s, &sid);
+    ack(&mut s, &sid, &attempt, true);
+    message(&mut s, &sid, &turn, 1, "Still on it.");
+    read(&mut s, &sid, &attempt);
+    silent(&mut s, &sid, &turn);
+    message(&mut s, &sid, &turn, 2, "In red, then.");
+    let told = publish(&mut s, Surface::Telegram);
+    assert_eq!(
+        replies(&told),
+        [
+            ("I will build it.".into(), Some("m1".into())),
+            ("Still on it.".into(), Some("m1".into())),
+            (told[2].text.clone(), Some("m2".into())),
+            ("In red, then.".into(), Some("m2".into())),
+        ]
+    );
+    assert_eq!(told[2].kind, DeliveryKind::Notice);
+}
+
+/// Review r5 of #1795, finding 1, second order: the model reads the
+/// correction, writes words for it, and only then the harness answers the
+/// steer: the words answer the correction.
+#[test]
+fn words_after_a_read_before_the_answer_answer_the_correction() {
+    let mut s = sim();
+    let sid = s.conversation("c1", "alpha");
+    let a = s.say("c1", "build it");
+    let (turn, _) = s.start(&sid);
+    message(&mut s, &sid, &turn, 0, "I will build it.");
+    let b = s.say("c1", "in red");
+    let attempt = steer_attempt(&mut s, &sid);
+    read(&mut s, &sid, &attempt);
+    message(&mut s, &sid, &turn, 1, "In red, then.");
+    ack(&mut s, &sid, &attempt, false);
+    silent(&mut s, &sid, &turn);
+    let told = publish(&mut s, Surface::Telegram);
+    assert_eq!(
+        replies(&told),
+        [
+            ("I will build it.".into(), Some("m1".into())),
+            ("In red, then.".into(), Some("m2".into())),
+        ]
+    );
+    s.outcome(
+        &sid,
+        &turn,
+        completed(&["I will build it.", "In red, then.", "Built."]),
+    );
+    assert_eq!(seen(&mut s), ["Built."]);
+    for o in [&a, &b] {
+        assert_eq!(s.original(o).answers, 1);
+        assert_eq!(s.outcome_of(o), "settled");
+    }
+}
+
+/// Review r5 of #1795, finding 2: two corrections in a row, each read and
+/// left without words: each has its own notice, and a late answer of one
+/// read before it makes none again.
+#[test]
+fn each_correction_read_without_words_has_its_own_notice() {
+    let mut s = sim();
+    let sid = s.conversation("c1", "alpha");
+    let a = s.say("c1", "build it");
+    let (turn, _) = s.start(&sid);
+    message(&mut s, &sid, &turn, 0, "I will build it.");
+    let red = s.say("c1", "in red");
+    let r = steer_attempt(&mut s, &sid);
+    ack(&mut s, &sid, &r, true);
+    read(&mut s, &sid, &r);
+    silent(&mut s, &sid, &turn);
+    let blue = s.say("c1", "in blue");
+    let b = steer_attempt(&mut s, &sid);
+    read(&mut s, &sid, &b);
+    silent(&mut s, &sid, &turn);
+    ack(&mut s, &sid, &b, false);
+    silent(&mut s, &sid, &turn);
+    assert_eq!(
+        notices(&s),
+        [(red, Some("m2".into())), (blue, Some("m3".into()))]
+    );
+    assert_eq!(s.original(&a).answers, 0);
+}
+
+/// Review r6 of #1795, first case: the harness takes the correction unread,
+/// an answer written before it is completed, and the turn ends before the
+/// model reads it. The result answers the first message only: the
+/// correction keeps its obligation and is told so.
+#[test]
+fn a_correction_never_read_is_not_answered_by_the_result() {
+    let mut s = sim();
+    let sid = s.conversation("c1", "alpha");
+    let a = s.say("c1", "build it");
+    let (turn, _) = s.start(&sid);
+    message(&mut s, &sid, &turn, 0, "I will build it.");
+    let b = s.say("c1", "in red");
+    let attempt = steer_attempt(&mut s, &sid);
+    ack(&mut s, &sid, &attempt, true);
+    message(&mut s, &sid, &turn, 1, "Built.");
+    s.outcome(&sid, &turn, completed(&["I will build it.", "Built."]));
+    assert_eq!(s.outcome_of(&a), "settled");
+    assert_eq!(s.original(&a).answers, 1);
+    assert_eq!(s.original(&b).answers, 0);
+    assert_ne!(s.outcome_of(&b), "settled");
+    let told = publish(&mut s, Surface::Telegram);
+    let last = told.last().unwrap();
+    assert!(
+        last.text.contains("before your message was read"),
+        "{told:?}"
+    );
+    assert_eq!(last.destination.message.as_deref(), Some("m2"));
+    assert!(
+        told.iter()
+            .all(|d| d.kind == DeliveryKind::Notice || !d.covers.contains(&b)),
+        "{told:?}"
+    );
+}
+
+/// Review r6 of #1795, second case: the same, and the model reads the
+/// correction after the last words and before the end: nothing written
+/// after the read answers it.
+#[test]
+fn a_correction_read_after_the_last_words_is_not_answered_by_them() {
+    let mut s = sim();
+    let sid = s.conversation("c1", "alpha");
+    let a = s.say("c1", "build it");
+    let (turn, _) = s.start(&sid);
+    message(&mut s, &sid, &turn, 0, "I will build it.");
+    let b = s.say("c1", "in red");
+    let attempt = steer_attempt(&mut s, &sid);
+    ack(&mut s, &sid, &attempt, true);
+    message(&mut s, &sid, &turn, 1, "Built.");
+    read(&mut s, &sid, &attempt);
+    s.outcome(&sid, &turn, completed(&["I will build it.", "Built."]));
+    assert_eq!(s.outcome_of(&a), "settled");
+    assert_eq!(s.original(&b).answers, 0);
+    assert_ne!(s.outcome_of(&b), "settled");
+    // A part completed after the read answers it.
+    let mut s = sim();
+    let sid = s.conversation("c1", "alpha");
+    s.say("c1", "build it");
+    let (turn, _) = s.start(&sid);
+    message(&mut s, &sid, &turn, 0, "I will build it.");
+    let b = s.say("c1", "in red");
+    let attempt = steer_attempt(&mut s, &sid);
+    ack(&mut s, &sid, &attempt, true);
+    message(&mut s, &sid, &turn, 1, "Built.");
+    read(&mut s, &sid, &attempt);
+    s.outcome(
+        &sid,
+        &turn,
+        completed(&["I will build it.", "Built.", "In red now."]),
+    );
+    assert_eq!(s.original(&b).answers, 1);
+    assert_eq!(s.outcome_of(&b), "settled");
+}
+
+/// Review r6 of #1795: an answer to the steer that comes after its turn
+/// ended, unread, is no answer to it either.
+#[test]
+fn a_correction_acknowledged_unread_after_the_end_is_not_answered() {
+    let mut s = sim();
+    let sid = s.conversation("c1", "alpha");
+    let a = s.say("c1", "build it");
+    let (turn, _) = s.start(&sid);
+    let b = s.say("c1", "in red");
+    let attempt = steer_attempt(&mut s, &sid);
+    s.complete(&sid, &turn, "Built.");
+    ack(&mut s, &sid, &attempt, true);
+    assert_eq!(s.outcome_of(&a), "settled");
+    assert_eq!(s.original(&b).answers, 0);
+    assert_ne!(s.outcome_of(&b), "settled");
 }

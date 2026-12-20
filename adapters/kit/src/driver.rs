@@ -166,6 +166,9 @@ pub enum Native {
     },
     /// A tool started that the harness let nobody refuse.
     Unrefused,
+    /// The model read a steer of its turn, by its text: harnesses that take
+    /// a steer at the model's next step say when (Codex's user item).
+    SteerRead(String),
     /// Work happened (a tool ran) with this spend. Every backend reports it:
     /// a turn without it is told to the core as one that ran no tool.
     Work(Spend),
@@ -289,6 +292,12 @@ pub trait Backend {
     }
     /// Writes a committed prompt.
     fn submit(&mut self, kit: &mut Kit, text: &str) -> Result<(), String>;
+    /// The harness says when the model reads a steer it joined
+    /// ([`Native::SteerRead`]): a person's correction is owed words from that
+    /// read, not from the harness taking it.
+    fn reports_steer_reads(&self) -> bool {
+        false
+    }
     /// Writes a steer; `Err` means proven not sent. The harness's answer
     /// names its attempt ([`Native::SteerAck`]).
     fn steer(&mut self, _kit: &mut Kit, _attempt: &AttemptId, _text: &str) -> Result<(), String> {
@@ -302,6 +311,17 @@ pub trait Backend {
     }
     /// Asks the native turn to stop.
     fn interrupt(&mut self, kit: &mut Kit);
+    /// Nothing the harness runs would be cut by [`Backend::interrupt`] now,
+    /// beside the tools the kit sees running (contract 1.11,
+    /// `interrupt_at_rest`): no prompt held back, no work in the background.
+    fn at_rest(&self) -> bool {
+        true
+    }
+    /// A rule of the standing identity that this profile's harness needs
+    /// beside the kit's own, after them.
+    fn standing_rule(&self, _profile: &str) -> Option<&'static str> {
+        None
+    }
     /// Translates one native frame.
     fn translate(&mut self, kit: &mut Kit, generation: u64, value: Value) -> Vec<Native>;
     /// A native process's output closed.
@@ -586,7 +606,7 @@ pub(crate) struct Active {
     /// The harness took the prompt, which was committed before.
     echoed: bool,
     accepted: bool,
-    steers: Vec<TurnInput>,
+    pub(crate) steers: Vec<TurnInput>,
     /// Steers that came before the prompt reached the model. The journal does
     /// not name them: if this worker ends first, they were never sent.
     waiting: Vec<TurnInput>,
@@ -599,6 +619,9 @@ pub(crate) struct Active {
     files: Vec<(String, TurnFile)>,
     /// It was asked to stop: it sends no file any more.
     stopped: bool,
+    /// It was asked to stop once nothing it started still runs (contract
+    /// 1.11): it is stopped then (`rest_due`).
+    rest: bool,
     /// Its prompt follows a wait, and is given once nothing that came meanwhile
     /// is left to handle (`give`).
     due: Option<Due>,
@@ -630,6 +653,7 @@ impl Active {
             parts: Vec::new(),
             files: Vec::new(),
             stopped: false,
+            rest: false,
             due: None,
             granted: None,
             draft: String::new(),
@@ -890,6 +914,7 @@ fn decline(attempt: AttemptId) {
     Kit::emit(&AdapterEvent::Steered {
         attempt,
         ack: SteerAck::Declined,
+        unread: false,
     });
 }
 
@@ -956,6 +981,7 @@ impl<B: Backend> Driver<B> {
             }
             let ticked = self.b.tick(&mut self.kit);
             self.natives(ticked);
+            self.rest_due();
             self.answer_tools();
             self.words_due();
             if let Some((_, Some(at))) = self.sync_pending
@@ -970,6 +996,22 @@ impl<B: Backend> Driver<B> {
             }
             self.flush_progress(false);
             self.alive(None);
+        }
+    }
+
+    /// A turn asked to stop at rest is stopped once the harness took its
+    /// prompt (accepted: a stop before that may end it before any work, and
+    /// the next turn would go on as if it had run, #1791 review r2) and
+    /// nothing it started still runs: no tool the harness reports open, and
+    /// nothing the backend knows to be at work (contract 1.11). Until then it
+    /// goes on as before.
+    fn rest_due(&mut self) {
+        let due = self
+            .turn
+            .as_ref()
+            .is_some_and(|a| a.rest && a.committed && a.accepted && !a.stopped && a.due.is_none());
+        if due && self.tools.is_empty() && self.b.at_rest() {
+            self.stop_turn();
         }
     }
 
@@ -1127,6 +1169,13 @@ impl<B: Backend> Driver<B> {
                     self.stop_turn();
                 } else {
                     self.settle_unopened(turn);
+                }
+            }
+            Request::InterruptAtRest { turn } => {
+                // Another worker's turn, or one that is over: it ends by itself.
+                if let Some(a) = self.turn.as_mut().filter(|a| a.id == turn && a.committed) {
+                    a.rest = true;
+                    self.rest_due();
                 }
             }
             Request::GoalSync { goal } => {
@@ -1319,7 +1368,11 @@ impl<B: Backend> Driver<B> {
     fn standing(&self) -> String {
         let text = self.config.standing_identity.as_ref();
         let text = text.unwrap_or(&self.identity);
-        format!("{}\n\n{}", text.trim_end(), crate::files::RULE)
+        let mut standing = format!("{}\n\n{}", text.trim_end(), crate::files::RULE);
+        if let Some(rule) = self.b.standing_rule(&self.kit.args.profile) {
+            standing = format!("{standing}\n\n{rule}");
+        }
+        standing
     }
 
     /// What the journal shows of the turns the core is recovering.
@@ -1778,6 +1831,7 @@ impl<B: Backend> Driver<B> {
                 self.answer_tools();
             }
             Native::Unrefused => self.unrefused(),
+            Native::SteerRead(text) => self.steer_read(&text),
             Native::Work(spend) => {
                 if self.in_turn() {
                     self.accept();
@@ -1952,14 +2006,16 @@ impl<B: Backend> Driver<B> {
         if self.words_steered(attempt, answer != SteerAnswer::Declined) {
             return;
         }
+        let at_read = answer == SteerAnswer::Joined && self.b.reports_steer_reads();
         let Some(a) = self.turn.as_mut() else { return };
         let Some(i) = a.steers.iter().position(|s| &s.attempt == attempt) else {
             return;
         };
         let steer = a.steers.remove(i);
-        if answer != SteerAnswer::Declined && render::from_person(&steer) {
-            a.words.owe();
-        }
+        let unread = answer != SteerAnswer::Declined
+            && render::from_person(&steer)
+            && a.words
+                .steered(render::steer(&steer), attempt.clone(), at_read);
         if answer == SteerAnswer::Queued {
             a.ended = false; // it runs next: another end follows
         }
@@ -1975,6 +2031,7 @@ impl<B: Backend> Driver<B> {
         Kit::emit(&AdapterEvent::Steered {
             attempt: attempt.clone(),
             ack,
+            unread,
         });
         if let Some(token) = stop {
             self.stop_hook(token);
