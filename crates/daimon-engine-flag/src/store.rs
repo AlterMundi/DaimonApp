@@ -385,11 +385,13 @@ impl FlagStore {
         let rows = q
             .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
             .collect::<Result<Vec<_>, _>>()?;
-        let explicit = is_key(&wanted);
+        // A key is compared in its canonical form (#1783 review, round 4):
+        // `100:007`, `+100:7` and `100:7` name the same conversation.
+        let explicit = canonical_key(&wanted);
         let mut found = Vec::new();
         for (id, name) in rows {
-            let named = if explicit {
-                id == wanted
+            let named = if explicit.is_some() {
+                canonical_key(&id) == explicit
             } else {
                 name.trim_start_matches('#').to_lowercase() == wanted
             };
@@ -616,11 +618,6 @@ impl FlagStore {
     }
 }
 
-/// Whether a selector is a conversation key, `CHAT:THREAD` (integers).
-fn is_key(selector: &str) -> bool {
-    explicit_key(selector).is_some()
-}
-
 /// The chat and thread a selector names when it is an explicit conversation
 /// key, `CHAT:THREAD` (integers, with or without a leading `#`): such a
 /// selector is only ever a key, never a title that reads like one, on every
@@ -628,6 +625,16 @@ fn is_key(selector: &str) -> bool {
 pub fn explicit_key(selector: &str) -> Option<(i64, i64)> {
     let (chat, thread) = selector.trim().trim_start_matches('#').split_once(':')?;
     Some((chat.parse().ok()?, thread.parse().ok()?))
+}
+
+/// The one canonical form of a selector that is an explicit conversation
+/// key (#1783 review, round 4): `CHAT:THREAD` with both integers written as
+/// decimals with no sign but a minus and no leading zeros, so `100:007`,
+/// `+100:7` and `#100:7` are all `100:7`. Every route compares keys in this
+/// form, the catalog and the requester alike. `None` when the selector is
+/// not a key.
+pub fn canonical_key(selector: &str) -> Option<String> {
+    explicit_key(selector).map(|(chat, thread)| format!("{chat}:{thread}"))
 }
 
 #[allow(clippy::too_many_arguments)]

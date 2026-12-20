@@ -207,27 +207,30 @@ fn request_of(c: &Consultation, view: &Observation) -> Request {
 /// meaning on every route (#1783 review): one of the requester's own chat
 /// is written as the old engine's stable topic id (`tTHREAD`), which it
 /// resolves only as that topic, never as a title that reads like the key.
-/// A key of another chat stays as it is; the old engine is never asked
+/// A key of another chat is written in its canonical form
+/// ([`daimon_engine_flag::canonical_key`]); the old engine is never asked
 /// with it (see [`unresolvable`]).
 fn selector_of(c: &Consultation) -> String {
-    let home_chat = c.from.as_str().split_once(':').map(|(chat, _)| chat);
     match daimon_engine_flag::explicit_key(c.to.as_str()) {
-        Some((chat, thread)) if home_chat == Some(chat.to_string().as_str()) => {
-            format!("t{thread}")
-        }
-        _ => c.to.as_str().to_string(),
+        Some((chat, thread)) if home_chat(c) == Some(chat) => format!("t{thread}"),
+        Some((chat, thread)) => format!("{chat}:{thread}"),
+        None => c.to.as_str().to_string(),
     }
+}
+
+/// The chat of the requester's conversation, as an explicit key reads it.
+fn home_chat(c: &Consultation) -> Option<i64> {
+    daimon_engine_flag::explicit_key(c.from.as_str()).map(|(chat, _)| chat)
 }
 
 /// Why the old engine cannot be asked with this consultation's selector:
 /// an explicit key of another chat, which it can only read as a title.
 fn unresolvable(c: &Consultation) -> Option<String> {
-    let key = daimon_engine_flag::explicit_key(c.to.as_str())?;
-    (selector_of(c) == c.to.as_str()).then(|| {
+    let (chat, thread) = daimon_engine_flag::explicit_key(c.to.as_str())?;
+    (home_chat(c) != Some(chat)).then(|| {
         format!(
-            "Not asked: {}:{} names a conversation of another chat that is not one of this \
-             engine's, and the old engine cannot resolve it as that key.",
-            key.0, key.1
+            "Not asked: {chat}:{thread} names a conversation of another chat that is not one of \
+             this engine's, and the old engine cannot resolve it as that key."
         )
     })
 }
@@ -258,6 +261,24 @@ fn publish(core: &mut Core, now: Timestamp, view: &Observation, home: &str, flag
             continue;
         }
         let request = request_of(c, view);
+        // A consultation the ledger already holds keeps the route it was
+        // admitted on (#1783 review, round 4): a request taken with an open
+        // obligation, or pending for the old engine, decides it until it
+        // resolves. The catalog is not read again for it, so a handover of
+        // the target that began since never turns an admitted consultation
+        // into one not asked.
+        let key = (&request.requester, request.consultation.as_str());
+        match flag.with(|s| s.requests(None, Some(key))) {
+            Some(Ok(held)) if !held.is_empty() => {
+                all &= admitted(core, now, view, home, c, &held);
+                continue;
+            }
+            Some(Ok(_)) => {}
+            _ => {
+                all = false;
+                continue;
+            }
+        }
         // A conversation of this engine is asked directly (#1778); any other
         // through the old engine, which resolves the selector.
         // A catalog that cannot be read now is not an absence (#1783
@@ -287,16 +308,29 @@ fn publish(core: &mut Core, now: Timestamp, view: &Observation, home: &str, flag
             None => flag.with(|s| s.request(&request, crate::now())),
         };
         all &= match held {
-            Some(Ok(held)) if held.first().is_some_and(|h| ours(h, view)) => true,
-            Some(Ok(_)) => {
-                let text = format!("Not asked: another request holds {} in the ledger.", c.id);
-                let told = internal(home, "session_request", text, format!("conflict:{}", c.id));
-                receive(core, now, told, Some(&c.id), None, None).is_ok()
-            }
+            Some(Ok(held)) => admitted(core, now, view, home, c, &held),
             _ => false,
         };
     }
     all
+}
+
+/// What the ledger holds for a consultation's key: its own request (it is
+/// asked, nothing more to write), or another one, which refuses it.
+fn admitted(
+    core: &mut Core,
+    now: Timestamp,
+    view: &Observation,
+    home: &str,
+    c: &Consultation,
+    held: &[Request],
+) -> bool {
+    if held.first().is_some_and(|h| ours(h, view)) {
+        return true;
+    }
+    let text = format!("Not asked: another request holds {} in the ledger.", c.id);
+    let told = internal(home, "session_request", text, format!("conflict:{}", c.id));
+    receive(core, now, told, Some(&c.id), None, None).is_ok()
 }
 
 /// `f` under a direct admission of the conversation: behind every item of
@@ -911,6 +945,90 @@ mod tests {
                 .any(|o| o.text.contains("Not asked: -200:7")),
             "not told"
         );
+    }
+
+    /// #1783 review, round 4: 100:8 consults -200:7, a conversation of the
+    /// new engine; the ledger holds the request taken with its open
+    /// obligation. A handover of -200:7 begins, and another publish pass
+    /// runs: the admitted consultation keeps its route (it stays open, its
+    /// obligation open, and it is never told it was not asked).
+    #[test]
+    fn an_admitted_consultation_keeps_its_route_through_a_handover() {
+        let memory = daimon_core::Store::memory().unwrap_or_else(|e| panic!("{e}"));
+        let ledger = flag();
+        let target = ConversationKey::new("-200:7");
+        ledger.with(|s| {
+            s.assign(&ConversationKey::new("100:8"), Engine::New, 1)?;
+            s.register_conversation(&target, "Gamma", 2)?;
+            s.assign(&target, Engine::New, 3)
+        });
+        let (mut s, cid) = asking_to(memory, "-200:7");
+        let (t, view) = (s.t(), s.obs());
+        assert!(publish(&mut s.core, t, &view, "100:8", &ledger));
+        let open = |ledger: &Flag| {
+            ledger
+                .with(|s| s.obligations_in("open"))
+                .and_then(Result::ok)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|o| o.executor)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            open(&ledger),
+            std::slice::from_ref(&target),
+            "not admitted directly"
+        );
+        let begun = ledger.with(|s| s.begin(&target, Engine::Old, 4, 60_000));
+        assert!(matches!(begun, Some(Ok(_))), "no handover: {begun:?}");
+        s.drain();
+        let (t, view) = (s.t(), s.obs());
+        assert!(publish(&mut s.core, t, &view, "100:8", &ledger));
+        s.drain();
+        assert_eq!(open(&ledger), [target], "the obligation did not stay open");
+        let obs = s.obs();
+        let c = obs.consultations.iter().find(|c| c.id == cid);
+        assert!(
+            c.is_some_and(|c| c.state == ConsultationState::Open),
+            "the admitted consultation was closed: {c:?}"
+        );
+        assert!(
+            !obs.originals.iter().any(|o| o.text.contains("Not asked")),
+            "an admitted consultation was told it was not asked"
+        );
+    }
+
+    /// #1783 review, round 4: 100:7 is a conversation of the new engine and
+    /// 100:8 consults it as `100:007`. The key is canonicalized once, so the
+    /// consultation is asked directly of 100:7, not handed to the old
+    /// engine as `t7`.
+    #[test]
+    fn an_equivalent_numeric_key_is_asked_directly() {
+        let memory = daimon_core::Store::memory().unwrap_or_else(|e| panic!("{e}"));
+        let ledger = flag();
+        let target = ConversationKey::new("100:7");
+        ledger.with(|s| {
+            s.assign(&ConversationKey::new("100:8"), Engine::New, 1)?;
+            s.register_conversation(&target, "Beta", 2)?;
+            s.assign(&target, Engine::New, 3)
+        });
+        let (mut s, cid) = asking_to(memory, "100:007");
+        let (t, view) = (s.t(), s.obs());
+        assert!(publish(&mut s.core, t, &view, "100:8", &ledger));
+        assert_eq!(
+            pending_for_the_old_engine(&ledger),
+            Vec::new(),
+            "handed to the old engine"
+        );
+        let open = ledger
+            .with(|s| s.obligations_in("open"))
+            .and_then(Result::ok)
+            .unwrap_or_default();
+        let [o] = &open[..] else {
+            panic!("not one obligation: {open:?}");
+        };
+        assert_eq!(o.executor, target);
+        assert_eq!(o.author["consultation"].as_str(), Some(cid.as_str()));
     }
 
     /// #1783 review, round 2: the catalog cannot be read for a moment while

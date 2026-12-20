@@ -567,6 +567,40 @@ fn an_explicit_key_never_resolves_to_a_title() {
     );
 }
 
+/// #1783 review, round 4: equivalent numeric keys name the same
+/// conversation. The catalog compares the canonical form the key parser
+/// reads (`canonical_key`), never the selector's text.
+#[test]
+fn equivalent_numeric_keys_name_the_same_conversation() {
+    let mut s = FlagStore::memory().unwrap();
+    let beta = ConversationKey::topic(100, 7);
+    let gamma = ConversationKey::topic(-200, 7);
+    for (n, key) in [&beta, &gamma].into_iter().enumerate() {
+        let n = u64::try_from(n).unwrap();
+        s.register_conversation(key, "Beta", 1 + 2 * n).unwrap();
+        s.assign(key, Engine::New, 2 + 2 * n).unwrap();
+    }
+    for selector in ["100:7", "100:007", "+100:7", "#100:07", " 0100:+7 "] {
+        assert_eq!(
+            s.conversation_named(selector).unwrap().map(|(k, _)| k),
+            Some(beta.clone()),
+            "{selector}"
+        );
+        assert_eq!(
+            daimon_engine_flag::canonical_key(selector).as_deref(),
+            Some("100:7")
+        );
+    }
+    for selector in ["-200:7", "-0200:007"] {
+        assert_eq!(
+            s.conversation_named(selector).unwrap().map(|(k, _)| k),
+            Some(gamma.clone()),
+            "{selector}"
+        );
+    }
+    assert_eq!(daimon_engine_flag::canonical_key("Beta"), None);
+}
+
 /// #1783 review: the request, its obligation and its content are written
 /// in one transaction: when the obligation cannot be recorded, nothing is,
 /// and no request is left taken with no executor.
