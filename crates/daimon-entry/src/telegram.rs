@@ -463,6 +463,7 @@ fn assign_owner(handle: &HostHandle, config: &Config, flag: &Flag, t: &TopicCrea
     let _ = call(handle, move |core, now| {
         core.topic_assign_failed(now, &id, error)
     });
+}
 
 /// A 429 holds every write of the bot, in every entry, until it lifts (F15).
 fn limit(account: &mut Account, sent: &Sent) {
