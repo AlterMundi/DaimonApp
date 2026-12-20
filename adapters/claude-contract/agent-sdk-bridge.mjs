@@ -31,7 +31,8 @@
 //        agent-sdk-bridge.mjs --version --claude-executable PATH
 //
 // The claude arguments are the ones the adapter builds for the `sdk` profile
-// (session, MCP configuration, permission mode, identity, model, effort);
+// (session, MCP configuration, permission mode, identity, model, effort,
+// flag settings);
 // each becomes the corresponding SDK option. An argument it does not know
 // stops the bridge before anything starts.
 
@@ -82,6 +83,8 @@ export function parse(argv) {
       case '--append-system-prompt': o.append = value(); break;
       case '--model': o.model = value(); break;
       case '--effort': o.effort = value(); break;
+      // Flag-layer settings (the adapter's auto-memory choice): JSON.
+      case '--settings': o.settings = JSON.parse(value()); break;
       default:
         if (STREAM_FLAGS.has(a)) o.flags.add(a);
         else if (STREAM_VALUES.has(a)) value();
@@ -122,7 +125,11 @@ export function sdkOptions(o, { hooks, cwd, env, spawnClaude }) {
     includePartialMessages: true,
     // The adapter acknowledges an input by its replay, as in stream-JSON mode.
     extraArgs: { 'replay-user-messages': null },
+    // No settings of the seat, the user or the workspace: their hooks, key
+    // helpers, environment, instructions and servers conflict with ours (see
+    // `start` in src/sdk.rs). The adapter's own flag settings still apply.
     settingSources: [],
+    ...(o.settings ? { settings: o.settings } : {}),
     ...(o.plugins ? { plugins: o.plugins } : {}),
     hooks,
     ...(spawnClaude ? { spawnClaudeCodeProcess: spawnClaude } : {}),

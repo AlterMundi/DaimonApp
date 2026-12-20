@@ -199,6 +199,11 @@ K88 While a live Antigravity setter waits for its answer, what the agent sends
     review r5). When the agent dies while the setter waits, its exit comes
     after those reports, once, and the next turn, sent at once or later, and
     with a report of its own, gets only what is its own (#1758 review r6).
+K91 Claude and Codex run with their native capabilities; only what conflicts
+    with a piece of ours is off: Codex's memories always (DMK), Claude's
+    auto-memory when the owner says `auto-memory=off`, and Claude's fast mode,
+    billed to extra usage. Codex's sandbox is its own configuration's unless
+    the owner gives `sandbox`.
 K70 If the power goes once the harness has a prompt or a steer, the journal that
     the disk still has says that it may have been given.
 K77 A worker dies after its journal says that the prompt may have been given,
@@ -3635,6 +3640,43 @@ def k80():
             shutil.rmtree(root, ignore_errors=True)
 
 
+def k91(route, extra=()):
+    """Native capabilities stay on; only what conflicts with ours is off:
+    native memory (DMK), and on Claude the fast mode billed to extra usage.
+    Claude's auto-memory stays as it was unless the owner turns it off;
+    Codex's sandbox is its own configuration's unless the owner chooses."""
+    root = pathlib.Path(tempfile.mkdtemp(prefix='kit-k91-'))
+    state, ws = root / 'state', root / 'ws'
+    ws.mkdir()
+    w = Worker(route, str(state), route, extra=extra)
+    try:
+        w.send(open_req(str(ws)))
+        assert w.wait('opened', 30), f'{route}: not opened'
+        runs(w, 't1')
+        options = ' '.join(extra)
+        if route == 'codex':
+            params = json.loads((state / 'codex-thread-params.json').read_text())
+            assert params['features']['memories'] is False, params
+            assert params['features']['external_agent_memory_import'] is False, params
+            assert params['memories'] == {'generate_memories': False, 'use_memories': False}, params
+            want = extra[1].split('=', 1)[1] if extra else None
+            assert params['sandbox'] == want, f'{options}: {params}'
+        else:
+            switches = json.loads((state / 'claude-switches.json').read_text())
+            assert switches.get('CLAUDE_CODE_DISABLE_FAST_MODE') == '1', switches
+            argv = json.loads((state / 'claude-argv.json').read_text())
+            flat = [x for a in argv for x in (a.split('=', 1) if a.startswith('--settings=') else [a])]
+            settings = flat[flat.index('--settings') + 1] if '--settings' in flat else None
+            if 'auto-memory=off' in options:
+                assert json.loads(settings) == {'autoMemoryEnabled': False, 'autoDreamEnabled': False}, argv
+            else:
+                assert settings is None, argv
+    finally:
+        w.close()
+        subprocess.run(['pkill', '-f', str(root)], check=False)
+        shutil.rmtree(root, ignore_errors=True)
+
+
 def k68_unknown():
     """A record that cannot be read does not say that nobody is there."""
     def as_is(record):  # without the time of reading
@@ -3783,7 +3825,13 @@ def main():
                      *((f'K82 {r}: a continuation sends the file it names', lambda r=r: k82(r))
                        for r in ('codex', 'claude-sdk')),
                      ('K83 a crash around an outcome leaves no file untold', k83),
-                     ('K84 a file an answer names arrives in the topic, a stopped one is told', k84)]:
+                     ('K84 a file an answer names arrives in the topic, a stopped one is told', k84),
+                     *((f"K91 {r} {' '.join(x) or 'by default'}: native capabilities on, native memory and billing off",
+                        lambda r=r, x=x: k91(r, x))
+                       for r, x in (('claude-sdk', ()), ('claude-agent-sdk', ()),
+                                    ('claude-sdk', ('--option', 'auto-memory=off')),
+                                    ('claude-agent-sdk', ('--option', 'auto-memory=off')),
+                                    ('codex', ()), ('codex', ('--option', 'sandbox=workspace-write'))))]:
         if not name.startswith(only):
             continue
         try:

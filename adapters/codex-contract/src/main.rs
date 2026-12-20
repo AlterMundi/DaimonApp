@@ -302,8 +302,21 @@ impl Codex {
                     }
                 }
             }
+            // Plugins and apps (the account's ChatGPT connectors) bring MCP
+            // servers of their own beside the owner's selection, which is ours.
+            // Codex's skills still load without them: the user's
+            // `~/.agents/skills` and `$CODEX_HOME/skills`, and its own.
             config["features"] = json!({ "plugins": false, "apps": false });
         }
+        // Codex's memories (generated from threads and read back into new
+        // ones) compete with DMK, our memory, which Codex reads through the
+        // DMK MCP server. Off whatever Codex's own configuration says.
+        // Everything else Codex has stays as its configuration sets it
+        // (Nicolás, 2026-12-20): subagents, web search, skills, image
+        // generation, apply_patch, the plan tool, its sandbox.
+        config["features"]["memories"] = json!(false);
+        config["features"]["external_agent_memory_import"] = json!(false);
+        config["memories"] = json!({ "generate_memories": false, "use_memories": false });
         servers.extend(offer.servers.iter().cloned().map(|s| {
             let mut config = match s.transport {
                 Transport::Stdio { command, args } => json!({ "command": command, "args": args }),
@@ -331,9 +344,14 @@ impl Codex {
             "cwd": cwd,
             "modelProvider": "openai",
             "approvalPolicy": kit.args.option("approval-policy").unwrap_or("never"),
-            "sandbox": kit.args.option("sandbox").unwrap_or("workspace-write"),
             "config": config,
         });
+        // The sandbox is the owner's (`--option sandbox=read-only`,
+        // `workspace-write` or `danger-full-access`); without the option it is
+        // the one Codex's own configuration gives (`sandbox_mode`).
+        if let Some(sandbox) = kit.args.option("sandbox") {
+            p["sandbox"] = json!(sandbox);
+        }
         if !self.trust.is_null() {
             p["config"]["hooks.state"] = self.trust.clone();
         }
