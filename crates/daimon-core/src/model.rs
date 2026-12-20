@@ -525,6 +525,12 @@ pub struct Turn {
     pub deadline: Timestamp,
     /// When an interrupt was requested and why, if one was.
     pub interrupt_requested: Option<(Timestamp, InterruptReason)>,
+    /// When the core asked it to end at rest for a person's message that
+    /// came meanwhile, where the harness cannot take one into a running turn
+    /// (contract 1.11, emulated steer). Asked once; nothing is stopped by it
+    /// before the turn is at rest, and it may end by itself first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rest_requested: Option<Timestamp>,
     /// Latest progress drafts (bounded).
     pub progress: Vec<String>,
     /// Consultations opened from this turn.

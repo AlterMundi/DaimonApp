@@ -66,7 +66,8 @@ there a picture has a copy with its ending, by which Claude's tools know it, mad
 anew from the checked file for each message.
 With Claude and Codex such a message is also steered into a running turn, with
 its picture. With the others it waits for the next turn: with Antigravity a
-message of text too (ADR 0009, point 5).
+message of text too (ADR 0009, point 5), but that turn comes at once where the
+harness can stop at rest (see "A message during a turn" below).
 
 Only a voice message is written down, as in the old engine and by the same command.
 `audio` messages and sound sent as documents are files like another, whatever
@@ -91,6 +92,54 @@ shorter clip is. Unlike in the old engine, a caption may come with a clip.
 What is not read is told with its reason, and the caption still arrives.
 Photos sent as an album are separate messages. Journey
 `tests/core_journeys/j_files_in.py`.
+
+## A message during a turn (contract 1.11)
+
+Antigravity and Goose over ACP take no message into a running turn, and a turn
+can run for many minutes (a `cargo test`). So the core emulates the steer, for
+every topic of every daimon whose adapter declares `interrupt_at_rest` and not
+`steer`:
+
+- A person's own message that arrives while a turn runs (received after it
+  started) asks that turn, once, to end at rest (`interrupt_at_rest`, event
+  `rest_requested`, the turn's `rest_requested` in `/v1/observe`). Nothing
+  stops then: the turn goes on, shows its drafts and messages, and is bounded
+  by its deadline as before, with no grace that ends the worker.
+- The adapter stops it only once nothing it started still runs. The kit waits
+  until no tool call the harness reported is open; the ACP adapter also until
+  its prompt is not held behind a turn of the agent's own and no daemon
+  (`IsDaemon`) or unfinished work of any prompt is in the background. Then it
+  sends `session/cancel`. Where that moment does not come, the turn ends by
+  itself, and the message runs after it, as before.
+- The next turn runs at once with the message(s), each led by
+  `contract::DURING_TURN`: "Este mensaje llegó durante un turno activo; el
+  trabajo en curso no se interrumpió. Evaluálo y seguí según tus instrucciones
+  previas y lo que te dice el mensaje." It is framed only where the turn ended
+  with nothing cut (completed, or stopped at rest); not after a Stop, a hold,
+  the deadline, or a worker lost with the turn.
+- The turn it ended is `interrupted`; what it published stays, and its
+  messages are released as for a Stop, with no notice. The goal it served goes
+  on after the message as after any turn; the core starts no resume beside it.
+- A consultation's return, a request of another conversation and a module's
+  event never ask: they wait for the end. A stopped or held conversation asks
+  nothing; a Stop after the request stops the turn at once.
+
+Why at rest: agy's own change log says that `session/cancel` stops the
+prompt's running tool calls and its subagents and background tasks ("such as
+dev servers"), and a spike on Antigravity's SDK runtime saw a cancel kill the
+running command. The fake agents of the suite do the same
+(`tests/native_fixtures`), and the conformance case
+`steer_emulated_by_a_stop_at_rest` proves on them that a tool running when the
+message arrives is not cut. Limit: a command agy sent to the background whose
+tool call it reports as completed, or a background subagent it does not report
+as a tool call, is not seen by the adapter, and a cancel at rest would end it.
+
+The ACP adapter also adds to the standing identity of Antigravity and Goose:
+"Before you start a long process or tool, first write a short message the
+person can read while you work: what you understood and what you will do." A
+tool call closes the message written before it, which goes out at once as a
+message of the turn (contract 1.7) and reaches Telegram as a progress message.
+Journey `tests/core_journeys/j_emulated_steer.py`.
 
 ## One writer
 

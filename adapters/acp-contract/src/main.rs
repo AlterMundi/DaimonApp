@@ -45,6 +45,10 @@ use accounts::{Accounts, Refusal};
 use antigravity::Asker;
 
 const START: Duration = Duration::from_secs(60);
+/// The standing rule of the agents that take no message into a running turn:
+/// what a person writes meanwhile waits until the agent is at rest, so the
+/// words come before the long work.
+pub(crate) const SHORT_FIRST: &str = "Before you start a long process or tool, first write a short message the person can read while you work: what you understood and what you will do.";
 const AGENTS: [&str; 2] = ["goose", "antigravity"];
 /// The protocol has no end for a turn the agent starts itself. It is over once
 /// nothing runs and nothing came for this long: after a message, and after a
@@ -729,6 +733,10 @@ impl Backend for Acp {
         AGENTS.contains(&profile).then(|| Capabilities {
             resume: true,
             interrupt: Some(InterruptSupport::Native),
+            // `session/cancel` ends what the prompt runs, its commands and
+            // subagents in the background too (agy changelog): so the kit
+            // sends it only at rest (`at_rest`).
+            interrupt_at_rest: true,
             acceptance_receipt: true,
             work_receipt: true,
             controller_tools: true,
@@ -749,6 +757,23 @@ impl Backend for Acp {
 
     fn identity_in_prompt(&self) -> bool {
         !self.antigravity
+    }
+
+    fn standing_rule(&self, profile: &str) -> Option<&'static str> {
+        AGENTS.contains(&profile).then_some(SHORT_FIRST)
+    }
+
+    /// A cancel cuts nothing only while the agent works on our prompt alone:
+    /// it is not held back behind a turn of the agent's own, and nothing of
+    /// any prompt goes on in the background (a daemon, or the work of one
+    /// that did not end in order). Agy stops all of that at `session/cancel`.
+    fn at_rest(&self) -> bool {
+        let quiet = |l: &Left| l.daemons.is_empty() && !l.unfinished;
+        self.prompt.is_some()
+            && self.held.is_none()
+            && self.outside.is_none()
+            && self.now.as_ref().is_none_or(quiet)
+            && self.left.iter().all(quiet)
     }
 
     fn open(&mut self, kit: &mut Kit, req: &OpenReq) -> Result<String, String> {
@@ -1027,3 +1052,7 @@ fn main() {
         daimon_adapter_kit::main_with(Acp::default())
     });
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/acp.rs"]
+mod tests;

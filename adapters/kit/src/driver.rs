@@ -302,6 +302,17 @@ pub trait Backend {
     }
     /// Asks the native turn to stop.
     fn interrupt(&mut self, kit: &mut Kit);
+    /// Nothing the harness runs would be cut by [`Backend::interrupt`] now,
+    /// beside the tools the kit sees running (contract 1.11,
+    /// `interrupt_at_rest`): no prompt held back, no work in the background.
+    fn at_rest(&self) -> bool {
+        true
+    }
+    /// A rule of the standing identity that this profile's harness needs
+    /// beside the kit's own, after them.
+    fn standing_rule(&self, _profile: &str) -> Option<&'static str> {
+        None
+    }
     /// Translates one native frame.
     fn translate(&mut self, kit: &mut Kit, generation: u64, value: Value) -> Vec<Native>;
     /// A native process's output closed.
@@ -594,6 +605,9 @@ pub(crate) struct Active {
     files: Vec<(String, TurnFile)>,
     /// It was asked to stop: it sends no file any more.
     stopped: bool,
+    /// It was asked to stop once nothing it started still runs (contract
+    /// 1.11): it is stopped then (`rest_due`).
+    rest: bool,
     /// Its prompt follows a wait, and is given once nothing that came meanwhile
     /// is left to handle (`give`).
     due: Option<Due>,
@@ -625,6 +639,7 @@ impl Active {
             parts: Vec::new(),
             files: Vec::new(),
             stopped: false,
+            rest: false,
             due: None,
             granted: None,
             draft: String::new(),
@@ -951,6 +966,7 @@ impl<B: Backend> Driver<B> {
             }
             let ticked = self.b.tick(&mut self.kit);
             self.natives(ticked);
+            self.rest_due();
             self.answer_tools();
             self.words_due();
             if let Some((_, Some(at))) = self.sync_pending
@@ -965,6 +981,19 @@ impl<B: Backend> Driver<B> {
             }
             self.flush_progress(false);
             self.alive(None);
+        }
+    }
+
+    /// A turn asked to stop at rest is stopped once nothing it started still
+    /// runs: no tool the harness reports open, and nothing the backend knows
+    /// to be at work (contract 1.11). Until then it goes on as before.
+    fn rest_due(&mut self) {
+        let due = self
+            .turn
+            .as_ref()
+            .is_some_and(|a| a.rest && a.committed && !a.stopped && a.due.is_none());
+        if due && self.tools.is_empty() && self.b.at_rest() {
+            self.stop_turn();
         }
     }
 
@@ -1122,6 +1151,13 @@ impl<B: Backend> Driver<B> {
                     self.stop_turn();
                 } else {
                     self.settle_unopened(turn);
+                }
+            }
+            Request::InterruptAtRest { turn } => {
+                // Another worker's turn, or one that is over: it ends by itself.
+                if let Some(a) = self.turn.as_mut().filter(|a| a.id == turn && a.committed) {
+                    a.rest = true;
+                    self.rest_due();
                 }
             }
             Request::GoalSync { goal } => {
@@ -1314,7 +1350,11 @@ impl<B: Backend> Driver<B> {
     fn standing(&self) -> String {
         let text = self.config.standing_identity.as_ref();
         let text = text.unwrap_or(&self.identity);
-        format!("{}\n\n{}", text.trim_end(), crate::files::RULE)
+        let mut standing = format!("{}\n\n{}", text.trim_end(), crate::files::RULE);
+        if let Some(rule) = self.b.standing_rule(&self.kit.args.profile) {
+            standing = format!("{standing}\n\n{rule}");
+        }
+        standing
     }
 
     /// What the journal shows of the turns the core is recovering.
