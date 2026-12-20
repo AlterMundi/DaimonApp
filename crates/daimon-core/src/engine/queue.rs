@@ -308,6 +308,7 @@ impl Core {
             return;
         };
         if !self.ensure_open(&conv, &session) {
+            self.renewal_unserved(&conv, &sid);
             return;
         }
         // A worker that is being ended takes nothing more: what it ran may go
@@ -319,10 +320,16 @@ impl Core {
             return;
         }
         if let Some(turn) = self.live_turn(&sid) {
-            if turn.state == TurnState::Running {
+            // Nothing is steered into a handover turn: it waits for the new
+            // session (#1822).
+            if turn.state == TurnState::Running && turn.kind != TurnKind::Handover {
                 self.offer_steers(&conv.id, &sid, &turn);
                 self.steer_by_rest(&conv.id, &sid, &turn);
             }
+            return;
+        }
+        // A renewal that is due takes the rest first (#1822).
+        if self.renewal_at_rest(&conv, &sid) {
             return;
         }
         if conv.stop.is_some() {
@@ -581,6 +588,13 @@ impl Core {
         }
         if cut && let Some(last) = inputs.last_mut() {
             last.text.push_str(CUT_BEFORE);
+        }
+        // A renewal is coming: the conversation reads it once (#1822).
+        if let Some(warning) = self.take_warning(sid)
+            && let Some(last) = inputs.last_mut()
+        {
+            last.text.push_str("\n\n");
+            last.text.push_str(&warning);
         }
         self.put_turn(Turn {
             id: turn_id.clone(),

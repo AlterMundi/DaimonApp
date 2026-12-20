@@ -9,8 +9,8 @@ use std::time::{Duration, Instant};
 
 use daimon_core::contract::{
     AdapterConfig, AdapterEvent, CONTRACT_VERSION, Capabilities, ContinuationDecision,
-    ControllerOp, ControllerReply, Descriptor, GoalView, IdentityCheck, ProbeResult, RecoveredTurn,
-    Request, SteerAck, TurnInput, WaitCondition,
+    ControllerOp, ControllerReply, Descriptor, GoalView, HealthReport, IdentityCheck, ProbeResult,
+    RecoveredTurn, Request, SteerAck, TurnInput, WaitCondition,
 };
 use daimon_core::files::Root;
 use daimon_core::ids::{AttemptId, ConversationId, RequestId, SessionId, TurnId};
@@ -199,6 +199,11 @@ pub enum Native {
     /// The harness compacted its context by itself (1.13, #1802): earlier
     /// messages are now its own summary.
     Compacted,
+    /// Size and health signals of the native session (contract 1.13,
+    /// #1822): sent to the core as they are. A backend sends what its harness
+    /// told, at most once per turn for the context (the policy counts reports
+    /// near the window), and never guesses.
+    Health(HealthReport),
     /// The harness changed its own goal (a model tool): the session's
     /// controller call for it.
     Controller(ControllerOp),
@@ -1978,6 +1983,7 @@ impl<B: Backend> Driver<B> {
                 }
             }
             Native::Refused(end) => self.refused(end),
+            Native::Health(health) => Kit::emit(&AdapterEvent::Health { health }),
             Native::StopHook(token) => self.stop_hook(token),
             Native::Gone => {
                 if self.turn.as_ref().is_some_and(|a| a.due.is_some()) {
@@ -2477,6 +2483,9 @@ impl<B: Backend> Driver<B> {
                 }
             },
             "create_topic" => ControllerOp::CreateTopic { name: s("name") },
+            "renew" => ControllerOp::Renew {
+                later: args["later"].as_bool().unwrap_or(false),
+            },
             "consult" => ControllerOp::Consult {
                 to: ConversationId::new(s("to")),
                 question: s("question"),

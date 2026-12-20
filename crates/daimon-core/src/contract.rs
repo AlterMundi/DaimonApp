@@ -28,7 +28,7 @@ pub struct ContractVersion {
 /// The contract version this core implements.
 pub const CONTRACT_VERSION: ContractVersion = ContractVersion {
     major: 1,
-    minor: 13,
+    minor: 14,
 };
 
 impl ContractVersion {
@@ -289,6 +289,14 @@ pub enum ControllerOp {
         /// The topic's name.
         name: String,
     },
+    /// Renew this conversation's native session at its next rest, from a
+    /// handover it writes first; or, with `later`, postpone a coming
+    /// automatic renewal once (1.13, #1822).
+    Renew {
+        /// Postpone instead of renewing.
+        #[serde(default)]
+        later: bool,
+    },
 }
 
 /// What wakes a goal parked by `goal_wait`, relative to the call; the core
@@ -376,6 +384,9 @@ pub enum ControllerRefusal {
     /// longer current: the goal was replaced or cleared while the turn ran.
     /// Nothing was changed (review of #1798, round 4).
     GoalChanged,
+    /// A renewal cannot be postponed: none is coming, it was postponed once
+    /// already, or the provider refuses the thread (1.13, #1822).
+    NotPostponable,
 }
 
 /// How the harness answered a steer.
@@ -420,6 +431,33 @@ pub struct RecoveredTurn {
     /// with the worker before that. None where the adapter cannot tell.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub given: Option<Vec<AttemptId>>,
+}
+
+/// Size and health signals of the native session (1.13, optional, #1822).
+/// Every field is optional: an adapter sends what its harness tells, when it
+/// learns it (typically at the end of a turn or after an open), and never
+/// guesses what it cannot read.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+pub struct HealthReport {
+    /// Tokens in the model's context now (the latest model call's input and
+    /// output).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_tokens: Option<u64>,
+    /// The model's context window, in tokens.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<u64>,
+    /// Compactions of the native context since the adapter's previous
+    /// report (a count of new ones, never a total).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compactions: Option<u32>,
+    /// Bytes the harness read (or would read) to resume the native session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_bytes: Option<u64>,
+    /// The provider refuses the native thread as a whole, not one turn's
+    /// content and never a quota: only a refusal that repeats for the thread.
+    /// The adapter's words for it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_refused: Option<String>,
 }
 
 /// Quota state reported by `probe`.
@@ -741,6 +779,12 @@ pub enum AdapterEvent {
         /// The turn that ran when it happened, if any.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         turn: Option<TurnId>,
+    },
+    /// Size and health signals of the native session (1.14, optional,
+    /// #1822): the core's renewal policy reads them.
+    Health {
+        /// What the adapter learned.
+        health: HealthReport,
     },
     /// Input someone wrote directly into the native session. With an id it may
     /// be sent again after a reopen, for a core that may have missed it (1.9).

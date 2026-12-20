@@ -19,7 +19,7 @@
 //! - `GET /v1/stats`: counters of the core's work (observation views built, store writes)
 //!
 //! Telegram commands: `/stop`, `/resume`, `/pause`, `/goal OBJECTIVE`,
-//! `/resolve ID settled|again|dismiss`.
+//! `/resolve ID settled|again|dismiss`, `/renew [later|REASON]`.
 
 #![forbid(unsafe_code)]
 
@@ -163,6 +163,10 @@ struct CoreTunables {
     consultation_deadline_ms: Option<u64>,
     wait_backoff_ms: Option<u64>,
     id_space: Option<String>,
+    /// Renewal thresholds by harness name (`*`: every harness), as the
+    /// production entry takes them (#1822).
+    #[serde(default)]
+    renewal: BTreeMap<String, daimon_core::engine::RenewalOverrides>,
 }
 
 struct EntryLauncher {
@@ -254,6 +258,7 @@ fn run(config: &Config) -> Result<(), String> {
             .unwrap_or(defaults.wait_backoff_ms),
         require_binding: config.matrix.is_some(),
         id_space: config.core.id_space.clone().unwrap_or_default(),
+        renewal: daimon_core::engine::RenewalOverrides::policy(&config.core.renewal),
         adapter: daimon_core::contract::AdapterConfig {
             routes: Vec::new(),
             placeholders: config.placeholders.clone(),
@@ -840,6 +845,9 @@ pub(crate) fn control_core(
             .select_harness(now, id, HarnessName::new(&arg), human(), seed)
             .map(|_| ()),
         "renew_session" => core.renew_session(now, id, human(), arg, seed).map(|_| ()),
+        // The human's `/renew [later|REASON]` (#1822).
+        "renew" if arg == "later" => core.postpone_renewal_or_tell(now, id, human()),
+        "renew" => core.request_renewal(now, id, human(), arg.trim_start_matches("now")),
         "resolve" => telegram_command_core(core, now, id, &format!("resolve {arg}")),
         other => Err(CoreError::Rejected(format!("unknown op {other}"))),
     }

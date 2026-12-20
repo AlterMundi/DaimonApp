@@ -36,7 +36,8 @@ pub(crate) enum Item {
     Read(Box<Option<Incoming>>, Option<String>),
     /// A request of an old-engine conversation (`receive_request`).
     Request(Box<SessionRequest>),
-    /// A conversation control (`stop`, `resume`), applied once.
+    /// A conversation control (`stop`, `resume`, `renew`, `renew later`,
+    /// `renew:REASON`), applied once.
     Control(String),
     /// The person's interruption of the turn that ran when they asked (at
     /// this instant, ms): that turn alone, applied once (`SabioAstra` r6
@@ -349,6 +350,11 @@ pub(crate) fn control(
             ledger::withdraw_requested_by(conv.as_str()).and_then(|()| core.stop(now, conv, author))
         }
         "resume" => core.resume_or_tell(now, conv),
+        "renew" => core.request_renewal(now, conv, author.clone(), ""),
+        "renew later" => core.postpone_renewal_or_tell(now, conv, author.clone()),
+        op if op.starts_with("renew:") => {
+            core.request_renewal(now, conv, author.clone(), &op["renew:".len()..])
+        }
         other => Err(CoreError::Rejected(format!("unknown control {other}"))),
     }
 }
@@ -650,6 +656,11 @@ fn telegram(config: &Config, u: &Value, control: bool) -> Item {
         return match (name.as_str(), args) {
             ("/stop" | "/interrupt", "") => Item::Control("stop".into()),
             ("/resume", "") => Item::Control("resume".into()),
+            // A controlled renewal of the native session (#1822): now, after
+            // the conversation writes its handover, or a coming one postponed.
+            ("/renew", "" | "now") => Item::Control("renew".into()),
+            ("/renew", "later") => Item::Control("renew later".into()),
+            ("/renew", reason) => Item::Control(format!("renew:{reason}")),
             (name, "") => unavailable(&format!("The command {name}")),
             (name, args) => unavailable(&format!("The command {name} {args}")),
         };

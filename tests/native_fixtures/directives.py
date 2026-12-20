@@ -75,9 +75,13 @@ KEYS = {'step_words', 'steer_late', 'steer_order', 'start_reply_late', 'reply', 
         # aside=A names it in a text that is not in the answer: commentary
         # (Codex, Muse), a draft that is given up (Claude), a thought (ACP).
         'sends', 'early', 'quoted', 'message', 'tail', 'aside',
-        # #1802: the harness compacts its context during the turn (Claude's
-        # compact_boundary, Codex's contextCompaction item).
-        'compact',
+        # #1802, #1822: the harness compacts its context during the turn
+        # (Claude's compact_boundary, Codex's contextCompaction item), N times
+        # with compact=N; it reports its context as USED/SIZE (ACP), refuses
+        # every later prompt of this native session (refuse_next), or, from a
+        # thread with a history on, refuses every prompt as flagged content
+        # (Codex: flagged).
+        'compact', 'usage', 'refuse_next', 'flagged',
         # Codex's face (#BrainStorm, 2026-12-20): the model spawns a subagent,
         # which works and answers in its own thread; it is sent a followup and
         # answers again, all before the turn's own answer.
@@ -86,6 +90,12 @@ KEYS = {'step_words', 'steer_late', 'steer_order', 'start_reply_late', 'reply', 
 # What the Gateway gives after a compaction quotes earlier messages, their
 # directives with them: a model does not act on a quote (#1802).
 RECORD = re.compile(r'\[Gateway record after a compaction of your context\].*?\[end of the Gateway record\]', re.S)
+
+
+def compactions(d):
+    """How many compactions `compact` asks for: `compact` alone is one."""
+    value = d.get('compact')
+    return 1 if value is True else int(value or 0)
 
 
 def parse(text):

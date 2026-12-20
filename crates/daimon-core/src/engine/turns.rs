@@ -225,6 +225,7 @@ impl Core {
             }
             AdapterEvent::Background { tasks } => self.on_background(sid, tasks),
             AdapterEvent::Compacted { .. } => self.on_compacted(sid),
+            AdapterEvent::Health { health } => self.on_health(sid, health),
         }
     }
 
@@ -638,6 +639,30 @@ impl Core {
         if !turn.is_live() {
             return;
         }
+        if turn.kind == crate::model::TurnKind::Handover {
+            // Its answer is the handover, delivered to nobody (#1822).
+            turn.state = TurnState::Finished {
+                result: result.clone(),
+                at: self.now,
+            };
+            self.put_turn(turn.clone());
+            self.emit(EventKind::TurnFinished {
+                turn: tid.clone(),
+                result: result_name(&result).into(),
+            });
+            self.handover_ended(&turn, Some(&result));
+            let link = self.link(&turn.session);
+            if result == TurnResult::Uncertain {
+                self.left.insert(turn.session.clone());
+                if link.opened && link.leaving().is_none() {
+                    self.end_worker(&turn.session);
+                }
+            }
+            return;
+        }
+        if matches!(result, TurnResult::Completed { .. }) {
+            self.session_served(&turn.session);
+        }
         let past_deadline = self.past_deadline(&turn);
         if matches!(
             &result,
@@ -983,7 +1008,10 @@ impl Core {
                 &t.state,
                 TurnState::Finished { result, .. } if *result == TurnResult::Uncertain
             );
-            t.conversation == written.conversation && t.originals.is_empty() && uncertain
+            t.conversation == written.conversation
+                && t.originals.is_empty()
+                && t.kind != crate::model::TurnKind::Handover
+                && uncertain
         };
         if self.state.turns.values().any(lost_step) {
             self.tell_lost_step(&written.conversation);
@@ -1755,6 +1783,7 @@ impl Core {
         t.state = TurnState::Withdrawn;
         self.put_turn(t.clone());
         self.resume_ended(&t, ResumeEnd::Withdrawn);
+        self.handover_ended(&t, None);
         for mut a in self.attempts_of(&t.id) {
             if a.state == AttemptState::Pending {
                 a.state = AttemptState::NotSent;
@@ -1903,7 +1932,9 @@ impl Core {
                     self.end_worker(&t.session);
                 }
                 None if t.state == TurnState::Preparing => {}
-                None if t.deadline <= now => self.request_interrupt(&t, InterruptReason::Deadline),
+                None if t.deadline <= now || self.handover_overdue(&t) => {
+                    self.request_interrupt(&t, InterruptReason::Deadline);
+                }
                 // The worker that waits for a turn's owner bounds that itself;
                 // ending it would leave the owner alone with the turn.
                 Some((at, _))

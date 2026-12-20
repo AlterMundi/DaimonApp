@@ -19,7 +19,7 @@ import threading
 import time
 import uuid
 
-from directives import Native, aside, compose, controller, first_work, parse, soak_mark, strip, working
+from directives import Native, aside, compactions, compose, controller, first_work, parse, soak_mark, strip, working
 
 
 HOOK_KEY, HOOK_HASH = '/<session-flags>/config.toml:pre_tool_use:0:0', 'sha256:fixture'
@@ -489,9 +489,16 @@ class AppServer:
                 err = {'message': 'refused', 'codexErrorInfo': info}
                 self.note('error', {'turnId': tid, 'error': err, 'willRetry': False})
                 return self.finish(turn, 'failed', err)
+        if d.get('flagged') and earlier:  # #1822: the thread is refused from now on
+            self.thread['flagged'] = True
+            self.save()
+        if self.thread.get('flagged'):
+            err = {'message': 'This content was flagged for possible cybersecurity risk', 'codexErrorInfo': 'other'}
+            self.note('error', {'turnId': tid, 'error': err, 'willRetry': False})
+            return self.finish(turn, 'failed', err)
         self.item(turn, {'type': 'userMessage', 'id': str(uuid.uuid4()), 'content': [{'type': 'text', 'text': text}]})
         soak_mark(self.state, d, 'committed')
-        if d.get('compact'):
+        for _ in range(compactions(d)):
             # Codex 0.177 reports a compaction as an item, then the older notice.
             item = {'type': 'contextCompaction', 'id': str(uuid.uuid4())}
             self.note('item/started', {'turnId': tid, 'item': item})

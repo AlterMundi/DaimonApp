@@ -27,7 +27,9 @@ use daimon_adapter_kit::{
     Backend, CONTROLLER, End, Kit, Native, Offer, OpenReq, Picture, Proc, SteerAnswer, Transport,
     bridge,
 };
-use daimon_core::contract::{Capabilities, ControllerOp, GoalView, InterruptSupport, NativeGoal};
+use daimon_core::contract::{
+    Capabilities, ControllerOp, GoalView, HealthReport, InterruptSupport, NativeGoal,
+};
 use daimon_core::ids::{AttemptId, ConversationId};
 use daimon_core::model::GoalStatus;
 use daimon_core::model::Spend;
@@ -79,7 +81,23 @@ struct Codex {
     resumed: bool,
     /// The pictures of this turn's messages, by the text they go with.
     pictures: HashMap<String, Vec<Picture>>,
+    /// The context of the latest model step and the model's window, told
+    /// with the turn's end (#1822).
+    context: Option<u64>,
+    window: Option<u64>,
+    /// A compaction was told by its item since the last older notice: Codex
+    /// says each one twice (its item, then `thread/compacted`), and the core
+    /// counts each once (#1802, #1822).
+    compacted: bool,
+    /// Turns in a row the provider refused, before any work, as flagged
+    /// content.
+    flagged: u32,
 }
+
+/// Refusals of flagged content in a row, before any work, that make it a
+/// refusal of the whole thread (#1817, #1822): one may be this turn's
+/// content; the next prompt refused the same way is the thread's.
+const FLAGGED_THREAD: u32 = 2;
 
 struct OpenParams {
     conversation: ConversationId,
@@ -145,6 +163,19 @@ fn user_text(item: &Value) -> String {
 }
 
 impl Codex {
+    /// Codex compacted the thread's context: told once for each compaction.
+    /// Its item comes first and is always told; the older notice that
+    /// follows it is the same compaction, and alone (an older Codex) it is
+    /// a compaction of its own.
+    fn compaction(&mut self, out: &mut Vec<Native>, item: bool) {
+        if item {
+            self.compacted = true;
+            out.push(Native::Compacted);
+        } else if !std::mem::replace(&mut self.compacted, false) {
+            out.push(Native::Compacted);
+        }
+    }
+
     /// A message as Codex takes it, with its pictures.
     fn input(&self, text: &str) -> Value {
         let mut input = vec![json!({ "type": "text", "text": text, "text_elements": [] })];
@@ -750,6 +781,7 @@ impl Backend for Codex {
         self.error = None;
         self.turn = None;
         self.asked_tools.clear();
+        self.compacted = false;
         self.starting = true;
         let mut params = json!({ "threadId": self.thread, "input": self.input(text) });
         if let Some(m) = kit.args.option("model") {

@@ -36,7 +36,7 @@ use std::time::{Duration, Instant};
 use daimon_adapter_kit::{
     Backend, End, Kit, Msg, Native, Offer, OpenReq, Proc, Server, Transport, Waited,
 };
-use daimon_core::contract::{Capabilities, InterruptSupport, TurnInput};
+use daimon_core::contract::{Capabilities, HealthReport, InterruptSupport, TurnInput};
 use daimon_core::ids::ConversationId;
 use daimon_core::model::{EarlyStop, RefusalReason, Spend};
 use serde_json::{Value, json};
@@ -158,6 +158,13 @@ struct Acp {
     message: String,
     message_id: Option<String>,
     started: bool,
+    /// The context of the latest `usage_update` (used, window), told with
+    /// the prompt's end (#1822).
+    usage: Option<(u64, Option<u64>)>,
+    /// The bytes of the latest `session/load` replay, while it is read.
+    replayed: u64,
+    /// Health reports waiting for the next tick (#1822).
+    health: Vec<Native>,
 }
 
 fn quota(error: &Value) -> Option<End> {
@@ -240,11 +247,20 @@ impl Acp {
             _ => false,
         };
         let ends = |m: &Msg| matches!(m, Msg::NativeExit { generation: g } if *g == generation);
+        // What a load reads is what a resume of the session costs (#1822).
+        let measure = method == "session/load";
+        let mut bytes = 0u64;
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
             match kit.wait_msg(left, take, ends) {
                 Waited::Took(Msg::Native { value, .. }) => {
+                    if measure {
+                        bytes += value.to_string().len() as u64;
+                    }
                     if value["id"] == json!(id) && value.get("method").is_none() {
+                        if measure {
+                            self.replayed = bytes;
+                        }
                         return value
                             .get("error")
                             .map_or_else(|| Ok(value["result"].clone()), |e| Err(e.clone()));
@@ -474,7 +490,12 @@ impl Acp {
         params["sessionId"] = json!(self.session);
         let r = self.call(kit, "session/load", &params, timeout);
         self.serving(kit, &offer, r?)
-            .map_err(|e| json!({ "message": e }))
+            .map_err(|e| json!({ "message": e }))?;
+        self.health.push(Native::Health(HealthReport {
+            resume_bytes: Some(std::mem::take(&mut self.replayed)),
+            ..HealthReport::default()
+        }));
+        Ok(())
     }
 
     /// Loads the session in a new process.
@@ -604,7 +625,14 @@ impl Acp {
             "agent_thought_chunk" | "plan" => out.push(Native::Busy),
             // agy ends each model step with its usage: what the step wrote
             // is whole, also while the turn waits on a command or a subagent.
-            "usage_update" if self.antigravity => self.end_message(out),
+            "usage_update" => {
+                if let Some(used) = u["used"].as_u64() {
+                    self.usage = Some((used, u["size"].as_u64()));
+                }
+                if self.antigravity {
+                    self.end_message(out);
+                }
+            }
             _ => {}
         }
     }
@@ -991,6 +1019,13 @@ impl Backend for Acp {
                 }
             }
             self.prompt_over(!in_order && self.turn_ran_tool);
+            if let Some((used, size)) = self.usage.take() {
+                out.push(Native::Health(HealthReport {
+                    context_tokens: Some(used),
+                    context_window: size,
+                    ..HealthReport::default()
+                }));
+            }
             out.push(Native::Ended(match stop {
                 Some("cancelled") => End::Interrupted,
                 Some("end_turn") => End::Completed,
@@ -1031,7 +1066,7 @@ impl Backend for Acp {
     }
 
     fn tick(&mut self, _kit: &mut Kit) -> Vec<Native> {
-        let mut out = Vec::new();
+        let mut out = std::mem::take(&mut self.health);
         let over = self
             .outside
             .as_ref()

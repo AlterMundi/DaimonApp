@@ -12,8 +12,8 @@ use crate::events::EventKind;
 use crate::ids::{ConversationId, OriginalId, SessionId, Timestamp, TurnId};
 use crate::model::{
     Attempt, Author, Consultation, Delivery, DeliveryKind, DeliveryState, EarlyStop, Goal, Hold,
-    InputKind, KeptText, LoopPause, Obligation, Phase, Receipts, SessionState, Shown, Surface,
-    TurnKind, TurnResult, TurnState,
+    InputKind, KeptText, LoopPause, Obligation, Phase, Receipts, Renewal, SessionHealth,
+    SessionState, Shown, Surface, TurnKind, TurnResult, TurnState,
 };
 
 /// Everything observable about the core's state.
@@ -79,6 +79,12 @@ pub struct ConversationView {
     /// The harness compacted its context at this time, and the continuity
     /// block that repairs it has not reached it yet (#1802).
     pub compacted: Option<crate::ids::Timestamp>,
+    /// The current session's size and health signals and the renewal
+    /// policy's marks on them (#1822).
+    pub health: SessionHealth,
+    /// A renewal of the session that is due (`renewal_due`), with its
+    /// handover turn once that started (#1822).
+    pub renewal_due: Option<Renewal>,
 }
 
 /// One original.
@@ -295,6 +301,8 @@ pub struct TurnView {
     pub session: SessionId,
     /// Continuation or originals.
     pub continuation: bool,
+    /// The core's handover turn before a session renewal (#1822).
+    pub handover: bool,
     /// State name.
     pub state: String,
     /// Result, once written.
@@ -608,6 +616,8 @@ impl Core {
                         .and_then(|g| g.waiting.as_ref())
                         .map(crate::model::GoalWait::describe),
                     kept_texts: c.kept_texts.clone(),
+                    health: session.map(|s| s.health.clone()).unwrap_or_default(),
+                    renewal_due: c.renewal.clone(),
                 }
             })
             .collect();
@@ -666,6 +676,7 @@ impl Core {
                 conversation: t.conversation.clone(),
                 session: t.session.clone(),
                 continuation: matches!(t.kind, TurnKind::Continuation { .. }),
+                handover: t.kind == TurnKind::Handover,
                 state: match &t.state {
                     TurnState::Preparing => "preparing",
                     TurnState::Running => "running",

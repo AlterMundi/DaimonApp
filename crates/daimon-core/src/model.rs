@@ -551,6 +551,10 @@ pub enum TurnKind {
         /// Goal revision the continuation was checked against.
         goal_revision: u64,
     },
+    /// The core's own turn before a session renewal (#1822): the conversation
+    /// writes its continuity handover, which seeds the new session. Its
+    /// answer is never delivered; nothing is steered into it.
+    Handover,
 }
 
 /// Where a turn stands.
@@ -1431,6 +1435,110 @@ pub struct Session {
     /// carried the continuity block that repairs it (1.13, #1802).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compacted: Option<Timestamp>,
+    /// Size and health signals of the native session, as its adapter
+    /// reports them, and the renewal policy's marks on it (#1822).
+    #[serde(default, skip_serializing_if = "SessionHealth::is_empty")]
+    pub health: SessionHealth,
+}
+
+/// What the core knows of a native session's size and health (#1822): the
+/// latest value of each signal its adapter reports, and what the renewal
+/// policy derived from them. Each signal stays unknown (`None`) for an
+/// adapter that cannot report it.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct SessionHealth {
+    /// Tokens in the model's context at the latest report.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context_tokens: Option<u64>,
+    /// The model's context window.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<u64>,
+    /// Reports in a row with the context at or over the policy's share of
+    /// the window.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub near_window: u32,
+    /// Native compactions of this session's context seen so far.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub compactions: u32,
+    /// Bytes the harness reads to resume this native session.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resume_bytes: Option<u64>,
+    /// Completed turns at the latest resume report.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub resume_at: u32,
+    /// The resume bytes of a report of an earlier turn, and the completed
+    /// turns then: how fast it grows.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resume_before: Option<(u64, u32)>,
+    /// The provider refuses this native thread as a whole: the adapter's
+    /// words for it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thread_refused: Option<String>,
+    /// Turns of this session that completed.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub turns: u32,
+    /// When the latest report came.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reported_at: Option<Timestamp>,
+    /// The warning of an approaching renewal given for this approach: its
+    /// reason. Cleared once the signal recedes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub warned: Option<String>,
+    /// The warning the conversation itself reads in its next turn, until a
+    /// turn carries it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub warn_being: Option<String>,
+    /// An automatic renewal was postponed once: not before this many
+    /// completed turns. A session postpones once.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub postponed_until: Option<u32>,
+}
+
+impl SessionHealth {
+    /// Nothing reported and nothing marked.
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// A renewal of the conversation's native session that is due (#1822). It
+/// waits for the conversation to be at rest; then the core runs one turn of
+/// its own in which the conversation writes its handover, and renews the
+/// session from it (or from the core's seed where that turn fails).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Renewal {
+    /// Why, as the human is told.
+    pub reason: String,
+    /// Who decided it: the core's policy, the human, the conversation.
+    pub by: Author,
+    /// When it became due.
+    pub at: Timestamp,
+    /// The session it renews. Once the conversation has another one, it is
+    /// dropped.
+    pub session: SessionId,
+    /// The renewal policy marked it (it can be postponed once).
+    #[serde(default)]
+    pub automatic: bool,
+    /// The provider refuses the native thread as a whole.
+    #[serde(default)]
+    pub refusal: bool,
+    /// The handover turn, once it started.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn: Option<TurnId>,
+    /// The handover the conversation wrote.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handover: Option<String>,
+    /// Why no handover could be written: the core's seed stands in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failed: Option<String>,
+}
+
+impl Renewal {
+    /// Its handover turn is over: the session can be renewed at rest.
+    pub fn ready(&self) -> bool {
+        self.handover.is_some() || self.failed.is_some()
+    }
 }
 
 /// A conversation stop requested by the human (C8).
@@ -1501,6 +1609,9 @@ pub struct Conversation {
     /// has written yet.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub home_surface: Option<Surface>,
+    /// A renewal of its native session that is due (#1822).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub renewal: Option<Renewal>,
 }
 
 /// A text a native session wrote outside any turn, kept until the request

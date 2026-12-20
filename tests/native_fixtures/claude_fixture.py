@@ -18,7 +18,7 @@ import time
 import uuid
 
 from codex_fixture import ask_server
-from directives import Mcp, Native, aside, compose, controller, first_work, parse, soak_mark, strip, working
+from directives import Mcp, Native, aside, compactions, compose, controller, first_work, parse, soak_mark, strip, working
 
 CONT = 'Continue working on the goal: '
 
@@ -196,9 +196,14 @@ class Harness:
             time.sleep(wait)
             return self.refused('busy', False)
         self.accepted(text)
+        if self.native.record.get('refuses'):  # #1822: this session refuses all
+            return self.refused('busy', False)
+        if d.get('refuse_next'):
+            self.native.record['refuses'] = True
+            self.native.save()
         if self.started(d):
             return self.interrupted()
-        if d.get('compact'):
+        for _ in range(compactions(d)):
             self.compacted()
         marks = set()
         self.soak = lambda kind: soak_mark(self.state, d, kind, marks)
@@ -273,7 +278,7 @@ class Harness:
         pass
 
     def compacted(self):
-        pass
+        """The context was compacted (#1802, #1822)."""
 
     def tool(self, tool, started, message=None, refused=None):
         """A tool call starts, or its result (or its refusal) arrives."""
@@ -669,6 +674,11 @@ class Sdk(Harness):
 
     def interrupted(self):
         self.result(subtype='error_during_execution', is_error=True, errors=['interrupted'])
+
+    def compacted(self):
+        # As Claude Code 2.x says it on its stream.
+        self.emit({'type': 'system', 'subtype': 'compact_boundary', 'session_id': self.session,
+                   'compact_metadata': {'trigger': 'auto', 'pre_tokens': 150000}})
 
     def stop_hook(self, continuation):
         self.sent = None

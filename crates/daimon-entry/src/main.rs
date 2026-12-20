@@ -281,6 +281,10 @@ pub(crate) struct Tunables {
     consultation_deadline_ms: Option<u64>,
     /// The first re-check after a goal continuation that ran no tool (0: none).
     wait_backoff_ms: Option<u64>,
+    /// Session renewal thresholds by harness name, `*` for every harness;
+    /// what is left out keeps its default (#1822).
+    #[serde(default)]
+    renewal: std::collections::BTreeMap<String, daimon_core::engine::RenewalOverrides>,
     /// The loop brake's bounds (#1636): turns nobody outside asked for, and
     /// continuations of a person's goal.
     automatic_limit: Option<u32>,
@@ -472,7 +476,7 @@ fn main() {
     }
     let path = args.first().cloned().unwrap_or_else(|| {
         eprintln!(
-            "usage: daimon-entry <config.json> | renew <config.json> --reason TEXT | rollback-check <config.json> | publication-hold <config.json> ..."
+            "usage: daimon-entry <config.json> | renew <config.json> --reason TEXT | rollback-check <config.json> | rollback-safe <config.json> | store-features | publication-hold <config.json> ..."
         );
         std::process::exit(2);
     });
@@ -507,6 +511,7 @@ pub(crate) fn core_config(config: &Config) -> CoreConfig {
             .consultation_deadline_ms
             .unwrap_or(d.consultation_deadline_ms),
         outside_consult: config.ask_outside,
+        renewal: daimon_core::engine::RenewalOverrides::policy(&t.renewal),
         adapter: AdapterConfig {
             outputs: Some(config.dir.join("outputs").display().to_string()),
             ..AdapterConfig::default()

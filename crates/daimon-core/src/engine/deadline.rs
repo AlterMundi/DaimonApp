@@ -387,6 +387,10 @@ impl Core {
     /// Where a goal continuation answers: where what it wrote was delivered,
     /// or the conversation's home if all its humans write from one place.
     fn continuation_at(&self, turn: &Turn) -> Option<(ReturnAddress, Audience)> {
+        // What a handover turn wrote is delivered to nobody (#1822).
+        if turn.kind == crate::model::TurnKind::Handover {
+            return None;
+        }
         let home = self.home_address(&turn.conversation)?;
         let mut answered = self
             .state

@@ -106,6 +106,41 @@ pub enum EventKind {
         by: crate::model::Author,
         /// Why.
         reason: String,
+        /// The new session starts from a handover the conversation wrote
+        /// (#1822); otherwise from the core's own seed.
+        #[serde(default)]
+        handover: bool,
+    },
+    /// A renewal of the conversation's session became due (#1822): it runs
+    /// at the next rest.
+    RenewalDue {
+        /// Conversation.
+        conversation: ConversationId,
+        /// The session to renew.
+        session: SessionId,
+        /// Who decided it.
+        by: crate::model::Author,
+        /// Why.
+        reason: String,
+    },
+    /// The conversation and its human were told that a renewal is coming
+    /// (#1822).
+    RenewalWarned {
+        /// Conversation.
+        conversation: ConversationId,
+        /// The session.
+        session: SessionId,
+        /// Why it is coming.
+        reason: String,
+    },
+    /// A coming automatic renewal was postponed once (#1822).
+    RenewalPostponed {
+        /// Conversation.
+        conversation: ConversationId,
+        /// The session.
+        session: SessionId,
+        /// Who postponed it.
+        by: crate::model::Author,
     },
     /// A session changed state.
     SessionState {

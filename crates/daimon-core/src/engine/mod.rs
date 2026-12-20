@@ -19,6 +19,7 @@ mod files;
 mod handover;
 mod module;
 mod queue;
+mod renewal;
 mod topics;
 mod turns;
 mod wait;
@@ -55,6 +56,10 @@ pub use module::{
 };
 pub use queue::{Incoming, Received};
 pub use wait::{Watch, look};
+pub use renewal::{
+    HANDOVER_MAX_BYTES, RenewalOverrides, RenewalPolicy, RenewalThresholds, handover_prompt,
+    renewal_seed,
+};
 
 /// Tunables of the core. Every bound of F12 is here.
 #[derive(Debug, Clone)]
@@ -135,6 +140,9 @@ pub struct CoreConfig {
     /// checked again then, whatever the harness reported (a process that
     /// died without its worker reports nothing more).
     pub wait_background_max_ms: u64,
+    /// When the core renews a conversation's native session by itself, per
+    /// harness (#1822).
+    pub renewal: RenewalPolicy,
 }
 
 impl Default for CoreConfig {
@@ -165,6 +173,7 @@ impl Default for CoreConfig {
             wait_backoff_max_ms: 30 * 60 * 1000,
             wait_background_grace_ms: 10 * 60 * 1000,
             wait_background_max_ms: 2 * 60 * 60 * 1000,
+            renewal: RenewalPolicy::default(),
         }
     }
 }
