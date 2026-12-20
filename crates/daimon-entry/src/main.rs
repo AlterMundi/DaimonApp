@@ -45,6 +45,7 @@ use daimon_core::engine::NewConversation;
 use daimon_core::host::{Host, HostHandle, Launcher};
 use daimon_core::ids::{ConversationId, HarnessName, HumanId, SessionId, SystemClock, Timestamp};
 use daimon_core::model::{Author, Embodiment, Surface};
+use daimon_core::report::{PendingReports, Report};
 use daimon_core::{Core, CoreConfig, CoreError, Store};
 use daimon_engine_flag::{ConversationKey, Engine, FlagStore};
 use serde::Deserialize;
@@ -331,6 +332,36 @@ pub(crate) fn call<R: Send + 'static>(
         let now = host.now();
         f(&mut host.core, now)
     })
+}
+
+/// Asks the core to record the results this writer holds (see
+/// [`daimon_core::report`]): whether none is left, or `None` when the host
+/// is gone. One the core could not write stays held and is asked again on
+/// the writer's next pass; the operation it reports is never repeated for it.
+pub(crate) fn record<R: Report>(
+    handle: &HostHandle,
+    reports: &mut PendingReports<R>,
+) -> Option<bool> {
+    if reports.is_empty() {
+        return Some(true);
+    }
+    let mut held = std::mem::take(reports);
+    let Some((held, done)) = handle.call(move |host: &mut Host| {
+        let now = host.now();
+        let done = held.record(&mut host.core, now);
+        (held, done)
+    }) else {
+        // The host is gone, and the writer with it.
+        return None;
+    };
+    for (operation, e) in &done.settled {
+        eprintln!("daimon-entry: {operation}: settled already ({e})");
+    }
+    if let Some((operation, e)) = &done.failed {
+        eprintln!("daimon-entry: {operation}: not recorded ({e}); its record is retried");
+    }
+    *reports = held;
+    Some(reports.is_empty())
 }
 
 /// The paired human as an author.
