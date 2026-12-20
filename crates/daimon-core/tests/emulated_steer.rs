@@ -1,5 +1,5 @@
 //! The emulated steer (contract 1.11): a harness that takes no message into a
-//! running turn but can end one at rest (Antigravity over ACP). A person's
+//! running turn but can end one at rest (one over ACP, say). A person's
 //! message that comes while a turn runs asks that turn, once, to end as soon
 //! as nothing it started still runs; the message then runs in the next turn at
 //! once, led by `DURING_TURN`. Nothing else asks; stops, holds and the loop
@@ -413,7 +413,7 @@ fn a_harness_that_steers_still_steers() {
         interrupt_at_rest: true,
         ..caps()
     });
-    let sid = s.conversation("c1", "claude");
+    let sid = s.conversation("c1", "steering");
     let t1 = running(&mut s, &sid, "build it");
     s.say("c1", "and the docs?");
     let steer = s.take_request(&sid, |r| matches!(r, Request::Steer { .. }));

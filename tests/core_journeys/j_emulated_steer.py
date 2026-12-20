@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""A harness that takes no message into a running turn (Antigravity over ACP)
+"""A harness that takes no message into a running turn (one over ACP, say)
 still answers a person who writes while it works: the core ends the turn at
 rest and runs the message next, led by the framing (contract 1.11). Through
 the production entry and its Telegram relay, with the reference adapter under
