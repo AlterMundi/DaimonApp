@@ -5581,6 +5581,225 @@ print(json.dumps(dict(ids, type="outcome", outcome=outcome)), flush=True)
     );
 }
 
+/// Review of #1799: automatic quota recovery resumed the session the owner
+/// had just retired, because the quota continuation named its refused turn
+/// and ignored the renewal cut. A renewal retires that session for every
+/// automatic continuation: a refusal before the renewal is no longer due nor
+/// readmitted, and keeps its real state (`claude_rejected`); a continuation
+/// readmitted before it holds the renewal back; and one that reaches its
+/// turn anyway is not sent, neither to the retired session nor to a new one.
+#[cfg(unix)]
+#[tokio::test]
+async fn general_quota_continuation_never_reopens_a_renewed_claude_session() {
+    use serde_json::json;
+
+    let root = tempfile::tempdir().unwrap();
+    let database = root.path().join("general.sqlite");
+    let log = root.path().join("starts.jsonl");
+    let transport = root.path().join("transport.py");
+    let worker = root.path().join("worker.py");
+    std::fs::write(
+        &transport,
+        r#"
+import json, sys
+input = json.load(sys.stdin)
+source = input["source"]
+print(json.dumps(dict(schema="dm.runtime.status/v1", integrity="ok", manifest_hash="a"*64,
+                 being_ref=source["being_ref"], local_origin=dict(
+                     incarnation_id="incarnation:test", embodiment_id=source["embodiment_id"]))))
+"#,
+    )
+    .unwrap();
+    // Every fresh QUOTA original is refused for its window before any work.
+    std::fs::write(&worker, r#"
+import json, os, sys, time
+log = sys.argv[1]
+first = json.loads(sys.stdin.readline())
+ids = {key: first[key] for key in ("schema", "inputId", "sessionId")}
+with open(log, "a") as f:
+    f.write(json.dumps(first) + "\n")
+native = first["resume"]["sessionId"] if first.get("resume") else first["freshNativeSessionId"]
+print(json.dumps(dict(ids, type="prepare_submission", nativeSessionId=native, sessionScope="a"*64,
+                      **({"workspace": first["workspace"]} if "workspace" in first else {}))), flush=True)
+ack = json.loads(sys.stdin.readline())
+assert ack == dict(ids, type="submission_decision", committed=True)
+if "QUOTA" in first["text"] and not first.get("resume"):
+    outcome = dict(phase="subscription_limited", sessionId=native, workObserved=False,
+                   terminalObserved=True,
+                   limit=dict(window="five_hour", resets_at=int(time.time()) - 60))
+else:
+    outcome = dict(phase="completed", sessionId=native, text="Done: " + first["text"][:40])
+print(json.dumps(dict(ids, type="outcome", outcome=outcome)), flush=True)
+"#).unwrap();
+    let mut config = cold_interaction_config(database.clone(), root.path().into(), 100);
+    let interaction = config.interaction.as_mut().unwrap();
+    interaction.claude_foreground = Some(
+        serde_json::from_value(json!({
+            "transport":{"command":["/usr/bin/python3",transport],
+                "source":{"kind":"body","being_ref":format!("dm:being:v1:{}", "A".repeat(43)),
+                    "embodiment_id":"fixture-receiver"},"timeout_seconds":5},
+            "worker_command":["/usr/bin/python3",worker,log,"--topic-models-v1"],
+            "interaction_direct": true
+        }))
+        .unwrap(),
+    );
+    interaction.general_harness = Some(crate::execution::Harness::Claude);
+    interaction.validate().unwrap();
+    let entry = interaction.entry();
+    let app = App::bootstrap(config.clone()).await.unwrap();
+    app.ensure_session(entry, 100).unwrap();
+    app.shared
+        .store
+        .set_session_codex_thread(entry, "retained-codex-thread")
+        .unwrap();
+    let binding = app
+        .shared
+        .store
+        .interaction_presentation_list(100, entry, 0, 0)
+        .unwrap()["binding"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let phase = |app: App, id: String| async move {
+        stopping::command(&app, 100, &format!("input status {id}"), None)
+            .await
+            .unwrap()["phase"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned()
+    };
+    let submit = |text: &'static str| {
+        let (app, binding) = (app.clone(), binding.clone());
+        async move {
+            let id = uuid::Uuid::now_v7().to_string();
+            stopping::command(
+                &app,
+                100,
+                &format!(
+                    "input submit-human {}",
+                    json!({"binding":binding,"id":id,"text":text})
+                ),
+                None,
+            )
+            .await
+            .unwrap();
+            for _ in 0..400 {
+                if phase(app.clone(), id.clone()).await == "claude_rejected" {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+            assert_eq!(phase(app.clone(), id.clone()).await, "claude_rejected");
+            id
+        }
+    };
+    let starts = || -> Vec<serde_json::Value> {
+        std::fs::read_to_string(&log)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    };
+    let db = rusqlite::Connection::open(&database).unwrap();
+    let local_turn = |id: &str| -> i64 {
+        db.query_row(
+            "SELECT local_turn FROM conversation_inputs WHERE id=?1",
+            [id],
+            |row| row.get(0),
+        )
+        .unwrap()
+    };
+    let store = &app.shared.store;
+    let now = chrono::Utc::now().timestamp();
+
+    // 1. A refusal, then the owner retires its session.
+    let first = submit("QUOTA first task").await;
+    let retired: uuid::Uuid = starts()[0]["freshNativeSessionId"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let (due, _, reset, _) = store
+        .due_general_claude_quota(entry, 100, now)
+        .unwrap()
+        .expect("the refusal is due before any renewal");
+    assert_eq!(due, first);
+    assert!(
+        store
+            .renew_claude_native(entry, 100, retired, uuid::Uuid::new_v4())
+            .unwrap()
+    );
+    assert!(
+        store
+            .due_general_claude_quota(entry, 100, now)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        store
+            .requeue_general_claude_quota(&first, 100, reset, now)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        store
+            .requeue_general_claude_failover(&first, 100, reset, now)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(phase(app.clone(), first.clone()).await, "claude_rejected");
+    assert_eq!(starts().len(), 1);
+
+    // 2. A continuation readmitted before the renewal holds it back.
+    let second = submit("QUOTA second task").await;
+    let all = starts();
+    assert_eq!(all.len(), 2);
+    assert!(all[1]["resume"].is_null(), "{}", all[1]);
+    let renewed: uuid::Uuid = all[1]["freshNativeSessionId"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert_ne!(renewed, retired);
+    let refused = local_turn(&second);
+    let input = store
+        .requeue_general_claude_quota(&second, 100, reset, now)
+        .unwrap()
+        .expect("a refusal in the new session continues as before");
+    assert!(
+        !store
+            .renew_claude_native(entry, 100, renewed, uuid::Uuid::new_v4())
+            .unwrap()
+    );
+    // 3. If such a renewal is in place anyway, the continuation is not sent.
+    db.execute(
+        "INSERT INTO claude_native_renewals(session_id,generation,predecessor_turn,original)
+         SELECT t.session_id,t.execution_generation,t.id,?2 FROM turns t WHERE t.id=?1",
+        rusqlite::params![refused, uuid::Uuid::new_v4().to_string()],
+    )
+    .unwrap();
+    conversation_inputs::resume_portable(&app, &input)
+        .await
+        .unwrap();
+    for _ in 0..400 {
+        if phase(app.clone(), second.clone()).await == "claude_rejected" {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert_eq!(phase(app.clone(), second.clone()).await, "claude_rejected");
+    let all = starts();
+    assert_eq!(all.len(), 2, "{all:#?}");
+    assert!(
+        all.iter().all(
+            |start| start["resume"]["sessionId"] != json!(retired.to_string())
+                && start["resume"]["sessionId"] != json!(renewed.to_string())
+        ),
+        "{all:#?}"
+    );
+}
+
 /// The Claude-served general does not wait for its quota reset when the
 /// pool broker can move its session: an original refused before any work
 /// with the reset still ahead is probed (model-free, five minutes apart);

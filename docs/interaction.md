@@ -1370,15 +1370,28 @@ Codex also supports an
 explicit project-successor reservation for a missing rollout. A quota cut or an
 unconfirmed outcome does not authorize a new session.
 
-For an idle owned Claude work topic, the local owner may explicitly replace
-its native session without rotating the logical conversation generation or
-withdrawing pending session requests. First retain a held handoff to the
+For an idle owned Claude work topic, or the entry conversation while Claude
+serves it, the local owner may explicitly replace its native session without
+rotating the logical conversation generation or withdrawing pending session
+requests. The latest native turn may have completed or failed. First retain a held handoff to the
 topic under the exact accepted human authorization. Use
 `--control CONFIG topics renew-claude '{"topic":THREAD,"predecessor":"UUID","original":"UUID","handoff":"UUID"}'`
 with that handoff and the current Claude session. The command retains the
 previous session and its receipts. It starts no inference. Release the
 selected handoff with `hold release UUID` and verify the new Claude session
 in the worker receipt. Do not resubmit old inputs.
+
+A renewal retires the previous session for every automatic continuation. A
+quota refusal at or before the renewal is no longer continued, on either
+session: the original keeps its refusal. A renewal is refused while a quota
+continuation the Gateway already readmitted is waiting, or while an original
+of the entry is queued or being sent. A continuation that still reaches a turn
+is not sent (`topic_native_session_unavailable`).
+
+The entry cannot be renewed yet. A handoff to the Claude-served general is
+admitted on its retained Codex binding, and no Claude route takes it there,
+so `renew-claude` refuses the entry's held handoff. Such a handoff stays
+retained unsent and never runs as a Codex turn.
 
 For a stalled direct Telegram input in a Claude topic, the local owner can
 select its exact journal instruction with

@@ -2593,6 +2593,18 @@ pub(super) async fn dispatch(app: &App, id: &str, human: i64) -> Result<()> {
         return Ok(());
     }
     let channel = app.shared.store.interaction_source(&i.id, human)?.channel;
+    // A handoff to a Claude-served general is admitted on the general's
+    // retained Codex binding, which never runs a turn for it, and no Claude
+    // route takes a handoff there yet. It stays retained unsent, never run
+    // on Codex (review of #1799).
+    if channel == "local-session" && super::general::claude(&app.shared, i.target).is_some() {
+        tracing::warn!(
+            instruction = %i.id,
+            "Handoff to the Claude-served general retained: it has no Claude route"
+        );
+        app.shared.store.interaction_unfinished(&i.id, human)?;
+        return Ok(());
+    }
     // A session's result returned to a Claude-served general is one attributed
     // delivery of the general's native session (as routed and workflow returns
     // are), never a turn of its retained Codex binding.

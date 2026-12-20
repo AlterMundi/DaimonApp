@@ -198,6 +198,9 @@ pub(super) fn quota_continuation_allowed_on(
            AND cut.execution_generation=g.generation
          WHERE prior.id=?1 AND prior.session_id=?2 AND prior.phase IN ('rejected','uncertain')
            AND cut.status='failed' AND cut.execution_harness IN ('claude','muse','antigravity')
+           -- An explicit renewal retired the cut session: nothing continues it.
+           AND NOT EXISTS(SELECT 1 FROM claude_native_renewals r
+               WHERE r.session_id=cut.session_id AND r.predecessor_turn>=cut.id)
            AND json_extract(prior.doc,'$.quota_recovery.claim')=?4
            AND (CASE WHEN json_type(prior.doc,'$.quota_recovery.arm')='object'
               THEN EXISTS(SELECT 1 FROM turns pin
@@ -483,6 +486,8 @@ impl Store {
              WHERE s.chat_id=?1 AND s.thread_id=?2 AND s.creator_user_id=?3 AND s.busy=0
                AND i.phase IN ('rejected','uncertain') AND t.status='failed'
                AND t.native_thread_id IS NOT NULL
+               AND NOT EXISTS(SELECT 1 FROM claude_native_renewals r
+                   WHERE r.session_id=t.session_id AND r.predecessor_turn>=t.id)
                AND coalesce(json_extract(i.doc,'$.quota_recovery.profile'),
                    json_extract(i.doc,'$.quota_recovery.arm.profile'))=?4
                AND json_extract(i.doc,'$.quota_recovery.claim') IS NULL
@@ -609,6 +614,8 @@ impl Store {
              JOIN conversation_entry_generations g ON g.session_id=s.id AND t.execution_generation=g.generation
              WHERE i.id=?1 AND i.phase IN ('rejected','uncertain') AND t.status='failed'
                AND t.execution_harness='claude' AND t.native_thread_id=?3 AND s.busy=0
+               AND NOT EXISTS(SELECT 1 FROM claude_native_renewals r
+                   WHERE r.session_id=t.session_id AND r.predecessor_turn>=t.id)
                AND (?7 OR (coalesce(json_extract(i.doc,'$.quota_recovery.profile'),
                    json_extract(i.doc,'$.quota_recovery.arm.profile'))=?4
                    AND json_extract(i.doc,'$.quota_recovery.last_probe')>=?6-30))
@@ -2816,6 +2823,7 @@ impl Store {
 
     /// Move only the selected Claude execution to a fresh native session.
     /// The logical generation and its pending requests remain owned by this topic.
+    /// The entry conversation renews the same way as a work topic.
     pub(crate) fn renew_claude_native(
         &self,
         key: SessionKey,
@@ -2838,10 +2846,17 @@ impl Store {
                AND p.execution_generation=g.generation AND p.execution_harness='claude'
                AND p.native_thread_id IS NOT NULL)
              WHERE s.chat_id=?1 AND s.thread_id=?2 AND s.creator_user_id=?3 AND s.busy=0
-               AND t.native_thread_id=?4 AND t.status='completed'
+               -- A failed latest turn (for example a console loop-guard stop or an
+               -- unconfirmed outcome) is what an explicit renewal moves past.
+               AND t.native_thread_id=?4 AND t.status IN ('completed','failed')
                AND NOT EXISTS(SELECT 1 FROM turns running WHERE running.session_id=s.id AND running.status='running')
                AND NOT EXISTS(SELECT 1 FROM interaction_instructions i WHERE i.session_id=s.id
-                 AND i.phase IN ('queued','submitting','steering'))",
+                 AND i.phase IN ('queued','submitting','steering'))
+               -- The entry's originals are conversation inputs: none on its way,
+               -- and no quota continuation readmitted for the session it retires.
+               AND NOT EXISTS(SELECT 1 FROM conversation_inputs c WHERE c.session_id=s.id
+                 AND c.retired=0 AND (c.phase IN ('queued','sending','steering')
+                   OR (c.phase='retained' AND json_type(c.doc,'$.quota_continuation') IS NOT NULL)))",
             params![key.chat_id,key.thread_id,human,predecessor.to_string(),original.to_string()],
         )?;
         tx.commit()?;
@@ -6505,6 +6520,166 @@ mod tests {
         check_claude_quota_claim(false, true);
     }
 
+    /// Review of #1799: no automatic continuation may reopen a session an
+    /// explicit renewal retired. A routed Claude topic's quota cut whose
+    /// session the owner renewed is no longer due, and its original keeps its
+    /// state.
+    #[test]
+    fn claude_quota_recovery_never_continues_a_renewed_session() {
+        use crate::interaction::{ForegroundEngine, InteractionConfig, ReturnRoute};
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let defaults = super::super::tests::defaults();
+        let store = Store::open(file.path(), &[100], &defaults).unwrap();
+        let key = SessionKey::new(100, Some(7));
+        let session = store.ensure_session(key, 100, &defaults).unwrap();
+        let being = format!("dm:being:v1:{}", "A".repeat(43));
+        let cfg: InteractionConfig = serde_json::from_value(json!({
+            "human_id":100,"chat_id":100,"topic_id":1,
+            "claude_quota_resume_topics":json!("all"),
+            "targets":[{"topic_id":7,"name":"Design","harness":"claude"}],
+            "claude_foreground":{"interaction_direct":true,"worker_command":["/fixture/claude"],
+                "transport":{"command":["/fixture/matrix"],"timeout_seconds":5,
+                    "source":{"kind":"body","being_ref":being,"embodiment_id":"embodiment:fixture"}}}
+        }))
+        .unwrap();
+        cfg.validate().unwrap();
+        let (_, worker) = cfg.portable_route(key).unwrap();
+        let source = SourceInput {
+            channel: "telegram:123".into(),
+            event_id: "41".into(),
+            update_id: Some(41),
+            human_id: 100,
+            target_sessions: vec![session.id],
+            origin: ReturnRoute {
+                chat_id: 100,
+                thread_id: 7,
+                message_id: Some(42),
+            },
+            text: "Finish the retained design.".into(),
+            telegram_files: vec![],
+            telegram_album_members: vec![],
+            tribu_source: None,
+            transcription: None,
+        };
+        let raw = json!({"update_id":41,"direct_human_text":true,"message":{
+            "date":0,"message_id":42,"message_thread_id":7,"from":{"id":100,"is_bot":false,"first_name":"Human"},
+            "chat":{"id":100,"type":"supergroup"},"text":source.text}});
+        let conn = store.conn.lock().unwrap();
+        conn.execute("INSERT INTO bot_state(key,value) VALUES('telegram_identity',?1),('stop_input_epoch:41','initial')",
+            [json!({"id":123}).to_string()]).unwrap();
+        conn.execute(
+            "INSERT INTO incoming_updates(update_id,payload_json,status,instance_id,updated_at)
+            VALUES(41,?1,'processing',?2,?3)",
+            params![raw.to_string(), store.instance_id, now_string()],
+        )
+        .unwrap();
+        drop(conn);
+        let (input, _) = store
+            .interaction_admit_portable_topic(
+                &source,
+                key,
+                (ForegroundEngine::Claude, &worker.transport.source, false),
+                None,
+            )
+            .unwrap();
+        let request = TurnRequest {
+            session_key: key,
+            from_user_id: 100,
+            prompt: source.text.clone(),
+            runtime_instructions: None,
+            attachments: vec![],
+            review_mode: None,
+            override_search_mode: None,
+        };
+        let (local, paired) = store
+            .begin_routed_portable(&input, &request)
+            .unwrap()
+            .unwrap();
+        assert!(paired);
+        let owner =
+            json!({"beingRef":being,"embodimentId":"embodiment:fixture","incarnationId":"current"});
+        let native = "2490f942-7224-4221-8985-1219a0ae42f8";
+        assert!(
+            store
+                .expose_routed_portable(
+                    &input,
+                    local,
+                    &owner,
+                    &json!({"native_session_id":native,"native_session_scope":"a".repeat(64)}),
+                    false,
+                    Default::default()
+                )
+                .unwrap()
+        );
+        let observed_reset = Utc::now().timestamp() + 600;
+        store.finish_routed_portable(&input, local, &json!({
+            "phase":"subscription_limited","limit":{"window":"seven_day","resets_at":observed_reset},
+            "terminalObserved":true,"workObserved":false,"quotaResumeBound":true,
+            "steerSubmitted":[],"gatewayQuotaRecoveryProfile":"selected-profile","sessionId":native,
+        }),None,None).unwrap();
+        let due = store
+            .due_claude_quota_failover(key, 100, "selected-profile")
+            .unwrap()
+            .expect("the cut is due before any renewal");
+        assert_eq!(
+            (due.0.as_str(), due.4.as_str()),
+            (input.id.as_str(), native)
+        );
+        let before = store
+            .interaction_instruction(&input.id, 100)
+            .unwrap()
+            .unwrap()
+            .phase;
+        let conn = store.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE interaction_instructions SET doc=json_set(doc,'$.quota_recovery.last_probe',?2)
+             WHERE id=?1",
+            params![input.id, Utc::now().timestamp() - 301],
+        )
+        .unwrap();
+        drop(conn);
+        assert!(
+            store
+                .renew_claude_native(key, 100, native.parse().unwrap(), Uuid::new_v4())
+                .unwrap()
+        );
+        assert!(
+            store
+                .due_claude_quota_failover(key, 100, "selected-profile")
+                .unwrap()
+                .is_none()
+        );
+        // Not claimed either, with a probe as fresh as a claim needs.
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE interaction_instructions SET doc=json_set(doc,'$.quota_recovery.last_probe',?2)
+                 WHERE id=?1",
+                params![input.id, Utc::now().timestamp()],
+            )
+            .unwrap();
+        assert!(
+            store
+                .claim_claude_quota_failover(
+                    &cfg,
+                    key,
+                    &input.id,
+                    "selected-profile",
+                    observed_reset
+                )
+                .unwrap()
+                .is_none()
+        );
+        // The original keeps its state.
+        let after = store
+            .interaction_instruction(&input.id, 100)
+            .unwrap()
+            .unwrap();
+        assert_eq!(after.phase, before);
+    }
+
     fn check_claude_quota_claim(explicit: bool, failover: bool) {
         use crate::interaction::{ForegroundEngine, InteractionConfig, ReturnRoute};
         let file = tempfile::NamedTempFile::new().unwrap();
@@ -7674,6 +7849,99 @@ mod tests {
             (same_generation, cut, pending),
             (true, old, "requested".into())
         );
+        Ok(())
+    }
+
+    /// Incident 2026-12-20: the entry's latest Claude turn failed (a console
+    /// loop-guard stop) and fenced its topic. An explicit renewal moves past a
+    /// failed predecessor as it does past a completed one; every other guard
+    /// (owner, idle topic, nothing running or queued) still holds.
+    #[test]
+    fn claude_native_renewal_moves_past_a_failed_latest_turn() -> Result<()> {
+        let file = tempfile::NamedTempFile::new()?;
+        let defaults = super::super::tests::defaults();
+        let store = Store::open(file.path(), &[100, 101], &defaults)?;
+        let key = SessionKey::new(100, Some(1));
+        let session = store.ensure_session(key, 100, &defaults)?;
+        let stuck = Uuid::new_v4();
+        let original = Uuid::new_v4();
+        let insert = |status: &str, native: Option<Uuid>| -> Result<i64> {
+            let conn = store.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO turns(session_id,from_user_id,prompt,status,started_at,
+                    execution_generation,execution_harness,native_thread_id)
+                 SELECT ?1,100,'fixture',?3,?2,generation,'claude',?4
+                 FROM conversation_entry_generations WHERE session_id=?1",
+                params![
+                    session.id,
+                    now_string(),
+                    status,
+                    native.map(|id| id.to_string())
+                ],
+            )?;
+            Ok(conn.last_insert_rowid())
+        };
+        insert("completed", Some(stuck))?;
+        let failed = insert("failed", Some(stuck))?;
+        let fenced = insert("failed", None)?;
+        assert_eq!(
+            store.topic_native_predecessor(fenced)?.as_deref(),
+            Some(stuck.to_string().as_str())
+        );
+        // A busy topic, a running turn or a queued input still refuses it.
+        let set_busy = |busy: bool| {
+            store
+                .conn
+                .lock()
+                .unwrap()
+                .execute(
+                    "UPDATE sessions SET busy=?2 WHERE id=?1",
+                    params![session.id, busy],
+                )
+                .unwrap();
+        };
+        set_busy(true);
+        assert!(!store.renew_claude_native(key, 100, stuck, original)?);
+        set_busy(false);
+        let running = insert("running", None)?;
+        assert!(!store.renew_claude_native(key, 100, stuck, original)?);
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute("UPDATE turns SET status='failed' WHERE id=?1", [running])?;
+        {
+            let conn = store.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO interaction_sources
+                    (id,human_id,channel,event_id,origin_chat,origin_thread,doc,created_at)
+                 VALUES('queued',100,'conversation','queued',100,1,'{}','2026-12-20')",
+                [],
+            )?;
+            conn.execute(
+                "INSERT INTO interaction_instructions
+                    (id,input_id,session_id,sequence,phase,doc,instance_id)
+                 VALUES('queued','queued',?1,1,'queued','{}','test')",
+                [session.id],
+            )?;
+        }
+        assert!(!store.renew_claude_native(key, 100, stuck, original)?);
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute("DELETE FROM interaction_instructions WHERE id='queued'", [])?;
+        // Only the owner, and only the latest session.
+        assert!(!store.renew_claude_native(key, 101, stuck, original)?);
+        assert!(!store.renew_claude_native(key, 100, Uuid::new_v4(), original)?);
+        assert!(store.renew_claude_native(key, 100, stuck, original)?);
+        assert!(store.topic_native_predecessor(fenced)?.is_none());
+        let cut: i64 = store.conn.lock().unwrap().query_row(
+            "SELECT predecessor_turn FROM claude_native_renewals WHERE session_id=?1",
+            [session.id],
+            |row| row.get(0),
+        )?;
+        assert_eq!(cut, failed);
         Ok(())
     }
 
