@@ -588,11 +588,33 @@ impl EngineFlag {
 
     /// Answers of new-core conversations this Gateway has not shown yet in
     /// the app (#1785).
-    pub(crate) fn gateway_pending(&self, limit: usize) -> Result<Vec<GatewayDelivery>> {
-        Ok(self.with(|s| s.gateway_pending(limit))?.unwrap_or_default())
+    /// Only those due now: one that keeps failing waits behind the others.
+    pub(crate) fn gateway_due(&self, limit: usize) -> Result<Vec<GatewayDelivery>> {
+        Ok(self
+            .with(|s| s.gateway_due(limit, now()))?
+            .unwrap_or_default())
     }
 
-    /// One of them is shown: this Gateway's receipt, written once.
+    /// One could not be shown: tried again later. The failed attempts so far.
+    pub(crate) fn gateway_failed(
+        &self,
+        conversation: &ConversationKey,
+        id: &str,
+        failure: &str,
+    ) -> Result<u32> {
+        Ok(self
+            .with(|s| s.gateway_failed(conversation, id, failure, now()))?
+            .unwrap_or_default())
+    }
+
+    /// Stages the bytes of a file an app original brings, beside the flag
+    /// store, for the new core to take with the journal item (SabioAstra r4
+    /// #1797-3). Returns their SHA-256.
+    pub(crate) fn stage_file(&self, bytes: &[u8]) -> Result<String> {
+        let path = self.path.as_ref().context("Engine flag not configured")?;
+        Ok(daimon_engine_flag::stage_gateway_file(path, bytes)?)
+    }
+
     /// The bytes of a file the new core handed with an answer, by digest,
     /// read whole and checked (at most `limit` bytes).
     pub(crate) fn gateway_file(&self, sha256: &str, limit: u64) -> Result<Vec<u8>> {
@@ -600,6 +622,7 @@ impl EngineFlag {
         Ok(daimon_engine_flag::read_gateway_file(path, sha256, limit)?)
     }
 
+    /// One of them is shown: this Gateway's receipt, written once.
     pub(crate) fn gateway_delivered(
         &self,
         conversation: &ConversationKey,

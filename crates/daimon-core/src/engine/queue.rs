@@ -66,7 +66,10 @@ fn first_class(o: &Original) -> bool {
 /// meant for the app is never also posted to Telegram, nor the reverse
 /// (SabioAstra r3 #1797-3).
 fn destination(o: &Original) -> (Surface, &str) {
-    (o.return_address.surface, o.return_address.conversation.as_str())
+    (
+        o.return_address.surface,
+        o.return_address.conversation.as_str(),
+    )
 }
 
 /// A request of another engine's conversation never shares a turn: its answer
@@ -616,7 +619,18 @@ impl Core {
         }
         let turn_audience = lead.map_or(Audience::Everyone, |o| o.audience.clone());
         // Nor into a turn whose answer goes elsewhere (SabioAstra r3 #1797-3).
-        let turn_destination = lead.map(|o| {
+        // A continuation starts with no originals: its destination is the one
+        // of the first original offered to it (SabioAstra r4 #1797-2), fixed
+        // before any acknowledgement, as its audience is.
+        let first_offered = || {
+            self.state
+                .attempts
+                .values()
+                .filter(|a| a.turn == turn.id && matches!(a.via, AttemptVia::Steer))
+                .filter_map(|a| self.state.originals.get(&a.original))
+                .min_by(|a, b| admission(a).cmp(&admission(b)))
+        };
+        let mut turn_destination = lead.or_else(first_offered).map(|o| {
             let (surface, conversation) = destination(o);
             (surface, conversation.to_owned())
         });
@@ -628,14 +642,27 @@ impl Core {
                     && first_class(o)
                     && !self.waits_for_input(o)
                     && o.audience == turn_audience
-                    && turn_destination.as_ref().is_none_or(|(surface, conversation)| {
-                        destination(o) == (*surface, conversation.as_str())
-                    })
+                    && turn_destination
+                        .as_ref()
+                        .is_none_or(|(surface, conversation)| {
+                            destination(o) == (*surface, conversation.as_str())
+                        })
                     && !self.declined(o, &turn.id)
             })
             .cloned()
             .collect();
         candidates.sort_by(|a, b| admission(a).cmp(&admission(b)));
+        if turn_destination.is_none() {
+            turn_destination = candidates.first().map(|o| {
+                let (surface, conversation) = destination(o);
+                (surface, conversation.to_owned())
+            });
+            candidates.retain(|o| {
+                turn_destination
+                    .as_ref()
+                    .is_some_and(|(s, c)| destination(o) == (*s, c.as_str()))
+            });
+        }
         for mut o in candidates {
             let aid = AttemptId::new(self.next_id("a"));
             self.put_attempt(Attempt {

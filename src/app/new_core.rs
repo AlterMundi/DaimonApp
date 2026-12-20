@@ -51,6 +51,19 @@ pub(super) async fn journal_heartbeat(app: &App, selected: ReturnDispatch) -> Re
     let store = &app.shared.store;
     let flag = &app.shared.engine_flag;
     let (id, attempt, entry) = (selected.id.clone(), selected.attempts, selected.entry);
+    // A crash may have journaled it already, unmarked: then it is the new
+    // core's, whatever its sources did since. Only a batch the flag proves
+    // absent may be retired as stale, so it is never offered again under
+    // another id (SabioAstra r4 #1797-5). A flag that cannot be read leaves
+    // it reserved.
+    if let Some(revision) = store.heartbeat_return_revision(&id)? {
+        let key = batch_key(&id, &revision);
+        if flag.journal_applied(entry, &key)?.is_some()
+            || flag.journal_outcome(entry, &key)?.is_some()
+        {
+            return store.heartbeat_journal_found(&id, &revision);
+        }
+    }
     let Some(batch) = store.heartbeat_bridge_batch(&id)? else {
         // Its sources moved on: retired unsent; the next check offers them.
         return Ok(());
@@ -86,7 +99,8 @@ pub(super) fn settle_heartbeat(app: &App, human: i64, entry: SessionKey) -> Resu
     let flag = &app.shared.engine_flag;
     for (id, revision) in store.heartbeat_unmarked_returns(human, entry)? {
         let key = batch_key(&id, &revision);
-        if flag.journal_applied(entry, &key)?.is_some() || flag.journal_outcome(entry, &key)?.is_some()
+        if flag.journal_applied(entry, &key)?.is_some()
+            || flag.journal_outcome(entry, &key)?.is_some()
         {
             store.heartbeat_journal_found(&id, &revision)?;
         }
@@ -95,6 +109,10 @@ pub(super) fn settle_heartbeat(app: &App, human: i64, entry: SessionKey) -> Resu
         match flag.journal_outcome(entry, &batch_key(&id, &revision))? {
             Some(daimon_engine_flag::JournalOutcome::Reviewed) => {
                 store.heartbeat_journal_reported(&id, &revision)?;
+            }
+            Some(daimon_engine_flag::JournalOutcome::Unreviewed) => {
+                tracing::warn!(batch = %id, "Heartbeat batch settled by the new core without a review; kept unreviewed, its sources not offered again");
+                store.heartbeat_journal_unreviewed(&id, &revision)?;
             }
             Some(daimon_engine_flag::JournalOutcome::Dropped) => {
                 tracing::info!(batch = %id, "Heartbeat batch dropped by a Stop of the new core; its sources are offered again");
@@ -150,28 +168,110 @@ pub(super) fn web_return(entry: SessionKey, input: &str) -> Value {
     json!({"surface": "web", "conversation": format!("{}:{}", entry.chat_id, entry.thread_id), "message": input})
 }
 
-/// Journals a transcribed voice capture of the app for the new core.
-pub(super) fn journal_voice(
+/// The files and the selected picture an app original brings, staged beside
+/// the flag store as the journal item's own files: the new core takes the
+/// bytes, never a reference into this Gateway's store (SabioAstra r4
+/// #1797-3).
+pub(super) fn staged_files(
     app: &App,
-    human: i64,
-    entry: SessionKey,
-    id: &str,
-    text: &str,
-) -> Result<()> {
+    files: &[crate::files::FileReference],
+    visual: Option<&crate::visual::VisualSelection>,
+) -> Result<Vec<Value>> {
+    let db = &app.shared.config.db_path;
+    let mut staged = Vec::new();
+    for local in crate::visual::attachments(db, visual)?
+        .into_iter()
+        .chain(crate::files::attachments(db, files)?)
+    {
+        let bytes = std::fs::read(&local.path)
+            .with_context(|| format!("The file {} cannot be read", local.file_name))?;
+        let sha256 = app.shared.engine_flag.stage_file(&bytes)?;
+        staged.push(json!({
+            "name": local.file_name,
+            "media_type": local.mime_type.unwrap_or_else(|| "application/octet-stream".into()),
+            "sha256": sha256,
+            "bytes": bytes.len(),
+        }));
+    }
+    Ok(staged)
+}
+
+/// Journals an app original (a transcribed voice capture, or a message whose
+/// selection named no other session) for the new core, with its files.
+pub(super) fn journal_input(app: &App, input: &crate::store::ConversationInput) -> Result<()> {
+    let (human, entry, id) = (input.human, input.entry, input.id.as_str());
+    let files = staged_files(app, &input.files, input.visual.as_ref())?;
     let dedup = format!("web:{id}");
     let route =
         app.shared
             .engine_flag
             .admit(entry, EntryPoint::Web, IngressKind::Human, &dedup, || {
-                json!({"text": text, "client_id": id, "author": human, "voice": true,
+                json!({"text": input.text, "client_id": id, "author": human,
+                   "voice": input.voice.is_some(), "files": files,
                    "return": web_return(entry, id)})
             })?;
     let _confirm = app.shared.engine_flag.confirm_on_drop(route);
     anyhow::ensure!(
         route == Route::Journaled,
-        "The conversation is this engine's again; the transcript stays retained"
+        "The conversation is this engine's again; the original stays retained"
     );
     app.shared.store.conversation_input_journaled(human, id)
+}
+
+/// The app's explicit interruption of the new core's turn (a spoken
+/// `/interrupt` with a request): the core's Stop and Resume, journaled before
+/// the request itself, so the request is the next turn (SabioAstra r4
+/// #1797-3).
+pub(super) fn journal_interruption(
+    app: &App,
+    input: &crate::store::ConversationInput,
+) -> Result<()> {
+    let flag = &app.shared.engine_flag;
+    let stop = format!("web:{}:interrupt", input.id);
+    let route = flag.stop_first(
+        input.entry,
+        EntryPoint::Web,
+        &stop,
+        || json!({"op": "stop", "client_id": input.id, "author": input.human}),
+    )?;
+    let _confirm = flag.confirm_on_drop(route);
+    anyhow::ensure!(
+        route == Route::Journaled,
+        "The conversation is this engine's again; the original stays retained"
+    );
+    let resume = journal_control(
+        app,
+        input.entry,
+        "resume",
+        &format!("web:{}:resume", input.id),
+        input.human,
+    )?;
+    let _confirm_resume = flag.confirm_on_drop(resume);
+    anyhow::ensure!(
+        resume == Route::Journaled,
+        "The conversation is this engine's again; the original stays retained"
+    );
+    journal_input(app, input)
+}
+
+/// Journals a conversation control (`resume`) of the app for its owner.
+/// `Here`: this engine owns it and handles it itself.
+pub(super) fn journal_control(
+    app: &App,
+    k: SessionKey,
+    op: &str,
+    dedup: &str,
+    human: i64,
+) -> Result<Route> {
+    let flag = &app.shared.engine_flag;
+    let route = flag.admit(
+        k,
+        EntryPoint::Web,
+        IngressKind::Control,
+        dedup,
+        || json!({"op": op, "author": human}),
+    )?;
+    Ok(route)
 }
 
 /// The app conversation a new-core answer is promised to (`CHAT:THREAD`).
@@ -190,7 +290,7 @@ pub(super) fn show_answers(app: &App) {
     let Some(cfg) = app.shared.config.interaction.as_ref() else {
         return;
     };
-    let pending = match app.shared.engine_flag.gateway_pending(16) {
+    let pending = match app.shared.engine_flag.gateway_due(16) {
         Ok(pending) => pending,
         Err(error) => {
             tracing::warn!("New-core answers unreadable: {error:#}");
@@ -198,57 +298,110 @@ pub(super) fn show_answers(app: &App) {
         }
     };
     for d in pending {
-        let Some(to) = destination(&d) else {
-            tracing::warn!(delivery = %d.id, "New-core answer with no app conversation; kept pending");
-            continue;
-        };
-        let from = d.conversation.as_str();
-        let text = if from == d.destination {
-            d.text.clone()
-        } else {
-            let title = from
-                .split_once(':')
-                .and_then(|(c, t)| Some(SessionKey::new(c.parse().ok()?, Some(t.parse().ok()?))))
-                .and_then(|k| app.shared.store.get_session(k).ok().flatten())
-                .and_then(|s| s.session_title)
-                .filter(|t| !t.is_empty())
-                .unwrap_or_else(|| from.to_owned());
-            format!("#{title}: {}", d.text)
-        };
-        // A file travels with its answer: retained as an artifact of it, or,
-        // where this Gateway keeps no files for the app, said so in the text.
-        let text = match (&d.file, &cfg.artifact_store) {
-            (Some(file), None) => format!(
-                "{text}\n[file {}: this Gateway keeps no files for the app; it is not shown here]",
-                file.name
-            ),
-            _ => text,
-        };
-        let shown = app
-            .shared
-            .store
-            .new_core_answer_show(cfg.human_id, to, &d.id, from, &text)
-            .and_then(|receipt| {
-                if let (Some(file), Some(store)) = (&d.file, &cfg.artifact_store) {
-                    retain_file(app, cfg.human_id, store, &d, file)?;
-                }
-                Ok(receipt)
-            });
+        let shown = destination(&d)
+            .context("The answer names no app conversation")
+            .and_then(|to| show_answer(app, cfg, to, &d));
         match shown {
             Ok(receipt) => {
-                if let Err(error) = app
-                    .shared
-                    .engine_flag
-                    .gateway_delivered(&d.conversation, &d.id, &receipt)
+                if let Err(error) =
+                    app.shared
+                        .engine_flag
+                        .gateway_delivered(&d.conversation, &d.id, &receipt)
                 {
                     tracing::warn!(delivery = %d.id, "New-core answer shown, receipt not recorded yet: {error:#}");
                 }
             }
-            Err(error) => {
-                tracing::warn!(delivery = %d.id, "New-core answer not shown yet: {error:#}");
-            }
+            Err(error) => give_up_or_wait(app, &d, &error),
         }
     }
+}
+
+/// Failed attempts after which an answer is given up, with an explicit
+/// receipt: about an hour of growing waits.
+const GIVE_UP_AFTER: u32 = 16;
+
+/// An answer that could not be shown waits behind the others and is tried
+/// again; one that keeps failing ends with an explicit `unshown:` receipt
+/// (SabioAstra r4 #1797-4), never pending for ever.
+fn give_up_or_wait(app: &App, d: &daimon_engine_flag::GatewayDelivery, error: &anyhow::Error) {
+    let failure = format!("{error:#}");
+    let tries = match app
+        .shared
+        .engine_flag
+        .gateway_failed(&d.conversation, &d.id, &failure)
+    {
+        Ok(tries) => tries,
+        Err(e) => {
+            tracing::warn!(delivery = %d.id, "New-core answer not shown, failure not recorded: {e:#}");
+            return;
+        }
+    };
+    if tries < GIVE_UP_AFTER {
+        tracing::warn!(delivery = %d.id, tries, "New-core answer not shown yet: {failure}");
+        return;
+    }
+    let mut receipt = format!("unshown:{failure}");
+    receipt.truncate(receipt.floor_char_boundary(512));
+    tracing::error!(delivery = %d.id, conversation = %d.conversation.as_str(), tries,
+        "New-core answer given up: {failure}");
+    if let Err(e) = app
+        .shared
+        .engine_flag
+        .gateway_delivered(&d.conversation, &d.id, &receipt)
+    {
+        tracing::warn!(delivery = %d.id, "New-core answer given up, receipt not recorded: {e:#}");
+    }
+}
+
+/// Shows one answer (and retains its file where the answer has a native item
+/// to carry it). Returns the receipt.
+fn show_answer(
+    app: &App,
+    cfg: &crate::interaction::InteractionConfig,
+    to: SessionKey,
+    d: &daimon_engine_flag::GatewayDelivery,
+) -> Result<String> {
+    let from = d.conversation.as_str();
+    let text = if from == d.destination {
+        d.text.clone()
+    } else {
+        let title = from
+            .split_once(':')
+            .and_then(|(c, t)| Some(SessionKey::new(c.parse().ok()?, Some(t.parse().ok()?))))
+            .and_then(|k| app.shared.store.get_session(k).ok().flatten())
+            .and_then(|s| s.session_title)
+            .filter(|t| !t.is_empty())
+            .unwrap_or_else(|| from.to_owned());
+        format!("#{title}: {}", d.text)
+    };
+    // A file travels with its answer: retained as an artifact of it, or,
+    // where this Gateway keeps no files for the app, said so in the text.
+    let (text, carried) = match (&d.file, &cfg.artifact_store) {
+        (Some(file), None) => (
+            format!(
+                "{text}\n[file {}: this Gateway keeps no files for the app; it is not shown here]",
+                file.name
+            ),
+            None,
+        ),
+        (Some(file), Some(store)) => (text, Some((file, store))),
+        (None, _) => (text, None),
+    };
+    let receipt = app.shared.store.new_core_answer_show(
+        cfg.human_id,
+        to,
+        &d.id,
+        from,
+        &text,
+        carried.map(|(file, _)| file.name.as_str()),
+    )?;
+    // A notice said the file is not shown: its delivery is over.
+    if let Some((file, store)) = carried
+        && receipt.starts_with("native:")
+    {
+        retain_file(app, cfg.human_id, store, d, file)?;
+    }
+    Ok(receipt)
 }
 
 /// Retains the staged bytes of a new-core answer's file in the app's
@@ -272,7 +425,10 @@ fn retain_file(
         .shared
         .engine_flag
         .gateway_file(&file.sha256, store.max_file_bytes)?;
-    anyhow::ensure!(bytes.len() as u64 == file.bytes, "The staged file's size changed");
+    anyhow::ensure!(
+        bytes.len() as u64 == file.bytes,
+        "The staged file's size changed"
+    );
     let destination = store.directory.join(&file.sha256);
     if !destination.exists() {
         let occupied = std::fs::read_dir(&store.directory)?
@@ -291,7 +447,11 @@ fn retain_file(
             .as_file()
             .set_permissions(std::fs::Permissions::from_mode(0o400))?;
         if let Err(e) = temporary.persist_noclobber(&destination) {
-            anyhow::ensure!(destination.exists(), "The file could not be retained: {}", e.error);
+            anyhow::ensure!(
+                destination.exists(),
+                "The file could not be retained: {}",
+                e.error
+            );
         }
     }
     let expires =

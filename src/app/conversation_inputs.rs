@@ -1073,9 +1073,45 @@ async fn command_input_inner(app: &App, human: i64, args: &str) -> Result<Value>
     // selects, and that session's own route resolves its owner
     // (routing::dispatch), never the entry's turn.
     let dedup = format!("web:{}", request.id);
-    let route = if selects {
+    // A typed control goes to the conversation it selects, resolved before
+    // its owner (SabioAstra r4 #1797-1): a Stop or Resume of a selected
+    // session owned by the new core is that session's control, journaled
+    // for it; the general's own, without a selection, is the general's.
+    let plain = request.files.is_empty() && request.visual.is_none();
+    let selector = crate::interaction::explicit_selector(&request.text);
+    let control = web_control(
+        selector.map_or(request.text.as_str(), |(_, body)| body),
+        plain,
+    );
+    let selected = match (&control, &request.reply, selector) {
+        (None, _, _) => None,
+        (Some(_), Some(reply), _) if selects => {
+            app.shared
+                .store
+                .conversation_reply_target(human, cfg.entry(), reply)?
+        }
+        (Some(_), _, Some((name, _))) => {
+            let found = cfg.resolve(name);
+            (found.len() == 1).then(|| found[0])
+        }
+        _ => None,
+    };
+    let target = selected.unwrap_or(cfg.entry());
+    let route = if control == Some("resume") {
+        super::new_core::journal_control(app, target, "resume", &dedup, human)?
+    } else if control == Some("stop")
+        && selected.is_some_and(|t| t != cfg.entry())
+        && app.shared.engine_flag.foreign(target)?
+    {
+        app.shared.engine_flag.stop_first(
+            target,
+            crate::engine_flag::EntryPoint::Web,
+            &dedup,
+            || serde_json::json!({ "op": "stop", "client_id": request.id, "author": human }),
+        )?
+    } else if selects || selected.is_some() {
         crate::engine_flag::Route::Here(None)
-    } else if web_stop(&request.text, request.files.is_empty() && request.visual.is_none()) {
+    } else if web_stop(&request.text, plain) {
         app.shared.engine_flag.stop_first(
             cfg.entry(),
             crate::engine_flag::EntryPoint::Web,
@@ -1083,6 +1119,13 @@ async fn command_input_inner(app: &App, human: i64, args: &str) -> Result<Value>
             || serde_json::json!({ "op": "stop", "client_id": request.id, "author": human }),
         )?
     } else {
+        // The files go with the journal item as files (SabioAstra r4
+        // #1797-3): the new core reads no reference into this store.
+        let files = if !plain && app.shared.engine_flag.foreign(cfg.entry())? {
+            super::new_core::staged_files(app, &request.files, request.visual.as_ref())?
+        } else {
+            Vec::new()
+        };
         app.shared.engine_flag.admit(
             cfg.entry(),
             crate::engine_flag::EntryPoint::Web,
@@ -1096,6 +1139,7 @@ async fn command_input_inner(app: &App, human: i64, args: &str) -> Result<Value>
                     "text": request.text, "client_id": request.id, "author": human,
                     "audience": serde_json::Value::Null,
                     "submit": raw, "private_host_access": private_host_access,
+                    "files": files,
                     // #1785: where the new core's answer is shown.
                     "return": super::new_core::web_return(cfg.entry(), &request.id),
                 })
@@ -1329,10 +1373,21 @@ async fn stop_general(app: &App, input: &ConversationInput) -> Result<bool> {
 /// A typed stop order of the app: `/interrupt`, `/stop` or a stop phrase,
 /// with nothing attached. One rule for the conversation's owning engine,
 /// whichever it is (SabioAstra r3 #1797-2).
+/// The conversation control a typed app message is, if any: `stop` (as
+/// [`web_stop`]) or `resume`.
+pub(super) fn web_control(body: &str, plain: bool) -> Option<&'static str> {
+    if web_stop(body, plain) {
+        Some("stop")
+    } else if plain && body.trim() == "/resume" {
+        Some("resume")
+    } else {
+        None
+    }
+}
+
 pub(super) fn web_stop(text: &str, plain: bool) -> bool {
     let body = text.trim();
-    plain
-        && (body == "/interrupt" || body == "/stop" || crate::stop_phrase::is_stop_order(body))
+    plain && (body == "/interrupt" || body == "/stop" || crate::stop_phrase::is_stop_order(body))
 }
 
 /// Whether the worker proved a steer never reached the native session: a
@@ -1737,6 +1792,27 @@ async fn apply_route(
             }
             return Ok(());
         }
+        Some(crate::store::ConversationRouteAction::Interrupt(expected))
+            if super::new_core::owned_by_new(app, expected) =>
+        {
+            // The selected session is the new core's: its Stop, journaled for
+            // it (SabioAstra r4 #1797-1), never this engine's no_active_turn.
+            let flag = &app.shared.engine_flag;
+            let route = flag.stop_first(
+                expected,
+                crate::engine_flag::EntryPoint::Web,
+                &format!("web:{}", input.id),
+                || serde_json::json!({ "op": "stop", "client_id": input.id, "author": input.human }),
+            )?;
+            let _confirm = flag.confirm_on_drop(route);
+            let journaled = route == crate::engine_flag::Route::Journaled;
+            app.shared
+                .store
+                .conversation_interruption_apply(input.human, &input.id, |target| {
+                    (target == expected).then_some(journaled)
+                })?;
+            return Ok(());
+        }
         Some(crate::store::ConversationRouteAction::Interrupt(expected)) => {
             let started = std::time::Instant::now();
             let turn = app
@@ -1771,6 +1847,12 @@ async fn apply_route(
         .conversation_input_read(input.human, input.entry, &input.id)?;
     if current.phase != "retained" {
         return Ok(());
+    }
+    // A selection that named no other session leaves the original to its
+    // own conversation: the new core's, when it owns it (SabioAstra r4
+    // #1797-3), never this engine's native thread.
+    if super::new_core::owned_by_new(app, current.entry) {
+        return super::new_core::journal_input(app, &current);
     }
     // A Claude-served general never hands an original the router could not
     // place to the retained Codex thread: no cross-provider turn.
@@ -2410,8 +2492,30 @@ async fn voice_submit(
                 if ready.foreground_dialogue.is_none() {
                     // #1785: the new core owns the conversation: the
                     // transcript is journaled for it and answered in the app.
-                    let outcome = if super::new_core::owned_by_new(&worker, entry) {
-                        super::new_core::journal_voice(&worker, human, entry, &ready.id, &ready.text)
+                    // The Avatar interruption and a selecting reply are
+                    // resolved first (SabioAstra r4 #1797-3): the first is
+                    // the core's Stop and Resume before the request; the
+                    // second goes where it selects, through the routing that
+                    // resolves that session's owner.
+                    let new_owned = super::new_core::owned_by_new(&worker, entry);
+                    let avatar = ready
+                        .voice
+                        .as_ref()
+                        .is_some_and(|v| v.avatar_interrupt == Some(true));
+                    let selects = ready
+                        .reply
+                        .as_ref()
+                        .is_some_and(crate::store::ConversationReply::routes_by_gateway);
+                    let outcome = if new_owned && avatar {
+                        if foreground_interrupt_requested(&ready.text) {
+                            super::new_core::journal_interruption(&worker, &ready)
+                        } else {
+                            Err(anyhow!("Prepared transcript does not confirm the explicit Avatar interruption"))
+                        }
+                    } else if new_owned && !selects {
+                        super::new_core::journal_input(&worker, &ready)
+                    } else if new_owned {
+                        deliver(&worker, ready, None).await
                     } else if ready
                         .voice
                         .as_ref()

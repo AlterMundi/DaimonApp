@@ -12,7 +12,8 @@ impl Store {
     /// app's audio client speaks it, as any answer there. Keyed by the core's
     /// delivery id: showing the same delivery again changes nothing. Returns
     /// the receipt (`native:ROWID`). A conversation with no native thread to
-    /// read it on gets a visible original notice instead (`notice:ID`).
+    /// read it on gets a visible original notice instead (`notice:ID`); a
+    /// notice cannot carry the answer's `file`, and says so.
     ///
     /// A delivery is named by the producing conversation and its id (each
     /// entry numbers its own). The same name with other text is refused: an
@@ -24,6 +25,7 @@ impl Store {
         delivery: &str,
         conversation: &str,
         text: &str,
+        file: Option<&str>,
     ) -> Result<String> {
         anyhow::ensure!(
             !delivery.is_empty(),
@@ -48,7 +50,7 @@ impl Store {
         }
         let noticed: Option<(i64, String)> = tx
             .query_row(
-                "SELECT id, json_extract(details_json,'$.text') FROM audit_log WHERE action='canonical_routing_notice'
+                "SELECT id, COALESCE(json_extract(details_json,'$.answer'), json_extract(details_json,'$.text')) FROM audit_log WHERE action='canonical_routing_notice'
                  AND json_extract(details_json,'$.new_core_delivery')=?1
                  AND json_extract(details_json,'$.conversation')=?2",
                 params![delivery, conversation],
@@ -64,12 +66,21 @@ impl Store {
         }
         let (session, native) = super::presentation::entry_on(&tx, human, entry)?;
         if native.is_empty() {
+            // A notice carries no file: the file's way out is said in the
+            // notice itself, so the delivery ends here and never waits for a
+            // thread that may come later (SabioAstra r4 #1797-4).
+            let shown = match file {
+                Some(name) => format!(
+                    "{text}\n[file {name}: not shown here: this conversation has no thread to carry files yet]"
+                ),
+                None => text.to_owned(),
+            };
             tx.execute(
                 "INSERT INTO audit_log(actor_user_id, action, details_json, created_at)
                  VALUES (NULL, 'canonical_routing_notice', ?1, ?2)",
                 params![
                     json!({"origin": {"chat_id": entry.chat_id, "thread_id": entry.thread_id, "message_id": null},
-                           "native": null, "text": text, "visible": true,
+                           "native": null, "text": shown, "answer": text, "visible": true,
                            "new_core_delivery": delivery, "conversation": conversation})
                     .to_string(),
                     now_string()
@@ -165,12 +176,12 @@ mod tests {
         let (_file, s, entry) = store();
         s.set_session_codex_thread(entry, "entry-native").unwrap();
         let first = s
-            .new_core_answer_show(100, entry, "e-d1", "100:8", "hola")
+            .new_core_answer_show(100, entry, "e-d1", "100:8", "hola", None)
             .unwrap();
         assert!(first.starts_with("native:"), "{first}");
         // The same delivery again: the same receipt, nothing new.
         let again = s
-            .new_core_answer_show(100, entry, "e-d1", "100:8", "hola")
+            .new_core_answer_show(100, entry, "e-d1", "100:8", "hola", None)
             .unwrap();
         assert_eq!(first, again);
         let page = s
@@ -199,14 +210,14 @@ mod tests {
         let (_file, s, entry) = store();
         s.set_session_codex_thread(entry, "entry-native").unwrap();
         let eight = s
-            .new_core_answer_show(100, entry, "d-e0000000007", "100:8", "from eight")
+            .new_core_answer_show(100, entry, "d-e0000000007", "100:8", "from eight", None)
             .unwrap();
         let nine = s
-            .new_core_answer_show(100, entry, "d-e0000000007", "100:9", "from nine")
+            .new_core_answer_show(100, entry, "d-e0000000007", "100:9", "from nine", None)
             .unwrap();
         assert_ne!(eight, nine);
         assert!(
-            s.new_core_answer_show(100, entry, "d-e0000000007", "100:8", "changed")
+            s.new_core_answer_show(100, entry, "d-e0000000007", "100:8", "changed", None)
                 .is_err()
         );
         let page = s
@@ -227,11 +238,11 @@ mod tests {
     fn without_a_native_thread_the_answer_is_a_visible_notice_once() {
         let (_file, s, entry) = store();
         let first = s
-            .new_core_answer_show(100, entry, "e-d2", "100:8", "hola")
+            .new_core_answer_show(100, entry, "e-d2", "100:8", "hola", None)
             .unwrap();
         assert!(first.starts_with("notice:"), "{first}");
         assert_eq!(
-            s.new_core_answer_show(100, entry, "e-d2", "100:8", "hola")
+            s.new_core_answer_show(100, entry, "e-d2", "100:8", "hola", None)
                 .unwrap(),
             first
         );

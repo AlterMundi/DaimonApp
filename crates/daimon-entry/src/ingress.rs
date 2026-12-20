@@ -372,10 +372,69 @@ fn app_author(config: &Config, p: &Value) -> Author {
     )
 }
 
-/// A DaimonApp submission, text or voice transcript, answered in the app.
+/// The most a file of an app original may weigh, as a Telegram file.
+const MAX_WEB_FILE: u64 = 20 * 1024 * 1024;
+
+/// The files an app original brings (SabioAstra r4 #1797-3): staged by the
+/// Gateway beside the flag store, kept here under their digest, as a
+/// Telegram file is. A file that cannot be taken is said in the text, never
+/// silently dropped.
+fn web_files(config: &Config, p: &Value) -> (Vec<daimon_core::model::Attachment>, Vec<String>) {
+    let mut kept = Vec::new();
+    let mut lost = Vec::new();
+    for f in p["files"].as_array().into_iter().flatten() {
+        let name = f["name"].as_str().unwrap_or("file").to_owned();
+        let taken = f["sha256"]
+            .as_str()
+            .ok_or_else(|| "it has no digest".to_owned())
+            .and_then(|sha| {
+                let body =
+                    daimon_engine_flag::read_gateway_file(&config.flag_store, sha, MAX_WEB_FILE)
+                        .map_err(|e| e.to_string())?;
+                media::write(&config.attachments().join(sha), &body)
+                    .map_err(|e| format!("it could not be kept ({e})"))?;
+                Ok(daimon_core::model::Attachment {
+                    name: name.clone(),
+                    media_type: f["media_type"]
+                        .as_str()
+                        .unwrap_or("application/octet-stream")
+                        .to_owned(),
+                    bytes: body.len() as u64,
+                    digest: daimon_core::files::digest(&body),
+                })
+            });
+        match taken {
+            Ok(file) => kept.push(file),
+            Err(why) => lost.push(format!(
+                "[A file came with this message and was not read: {name}: {why}.]"
+            )),
+        }
+    }
+    (kept, lost)
+}
+
+/// A DaimonApp submission, text or voice transcript, with its files,
+/// answered in the app.
 fn web(config: &Config, p: &Value) -> Item {
     let text = p["text"].as_str().unwrap_or_default();
-    if text.trim().is_empty() {
+    let no_files = p["files"].as_array().is_none_or(Vec::is_empty);
+    // A typed control journaled as a message by an older Gateway is still
+    // the conversation's control (SabioAstra r4 #1797-1).
+    if no_files && p["voice"] != true {
+        match text.trim() {
+            "/stop" | "/interrupt" => return Item::Control("stop".into()),
+            "/resume" => return Item::Control("resume".into()),
+            _ => {}
+        }
+    }
+    let (files, lost) = web_files(config, p);
+    let text = if lost.is_empty() {
+        text.to_owned()
+    } else {
+        format!("{}\n{text}", lost.join("\n"))
+    };
+    let text = text.trim_end().to_owned();
+    if text.trim().is_empty() && files.is_empty() {
         return Item::Refused("a web submission with no text".into());
     }
     let Some(id) = p["client_id"].as_str().filter(|id| !id.is_empty()) else {
@@ -388,13 +447,16 @@ fn web(config: &Config, p: &Value) -> Item {
         config,
         app_author(config, p),
         Surface::Web,
-        text,
+        &text,
         address,
         format!("web:{id}"),
     );
     if p["voice"] == true {
         incoming.kind = InputKind::VoiceTranscript;
+    } else if !files.is_empty() {
+        incoming.kind = InputKind::File;
     }
+    incoming.attachments = files;
     Item::Original(Box::new(incoming))
 }
 
@@ -938,6 +1000,87 @@ mod tests {
             item(&config(), &entry(EntryPoint::Web, IngressKind::Human, p)),
             Item::Refused(_)
         ));
+    }
+
+    /// SabioAstra r4 #1797-3: an app original's files reach the core as
+    /// attachments, with or without text; one that cannot be read is said.
+    #[test]
+    fn a_web_submission_brings_its_files() {
+        let dir = std::env::temp_dir().join(format!("entry-web-files-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut config = config();
+        config.dir = dir.join("entry");
+        config.flag_store = dir.join("flag.sqlite");
+        let sha =
+            daimon_engine_flag::stage_gateway_file(&config.flag_store, b"%PDF report").unwrap();
+        let file =
+            json!({"name": "r.pdf", "media_type": "application/pdf", "sha256": sha, "bytes": 11});
+        let ask = |p: Value| item(&config, &entry(EntryPoint::Web, IngressKind::Human, p));
+        // Text and a file.
+        let Item::Original(o) =
+            ask(json!({"text": "mirá esto", "client_id": "in-5", "files": [file]}))
+        else {
+            panic!("not an original")
+        };
+        assert_eq!(o.attachments.len(), 1);
+        assert_eq!(o.attachments[0].name, "r.pdf");
+        assert_eq!(o.attachments[0].digest, format!("sha256:{sha}"));
+        assert_eq!(
+            std::fs::read(config.attachments().join(&sha)).unwrap(),
+            b"%PDF report"
+        );
+        assert_eq!(o.text, "mirá esto");
+        // A file alone.
+        let Item::Original(o) = ask(json!({"text": "", "client_id": "in-6", "files": [file]}))
+        else {
+            panic!("a file alone was refused")
+        };
+        assert_eq!((o.kind, o.attachments.len()), (InputKind::File, 1));
+        // A file that cannot be read is said in the text.
+        let gone = json!({"name": "x.txt", "media_type": "text/plain", "sha256": "0".repeat(64), "bytes": 1});
+        let Item::Original(o) =
+            ask(json!({"text": "y esto", "client_id": "in-7", "files": [gone]}))
+        else {
+            panic!("not an original")
+        };
+        assert!(o.attachments.is_empty());
+        assert!(
+            o.text.contains("x.txt") && o.text.contains("not read") && o.text.ends_with("y esto"),
+            "{}",
+            o.text
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// SabioAstra r4 #1797-1: a typed `/resume` or `/stop` from the app is the
+    /// conversation's control, never a message held behind the pause.
+    #[test]
+    fn a_typed_app_control_is_a_control() {
+        let ask = |text: &str| {
+            item(
+                &config(),
+                &entry(
+                    EntryPoint::Web,
+                    IngressKind::Human,
+                    json!({"text": text, "client_id": "c"}),
+                ),
+            )
+        };
+        assert_eq!(ask("/resume"), Item::Control("resume".into()));
+        assert_eq!(ask(" /stop "), Item::Control("stop".into()));
+        assert_eq!(ask("/interrupt"), Item::Control("stop".into()));
+        assert!(matches!(ask("siguiente"), Item::Original(_)));
+        assert_eq!(
+            item(
+                &config(),
+                &entry(
+                    EntryPoint::Web,
+                    IngressKind::Control,
+                    json!({"op": "resume"})
+                )
+            ),
+            Item::Control("resume".into())
+        );
     }
 
     #[test]

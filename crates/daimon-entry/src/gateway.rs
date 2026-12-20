@@ -21,7 +21,9 @@ use std::collections::HashSet;
 
 use daimon_core::host::HostHandle;
 use daimon_core::model::{Delivery, DeliveryState, Phase, Surface};
-use daimon_engine_flag::{ConversationKey, FlagError, GatewayDelivery, GatewayFile, JournalOutcome};
+use daimon_engine_flag::{
+    ConversationKey, FlagError, GatewayDelivery, GatewayFile, JournalOutcome,
+};
 
 use crate::{Config, Flag, call, now};
 
@@ -69,14 +71,20 @@ fn hand(handle: &HostHandle, config: &Config, flag: &Flag, d: &Delivery) -> Hand
         let bytes = match call(handle, move |core, _| core.file(&digest)) {
             Some(Ok(Some(bytes))) => bytes,
             other => {
-                eprintln!("daimon-entry: the bytes of delivery {} are not here: {other:?}", d.id.0);
+                eprintln!(
+                    "daimon-entry: the bytes of delivery {} are not here: {other:?}",
+                    d.id.0
+                );
                 return Handed::Transient;
             }
         };
         match daimon_engine_flag::stage_gateway_file(&config.flag_store, &bytes) {
             Ok(sha) if given.file.as_ref().is_some_and(|f| f.sha256 == sha) => {}
             other => {
-                eprintln!("daimon-entry: the file of delivery {} not staged: {other:?}", d.id.0);
+                eprintln!(
+                    "daimon-entry: the file of delivery {} not staged: {other:?}",
+                    d.id.0
+                );
                 return Handed::Transient;
             }
         }
@@ -99,7 +107,9 @@ fn hand(handle: &HostHandle, config: &Config, flag: &Flag, d: &Delivery) -> Hand
         }
     };
     let id = d.id.clone();
-    match call(handle, move |core, now| core.delivery_published(now, &id, Some(receipt))) {
+    match call(handle, move |core, now| {
+        core.delivery_published(now, &id, Some(receipt))
+    }) {
         Some(Ok(())) => Handed::Published,
         _ => Handed::Transient,
     }
@@ -111,12 +121,15 @@ fn hand(handle: &HostHandle, config: &Config, flag: &Flag, d: &Delivery) -> Hand
 const WAITED: &str = "heartbeat:";
 
 /// What the Gateway is told of an original that no automatic step changes
-/// any more. An interrupted turn (a Stop, a hold) dropped the work: it is
-/// offered again. Anything else was covered, or may have had effects.
+/// any more. Only an answer is a review. An interrupted turn (a Stop, a
+/// hold) dropped the work: it is offered again. Anything else may have had
+/// effects and proves no review: kept unreviewed, never repeated
+/// (SabioAstra r4 #1797-5).
 pub(crate) fn outcome(phase: &Phase) -> JournalOutcome {
     match phase {
+        Phase::Answered => JournalOutcome::Reviewed,
         Phase::Interrupted => JournalOutcome::Dropped,
-        _ => JournalOutcome::Reviewed,
+        _ => JournalOutcome::Unreviewed,
     }
 }
 
@@ -129,7 +142,8 @@ fn report_outcomes(handle: &HostHandle, flag: &Flag, told: &mut HashSet<String>)
             continue;
         }
         let key = ConversationKey::new(conversation.as_str());
-        if let Some(Ok(())) = flag.with(|s| s.record_outcome(&key, &dedup, outcome(&phase), now())) {
+        if let Some(Ok(())) = flag.with(|s| s.record_outcome(&key, &dedup, outcome(&phase), now()))
+        {
             told.insert(dedup);
         }
     }
@@ -190,7 +204,9 @@ fn pass(
             Handed::Published => {}
             Handed::Conflict => {
                 // Never handed again: uncertain, for the human to settle.
-                let _ = call(handle, move |core, now| core.delivery_unacknowledged(now, &id));
+                let _ = call(handle, move |core, now| {
+                    core.delivery_unacknowledged(now, &id)
+                });
             }
             Handed::Transient => {
                 // Known not handed: owed again, first.
@@ -299,23 +315,44 @@ mod tests {
         }))
         .unwrap();
         let mut store = FlagStore::open(&config.flag_store).unwrap();
-        store.assign(&ConversationKey::new("100:8"), Engine::New, 1).unwrap();
+        store
+            .assign(&ConversationKey::new("100:8"), Engine::New, 1)
+            .unwrap();
         let flag = Arc::new(crate::Flag(Mutex::new(store)));
         let (tx, rx) = std::sync::mpsc::channel();
         let host_config = config.clone();
         std::thread::spawn(move || {
-            let mut core = Core::open(Store::memory().unwrap(), crate::core_config(&host_config), Timestamp::now()).unwrap();
+            let mut core = Core::open(
+                Store::memory().unwrap(),
+                crate::core_config(&host_config),
+                Timestamp::now(),
+            )
+            .unwrap();
             crate::prepare(&mut core, &host_config, None).unwrap();
             let mut host = Host::new(core, Box::new(NoHarness), Box::new(SystemClock));
             let _ = tx.send(host.handle());
             let _ = host.run(|| false);
         });
         let handle = rx.recv().unwrap();
-        let web = ReturnAddress { surface: Surface::Web, conversation: "100:1".into(), message: Some("in-1".into()) };
-        call(&handle, move |core, now| core.notify(now, web, "hola".into())).unwrap().unwrap();
-        let id = call(&handle, |core, _| core.pending_deliveries(Surface::Web)).unwrap()[0].id.clone();
+        let web = ReturnAddress {
+            surface: Surface::Web,
+            conversation: "100:1".into(),
+            message: Some("in-1".into()),
+        };
+        call(&handle, move |core, now| {
+            core.notify(now, web, "hola".into())
+        })
+        .unwrap()
+        .unwrap();
+        let id = call(&handle, |core, _| core.pending_deliveries(Surface::Web)).unwrap()[0]
+            .id
+            .clone();
         let sending = id.clone();
-        call(&handle, move |core, now| core.delivery_sending(now, &sending)).unwrap().unwrap();
+        call(&handle, move |core, now| {
+            core.delivery_sending(now, &sending)
+        })
+        .unwrap()
+        .unwrap();
         // The restart finds it sending; the flag store is unavailable.
         let mut left = left_over(&handle);
         assert_eq!(left.len(), 1);
@@ -326,18 +363,34 @@ mod tests {
         })
         .join();
         let mut told = HashSet::new();
-        assert_eq!(pass(&handle, &config, &flag, &mut left, &mut told), Some(true));
+        assert_eq!(
+            pass(&handle, &config, &flag, &mut left, &mut told),
+            Some(true)
+        );
         assert_eq!(left.len(), 1, "kept for the next pass");
         // Available again: handed at the next pass and published.
         flag.0.clear_poison();
-        assert_eq!(pass(&handle, &config, &flag, &mut left, &mut told), Some(false));
+        assert_eq!(
+            pass(&handle, &config, &flag, &mut left, &mut told),
+            Some(false)
+        );
         assert!(left.is_empty());
         let state = call(&handle, move |core, _| {
-            core.observe().deliveries.into_iter().find(|d| d.id == id).map(|d| d.state)
+            core.observe()
+                .deliveries
+                .into_iter()
+                .find(|d| d.id == id)
+                .map(|d| d.state)
         })
         .unwrap();
-        assert!(matches!(state, Some(DeliveryState::Published { .. })), "{state:?}");
-        let rows = flag.with(|s| s.gateway_pending(10)).unwrap().unwrap_or_else(|e| panic!("{e}"));
+        assert!(
+            matches!(state, Some(DeliveryState::Published { .. })),
+            "{state:?}"
+        );
+        let rows = flag
+            .with(|s| s.gateway_pending(10))
+            .unwrap()
+            .unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].text, "hola");
         let _ = std::fs::remove_dir_all(&dir);
@@ -387,19 +440,32 @@ mod tests {
     }
 
     /// #1785: a batch whose turn was interrupted (a Stop) is offered again;
-    /// one answered, or exposed with no outcome, is reviewed.
+    /// only an answered one is reviewed. Unanswered, uncertain and
+    /// reconciliation keep their uncertainty (SabioAstra r4 #1797-5).
     #[test]
-    fn only_an_interrupted_original_is_dropped() {
+    fn only_an_answer_is_a_review() {
         use daimon_core::ids::TurnId;
+        use daimon_core::model::InterruptCause;
         assert_eq!(outcome(&Phase::Interrupted), JournalOutcome::Dropped);
         assert_eq!(outcome(&Phase::Answered), JournalOutcome::Reviewed);
         assert_eq!(
-            outcome(&Phase::Unanswered { turn: TurnId::new("t") }),
-            JournalOutcome::Reviewed
+            outcome(&Phase::Unanswered {
+                turn: TurnId::new("t")
+            }),
+            JournalOutcome::Unreviewed
         );
         assert_eq!(
-            outcome(&Phase::Uncertain { since: Timestamp(1), told: true }),
-            JournalOutcome::Reviewed
+            outcome(&Phase::Uncertain {
+                since: Timestamp(1),
+                told: true
+            }),
+            JournalOutcome::Unreviewed
+        );
+        assert_eq!(
+            outcome(&Phase::Reconciliation {
+                cause: InterruptCause::QuotaAfterWork { observed_spend: 1 }
+            }),
+            JournalOutcome::Unreviewed
         );
     }
 }

@@ -31,7 +31,23 @@ pub(crate) const GATEWAY_DELIVERIES: &str =
     surface TEXT NOT NULL, destination TEXT NOT NULL, message TEXT, text TEXT NOT NULL,
     part INTEGER NOT NULL, parts INTEGER NOT NULL, at INTEGER NOT NULL,
     receipt TEXT, delivered_at INTEGER, file_name TEXT, file_type TEXT, file_sha256 TEXT,
-    file_bytes INTEGER, PRIMARY KEY(conversation, id))";
+    file_bytes INTEGER, tries INTEGER NOT NULL DEFAULT 0, retry_at INTEGER NOT NULL DEFAULT 0,
+    failure TEXT, PRIMARY KEY(conversation, id))";
+
+/// Columns added to `gateway_answers` after it was first created.
+pub(crate) const GATEWAY_COLUMNS: [(&str, &str); 3] = [
+    ("tries", "INTEGER NOT NULL DEFAULT 0"),
+    ("retry_at", "INTEGER NOT NULL DEFAULT 0"),
+    ("failure", "TEXT"),
+];
+
+/// How long a delivery the Gateway failed to show waits before it is tried
+/// again: doubling from one second, at most five minutes.
+fn backoff(tries: u32) -> u64 {
+    1000u64
+        .saturating_mul(1 << tries.saturating_sub(1).min(9))
+        .min(300_000)
+}
 
 /// The file a delivery sends (#1785, SabioAstra r3 #1797-4): its bytes are
 /// staged beside the flag store ([`stage_gateway_file`]) before the delivery
@@ -66,9 +82,12 @@ fn private_dir(dir: &Path) -> Result<(), FlagError> {
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
         Err(e) => return Err(file_error("the staging directory cannot be made", e)),
     }
-    let meta = std::fs::symlink_metadata(dir).map_err(|e| file_error("the staging directory", e))?;
+    let meta =
+        std::fs::symlink_metadata(dir).map_err(|e| file_error("the staging directory", e))?;
     if !meta.is_dir() || meta.mode() & 0o077 != 0 {
-        return Err(FlagError::File("the staging directory is not private to its user".into()));
+        return Err(FlagError::File(
+            "the staging directory is not private to its user".into(),
+        ));
     }
     Ok(())
 }
@@ -110,20 +129,28 @@ pub fn stage_gateway_file(store: &Path, bytes: &[u8]) -> Result<String, FlagErro
 /// Reads a staged file whole and checks its digest: a regular private file
 /// of at most `limit` bytes, reached by no link.
 pub fn read_gateway_file(store: &Path, sha256: &str, limit: u64) -> Result<Vec<u8>, FlagError> {
-    if sha256.len() != 64 || !sha256.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
+    if sha256.len() != 64
+        || !sha256
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
         return Err(FlagError::File("not a digest".into()));
     }
     let path = gateway_files(store).join(sha256);
     let meta = std::fs::symlink_metadata(&path).map_err(|e| file_error("the staged file", e))?;
     if !meta.is_file() || meta.mode() & 0o077 != 0 || meta.len() > limit {
-        return Err(FlagError::File("the staged file is not a private bounded file".into()));
+        return Err(FlagError::File(
+            "the staged file is not a private bounded file".into(),
+        ));
     }
     let mut bytes = Vec::new();
     std::fs::File::open(&path)
         .and_then(|f| f.take(limit + 1).read_to_end(&mut bytes))
         .map_err(|e| file_error("the staged file cannot be read", e))?;
     if bytes.len() as u64 > limit || hex(&bytes) != sha256 {
-        return Err(FlagError::File("the staged file does not match its digest".into()));
+        return Err(FlagError::File(
+            "the staged file does not match its digest".into(),
+        ));
     }
     Ok(bytes)
 }
@@ -138,10 +165,15 @@ pub(crate) const JOURNAL_OUTCOMES: &str =
 /// The terminal fate of an original the new core took from the journal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum JournalOutcome {
-    /// A turn covered it (answered, or its result had nothing to say for it),
-    /// or it was exposed with no outcome: the work is done or may have had
-    /// effects, so it is never offered again.
+    /// A turn's result covered it with an answer: reviewed.
     Reviewed,
+    /// It may have been worked on, but nothing proves a review: exposed with
+    /// no outcome (uncertain), stopped by quota after acceptance
+    /// (reconciliation), covered by a result with nothing for it
+    /// (unanswered), or settled by a human resolve action. Possible effects
+    /// are never repeated automatically, and no review is certified
+    /// (SabioAstra r4 #1797-5).
+    Unreviewed,
     /// Its turn was interrupted (a human Stop or a hold) before any result
     /// covered it: the work was dropped, and its producer offers it again.
     Dropped,
@@ -153,6 +185,7 @@ impl JournalOutcome {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Reviewed => "reviewed",
+            Self::Unreviewed => "unreviewed",
             Self::Dropped => "dropped",
         }
     }
@@ -160,6 +193,7 @@ impl JournalOutcome {
     fn parse(s: &str) -> Option<Self> {
         match s {
             "reviewed" => Some(Self::Reviewed),
+            "unreviewed" => Some(Self::Unreviewed),
             "dropped" => Some(Self::Dropped),
             _ => None,
         }
@@ -207,7 +241,11 @@ fn row(r: &rusqlite::Row<'_>) -> rusqlite::Result<GatewayDelivery> {
         part: u32::try_from(u(r.get(6)?)).unwrap_or(0),
         parts: u32::try_from(u(r.get(7)?)).unwrap_or(1),
         receipt: r.get(8)?,
-        file: match (r.get::<_, Option<String>>(9)?, r.get::<_, Option<String>>(10)?, r.get::<_, Option<String>>(11)?) {
+        file: match (
+            r.get::<_, Option<String>>(9)?,
+            r.get::<_, Option<String>>(10)?,
+            r.get::<_, Option<String>>(11)?,
+        ) {
             (Some(name), Some(media_type), Some(sha256)) => Some(GatewayFile {
                 name,
                 media_type,
@@ -228,12 +266,30 @@ impl FlagStore {
     pub fn hand_to_gateway(&mut self, d: &GatewayDelivery, now: u64) -> Result<String, FlagError> {
         let receipt = format!("gateway:{}:{}", d.conversation.as_str(), d.id);
         if let Some(known) = self.gateway_delivery(&d.conversation, &d.id)? {
-            let same = (&known.surface, &known.destination, &known.message, &known.text, known.part, known.parts, &known.file)
-                == (&d.surface, &d.destination, &d.message, &d.text, d.part, d.parts, &d.file);
+            let same = (
+                &known.surface,
+                &known.destination,
+                &known.message,
+                &known.text,
+                known.part,
+                known.parts,
+                &known.file,
+            ) == (
+                &d.surface,
+                &d.destination,
+                &d.message,
+                &d.text,
+                d.part,
+                d.parts,
+                &d.file,
+            );
             return if same {
                 Ok(receipt)
             } else {
-                Err(FlagError::DeliveryConflict(d.conversation.clone(), d.id.clone()))
+                Err(FlagError::DeliveryConflict(
+                    d.conversation.clone(),
+                    d.id.clone(),
+                ))
             };
         }
         self.conn.execute(
@@ -268,6 +324,55 @@ impl FlagStore {
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
+    /// Deliveries due to be shown at `now`: pending, and not waiting after a
+    /// failed attempt. One that keeps failing goes behind the others, so it
+    /// never holds back answers of this or any other conversation
+    /// (SabioAstra r4 #1797-4).
+    pub fn gateway_due(&self, limit: usize, now: u64) -> Result<Vec<GatewayDelivery>, FlagError> {
+        let mut q = self.conn.prepare(&format!(
+            "SELECT {COLUMNS} FROM gateway_answers WHERE receipt IS NULL AND retry_at <= ?2
+             ORDER BY retry_at, at, rowid LIMIT ?1"
+        ))?;
+        let rows = q.query_map(
+            params![i64::try_from(limit).unwrap_or(i64::MAX), i(now)],
+            row,
+        )?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// The Gateway could not show the delivery: it is tried again after a
+    /// growing wait. Returns how many attempts failed so far.
+    pub fn gateway_failed(
+        &mut self,
+        conversation: &ConversationKey,
+        id: &str,
+        failure: &str,
+        now: u64,
+    ) -> Result<u32, FlagError> {
+        let tries: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT tries FROM gateway_answers WHERE conversation = ?1 AND id = ?2 AND receipt IS NULL",
+                params![conversation.as_str(), id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(tries) = tries else { return Ok(0) };
+        let tries = u32::try_from(tries).unwrap_or(u32::MAX).saturating_add(1);
+        self.conn.execute(
+            "UPDATE gateway_answers SET tries = ?3, retry_at = ?4, failure = ?5
+             WHERE conversation = ?1 AND id = ?2 AND receipt IS NULL",
+            params![
+                conversation.as_str(),
+                id,
+                i64::from(tries),
+                i(now.saturating_add(backoff(tries))),
+                failure
+            ],
+        )?;
+        Ok(tries)
+    }
+
     /// One delivery, by its conversation and id.
     pub fn gateway_delivery(
         &self,
@@ -277,7 +382,9 @@ impl FlagStore {
         Ok(self
             .conn
             .query_row(
-                &format!("SELECT {COLUMNS} FROM gateway_answers WHERE conversation = ?1 AND id = ?2"),
+                &format!(
+                    "SELECT {COLUMNS} FROM gateway_answers WHERE conversation = ?1 AND id = ?2"
+                ),
                 params![conversation.as_str(), id],
                 row,
             )
@@ -385,18 +492,64 @@ mod tests {
         std::fs::create_dir_all(&dir).map_err(|e| file_error("test", e))?;
         let store = dir.join("flag.sqlite");
         let sha = stage_gateway_file(&store, b"%PDF bytes")?;
-        assert_eq!(stage_gateway_file(&store, b"%PDF bytes")?, sha, "idempotent");
+        assert_eq!(
+            stage_gateway_file(&store, b"%PDF bytes")?,
+            sha,
+            "idempotent"
+        );
         assert_eq!(read_gateway_file(&store, &sha, 1024)?, b"%PDF bytes");
         assert!(read_gateway_file(&store, &sha, 3).is_err(), "bounded");
-        std::fs::write(gateway_files(&store).join(&sha), b"other").map_err(|e| file_error("test", e))?;
-        assert!(read_gateway_file(&store, &sha, 1024).is_err(), "checked by digest");
+        std::fs::write(gateway_files(&store).join(&sha), b"other")
+            .map_err(|e| file_error("test", e))?;
+        assert!(
+            read_gateway_file(&store, &sha, 1024).is_err(),
+            "checked by digest"
+        );
         let mut s = FlagStore::memory()?;
         let mut d = answer("d-f", "here");
-        d.file = Some(GatewayFile { name: "r.pdf".into(), media_type: "application/pdf".into(), sha256: sha.clone(), bytes: 10 });
+        d.file = Some(GatewayFile {
+            name: "r.pdf".into(),
+            media_type: "application/pdf".into(),
+            sha256: sha.clone(),
+            bytes: 10,
+        });
         s.hand_to_gateway(&d, 1)?;
         let kept = s.gateway_delivery(&ConversationKey::topic(100, 8), "d-f")?;
         assert_eq!(kept.and_then(|d| d.file).map(|f| f.sha256), Some(sha));
         std::fs::remove_dir_all(&dir).map_err(|e| file_error("test", e))?;
+        Ok(())
+    }
+
+    /// SabioAstra r4 #1797-4: deliveries that keep failing never hold back
+    /// the others, of this or another conversation: each failure sends one
+    /// behind the due ones until its wait is over.
+    #[test]
+    fn failing_deliveries_never_block_the_rest() -> Result<(), FlagError> {
+        let mut s = FlagStore::memory()?;
+        let k = ConversationKey::topic(100, 8);
+        for n in 0..20 {
+            s.hand_to_gateway(&answer(&format!("bad-{n:02}"), "x"), 1)?;
+        }
+        let mut good = answer("good", "y");
+        good.conversation = ConversationKey::topic(100, 9);
+        s.hand_to_gateway(&good, 2)?;
+        let due = s.gateway_due(16, 10)?;
+        assert_eq!(due.len(), 16);
+        for d in &due {
+            assert_eq!(s.gateway_failed(&d.conversation, &d.id, "no", 10)?, 1);
+        }
+        let due = s.gateway_due(16, 11)?;
+        assert!(due.iter().any(|d| d.id == "good"), "{due:?}");
+        assert_eq!(due.len(), 5);
+        // After the wait the failed ones are due again; a second failure
+        // waits longer.
+        assert_eq!(s.gateway_due(16, 1010)?.len(), 16);
+        assert_eq!(s.gateway_failed(&k, "bad-00", "no", 1010)?, 2);
+        assert!(!s.gateway_due(100, 2000)?.iter().any(|d| d.id == "bad-00"));
+        assert!(s.gateway_due(100, 3010)?.iter().any(|d| d.id == "bad-00"));
+        // A receipt ends it.
+        s.gateway_delivered(&k, "bad-00", "unshown:x", 3011)?;
+        assert_eq!(s.gateway_failed(&k, "bad-00", "no", 3012)?, 0);
         Ok(())
     }
 
@@ -428,7 +581,8 @@ mod tests {
     /// acknowledged on its own. Other content under the same conversation
     /// and id is a conflict, not a silent acknowledgement.
     #[test]
-    fn a_delivery_is_named_by_its_conversation_and_a_mismatch_is_a_conflict() -> Result<(), FlagError> {
+    fn a_delivery_is_named_by_its_conversation_and_a_mismatch_is_a_conflict()
+    -> Result<(), FlagError> {
         let mut s = FlagStore::memory()?;
         let mut other = answer("d-e0000000007", "from nine");
         other.conversation = ConversationKey::topic(100, 9);
@@ -437,12 +591,20 @@ mod tests {
         assert_ne!(eight, nine);
         let pending = s.gateway_pending(10)?;
         assert_eq!(pending.len(), 2, "{pending:?}");
-        s.gateway_delivered(&ConversationKey::topic(100, 9), "d-e0000000007", "native:1", 2)?;
+        s.gateway_delivered(
+            &ConversationKey::topic(100, 9),
+            "d-e0000000007",
+            "native:1",
+            2,
+        )?;
         let left = s.gateway_pending(10)?;
         assert_eq!(left.len(), 1);
         assert_eq!(left[0].text, "from eight");
         let clash = s.hand_to_gateway(&answer("d-e0000000007", "changed"), 3);
-        assert!(matches!(clash, Err(FlagError::DeliveryConflict(..))), "{clash:?}");
+        assert!(
+            matches!(clash, Err(FlagError::DeliveryConflict(..))),
+            "{clash:?}"
+        );
         let kept = s.gateway_delivery(&ConversationKey::topic(100, 8), "d-e0000000007")?;
         assert_eq!(kept.map(|d| d.text).as_deref(), Some("from eight"));
         Ok(())
@@ -496,12 +658,44 @@ mod tests {
         let mut s = FlagStore::memory()?;
         let k = ConversationKey::topic(100, 1);
         s.assign(&k, Engine::New, 1)?;
-        let first = s.admit(&k, Engine::Old, EntryPoint::Heartbeat, IngressKind::Return,
-            "heartbeat:b-1:r", &json!({"text": "batch"}), 2)?;
-        let again = s.admit(&k, Engine::Old, EntryPoint::Heartbeat, IngressKind::Return,
-            "heartbeat:b-1:r", &json!({"text": "batch"}), 3)?;
-        assert!(matches!(first, crate::Admission::Journaled { duplicate: false, .. }), "{first:?}");
-        assert!(matches!(again, crate::Admission::Journaled { duplicate: true, .. }), "{again:?}");
+        let first = s.admit(
+            &k,
+            Engine::Old,
+            EntryPoint::Heartbeat,
+            IngressKind::Return,
+            "heartbeat:b-1:r",
+            &json!({"text": "batch"}),
+            2,
+        )?;
+        let again = s.admit(
+            &k,
+            Engine::Old,
+            EntryPoint::Heartbeat,
+            IngressKind::Return,
+            "heartbeat:b-1:r",
+            &json!({"text": "batch"}),
+            3,
+        )?;
+        assert!(
+            matches!(
+                first,
+                crate::Admission::Journaled {
+                    duplicate: false,
+                    ..
+                }
+            ),
+            "{first:?}"
+        );
+        assert!(
+            matches!(
+                again,
+                crate::Admission::Journaled {
+                    duplicate: true,
+                    ..
+                }
+            ),
+            "{again:?}"
+        );
         assert_eq!(s.journal(&k)?.len(), 1);
         Ok(())
     }

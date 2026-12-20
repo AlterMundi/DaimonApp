@@ -290,7 +290,14 @@ fn originals_for_two_destinations_never_share_a_turn() {
     let mut s = Sim::new();
     let sid = s.conversation("c1", "alpha");
     let web = |s: &mut Sim, text: &str| {
-        s.say_as("c1", text, Surface::Web, InputKind::Text, common::human(), Audience::Everyone)
+        s.say_as(
+            "c1",
+            text,
+            Surface::Web,
+            InputKind::Text,
+            common::human(),
+            Audience::Everyone,
+        )
     };
     // Both queued before the turn starts: one turn each.
     let telegram = s.say("c1", "from Telegram");
@@ -327,5 +334,90 @@ fn originals_for_two_destinations_never_share_a_turn() {
             .map(|d| (d.destination.surface, d.text))
             .collect();
         assert_eq!(to, vec![(surface, text.to_string())], "{original:?}");
+    }
+}
+
+/// SabioAstra r4 #1797-2: a continuation starts with no originals. A web and
+/// a Telegram original arriving before the first acknowledgement are never
+/// both steered into it: the first offer fixes its destination, and the
+/// answer is published in one place only.
+#[test]
+fn continuation_destination_fixed_by_the_first_offer() {
+    use daimon_core::contract::ContinuationDecision;
+    use daimon_core::model::{Audience, InputKind, Surface};
+    let mut s = Sim::new();
+    let sid = s.conversation("c1", "alpha");
+    let t = s.t();
+    let goal = s
+        .core
+        .set_goal(t, &c("c1"), "write".into(), common::human())
+        .unwrap();
+    s.drain();
+    s.event(
+        &sid,
+        AdapterEvent::ContinuationRequest {
+            request: RequestId::new("r"),
+            goal_revision: goal.revision,
+        },
+    );
+    let Some(Request::Continuation {
+        decision: ContinuationDecision::Continue { turn },
+        ..
+    }) = s.take_request(&sid, |r| matches!(r, Request::Continuation { .. }))
+    else {
+        panic!("continuation not granted");
+    };
+    let app = s.say_as(
+        "c1",
+        "from the app",
+        Surface::Web,
+        InputKind::Text,
+        common::human(),
+        Audience::Everyone,
+    );
+    let telegram = s.say("c1", "from Telegram");
+    let mut steered = Vec::new();
+    while let Some(Request::Steer { input, .. }) =
+        s.take_request(&sid, |r| matches!(r, Request::Steer { .. }))
+    {
+        steered.push(input);
+    }
+    assert_eq!(
+        steered.len(),
+        1,
+        "two destinations offered to one continuation"
+    );
+    assert_eq!(steered[0].original, app);
+    s.event(
+        &sid,
+        AdapterEvent::Steered {
+            attempt: steered[0].attempt.clone(),
+            ack: SteerAck::Incorporated,
+        },
+    );
+    s.complete(&sid, &turn, "continued, for the app");
+    let (t1, inputs) = s.start(&sid);
+    assert_eq!(inputs.len(), 1);
+    assert_eq!(inputs[0].original, telegram);
+    s.complete(&sid, &t1, "telegram answer");
+    for (original, surface) in [(&app, Surface::Web), (&telegram, Surface::Telegram)] {
+        let to: Vec<_> = s
+            .obs()
+            .deliveries
+            .into_iter()
+            .filter(|d| d.covers.contains(original))
+            .map(|d| d.destination.surface)
+            .collect();
+        assert_eq!(to, vec![surface], "{original:?}");
+        assert_eq!(s.original(original).answers, 1);
+    }
+    for d in s.obs().deliveries {
+        if d.turn.as_ref() == Some(&turn) {
+            assert_eq!(
+                d.destination.surface,
+                Surface::Web,
+                "the continuation answered elsewhere"
+            );
+        }
     }
 }

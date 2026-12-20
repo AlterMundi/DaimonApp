@@ -395,7 +395,11 @@ pub(super) async fn tick(app: &App) -> Result<()> {
     let Some(session) = app.shared.store.get_session(cfg.entry())? else {
         return Ok(());
     };
-    if session.codex_thread_id.is_none() {
+    // #1785: a conversation the new core owns needs no native thread here
+    // (a fresh topic never had one, SabioAstra r4 #1797-6): its batches go to
+    // the flag journal.
+    let new_owned = super::new_core::owned_by_new(app, cfg.entry());
+    if session.codex_thread_id.is_none() && !new_owned {
         return Ok(());
     }
     // Self-healing before the check: renew an expiring observation contract
@@ -416,11 +420,14 @@ pub(super) async fn tick(app: &App) -> Result<()> {
     // #1785: the new core owns the heartbeat's conversation. Batches it
     // applied are recorded as reviewed; no native session of this engine is
     // asked whether it is idle (the new core queues the batch itself).
-    let new_owned = super::new_core::owned_by_new(app, cfg.entry());
     if new_owned
         && let Err(error) = super::new_core::settle_heartbeat(app, cfg.human_id, cfg.entry())
     {
-        tracing::warn!("Journaled heartbeat batches not settled yet: {error:#}");
+        // Nothing new is produced while what the flag holds is unknown: a
+        // batch journaled before a crash could be offered again under
+        // another id (SabioAstra r4 #1797-5).
+        tracing::warn!("Journaled heartbeat batches not settled yet; no new batch: {error:#}");
+        return Ok(());
     }
     let Some(check): Option<crate::store::HeartbeatCheck> = app
         .shared
@@ -672,12 +679,12 @@ pub(super) async fn recover_unsent(app: &App) -> Result<()> {
     let Some(session) = app.shared.store.get_session(cfg.entry())? else {
         return Ok(());
     };
-    if session.codex_thread_id.is_none() {
+    // #1785: a batch of a conversation the new core owns is journaled for it;
+    // no native session of this engine is involved, nor needed.
+    let new_owned = super::new_core::owned_by_new(app, cfg.entry());
+    if session.codex_thread_id.is_none() && !new_owned {
         return Ok(());
     }
-    // #1785: a batch of a conversation the new core owns is journaled for it;
-    // no native session of this engine is involved.
-    let new_owned = super::new_core::owned_by_new(app, cfg.entry());
     if !new_owned && session.busy {
         return Ok(());
     }

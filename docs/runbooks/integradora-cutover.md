@@ -72,10 +72,12 @@ Write `$ST/entry.json` as in its §4 with these differences:
 ## 2. Quiet the old engine
 
 ```sh
-$G heartbeat status                       # note the generation GEN
 $G heartbeat pause                        # no new batch while the owner changes
-$G heartbeat status                       # pending false; if true, wait until the reserved batch ends
+$G heartbeat status                       # note the generation GEN *now*; pending false, else wait
 ```
+
+Take `GEN` only after the pause: the pause itself advances the generation,
+and `resume` refuses the one read before it.
 
 - No native turn running and no active goal on the general
   (`topic_harness_migration.py entry-readiness` on the general's session).
@@ -109,6 +111,16 @@ Point `cfg.entry()` at the new topic in the Gateway config (one restart of
 the Gateway: the operator's step, not a deploy by this runbook), then start
 the entry with `seed_file` set.
 
+The fresh topic has no native thread on the old engine, and never gets one.
+The Gateway's heartbeat and its recovery run for it anyway while the flag
+names `new` (they skip the native-thread gate only then), so nothing else is
+needed for the heartbeat. Its pause and resume are of the new topic's
+generation: after the restart, `pause`, read `GEN` from `status`, configure
+the lanes (the same contracts the general had), and resume with that `GEN`.
+Answers for the app from that topic have no native thread to be shown on:
+each becomes a visible notice, and a file with it is said there to be not
+shown (its delivery ends; nothing waits for a thread).
+
 ## 4. Resume the heartbeat
 
 ```sh
@@ -119,10 +131,22 @@ From now on each non-empty batch is journaled. The lane stays `pending` from
 the journal item until the new core settled its original (backpressure: one
 batch at a time, also while the conversation is stopped with the batch
 queued). The entry records each heartbeat original's fate in the flag store
-(`journal_outcomes`): `reviewed` (answered, or exposed with no outcome) and the
-Gateway writes the review once, on the next maintenance tick; `dropped` (a
-Stop interrupted its turn) and the batch is settled `attention_interrupted`
-without fencing its sources, so the next check offers them again.
+(`journal_outcomes`):
+
+- `reviewed`: answered. The Gateway writes the review once, on the next
+  maintenance tick.
+- `unreviewed`: worked on or exposed, but without an answer (uncertain,
+  reconciliation after a quota stop, unanswered, resolved by a person). The
+  batch is settled `accepted_terminal_unreviewed` with no reviewed revision,
+  and its sources are fenced: nothing that may have had effects is offered
+  again.
+- `dropped`: a Stop interrupted its turn. The batch is settled
+  `attention_interrupted` without fencing its sources, so the next check
+  offers them again.
+
+While the flag cannot be read the Gateway produces no new batch: a batch
+journaled before a crash is found by its key first, never offered again
+under another id.
 
 ## 5. Verify
 
@@ -150,8 +174,17 @@ curl -s http://127.0.0.1:18798/v1/observe            # conversation, deliveries 
    `tribu:...`; the answer (with the replies the model sent through
    `matrix_chat`) is posted in the topic.
 
-A delivery whose receipt stays empty is retried by the Gateway every pass
-(250 ms); an entry restart hands again a Web delivery left `sending`.
+A delivery the Gateway could not show is tried again after a growing wait
+(from one second to five minutes; `gateway_answers.tries`, `failure`), behind
+the ones that are due, so it never holds back other answers. After 16
+failures it ends with an explicit `unshown:` receipt and an error in the
+Gateway's log. An entry restart hands again a Web delivery left `sending`.
+
+5. **App controls.** From the app, `/stop`, then `/resume`, then a message:
+   journal items Control `stop`, Control `resume`, then the message, which is
+   answered. With another new-core session selected, `/interrupt` journals
+   that session's Stop, not the general's. A message with a file reaches the
+   core with its file (`observe`: the original's attachments).
 
 ## 6. Rollback
 
@@ -182,8 +215,6 @@ keeps journaling, and items wait for the entry (no loss, no answer).
   its batch held: the lane waits. Inspect `journal_outcomes` and the entry's
   log.
 
-- A goal continuation (a turn with no original) may still take one steered
-  message from the app: its answer then goes to the app only.
 - A file of a new-core answer is retained for the app only where
   `interaction.artifact_store` is configured; without it the answer says the
   file is not shown here.
@@ -201,4 +232,14 @@ goes to that session; originals for different destinations (app, Telegram)
 never share a turn or a steer; a delivery left `sending` by a crash is handed
 again until it is, and a file travels as its bytes (staged beside the flag
 store, retained in the artifact store); a heartbeat batch is reviewed only
-once the core answered it.
+once the core answered it. SabioAstra round 4 (#1797): a
+typed Stop or Resume goes to the session it selects, resolved before its
+owner, and the app resumes on its own; a goal continuation takes its
+destination from its first steered original; an app original's files and
+selected picture reach the core as files, and a spoken interruption or
+selecting reply is resolved before the transcript is journaled; a file with
+no thread to carry it ends with a notice, and failing answers never block
+others; only an answer is a heartbeat review (uncertain, reconciliation and
+unanswered stay unreviewed, fenced, never repeated), and no batch is
+produced while the flag cannot be read; `GEN` is taken after the pause; a
+fresh topic needs no native thread for its heartbeat.

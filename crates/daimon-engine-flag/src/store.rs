@@ -319,6 +319,15 @@ impl FlagStore {
         tx.execute_batch(crate::intent::INTENTS)?;
         tx.execute_batch(crate::gateway::GATEWAY_DELIVERIES)?;
         tx.execute_batch(crate::gateway::JOURNAL_OUTCOMES)?;
+        for (column, definition) in crate::gateway::GATEWAY_COLUMNS {
+            let sql =
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('gateway_answers') WHERE name = ?1)";
+            if !tx.query_row(sql, [column], |r| r.get::<_, bool>(0))? {
+                tx.execute_batch(&format!(
+                    "ALTER TABLE gateway_answers ADD COLUMN {column} {definition}"
+                ))?;
+            }
+        }
         // Columns added after the table was first created: `CREATE TABLE IF
         // NOT EXISTS` leaves an existing table as it was (cross-check item
         // 9). Existing rows, their ids and receipts, stay as they are.

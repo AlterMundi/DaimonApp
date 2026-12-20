@@ -249,6 +249,45 @@ impl Store {
         Ok(())
     }
 
+    /// The new core may have worked on the batch but nothing proves a review
+    /// (uncertain, reconciliation, unanswered): its sources are fenced in the
+    /// cursor so nothing that may have had effects is offered again, the
+    /// batch is settled unreviewed, and no reviewed revision is invented, as
+    /// the old engine keeps an unreviewed terminal (SabioAstra r4 #1797-5).
+    /// Idempotent.
+    pub(crate) fn heartbeat_journal_unreviewed(&self, id: &str, revision: &str) -> Result<()> {
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction()?;
+        let (mut p, index) = load_return(&tx, id)?.context("Unknown heartbeat batch")?;
+        let r = &p.native_returns[index];
+        if r.phase != JOURNALED || r.reported_revision.is_some() {
+            return Ok(());
+        }
+        anyhow::ensure!(
+            r.envelope["revision"] == revision,
+            "Heartbeat batch was not journaled at this exact revision"
+        );
+        let offers: Vec<Offer> = serde_json::from_value(r.envelope["offers"].clone())?;
+        for offer in offers {
+            p.seen.insert(offer.key, offer.revision);
+        }
+        p.native_returns[index].phase = "accepted_terminal_unreviewed".into();
+        anyhow::ensure!(p.seen.len() <= 256, "Heartbeat attempted-source capacity");
+        save(&tx, &p)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// The revision a batch was reserved at, to name it in the flag.
+    pub(crate) fn heartbeat_return_revision(&self, id: &str) -> Result<Option<String>> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        Ok(load_return(&conn, id)?.and_then(|(p, index)| {
+            p.native_returns[index].envelope["revision"]
+                .as_str()
+                .map(str::to_owned)
+        }))
+    }
+
     /// The batches journaled for the new core and not yet reviewed: `(id,
     /// revision)`.
     pub(crate) fn heartbeat_journaled_returns(
@@ -473,10 +512,15 @@ mod tests {
         let revision = batch["revision"].as_str().unwrap().to_owned();
         s.heartbeat_journaled(&selected.id, selected.attempts)
             .unwrap();
-        s.heartbeat_journal_dropped(&selected.id, &revision).unwrap();
-        s.heartbeat_journal_dropped(&selected.id, &revision).unwrap();
+        s.heartbeat_journal_dropped(&selected.id, &revision)
+            .unwrap();
+        s.heartbeat_journal_dropped(&selected.id, &revision)
+            .unwrap();
         // Not reviewed: a later review of the same batch is refused.
-        assert!(s.heartbeat_journal_reported(&selected.id, &revision).is_err());
+        assert!(
+            s.heartbeat_journal_reported(&selected.id, &revision)
+                .is_err()
+        );
         let status = s
             .heartbeat_control(100, entry, crate::store::HeartbeatCommand::Status)
             .unwrap();
@@ -486,6 +530,59 @@ mod tests {
         assert_ne!(again.id, selected.id);
         let again = s.heartbeat_bridge_batch(&again.id).unwrap().unwrap();
         assert!(again.to_string().contains("Eko"), "the same source again");
+    }
+
+    /// SabioAstra r4 #1797-5: a batch the new core left without an answer
+    /// (uncertain, reconciliation, unanswered) is settled unreviewed: no
+    /// reviewed revision is invented, its sources are fenced so nothing that
+    /// may have had effects is offered again, and the lane moves on.
+    #[test]
+    fn an_unanswered_batch_stays_unreviewed_and_is_not_repeated() {
+        let (_file, s, entry, report) = setup();
+        let selected = s.heartbeat_produce(100, entry).unwrap().unwrap();
+        let batch = s.heartbeat_bridge_batch(&selected.id).unwrap().unwrap();
+        let revision = batch["revision"].as_str().unwrap().to_owned();
+        s.heartbeat_journaled(&selected.id, selected.attempts)
+            .unwrap();
+        s.heartbeat_journal_unreviewed(&selected.id, &revision)
+            .unwrap();
+        s.heartbeat_journal_unreviewed(&selected.id, &revision)
+            .unwrap();
+        {
+            let conn = s.conn.lock().unwrap();
+            let (p, index) = load_return(&conn, &selected.id).unwrap().unwrap();
+            let r = &p.native_returns[index];
+            assert_eq!(r.reported_revision, None, "a review was certified");
+            assert_eq!(r.phase, "accepted_terminal_unreviewed");
+        }
+        // Not reviewed: a later review of the same batch is refused.
+        assert!(
+            s.heartbeat_journal_reported(&selected.id, &revision)
+                .is_err()
+        );
+        assert!(
+            s.heartbeat_journaled_returns(100, entry)
+                .unwrap()
+                .is_empty()
+        );
+        let status = s
+            .heartbeat_control(100, entry, crate::store::HeartbeatCommand::Status)
+            .unwrap();
+        assert_eq!(status["producer"]["pending"], false, "{status}");
+        due(&s, entry);
+        assert!(
+            s.heartbeat_produce(100, entry).unwrap().is_none(),
+            "a source that may have had effects was offered again"
+        );
+        std::fs::write(
+            report.path(),
+            br#"{"offers":[{"publisher":"Eko","revision":"r2"}]}"#,
+        )
+        .unwrap();
+        due(&s, entry);
+        let next = s.heartbeat_produce(100, entry).unwrap().unwrap();
+        let next = s.heartbeat_bridge_batch(&next.id).unwrap().unwrap();
+        assert!(next.to_string().contains("r2"));
     }
 
     /// #1785: a batch journaled by a Gateway that crashed before marking it,
@@ -506,7 +603,10 @@ mod tests {
         .unwrap();
         assert!(s.heartbeat_bridge_batch(&selected.id).unwrap().is_none());
         let unmarked = s.heartbeat_unmarked_returns(100, entry).unwrap();
-        assert!(unmarked.contains(&(selected.id.clone(), revision.clone())), "{unmarked:?}");
+        assert!(
+            unmarked.contains(&(selected.id.clone(), revision.clone())),
+            "{unmarked:?}"
+        );
         s.heartbeat_journal_found(&selected.id, &revision).unwrap();
         s.heartbeat_journal_found(&selected.id, &revision).unwrap();
         assert_eq!(
@@ -517,7 +617,8 @@ mod tests {
         // Held: the lane waits for the core, as for any journaled batch.
         due(&s, entry);
         assert!(s.heartbeat_produce(100, entry).unwrap().is_none());
-        s.heartbeat_journal_reported(&selected.id, &revision).unwrap();
+        s.heartbeat_journal_reported(&selected.id, &revision)
+            .unwrap();
     }
 
     /// A late callback of another attempt changes nothing; a batch whose
