@@ -239,6 +239,41 @@ fn start_bridge(
 
 type Ws = tungstenite::WebSocket<TcpStream>;
 
+/// The largest frame or message taken from localharness (1 GiB). A resumed
+/// session's whole history comes in one frame (`initializeConversationResponse`):
+/// past tungstenite's 16 MiB default it was refused and the session never
+/// opened.
+const MAX_MESSAGE: usize = 1 << 30;
+
+/// The WebSocket client over a connected stream, with the relay's limits.
+fn connect(
+    request: tungstenite::handshake::client::Request,
+    stream: TcpStream,
+) -> Result<Ws, String> {
+    let config = tungstenite::protocol::WebSocketConfig::default()
+        .max_frame_size(Some(MAX_MESSAGE))
+        .max_message_size(Some(MAX_MESSAGE));
+    let (ws, _) = tungstenite::client::client_with_config(request, stream, Some(config))
+        .map_err(|e| format!("the WebSocket: {e}"))?;
+    Ok(ws)
+}
+
+/// What a read error means: `None` when nothing has come yet (the read
+/// timeout), or else why the relay ends, to be told on its standard error.
+fn read_ended(e: &tungstenite::Error) -> Option<String> {
+    match e {
+        tungstenite::Error::Io(io)
+            if matches!(
+                io.kind(),
+                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+            ) =>
+        {
+            None
+        }
+        e => Some(format!("relay: the WebSocket: {e}")),
+    }
+}
+
 /// `InputConfig` in, `OutputConfig` out, then the WebSocket with its key.
 fn handshake(child: &mut Child, storage: &str) -> Result<Ws, String> {
     let stdin = child.stdin.as_mut().ok_or("no stdin")?;
@@ -257,8 +292,7 @@ fn handshake(child: &mut Child, storage: &str) -> Result<Ws, String> {
     loop {
         match TcpStream::connect(("127.0.0.1", port)) {
             Ok(stream) => {
-                let (ws, _) = tungstenite::client::client(request, stream)
-                    .map_err(|e| format!("the WebSocket: {e}"))?;
+                let ws = connect(request, stream)?;
                 ws.get_ref()
                     .set_read_timeout(Some(Duration::from_millis(20)))
                     .map_err(|e| e.to_string())?;
@@ -310,12 +344,12 @@ fn pump(mut ws: Ws, child: &mut Child, out: &Out) -> i32 {
             }
             Ok(Message::Close(_)) => return 0,
             Ok(_) => {}
-            Err(tungstenite::Error::Io(e))
-                if matches!(
-                    e.kind(),
-                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                ) => {}
-            Err(_) => return 0,
+            Err(e) => {
+                if let Some(why) = read_ended(&e) {
+                    eprintln!("{why}");
+                    return 0;
+                }
+            }
         }
         if let Ok(Some(status)) = child.try_wait() {
             eprintln!("relay: localharness ended: {status}");
@@ -441,6 +475,54 @@ mod tests {
         assert_eq!(a.token_url, GOOGLE_TOKEN_URL);
         assert!(parse(&["/lh".into(), "--what".into()]).is_err());
         assert!(parse(&[]).is_err());
+    }
+
+    /// A loopback server that sends one text message of `size` bytes; the
+    /// client's request.
+    fn one_big_message(size: usize) -> (tungstenite::handshake::client::Request, TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let config = tungstenite::protocol::WebSocketConfig::default()
+                .max_frame_size(None)
+                .max_message_size(None);
+            let mut ws = tungstenite::accept_with_config(stream, Some(config)).unwrap();
+            let body = format!("{{\"pad\":\"{}\"}}", "x".repeat(size));
+            let _ = ws.send(Message::text(body));
+            // Until the client has read it and gone.
+            while ws.read().is_ok() {}
+        });
+        let request = format!("ws://127.0.0.1:{port}/")
+            .into_client_request()
+            .unwrap();
+        (request, TcpStream::connect(("127.0.0.1", port)).unwrap())
+    }
+
+    #[test]
+    fn a_message_past_16_mib_is_taken() {
+        // A resumed session's history, over tungstenite's default limit.
+        let size = 20 << 20;
+        let (request, stream) = one_big_message(size);
+        let mut ws = connect(request, stream).unwrap();
+        match ws.read().unwrap() {
+            Message::Text(t) => assert_eq!(t.len(), size + 10),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_refused_read_is_told_and_ends_the_relay() {
+        // The default limits refuse the same message; that end is told.
+        let (request, stream) = one_big_message(20 << 20);
+        let (mut ws, _) = tungstenite::client::client(request, stream).unwrap();
+        let e = ws.read().unwrap_err();
+        let why = read_ended(&e).expect("a refused message ends the relay");
+        assert!(why.starts_with("relay: the WebSocket: "), "{why}");
+        assert!(why.contains("Space limit exceeded"), "{why}");
+        // A read timeout is no end.
+        let timeout = tungstenite::Error::Io(std::io::ErrorKind::WouldBlock.into());
+        assert_eq!(read_ended(&timeout), None);
     }
 
     #[test]
