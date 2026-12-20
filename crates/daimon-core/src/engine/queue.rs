@@ -68,6 +68,14 @@ fn alone(o: &Original) -> bool {
     matches!(o.author, Author::Session { .. })
 }
 
+/// Where an original's answer is read: its surface and conversation there.
+fn place(o: &Original) -> (Surface, String) {
+    (
+        o.return_address.surface,
+        o.return_address.conversation.clone(),
+    )
+}
+
 /// The files one turn brings together, as the harnesses take them in one prompt
 /// (#1554): the first that has any, then in order while they fit.
 fn files_fit() -> impl FnMut(&Original) -> bool {
@@ -610,13 +618,13 @@ impl Core {
             .originals
             .first()
             .and_then(|o| self.state.originals.get(o));
-        // A person's original is never steered into a turn that serves an
-        // internal item (a session-request instruction, a return): each gets
-        // its own turn, as in the old engine, so an internal answer never
-        // becomes the reply to a person (M5 finding 2).
-        if lead.is_some_and(|o| !first_class(o)) {
-            return;
-        }
+        // A person's message reaches the running turn whatever leads it: a
+        // person can always write to a conversation at work. Where the turn
+        // owes an internal item its answer elsewhere (a module's or another
+        // conversation's instruction, a session request), the person is
+        // answered only by the words the turn says to them while it runs;
+        // its final answer stays the internal item's and never becomes the
+        // reply to a person (M5 finding 2, see `answered_apart`).
         let turn_audience = lead.map_or(Audience::Everyone, |o| o.audience.clone());
         let mut candidates: Vec<Original> = self
             .queued_of(conv)
@@ -657,6 +665,25 @@ impl Core {
                 },
             );
         }
+    }
+
+    /// Whether this first-class original, steered into a turn, is answered
+    /// apart from the turn's final answer: the turn also serves an internal
+    /// item whose answer goes elsewhere than this original's place (an
+    /// internal address, a request that never shares a turn, or another
+    /// place). Its final answer is then that item's alone (M5 finding 2).
+    pub(crate) fn answered_apart(&self, turn: &Turn, o: &Original) -> bool {
+        first_class(o)
+            && turn
+                .originals
+                .iter()
+                .filter_map(|id| self.state.originals.get(id))
+                .filter(|i| !first_class(i))
+                .any(|i| {
+                    alone(i)
+                        || i.return_address.surface == Surface::Internal
+                        || place(i) != place(o)
+                })
     }
 
     /// The emulated steer (contract 1.11): where the harness cannot take a

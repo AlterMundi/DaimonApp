@@ -999,6 +999,17 @@ impl Core {
                     continue;
                 }
             }
+            if self.answered_apart(turn, &o) {
+                // Steered into a turn whose answer is an internal item's: the
+                // words said to it while the turn ran answer it; without any,
+                // it waits for a turn of its own (it was read, not answered).
+                if self.told(&turn.id, oid, true) {
+                    self.answered(oid, &turn.id);
+                } else {
+                    self.force_phase(oid, Phase::Queued);
+                }
+                continue;
+            }
             if !self.answers_it(turn, parts, &o) {
                 self.not_read_in_time(&o, &turn.id);
                 continue;
