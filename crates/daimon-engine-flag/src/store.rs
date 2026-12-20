@@ -367,9 +367,10 @@ impl FlagStore {
 
     /// The conversation of the new engine a selector names: its key
     /// (`CHAT:THREAD`) or its name, case-insensitive, with or without a
-    /// leading `#`. Only one the new engine owns, with no handover in
-    /// progress, and only when exactly one matches; otherwise `None` (the
-    /// old engine resolves it).
+    /// leading `#`. A selector in the form of a key is only a key, never
+    /// a title that reads like one (#1783 review). Only one the new engine
+    /// owns, with no handover in progress, and only when exactly one
+    /// matches; otherwise `None` (the old engine resolves it).
     pub fn conversation_named(
         &self,
         selector: &str,
@@ -384,10 +385,15 @@ impl FlagStore {
         let rows = q
             .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
             .collect::<Result<Vec<_>, _>>()?;
+        let explicit = is_key(&wanted);
         let mut found = Vec::new();
         for (id, name) in rows {
-            if id.to_lowercase() != wanted && name.trim_start_matches('#').to_lowercase() != wanted
-            {
+            let named = if explicit {
+                id == wanted
+            } else {
+                name.trim_start_matches('#').to_lowercase() == wanted
+            };
+            if !named {
                 continue;
             }
             let key = ConversationKey::new(&id);
@@ -608,6 +614,13 @@ impl FlagStore {
         tx.commit()?;
         Ok((outcome, admission))
     }
+}
+
+/// Whether a selector is a conversation key, `CHAT:THREAD` (integers).
+fn is_key(selector: &str) -> bool {
+    selector
+        .split_once(':')
+        .is_some_and(|(chat, thread)| chat.parse::<i64>().is_ok() && thread.parse::<i64>().is_ok())
 }
 
 #[allow(clippy::too_many_arguments)]

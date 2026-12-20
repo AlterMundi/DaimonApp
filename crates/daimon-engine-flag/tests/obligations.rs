@@ -539,3 +539,30 @@ fn a_direct_request_is_taken_by_its_obligation_at_once() {
         "its key holds the withdrawn request"
     );
 }
+
+/// #1783 review: an explicit `CHAT:THREAD` key resolves only as a key,
+/// never to another conversation whose title is that key.
+#[test]
+fn an_explicit_key_never_resolves_to_a_title() {
+    let mut s = FlagStore::memory().unwrap();
+    let old = ConversationKey::topic(100, 8);
+    let new = ConversationKey::topic(100, 9);
+    s.register_conversation(&new, "100:8", 1).unwrap();
+    s.assign(&new, Engine::New, 2).unwrap();
+    assert_eq!(
+        s.conversation_named("100:8").unwrap(),
+        None,
+        "100:8 is the old engine's own conversation"
+    );
+    s.register_conversation(&old, "Old", 3).unwrap();
+    s.assign(&old, Engine::New, 4).unwrap();
+    assert_eq!(
+        s.conversation_named("100:8").unwrap().map(|(k, _)| k),
+        Some(old),
+        "the key, not the title, and not ambiguous"
+    );
+    assert_eq!(
+        s.conversation_named("100:9").unwrap().map(|(k, _)| k),
+        Some(new)
+    );
+}
