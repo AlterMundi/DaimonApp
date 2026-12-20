@@ -163,8 +163,14 @@ impl Sdk {
         for directory in &plugins.directories {
             extra.extend(["--plugin-dir".into(), directory.display().to_string()]);
         }
-        // Nothing of the seat's or the workspace's settings: no plugin or hook
-        // of theirs. The bridge tells the SDK the same.
+        // Nothing of the seat's or the workspace's settings, a conflict with
+        // ours on each count: their hooks (a Stop hook of theirs would decide
+        // continuations that are the core's, J5/J7), their `apiKeyHelper`
+        // and `env` (a route to usage billing instead of the seat's plan),
+        // their CLAUDE.md, agents and output styles (words beside the
+        // owner's identity), their plugins and MCP servers (the owner's
+        // selection). Claude's own skills, agents and tools stay; the owner's
+        // plugins come with `--plugin-dir`. The bridge tells the SDK the same.
         if !bridged {
             extra.extend(["--setting-sources".into(), String::new()]);
         }
@@ -227,7 +233,11 @@ impl Sdk {
             .or_else(|| req.fresh.clone())
             .unwrap_or_else(crate::new_id);
         self.native.clone_from(&native);
-        self.args = crate::common_args(kit, req, &native);
+        self.args = crate::common_args(kit, req, &native)?;
+        for (name, value) in crate::BILLED_ELSEWHERE {
+            kit.args.env.retain(|(k, _)| k != name);
+            kit.args.env.push((name.into(), value.into()));
+        }
         self.started = req.started;
         self.mcp = Some((req.mcp.clone(), req.conversation.clone()));
         self.pool = Pool::configured(&mut kit.args, &native)?;

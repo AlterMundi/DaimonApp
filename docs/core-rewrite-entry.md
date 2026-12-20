@@ -534,6 +534,23 @@ none. The hooks a skill names in its own header run while the skill is in
 use, as in the old engine. The MCP servers of a plugin do not start
 (`--strict-mcp-config`).
 
+**Native capabilities (Claude and Codex).** Each harness runs with all it
+has unless a capability conflicts with a piece of ours (Nicolás, 2026-12-20).
+Claude keeps subagents, background shells, skills, the owner's plugins, web
+search and fetch, todos, workflows, slash commands, pictures and compaction;
+Codex keeps subagents, web search, its skills (`~/.agents/skills`,
+`$CODEX_HOME/skills`), image generation, apply_patch and the plan tool. Off,
+each for its conflict: Codex's memories, always (DMK is our memory, read
+through the DMK MCP server); Claude's fast mode
+(`CLAUDE_CODE_DISABLE_FAST_MODE`), billed to extra usage; the settings files of
+the seat, user and workspace (hooks, key helpers, instructions, servers); the
+plugins and apps of Codex (servers beside the owner's selection). Claude's
+auto-memory also competes with DMK, but daimons of the new core write durable
+feedback there today, so it stays as it was until that moves to DMK:
+`--option auto-memory=off` turns it and auto-dream off. Codex's sandbox is the
+one its own configuration gives (`sandbox_mode`) unless the owner chooses one
+with `--option sandbox=read-only|workspace-write|danger-full-access`.
+
 **The other profile takes no list.** A profile whose harness is not proven to
 start only the listed servers refuses to start with one, even an empty one:
 

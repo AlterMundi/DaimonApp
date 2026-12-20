@@ -63,6 +63,9 @@ class Harness:
         self.o = opts(argv)
         self.state = pathlib.Path(state)
         (self.state / 'claude-argv.json').write_text(json.dumps(argv))
+        # The switches the adapter sets in Claude's environment.
+        switches = {k: v for k, v in os.environ.items() if k.startswith('CLAUDE_CODE_DISABLE_')}
+        (self.state / 'claude-switches.json').write_text(json.dumps(switches))
         self.cwd = os.getcwd()
         if self.cwd.endswith('#fail'):
             print('refusing this workspace', file=sys.stderr)
