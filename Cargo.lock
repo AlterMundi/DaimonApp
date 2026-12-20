@@ -382,6 +382,7 @@ dependencies = [
 name = "daimon-entry"
 version = "0.1.0"
 dependencies = [
+ "daimon-continuity-bridge",
  "daimon-core",
  "daimon-engine-flag",
  "rusqlite",

@@ -48,6 +48,9 @@ Write `$ST/entry.json` as in its §4 with these differences:
 - `"conversation": {"id": "$KEY", "name": "Integradora", "harness": "claude"}`.
   No `seed_file` when the conversation is moved by R2 (step 3a): its history
   comes in the bundle.
+- For step 3a: `"handover": {"bundle": "$WORK/base.json.gz"}`, the old
+  engine's M1 bundle of step 3a.4. Read only during a held start; leave it
+  in place until step 5 passed.
 - `"role": {"name": "general"}`: the general's duties (the packaged
   `adapters/roles/general.md`, or `"duties": FILE` of the owner) are given
   with the standing identity at every native start. `/v1/health` shows
@@ -88,15 +91,61 @@ and `resume` refuses the one read before it.
 The topic has old-engine history, so `assign` is refused for it by design
 (`assign` only names the owner of a conversation that engine created).
 
-**3a. The Integradora keeps its history (default).** Run
-[R2: move a conversation](core-move-conversation.md) for `$KEY` to `new`
-with the entry as the incoming engine. Start the entry unit at R2 step 7
-(import, held):
+**3a. The Integradora keeps its history (default).** The R2 procedure of
+[R2: move a conversation](core-move-conversation.md) for `$KEY` to `new`,
+with the entry as the incoming engine. The driver takes the old engine's
+steps; the entry takes the new core's (import, verify, flip, release) by
+itself, from the flag (a *held start*, docs/core-rewrite-entry.md,
+"Handover"). `WORK` is a new 0700 directory on the build storage.
 
-```sh
-systemd-run --user --unit=daimon-integradora-relay --collect /usr/bin/python3 -I $PKG/scripts/telegram_relay.py ...
-systemd-run --user --unit=daimon-integradora --collect -p Restart=on-failure -p KillMode=process $PKG/bin/daimon-entry $ST/entry.json
-```
+1. Begin: `$PKG/bin/daimon-engine-flag "$FLAG" begin $KEY new 600000`; note
+   `ID`. From here every ingress of the Integradora is journaled.
+2. The old engine at rest: no native turn running and no active goal on
+   the general (step 2 above). Then `at-rest ID` (refused while a direct
+   admission or a reserved item is unsettled: wait and retry).
+3. External writer: `writer ID not-declared` (no console attached,
+   precondition), else the evidence, else `writer ID none` (aborts).
+4. Export (R2 step 5, the old engine's profile):
+
+   ```sh
+   $R/daimon-gateway continuity prepare-r2 --config $R/gateway.toml --topic $KEY
+   $R/daimon-gateway continuity export --config $R/gateway.toml --topic $KEY \
+     --out $WORK/base.json.gz --native-goals $WORK/native-goals.json
+   $PKG/bin/daimon-engine-flag "$FLAG" exported ID "$(zcat $WORK/base.json.gz | jq -r .sha256)"
+   $PKG/bin/daimon-engine-flag "$FLAG" positioned ID
+   ```
+
+5. Start the entry (held: it serves nothing, writes no ready file and
+   opens no status port until the flag names it the owner):
+
+   ```sh
+   systemd-run --user --unit=daimon-integradora-relay --collect /usr/bin/python3 -I $PKG/scripts/telegram_relay.py ...
+   systemd-run --user --unit=daimon-integradora --collect -p Restart=on-failure -p KillMode=process $PKG/bin/daimon-entry $ST/entry.json
+   ```
+
+   It checks that `handover.bundle` is the bundle the flag recorded at
+   `exported` (digest) and intact, translates it for `claude`, keeps the
+   translation as `$ST/handover/ID.core.json`, imports it held, verifies it
+   against the bundle, flips and releases, then serves. Its log names each
+   step (`held under handover ID at ...`).
+6. Check: `daimon-engine-flag "$FLAG" owner $KEY` is `new` at revision +1;
+   `handover $KEY` is `null`; `history $KEY` ends `imported, verified,
+   flipped, released`; `/v1/observe` has the Integradora's earlier originals
+   settled and answers what was journaled during the handover, once, in the
+   topic.
+
+The order of 1-5 may differ: the entry may be started at any point after 1
+and holds until `positioned`. Every step is resumable. If the entry dies
+during the import, start it again (`Restart=on-failure` does): it continues
+from the step the flag recorded (the import replaces its copy, the verify
+only reads). A driver that died runs `recover`, which aborts a handover that
+had not flipped (then: §6, before the flip) and releases one that had.
+
+What carries over: originals with their outcomes, history, goal,
+consultations, stop and workspace path. The general's Codex thread is carried
+archived, read-only (a native session of another engine and harness is not
+resumed); the new Claude session starts from the continuity seed built from
+the conversation's latest turns, given once.
 
 **3b. A fresh topic (the 2026-12-05 decision of
 [general-conversation-cutover](../general-conversation-cutover.md)).** Create the
@@ -188,12 +237,39 @@ Gateway's log. An entry restart hands again a Web delivery left `sending`.
 
 ## 6. Rollback
 
-There is no switch back to the old engine except a handover:
-[R3: roll back a conversation](core-rollback-conversation.md). Pause the
-heartbeat first (step 2), run R3, then stop the entry unit and resume the
-heartbeat. Once the flag names `old`, every bridge disengages and the Gateway
-serves the conversation as before. Rows already in `gateway_answers` are
-still shown; nothing is replayed.
+**Before the flip** (step 3a not finished, the entry held or dead mid-import):
+
+```sh
+$PKG/bin/daimon-engine-flag "$FLAG" abort ID 'rollback by the operator'
+```
+
+The owner stays `old` (revision unchanged); the old engine takes what was
+journaled during the handover and answers it. The held entry ends by itself
+(exit 0, `not serving $KEY` in its log); its copy stays dormant in `$ST` and
+is replaced by a later import. Resume the heartbeat (step 4) with the
+generation read after the pause. A restarted entry refuses to start while the
+flag names `old` and no handover is open.
+
+**After the flip** there is no switch back to the old engine except a
+handover: [R3: roll back a conversation](core-rollback-conversation.md).
+Pause the heartbeat first (step 2), then:
+
+1. `daimon-engine-flag "$FLAG" begin $KEY old 600000`; note `ID`. The entry
+   takes R3 steps 2-6 itself: hold, rest, the writer's evidence, its worker
+   ended, `at-rest`, `writer`, the export and `positioned`. Wait until
+   `handover $KEY` shows `positioned`; the export is
+   `$ST/handover/ID.core.json`.
+2. `daimon-continuity-bridge to-old $ST/handover/ID.core.json $WORK/base.json.gz $WORK/back.json.gz`,
+   journal its `carry`, `carry_web` and `carry_instructions` as R3 step 7
+   says, then `daimon-gateway continuity import $WORK/back.json.gz --config
+   $R/gateway.toml --handover ID` (must report `ok`), `imported ID`,
+   `verified ID clean`.
+3. `flip ID`: the entry retires its copy and ends (exit 0); `release ID`.
+4. Resume the heartbeat.
+
+Once the flag names `old`, every bridge disengages and the Gateway serves the
+conversation as before. Rows already in `gateway_answers` are still shown;
+nothing is replayed.
 
 Do not just stop the entry to roll back: with the flag on `new` the Gateway
 keeps journaling, and items wait for the entry (no loss, no answer).

@@ -21,7 +21,10 @@ record.
   (`[engine_flag] store` for the old engine, `flag.store` for the new one).
 - **Driver**: the `daimon-engine-flag STORE ...` command for the flag steps;
   the engines' handover operations for the engine steps (in the test entry:
-  `/v1/handover/{hold,rest,probe,export,import,verify}`).
+  `/v1/handover/{hold,rest,probe,export,import,verify}`). The production
+  entry (`daimon-entry`) takes the new core's steps itself: started held
+  with `handover.bundle` naming the M1 bundle, it does steps 7-10 once
+  step 6 is recorded (docs/core-rewrite-entry.md, "Handover").
 - **Key**: the conversation as both engines name it: `CHAT:THREAD` of its
   Telegram topic.
 

@@ -578,6 +578,11 @@ jobs:
           cargo build --locked -p daimon-entry -p daimon-adapter-reference -p daimon-engine-flag
           set -o pipefail
           python3 -B tests/core_journeys/j_rewrite_entry.py target/debug/daimon-entry target/debug/daimon-reference-adapter target/release/telecodex target/debug/daimon-engine-flag 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-text-io-old-engine.txt" j_rewrite_entry
+      - name: A real old-engine conversation moves in place to the production entry (held start, crash mid-import, R3 back, rollback before the flip)
+        run: |
+          cargo build --locked -p daimon-entry -p daimon-adapter-reference -p daimon-engine-flag -p daimon-continuity-bridge
+          set -o pipefail
+          python3 -B tests/core_journeys/j_entry_handover.py target/debug/daimon-entry target/debug/daimon-reference-adapter target/release/telecodex target/debug/daimon-engine-flag target/debug/daimon-continuity-bridge 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-text-io-old-engine.txt" j_entry_handover
       - name: Keep the cases that passed, for the v1 acceptance check (#1638)
         uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
         with:

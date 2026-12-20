@@ -13,6 +13,10 @@ land.
    item is journaled from now on.
 2. **Hold** on the engine that owns the conversation now (the new one),
    naming the handover.
+   The production entry (`daimon-entry`) takes steps 2-6 by itself once
+   step 1 is recorded: wait until `handover KEY` shows `positioned`; its
+   export is `DIR/handover/ID.core.json` (the flag's recorded digest). After
+   step 9 it retires its copy and ends.
 3. **Rest and one writer**, exactly as in R2 step 3 (`end-writer` on the new core ends its worker once the evidence is taken), then `at-rest ID`.
 4. **External writer** evidence, exactly as in R2 step 4; without it the
    conversation stays on the new engine.

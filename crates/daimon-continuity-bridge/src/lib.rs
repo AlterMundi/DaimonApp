@@ -1142,6 +1142,35 @@ pub fn carried_files(m1: &Value) -> BTreeMap<String, String> {
         .collect()
 }
 
+/// Reads an M1 bundle as the old engine writes it (gzip JSON).
+pub fn read_m1(path: &std::path::Path) -> Result<Value, String> {
+    use std::io::Read as _;
+    let file = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut text = String::new();
+    flate2::read::GzDecoder::new(file)
+        .read_to_string(&mut text)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// Writes the carried files of an M1 bundle into the incoming engine's file
+/// store `dir`, each under its bundle key with `/` made `-` (R2 step 5).
+/// Writing them again writes the same bytes. Returns how many.
+pub fn write_carried_files(m1: &Value, dir: &std::path::Path) -> Result<usize, String> {
+    std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let files = carried_files(m1);
+    for (key, data) in &files {
+        let bytes = base64::Engine::decode(
+            &base64::engine::general_purpose::STANDARD,
+            data.split_whitespace().collect::<String>(),
+        )
+        .map_err(|e| format!("bad file data: {e}"))?;
+        let path = dir.join(key.replace('/', "-"));
+        std::fs::write(&path, bytes).map_err(|e| format!("{}: {e}", path.display()))?;
+    }
+    Ok(files.len())
+}
+
 fn phase_of(outcome: &str, turn: &str) -> Result<(Phase, ObligationState), BridgeError> {
     Ok(match outcome {
         "settled" => (
