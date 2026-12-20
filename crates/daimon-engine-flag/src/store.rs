@@ -316,6 +316,7 @@ impl FlagStore {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute_batch(SCHEMA)?;
         tx.execute_batch(crate::intent::INTENTS)?;
+        tx.execute_batch(crate::bot::BOT_BUDGET)?;
         // Columns added after the table was first created: `CREATE TABLE IF
         // NOT EXISTS` leaves an existing table as it was (cross-check item
         // 9). Existing rows, their ids and receipts, stay as they are.

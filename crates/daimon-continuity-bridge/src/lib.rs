@@ -452,6 +452,8 @@ pub fn old_to_core(m1: &Value, target: &Target) -> Result<ConversationBundle, Br
             reception: Timestamp(millis(u.get("updated_at"))),
             incorporation: incorporated.map(Timestamp),
             publication: published.map(Timestamp),
+            // An imported message is history: no reaction is owed on it.
+            shown: None,
         };
         // A private chat's answer is for its human only.
         let audience = if m["chat"]["type"] == "private" {

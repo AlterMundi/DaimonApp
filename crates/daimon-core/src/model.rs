@@ -232,6 +232,21 @@ pub struct Receipts {
     pub incorporation: Option<Timestamp>,
     /// When the last part of its answer was published.
     pub publication: Option<Timestamp>,
+    /// What the person's surface shows on it (review of #1777, round 2):
+    /// `Some` for every person's message received since this was recorded,
+    /// with the last stage the surface confirmed it shows. A message whose
+    /// stage is final and not the one shown is still owed its reaction,
+    /// after any restart, until the surface confirms it. `None`: nothing is
+    /// owed (another author, or a message from before).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shown: Option<Shown>,
+}
+
+/// The stage a surface last confirmed it shows on a person's message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+pub struct Shown {
+    /// The stage; `None` before the first final one is confirmed.
+    pub stage: Option<crate::observe::ReceiptStage>,
 }
 
 /// The queue phase of an original (A.3 Queue).

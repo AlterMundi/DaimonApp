@@ -656,7 +656,11 @@ def stop_after_unreadable_recovery(x):
     later_answered_stopped = len(x.posts(later))
     x.say('/resume')
     wait('#Rewrite resumed', lambda: not any(c['stopped'] for c in x.observe()['conversations'] if c['id'] == x.rewrite))
-    wait('the later message is served after resume', lambda: x.posts(later), 30)
+    # Rows 1 to 6 write more than the bot's 40 writes a minute once every
+    # message also has its reactions and "typing" (#1776): the answer may
+    # wait for the window to slide, up to one window (60 s) past the last
+    # write.
+    wait('the later message is served after resume', lambda: x.posts(later), 90)
     counts = {'applied_while_unreadable': while_unreadable, 'later_claimed_while_unreadable': later_taken is not None,
               'later_answered_before_stop': later_answered_early + later_answered_stopped,
               'stop_applied_after_restore': True, 'later_answered_after_resume': len(x.posts(later))}

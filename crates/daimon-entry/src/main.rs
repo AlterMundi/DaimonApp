@@ -81,6 +81,11 @@ pub(crate) struct Config {
     /// Telegram writes per chat at most once per this many milliseconds.
     #[serde(default = "pacing")]
     pub telegram_pacing_ms: u64,
+    /// The bot account this entry writes as. Every entry of the same flag
+    /// store with the same name shares one write budget and one rate-limit
+    /// hold (J13, F15). Default: one bot per flag store.
+    #[serde(default = "telegram_bot")]
+    pub telegram_bot: String,
     /// Loopback address of the status port (`127.0.0.1:0` picks one).
     pub status: String,
     /// Where readiness is written.
@@ -148,6 +153,10 @@ fn reap(handle: &HostHandle, config: &Config) {
 
 fn pacing() -> u64 {
     1_000
+}
+
+fn telegram_bot() -> String {
+    "telegram".into()
 }
 
 /// The adapter a session runs with.

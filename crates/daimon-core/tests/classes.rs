@@ -621,6 +621,26 @@ fn f15_replies_before_projections() {
     );
 }
 
+/// Review of #1777, round 2: projections at their share, then replies, never
+/// pass the announced capacity; the places kept for replies stay theirs.
+#[test]
+fn f15_every_write_counts_against_the_capacity() {
+    let mut b = SurfaceBudget::new(1_000, 10, 3);
+    let t = Timestamp(0);
+    for i in 0..3 {
+        let key = format!("card{i}");
+        assert_eq!(b.request(t, &WriteKind::Projection { key }), Permit::Now);
+    }
+    let replies = (0..8)
+        .filter(|_| b.request(t, &WriteKind::Reply) == Permit::Now)
+        .count();
+    assert_eq!(replies, 7, "writes past a capacity of ten");
+    assert_eq!(
+        b.request(t, &WriteKind::Reply),
+        Permit::NotBefore(Timestamp(1_000))
+    );
+}
+
 /// F16 ambient environment: everything the adapter needs comes in `open`;
 /// a harness version change fences the session until `probe` (and, where
 /// required, the conformance profile) passes.

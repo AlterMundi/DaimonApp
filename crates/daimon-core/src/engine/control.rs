@@ -1304,6 +1304,7 @@ impl Core {
                 reception: self.now,
                 incorporation: None,
                 publication: None,
+                shown: None,
             },
             obligation: Some(Obligation {
                 owner: to.clone(),
@@ -1888,6 +1889,7 @@ impl Core {
                 reception: self.now,
                 incorporation: Some(self.now),
                 publication: None,
+                shown: None,
             },
             obligation: None,
             refers_to: None,
