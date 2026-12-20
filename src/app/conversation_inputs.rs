@@ -1067,6 +1067,8 @@ async fn command_input_inner(app: &App, human: i64, args: &str) -> Result<Value>
                 "text": request.text, "client_id": request.id, "author": human,
                 "audience": serde_json::Value::Null,
                 "submit": raw, "private_host_access": private_host_access,
+                // #1785: where the new core's answer is shown.
+                "return": super::new_core::web_return(cfg.entry(), &request.id),
             })
         },
     )?;
@@ -2381,7 +2383,11 @@ async fn voice_submit(
                     tracing::warn!("Committed conversation voice cleanup deferred");
                 }
                 if ready.foreground_dialogue.is_none() {
-                    let outcome = if ready
+                    // #1785: the new core owns the conversation: the
+                    // transcript is journaled for it and answered in the app.
+                    let outcome = if super::new_core::owned_by_new(&worker, entry) {
+                        super::new_core::journal_voice(&worker, human, entry, &ready.id, &ready.text)
+                    } else if ready
                         .voice
                         .as_ref()
                         .is_some_and(|v| v.avatar_interrupt == Some(true))

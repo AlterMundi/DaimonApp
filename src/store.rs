@@ -83,6 +83,7 @@ pub(crate) use live_context::{
 pub use live_tasks::LiveTaskActor;
 mod matrix;
 mod merging;
+mod new_core;
 pub(crate) use matrix::foreground::{
     ClaudeContinuation, WeOriginal, WePhase, WeSelection, valid_claude_scope,
 };

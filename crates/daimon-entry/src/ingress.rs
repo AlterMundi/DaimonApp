@@ -2,8 +2,9 @@
 //!
 //! The old engine journals every item of a conversation the flag names
 //! `new`: Telegram updates (also a stop typed in a message, as a control),
-//! web submissions, routed instructions and session requests, returns and
-//! controls. This loop claims them, applies each once (its effect keyed by
+//! web and voice submissions and instructions routed from the app (answered
+//! in the app through the Gateway, gateway.rs), the paired human's Tribu
+//! requests, heartbeat batches, session requests, returns and controls. This loop claims them, applies each once (its effect keyed by
 //! the transport's identity or the journal item) and acknowledges it. After
 //! a transient failure the conversation's later items wait: two human
 //! decisions are never inverted by a retry.
@@ -323,14 +324,118 @@ pub(crate) fn item(config: &Config, e: &JournalEntry) -> Item {
             Some(op @ ("stop" | "resume")) => Item::Control(op.into()),
             other => unavailable(&format!("The control {}", other.unwrap_or("(none)"))),
         },
-        // The old engine journals web submissions only for its entry
-        // conversation (the general), never for a topic: one that reached
-        // this topic has no answer path to the app here (refused, logged).
-        (_, IngressKind::Human) => {
-            Item::Refused("a web submission: this entry has no path back to the app".into())
-        }
+        // A DaimonApp submission (web or voice, #1785): answered in the app,
+        // through the Gateway (gateway.rs).
+        (EntryPoint::Web, IngressKind::Human) => web(config, p),
+        // The paired human's own @mention in public Tribu (#1785).
+        (EntryPoint::Matrix, IngressKind::Human) => tribe(config, p),
+        (other, IngressKind::Human) => Item::Refused(format!(
+            "a human item from {} this entry does not read",
+            other.as_str()
+        )),
         (_, IngressKind::Return) => returned(config, p),
     }
+}
+
+/// Where the app wants the answer to a submission: the Gateway conversation
+/// where the human wrote (`return.conversation`, the entry's own key when
+/// absent) and the app's input id.
+fn web_return(config: &Config, p: &Value, input: Option<&str>) -> Option<ReturnAddress> {
+    let r = &p["return"];
+    if !r.is_null() && r["surface"] != "web" {
+        return None;
+    }
+    let conversation = r["conversation"]
+        .as_str()
+        .unwrap_or(&config.conversation.id)
+        .to_string();
+    let message = r["message"].as_str().or(input).map(str::to_string);
+    Some(ReturnAddress {
+        surface: Surface::Web,
+        conversation,
+        message,
+    })
+}
+
+/// The human who wrote in the app: the id the Gateway gives, or the paired one.
+fn app_author(config: &Config, p: &Value) -> Author {
+    let id = match &p["author"] {
+        Value::Number(n) => Some(n.to_string()),
+        Value::String(s) if !s.is_empty() => Some(s.clone()),
+        _ => None,
+    };
+    id.map_or_else(
+        || human(config),
+        |id| Author::Human {
+            id: HumanId::new(id),
+        },
+    )
+}
+
+/// A DaimonApp submission, text or voice transcript, answered in the app.
+fn web(config: &Config, p: &Value) -> Item {
+    let text = p["text"].as_str().unwrap_or_default();
+    if text.trim().is_empty() {
+        return Item::Refused("a web submission with no text".into());
+    }
+    let Some(id) = p["client_id"].as_str().filter(|id| !id.is_empty()) else {
+        return Item::Refused("a web submission without its client id".into());
+    };
+    let Some(address) = web_return(config, p, Some(id)) else {
+        return Item::Refused("a web submission with a return this entry cannot reach".into());
+    };
+    let mut incoming = incoming(
+        config,
+        app_author(config, p),
+        Surface::Web,
+        text,
+        address,
+        format!("web:{id}"),
+    );
+    if p["voice"] == true {
+        incoming.kind = InputKind::VoiceTranscript;
+    }
+    Item::Original(Box::new(incoming))
+}
+
+/// The paired human's public Tribu @mention: an original of the human, with
+/// the Gateway's text (the request and how to answer it publicly); its answer
+/// is shown in this conversation's topic, where the old engine showed it.
+fn tribe(config: &Config, p: &Value) -> Item {
+    let text = p["text"].as_str().unwrap_or_default();
+    if text.trim().is_empty() {
+        return Item::Refused("a Tribu request with no text".into());
+    }
+    let Some(dedup) = p["dedup"].as_str().filter(|d| !d.is_empty()) else {
+        return Item::Refused("a Tribu request without its source id".into());
+    };
+    Item::Original(Box::new(incoming(
+        config,
+        human(config),
+        Surface::Matrix,
+        text,
+        home(config, None),
+        dedup.into(),
+    )))
+}
+
+/// A heartbeat batch the Gateway journaled (#1785): attributed to the
+/// heartbeat, never to the human; what the conversation says about it is
+/// shown in its topic (the old `telegram_entry_projection` echo).
+fn heartbeat(config: &Config, p: &Value, text: &str) -> Item {
+    let Some(dedup) = p["dedup"].as_str().filter(|d| !d.is_empty()) else {
+        return Item::Refused("a heartbeat batch without its key".into());
+    };
+    Item::Original(Box::new(incoming(
+        config,
+        Author::Module {
+            name: "heartbeat".into(),
+        },
+        Surface::Internal,
+        text,
+        home(config, None),
+        dedup.into(),
+    )))
 }
 
 /// A return or routed instruction for the conversation.
@@ -338,6 +443,9 @@ fn returned(config: &Config, p: &Value) -> Item {
     let text = p["text"].as_str().unwrap_or_default();
     if text.trim().is_empty() {
         return Item::Refused("a return with no text".into());
+    }
+    if p["heartbeat"].is_object() {
+        return heartbeat(config, p, text);
     }
     let Some(instruction) = p["instruction"].as_str() else {
         // An attention return (alert, inbox, mailbox) or another module's.
@@ -366,11 +474,24 @@ fn returned(config: &Config, p: &Value) -> Item {
             Ok(request) => Item::Request(Box::new(request)),
             Err(e) => Item::Refused(format!("a session request this entry cannot read: {e}")),
         },
-        // The human's message routed to this topic from another surface
-        // (DaimonApp or another topic): this entry has no path to publish its
-        // answer at that origin, and answering elsewhere would be the wrong
-        // destination. The old engine cancels such routes before they reach
-        // here (`routing::dispatch`); one that does is refused and logged.
+        // The human's message routed to this topic from DaimonApp (#1785):
+        // answered in the app, through the Gateway, at the origin it names.
+        _ if p["return"]["surface"] == "web" => match web_return(config, p, None) {
+            Some(address) => Item::Original(Box::new(incoming(
+                config,
+                app_author(config, p),
+                Surface::Web,
+                text,
+                address,
+                dedup,
+            ))),
+            None => Item::Refused(format!("a routed instruction {dedup} with no return")),
+        },
+        // The human's message routed to this topic from another Telegram
+        // topic: this entry has no path to publish its answer at that origin,
+        // and answering elsewhere would be the wrong destination. The old
+        // engine cancels such routes before they reach here
+        // (`routing::dispatch`); one that does is refused and logged.
         _ => Item::Refused(format!(
             "a routed instruction {dedup}: no answer path to its origin"
         )),
@@ -453,6 +574,29 @@ fn telegram(config: &Config, u: &Value, control: bool) -> Item {
         // read (Nicolás, 2026-12-19); the old engine read only its human's.
         Some(brought) => Item::Media(Box::new(incoming), brought),
         None => Item::Original(Box::new(incoming)),
+    }
+}
+
+/// An original with the return address given.
+fn incoming(
+    config: &Config,
+    author: Author,
+    surface: Surface,
+    text: &str,
+    return_address: ReturnAddress,
+    dedup: String,
+) -> Incoming {
+    Incoming {
+        conversation: ConversationId::new(&config.conversation.id),
+        author,
+        surface,
+        kind: InputKind::Text,
+        text: text.to_string(),
+        attachments: Vec::new(),
+        return_address,
+        audience: Audience::Everyone,
+        dedup: Some(dedup),
+        envelope: None,
     }
 }
 
@@ -757,6 +901,108 @@ mod tests {
             ),
             Item::Refused(_)
         ));
+    }
+
+    #[test]
+    fn a_web_submission_is_answered_in_the_app_through_the_gateway() {
+        // The general's own submission (no return given): its own key.
+        let p = json!({"text": "hola", "client_id": "in-1", "author": 100,
+                       "audience": null, "submit": "{}", "private_host_access": false});
+        let Item::Original(o) = item(&config(), &entry(EntryPoint::Web, IngressKind::Human, p))
+        else {
+            panic!("not an original")
+        };
+        assert_eq!(o.dedup.as_deref(), Some("web:in-1"));
+        assert!(o.author.is_human());
+        assert_eq!(o.surface, Surface::Web);
+        assert_eq!(
+            o.return_address,
+            ReturnAddress {
+                surface: Surface::Web,
+                conversation: "100:8".into(),
+                message: Some("in-1".into())
+            }
+        );
+        // A voice transcript, with the app conversation it came from.
+        let p = json!({"text": "dicho", "client_id": "in-2", "voice": true,
+                       "return": {"surface": "web", "conversation": "100:1", "message": "in-2"}});
+        let Item::Original(o) = item(&config(), &entry(EntryPoint::Web, IngressKind::Human, p))
+        else {
+            panic!("not an original")
+        };
+        assert_eq!(o.kind, InputKind::VoiceTranscript);
+        assert_eq!(o.return_address.conversation, "100:1");
+        // Without its client id there is nothing to answer.
+        let p = json!({"text": "x"});
+        assert!(matches!(
+            item(&config(), &entry(EntryPoint::Web, IngressKind::Human, p)),
+            Item::Refused(_)
+        ));
+    }
+
+    #[test]
+    fn a_message_routed_from_the_app_is_answered_at_its_origin() {
+        let p = json!({"instruction": "i3", "dedup": "instruction:i3", "text": "para Rewrite",
+                       "author": 100,
+                       "return": {"surface": "web", "conversation": "100:1", "message": "in-3"}});
+        let Item::Original(o) = item(
+            &config(),
+            &entry(EntryPoint::SessionRequest, IngressKind::Return, p),
+        ) else {
+            panic!("not an original")
+        };
+        assert_eq!(o.dedup.as_deref(), Some("instruction:i3"));
+        assert!(o.author.is_human());
+        assert_eq!(
+            o.return_address,
+            ReturnAddress {
+                surface: Surface::Web,
+                conversation: "100:1".into(),
+                message: Some("in-3".into())
+            }
+        );
+    }
+
+    #[test]
+    fn a_heartbeat_batch_is_the_heartbeats_and_shown_in_the_topic() {
+        let p = json!({"heartbeat": {"return_id": "heartbeat:1:2:x", "revision": "r"},
+                       "dedup": "heartbeat:heartbeat:1:2:x:r", "text": "batch"});
+        let Item::Original(o) = item(
+            &config(),
+            &entry(EntryPoint::Heartbeat, IngressKind::Return, p),
+        ) else {
+            panic!("not an original")
+        };
+        assert_eq!(
+            o.author,
+            Author::Module {
+                name: "heartbeat".into()
+            }
+        );
+        assert_eq!(o.dedup.as_deref(), Some("heartbeat:heartbeat:1:2:x:r"));
+        assert_eq!(o.return_address.surface, Surface::Telegram);
+        assert_eq!(o.return_address.conversation, "100:8");
+        let p = json!({"heartbeat": {}, "text": "batch"});
+        assert!(matches!(
+            item(
+                &config(),
+                &entry(EntryPoint::Heartbeat, IngressKind::Return, p)
+            ),
+            Item::Refused(_)
+        ));
+    }
+
+    #[test]
+    fn a_tribe_request_is_the_humans_and_answered_in_the_topic() {
+        let p = json!({"tribe": {"id": "a"}, "dedup": "tribu:a", "text": "@daimon hola"});
+        let Item::Original(o) = item(&config(), &entry(EntryPoint::Matrix, IngressKind::Human, p))
+        else {
+            panic!("not an original")
+        };
+        assert_eq!(o.author, human(&config()));
+        assert_eq!(o.surface, Surface::Matrix);
+        assert_eq!(o.return_address.surface, Surface::Telegram);
+        assert_eq!(o.dedup.as_deref(), Some("tribu:a"));
     }
 
     #[test]

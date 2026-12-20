@@ -2493,6 +2493,33 @@ pub(super) async fn dispatch(app: &App, id: &str, human: i64) -> Result<()> {
     // instruction is cancelled before it is journaled (its card shows it), so
     // nothing reaches the other engine.
     let door = app.shared.engine_flag.door(i.target)?;
+    // #1785: the human's message routed from DaimonApp (web or voice) is
+    // journaled with its return address: the new core answers it in the app,
+    // through this Gateway. It stays queued here (queue recovery admits it
+    // again, a duplicate in the journal), as a journaled request does.
+    if request.is_none() && app.shared.engine_flag.foreign(i.target)? {
+        let source = app.shared.store.interaction_source(&i.id, human)?;
+        if source.channel == "conversation" && source.origin.message_id.is_none() {
+            let entry = SessionKey::new(source.origin.chat_id, Some(source.origin.thread_id));
+            let dedup = format!("instruction:{}", i.id);
+            let route = app.shared.engine_flag.admit(
+                i.target,
+                crate::engine_flag::EntryPoint::SessionRequest,
+                crate::engine_flag::IngressKind::Return,
+                &dedup,
+                || {
+                    serde_json::json!({
+                        "instruction": i.id, "dedup": dedup, "text": i.text, "author": human,
+                        "return": super::new_core::web_return(entry, &source.event_id),
+                    })
+                },
+            )?;
+            let _confirm = app.shared.engine_flag.confirm_on_drop(route);
+            if route == crate::engine_flag::Route::Journaled {
+                return Ok(());
+            }
+        }
+    }
     if app.shared.engine_flag.foreign(i.target)?
         && (request.is_none() || (door.is_none() && !app.shared.engine_flag.cross_engine()))
     {

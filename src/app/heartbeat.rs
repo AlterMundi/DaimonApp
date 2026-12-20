@@ -413,6 +413,15 @@ pub(super) async fn tick(app: &App) -> Result<()> {
     {
         tracing::warn!("Heartbeat lane recovery remains pending");
     }
+    // #1785: the new core owns the heartbeat's conversation. Batches it
+    // applied are recorded as reviewed; no native session of this engine is
+    // asked whether it is idle (the new core queues the batch itself).
+    let new_owned = super::new_core::owned_by_new(app, cfg.entry());
+    if new_owned
+        && let Err(error) = super::new_core::settle_heartbeat(app, cfg.human_id, cfg.entry())
+    {
+        tracing::warn!("Journaled heartbeat batches not settled yet: {error:#}");
+    }
     let Some(check): Option<crate::store::HeartbeatCheck> = app
         .shared
         .store
@@ -451,7 +460,9 @@ pub(super) async fn tick(app: &App) -> Result<()> {
         .map(|(selection, _)| selection.clone());
     let current = app.shared.store.get_session(cfg.entry())?;
     let mut continuing_goal = None;
-    let allow_attention = if super::general::goal_round_running(&app.shared, cfg.entry()) {
+    let allow_attention = if new_owned {
+        true
+    } else if super::general::goal_round_running(&app.shared, cfg.entry()) {
         // A goal round of the Claude-served general runs long: its batch
         // queues behind the round and is served before the next one.
         true
@@ -661,13 +672,21 @@ pub(super) async fn recover_unsent(app: &App) -> Result<()> {
     let Some(session) = app.shared.store.get_session(cfg.entry())? else {
         return Ok(());
     };
-    if session.busy || session.codex_thread_id.is_none() {
+    if session.codex_thread_id.is_none() {
+        return Ok(());
+    }
+    // #1785: a batch of a conversation the new core owns is journaled for it;
+    // no native session of this engine is involved.
+    let new_owned = super::new_core::owned_by_new(app, cfg.entry());
+    if !new_owned && session.busy {
         return Ok(());
     }
     // A local slot can be free while the native goal has a physical writer.
     // Observe that contention before spending a retry or execution envelope;
     // the atomic native admission remains mandatory for races after this read.
-    if !native_preflight_allows_dispatch(super::general::idle_readiness(app, &session).await) {
+    if !new_owned
+        && !native_preflight_allows_dispatch(super::general::idle_readiness(app, &session).await)
+    {
         return Ok(());
     }
     for selected in app

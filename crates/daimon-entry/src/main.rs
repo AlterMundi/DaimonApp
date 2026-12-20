@@ -11,6 +11,12 @@
 //!   a crash what it reserved and did not confirm is applied again);
 //! - answers on the conversation's Telegram home through a loopback Bot API
 //!   relay that holds the token;
+//! - answers what came from DaimonApp (a web or voice submission, or the
+//!   human's message routed here from the app) in the app, by handing those
+//!   deliveries to the old Gateway through the flag store (#1785);
+//! - takes the heartbeat batches and the paired human's Tribu requests that
+//!   the Gateway journals for it, and shows what it says about them in its
+//!   topic (#1785);
 //! - takes session requests from old-engine conversations at a local door
 //!   (or, with `cross_engine`, from the journal), executes them and returns
 //!   their results as ledger events; it asks no other conversation yet;
@@ -26,6 +32,7 @@
 #![forbid(unsafe_code)]
 
 mod door;
+mod gateway;
 mod http;
 mod identity;
 mod ingress;
@@ -516,6 +523,10 @@ fn run(config: Config) -> Result<(), String> {
     {
         let (handle, config, flag) = (handle.clone(), config.clone(), flag.clone());
         std::thread::spawn(move || telegram::run(&handle, &config, &flag));
+    }
+    {
+        let (handle, config, flag) = (handle.clone(), config.clone(), flag.clone());
+        std::thread::spawn(move || gateway::run(&handle, &config, &flag));
     }
     if let Some(identity) = standing.clone() {
         let (handle, config) = (handle.clone(), config.clone());

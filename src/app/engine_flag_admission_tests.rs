@@ -868,3 +868,156 @@ async fn a_consultation_to_a_stopped_topic_is_refused_while_its_returns_wait() {
     assert_eq!(events.len(), 1, "{events:?}");
     assert_eq!(events[0].0, "c4:final_unconfirmed:refused");
 }
+
+/// A conversation with a heartbeat over one owned report, and its first batch.
+fn heartbeat_batch(app: &App, k: SessionKey) -> (NamedTempFile, crate::store::ReturnDispatch) {
+    let report = NamedTempFile::new().unwrap();
+    std::fs::write(
+        report.path(),
+        br#"{"offers":[{"incident_id":"i-1","severity":"high","producer_id":"Eko"}]}"#,
+    )
+    .unwrap();
+    let store = &app.shared.store;
+    store.set_session_codex_thread(k, "native-entry").unwrap();
+    store.configure_test_report_heartbeat(100, k, report.path());
+    let selected = store.heartbeat_produce(100, k).unwrap().unwrap();
+    (report, selected)
+}
+
+/// #1785: the new core owns the heartbeat's conversation. Its batch is
+/// journaled once, self-contained, and never reaches a native turn here;
+/// once the new core's entry applied it, it is reviewed and the lane moves on.
+#[tokio::test]
+async fn a_heartbeat_batch_of_a_new_core_conversation_is_journaled_not_a_native_turn() {
+    let (app, _db, dir, mut driver) = flagged_app();
+    let mut receiver = worker(&app, A, true).await.unwrap();
+    let (_report, selected) = heartbeat_batch(&app, A);
+    driver.assign(&key(A), Engine::New, now()).unwrap();
+    workflows::deliver(&app, selected.clone()).await.unwrap();
+    assert!(queued(&mut receiver).is_empty(), "no native turn here");
+    let journal = driver.journal(&key(A)).unwrap();
+    assert_eq!(journal.len(), 1, "{journal:?}");
+    let item = &journal[0];
+    assert_eq!(
+        (item.entry, item.kind),
+        (EntryPoint::Heartbeat, IngressKind::Return)
+    );
+    assert!(
+        item.dedup
+            .starts_with(&format!("heartbeat:{}:", selected.id))
+    );
+    let text = item.payload["text"].as_str().unwrap();
+    assert!(text.contains("i-1") && text.contains("Eko"), "{text}");
+    assert!(text.contains("matrix_chat"), "{text}");
+    assert!(!text.contains("heartbeat_reported"), "{text}");
+    assert_eq!(item.payload["heartbeat"]["return_id"], selected.id.as_str());
+    assert_eq!(item.payload["dedup"], item.dedup.as_str());
+    let store = &app.shared.store;
+    assert_eq!(store.heartbeat_journaled_returns(100, A).unwrap().len(), 1);
+
+    // Not applied yet: nothing is reviewed.
+    new_core::settle_heartbeat(&app, 100, A).unwrap();
+    assert_eq!(store.heartbeat_journaled_returns(100, A).unwrap().len(), 1);
+    // The entry takes and applies it: reviewed once.
+    let taken = driver
+        .claim_conversation(Engine::New, &key(A), now(), 10)
+        .unwrap();
+    driver.ack(Engine::New, taken[0].seq).unwrap();
+    new_core::settle_heartbeat(&app, 100, A).unwrap();
+    new_core::settle_heartbeat(&app, 100, A).unwrap();
+    assert!(
+        store
+            .heartbeat_journaled_returns(100, A)
+            .unwrap()
+            .is_empty()
+    );
+    let status = store
+        .heartbeat_control(100, A, crate::store::HeartbeatCommand::Status)
+        .unwrap();
+    assert_eq!(status["producer"]["pending"], false, "{status}");
+    assert_eq!(status["producer"]["cursor_entries"], 1, "{status}");
+    // Nothing else was journaled for it.
+    assert_eq!(
+        flag_db(&dir)
+            .query_row("SELECT COUNT(*) FROM journal", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
+}
+
+/// #1785: with the flag, a heartbeat of a conversation this engine owns
+/// still goes to its native session, as before: nothing is journaled.
+#[tokio::test]
+async fn a_heartbeat_batch_of_an_old_engine_conversation_is_unchanged() {
+    let (app, _db, _dir, driver) = flagged_app();
+    let mut receiver = worker(&app, B, true).await.unwrap();
+    let (_report, selected) = heartbeat_batch(&app, B);
+    let _ = workflows::deliver(&app, selected).await;
+    assert!(driver.journal(&key(B)).unwrap().is_empty());
+    assert!(
+        app.shared
+            .store
+            .heartbeat_journaled_returns(100, B)
+            .unwrap()
+            .is_empty()
+    );
+    let handed = queued(&mut receiver);
+    assert_eq!(handed.len(), 1, "the native session took the batch");
+}
+
+/// #1785: a new-core answer for the app is shown once in the conversation
+/// where the human wrote, with this Gateway's receipt in the flag store.
+#[tokio::test]
+async fn a_new_core_answer_is_shown_in_the_app_once_with_a_receipt() {
+    let (mut app, _db, _dir, mut driver) = flagged_app();
+    Arc::get_mut(&mut app.shared).unwrap().config.interaction = Some(
+        serde_json::from_value(json!({"human_id": 100, "chat_id": 100, "topic_id": 1})).unwrap(),
+    );
+    let entry = super::routing::profile(&app.shared).unwrap().entry();
+    app.shared
+        .store
+        .ensure_session(entry, 100, &app.shared.session_defaults)
+        .unwrap();
+    app.shared
+        .store
+        .set_session_codex_thread(entry, "native-entry")
+        .unwrap();
+    let answer = daimon_engine_flag::GatewayDelivery {
+        id: "e-d9".into(),
+        conversation: key(B),
+        surface: "web".into(),
+        destination: key(entry).as_str().into(),
+        message: Some("in-9".into()),
+        text: "the answer".into(),
+        part: 0,
+        parts: 1,
+        receipt: None,
+    };
+    driver.hand_to_gateway(&answer, now()).unwrap();
+    new_core::show_answers(&app);
+    new_core::show_answers(&app);
+    let receipt = driver.gateway_delivery("e-d9").unwrap().unwrap().receipt;
+    assert!(
+        receipt.as_deref().is_some_and(|r| r.starts_with("native:")),
+        "{receipt:?}"
+    );
+    let page = app
+        .shared
+        .store
+        .interaction_presentation_page_publications(100, entry, 0, 0, None, None, None, None, false)
+        .unwrap();
+    let shown: Vec<&Value> = page["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|i| i["kind"] == "integrator_answer")
+        .collect();
+    assert_eq!(shown.len(), 1, "{page}");
+    assert!(
+        shown[0]["preview"]
+            .as_str()
+            .unwrap()
+            .ends_with("the answer"),
+        "{page}"
+    );
+}

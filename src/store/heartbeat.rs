@@ -2,6 +2,7 @@
 use super::*;
 pub(in crate::store) mod lanes;
 pub use lanes::HeartbeatLane;
+mod bridge;
 mod delegation;
 mod executions;
 pub(in crate::store) use delegation::{

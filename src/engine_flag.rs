@@ -24,8 +24,8 @@ use std::time::Instant;
 
 use anyhow::{Context, Result};
 use daimon_engine_flag::{
-    Admission, ConversationKey, EffectAdmission, Engine, EventKind, FlagStore, JournalEntry,
-    Obligation, ObligationEvent,
+    Admission, ConversationKey, EffectAdmission, Engine, EventKind, FlagStore, GatewayDelivery,
+    JournalEntry, Obligation, ObligationEvent,
 };
 pub(crate) use daimon_engine_flag::{EntryPoint, IngressKind};
 use serde::Deserialize;
@@ -579,6 +579,24 @@ impl EngineFlag {
         Ok(self
             .with(|s| s.claim(Engine::Old, now(), limit))?
             .unwrap_or_default())
+    }
+
+    /// Answers of new-core conversations this Gateway has not shown yet in
+    /// the app (#1785).
+    pub(crate) fn gateway_pending(&self, limit: usize) -> Result<Vec<GatewayDelivery>> {
+        Ok(self.with(|s| s.gateway_pending(limit))?.unwrap_or_default())
+    }
+
+    /// One of them is shown: this Gateway's receipt, written once.
+    pub(crate) fn gateway_delivered(&self, id: &str, receipt: &str) -> Result<()> {
+        self.with(|s| s.gateway_delivered(id, receipt, now()))?;
+        Ok(())
+    }
+
+    /// Whether the conversation's journal item under `dedup` was applied by
+    /// its owner (`None`: no such item, or compacted once applied).
+    pub(crate) fn journal_applied(&self, k: SessionKey, dedup: &str) -> Result<Option<bool>> {
+        Ok(self.with(|s| s.journal_applied(&key(k), dedup))?.flatten())
     }
 }
 
