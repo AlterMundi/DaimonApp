@@ -36,6 +36,11 @@
 #  36-37 (r11) a staged entry.json.next that cannot be installed (its backup or its rename failing) never lets the
 #    target start: recovered on the source, staged file kept, exit 5; the media check is of the active config, after
 #    any hook; a listed entry with no guard anywhere stays pending (exit 5), on --resume and a named deploy.
+#  38-42 (r12) every check reads the store the target opens: an active or staged config (or a hook) naming another
+#    store directory is refused (kept on the source); a failed switch, or a failed set-aside of the staged file,
+#    restores and verifies the source's own entry.json before any start on it (else left stopped) and puts the
+#    staged file back on its own; a failed start whose source config cannot be restored is not rolled back
+#    automatically; any pin written is reloaded before current moves, also with no guard.
 #  SabioAstra's r7 and r8 probes, kept verbatim: scripts/sabioastra-1838-r7-probes.sh and -r8-probes.sh
 #  DEPLOY_CORE_SH (from the repository root).
 set -u
@@ -137,19 +142,25 @@ P
 #!/bin/sh
 for a; do last=\$a; done
 case "\$last" in *daimon-x/entry.json.before-*) [ -e $T/ctl/fail-cp-before ] && exit 1;; esac
+# ctl/fail-cp-restore: a copy FROM x's entry.json.before-* (the source's configuration put back) fails.
+src=; prev=; for a; do src=\$prev; prev=\$a; done
+case "\$src" in *daimon-x/entry.json.before-*) [ -e $T/ctl/fail-cp-restore ] && exit 1;; esac
 exec /usr/bin/cp "\$@"
 S
   cat > $T/stub/mv <<S
 #!/bin/sh
 for a; do last=\$a; done
 case "\$last" in */daimon-x/entry.json) [ -e $T/ctl/fail-mv-entry ] && exit 1;; esac
+# ctl/fail-mv-next: putting x's staged file back fails; ctl/fail-mv-aside: setting it aside fails.
+case "\$last" in */daimon-x/entry.json.next) [ -e $T/ctl/fail-mv-next ] && exit 1;; esac
+case "\$last" in */daimon-x/entry.json.next.installed-*) [ -e $T/ctl/fail-mv-aside ] && exit 1;; esac
 exec /usr/bin/mv "\$@"
 S
   chmod +x $T/stub/systemctl $T/stub/curl $T/stub/cp $T/stub/mv
   local n port=0
   for n in x y; do
     port=$((port+1)); S=$ST/daimon-$n; mkdir -p $S/core
-    printf '{"status":"127.0.0.1:%s","conversation":{"id":"c%s"},"adapter":{"program":"%s/current/bin/daimon-entry"}}\n' $port $n $R > $S/entry.json
+    printf '{"dir":"%s/core","status":"127.0.0.1:%s","conversation":{"id":"c%s"},"adapter":{"program":"%s/current/bin/daimon-entry"}}\n' $S $port $n $R > $S/entry.json
     printf '[Service]\nExecStart=%s/current/bin/daimon-entry %s/entry.json\n' $R $S > $U/daimon-$n.service
     printf '[Service]\nExecStart=%s/current/bin/daimon-entry relay\n' $R > $U/daimon-$n-relay.service
     python3 -I - "$S/core/core.sqlite" <<'P'
@@ -594,6 +605,100 @@ ok "named deploy: exit 5, pending B x" '[ $rc = 5 ] && grep -q "FAILURE x: pendi
 cp $R/A/scripts/core_rollback_guard.py $R/
 deploy --resume
 ok "with the guard beside the script: held (exit 3), still pending" '[ $rc = 3 ] && grep -q "x: HELD for a human decision" $T/run.log && [ "$(cat $R/held-pending | tr "\n" " ")" = "B x " ]'
+
+# r12 helpers. only_x: the sandbox without y. staged_x: x's staged config, marked. held_store DIR: a store there
+# with o1 held. xstarts: how many times x was started in this deploy.
+only_x() { rm -rf $ST/daimon-y $U/daimon-y.service $U/daimon-y-relay.service; }
+staged_x() { python3 -I -c "import json,sys;c=json.load(open(sys.argv[1]));c['staged']=1;open(sys.argv[2],'w').write(json.dumps(c))" $ST/daimon-x/entry.json $ST/daimon-x/entry.json.next; }
+held_store() { mkdir -p $1 && cp $ST/daimon-x/core/core.sqlite $1/ && python3 -I $T/hold.py $1/core.sqlite 1; }
+setdir() { python3 -I -c "import json,sys;c=json.load(open(sys.argv[1]));c['dir']=sys.argv[2];open(sys.argv[1],'w').write(json.dumps(c))" "$1" "$2"; }
+xstarts() { grep -c "start daimon-x-relay daimon-x " $T/systemctl.log; }
+
+for where in staged active; do
+  echo "== 38-$where (r12 #1): the $where config opens another store (held there): refused before the stop"
+  sandbox s38-$where A B clear
+  cp $R/A/scripts/core_rollback_guard.py $R/
+  held_store $ST/daimon-x/restored
+  staged_x
+  case $where in staged) setdir $ST/daimon-x/entry.json.next $ST/daimon-x/restored;; active) setdir $ST/daimon-x/entry.json $ST/daimon-x/restored;; esac
+  deploy --rollback
+  ok "$where: exit 5, x not stopped and pinned to A, pending; y moved" '[ $rc = 5 ] && grep -q "FAILURE x: not moved to B: entry.json.* opens the store in .*restored" $T/run.log && ! grep -q "stop daimon-x " $T/systemctl.log && [ "$(xstarts)" = 0 ] && pinned x A && grep -qx x $R/held-pending && oncurrent y'
+done
+echo "== 38-resume (r12, own pass): a named deploy of a listed entry whose staged config opens another store"
+sandbox s38-resume A B clear
+only_x; cp $R/A/scripts/core_rollback_guard.py $R/
+printf 'B\nx\n' > $R/held-pending
+staged_x; setdir $ST/daimon-x/entry.json.next $ST/daimon-x/restored
+held_store $ST/daimon-x/restored
+deploy B
+ok "refused before any stop or start, kept pending" '[ $rc = 5 ] && grep -q "FAILURE x: not moved to B: entry.json.next opens the store in" $T/run.log && ! grep -q "stop daimon-x " $T/systemctl.log && [ "$(xstarts)" = 0 ] && grep -qx x $R/held-pending'
+echo "== 38-unchanged (r12, own pass): a listed entry already on the target whose config opens another store (held there)"
+sandbox s38-unchanged B none clear
+only_x; cp $R/A/scripts/core_rollback_guard.py $R/
+held_store $ST/daimon-x/restored; setdir $ST/daimon-x/entry.json $ST/daimon-x/restored
+printf 'B\nx\n' > $R/held-pending
+deploy --resume
+ok "--resume: exit 5, kept (the guard could not be bound to the store it opens), never cleared" '[ $rc = 5 ] && grep -q "FAILURE x: its checks cannot be bound to its store" $T/run.log && [ "$(cat $R/held-pending | tr "\n" " ")" = "B x " ]'
+
+echo "== 38-hook (r12 #1): a hook points the installed config at another store: the source's config back, x on A"
+sandbox s38-hook A B clear
+cp $R/A/scripts/core_rollback_guard.py $R/
+held_store $ST/daimon-x/restored
+staged_x
+printf '#!/bin/sh\npython3 -I -c "import json,sys;p=sys.argv[1];c=json.load(open(p));c[\\"dir\\"]=sys.argv[2];open(p,\\"w\\").write(json.dumps(c))" "$1/entry.json" "$1/restored"\n' > $ST/daimon-x/entry.json.next.hook
+chmod +x $ST/daimon-x/entry.json.next.hook
+deploy --rollback
+ok "exit 5, not bound to the checked store, entry.json the source's, staged kept, back on A, never on B" '[ $rc = 5 ] && grep -q "FAILURE x: the configuration it would start with is not bound to the checked store" $T/run.log && cmp -s $ST/daimon-x/entry.json $ST/daimon-x/entry.json.before-B && [ -e $ST/daimon-x/entry.json.next ] && grep -q "back on A: session=open" $T/run.log && nob && pinned x A && grep -qx x $R/held-pending'
+
+# r12 #2: x alone, staged; its hook arms a failure of the next reload (the switch's).
+r12_switch() {
+  sandbox $1 A B clear
+  only_x; staged_x
+  printf '#!/bin/sh\ntouch %s/ctl/fail-daemon-reload-once\n' $T > $ST/daimon-x/entry.json.next.hook; chmod +x $ST/daimon-x/entry.json.next.hook
+}
+echo "== 39-plain (r12 #2): the switch fails: the source's config and pins back, verified, the staged file back"
+r12_switch s39-plain
+deploy --rollback
+ok "exit 5, restored (entry.json = before-B, staged back), back on A, never on B" '[ $rc = 5 ] && grep -q "FAILURE x: the switch to B, its reload or current failed; its entry.json and pins to A are restored; the staged file is back as entry.json.next" $T/run.log && cmp -s $ST/daimon-x/entry.json $ST/daimon-x/entry.json.before-B && [ -e $ST/daimon-x/entry.json.next ] && grep -q "back on A: session=open" $T/run.log && nob && pinned x A && grep -qx x $R/held-pending'
+echo "== 39-cp (r12 #2): the switch fails and the source's config cannot be copied back: left stopped, never started"
+r12_switch s39-cp
+touch $T/ctl/fail-cp-restore
+deploy --rollback
+ok "exit 5, x never started (not on A with the staged config, not on B), left stopped, staged back, pending" '[ $rc = 5 ] && grep -q "FAILURE x: the switch to B failed and the source.s entry.json could not be restored (kept: .*entry.json.before-B.*); left stopped.*the staged file is back as entry.json.next" $T/run.log && [ "$(xstarts)" = 0 ] && [ -e $ST/daimon-x/entry.json.next ] && grep -qx x $R/held-pending'
+echo "== 39-mv (r12 #2): the switch fails and the staged file cannot be put back: said, the source recovered"
+r12_switch s39-mv
+touch $T/ctl/fail-mv-next
+deploy --rollback
+ok "exit 5, back on A with its own config, the staged file named where it is" '[ $rc = 5 ] && grep -q "the staged file could NOT be put back (it is entry.json.next.installed-B)" $T/run.log && cmp -s $ST/daimon-x/entry.json $ST/daimon-x/entry.json.before-B && [ -e $ST/daimon-x/entry.json.next.installed-B ] && grep -q "back on A: session=open" $T/run.log && nob && grep -qx x $R/held-pending'
+
+echo "== 40 (r12 #2): the staged file cannot be set aside after its checks: never a start on B, back on A"
+sandbox s40 A B clear
+only_x; staged_x
+touch $T/ctl/fail-mv-aside
+deploy --rollback
+ok "exit 5, the source's config back, staged kept, back on A, never on B, pending" '[ $rc = 5 ] && grep -q "FAILURE x: the staged entry.json.next could not be set aside after its checks; entry.json is the source.s (the staged file is kept)" $T/run.log && cmp -s $ST/daimon-x/entry.json $ST/daimon-x/entry.json.before-B && [ -e $ST/daimon-x/entry.json.next ] && grep -q "back on A: session=open" $T/run.log && nob && pinned x A && grep -qx x $R/held-pending'
+
+echo "== 41 (r12, own pass): a failed start whose source config cannot be restored is not rolled back automatically"
+sandbox s41 A B clear
+only_x; staged_x
+touch $T/ctl/fence-x-on-B $T/ctl/fail-cp-restore
+deploy B
+ok "exit 5, NO auto-rollback (it would start A on B's config), current B, pending" '[ $rc = 5 ] && grep -q "could NOT be restored after the failed start" $T/run.log && grep -q "NO auto-rollback" $T/run.log && ! grep -q "auto-rollback to A" $T/run.log && [ "$(readlink $R/current)" = B ] && grep -qx x $R/held-pending'
+
+echo "== 42 (r12 #3): with no guard, the pins written for a listed entry are still reloaded before current moves"
+sandbox s42 B none clear
+only_x
+cp -a $R/B $R/C; echo '# C' >> $R/C/bin/daimon-entry
+printf 'B\nx\n' > $R/held-pending
+touch $T/ctl/fail-daemon-reload-once
+deploy C
+ok "B -> C: the reload was asked and failed: aborted, current B, pending B x" '[ $rc = 5 ] && grep -q "ABORTED: the service manager did not reload the pins" $T/run.log && [ "$(readlink $R/current)" = B ] && [ "$(cat $R/held-pending | tr "\n" " ")" = "B x " ] && grep -q "$R/B/bin/daimon-entry" $U/daimon-x.service'
+sandbox s42b A B clear
+only_x; rm -rf $R/A/scripts
+printf 'B\nx\n' > $R/held-pending
+touch $T/ctl/fail-daemon-reload-once
+deploy B
+ok "A -> B with A's guard unavailable: aborted at the reload, current A" '[ $rc = 5 ] && grep -q "ABORTED: the service manager did not reload the pins" $T/run.log && [ "$(readlink $R/current)" = A ]'
 
 [ $fail = 0 ] || { echo "deploy held guard: FAILED"; exit 1; }
 echo "deploy held guard: ok"

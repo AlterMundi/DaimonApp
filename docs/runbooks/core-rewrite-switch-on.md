@@ -445,8 +445,25 @@ root, run SabioAstra's r7 and r8 reproductions on the same fixtures). With it:
   kept, the entry is started again on its source (checked) and the deploy
   fails (exit 5, pending): the target is never started on a configuration
   that was not installed. The staged file is set aside
-  (`entry.json.next.installed-RELEASE`) only once every check has passed,
-  and put back if the switch then fails.
+  (`entry.json.next.installed-RELEASE`) only once every check has passed
+  (verified: a failed set-aside is a FAILURE on the source, never a start on
+  the target), and put back on its own if the switch then fails.
+- Every check reads the entry's canonical store, `~/.local/state/daimon-N/core`
+  (the guard, `rollback-safe` and `rollback-check` alike), so the
+  configuration the target starts with must open it: an active or staged
+  `entry.json` whose `dir` is another directory (or a hook that points it
+  elsewhere) is refused (kept on the source, pending): moving a store is a
+  separate migration, not a deploy.
+- Before any start on the source after its files changed (a failed switch,
+  or a refusal after the staged file was installed), the source's own
+  `entry.json` is put back from `entry.json.before-RELEASE` and its pins
+  restored, each verified, and the reload must succeed; otherwise the entry is
+  left stopped (exit 5, pending) with the surviving files named. After a
+  failed start on the target, if the source's `entry.json` cannot be put
+  back, there is no automatic rollback (it would start the source on the
+  target's configuration).
+- Any pin written before `current` moves is reloaded before it moves,
+  whatever was decided for that entry (held, failed, missing guard, refused).
 - A held or unreadable entry stays pinned there; the log and
   `~/.local/state/daimon-N/rollback-held.txt` say why. Exit codes: 0 done,
   1 a session did not come back open, 3 held, 4 unreadable store, 5 a service
