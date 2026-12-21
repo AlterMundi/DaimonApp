@@ -17,6 +17,8 @@ path = "src/main.rs"
 [dependencies]
 daimon-core = { path = "../daimon-core" }
 daimon-engine-flag = { path = "../daimon-engine-flag" }
+# The attention module (#1823 P3): the same shared driver as the test entry.
+daimon-attention = { path = "../../modules/attention" }
 # R2 into this core: the old engine's bundle translated in place (held start).
 daimon-continuity-bridge = { path = "../daimon-continuity-bridge" }
 # Signed conversation publications to the tribe, shared with the old engine (#1829).
