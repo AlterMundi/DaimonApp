@@ -40,7 +40,7 @@ pub(crate) fn control_secret(config: &Config) -> Result<Option<String>, String> 
 }
 
 /// Whether the header carries the secret (compared in constant time).
-fn authorized(secret: &str, header: Option<&str>) -> bool {
+pub(crate) fn authorized(secret: &str, header: Option<&str>) -> bool {
     let Some(given) = header.and_then(|h| h.strip_prefix("Bearer ")) else {
         return false;
     };
@@ -114,7 +114,7 @@ fn renew(
     Ok(json!({ "previous": current, "session": session }))
 }
 
-fn status_of(e: &CoreError) -> u16 {
+pub(crate) fn status_of(e: &CoreError) -> u16 {
     match e {
         CoreError::Busy(_) | CoreError::StillStopping(..) | CoreError::Rejected(_) => 409,
         CoreError::NoHarness(_) | CoreError::UnknownConversation(_) => 404,
@@ -122,7 +122,7 @@ fn status_of(e: &CoreError) -> u16 {
     }
 }
 
-fn answer(status: u16, error: &str) -> (u16, String) {
+pub(crate) fn answer(status: u16, error: &str) -> (u16, String) {
     (status, json!({ "error": error }).to_string())
 }
 
@@ -205,7 +205,7 @@ fn cli_inner(args: &[String]) -> Result<String, (i32, String)> {
 }
 
 /// The status port the running entry wrote to its `ready_file`.
-fn ready_status(ready: &Path) -> Result<String, String> {
+pub(crate) fn ready_status(ready: &Path) -> Result<String, String> {
     let text = std::fs::read(ready).map_err(|e| format!("ready file {}: {e}", ready.display()))?;
     let v: Value = serde_json::from_slice(&text)
         .map_err(|e| format!("ready file {}: {e}", ready.display()))?;

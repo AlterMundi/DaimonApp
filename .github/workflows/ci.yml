@@ -1041,6 +1041,7 @@ jobs:
           python3 -B scripts/v1_acceptance.py --summary
           python3 -B scripts/v1_acceptance_test.py
           python3 -B scripts/live_probes_test.py
+          python3 -B scripts/core_handoff_seed_test.py
       - name: Build the adapters, the test entry, the suite, the engine flag and the bridge
         run: cargo build --locked -p daimon-adapter-reference -p daimon-entry -p daimon-test-entry -p daimon-conformance -p daimon-adapter-claude -p daimon-adapter-codex -p daimon-adapter-acp -p daimon-adapter-agy-sdk -p daimon-engine-flag -p daimon-continuity-bridge
       - name: Core invariants, one regression per class F1-F16, property tests (§7.5)
