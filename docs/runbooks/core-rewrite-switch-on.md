@@ -332,15 +332,19 @@ The deploy script lives outside the repository; the guard is the patch
 `docs/runbooks/deploy-core-held.patch` (`patch deploy-core.sh <
 docs/runbooks/deploy-core-held.patch`; `scripts/deploy_core_held_test.sh
 [DEPLOY_CORE_SH]` runs a copy through the cases below in a sandbox;
-`scripts/sabioastra-1838-r7-probes.sh DEPLOY_CORE_SH`, from the repository
-root, runs SabioAstra's r7 reproductions on the same fixtures). With it:
+`scripts/sabioastra-1838-r7-probes.sh DEPLOY_CORE_SH` and
+`scripts/sabioastra-1838-r8-probes.sh DEPLOY_CORE_SH`, from the repository
+root, run SabioAstra's r7 and r8 reproductions on the same fixtures). With it:
 
 - One `deploy-core.sh` runs at a time (`releases/daimon-core/.deploy.lock`);
   a second is refused with exit 5 and changes nothing.
 - `current` is published only as a link naming exactly the checked release:
-  if the link cannot be replaced, the deploy aborts (exit 5) before any
-  stop, unpin or start, with `previous` and `held-pending` as they were.
-  Before an entry's target is started, `current` must still name it.
+  `previous` is recorded first (written, then read back as the release
+  `current` named); if that fails the deploy aborts (exit 5) and says what
+  both links name. If `current` then cannot be replaced, `previous` is put
+  back (checked) and the deploy aborts (exit 5) before any stop, unpin or
+  start, with `held-pending` as it was. Before an entry's target is started,
+  `current` must still name it.
 
 - Before `current` moves, every entry that will restart is pinned to the
   release it runs (its `entry.json` and units name that directory, checked),
@@ -357,9 +361,12 @@ root, runs SabioAstra's r7 reproductions on the same fixtures). With it:
   the idle wait leaves the entry started again on the release it ran, and
   that recovery must come back open. The same holds on an automatic rollback.
 - A stop that fails (or leaves a unit active), a switch or reload that fails,
-  or a recovery that does not come back open, keeps the entry on the release
-  it ran and is a **FAILURE** in the log (`FAILURE N: …`, `RECOVERY FAILED`
-  for the recovery), exit 5: a person looks before anything else runs.
+  or a recovery that does not come back, keeps the entry on the release
+  it ran and is a **FAILURE** in the log (`FAILURE N: …`), exit 5: a person
+  looks before anything else runs. Every recovery onto the source is checked
+  like a start (the start command, each unit active, the session open) and
+  logged either `back on SRC: session=open` or `RECOVERY FAILED: not back on
+  SRC (start …; units: …; session=…)`.
   Restoring the source's pins is itself checked; when it fails the entry is
   left stopped rather than started through the wrong link.
 - Every start is checked: the start command, each unit (the entry and, where
@@ -371,14 +378,30 @@ root, runs SabioAstra's r7 reproductions on the same fixtures). With it:
   `/v1/health` to report `rollback.safe == true`, asked at rest (no running
   turn, no pending delivery) immediately before its stop. `false` (with the
   goals named), a missing field, an error, or no answer keeps the entry on
-  its release, not stopped: a FAILURE, exit 5, pending. Pause or settle those
-  goals, then `--resume`. A source release before the field is not asked
-  (the held-message guard decides); nor is a move onto a release with it.
+  its release, not stopped: a FAILURE, exit 5, pending. That answer is only
+  an early refusal: a goal may be admitted between it and the stop. So once
+  the entry and its relay are confirmed stopped (nothing admitted any more),
+  the source release's own binary is asked again on the quiescent store,
+  read only: `daimon-entry rollback-safe ENTRY.json` (exit 0 with
+  `{"safe":true}`; 3 not safe, with the goals; 4 the store could not be
+  read; 2 usage). Anything but exit 0 with `safe` true, including a source
+  binary without the subcommand, starts the entry again on its source
+  (checked) and is a FAILURE, exit 5, pending: nothing is switched. Pause or
+  settle those goals, then `--resume`. A source release before the field is
+  not asked (the held-message guard decides); nor is a move onto a release
+  with it.
 - The idle wait is bounded (`DEPLOY_IDLE_MAX`, 7200 s). A writer the service
   manager shows stopped (inactive or failed) is not waited for: nothing runs
   to interrupt, and the stopped-store guard still decides. A writer that runs
   and never comes to rest is not interrupted: it is kept on its release as a
   FAILURE (exit 5), pending.
+- A failed deploy rolls back automatically to exactly the release it
+  replaced (captured at its start, passed as `--rollback-to REL`; never
+  re-read from `previous`, which another writer may have changed). It keeps
+  `held-pending`, which the rollback then accounts for (each listed entry
+  moved, unchanged, held or failed), and removes it only when every entry is
+  done. A failure in publishing the links is not rolled back automatically:
+  exit 5 for a person.
 - A held or unreadable entry stays pinned there; the log and
   `~/.local/state/daimon-N/rollback-held.txt` say why. Exit codes: 0 done,
   1 a session did not come back open, 3 held, 4 unreadable store, 5 a service

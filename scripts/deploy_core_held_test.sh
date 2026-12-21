@@ -21,6 +21,9 @@
 #  16-20 (#1840) off a wake-class release onto one without it: rollback.safe true at rest proceeds; false,
 #    missing, an error, no JSON or no answer keeps the entry on its release (exit 5, pending); a source before the
 #    field, or a target with it, is not asked.
+#  21-24 (r8) the automatic rollback goes to the captured source, a failed publication puts previous back,
+#    held-pending survives into the rollback, a wake-class source that cannot answer on its stopped store keeps x.
+#  SabioAstra's r7 and r8 probes, kept verbatim: scripts/sabioastra-1838-r7-probes.sh and -r8-probes.sh.
 #  SabioAstra's r7 probes, kept verbatim: scripts/sabioastra-1838-r7-probes.sh DEPLOY_CORE_SH (from the repo root).
 set -u
 SRC=${1:-/srv/development/debian/releases/daimon-core/deploy-core.sh}
@@ -35,7 +38,18 @@ ok() { if eval "$2"; then echo "ok: $1"; else echo "FAIL: $1"; sed 's/^/    | /'
 sandbox() {
   T=$TOP/$1 R=$TOP/$1/daimon-core U=$TOP/$1/home/.config/systemd/user ST=$TOP/$1/home/.local/state
   mkdir -p $R/A/bin $R/A/scripts $R/B/bin $U $ST $T/stub $T/ctl
-  printf '#!/bin/sh\n# daimon-store-features: handover-turn held-originals\n' > $R/A/bin/daimon-entry
+  # A's entry also answers `rollback-safe ENTRY.json` (#1840) from what its health says now (ctl/health-PORT).
+  cat > $R/A/bin/daimon-entry <<A
+#!/bin/sh
+# daimon-store-features: handover-turn held-originals
+if [ "\$1" = rollback-safe ]; then
+  port=\$(python3 -I -c "import json,sys;print(json.load(open(sys.argv[1]))['status'].split(':')[1])" "\$2") || exit 4
+  [ -f $T/ctl/health-\$port ] || { echo '{"safe":false,"error":"no store"}'; exit 4; }
+  exec python3 -I -c "import json,sys
+r = json.load(open(sys.argv[1])).get('rollback', {})
+print(json.dumps(r)); sys.exit(0 if r.get('safe') is True else 3)" $T/ctl/health-\$port
+fi
+A
   printf '#!/bin/sh\n# an older core\n' > $R/B/bin/daimon-entry
   chmod +x $R/A/bin/daimon-entry $R/B/bin/daimon-entry
   cp "$HERE/core_rollback_guard.py" $R/A/scripts/
@@ -227,7 +241,7 @@ echo "== 10 (r6 #2): x becomes held during its wait and its recovery on A fails"
 sandbox s10 A B clear
 touch $T/ctl/hold-x $T/ctl/fail-start-daimon-x
 deploy --rollback
-ok "exit 5, the hold kept and the failed recovery said" '[ $rc = 5 ] && grep -q "x: HELD for a human decision" $T/run.log && grep -q "FAILURE x: RECOVERY FAILED: held, and not back on A" $T/run.log && ! grep -q "started again on A" $T/run.log'
+ok "exit 5, the hold kept and the failed recovery said" '[ $rc = 5 ] && grep -q "x: HELD for a human decision" $T/run.log && grep -q "FAILURE x: RECOVERY FAILED: not back on A" $T/run.log && ! grep -q "started again on A" $T/run.log'
 ok "x pinned to A and pending" 'pinned x A && [ "$(cat $R/held-pending | tr "\n" " ")" = "B x " ]'
 
 echo "== 11 (r6 #3): --resume leaves the staged configuration of a completed entry alone"
@@ -316,6 +330,45 @@ sandbox s20 B none clear
 wake_aware; touch $T/ctl/health-down-1 $T/ctl/health-down-2
 deploy A
 ok "exit 0, x and y on A" '[ $rc = 0 ] && oncurrent x && oncurrent y && ! grep -q "rollback.safe" $T/run.log'
+
+echo "== 21 (r8 #1): the automatic rollback goes to the release this run replaced, not to what previous says"
+sandbox s21 A C clear
+cp -a $R/B $R/C; echo '# third release' >> $R/C/bin/daimon-entry
+# While y starts on B, something writes C into previous.
+sed -i '/^op=/a if [ "$op" = start ] && [ "$1" = daimon-y-relay ] && [ "$(readlink '"$R"'/current)" = B ]; then echo C > '"$R"'/previous; fi' $T/stub/systemctl
+touch $T/ctl/fence-y-on-B
+deploy B
+ok "auto-rollback to A (the captured source), never to C" 'grep -q "auto-rollback to A" $T/run.log && [ "$(readlink $R/current)" = A ] && ! grep -q "current: B -> C" $T/run.log'
+
+echo "== 22 (r8 #1): a failed publication puts previous back"
+sandbox s22 A C clear
+cp -a $R/B $R/C
+mkdir $R/current.tmp
+deploy B
+ok "exit 5, current A, previous C again" '[ $rc = 5 ] && [ "$(readlink $R/current)" = A ] && [ "$(cat $R/previous)" = C ] && grep -q "previous restored to C" $T/run.log'
+
+echo "== 23 (r8 #1): held-pending is kept for the automatic rollback to account for"
+sandbox s23 A B held
+cp -a $R/A $R/D; echo '# an unaware build' > $R/D/bin/daimon-entry; chmod +x $R/D/bin/daimon-entry; rm -rf $R/D/scripts
+touch $T/ctl/fence-y-on-D
+deploy D
+ok "run 1 held x and rolled back to A" 'grep -q "x: HELD for a human decision, not moved to D" $T/run.log && grep -q "auto-rollback to A" $T/run.log'
+ok "the rollback accounted for x (listed, unchanged, open) and y; exit 0, no pending" '[ $rc = 0 ] && grep -q "x: unchanged between D and A" $T/run.log && [ "$(readlink $R/current)" = A ] && [ ! -e $R/held-pending ] && oncurrent y'
+
+echo "== 24 (r8 #2): a wake-class source that cannot answer on its stopped store"
+sandbox s24 A B clear
+wake_aware; health 1 '{"rollback":{"safe":true}}'; health 2 '{"rollback":{"safe":true}}'
+sed -i 's/^if \[ "\$1" = rollback-safe \]; then$/if [ "$1" = rollback-safe ] \&\& false; then/' $R/A/bin/daimon-entry
+deploy --rollback
+ok "exit 5: not safe on the stopped store, back on A, pending" '[ $rc = 5 ] && grep -q "FAILURE x: rollback.safe is not true on its stopped store" $T/run.log && grep -q "back on A: session=open" $T/run.log && pinned x A && grep -qx x $R/held-pending'
+
+echo "== 25 (r8 #2): safe when observed, unsafe by the time the writer is stopped (TOCTOU)"
+sandbox s25 A B clear
+wake_aware; health 1 '{"rollback":{"safe":true,"goals_waiting_behind_routine":[]}}'; health 2 '{"rollback":{"safe":true}}'
+# A goal is admitted behind a routine turn between the health observation and the stop of x's writer.
+sed -i '/^op=/a if [ "$op" = stop ] \&\& [ "$1" = daimon-x ]; then echo '"'"'{"rollback":{"safe":false,"goals_waiting_behind_routine":["g9"]}}'"'"' > '"$T"'/ctl/health-1; fi' $T/stub/systemctl
+deploy --rollback
+ok "exit 5: the stopped store says g9, x recovered on A, nothing switched for x, pending" '[ $rc = 5 ] && grep -q "FAILURE x: rollback.safe is not true on its stopped store (source A said, exit 3: .*g9" $T/run.log && grep -q "back on A: session=open" $T/run.log && pinned x A && grep -qx x $R/held-pending'
 
 [ $fail = 0 ] || { echo "deploy held guard: FAILED"; exit 1; }
 echo "deploy held guard: ok"
