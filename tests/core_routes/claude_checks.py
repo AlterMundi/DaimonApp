@@ -394,6 +394,21 @@ def continuation(w):
     assert out and texts(out['result']) == ['Continuing goal: Write the report (step 1)'], out
 
 
+def init_keeps_background(w):
+    """Claude says system/init with every prompt on the same process: it does
+    not tell the core that a task still running ended (#1801 review r2)."""
+    w.opened()
+    texts(w.run('t1', 'Start it [fixture:background=9000]'))
+    pid = pid_of(w, 'claude.pid')
+    texts(w.run('t2', 'Second'))
+    texts(w.run('t3', 'Third'))
+    w.wait('background', 0.5)
+    assert pid_of(w, 'claude.pid') == pid, 'another Claude'
+    lists = [e['tasks'] for e in w.seen if e.get('event') == 'background']
+    first = lists.index(['work (local_bash)'])
+    assert all(t == ['work (local_bash)'] for t in lists[first:]), lists
+
+
 # 4. Initialization -----------------------------------------------------------
 def gone(w, name='claude.pid'):
     pid = pid_of(w, name)
@@ -530,6 +545,7 @@ CHECKS = [
     ('3 a turn that a tool hook ends stopped early', hook_stop, BOTH, {}),
     ('3 a late result stays with its turn', late_result, BOTH, {}),
     ('3 a continuation owns its answer', continuation, BOTH, {}),
+    ('3 a repeated init leaves the running task listed', init_keeps_background, BOTH, {}),
     ('4 a refused initialize does not open', init_refused, BOTH, {'workspace': 'ws#refuse'}),
     ('4 a refused resume does not open', init_refused, BOTH,
      {'workspace': 'ws#refuse', 'native': '11111111-1111-4111-8111-111111111111'}),

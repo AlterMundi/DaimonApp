@@ -486,6 +486,11 @@ impl Sdk {
         {
             return Vec::new();
         }
+        self.frame(v)
+    }
+
+    /// A frame of Claude's current process.
+    fn frame(&mut self, v: &Value) -> Vec<Native> {
         let mut out = Vec::new();
         match v["type"].as_str().unwrap_or_default() {
             "control_request" => {
@@ -531,8 +536,12 @@ impl Sdk {
                 out.extend(v["uuid"].as_str().and_then(|id| self.settled(id, true)));
             }
             "system" if v["subtype"] == "init" => {
-                // A new process: nothing of the old one's background is left.
-                out.push(Native::Background(Vec::new()));
+                // Claude says init as each prompt starts, not only as its
+                // process does: the tasks it runs are told as they are. A new
+                // process starts with none (`start`), so its first init tells
+                // the core that nothing of the old one's work is left; a later
+                // one on the same process erases nothing that still runs.
+                out.push(Native::Background(self.tasks()));
                 let can = v["capabilities"].as_array();
                 let can = can.is_some_and(|c| c.iter().any(|x| x == "interrupt_cancel_queued_v1"));
                 self.cancels = can;
@@ -877,6 +886,25 @@ mod tests {
         assert!(sdk.idle());
         // Nothing was pending: only the end.
         assert_eq!(sdk.process_ended().len(), 1);
+    }
+
+    /// Claude says `system/init` with every prompt on the same process: it
+    /// does not end the tasks that still run (#1801 review r2, point 2). A
+    /// new process starts with none.
+    #[test]
+    fn a_repeated_init_keeps_the_running_tasks() {
+        let mut sdk = Sdk::default();
+        sdk.background_frame(&json!({
+            "type": "system", "subtype": "background_tasks_changed",
+            "tasks": [{ "task_id": "t1", "task_type": "local_agent", "description": "Review" }],
+        }));
+        let init = json!({ "type": "system", "subtype": "init", "capabilities": [] });
+        assert_eq!(
+            background(&sdk.frame(&init)),
+            vec![vec!["Review (local_agent)".to_string()]]
+        );
+        sdk.background.clear(); // as `start` leaves it for a new process
+        assert_eq!(background(&sdk.frame(&init)), vec![Vec::<String>::new()]);
     }
 
     fn echo(blocks: &[&str], text: &str) -> bool {
