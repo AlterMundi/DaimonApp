@@ -354,6 +354,22 @@ impl Core {
             .collect()
     }
 
+    /// The original a conversation holds under a dedup key, with its phase
+    /// and reception time: how a module finds the original it admitted in a
+    /// commit (#1823), whatever became of it.
+    pub fn original_by_dedup(
+        &self,
+        conversation: &ConversationId,
+        dedup: &str,
+    ) -> Option<(OriginalId, Phase, Timestamp)> {
+        let id = self
+            .state
+            .dedup
+            .get(&(conversation.clone(), dedup.to_string()))?;
+        let o = self.state.originals.get(id)?;
+        Some((o.id.clone(), o.phase.clone(), o.receipts.reception))
+    }
+
     /// The originals whose surface dedup key starts with `prefix` and that no
     /// automatic step changes any more (terminal, or covered by a result that
     /// had nothing for them): their conversation, dedup key and phase. For an

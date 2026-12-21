@@ -325,6 +325,10 @@ version = "0.1.0"
 dependencies = [
  "daimon-core",
  "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror",
 ]
 
 [[package]]

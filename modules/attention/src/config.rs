@@ -1,0 +1,307 @@
+//! The attention configuration of one conversation (design §5.6): its
+//! sources, batch and backlog bounds and wake budget, validated at load.
+
+use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
+
+/// How serious an item is. Unknown words read as no severity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Severity {
+    /// Information only.
+    Info,
+    /// Worth a look.
+    Notice,
+    /// A problem.
+    Warning,
+    /// A serious problem.
+    Critical,
+}
+
+impl Severity {
+    /// Reads a producer's word (`error` and `high` read as critical).
+    pub fn parse(word: &str) -> Option<Self> {
+        match word.to_ascii_lowercase().as_str() {
+            "info" | "information" | "low" | "ok" => Some(Self::Info),
+            "notice" | "medium" => Some(Self::Notice),
+            "warning" | "warn" => Some(Self::Warning),
+            "critical" | "error" | "high" | "fatal" => Some(Self::Critical),
+            _ => None,
+        }
+    }
+}
+
+/// What a report file contributes (design §5.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Projection {
+    /// The selected fields, whole: one item.
+    #[default]
+    Whole,
+    /// A selected field holding incidents is one item per incident, by its
+    /// actionable identity (the #1514 rule); any other field is one item.
+    IncidentSet,
+    /// A `daimon.attention-report/v1` document: its `items`.
+    AttentionReport,
+}
+
+/// The kind of a source and what it reads.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SourceKind {
+    /// A level-triggered document a host producer rewrites.
+    ReportFile {
+        /// Absolute path of the document.
+        path: PathBuf,
+        /// JSON pointers of the significant fields.
+        pointers: Vec<String>,
+        /// How the fields become items.
+        #[serde(default)]
+        projection: Projection,
+    },
+    /// The clock: one occurrence per slot, never a catch-up burst.
+    Schedule {
+        /// A slot every this many milliseconds.
+        #[serde(default)]
+        every_ms: Option<u64>,
+        /// Or slots at these UTC times of day (`HH:MM`).
+        #[serde(default)]
+        utc_slots: Vec<String>,
+        /// What the conversation reads at each slot.
+        text: String,
+    },
+}
+
+/// One source of a conversation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SourceConfig {
+    /// Its id, stable: it names the source in keys and cursors.
+    pub id: String,
+    /// What it reads.
+    #[serde(flatten)]
+    pub kind: SourceKind,
+    /// Items below this severity are not offered (none: all are).
+    #[serde(default)]
+    pub min_severity: Option<Severity>,
+    /// An item still open is offered again after this long (none: never).
+    #[serde(default)]
+    pub remind_after_ms: Option<u64>,
+    /// The source promises every crossing (allowed only for replayable
+    /// input, design §10.2).
+    #[serde(default)]
+    pub every_crossing: bool,
+    /// The version of its instructions (a digest), pinned in every batch.
+    #[serde(default)]
+    pub instructions_version: Option<String>,
+}
+
+/// Bounds of one batch (design §9.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BatchLimits {
+    /// Members of one batch.
+    #[serde(default = "four")]
+    pub max_items: usize,
+    /// Inline text of one batch, in bytes.
+    #[serde(default = "inline")]
+    pub max_inline_bytes: usize,
+}
+
+impl Default for BatchLimits {
+    fn default() -> Self {
+        Self {
+            max_items: four(),
+            max_inline_bytes: inline(),
+        }
+    }
+}
+
+/// Bounds of each source's share of the backlog.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BacklogLimits {
+    /// Occurrences per source.
+    #[serde(default = "backlog_items")]
+    pub max_items: usize,
+    /// Bytes of text per source.
+    #[serde(default = "backlog_bytes")]
+    pub max_bytes: usize,
+}
+
+impl Default for BacklogLimits {
+    fn default() -> Self {
+        Self {
+            max_items: backlog_items(),
+            max_bytes: backlog_bytes(),
+        }
+    }
+}
+
+fn four() -> usize {
+    4
+}
+fn inline() -> usize {
+    MAX_INLINE_BYTES
+}
+fn backlog_items() -> usize {
+    32
+}
+fn backlog_bytes() -> usize {
+    32 * 1024
+}
+fn interval() -> u64 {
+    30_000
+}
+fn stuck() -> u64 {
+    3_600_000
+}
+fn wakes() -> u32 {
+    12
+}
+
+/// The largest inline text of one batch.
+pub const MAX_INLINE_BYTES: usize = 16 * 1024;
+/// The most sources of one conversation.
+pub const MAX_SOURCES: usize = 16;
+
+/// The attention configuration of one conversation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttentionConfig {
+    /// The conversation.
+    pub conversation: String,
+    /// How often the sources are read.
+    #[serde(default = "interval")]
+    pub interval_ms: u64,
+    /// Admitted attention work older than this without settling is raised
+    /// in health (never dismissed).
+    #[serde(default = "stuck")]
+    pub stuck_after_ms: u64,
+    /// New batches per rolling hour (the wake budget).
+    #[serde(default = "wakes")]
+    pub max_wakes_per_hour: u32,
+    /// Bounds of one batch.
+    #[serde(default)]
+    pub batch: BatchLimits,
+    /// Bounds of each source's backlog share.
+    #[serde(default)]
+    pub backlog: BacklogLimits,
+    /// The sources.
+    #[serde(default)]
+    pub sources: Vec<SourceConfig>,
+}
+
+impl AttentionConfig {
+    /// Refuses a configuration the module cannot honour.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.conversation.is_empty() {
+            return Err("attention needs its conversation".into());
+        }
+        if self.interval_ms == 0 {
+            return Err("interval_ms must be at least 1".into());
+        }
+        if !(1..=1024).contains(&self.max_wakes_per_hour) {
+            return Err("max_wakes_per_hour must be 1 to 1024".into());
+        }
+        if !(1..=16).contains(&self.batch.max_items) {
+            return Err("batch.max_items must be 1 to 16".into());
+        }
+        if !(256..=MAX_INLINE_BYTES).contains(&self.batch.max_inline_bytes) {
+            return Err(format!(
+                "batch.max_inline_bytes must be 256 to {MAX_INLINE_BYTES}"
+            ));
+        }
+        if self.backlog.max_items == 0 || self.backlog.max_bytes < 256 {
+            return Err("the backlog bounds are too small".into());
+        }
+        if self.sources.len() > MAX_SOURCES {
+            return Err(format!("at most {MAX_SOURCES} sources"));
+        }
+        let mut ids = std::collections::BTreeSet::new();
+        for s in &self.sources {
+            let valid = !s.id.is_empty()
+                && s.id.len() <= 64
+                && s.id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+            if !valid || !ids.insert(&s.id) {
+                return Err(format!("source id {:?} is invalid or repeated", s.id));
+            }
+            if s.remind_after_ms == Some(0) {
+                return Err(format!(
+                    "source {}: remind_after_ms must be at least 1",
+                    s.id
+                ));
+            }
+            match &s.kind {
+                SourceKind::ReportFile { path, pointers, .. } => {
+                    if s.every_crossing {
+                        // A mutable report cannot replay a crossing once a
+                        // full backlog drains (design §10.2).
+                        return Err(format!(
+                            "source {}: a report file cannot promise every crossing",
+                            s.id
+                        ));
+                    }
+                    if !path.is_absolute() {
+                        return Err(format!("source {}: the path must be absolute", s.id));
+                    }
+                    if pointers.is_empty()
+                        || pointers.len() > 16
+                        || pointers
+                            .iter()
+                            .any(|p| !p.starts_with('/') || p.len() > 256)
+                    {
+                        return Err(format!(
+                            "source {}: one to sixteen JSON pointers, each from /",
+                            s.id
+                        ));
+                    }
+                }
+                SourceKind::Schedule {
+                    every_ms,
+                    utc_slots,
+                    text,
+                } => {
+                    if s.every_crossing {
+                        return Err(format!(
+                            "source {}: a schedule has no crossings to promise",
+                            s.id
+                        ));
+                    }
+                    match (every_ms, utc_slots.is_empty()) {
+                        (Some(ms), true) if *ms > 0 => {}
+                        (None, false) => {
+                            for slot in utc_slots {
+                                crate::schedule::slot_minutes(slot).ok_or_else(|| {
+                                    format!("source {}: slot {slot:?} is not HH:MM", s.id)
+                                })?;
+                            }
+                        }
+                        _ => {
+                            return Err(format!(
+                                "source {}: a schedule needs every_ms or utc_slots, not both",
+                                s.id
+                            ));
+                        }
+                    }
+                    if text.trim().is_empty() || text.len() > 4096 {
+                        return Err(format!("source {}: the text must be 1 to 4096 bytes", s.id));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The digest every commit binds (a changed configuration refuses a
+    /// poll that read the old one).
+    pub fn digest(&self) -> String {
+        let canonical = serde_json::to_vec(self).unwrap_or_default();
+        format!("sha256:{:x}", Sha256::digest(canonical))
+    }
+
+    /// The source of this id.
+    pub fn source(&self, id: &str) -> Option<&SourceConfig> {
+        self.sources.iter().find(|s| s.id == id)
+    }
+}
