@@ -326,7 +326,10 @@ exit 4, the store exists but cannot be read (locked, corrupt), which also keeps
 the entry where it is but is an error to look at, not a hold. Every release from
 this one on ships the guard in `scripts/`; it may also be installed beside the
 deploy script (`releases/daimon-core/core_rollback_guard.py`), which it then
-prefers. Tests: `scripts/core_rollback_guard_test.py`.
+prefers. Install it there before the patched deploy script runs: an entry
+`held-pending` names whose releases (target, source, previous) ship no guard
+cannot leave the list without one (a FAILURE, exit 5). Tests:
+`scripts/core_rollback_guard_test.py`.
 
 The deploy script lives outside the repository; the guard is the patch
 `docs/runbooks/deploy-core-held.patch` (`patch deploy-core.sh <
@@ -406,11 +409,12 @@ root, run SabioAstra's r7 and r8 reproductions on the same fixtures). With it:
   format (its `bin/daimon-entry` carries `daimon-entry rollback-check`) onto
   one without it, the stopped entry is asked by the source release's own
   `daimon-entry rollback-check` (above: it reads a private copy and writes
-  nothing), on `entry.json.next` when one is staged (the configuration the
+  nothing), on the `entry.json` that is active once a staged
+  `entry.json.next` is installed and its hook has run (the configuration the
   target starts with, which must leave out `max_file_bytes` and
-  `incoming_max_bytes`), else on `entry.json`. Anything but exit 0 with
-  `{"ok":true}` starts the entry again on its source (checked) and is a
-  FAILURE, exit 5, pending. A move onto a release with the format is not
+  `incoming_max_bytes`). Anything but exit 0 with `{"ok":true}` puts the
+  source's `entry.json` back (the staged file is kept), starts the entry
+  again on its source (checked) and is a FAILURE, exit 5, pending. A move onto a release with the format is not
   asked, nor is a source without it (it holds no such receipts). The relay
   unit's `--download-api`, `--max-download` and `--getfile-timeout` are not
   rewritten by the deploy: remove them first (step 5 above); an earlier
@@ -431,7 +435,18 @@ root, run SabioAstra's r7 and r8 reproductions on the same fixtures). With it:
   the entry on that release and asks the guard for the real move.
 - A listed entry leaves `held-pending` only when the guard lets its store be
   on the target, also when it is already there (unchanged): otherwise it is
-  held again (exit 3).
+  held again (exit 3). With no guard to ask (none beside the script, none in
+  the releases involved) it is a FAILURE (exit 5) and stays pending: a
+  missing guard is never a pass for it.
+- A staged `entry.json.next` is installed before anything checks what the
+  target starts with: copied aside as `entry.json.before-RELEASE`, then
+  copied in and renamed over `entry.json`, each step verified. If any step
+  fails, `entry.json` stays the source's, the staged file and its hook are
+  kept, the entry is started again on its source (checked) and the deploy
+  fails (exit 5, pending): the target is never started on a configuration
+  that was not installed. The staged file is set aside
+  (`entry.json.next.installed-RELEASE`) only once every check has passed,
+  and put back if the switch then fails.
 - A held or unreadable entry stays pinned there; the log and
   `~/.local/state/daimon-N/rollback-held.txt` say why. Exit codes: 0 done,
   1 a session did not come back open, 3 held, 4 unreadable store, 5 a service

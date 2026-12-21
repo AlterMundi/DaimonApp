@@ -31,7 +31,11 @@
 #    target leaves held-pending only if the guard passes.
 #  33-35 (#1844) onto a release without the media format, the source's rollback-check on the stopped entry: a
 #    blocker (or any answer but {"ok":true}) keeps it on its source (exit 5, pending); ok moves it, checking a
-#    staged entry.json.next; a target with the format, or a source without the subcommand, is not asked.
+#    staged entry.json.next once installed; a target with the format, or a source without the subcommand, is not
+#    asked.
+#  36-37 (r11) a staged entry.json.next that cannot be installed (its backup or its rename failing) never lets the
+#    target start: recovered on the source, staged file kept, exit 5; the media check is of the active config, after
+#    any hook; a listed entry with no guard anywhere stays pending (exit 5), on --resume and a named deploy.
 #  SabioAstra's r7 and r8 probes, kept verbatim: scripts/sabioastra-1838-r7-probes.sh and -r8-probes.sh
 #  DEPLOY_CORE_SH (from the repository root).
 set -u
@@ -62,6 +66,8 @@ fi
 if [ "\$1" = rollback-check ]; then
   port=\$(python3 -I -c "import json,sys;print(json.load(open(sys.argv[1]))['status'].split(':')[1])" "\$2") || exit 1
   echo "\$2" > $T/ctl/rbcheck-asked-\$port
+  # As the real one: a setting an earlier entry refuses blocks.
+  if grep -q '"max_file_bytes"' "\$2"; then echo '{"ok":false,"blockers":["remove \`max_file_bytes\` from the configuration"]}'; exit 1; fi
   [ -f $T/ctl/rbcheck-\$port ] || { echo '{"ok":false,"error":"no store"}'; exit 1; }
   echo 'a warning on stderr' >&2
   exec python3 -I -c "import json,sys
@@ -125,7 +131,21 @@ c.execute("update docs set body=? where kind='original' and id='o1'",
           (json.dumps({"id": "o1", "conversation": "cx", "held": sys.argv[2] == "1", "phase": {"phase": "unanswered", "turn": "t1"}}),))
 c.commit()
 P
-  chmod +x $T/stub/systemctl $T/stub/curl
+  # cp and mv: ctl/fail-cp-before fails the copy of x's entry.json to entry.json.before-*, ctl/fail-mv-entry a
+  # rename onto x's entry.json; everything else is the real command.
+  cat > $T/stub/cp <<S
+#!/bin/sh
+for a; do last=\$a; done
+case "\$last" in *daimon-x/entry.json.before-*) [ -e $T/ctl/fail-cp-before ] && exit 1;; esac
+exec /usr/bin/cp "\$@"
+S
+  cat > $T/stub/mv <<S
+#!/bin/sh
+for a; do last=\$a; done
+case "\$last" in */daimon-x/entry.json) [ -e $T/ctl/fail-mv-entry ] && exit 1;; esac
+exec /usr/bin/mv "\$@"
+S
+  chmod +x $T/stub/systemctl $T/stub/curl $T/stub/cp $T/stub/mv
   local n port=0
   for n in x y; do
     port=$((port+1)); S=$ST/daimon-$n; mkdir -p $S/core
@@ -289,6 +309,9 @@ ok "--resume again: x unchanged but fenced, still pending (exit 1)" '[ $rc = 1 ]
 deploy B
 ok "naming B: still not done (exit 1, pending kept)" '[ $rc = 1 ] && [ "$(cat $R/held-pending | tr "\n" " ")" = "B x " ]'
 rm -f $T/ctl/fence-x-on-B
+deploy --resume
+ok "once open, with no guard to ask (x is on B, which ships none): exit 5, still pending (r11)" '[ $rc = 5 ] && grep -q "FAILURE x: pending, and noguard" $T/run.log && [ "$(cat $R/held-pending | tr "\n" " ")" = "B x " ]'
+cp $R/A/scripts/core_rollback_guard.py $R/
 deploy --resume
 ok "once open: exit 0, pending gone" '[ $rc = 0 ] && [ ! -e $R/held-pending ]'
 
@@ -513,13 +536,13 @@ rbcheck 1 'not json'
 deploy --resume
 ok "an answer that is not {\"ok\":true} also keeps it: exit 5, pending" '[ $rc = 5 ] && grep -q "FAILURE x: rollback-check does not pass" $T/run.log && pinned x A && grep -qx x $R/held-pending'
 
-echo "== 34 (#1844): rollback-check ok: the entries move; a staged entry.json.next is what is checked"
+echo "== 34 (#1844): rollback-check ok: the entries move; a staged entry.json.next is checked once installed"
 sandbox s34 A B clear
 media_aware A
 rbcheck 1 '{"ok":true,"blockers":[]}'; rbcheck 2 '{"ok":true,"blockers":[]}'
 cp $ST/daimon-x/entry.json $ST/daimon-x/entry.json.next
 deploy --rollback
-ok "exit 0, x and y on B, each checked (x on its entry.json.next)" '[ $rc = 0 ] && oncurrent x && oncurrent y && grep -q "rollback-check passes on its stopped store (A, entry.json.next)" $T/run.log && grep -q "rollback-check passes on its stopped store (A, entry.json)" $T/run.log && [ "$(cat $T/ctl/rbcheck-asked-1)" = $ST/daimon-x/entry.json.next ] && [ "$(cat $T/ctl/rbcheck-asked-2)" = $ST/daimon-y/entry.json ]'
+ok "exit 0, x and y on B, each checked on its active entry.json (x's the installed staged one)" '[ $rc = 0 ] && oncurrent x && oncurrent y && [ "$(grep -c "rollback-check passes on its stopped store (A, the active entry.json)" $T/run.log)" = 2 ] && [ "$(cat $T/ctl/rbcheck-asked-1)" = $ST/daimon-x/entry.json ] && [ "$(cat $T/ctl/rbcheck-asked-2)" = $ST/daimon-y/entry.json ] && [ ! -e $ST/daimon-x/entry.json.next ] && [ -e $ST/daimon-x/entry.json.next.installed-B ]'
 
 echo "== 35 (#1844): not asked onto a release that has the media format, nor from a source without it"
 sandbox s35 A B clear
@@ -530,6 +553,47 @@ sandbox s35b A B clear
 # Neither release carries the marker (A's binary would still answer if it were asked).
 deploy --rollback
 ok "source without the subcommand: exit 0, moved, never asked" '[ $rc = 0 ] && oncurrent x && oncurrent y && ! ls $T/ctl/rbcheck-asked-* >/dev/null 2>&1 && ! grep -q "rollback-check" $T/run.log'
+
+# r11: x's active entry.json carries max_file_bytes (A's rollback-check refuses it); the staged one does not.
+r11_sandbox() {
+  sandbox $1 A B clear
+  media_aware A
+  rbcheck 1 '{"ok":true,"blockers":[]}'; rbcheck 2 '{"ok":true,"blockers":[]}'
+  cp $ST/daimon-x/entry.json $ST/daimon-x/entry.json.next
+  python3 -I -c "import json,sys;p=sys.argv[1];c=json.load(open(p));c['max_file_bytes']=1;open(p,'w').write(json.dumps(c))" $ST/daimon-x/entry.json
+}
+# x never started through current (B): every start of x names its own release.
+nob() { ! grep -q "start daimon-x-relay daimon-x | .*x-names-current=[1-9]" $T/systemctl.log; }
+for fault in cp-before mv-entry; do
+  echo "== 36-$fault (r11 #1): the staged config cannot be installed ($fault): the target never starts"
+  r11_sandbox s36-$fault
+  touch $T/ctl/fail-$fault
+  deploy --rollback
+  ok "$fault: exit 5, x recovered on A, never started on B, staged kept, active unchanged, pending; y moved" '[ $rc = 5 ] && grep -q "FAILURE x: entry.json.next could not be installed" $T/run.log && ! grep -q "entry.json.next installed" $T/run.log && grep -q "back on A: session=open" $T/run.log && nob && pinned x A && [ -e $ST/daimon-x/entry.json.next ] && grep -q max_file_bytes $ST/daimon-x/entry.json && grep -qx x $R/held-pending && oncurrent y'
+done
+
+echo "== 36-hook (r11 #1): a hook changes the installed config: the check is of what the target would start with"
+r11_sandbox s36-hook
+printf '#!/bin/sh\npython3 -I -c "import json,sys;p=sys.argv[1];c=json.load(open(p));c[\\"max_file_bytes\\"]=1;open(p,\\"w\\").write(json.dumps(c))" "$1/entry.json"\n' > $ST/daimon-x/entry.json.next.hook
+chmod +x $ST/daimon-x/entry.json.next.hook
+deploy --rollback
+ok "exit 5, the active config refused, entry.json put back, staged kept, x recovered on A, never on B" '[ $rc = 5 ] && grep -q "FAILURE x: rollback-check does not pass on its stopped store (source A said, exit 1: .*max_file_bytes.*the staged file is kept" $T/run.log && cmp -s $ST/daimon-x/entry.json $ST/daimon-x/entry.json.before-B && grep -q "back on A: session=open" $T/run.log && nob && pinned x A && [ -e $ST/daimon-x/entry.json.next ] && grep -qx x $R/held-pending'
+
+echo "== 36-ok (r11 #1): installed and checked: it moves with the staged config"
+r11_sandbox s36-ok
+deploy --rollback
+ok "exit 0, x on B with the staged config (no max_file_bytes), checked on the active entry.json" '[ $rc = 0 ] && oncurrent x && ! grep -q max_file_bytes $ST/daimon-x/entry.json && grep -q "rollback-check passes on its stopped store (A, the active entry.json)" $T/run.log && [ ! -e $ST/daimon-x/entry.json.next ]'
+
+echo "== 37 (r11 #2): a listed entry with no guard anywhere stays pending (case 32 without the guard beside the script)"
+sandbox s37 B none held
+printf 'B\nx\n' > $R/held-pending
+deploy --resume
+ok "--resume: exit 5, x a FAILURE (no guard), pending B x" '[ $rc = 5 ] && grep -q "FAILURE x: pending, and noguard: no core_rollback_guard.py" $T/run.log && ! grep -q "x: unchanged between" $T/run.log && [ "$(cat $R/held-pending | tr "\n" " ")" = "B x " ]'
+deploy B
+ok "named deploy: exit 5, pending B x" '[ $rc = 5 ] && grep -q "FAILURE x: pending, and noguard" $T/run.log && [ "$(cat $R/held-pending | tr "\n" " ")" = "B x " ]'
+cp $R/A/scripts/core_rollback_guard.py $R/
+deploy --resume
+ok "with the guard beside the script: held (exit 3), still pending" '[ $rc = 3 ] && grep -q "x: HELD for a human decision" $T/run.log && [ "$(cat $R/held-pending | tr "\n" " ")" = "B x " ]'
 
 [ $fail = 0 ] || { echo "deploy held guard: FAILED"; exit 1; }
 echo "deploy held guard: ok"
