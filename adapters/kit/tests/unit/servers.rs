@@ -250,6 +250,40 @@ fn memory_and_home_custody_check_the_binding() {
     }
 }
 
+/// #1785: the Gateway's controller is given to the conversation's own topic
+/// in its chat, with that topic written in; a list cannot name another.
+#[test]
+fn gateway_controller_custody_writes_in_the_own_conversation() {
+    let dir = tempfile::tempdir().expect("dir");
+    let config = private(dir.path(), "gateway.toml", "x = 1");
+    let custody = json!({ "kind": "gateway_controller", "config": config, "chat_id": 100 });
+    let list = parse(&json!([{ "name": "gateway", "command": "/bin/sh", "custody": custody }]));
+    let list = list.expect("valid list");
+    let own = ready(&list, "100:8").expect("current").expect("selected");
+    let Transport::Stdio { args, .. } = own.transport else {
+        panic!("not a program")
+    };
+    let config = config.display().to_string();
+    assert_eq!(args[2..], ["--new-core-mcp", config.as_str(), "100:8"]);
+    for other in ["200:8", "100:0", "100", ""] {
+        assert_eq!(ready(&list, other), Ok(None), "{other}");
+    }
+    let named = json!([{ "name": "gateway", "command": "/bin/sh", "args": ["--new-core-mcp", "x"],
+                        "custody": custody }]);
+    assert!(parse(&named).is_err(), "args select what custody sets");
+    let relative =
+        json!({ "kind": "gateway_controller", "config": "gateway.toml", "chat_id": 100 });
+    assert!(
+        refused(&json!({ "name": "gateway", "command": "/bin/sh", "custody": relative }))
+            .contains("absolute")
+    );
+    let missing =
+        json!({ "kind": "gateway_controller", "config": dir.path().join("none"), "chat_id": 100 });
+    let list = parse(&json!([{ "name": "gateway", "command": "/bin/sh", "custody": missing }]))
+        .expect("valid list");
+    assert!(ready(&list, "100:8").is_err());
+}
+
 #[test]
 fn a_memory_binding_of_a_harness_body_serves_that_harness_only() {
     let dmk = |body: &str| -> Custody {

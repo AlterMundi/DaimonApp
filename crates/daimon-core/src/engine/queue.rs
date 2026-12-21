@@ -61,6 +61,17 @@ fn first_class(o: &Original) -> bool {
     o.author.is_human() || o.refers_to.is_some()
 }
 
+/// Where an original's answer goes: its surface and conversation. One per
+/// turn, as one audience is: a turn's answer is one text, and an answer
+/// meant for the app is never also posted to Telegram, nor the reverse
+/// (`SabioAstra` r3 #1797-3).
+fn destination(o: &Original) -> (Surface, &str) {
+    (
+        o.return_address.surface,
+        o.return_address.conversation.as_str(),
+    )
+}
+
 /// A request of another engine's conversation never shares a turn: its answer
 /// returns to that conversation alone (#1694). One of this core's has that
 /// conversation's own audience, which already keeps it apart.
@@ -469,7 +480,9 @@ impl Core {
         let mut fits = files_fit();
         class
             .iter()
-            .filter(|o| o.audience == lead.audience && !alone(o))
+            .filter(|o| {
+                o.audience == lead.audience && destination(o) == destination(lead) && !alone(o)
+            })
             .take_while(|o| fits(o))
             .map(|o| o.id.clone())
             .collect()
@@ -627,6 +640,11 @@ impl Core {
         {
             return;
         }
+        // Nor into a turn asked to stop: what follows its interruption gets
+        // the next turn (SabioAstra r6 #1797-2).
+        if turn.interrupt_requested.is_some() {
+            return;
+        }
         // Only originals for the turn's own audience are steered into it.
         let lead = turn
             .originals
@@ -643,6 +661,22 @@ impl Core {
         // consultation, told at its home, is one such item: a person writing
         // there is not left queued behind its run.
         let turn_audience = lead.map_or(Audience::Everyone, |o| o.audience.clone());
+        // Nor into a turn whose answer goes elsewhere (SabioAstra r3 #1797-3).
+        // A continuation starts with no originals: its destination is the one
+        // of the first original offered to it (SabioAstra r4 #1797-2), fixed
+        // before any acknowledgement, as its audience is.
+        let first_offered = || {
+            self.state
+                .attempts
+                .values()
+                .filter(|a| a.turn == turn.id && matches!(a.via, AttemptVia::Steer))
+                .filter_map(|a| self.state.originals.get(&a.original))
+                .min_by(|a, b| admission(a).cmp(&admission(b)))
+        };
+        let mut turn_destination = lead.or_else(first_offered).map(|o| {
+            let (surface, conversation) = destination(o);
+            (surface, conversation.to_owned())
+        });
         let mut candidates: Vec<Original> = self
             .queued_of(conv)
             .filter(|o| {
@@ -652,11 +686,27 @@ impl Core {
                     && !self.waits_for_input(o)
                     && o.audience == turn_audience
                     && !self.answered_elsewhere(turn, o)
+                    && turn_destination
+                        .as_ref()
+                        .is_none_or(|(surface, conversation)| {
+                            destination(o) == (*surface, conversation.as_str())
+                        })
                     && !self.declined(o, &turn.id)
             })
             .cloned()
             .collect();
         candidates.sort_by(|a, b| admission(a).cmp(&admission(b)));
+        if turn_destination.is_none() {
+            turn_destination = candidates.first().map(|o| {
+                let (surface, conversation) = destination(o);
+                (surface, conversation.to_owned())
+            });
+            candidates.retain(|o| {
+                turn_destination
+                    .as_ref()
+                    .is_some_and(|(s, c)| destination(o) == (*s, c.as_str()))
+            });
+        }
         for mut o in candidates {
             let aid = AttemptId::new(self.next_id("a"));
             self.put_attempt(Attempt {

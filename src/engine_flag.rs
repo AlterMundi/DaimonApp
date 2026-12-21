@@ -24,8 +24,8 @@ use std::time::Instant;
 
 use anyhow::{Context, Result};
 use daimon_engine_flag::{
-    Admission, ConversationKey, EffectAdmission, Engine, EventKind, FlagStore, JournalEntry,
-    Obligation, ObligationEvent,
+    Admission, ConversationKey, EffectAdmission, Engine, EventKind, FlagStore, GatewayDelivery,
+    JournalEntry, Obligation, ObligationEvent,
 };
 pub(crate) use daimon_engine_flag::{EntryPoint, IngressKind};
 use serde::Deserialize;
@@ -120,6 +120,9 @@ pub(crate) struct EngineFlag {
     cross_engine: bool,
     /// `EngineFlagConfig::doors`.
     doors: BTreeMap<String, PathBuf>,
+    /// `EngineFlagConfig::store`: beside it, the files the new core hands to
+    /// this Gateway (daimon_engine_flag::gateway_files).
+    path: Option<PathBuf>,
     /// The instructions this process sent through a door. A restart sends
     /// the open ones once more, and the door finds the same originals.
     handed: Mutex<BTreeMap<String, (Handed, Instant)>>,
@@ -166,6 +169,7 @@ impl EngineFlag {
             topics: std::collections::BTreeSet::new(),
             cross_engine: false,
             doors: BTreeMap::new(),
+            path: None,
             handed: Mutex::default(),
         }
     }
@@ -186,6 +190,7 @@ impl EngineFlag {
             topics: config.topics.iter().cloned().collect(),
             cross_engine: config.cross_engine,
             doors: config.doors.clone(),
+            path: Some(config.store.clone()),
             handed: Mutex::default(),
         })
     }
@@ -586,6 +591,69 @@ impl EngineFlag {
         Ok(self
             .with(|s| s.claim(Engine::Old, now(), limit))?
             .unwrap_or_default())
+    }
+
+    /// Answers of new-core conversations this Gateway has not shown yet in
+    /// the app (#1785).
+    /// Only those due now: one that keeps failing waits behind the others.
+    pub(crate) fn gateway_due(&self, limit: usize) -> Result<Vec<GatewayDelivery>> {
+        Ok(self
+            .with(|s| s.gateway_due(limit, now()))?
+            .unwrap_or_default())
+    }
+
+    /// One could not be shown: tried again later. The failed attempts so far.
+    pub(crate) fn gateway_failed(
+        &self,
+        conversation: &ConversationKey,
+        id: &str,
+        failure: &str,
+    ) -> Result<u32> {
+        Ok(self
+            .with(|s| s.gateway_failed(conversation, id, failure, now()))?
+            .unwrap_or_default())
+    }
+
+    /// Stages the bytes of a file an app original brings, beside the flag
+    /// store, for the new core to take with the journal item (SabioAstra r4
+    /// #1797-3). Returns their SHA-256.
+    pub(crate) fn stage_file(&self, bytes: &[u8]) -> Result<String> {
+        let path = self.path.as_ref().context("Engine flag not configured")?;
+        Ok(daimon_engine_flag::stage_gateway_file(path, bytes)?)
+    }
+
+    /// The bytes of a file the new core handed with an answer, by digest,
+    /// read whole and checked (at most `limit` bytes).
+    pub(crate) fn gateway_file(&self, sha256: &str, limit: u64) -> Result<Vec<u8>> {
+        let path = self.path.as_ref().context("Engine flag not configured")?;
+        Ok(daimon_engine_flag::read_gateway_file(path, sha256, limit)?)
+    }
+
+    /// One of them is shown: this Gateway's receipt, written once.
+    pub(crate) fn gateway_delivered(
+        &self,
+        conversation: &ConversationKey,
+        id: &str,
+        receipt: &str,
+    ) -> Result<()> {
+        self.with(|s| s.gateway_delivered(conversation, id, receipt, now()))?;
+        Ok(())
+    }
+
+    /// Whether the conversation's journal item under `dedup` was applied by
+    /// its owner (`None`: no such item, or compacted once applied).
+    pub(crate) fn journal_applied(&self, k: SessionKey, dedup: &str) -> Result<Option<bool>> {
+        Ok(self.with(|s| s.journal_applied(&key(k), dedup))?.flatten())
+    }
+
+    /// What became of the original the owner took from that item, once its
+    /// entry recorded it (#1785).
+    pub(crate) fn journal_outcome(
+        &self,
+        k: SessionKey,
+        dedup: &str,
+    ) -> Result<Option<daimon_engine_flag::JournalOutcome>> {
+        Ok(self.with(|s| s.journal_outcome(&key(k), dedup))?.flatten())
     }
 }
 

@@ -55,6 +55,17 @@ pub enum Custody {
         /// The directory of credentials, `TOPIC.json` each.
         grants: PathBuf,
     },
+    /// The old Gateway's general duties for a conversation the new core owns
+    /// (#1785): its `interaction_controller` (`daimon-gateway --new-core-mcp
+    /// CONFIG CHAT:THREAD`), for the conversation's own topic in this chat.
+    /// The Gateway authorizes every call (its configured general, owned by the
+    /// new core); here only the conversation is written in.
+    GatewayController {
+        /// The Gateway's configuration (it names the owner socket).
+        config: PathBuf,
+        /// The chat whose topics may be given it.
+        chat_id: i64,
+    },
     /// The messaging grant of this body, on the runtime that observes it
     /// (`adapters/acp/matrix-messaging.mjs`). The connection is the command.
     MatrixChat {
@@ -171,6 +182,7 @@ impl Custody {
                 observation,
                 ..
             } => (vec![connection, observation], &[]),
+            Self::GatewayController { config, .. } => (vec![config], &["--new-core-mcp"]),
         };
         require(
             paths.iter().all(|p| p.is_absolute()),
@@ -245,6 +257,19 @@ impl Custody {
                 let credential = grants.join(format!("{topic}.json"));
                 home(&private_json(&credential, 4096)?)?;
                 with(&["--base", base, "--credential", &text(&credential)?])
+            }
+            Self::GatewayController { config, chat_id } => {
+                let Some(topic) = topic(conversation, *chat_id) else {
+                    return Ok(None);
+                };
+                let info = std::fs::metadata(config)
+                    .map_err(|e| format!("the Gateway configuration cannot be read: {e}"))?;
+                require(
+                    info.is_file() && own(&info) && info.mode() & 0o022 == 0,
+                    "the Gateway configuration is not a file only this user can write",
+                )?;
+                let home = format!("{chat_id}:{topic}");
+                with(&["--new-core-mcp", &text(config)?, &home])
             }
             Self::MatrixChat {
                 connection,

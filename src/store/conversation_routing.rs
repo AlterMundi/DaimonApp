@@ -674,6 +674,21 @@ impl Store {
         let input = super::conversation_inputs::read_on(&conn, id, human)?;
         continuation_on(&conn, human, entry, &input)
     }
+    /// The session a reply selects, for a control typed with it: resolved
+    /// before its owner is (SabioAstra r4 #1797-1). None: the reply is
+    /// context only, or selects nothing this human owns.
+    pub fn conversation_reply_target(
+        &self,
+        human: i64,
+        entry: SessionKey,
+        reply: &ConversationReply,
+    ) -> Result<Option<SessionKey>> {
+        if reply.context_only {
+            return Ok(None);
+        }
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        Ok(reply_on(&conn, human, entry, reply).ok().map(|f| f.target))
+    }
     pub fn conversation_route(
         &self,
         human: i64,

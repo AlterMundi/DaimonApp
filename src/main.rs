@@ -189,6 +189,16 @@ async fn run() -> Result<()> {
         }
         return Ok(());
     }
+    if first == Some("--new-core-mcp") {
+        if args.len() != 4 {
+            anyhow::bail!(
+                "Usage: {} --new-core-mcp CONFIG CHAT:THREAD",
+                executable.unwrap_or("daimon-gateway")
+            );
+        }
+        let config = load_config(args[2].clone().into())?;
+        return control_client::new_core_mcp(&config, &args[3]).await;
+    }
     if first == Some("--controller") {
         if args.len() != 4 {
             anyhow::bail!(
@@ -300,7 +310,7 @@ fn owner_control_command(args: &[String]) -> Option<String> {
         "stop" => Some(args[4..].join(" ")),
         "attach-active" | "presentation" | "input" | "requests" | "matrix" | "observer"
         | "heartbeat" | "topics" | "goal" | "workflow" | "creation" | "owner-action" | "quota"
-        | "coordination" | "hold" | "rollout" | "arbiter" => Some(args[3..].join(" ")),
+        | "coordination" | "hold" | "rollout" | "arbiter" | "new-core" => Some(args[3..].join(" ")),
         _ => None,
     }
 }

@@ -282,3 +282,210 @@ fn continuation_audience_fixed_before_first_ack() {
     assert_eq!(s.original(&public).answers, 1);
     assert_eq!(s.original(&private).answers, 1);
 }
+
+/// `SabioAstra` r3 #1797-3: a Web original and a Telegram original of the same
+/// audience never share a turn, by submit or steer: the app's answer is never
+/// also posted to Telegram, nor the reverse.
+#[test]
+fn originals_for_two_destinations_never_share_a_turn() {
+    use daimon_core::model::{Audience, InputKind, Surface};
+    let mut s = Sim::new();
+    let sid = s.conversation("c1", "alpha");
+    let web = |s: &mut Sim, text: &str| {
+        s.say_as(
+            "c1",
+            text,
+            Surface::Web,
+            InputKind::Text,
+            common::human(),
+            Audience::Everyone,
+        )
+    };
+    // Both queued before the turn starts: one turn each.
+    let telegram = s.say("c1", "from Telegram");
+    let app = web(&mut s, "from the app");
+    let (t0, inputs) = s.start(&sid);
+    assert_eq!(inputs.len(), 1, "two destinations in one turn");
+    assert_eq!(inputs[0].original, telegram);
+    // One more from the app while the Telegram turn runs: not steered in.
+    let later = web(&mut s, "and this");
+    assert!(
+        s.take_request(&sid, |r| matches!(r, Request::Steer { .. }))
+            .is_none(),
+        "an original for another destination was steered into the turn"
+    );
+    s.complete(&sid, &t0, "telegram answer");
+    let (t1, inputs) = s.start(&sid);
+    let mut taken: Vec<_> = inputs.iter().map(|i| i.original.clone()).collect();
+    taken.sort();
+    let mut expected = vec![app.clone(), later.clone()];
+    expected.sort();
+    assert_eq!(taken, expected, "the app's originals share their own turn");
+    s.complete(&sid, &t1, "app answer");
+    for (original, surface, text) in [
+        (&telegram, Surface::Telegram, "telegram answer"),
+        (&app, Surface::Web, "app answer"),
+        (&later, Surface::Web, "app answer"),
+    ] {
+        assert_eq!(s.original(original).answers, 1);
+        let to: Vec<_> = s
+            .obs()
+            .deliveries
+            .into_iter()
+            .filter(|d| d.covers.contains(original))
+            .map(|d| (d.destination.surface, d.text))
+            .collect();
+        assert_eq!(to, vec![(surface, text.to_string())], "{original:?}");
+    }
+}
+
+/// `SabioAstra` r4 #1797-2: a continuation starts with no originals. A web and
+/// a Telegram original arriving before the first acknowledgement are never
+/// both steered into it: the first offer fixes its destination, and the
+/// answer is published in one place only.
+#[test]
+fn continuation_destination_fixed_by_the_first_offer() {
+    use daimon_core::contract::ContinuationDecision;
+    use daimon_core::model::{Audience, InputKind, Surface};
+    let mut s = Sim::new();
+    let sid = s.conversation("c1", "alpha");
+    let t = s.t();
+    let goal = s
+        .core
+        .set_goal(t, &c("c1"), "write".into(), common::human())
+        .unwrap();
+    s.drain();
+    s.event(
+        &sid,
+        AdapterEvent::ContinuationRequest {
+            request: RequestId::new("r"),
+            goal_revision: goal.revision,
+        },
+    );
+    let Some(Request::Continuation {
+        decision: ContinuationDecision::Continue { turn, .. },
+        ..
+    }) = s.take_request(&sid, |r| matches!(r, Request::Continuation { .. }))
+    else {
+        panic!("continuation not granted");
+    };
+    let app = s.say_as(
+        "c1",
+        "from the app",
+        Surface::Web,
+        InputKind::Text,
+        common::human(),
+        Audience::Everyone,
+    );
+    let telegram = s.say("c1", "from Telegram");
+    let mut steered = Vec::new();
+    while let Some(Request::Steer { input, .. }) =
+        s.take_request(&sid, |r| matches!(r, Request::Steer { .. }))
+    {
+        steered.push(input);
+    }
+    assert_eq!(
+        steered.len(),
+        1,
+        "two destinations offered to one continuation"
+    );
+    assert_eq!(steered[0].original, app);
+    s.event(
+        &sid,
+        AdapterEvent::Steered {
+            attempt: steered[0].attempt.clone(),
+            ack: SteerAck::Incorporated,
+            unread: false,
+        },
+    );
+    s.complete(&sid, &turn, "continued, for the app");
+    let (t1, inputs) = s.start(&sid);
+    assert_eq!(inputs.len(), 1);
+    assert_eq!(inputs[0].original, telegram);
+    s.complete(&sid, &t1, "telegram answer");
+    for (original, surface) in [(&app, Surface::Web), (&telegram, Surface::Telegram)] {
+        let to: Vec<_> = s
+            .obs()
+            .deliveries
+            .into_iter()
+            .filter(|d| d.covers.contains(original))
+            .map(|d| d.destination.surface)
+            .collect();
+        assert_eq!(to, vec![surface], "{original:?}");
+        assert_eq!(s.original(original).answers, 1);
+    }
+    for d in s.obs().deliveries {
+        if d.turn.as_ref() == Some(&turn) {
+            assert_eq!(
+                d.destination.surface,
+                Surface::Web,
+                "the continuation answered elsewhere"
+            );
+        }
+    }
+}
+
+/// `SabioAstra` r6 #1797-2: a spoken interruption interrupts only the turn
+/// that ran when the person asked; what they say next is never steered into
+/// it and gets the next turn once the adapter confirms the interruption. No
+/// Stop or Resume is involved, so nothing is held behind a pause, and a
+/// later human Stop stays.
+#[test]
+fn an_interruption_gives_the_next_request_its_own_turn() {
+    use daimon_core::model::{Audience, InputKind, InterruptCause, Surface, TurnResult};
+    let mut s = Sim::new();
+    let sid = s.conversation("c1", "alpha");
+    s.say("c1", "write the long report");
+    let (t0, _) = s.start(&sid);
+    let asked = s.t();
+    s.advance(10);
+    let now = s.t();
+    assert!(s.core.interrupt_turn(now, &c("c1"), asked).unwrap());
+    s.drain();
+    assert!(
+        s.take_request(&sid, |r| matches!(r, Request::Interrupt { .. }))
+            .is_some(),
+        "the running turn was not asked to stop"
+    );
+    let next = s.say_as(
+        "c1",
+        "instead, tell me the status",
+        Surface::Web,
+        InputKind::VoiceTranscript,
+        common::human(),
+        Audience::Everyone,
+    );
+    assert!(
+        s.take_request(&sid, |r| matches!(r, Request::Steer { .. }))
+            .is_none(),
+        "the request was steered into the turn being interrupted"
+    );
+    s.outcome(
+        &sid,
+        &t0,
+        TurnResult::interrupted(InterruptCause::Requested),
+    );
+    s.advance(10_000);
+    let (t1, inputs) = s.start(&sid);
+    assert_eq!(inputs.len(), 1);
+    assert_eq!(inputs[0].original, next);
+    assert!(
+        !s.core.stopped(&c("c1")),
+        "the interruption stopped the conversation"
+    );
+    // A turn that started after the person asked is not the one they meant.
+    let now = s.t();
+    assert!(!s.core.interrupt_turn(now, &c("c1"), asked).unwrap());
+    // A human Stop afterwards is never lifted by an interruption.
+    let now = s.t();
+    s.core.stop(now, &c("c1"), &common::human()).unwrap();
+    s.drain();
+    let now = s.t();
+    s.core.interrupt_turn(now, &c("c1"), now).unwrap();
+    s.outcome(
+        &sid,
+        &t1,
+        TurnResult::interrupted(InterruptCause::Requested),
+    );
+    assert!(s.core.stopped(&c("c1")));
+}

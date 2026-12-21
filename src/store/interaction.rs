@@ -484,6 +484,7 @@ fn admit_selected_with_origin_on(
         codex_recovery_refusal: None,
         codex_successor_reservation: None,
         owner_retirement: None,
+        new_core_journal: None,
     };
     tx.execute("INSERT OR IGNORE INTO interaction_sources(id,human_id,update_id,channel,event_id,origin_chat,origin_thread,origin_message,doc,created_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",params![id,source.human_id,source.update_id,source.channel,source.event_id,source.origin.chat_id,source.origin.thread_id,source.origin.message_id,raw_source,now_string()])?;
     tx.execute("INSERT INTO interaction_instructions(id,input_id,session_id,sequence,phase,doc,instance_id) VALUES(?1,?2,?3,?4,'queued',?5,?6)",params![instruction.id,instruction.input_id,session,sequence,serde_json::to_string(&instruction)?,instance])?;
@@ -1467,6 +1468,47 @@ impl Store {
         Ok(true)
     }
 
+    /// An original routed to a topic the new core owns is in the flag
+    /// journal under `journal` (#1785): it is settled here (`cancelled`,
+    /// with the journal receipt), so queue recovery never admits it again.
+    /// Only a queued or known-unsent original changes; repeated, nothing.
+    pub(crate) fn interaction_journaled_for_new_core(
+        &self,
+        id: &str,
+        human: i64,
+        journal: &str,
+    ) -> Result<bool> {
+        use crate::interaction::{Instruction, TransportPhase};
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction()?;
+        let row: Option<(String, String)> = tx
+            .query_row(
+                "SELECT i.doc, i.phase FROM interaction_instructions i JOIN interaction_sources s ON s.id=i.input_id
+                 WHERE i.id=?1 AND s.human_id=?2 AND i.phase IN ('queued','retained_unsent')",
+                params![id, human],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((doc, previous)) = row else {
+            return Ok(false);
+        };
+        let mut instruction: Instruction = serde_json::from_str(&doc)?;
+        anyhow::ensure!(
+            instruction.local_turn.is_none() && instruction.native_turn.is_none(),
+            "An original this engine exposed is not settled by a journal item"
+        );
+        instruction.phase = TransportPhase::Cancelled;
+        instruction.new_core_journal = Some(serde_json::json!({
+            "journal": journal, "previous_phase": previous, "at": now_string(),
+        }));
+        let changed = tx.execute(
+            "UPDATE interaction_instructions SET phase='cancelled',doc=?3 WHERE id=?1 AND phase=?2",
+            params![id, previous, serde_json::to_string(&instruction)?],
+        )?;
+        tx.commit()?;
+        Ok(changed == 1)
+    }
+
     pub fn interaction_recover(
         &self,
         id: &str,
@@ -2039,6 +2081,44 @@ mod tests {
                 .is_err()
         );
     }
+    /// #1785: an original routed to a topic the new core owns is settled once
+    /// it is in the flag journal, with the journal receipt: queue recovery
+    /// never sees it queued again, and settling it again changes nothing.
+    #[test]
+    fn an_original_journaled_for_the_new_core_is_settled_once() {
+        use crate::interaction::{RequestRelation as R, TransportPhase as P};
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let store = Store::open(file.path(), &[100], &super::super::tests::defaults()).unwrap();
+        let session = target(&store, 7, 100);
+        let (instruction, _) = store
+            .interaction_admit(&input(1, &[session.id]), session.key, R::New)
+            .unwrap();
+        assert_eq!(instruction.phase, P::Queued);
+        let journal = format!("instruction:{}", instruction.id);
+        assert!(
+            store
+                .interaction_journaled_for_new_core(&instruction.id, 100, &journal)
+                .unwrap()
+        );
+        assert!(
+            !store
+                .interaction_journaled_for_new_core(&instruction.id, 100, &journal)
+                .unwrap()
+        );
+        let kept = store
+            .interaction_instruction(&instruction.id, 100)
+            .unwrap()
+            .unwrap();
+        assert_eq!(kept.phase, P::Cancelled);
+        assert_eq!(kept.new_core_journal.unwrap()["journal"], journal.as_str());
+        // Another human's view changes nothing.
+        assert!(
+            !store
+                .interaction_journaled_for_new_core(&instruction.id, 200, &journal)
+                .unwrap()
+        );
+    }
+
     /// Harmonic Flow, 2026-12-09: a session's goal set reached the console an
     /// hour later, after the same session had completed the goal, and started
     /// a Stop-hook loop. A later clear withdraws an undelivered set.

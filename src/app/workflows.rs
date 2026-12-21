@@ -525,6 +525,12 @@ pub(super) async fn foreground(app: &App, human: i64, dialogue: &str) -> Result<
     Ok(())
 }
 pub(super) async fn deliver(app: &App, selected: crate::store::ReturnDispatch) -> Result<()> {
+    // #1785: a heartbeat batch of a conversation the new core owns is
+    // journaled for it, self-contained, instead of a native turn here.
+    if selected.name == "heartbeat_attention" && super::new_core::owned_by_new(app, selected.entry)
+    {
+        return super::new_core::journal_heartbeat(app, selected).await;
+    }
     // Core M4: Matrix, mailbox and heartbeat returns resolve the owning
     // engine. A journaled return stays retained here (its delivery attempt
     // fails as retained_unsent and recovery retries it).

@@ -629,7 +629,7 @@ fn said(out: &[u8]) -> Option<String> {
 }
 
 /// Writes a private file whole.
-fn write(path: &Path, body: &[u8]) -> std::io::Result<()> {
+pub(crate) fn write(path: &Path, body: &[u8]) -> std::io::Result<()> {
     if let Some(dir) = path.parent() {
         let mut new = std::fs::DirBuilder::new();
         new.recursive(true).mode(0o700).create(dir)?;

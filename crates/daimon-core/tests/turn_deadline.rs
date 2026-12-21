@@ -507,12 +507,15 @@ fn late_text_of_a_goal_continuation_goes_where_it_answers() {
 }
 
 #[test]
-fn late_text_of_a_turn_with_two_private_destinations_is_kept() {
+fn two_private_destinations_never_share_a_turn() {
+    // Two private destinations of one person never share a turn any more
+    // (SabioAstra r3 #1797-3): the second waits for its own, so a late text
+    // of the first turn has one destination and none is ambiguous.
     let mut s = Sim::new();
     let sid = s.conversation("c1", "alpha");
-    say_private(&mut s, "a long job");
+    let first = say_private(&mut s, "a long job");
     let (turn, _) = s.start(&sid);
-    s.say_as(
+    let second = s.say_as(
         "c1",
         "mine too",
         Surface::Web,
@@ -522,13 +525,17 @@ fn late_text_of_a_turn_with_two_private_destinations_is_kept() {
             id: HumanId::new("100"),
         },
     );
-    steered(&mut s, &sid);
+    assert!(
+        s.take_request(&sid, |r| matches!(r, Request::Steer { .. }))
+            .is_none(),
+        "a second destination was steered into the turn"
+    );
     s.complete(&sid, &turn, "started");
-    late(&mut s, &sid, "l1", Some(&turn), "whose report?");
-    assert_eq!(published_late(&s), []);
-    let kept = &s.obs().conversations[0].kept_texts;
-    assert_eq!(kept.len(), 1);
-    assert_eq!(kept[0].turn.as_ref(), Some(&turn));
+    let (next, inputs) = s.start(&sid);
+    assert_eq!(inputs[0].original, second);
+    s.complete(&sid, &next, "yours");
+    assert_eq!(s.original(&first).answers, 1);
+    assert_eq!(s.original(&second).answers, 1);
 }
 
 #[test]

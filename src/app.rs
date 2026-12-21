@@ -62,6 +62,8 @@ mod late_originals;
 #[cfg(unix)]
 mod native_account;
 mod native_recovery;
+mod new_core;
+mod new_core_controller;
 mod nexus;
 mod observer;
 mod original_delivery;

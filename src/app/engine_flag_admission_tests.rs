@@ -868,3 +868,974 @@ async fn a_consultation_to_a_stopped_topic_is_refused_while_its_returns_wait() {
     assert_eq!(events.len(), 1, "{events:?}");
     assert_eq!(events[0].0, "c4:final_unconfirmed:refused");
 }
+
+/// A conversation with a heartbeat over one owned report, and its first batch.
+fn heartbeat_batch(app: &App, k: SessionKey) -> (NamedTempFile, crate::store::ReturnDispatch) {
+    let report = NamedTempFile::new().unwrap();
+    std::fs::write(
+        report.path(),
+        br#"{"offers":[{"incident_id":"i-1","severity":"high","producer_id":"Eko"}]}"#,
+    )
+    .unwrap();
+    let store = &app.shared.store;
+    store.set_session_codex_thread(k, "native-entry").unwrap();
+    store.configure_test_report_heartbeat(100, k, report.path());
+    let selected = store.heartbeat_produce(100, k).unwrap().unwrap();
+    (report, selected)
+}
+
+/// #1785: the new core owns the heartbeat's conversation. Its batch is
+/// journaled once, self-contained, and never reaches a native turn here;
+/// once the new core's entry applied it, it is reviewed and the lane moves on.
+#[tokio::test]
+async fn a_heartbeat_batch_of_a_new_core_conversation_is_journaled_not_a_native_turn() {
+    let (app, _db, dir, mut driver) = flagged_app();
+    let mut receiver = worker(&app, A, true).await.unwrap();
+    let (_report, selected) = heartbeat_batch(&app, A);
+    driver.assign(&key(A), Engine::New, now()).unwrap();
+    workflows::deliver(&app, selected.clone()).await.unwrap();
+    assert!(queued(&mut receiver).is_empty(), "no native turn here");
+    let journal = driver.journal(&key(A)).unwrap();
+    assert_eq!(journal.len(), 1, "{journal:?}");
+    let item = &journal[0];
+    assert_eq!(
+        (item.entry, item.kind),
+        (EntryPoint::Heartbeat, IngressKind::Return)
+    );
+    assert!(
+        item.dedup
+            .starts_with(&format!("heartbeat:{}:", selected.id))
+    );
+    let text = item.payload["text"].as_str().unwrap();
+    assert!(text.contains("i-1") && text.contains("Eko"), "{text}");
+    assert!(text.contains("matrix_chat"), "{text}");
+    assert!(!text.contains("heartbeat_reported"), "{text}");
+    assert_eq!(item.payload["heartbeat"]["return_id"], selected.id.as_str());
+    assert_eq!(item.payload["dedup"], item.dedup.as_str());
+    let store = &app.shared.store;
+    assert_eq!(store.heartbeat_journaled_returns(100, A).unwrap().len(), 1);
+
+    // Not applied yet: nothing is reviewed.
+    new_core::settle_heartbeat(&app, 100, A).unwrap();
+    assert_eq!(store.heartbeat_journaled_returns(100, A).unwrap().len(), 1);
+    // The entry takes and applies it: still held until it is answered.
+    let taken = driver
+        .claim_conversation(Engine::New, &key(A), now(), 10)
+        .unwrap();
+    driver.ack(Engine::New, taken[0].seq).unwrap();
+    new_core::settle_heartbeat(&app, 100, A).unwrap();
+    assert_eq!(store.heartbeat_journaled_returns(100, A).unwrap().len(), 1);
+    // Answered in the new core: reviewed once.
+    driver
+        .record_outcome(
+            &key(A),
+            &taken[0].dedup,
+            daimon_engine_flag::JournalOutcome::Reviewed,
+            now(),
+        )
+        .unwrap();
+    new_core::settle_heartbeat(&app, 100, A).unwrap();
+    new_core::settle_heartbeat(&app, 100, A).unwrap();
+    assert!(
+        store
+            .heartbeat_journaled_returns(100, A)
+            .unwrap()
+            .is_empty()
+    );
+    let status = store
+        .heartbeat_control(100, A, crate::store::HeartbeatCommand::Status)
+        .unwrap();
+    assert_eq!(status["producer"]["pending"], false, "{status}");
+    assert_eq!(status["producer"]["cursor_entries"], 1, "{status}");
+    // Nothing else was journaled for it.
+    assert_eq!(
+        flag_db(&dir)
+            .query_row("SELECT COUNT(*) FROM journal", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
+}
+
+/// #1785: with the flag, a heartbeat of a conversation this engine owns
+/// still goes to its native session, as before: nothing is journaled.
+#[tokio::test]
+async fn a_heartbeat_batch_of_an_old_engine_conversation_is_unchanged() {
+    let (app, _db, _dir, driver) = flagged_app();
+    let mut receiver = worker(&app, B, true).await.unwrap();
+    let (_report, selected) = heartbeat_batch(&app, B);
+    let _ = workflows::deliver(&app, selected).await;
+    assert!(driver.journal(&key(B)).unwrap().is_empty());
+    assert!(
+        app.shared
+            .store
+            .heartbeat_journaled_returns(100, B)
+            .unwrap()
+            .is_empty()
+    );
+    let handed = queued(&mut receiver);
+    assert_eq!(handed.len(), 1, "the native session took the batch");
+}
+
+/// #1785: a new-core answer for the app is shown once in the conversation
+/// where the human wrote, with this Gateway's receipt in the flag store.
+#[tokio::test]
+async fn a_new_core_answer_is_shown_in_the_app_once_with_a_receipt() {
+    let (mut app, _db, _dir, mut driver) = flagged_app();
+    Arc::get_mut(&mut app.shared).unwrap().config.interaction = Some(
+        serde_json::from_value(json!({"human_id": 100, "chat_id": 100, "topic_id": 1})).unwrap(),
+    );
+    let entry = super::routing::profile(&app.shared).unwrap().entry();
+    app.shared
+        .store
+        .ensure_session(entry, 100, &app.shared.session_defaults)
+        .unwrap();
+    app.shared
+        .store
+        .set_session_codex_thread(entry, "native-entry")
+        .unwrap();
+    let answer = daimon_engine_flag::GatewayDelivery {
+        id: "e-d9".into(),
+        conversation: key(B),
+        surface: "web".into(),
+        destination: key(entry).as_str().into(),
+        message: Some("in-9".into()),
+        text: "the answer".into(),
+        part: 0,
+        parts: 1,
+        receipt: None,
+        file: None,
+    };
+    driver.hand_to_gateway(&answer, now()).unwrap();
+    new_core::show_answers(&app);
+    new_core::show_answers(&app);
+    let receipt = driver
+        .gateway_delivery(&key(B), "e-d9")
+        .unwrap()
+        .unwrap()
+        .receipt;
+    assert!(
+        receipt.as_deref().is_some_and(|r| r.starts_with("native:")),
+        "{receipt:?}"
+    );
+    let page = app
+        .shared
+        .store
+        .interaction_presentation_page_publications(100, entry, 0, 0, None, None, None, None, false)
+        .unwrap();
+    let shown: Vec<&Value> = page["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|i| i["kind"] == "integrator_answer")
+        .collect();
+    assert_eq!(shown.len(), 1, "{page}");
+    assert!(
+        shown[0]["preview"]
+            .as_str()
+            .unwrap()
+            .ends_with("the answer"),
+        "{page}"
+    );
+}
+
+/// SabioAstra r3 #1797-4: a new-core answer's file reaches the app as the
+/// file itself: its staged bytes are retained in the app's artifact store and
+/// registered on the answer, once, before the receipt.
+#[tokio::test]
+async fn a_new_core_answer_file_is_retained_for_the_app() {
+    let (mut app, _db, dir, mut driver) = flagged_app();
+    let artifacts = dir.path().join("artifacts");
+    std::fs::create_dir(&artifacts).unwrap();
+    Arc::get_mut(&mut app.shared).unwrap().config.interaction = Some(
+        serde_json::from_value(json!({
+            "human_id": 100, "chat_id": 100, "topic_id": 1,
+            "artifact_store": {"directory": artifacts}
+        }))
+        .unwrap(),
+    );
+    let entry = super::routing::profile(&app.shared).unwrap().entry();
+    app.shared
+        .store
+        .ensure_session(entry, 100, &app.shared.session_defaults)
+        .unwrap();
+    app.shared
+        .store
+        .set_session_codex_thread(entry, "native-entry")
+        .unwrap();
+    let body = b"the report itself";
+    let sha =
+        daimon_engine_flag::stage_gateway_file(&dir.path().join("flag.sqlite"), body).unwrap();
+    let answer = daimon_engine_flag::GatewayDelivery {
+        id: "e-f9".into(),
+        conversation: key(B),
+        surface: "web".into(),
+        destination: key(entry).as_str().into(),
+        message: Some("in-9".into()),
+        text: String::new(),
+        part: 0,
+        parts: 1,
+        receipt: None,
+        file: Some(daimon_engine_flag::GatewayFile {
+            name: "report.txt".into(),
+            media_type: "text/plain".into(),
+            sha256: sha.clone(),
+            bytes: body.len() as u64,
+        }),
+    };
+    driver.hand_to_gateway(&answer, now()).unwrap();
+    new_core::show_answers(&app);
+    new_core::show_answers(&app);
+    let receipt = driver
+        .gateway_delivery(&key(B), "e-f9")
+        .unwrap()
+        .unwrap()
+        .receipt;
+    assert!(
+        receipt.as_deref().is_some_and(|r| r.starts_with("native:")),
+        "{receipt:?}"
+    );
+    assert_eq!(std::fs::read(artifacts.join(&sha)).unwrap(), body);
+    let listed = app.shared.store.artifact_list(100, entry).unwrap();
+    let items: Vec<&Value> = listed["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|i| i["sha256"] == sha.as_str())
+        .collect();
+    assert_eq!(items.len(), 1, "registered once: {listed}");
+    assert_eq!(items[0]["name"], "report.txt", "{listed}");
+}
+
+/// SabioAstra r4 #1797-4: an answer with a file, shown while the app
+/// conversation has no native thread, ends as a notice that says the file is
+/// not shown; binding the thread later changes nothing and nothing stays
+/// pending.
+#[tokio::test]
+async fn a_new_core_file_without_a_thread_ends_with_a_notice() {
+    let (mut app, db, dir, mut driver) = flagged_app();
+    let artifacts = dir.path().join("artifacts");
+    std::fs::create_dir(&artifacts).unwrap();
+    Arc::get_mut(&mut app.shared).unwrap().config.interaction = Some(
+        serde_json::from_value(json!({
+            "human_id": 100, "chat_id": 100, "topic_id": 1,
+            "artifact_store": {"directory": artifacts}
+        }))
+        .unwrap(),
+    );
+    let entry = super::routing::profile(&app.shared).unwrap().entry();
+    app.shared
+        .store
+        .ensure_session(entry, 100, &app.shared.session_defaults)
+        .unwrap();
+    let body = b"the report itself";
+    let sha =
+        daimon_engine_flag::stage_gateway_file(&dir.path().join("flag.sqlite"), body).unwrap();
+    let answer = daimon_engine_flag::GatewayDelivery {
+        id: "e-f10".into(),
+        conversation: key(B),
+        surface: "web".into(),
+        destination: key(entry).as_str().into(),
+        message: Some("in-10".into()),
+        text: "here it is".into(),
+        part: 0,
+        parts: 1,
+        receipt: None,
+        file: Some(daimon_engine_flag::GatewayFile {
+            name: "report.txt".into(),
+            media_type: "text/plain".into(),
+            sha256: sha.clone(),
+            bytes: body.len() as u64,
+        }),
+    };
+    driver.hand_to_gateway(&answer, now()).unwrap();
+    new_core::show_answers(&app);
+    let first = driver
+        .gateway_delivery(&key(B), "e-f10")
+        .unwrap()
+        .unwrap()
+        .receipt;
+    assert!(
+        first.as_deref().is_some_and(|r| r.starts_with("notice:")),
+        "{first:?}"
+    );
+    let said: String = rusqlite::Connection::open(db.path())
+        .unwrap()
+        .query_row(
+            "SELECT json_extract(details_json,'$.text') FROM audit_log WHERE action='canonical_routing_notice' AND json_extract(details_json,'$.new_core_delivery')='e-f10'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(
+        said.contains("report.txt") && said.contains("not shown"),
+        "{said}"
+    );
+    app.shared
+        .store
+        .set_session_codex_thread(entry, "native-entry")
+        .unwrap();
+    new_core::show_answers(&app);
+    assert!(
+        driver.gateway_pending(10).unwrap().is_empty(),
+        "the delivery stays pending"
+    );
+    let again = driver
+        .gateway_delivery(&key(B), "e-f10")
+        .unwrap()
+        .unwrap()
+        .receipt;
+    assert_eq!(first, again);
+}
+
+/// SabioAstra r4 #1797-4: answers that cannot be shown (more than one pass
+/// takes) never hold back a later answer of another conversation.
+#[tokio::test]
+async fn failing_new_core_answers_never_block_later_ones() {
+    let (mut app, _db, _dir, mut driver) = flagged_app();
+    Arc::get_mut(&mut app.shared).unwrap().config.interaction = Some(
+        serde_json::from_value(json!({"human_id": 100, "chat_id": 100, "topic_id": 1})).unwrap(),
+    );
+    let entry = super::routing::profile(&app.shared).unwrap().entry();
+    app.shared
+        .store
+        .ensure_session(entry, 100, &app.shared.session_defaults)
+        .unwrap();
+    app.shared
+        .store
+        .set_session_codex_thread(entry, "native-entry")
+        .unwrap();
+    let answer = |id: String, conversation: SessionKey, destination: &str| {
+        daimon_engine_flag::GatewayDelivery {
+            id,
+            conversation: key(conversation),
+            surface: "web".into(),
+            destination: destination.into(),
+            message: None,
+            text: "t".into(),
+            part: 0,
+            parts: 1,
+            receipt: None,
+            file: None,
+        }
+    };
+    for n in 0..20 {
+        driver
+            .hand_to_gateway(&answer(format!("bad-{n:02}"), B, "nowhere"), now())
+            .unwrap();
+    }
+    driver
+        .hand_to_gateway(&answer("good".into(), A, key(entry).as_str()), now() + 1)
+        .unwrap();
+    for _ in 0..3 {
+        new_core::show_answers(&app);
+    }
+    let good = driver
+        .gateway_delivery(&key(A), "good")
+        .unwrap()
+        .unwrap()
+        .receipt;
+    assert!(
+        good.as_deref().is_some_and(|r| r.starts_with("native:")),
+        "{good:?}"
+    );
+    assert_eq!(driver.gateway_pending(100).unwrap().len(), 20);
+}
+
+/// #1785: a Stop of the new core dropped the batch it held: the batch is not
+/// reviewed, its source is not fenced, and the next check offers it again.
+#[tokio::test]
+async fn a_heartbeat_batch_a_stop_dropped_is_offered_again() {
+    let (app, _db, _dir, mut driver) = flagged_app();
+    let _receiver = worker(&app, A, true).await.unwrap();
+    let (_report, selected) = heartbeat_batch(&app, A);
+    driver.assign(&key(A), Engine::New, now()).unwrap();
+    workflows::deliver(&app, selected.clone()).await.unwrap();
+    let taken = driver
+        .claim_conversation(Engine::New, &key(A), now(), 10)
+        .unwrap();
+    driver.ack(Engine::New, taken[0].seq).unwrap();
+    driver
+        .record_outcome(
+            &key(A),
+            &taken[0].dedup,
+            daimon_engine_flag::JournalOutcome::Dropped,
+            now(),
+        )
+        .unwrap();
+    new_core::settle_heartbeat(&app, 100, A).unwrap();
+    let store = &app.shared.store;
+    assert!(
+        store
+            .heartbeat_journaled_returns(100, A)
+            .unwrap()
+            .is_empty()
+    );
+    let status = store
+        .heartbeat_control(100, A, crate::store::HeartbeatCommand::Status)
+        .unwrap();
+    assert_eq!(status["producer"]["pending"], false, "{status}");
+    assert_eq!(
+        status["producer"]["cursor_entries"], 0,
+        "nothing fenced: {status}"
+    );
+    store.heartbeat_test_due(100, A).unwrap();
+    let again = store.heartbeat_produce(100, A).unwrap().unwrap();
+    assert_ne!(again.id, selected.id);
+    workflows::deliver(&app, again.clone()).await.unwrap();
+    let journal = driver.journal(&key(A)).unwrap();
+    assert_eq!(
+        journal.len(),
+        2,
+        "offered again under its own key: {journal:?}"
+    );
+    assert!(journal[1].payload["text"].as_str().unwrap().contains("Eko"));
+}
+
+/// SabioAstra r4 #1797-5: the new core settled the batch without an answer:
+/// it stays unreviewed, the lane moves on and its source is not offered again.
+#[tokio::test]
+async fn a_heartbeat_batch_the_new_core_did_not_answer_stays_unreviewed() {
+    let (app, _db, _dir, mut driver) = flagged_app();
+    let _receiver = worker(&app, A, true).await.unwrap();
+    let (_report, selected) = heartbeat_batch(&app, A);
+    driver.assign(&key(A), Engine::New, now()).unwrap();
+    workflows::deliver(&app, selected.clone()).await.unwrap();
+    let taken = driver
+        .claim_conversation(Engine::New, &key(A), now(), 10)
+        .unwrap();
+    driver.ack(Engine::New, taken[0].seq).unwrap();
+    driver
+        .record_outcome(
+            &key(A),
+            &taken[0].dedup,
+            daimon_engine_flag::JournalOutcome::Unreviewed,
+            now(),
+        )
+        .unwrap();
+    new_core::settle_heartbeat(&app, 100, A).unwrap();
+    let store = &app.shared.store;
+    assert!(
+        store
+            .heartbeat_journaled_returns(100, A)
+            .unwrap()
+            .is_empty()
+    );
+    let status = store
+        .heartbeat_control(100, A, crate::store::HeartbeatCommand::Status)
+        .unwrap();
+    assert_eq!(status["producer"]["pending"], false, "{status}");
+    assert_eq!(status["producer"]["cursor_entries"], 1, "fenced: {status}");
+    store.heartbeat_test_due(100, A).unwrap();
+    assert!(
+        store.heartbeat_produce(100, A).unwrap().is_none(),
+        "offered again"
+    );
+    assert_eq!(driver.journal(&key(A)).unwrap().len(), 1);
+}
+
+/// SabioAstra r4 #1797-5: the Gateway crashed after journaling a batch and
+/// before marking it, and its source moved on. Recovery finds it in the flag
+/// and holds it for the new core: it is never retired as stale and offered
+/// again under another id.
+#[tokio::test]
+async fn a_batch_journaled_before_a_crash_is_never_offered_again() {
+    let (app, _db, _dir, mut driver) = flagged_app();
+    let _receiver = worker(&app, A, true).await.unwrap();
+    let (report, selected) = heartbeat_batch(&app, A);
+    driver.assign(&key(A), Engine::New, now()).unwrap();
+    let store = &app.shared.store;
+    let revision = store
+        .heartbeat_return_revision(&selected.id)
+        .unwrap()
+        .unwrap();
+    let dedup = format!("heartbeat:{}:{revision}", selected.id);
+    // The admission of the crashed process: in the flag, unmarked here.
+    let route = app
+        .shared
+        .engine_flag
+        .admit(A, EntryPoint::Heartbeat, IngressKind::Return, &dedup, || {
+            json!({"heartbeat": {"return_id": selected.id, "revision": revision}, "dedup": dedup, "text": "batch"})
+        })
+        .unwrap();
+    assert_eq!(route, crate::engine_flag::Route::Journaled);
+    std::fs::write(
+        report.path(),
+        br#"{"offers":[{"incident_id":"i-2","severity":"high","producer_id":"Eko"}]}"#,
+    )
+    .unwrap();
+    workflows::deliver(&app, selected.clone()).await.unwrap();
+    assert_eq!(
+        store.heartbeat_journaled_returns(100, A).unwrap(),
+        vec![(selected.id.clone(), revision)],
+        "held for the new core, not retired"
+    );
+    store.heartbeat_test_due(100, A).unwrap();
+    assert!(
+        store.heartbeat_produce(100, A).unwrap().is_none(),
+        "a second batch while it is held"
+    );
+    assert_eq!(driver.journal(&key(A)).unwrap().len(), 1);
+}
+
+/// An app whose general is A, owned by `engine`.
+fn general_on(engine: Engine) -> (App, NamedTempFile, TempDir, FlagStore) {
+    let (mut app, db, dir, mut driver) = flagged_app();
+    Arc::get_mut(&mut app.shared).unwrap().config.interaction = Some(
+        serde_json::from_value(json!({"human_id": 100, "chat_id": 100, "topic_id": A.thread_id}))
+            .unwrap(),
+    );
+    app.shared
+        .store
+        .ensure_session(A, 100, &app.shared.session_defaults)
+        .unwrap();
+    app.shared
+        .store
+        .set_session_codex_thread(A, "native-entry")
+        .unwrap();
+    if engine == Engine::New {
+        driver.assign(&key(A), Engine::New, now()).unwrap();
+    }
+    (app, db, dir, driver)
+}
+
+/// #1785: the general's duties reach a new-core general through the owner
+/// socket: its catalog and the heartbeat's control, with no turn here.
+#[tokio::test]
+async fn a_new_core_general_reaches_the_gateway_duties() {
+    let (app, _db, _dir, _driver) = general_on(Engine::New);
+    let call = |operation: &str, arguments: Value| {
+        format!(
+            "new-core controller {}",
+            json!({"conversation": "100:7", "operation": operation, "arguments": arguments})
+        )
+    };
+    let catalog = stopping::command(&app, 100, &call("capabilities", json!({})), None)
+        .await
+        .unwrap();
+    assert_eq!(catalog["schema"], new_core_controller::SCHEMA);
+    let status = stopping::command(
+        &app,
+        100,
+        &call("heartbeat_control", json!({"action": "status"})),
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(status.get("producer").is_some(), "{status}");
+    // Not in the catalog: refused, with the core tool to use instead.
+    let refused = stopping::command(&app, 100, &call("dispatch", json!({})), None)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(refused.contains("consult"), "{refused}");
+}
+
+/// #1785: only this Gateway's general, only while the new core owns it, and
+/// only for its owner.
+#[tokio::test]
+async fn the_gateway_duties_refuse_another_conversation_or_owner() {
+    let (app, _db, _dir, _driver) = general_on(Engine::New);
+    let call = |conversation: &str| {
+        format!(
+            "new-core controller {}",
+            json!({"conversation": conversation, "operation": "capabilities"})
+        )
+    };
+    let other = stopping::command(&app, 100, &call("100:8"), None).await;
+    assert!(other.unwrap_err().to_string().contains("general"));
+    let owner = stopping::command(&app, 200, &call("100:7"), None).await;
+    assert!(owner.is_err());
+    // A general of the old engine: its own controller serves it, not this one.
+    let (app, _db, _dir, _driver) = general_on(Engine::Old);
+    let old = stopping::command(&app, 100, &call("100:7"), None).await;
+    assert!(old.unwrap_err().to_string().contains("new core"));
+}
+
+/// SabioAstra r3 #1797-2: in the app, a typed stop to a new-core general is
+/// the conversation's Stop, journaled as a control (as Telegram's is), never
+/// a message that would wait in or join its turn; a reply that selects a
+/// session goes where it selects, not into the entry's turn.
+#[tokio::test]
+async fn a_web_stop_is_a_control_and_a_selection_is_not_the_entry_turn() {
+    let (app, _db, _dir, driver) = general_on(Engine::New);
+    let submit = |text: &str, reply: Value| {
+        let id = uuid::Uuid::now_v7().to_string();
+        let mut request = json!({"binding": "b", "id": id, "text": text});
+        if !reply.is_null() {
+            request["reply"] = reply;
+        }
+        format!("submit {request}")
+    };
+    for stop in ["/interrupt", "/stop"] {
+        let answer = conversation_inputs::command_input(&app, 100, &submit(stop, Value::Null))
+            .await
+            .unwrap();
+        assert_eq!(answer["phase"], "journaled", "{answer}");
+    }
+    let journal = driver.journal(&key(A)).unwrap();
+    assert_eq!(journal.len(), 2, "{journal:?}");
+    for item in &journal {
+        assert_eq!(
+            (item.entry, item.kind),
+            (EntryPoint::Web, IngressKind::Control)
+        );
+        assert_eq!(item.payload["op"], "stop", "{:?}", item.payload);
+        assert!(item.payload["text"].is_null(), "no text for a turn");
+    }
+    // A selecting reply: resolved by this Gateway, never the entry's turn.
+    let selection = json!({"source": format!("delivery:{}", "a".repeat(32)), "revision": "r1"});
+    let _ = conversation_inputs::command_input(&app, 100, &submit("ese", selection)).await;
+    assert_eq!(driver.journal(&key(A)).unwrap().len(), 2);
+    // An ordinary message is the human's original, as before.
+    let answer = conversation_inputs::command_input(&app, 100, &submit("hola", Value::Null))
+        .await
+        .unwrap();
+    assert_eq!(answer["phase"], "journaled");
+    let journal = driver.journal(&key(A)).unwrap();
+    assert_eq!(
+        (journal[2].kind, journal[2].payload["text"].as_str()),
+        (IngressKind::Human, Some("hola"))
+    );
+}
+
+/// An app whose general A is the new core's, with B enrolled as `Bee`.
+fn general_with_bee(b: Engine) -> (App, NamedTempFile, TempDir, FlagStore) {
+    let (mut app, db, dir, mut driver) = general_on(Engine::New);
+    Arc::get_mut(&mut app.shared).unwrap().config.interaction = Some(
+        serde_json::from_value(
+            json!({"human_id": 100, "chat_id": 100, "topic_id": A.thread_id,
+            "targets": [{"name": "Bee", "topic_id": B.thread_id}]}),
+        )
+        .unwrap(),
+    );
+    let store = &app.shared.store;
+    store
+        .ensure_session(B, 100, &app.shared.session_defaults)
+        .unwrap();
+    store.set_session_codex_thread(B, "native-bee").unwrap();
+    if b == Engine::New {
+        driver.assign(&key(B), Engine::New, now()).unwrap();
+    }
+    (app, db, dir, driver)
+}
+
+fn web_submit(text: &str, reply: Value) -> String {
+    let id = uuid::Uuid::now_v7().to_string();
+    let mut request = json!({"binding": "b", "id": id, "text": text});
+    if !reply.is_null() {
+        request["reply"] = reply;
+    }
+    format!("submit {request}")
+}
+
+/// SabioAstra r4 #1797-1: with session B selected and owned by the new core,
+/// a typed stop is B's Stop, journaled for B, never this engine's
+/// `no_active_turn`; nothing lands in the general's journal.
+#[tokio::test]
+async fn a_web_stop_with_a_new_core_session_selected_is_that_sessions_stop() {
+    let (app, _db, _dir, driver) = general_with_bee(Engine::New);
+    let destinations = app
+        .shared
+        .store
+        .conversation_workspace_destinations(100, A)
+        .unwrap();
+    let selected = destinations["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["audio_key"] == "100:8")
+        .unwrap_or_else(|| panic!("{destinations}"))["destination"]
+        .clone();
+    let answer = conversation_inputs::command_input(&app, 100, &web_submit("/interrupt", selected))
+        .await
+        .unwrap();
+    assert_eq!(answer["phase"], "journaled", "{answer}");
+    // An explicit selector is a selection too.
+    let answer =
+        conversation_inputs::command_input(&app, 100, &web_submit("#Bee /stop", Value::Null))
+            .await
+            .unwrap();
+    assert_eq!(answer["phase"], "journaled", "{answer}");
+    let journal = driver.journal(&key(B)).unwrap();
+    assert_eq!(journal.len(), 2, "{journal:?}");
+    for item in &journal {
+        assert_eq!(
+            (item.entry, item.kind),
+            (EntryPoint::Web, IngressKind::Control)
+        );
+        assert_eq!(item.payload["op"], "stop");
+    }
+    assert!(
+        driver.journal(&key(A)).unwrap().is_empty(),
+        "the general was stopped"
+    );
+}
+
+/// SabioAstra r4 #1797-1: the app can resume on its own: `/stop`, `/resume`
+/// and a message to a new-core general are its Stop, its Resume and an
+/// original, in that order, so the message is not held behind the pause.
+#[tokio::test]
+async fn the_app_resumes_a_new_core_general_it_stopped() {
+    let (app, _db, _dir, driver) = general_with_bee(Engine::Old);
+    for text in ["/stop", "/resume", "siguiente"] {
+        let answer = conversation_inputs::command_input(&app, 100, &web_submit(text, Value::Null))
+            .await
+            .unwrap();
+        assert_eq!(answer["phase"], "journaled", "{text}: {answer}");
+    }
+    let journal = driver.journal(&key(A)).unwrap();
+    let got: Vec<_> = journal
+        .iter()
+        .map(|i| {
+            (
+                i.kind,
+                i.payload["op"]
+                    .as_str()
+                    .or(i.payload["text"].as_str())
+                    .unwrap_or_default()
+                    .to_owned(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        got,
+        vec![
+            (IngressKind::Control, "stop".to_owned()),
+            (IngressKind::Control, "resume".to_owned()),
+            (IngressKind::Human, "siguiente".to_owned()),
+        ]
+    );
+}
+
+/// SabioAstra r4 #1797-6: a fresh topic the new core owns from creation never
+/// had a native thread here; its heartbeat still runs and journals its batch.
+#[tokio::test]
+async fn a_fresh_new_core_general_without_a_native_thread_gets_its_heartbeat() {
+    let (mut app, _db, _dir, mut driver) = flagged_app();
+    Arc::get_mut(&mut app.shared).unwrap().config.interaction = Some(
+        serde_json::from_value(json!({"human_id": 100, "chat_id": 100, "topic_id": A.thread_id}))
+            .unwrap(),
+    );
+    let store = &app.shared.store;
+    store
+        .ensure_session(A, 100, &app.shared.session_defaults)
+        .unwrap();
+    driver.assign(&key(A), Engine::New, now()).unwrap();
+    let report = NamedTempFile::new().unwrap();
+    std::fs::write(
+        report.path(),
+        br#"{"offers":[{"incident_id":"i-1","severity":"high","producer_id":"Eko"}]}"#,
+    )
+    .unwrap();
+    store.configure_test_report_heartbeat(100, A, report.path());
+    store.heartbeat_test_due(100, A).unwrap();
+    super::heartbeat::tick(&app).await.unwrap();
+    let journal = driver.journal(&key(A)).unwrap();
+    assert_eq!(journal.len(), 1, "{journal:?}");
+    assert_eq!(journal[0].entry, EntryPoint::Heartbeat);
+    assert!(journal[0].payload["text"].as_str().unwrap().contains("Eko"));
+}
+
+/// SabioAstra r4 #1797-3: an app original's file reaches a new-core general
+/// as the file itself, staged beside the flag store, with or without text.
+#[tokio::test]
+async fn an_app_file_reaches_a_new_core_general_as_its_bytes() {
+    let (app, _db, dir, driver) = general_on(Engine::New);
+    let download = dir.path().join("informe.pdf");
+    std::fs::write(&download, b"%PDF-1.4\nfixture\n%%EOF").unwrap();
+    let file = crate::files::retain_downloads(
+        &app.shared.config.db_path,
+        &[crate::models::LocalAttachment {
+            path: download,
+            file_name: "informe.pdf".into(),
+            mime_type: Some("application/pdf".into()),
+            kind: crate::models::AttachmentKind::Document,
+            transcript: None,
+        }],
+    )
+    .unwrap()
+    .remove(0);
+    for text in ["Leé esto", ""] {
+        let id = uuid::Uuid::now_v7().to_string();
+        let request = json!({"binding": "b", "id": id, "text": text, "files": [file]});
+        let answer = conversation_inputs::command_input(&app, 100, &format!("submit {request}"))
+            .await
+            .unwrap();
+        assert_eq!(answer["phase"], "journaled", "{answer}");
+    }
+    let journal = driver.journal(&key(A)).unwrap();
+    assert_eq!(journal.len(), 2, "{journal:?}");
+    for item in &journal {
+        let files = item.payload["files"].as_array().unwrap();
+        assert_eq!(files.len(), 1, "{:?}", item.payload);
+        assert_eq!(files[0]["name"], "informe.pdf");
+        assert_eq!(files[0]["media_type"], "application/pdf");
+        let staged = daimon_engine_flag::read_gateway_file(
+            &dir.path().join("flag.sqlite"),
+            files[0]["sha256"].as_str().unwrap(),
+            1024,
+        )
+        .unwrap();
+        assert_eq!(staged, b"%PDF-1.4\nfixture\n%%EOF");
+    }
+}
+
+/// SabioAstra r6 #1797-1: a control whose selection names no conversation
+/// (a typo) changes none: the general stays stopped, nothing is journaled,
+/// and the person is told.
+#[tokio::test]
+async fn a_control_with_a_selection_that_names_nothing_changes_nothing() {
+    let (app, _db, _dir, driver) = general_with_bee(Engine::New);
+    let answer = conversation_inputs::command_input(&app, 100, &web_submit("/stop", Value::Null))
+        .await
+        .unwrap();
+    assert_eq!(answer["phase"], "journaled");
+    for text in ["#BeeTypo /resume", "#BeeTypo /stop"] {
+        let refused = conversation_inputs::command_input(&app, 100, &web_submit(text, Value::Null))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            refused.contains("#BeeTypo") && refused.contains("nothing was stopped or resumed"),
+            "{refused}"
+        );
+    }
+    let journal = driver.journal(&key(A)).unwrap();
+    assert_eq!(journal.len(), 1, "{journal:?}");
+    assert_eq!(journal[0].payload["op"], "stop");
+    assert!(driver.journal(&key(B)).unwrap().is_empty());
+}
+
+/// SabioAstra r7 #1797-1: with Bee selected in the app, `#Bee /stop` stops
+/// Bee; then, the selection kept, `#BeeTypo /resume` is refused: a typed
+/// selection that names nothing is never replaced by the kept one, and Bee
+/// stays stopped.
+#[tokio::test]
+async fn a_typo_selector_with_a_kept_selection_changes_nothing() {
+    let (app, _db, _dir, driver) = general_with_bee(Engine::New);
+    let destinations = app
+        .shared
+        .store
+        .conversation_workspace_destinations(100, A)
+        .unwrap();
+    let bee = destinations["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["audio_key"] == "100:8")
+        .unwrap_or_else(|| panic!("{destinations}"))["destination"]
+        .clone();
+    let answer =
+        conversation_inputs::command_input(&app, 100, &web_submit("#Bee /stop", bee.clone()))
+            .await
+            .unwrap();
+    assert_eq!(answer["phase"], "journaled", "{answer}");
+    let refused =
+        conversation_inputs::command_input(&app, 100, &web_submit("#BeeTypo /resume", bee))
+            .await
+            .unwrap_err()
+            .to_string();
+    assert!(
+        refused.contains("#BeeTypo") && refused.contains("nothing was stopped or resumed"),
+        "{refused}"
+    );
+    let journal = driver.journal(&key(B)).unwrap();
+    let ops: Vec<_> = journal.iter().map(|i| i.payload["op"].clone()).collect();
+    assert_eq!(ops, vec![json!("stop")], "{journal:?}");
+    assert!(driver.journal(&key(A)).unwrap().is_empty());
+}
+
+/// SabioAstra r8 #1797-1: every target indication of a typed control that is
+/// present must be valid, and they must agree; otherwise nothing changes.
+/// The matrix of a typed name and a kept selection: valid, invalid, absent
+/// and disagreeing. Bee (100:8) and Cee (100:9) are the new core's.
+#[tokio::test]
+async fn every_target_indication_of_a_control_is_valid_and_agrees() {
+    const C: SessionKey = SessionKey {
+        chat_id: 100,
+        thread_id: 9,
+    };
+    // (typed, kept: "bee" | "cee" | "missing" | "", expected journal owner)
+    let cases: &[(&str, &str, Option<SessionKey>)] = &[
+        ("", "", Some(A)),
+        ("#Bee ", "", Some(B)),
+        ("", "bee", Some(B)),
+        ("#Bee ", "bee", Some(B)),
+        ("#BeeTypo ", "", None),
+        ("#BeeTypo ", "bee", None),
+        ("#BeeTypo ", "missing", None),
+        ("", "missing", None),
+        // The repro: a valid typed name never masks a kept selection that
+        // names nothing.
+        ("#Bee ", "missing", None),
+        // Disagreeing, both ways.
+        ("#Cee ", "bee", None),
+        ("#Bee ", "cee", None),
+    ];
+    for &(typed, kept, expected) in cases {
+        for op in ["/resume", "/stop"] {
+            let (mut app, _db, _dir, mut driver) = general_with_bee(Engine::New);
+            Arc::get_mut(&mut app.shared).unwrap().config.interaction = Some(
+                serde_json::from_value(json!({"human_id": 100, "chat_id": 100, "topic_id": A.thread_id,
+                    "targets": [{"name": "Bee", "topic_id": B.thread_id}, {"name": "Cee", "topic_id": C.thread_id}]}))
+                .unwrap(),
+            );
+            let store = &app.shared.store;
+            store
+                .ensure_session(C, 100, &app.shared.session_defaults)
+                .unwrap();
+            store.set_session_codex_thread(C, "native-cee").unwrap();
+            driver.assign(&key(C), Engine::New, now()).unwrap();
+            let destinations = store.conversation_workspace_destinations(100, A).unwrap();
+            let destination = |audio: &str| {
+                destinations["items"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|v| v["audio_key"] == audio)
+                    .unwrap_or_else(|| panic!("{destinations}"))["destination"]
+                    .clone()
+            };
+            let reply = match kept {
+                "bee" => destination("100:8"),
+                "cee" => destination("100:9"),
+                "missing" => json!({"source": format!("delivery:{}", "a".repeat(32)),
+                                    "revision": "b".repeat(64)}),
+                _ => Value::Null,
+            };
+            let text = format!("{typed}{op}");
+            let answer =
+                conversation_inputs::command_input(&app, 100, &web_submit(&text, reply)).await;
+            let journals: Vec<_> = [A, B, C]
+                .iter()
+                .map(|k| (*k, driver.journal(&key(*k)).unwrap().len()))
+                .collect();
+            match expected {
+                Some(owner) => {
+                    let answer = answer.unwrap_or_else(|e| panic!("{text} / {kept}: {e}"));
+                    assert_eq!(answer["phase"], "journaled", "{text} / {kept}: {answer}");
+                    for (k, n) in &journals {
+                        assert_eq!(
+                            *n,
+                            usize::from(*k == owner),
+                            "{text} / {kept}: {journals:?}"
+                        );
+                    }
+                }
+                None => {
+                    let refused = answer.expect_err(&format!("{text} / {kept} was accepted"));
+                    assert!(
+                        refused
+                            .to_string()
+                            .contains("nothing was stopped or resumed"),
+                        "{text} / {kept}: {refused}"
+                    );
+                    assert!(
+                        journals.iter().all(|(_, n)| *n == 0),
+                        "{text} / {kept} changed a conversation: {journals:?}"
+                    );
+                }
+            }
+        }
+    }
+}

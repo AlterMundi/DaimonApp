@@ -346,6 +346,23 @@ impl Core {
             .collect()
     }
 
+    /// The originals whose surface dedup key starts with `prefix` and that no
+    /// automatic step changes any more (terminal, or covered by a result that
+    /// had nothing for them): their conversation, dedup key and phase. For an
+    /// entry that tells a producer what became of the work it handed over
+    /// (#1785).
+    pub fn settled_by_dedup(&self, prefix: &str) -> Vec<(ConversationId, String, Phase)> {
+        self.state
+            .originals
+            .values()
+            .filter(|o| o.phase.is_terminal() || matches!(o.phase, Phase::Unanswered { .. }))
+            .filter_map(|o| {
+                let dedup = o.dedup.as_ref().filter(|d| d.starts_with(prefix))?;
+                Some((o.conversation.clone(), dedup.clone(), o.phase.clone()))
+            })
+            .collect()
+    }
+
     /// Of these originals, the ones from `surface` the harness has
     /// incorporated, with their surface dedup keys: recovered by id, for a
     /// consumer woken by the outbox (a1).

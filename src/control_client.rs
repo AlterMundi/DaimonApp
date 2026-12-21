@@ -102,6 +102,116 @@ pub async fn controller(path: &std::path::Path, payload: &str) -> Result<()> {
     exchange(&access.socket, &format!("controller {}", envelope)).await
 }
 
+/// The `interaction_controller` tool of a conversation the new core owns
+/// (#1785): a stdio MCP server (`daimon-gateway --new-core-mcp CONFIG
+/// CHAT:THREAD`) that hands each call to this Gateway's owner socket as
+/// `new-core controller`, for that conversation only. The kit's
+/// `gateway_controller` custody writes the conversation into its command
+/// line; the Gateway authorizes every call itself.
+#[cfg(unix)]
+pub async fn new_core_mcp(config: &crate::config::Config, conversation: &str) -> Result<()> {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let socket = config
+        .session_control
+        .as_ref()
+        .context("No receiving session_control configured")?
+        .socket_path
+        .clone();
+    let (chat, thread) = conversation
+        .split_once(':')
+        .context("Expected the conversation as CHAT:THREAD")?;
+    chat.parse::<i64>()?;
+    thread.parse::<i64>()?;
+    let mut lines = BufReader::new(tokio::io::stdin()).lines();
+    let mut out = tokio::io::stdout();
+    while let Some(line) = lines.next_line().await? {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let Ok(message) = serde_json::from_str::<serde_json::Value>(&line) else {
+            continue;
+        };
+        let Some(reply) = new_core_mcp_reply(&socket, conversation, &message).await else {
+            continue;
+        };
+        let mut bytes = serde_json::to_vec(&reply)?;
+        bytes.push(b'\n');
+        out.write_all(&bytes).await?;
+        out.flush().await?;
+    }
+    Ok(())
+}
+
+/// The tool the new core's harness is given.
+pub(crate) fn new_core_tool() -> serde_json::Value {
+    serde_json::json!({
+        "name": "interaction_controller",
+        "description": "The Gateway's duties of the daimon's general conversation, served while the new core owns it: heartbeat control and sources, Matrix responses and requests, workflows, attention returns, goal inspection of any topic, the coordination graph, and status/inspect of the configured private projection and alerts repair. Call operation \"capabilities\" first for the catalog. Never repeat an uncertain operation; inspect its retained outcome instead.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "operation": {"type": "string", "description": "One operation of the catalog"},
+                "arguments": {"type": "object", "description": "The operation's arguments"}
+            },
+            "required": ["operation"],
+            "additionalProperties": false
+        }
+    })
+}
+
+#[cfg(unix)]
+async fn new_core_mcp_reply(
+    socket: &std::path::Path,
+    conversation: &str,
+    message: &serde_json::Value,
+) -> Option<serde_json::Value> {
+    use serde_json::json;
+    let id = message.get("id")?.clone();
+    let method = message["method"].as_str().unwrap_or_default();
+    let result = match method {
+        "initialize" => json!({
+            "protocolVersion": message["params"]["protocolVersion"].as_str().unwrap_or("2025-06-18"),
+            "capabilities": {"tools": {}},
+            "serverInfo": {"name": "gateway", "version": env!("CARGO_PKG_VERSION")}
+        }),
+        "ping" => json!({}),
+        "tools/list" => json!({"tools": [new_core_tool()]}),
+        "tools/call" => {
+            let params = &message["params"];
+            if params["name"] != "interaction_controller" {
+                return Some(json!({"jsonrpc": "2.0", "id": id,
+                    "error": {"code": -32602, "message": "Unknown tool"}}));
+            }
+            let call = json!({
+                "conversation": conversation,
+                "operation": params["arguments"]["operation"],
+                "arguments": params["arguments"].get("arguments").cloned().unwrap_or(json!({})),
+            });
+            let request = json!({
+                "command": format!("new-core controller {call}"),
+                "nonce": uuid::Uuid::now_v7().to_string(),
+            });
+            let (text, error) = match request_with_timeout(socket, request, 60).await {
+                Ok(reply) if reply["ok"] == true => (
+                    serde_json::to_string_pretty(&reply["result"]).unwrap_or_default(),
+                    false,
+                ),
+                Ok(reply) => (
+                    reply["error"].as_str().unwrap_or("Refused").to_owned(),
+                    true,
+                ),
+                Err(e) => (format!("{e:#}"), true),
+            };
+            json!({"content": [{"type": "text", "text": text}], "isError": error})
+        }
+        _ => {
+            return Some(json!({"jsonrpc": "2.0", "id": id,
+                "error": {"code": -32601, "message": "Method not found"}}));
+        }
+    };
+    Some(json!({"jsonrpc": "2.0", "id": id, "result": result}))
+}
+
 #[cfg(unix)]
 async fn exchange(path: &std::path::Path, command: &str) -> Result<()> {
     exchange_with(path, command, serde_json::json!({})).await
@@ -308,4 +418,8 @@ pub async fn run(_config: &crate::config::Config, _command: &str) -> Result<()> 
 #[cfg(not(unix))]
 pub async fn controller(_path: &std::path::Path, _payload: &str) -> Result<()> {
     bail!("Live turn controller requires Unix")
+}
+#[cfg(not(unix))]
+pub async fn new_core_mcp(_config: &crate::config::Config, _conversation: &str) -> Result<()> {
+    bail!("The new core's controller requires Unix")
 }

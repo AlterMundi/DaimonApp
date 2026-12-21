@@ -28,6 +28,7 @@
 #![deny(missing_docs)]
 
 mod bot;
+mod gateway;
 mod handover;
 mod intent;
 mod journal;
@@ -43,6 +44,10 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 
 pub use bot::BotBudget;
+pub use gateway::{
+    GatewayDelivery, GatewayFile, JournalOutcome, gateway_files, read_gateway_file,
+    stage_gateway_file,
+};
 pub use handover::{Handover, Step, StopOutcome, WriterEvidence};
 pub use intent::WithdrawalIntent;
 pub use journal::{Admission, EntryPoint, IngressKind, JournalEntry};
@@ -194,6 +199,13 @@ pub enum FlagError {
     /// An obligation or event id already names other content.
     #[error("obligation {0}: another content under the same id")]
     ObligationConflict(String),
+    /// A delivery handed to the Gateway under the same conversation and id
+    /// carries other content (#1785): nothing was written.
+    #[error("conversation {0}: delivery {1} was handed with other content")]
+    DeliveryConflict(ConversationKey, String),
+    /// A file of a Gateway delivery could not be staged or read whole.
+    #[error("gateway file: {0}")]
+    File(String),
     /// Verify was not clean: the conversation stays on its engine.
     #[error("conversation {0}: verify was not clean")]
     VerifyNotClean(ConversationKey),

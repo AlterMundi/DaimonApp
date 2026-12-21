@@ -749,7 +749,10 @@ def j21_compaction(route):
     try:
         u1, _ = e.bot.send(*TOPIC, 'Ratios: Carbon as planner, Opus or else Neon as executor')
         tg_settled(e, u1)
-        said = [m['text'] for m in e.bot.messages(*TOPIC) if m.get('text')]
+        # The publication follows the core's outcome (see shown()).
+        deadline = time.time() + 10
+        while not (said := [m['text'] for m in e.bot.messages(*TOPIC) if m.get('text')]) and time.time() < deadline:
+            time.sleep(0.05)
         assert said, 'no answer to the decision'
         # The harness compacts during the request, and answers nothing to it.
         u2, _ = e.bot.send(*TOPIC, 'One release for all topics, please [fixture:compact,reply_empty]')
