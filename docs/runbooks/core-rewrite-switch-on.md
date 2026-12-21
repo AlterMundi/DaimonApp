@@ -186,7 +186,12 @@ Going back to a release earlier than #1844 (entry and relay together):
    in one read transaction, its log included, so a checkpoint meanwhile hides
    nothing; it is never initialized, and nothing is claimed or confirmed. What
    it cannot inspect (an empty, unrelated or incomplete store, or a core log
-   without its store) is an error, never a pass.
+   without its store) is an error, never a pass. A durable publication hold
+   in `publications.sqlite` (#1829) also blocks: an earlier entry neither
+   enforces it in its admission nor can release it (the journal's own
+   trigger still refuses the parts it forbids). Never release a cutover's
+   hold to let a downgrade through; keep this release until that cutover
+   releases it.
 4. If it blocks: restore the kept entry.json, start this release, let those
    messages settle (or the person decide an uncertain one), stop it and go
    back to 2.

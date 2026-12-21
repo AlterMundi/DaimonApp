@@ -267,6 +267,119 @@ mod tests {
             request,
         }
     }
+    /// The zero-write admission probe of the #1829 cutover: an expired,
+    /// never-used request is refused before its deadline is read while the
+    /// conversation is held, and reaches the deadline check otherwise.
+    fn probe(
+        store: &Store,
+        entry: SessionKey,
+        cfg: &PublicationConfig,
+        r: &PublicationRequest,
+    ) -> String {
+        let error = store
+            .matrix_publication_commit_at(100, entry, cfg, r, r.not_after_ms + 1)
+            .unwrap_err()
+            .to_string();
+        let rows: i64 = store
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT count(*) FROM conversation_matrix_publications",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(rows, 0, "the probe must never write");
+        error
+    }
+    const PAUSED: &str = "Publication admission is paused for this conversation";
+    const EXPIRED: &str = "Fresh publication deadline expired";
+    #[test]
+    fn maintenance_writer_hold_pauses_admission_until_its_own_cutover_releases_it() {
+        let (_dir, store, entry, cfg, r) = setup();
+        assert!(probe(&store, entry, &cfg, &r).contains(EXPIRED));
+        store
+            .maintenance_writer_hold_acquire(entry, "cutover-1829:t", "owner-socket:human:100", 1)
+            .unwrap();
+        assert!(probe(&store, entry, &cfg, &r).contains(PAUSED));
+        // A mismatched id is refused and leaves the hold and the pause in place.
+        let refused = store
+            .maintenance_writer_hold_release(entry, "cutover-1829:other")
+            .unwrap_err();
+        assert!(refused.to_string().contains("belongs to another operation"));
+        assert!(store.maintenance_writer_held(entry).unwrap());
+        assert!(probe(&store, entry, &cfg, &r).contains(PAUSED));
+        let released = store
+            .maintenance_writer_hold_release(entry, "cutover-1829:t")
+            .unwrap();
+        assert_eq!(
+            (released["changed"].clone(), released["hold"].clone()),
+            (json!(true), Value::Null)
+        );
+        assert_eq!(
+            store.bot_state_value("native_writer_hold:100:1").unwrap(),
+            None
+        );
+        assert!(probe(&store, entry, &cfg, &r).contains(EXPIRED));
+        // Idempotent: a repeated release after a lost reply succeeds unchanged.
+        let again = store
+            .maintenance_writer_hold_release(entry, "cutover-1829:t")
+            .unwrap();
+        assert_eq!(again["changed"], false);
+    }
+    #[test]
+    fn maintenance_writer_hold_release_leaves_a_human_stop_in_place() {
+        let (_dir, store, entry, cfg, r) = setup();
+        let document = json!({"id":"stop-fixture","scope":"topic","targets":[{"key":{"chat_id":100,"thread_id":1}}]}).to_string();
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO stop_operations(id,human,nonce,phase,document) VALUES('stop-fixture',100,'n','stopped',?1)",
+                [&document],
+            )
+            .unwrap();
+        let before: (String, String) = store
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT phase,document FROM stop_operations WHERE id='stop-fixture'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            store.stop_holding(entry).unwrap().as_deref(),
+            Some("stop-fixture")
+        );
+        store
+            .maintenance_writer_hold_acquire(entry, "cutover-1829:t", "owner-socket:human:100", 1)
+            .unwrap();
+        store
+            .maintenance_writer_hold_release(entry, "cutover-1829:t")
+            .unwrap();
+        assert!(!store.maintenance_writer_held(entry).unwrap());
+        let after: (String, String) = store
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT phase,document FROM stop_operations WHERE id='stop-fixture'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(after, before);
+        assert_eq!(
+            store.stop_holding(entry).unwrap().as_deref(),
+            Some("stop-fixture")
+        );
+        // The Stop alone still pauses publication after the hold is gone.
+        assert!(probe(&store, entry, &cfg, &r).contains(PAUSED));
+    }
     #[test]
     fn completion_adds_only_missing_original_part_and_preserves_lifetime() {
         let (_dir, store, entry, cfg, r) = setup();

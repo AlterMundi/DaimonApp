@@ -55,6 +55,7 @@ pub(super) async fn telegram_command(
         || args.starts_with("coordination graph")
         || args.starts_with("hold ")
         || args.starts_with("rollout ")
+        || args.starts_with("maintenance ")
     {
         bail!("This owner control requires the local owner socket");
     }
@@ -92,6 +93,41 @@ fn rollout_args(selected: &str) -> Result<(&str, Uuid, Option<i64>)> {
         _ => bail!(USAGE),
     };
     Ok((verb, Uuid::parse_str(id)?, window))
+}
+
+/// Parse `acquire|release CHAT THREAD CUTOVER_ID`.
+fn writer_hold_args(selected: &str) -> Result<(&str, SessionKey, &str)> {
+    const USAGE: &str = "Use maintenance writer-hold acquire|release CHAT THREAD CUTOVER_ID";
+    match selected.split_whitespace().collect::<Vec<_>>().as_slice() {
+        [verb @ ("acquire" | "release"), chat, thread, id] => Ok((
+            *verb,
+            SessionKey {
+                chat_id: chat.parse().context(USAGE)?,
+                thread_id: thread.parse().context(USAGE)?,
+            },
+            *id,
+        )),
+        _ => bail!(USAGE),
+    }
+}
+
+/// `maintenance writer-hold acquire|release CHAT THREAD CUTOVER_ID`, kept
+/// out of `command`'s own frame (its debug stack is already near the limit).
+#[inline(never)]
+fn maintenance_writer_hold(app: &App, human: i64, selected: &str) -> Result<Value> {
+    let cfg = routing::profile(&app.shared)?;
+    anyhow::ensure!(cfg.human_id == human, "Maintenance owner mismatch");
+    let (verb, key, id) = writer_hold_args(selected)?;
+    if verb == "acquire" {
+        app.shared.store.maintenance_writer_hold_acquire(
+            key,
+            id,
+            &format!("owner-socket:human:{human}"),
+            chrono::Utc::now().timestamp_millis(),
+        )
+    } else {
+        app.shared.store.maintenance_writer_hold_release(key, id)
+    }
 }
 
 /// The conversation an owner-socket command names by `CHAT THREAD`.
@@ -150,6 +186,13 @@ pub(super) async fn command(
             super::backend::recover_rollout_originals(app).await;
         }
         return Ok(result);
+    }
+    // The attributed maintenance writer hold (#1829). Deliberately outside
+    // the direct admission above: it only places or lifts this engine's own
+    // fence row, and a cutover must be able to lift it while the
+    // conversation's destination is elsewhere. A human Stop is never touched.
+    if let Some(selected) = args.strip_prefix("maintenance writer-hold ") {
+        return maintenance_writer_hold(app, human, selected);
     }
     if let Some(selected) = args.strip_prefix("hold ") {
         return super::session_requests::owner_hold(app, human, selected).await;
@@ -1625,6 +1668,30 @@ pub(super) async fn start_control_socket(app: App) -> Result<()> {
         bail!("Owner-local session control requires Unix");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod writer_hold_args_tests {
+    use super::writer_hold_args;
+
+    #[test]
+    fn writer_hold_takes_exactly_a_verb_a_conversation_and_a_cutover() {
+        let (verb, key, id) = writer_hold_args("acquire 160773344 352477 cutover-1829:x").unwrap();
+        assert_eq!(
+            (verb, key.chat_id, key.thread_id, id),
+            ("acquire", 160773344, 352477, "cutover-1829:x")
+        );
+        assert_eq!(writer_hold_args("release -5 0 c").unwrap().0, "release");
+        for refused in [
+            "acquire 1 2",
+            "drop 1 2 c",
+            "acquire one 2 c",
+            "release 1 2 c extra",
+            "",
+        ] {
+            assert!(writer_hold_args(refused).is_err(), "{refused}");
+        }
+    }
 }
 
 #[cfg(test)]

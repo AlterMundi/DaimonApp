@@ -36,6 +36,8 @@ use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 use uuid::Uuid;
 
+pub mod hold;
+
 /// Most parts one conversation retains.
 pub const MAX_PARTS: i64 = 4096;
 /// Most bytes one conversation retains.
@@ -376,6 +378,8 @@ pub fn init_standalone(database: &mut Connection, conversation: &str) -> Result<
         |r| r.get(0),
     )?;
     init(database)?;
+    // The durable publication hold, a standalone journal's only (hold.rs).
+    database.execute_batch(hold::SCHEMA)?;
     Ok(session)
 }
 
@@ -385,7 +389,8 @@ pub fn init_standalone(database: &mut Connection, conversation: &str) -> Result<
 /// In one immediate transaction: `resolve` names the conversation in the
 /// caller's store; a publication already retained under the id answers with
 /// its same signed receipt (or is refused if anything differs); otherwise
-/// `admit` may refuse while admission is paused, then the deadline, the
+/// `admit` may refuse while admission is paused (a standalone journal's host
+/// also asks [`hold::admits`] there), then the deadline, the
 /// retirement fence and the capacity are checked, eligible confirmed copies
 /// are retired, the request and its receipt body are committed, and only
 /// then is the body signed. `clock` is the commit time (ms), the current
