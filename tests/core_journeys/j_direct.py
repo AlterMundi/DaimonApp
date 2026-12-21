@@ -26,7 +26,7 @@ import sys
 import tempfile
 import urllib.request
 
-from harness import FakeBot, run
+from harness import FakeBot, child, run
 from j_files import ADAPTER, BIN, CHAT, RELAY, wait
 
 
@@ -37,12 +37,19 @@ class Node:
         self.root, self.bot, self.flag_path = root, bot, flag
         self.thread, self.name, self.key = thread, name, f'{CHAT}:{thread}'
         self.n, self.procs = 0, []
+        try:
+            self.begin(root, bot, flag, thread, name)
+        except BaseException:
+            self.close()  # a failed start leaves no relay behind (it would hold run_all's pipe)
+            raise
+
+    def begin(self, root, bot, flag, thread, name):
         root.mkdir(parents=True)
         (root / 'token').write_text('TEST')
         (root / 'secret').write_text(secrets.token_hex(32) + '\n')
         (root / 'secret').chmod(0o600)
         log = root / 'relay.log'
-        self.procs.append(subprocess.Popen(
+        self.procs.append(child(
             [sys.executable, '-B', str(RELAY), '--token-file', str(root / 'token'), '--chat', str(CHAT),
              '--thread', str(thread), '--journal', str(flag), '--human', '100',
              '--secret-file', str(root / 'secret'), '--log', str(log), '--api', bot.api.rsplit('/bot', 1)[0]]))
@@ -63,8 +70,8 @@ class Node:
         ready = self.root / 'ready.json'
         ready.unlink(missing_ok=True)
         with open(self.root / 'entry.log', 'ab') as log:
-            self.entry = subprocess.Popen([str(BIN / 'daimon-entry'), str(self.root / 'entry.json')],
-                                          stdout=log, stderr=log, env=dict(os.environ))
+            self.entry = child([str(BIN / 'daimon-entry'), str(self.root / 'entry.json')],
+                               stdout=log, stderr=log, env=dict(os.environ))
         self.procs.append(self.entry)
         wait(f'the entry of {self.name}', lambda: ready.exists() and ready.read_text().strip())
         self.status = 'http://' + json.loads(ready.read_text())['status']
@@ -92,6 +99,7 @@ class Node:
         for p in self.procs:
             p.kill()
             p.wait(10)
+        self.procs = []
 
 
 def flag_cli(flag, *args):
