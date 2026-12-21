@@ -365,13 +365,14 @@ impl Core {
             );
         }
         // A turn started since takes the report: until it ends it runs, which
-        // holds a restart anyway.
-        let taken = |since: Timestamp| self.live_turn(sid).is_some_and(|t| t.started_at >= since);
-        if self
-            .links
-            .get(sid)
+        // holds a restart anyway. "Since" is event order: the turn live when
+        // the grace began is not one (#1846 r5).
+        let link = self.links.get(sid);
+        let before = link.and_then(|l| l.report_before.as_ref());
+        let taken = self.live_turn(sid).is_some_and(|t| Some(&t.id) != before);
+        if link
             .and_then(|l| l.report_due)
-            .is_some_and(|(since, until)| self.now < until && !taken(since))
+            .is_some_and(|(_, until)| self.now < until && !taken)
         {
             return Some(
                 "the harness has yet to bring back the result of its background work".into(),
@@ -437,6 +438,7 @@ impl Core {
                 .background_report_ms
                 .min(self.config.wait_background_grace_ms),
         );
+        let live = self.live_turn(sid).map(|t| t.id);
         if let Some(link) = self.links.get_mut(sid) {
             let ran = link.background.as_ref().is_some_and(|t| !t.is_empty());
             if !tasks.is_empty() || outside {
@@ -446,6 +448,7 @@ impl Core {
             } else if ran && !link.outside {
                 // Ended, and the harness has not begun to bring it back.
                 link.report_due = Some((self.now, grace));
+                link.report_before = live;
             }
             link.outside = outside;
             link.background = Some(tasks.clone());

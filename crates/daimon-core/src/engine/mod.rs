@@ -379,6 +379,10 @@ pub(crate) struct Link {
     /// (`background_report_ms`) is over, the worker is not replaced (#1846).
     /// A text outside any turn or a turn refused does not end it.
     pub report_due: Option<(Timestamp, Timestamp)>,
+    /// The turn live on it when `report_due` began, by event order, not by
+    /// time (#1846 r5): it began before the list emptied and takes no
+    /// report. Only another turn, begun after, does.
+    pub report_before: Option<TurnId>,
     /// Its native session works outside any turn, as the adapter last said
     /// (`AdapterEvent::Background::outside`): until it says that ended, the
     /// worker is not replaced (#1846).

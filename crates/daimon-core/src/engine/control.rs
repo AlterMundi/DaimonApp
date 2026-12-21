@@ -408,14 +408,23 @@ impl Core {
         })
     }
 
-    /// Refuses what would go on beside something that was stopped and may run.
+    /// Refuses what would go on beside something that was stopped and may run,
+    /// or beside the harness's own background work the stop waits for: until
+    /// the stop is confirmed nothing is released (#1846 r5).
     fn still_stopping(&self, conv: &Conversation) -> Result<(), CoreError> {
         let unconfirmed = conv.stop.as_ref().is_some_and(|s| s.confirmed_at.is_none());
-        if unconfirmed && self.may_run(&conv.id) {
-            let why = self.waits_for(&conv.id);
-            return Err(CoreError::StillStopping(conv.id.clone(), why));
+        if !unconfirmed {
+            return Ok(());
         }
-        Ok(())
+        let why = if self.may_run(&conv.id) {
+            Some(self.waits_for(&conv.id))
+        } else {
+            conv.session.as_ref().and_then(|s| self.background_due(s))
+        };
+        match why {
+            Some(why) => Err(CoreError::StillStopping(conv.id.clone(), why)),
+            None => Ok(()),
+        }
     }
 
     /// The human resumes a stopped conversation. The goal stays paused until

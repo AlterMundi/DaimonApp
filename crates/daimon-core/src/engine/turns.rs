@@ -665,11 +665,12 @@ impl Core {
                 ..
             }
         );
+        // "After" is event order, not time: a turn live when the list
+        // emptied began before it, whatever their timestamps (#1846 r5).
         if let Some(link) = self.links.get_mut(&turn.session)
             && completed
-            && link
-                .report_due
-                .is_some_and(|(since, _)| turn.started_at >= since)
+            && link.report_due.is_some()
+            && link.report_before.as_ref() != Some(&turn.id)
         {
             link.report_due = None;
         }

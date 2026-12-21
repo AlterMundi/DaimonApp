@@ -615,7 +615,7 @@ class Sdk(Harness):
         self.end_first = bool(d.get('end_first'))
         self.tool(tool, started=True)
         self.tool(tool, started=False)
-        if d.get('wake') == 'early':
+        if d.get('wake') in ('early', 'thinking'):
             self.early = (tool, d)
         else:
             self.wakes.append((time.monotonic() + float(d['background']) / 1000.0, tool, d))
@@ -677,11 +677,19 @@ class Sdk(Harness):
         return r.get('reason') if r.get('decision') == 'block' else None
 
     def finished(self):
+        thinks = False
         if self.early:
             self.notified(*self.early)
+            thinks = self.early[1].get('wake') == 'thinking'
             self.early = None
         time.sleep(self.late)
         self.result(subtype='success', is_error=False, result=self.said)
+        if thinks:
+            # Woken, the session only thinks, outside any turn, before the
+            # next turn takes it over: no text explains that wake (#1846 r5).
+            self.emit({'type': 'stream_event', 'parent_tool_use_id': None, 'event': {'type': 'message_start'}})
+            self.emit({'type': 'stream_event', 'parent_tool_use_id': None, 'event': {
+                'type': 'content_block_delta', 'delta': {'type': 'thinking_delta', 'thinking': 'Considering it'}}})
 
     def get(self, timeout):
         """With `queue_steers`, what arrives during the turn stays queued."""

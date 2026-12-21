@@ -574,7 +574,7 @@ def j16_wakes(route):
     one it is certain to be of, or is kept and shown to nobody."""
     for first, second, certain in (('wake=silent', 'wake_anon', False), ('wake=silent,wake_anon', '', True),
                                    ('wake=notice', 'wake_anon', False), ('wake=notice,wake_anon', '', False),
-                                   ('wake=early', '', False)):
+                                   ('wake=early', '', False), ('wake=thinking', '', False)):
         e = entry(route)
         try:
             for i, (who, how) in enumerate((('200', first), ('300', second))):

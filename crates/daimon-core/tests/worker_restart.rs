@@ -657,3 +657,168 @@ fn a_stop_waits_for_native_work_that_outlived_the_interrupted_turn() {
     outside(&mut s, &sid, false);
     assert!(stopped_told(&s));
 }
+
+// ---- round 5 ------------------------------------------------------------
+
+/// The review's Resume probe (#1846 r5): a turn completed with a task
+/// listed, then Stop, which waits for that work: while the task is listed,
+/// while the session brings its result back, and during the report grace.
+/// A Resume meanwhile is refused with what the stop waits for, and the
+/// message that came meanwhile stays queued; once the stop is confirmed,
+/// Resume releases it.
+#[test]
+fn a_resume_waits_until_the_stop_is_confirmed() {
+    for state in ["listed", "outside", "grace"] {
+        let mut s = Sim::with(cfg(), Store::memory().unwrap(), common::caps());
+        let sid = s.conversation("c1", "alpha");
+        s.say("c1", "start");
+        let (turn, _) = s.start(&sid);
+        background(&mut s, &sid, &["build"]);
+        s.complete(&sid, &turn, "started");
+        let t = s.t();
+        s.core.stop(t, &c("c1"), &human()).unwrap();
+        s.drain();
+        match state {
+            "outside" => {
+                background(&mut s, &sid, &[]);
+                outside(&mut s, &sid, true);
+            }
+            "grace" => background(&mut s, &sid, &[]),
+            _ => {}
+        }
+        s.say("c1", "next");
+        assert!(!stopped_told(&s), "{state}: Stopped beside its work");
+        let t = s.t();
+        let resumed = s.core.resume(t, &c("c1"));
+        s.drain();
+        assert!(
+            matches!(&resumed, Err(CoreError::StillStopping(_, why)) if why.contains("background work")),
+            "{state}: {resumed:?}"
+        );
+        let told = s.obs().deliveries.len();
+        let t = s.t();
+        s.core.resume_or_tell(t, &c("c1")).unwrap();
+        s.drain();
+        let last: Vec<_> = s
+            .obs()
+            .deliveries
+            .into_iter()
+            .skip(told)
+            .map(|d| d.text)
+            .collect();
+        assert!(
+            last.len() == 1
+                && last[0].starts_with("Not resumed: ")
+                && last[0].contains("background work"),
+            "{state}: {last:?}"
+        );
+        assert!(
+            s.take_prepare(&sid).is_none(),
+            "{state}: released before confirmation"
+        );
+        match state {
+            "listed" => {
+                background(&mut s, &sid, &[]);
+                s.advance(121_000);
+            }
+            "outside" => outside(&mut s, &sid, false),
+            _ => s.advance(121_000),
+        }
+        assert!(stopped_told(&s), "{state}: never confirmed");
+        assert!(!ended(&s, &sid), "{state}: its work was cut");
+        assert!(
+            s.take_prepare(&sid).is_none(),
+            "{state}: released without a resume"
+        );
+        let t = s.t();
+        s.core.resume(t, &c("c1")).unwrap();
+        s.drain();
+        assert!(
+            s.take_prepare(&sid).is_some(),
+            "{state}: not released after confirmation"
+        );
+    }
+}
+
+/// Prepares and commits a turn already taken from the requests.
+fn commit(
+    s: &mut Sim,
+    sid: &SessionId,
+    turn: &TurnId,
+    inputs: &[daimon_core::contract::TurnInput],
+) {
+    s.event(sid, AdapterEvent::Prepared { turn: turn.clone() });
+    assert!(
+        s.take_request(sid, |r| matches!(r, Request::Commit { .. }))
+            .is_some()
+    );
+    for i in inputs {
+        s.event(
+            sid,
+            AdapterEvent::Accepted {
+                turn: turn.clone(),
+                attempt: i.attempt.clone(),
+            },
+        );
+    }
+}
+
+/// The review's tied-clock probe of the report grace (#1846 r5): the list
+/// empties while a turn that began before it is live, in the same
+/// millisecond as that turn's start, with one turn and with two. That turn
+/// took no report: its completion keeps the grace, so a Stop right after
+/// waits, and the session's report then is not cut.
+#[test]
+fn a_tied_clock_keeps_the_report_grace() {
+    for two in [false, true] {
+        let mut s = Sim::with(cfg(), Store::memory().unwrap(), common::caps());
+        let sid = s.conversation("c1", "alpha");
+        if two {
+            s.say("c1", "start");
+            let (first, _) = s.start(&sid);
+            background(&mut s, &sid, &["build"]);
+            s.complete(&sid, &first, "started");
+        }
+        s.frozen = true;
+        s.say("c1", "next");
+        let (turn, inputs) = s.take_prepare(&sid).expect("a prepare");
+        if !two {
+            background(&mut s, &sid, &["build"]);
+        }
+        background(&mut s, &sid, &[]);
+        s.frozen = false;
+        commit(&mut s, &sid, &turn, &inputs);
+        s.complete(&sid, &turn, "done");
+        let t = s.t();
+        s.core.stop(t, &c("c1"), &human()).unwrap();
+        s.drain();
+        assert!(!stopped_told(&s), "two {two}: the grace was erased");
+        outside(&mut s, &sid, true);
+        assert!(!ended(&s, &sid), "two {two}: the report was cut");
+        outside(&mut s, &sid, false);
+        assert!(stopped_told(&s), "two {two}: never confirmed");
+    }
+}
+
+/// A turn that began after the list emptied, in the same millisecond, and
+/// completed took the report: the grace is over (#1846 r5).
+#[test]
+fn a_turn_begun_after_the_list_emptied_takes_the_report_on_a_tied_clock() {
+    let mut s = Sim::with(cfg(), Store::memory().unwrap(), common::caps());
+    let sid = s.conversation("c1", "alpha");
+    s.say("c1", "start");
+    let (first, _) = s.start(&sid);
+    background(&mut s, &sid, &["build"]);
+    s.complete(&sid, &first, "started");
+    s.frozen = true;
+    background(&mut s, &sid, &[]);
+    s.say("c1", "next");
+    let (turn, inputs) = s.take_prepare(&sid).expect("a prepare");
+    s.frozen = false;
+    commit(&mut s, &sid, &turn, &inputs);
+    s.complete(&sid, &turn, "took it");
+    let t = s.t();
+    s.core.stop(t, &c("c1"), &human()).unwrap();
+    s.drain();
+    assert!(stopped_told(&s), "the report was taken; nothing is left");
+}

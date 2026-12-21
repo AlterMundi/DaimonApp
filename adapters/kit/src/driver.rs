@@ -789,6 +789,12 @@ pub(crate) struct Driver<B: Backend> {
     /// The turn behind each wake since the last native result outside a turn
     /// (None: not known).
     woken: Vec<Option<TurnId>>,
+    /// How many of the first `woken` the report text outside any turn has
+    /// accounted for: what was written to the journal (`explained`), and
+    /// the pending draft (`draft_explains`, while it has text). A takeover
+    /// retires only those; a wake no text explained yet stays (#1846 r5).
+    explained: usize,
+    draft_explains: usize,
     /// The turn ended before the native result it is due (at its last message
     /// or its stop hook).
     result_due: bool,
@@ -960,6 +966,8 @@ fn driver<B: Backend>(b: B, kit: Kit, caps: Capabilities) -> Driver<B> {
         // As the core starts: no background work, nothing outside a turn.
         reported_background: Some((Vec::new(), false)),
         woken: Vec::new(),
+        explained: 0,
+        draft_explains: 0,
         result_due: false,
         background: Vec::new(),
     }
@@ -1894,12 +1902,27 @@ impl<B: Backend> Driver<B> {
     /// r4).
     fn take_over_outside(&mut self) {
         if self.outside {
+            let drafted = !self.outside_draft.trim().is_empty();
+            let explained = self
+                .explained
+                .max(if drafted { self.draft_explains } else { 0 })
+                .min(self.woken.len());
             self.outside_over();
-            // The wakes behind that text are consumed: it went to their
-            // origin, and a later report is of its own later wake (#1846
-            // r4). A wake with no text yet stays: its report is still owed.
-            self.woken.clear();
+            // Only the wakes that text accounted for are consumed: it went
+            // to their origin. A wake no text explained yet (the session
+            // only thought, or wrote nothing) is still owed and keeps its
+            // part in a later report's origin (#1846 r4, r5).
+            self.woken.drain(..explained);
+            self.explained = 0;
+            self.draft_explains = 0;
         }
+    }
+
+    /// The wakes since the last native result outside a turn are over.
+    fn forget_wakes(&mut self) {
+        self.woken.clear();
+        self.explained = 0;
+        self.draft_explains = 0;
     }
 
     /// What the native session did outside any turn is over.
@@ -1931,6 +1954,11 @@ impl<B: Backend> Driver<B> {
                 self.seen();
                 self.outside = true;
                 self.report_background();
+                self.draft_explains = if draft.trim().is_empty() {
+                    0
+                } else {
+                    self.woken.len()
+                };
                 self.outside_draft = draft;
             }
             Native::Part(text) if !self.in_turn() => {
@@ -1938,7 +1966,11 @@ impl<B: Backend> Driver<B> {
                 self.outside = true;
                 self.report_background();
                 self.outside_draft.clear();
+                self.draft_explains = 0;
                 self.late(self.origin(), &text);
+                if !text.trim().is_empty() {
+                    self.explained = self.woken.len();
+                }
             }
             Native::Elsewhere { tool, text } => {
                 let turn = tool.and_then(|t| self.started_by.get(&t).cloned());
@@ -1995,6 +2027,7 @@ impl<B: Backend> Driver<B> {
                     a.draft.clear();
                 } else {
                     self.outside_draft.clear();
+                    self.draft_explains = 0;
                 }
             }
             Native::Text(draft) => {
@@ -2056,7 +2089,7 @@ impl<B: Backend> Driver<B> {
                 self.ended(&end);
                 self.result_due = false;
                 if !of_a_turn {
-                    self.woken.clear();
+                    self.forget_wakes();
                 }
             }
             Native::Refused(end) => self.refused(end),
@@ -2069,7 +2102,7 @@ impl<B: Backend> Driver<B> {
                 }
                 self.tools.clear();
                 self.outside_over();
-                self.woken.clear();
+                self.forget_wakes();
                 self.result_due = false;
             }
             // An answer for another revision than the current goal's says
@@ -2775,6 +2808,98 @@ mod tests {
         d.turn = Some(a);
         d.native(Native::Echoed);
         assert_eq!(d.woken, [Some(TurnId::new("t1"))]);
+    }
+
+    /// The review's wake probe (#1846 r5), through both takeover paths:
+    /// T1's tool wakes the session, which only thinks (or writes an empty
+    /// chunk, or nothing) before T2 takes over; T2 starts tool 2 and
+    /// completes; tool 2 wakes the session, which reports "Only B". T1's
+    /// wake was explained by no text, so both turns may be that report's
+    /// origin: it is kept unattributed, never given to T2's audience. A
+    /// wake that real text explained is retired with it.
+    #[test]
+    fn a_wake_no_text_explained_survives_a_takeover() {
+        type Before = fn(&mut Driver<Stub>);
+        let rows: [(&str, Before, Option<&str>); 5] = [
+            (
+                "wake alone",
+                |d| d.native(Native::Woken(Some("tool1".into()))),
+                None,
+            ),
+            (
+                "wake, then thinking",
+                |d| {
+                    d.native(Native::Woken(Some("tool1".into())));
+                    d.native(Native::Working);
+                },
+                None,
+            ),
+            (
+                "wake, then an empty chunk",
+                |d| {
+                    d.native(Native::Woken(Some("tool1".into())));
+                    d.native(Native::Text(String::new()));
+                },
+                None,
+            ),
+            (
+                "a written part for T0, then T1's wake",
+                |d| {
+                    d.native(Native::Woken(Some("tool0".into())));
+                    d.native(Native::Part("for T0".into()));
+                    d.native(Native::Woken(Some("tool1".into())));
+                },
+                None,
+            ),
+            (
+                "wake, then a written part for T1",
+                |d| {
+                    d.native(Native::Woken(Some("tool1".into())));
+                    d.native(Native::Part("for T1".into()));
+                },
+                Some("t2"),
+            ),
+        ];
+        for (name, before, origin) in rows {
+            for hook in [true, false] {
+                let mut d = idle();
+                d.started_by.insert("tool0".into(), TurnId::new("t0"));
+                d.started_by.insert("tool1".into(), TurnId::new("t1"));
+                before(&mut d);
+                if hook {
+                    let mut a = Active::new(TurnId::new("t2"), true);
+                    a.echoed = false;
+                    a.due = Some(Due::Hook("token".into(), true));
+                    d.turn = Some(a);
+                    d.give();
+                } else {
+                    let mut a = Active::new(TurnId::new("t2"), false);
+                    a.committed = true;
+                    d.turn = Some(a);
+                    d.native(Native::Echoed);
+                }
+                d.native(Native::ToolStart("tool2".into()));
+                d.native(Native::Ended(End::Completed));
+                d.native(Native::Woken(Some("tool2".into())));
+                d.native(Native::Text("Only B".into()));
+                d.native(Native::Ended(End::Completed));
+                let of = |text: &str| {
+                    let found = d.journal.late.iter().find(|l| l.text == text);
+                    found.map(|l| l.turn.as_ref().map(|t| t.0.clone()))
+                };
+                assert_eq!(
+                    of("Only B"),
+                    Some(origin.map(String::from)),
+                    "{name}, hook {hook}"
+                );
+                if name.contains("T0") {
+                    assert_eq!(of("for T0"), Some(Some("t0".into())), "{name}");
+                }
+                if name.contains("part for T1") {
+                    assert_eq!(of("for T1"), Some(Some("t1".into())), "{name}");
+                }
+            }
+        }
     }
 
     /// A person's turn whose prompt the native session read takes the hold
