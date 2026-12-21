@@ -370,5 +370,74 @@ sed -i '/^op=/a if [ "$op" = stop ] \&\& [ "$1" = daimon-x ]; then echo '"'"'{"r
 deploy --rollback
 ok "exit 5: the stopped store says g9, x recovered on A, nothing switched for x, pending" '[ $rc = 5 ] && grep -q "FAILURE x: rollback.safe is not true on its stopped store (source A said, exit 3: .*g9" $T/run.log && grep -q "back on A: session=open" $T/run.log && pinned x A && grep -qx x $R/held-pending'
 
+# goal STORE JSON: puts the conversation's goal doc; goalis STORE PYEXPR: checks it (g is the goal's body).
+goal() { python3 -I - "$1" "$2" <<'P'
+import sqlite3, sys
+c = sqlite3.connect(sys.argv[1]); c.execute("insert or replace into docs values('goal','cx',?)", (sys.argv[2],)); c.commit()
+P
+}
+goalis() { python3 -I -c "import json,sqlite3,sys
+g = json.loads(sqlite3.connect(sys.argv[1]).execute(\"select body from docs where kind='goal' and id='cx'\").fetchone()[0])
+sys.exit(0 if $2 else 1)" "$1"; }
+# restore_goal_helper: the live switch directory's restore-goal.py (sha256 9d4b60f7...), verbatim, in the sandbox.
+restore_goal_helper() {
+  mkdir -p $ST/daimon-rewrite/switch
+  cat > $ST/daimon-rewrite/switch/restore-goal.py <<'P'
+#!/usr/bin/python3 -I
+"""restore-goal.py STORE CONV: while the entry is stopped, set the conversation's goal back to active (revision+1)."""
+import json, sqlite3, sys
+store, conv = sys.argv[1], sys.argv[2]
+c = sqlite3.connect(store)
+body = c.execute("select body from docs where kind='goal' and id=?", (conv,)).fetchone()
+if not body:
+    sys.exit("no goal")
+g = json.loads(body[0])
+g["status"] = "active"; g["revision"] += 1; g["braked"] = None; g["paused_by"] = None
+c.execute("update docs set body=? where kind='goal' and id=?", (json.dumps(g, ensure_ascii=False), conv))
+c.commit()
+print(f"goal {conv} active revision {g['revision']}")
+P
+  chmod +x $ST/daimon-rewrite/switch/restore-goal.py
+}
+
+echo "== 26 (r9 #1): a human pause made before the stop survives the deploy"
+sandbox s26 A B clear
+wake_aware; restore_goal_helper
+health 1 '{"rollback":{"safe":true,"goals_waiting_behind_routine":[]}}'; health 2 '{"rollback":{"safe":true}}'
+goal $ST/daimon-x/core/core.sqlite '{"status":"active","revision":1,"braked":null,"paused_by":null,"waiting":{"kind":"human"}}'
+# The human pauses the goal after the health observation, before x's writer stops.
+cat > $T/pause.json <<'P'
+{"status":"paused","revision":2,"braked":null,"paused_by":{"human":"100"},"waiting":null}
+P
+sed -i '/^op=/a if [ "$op" = stop ] \&\& [ "$1" = daimon-x ]; then python3 -I -c "import sqlite3,sys;c=sqlite3.connect(sys.argv[1]);c.execute(\\"update docs set body=? where kind=\x27goal\x27 and id=\x27cx\x27\\",(open(sys.argv[2]).read(),));c.commit()" '"$ST"'/daimon-x/core/core.sqlite '"$T"'/pause.json; fi' $T/stub/systemctl
+deploy --rollback
+ok "x moved; its goal still paused by the human at revision 2" '[ $rc = 0 ] && oncurrent x && goalis $ST/daimon-x/core/core.sqlite "g[\"status\"] == \"paused\" and g[\"revision\"] == 2 and g[\"paused_by\"] == {\"human\": \"100\"}" && ! grep -q "goal: goal" $T/run.log'
+
+echo "== 27 (r9 #1): a loop brake survives the deploy"
+sandbox s27 A B clear
+restore_goal_helper
+goal $ST/daimon-x/core/core.sqlite '{"status":"active","revision":1,"braked":{"turns":20},"paused_by":null,"waiting":null}'
+deploy B
+ok "x moved; its goal keeps revision 1 and its brake" '[ $rc = 0 ] && oncurrent x && goalis $ST/daimon-x/core/core.sqlite "g[\"revision\"] == 1 and g[\"braked\"] == {\"turns\": 20}" && ! grep -q "goal: goal" $T/run.log'
+
+echo "== 28 (r9 #2): a pending entry whose entry.json is gone during the run is kept by the automatic rollback"
+sandbox s28 A B held
+cp -a $R/A $R/D; echo '# an unaware build' > $R/D/bin/daimon-entry; chmod +x $R/D/bin/daimon-entry; rm -rf $R/D/scripts
+touch $T/ctl/fence-y-on-D
+# At y's first start on D, x's entry.json is moved aside.
+sed -i '/^op=/a if [ "$op" = start ] \&\& [ "$1" = daimon-y-relay ] \&\& [ "$(readlink '"$R"'/current)" = D ]; then mv -f '"$ST"'/daimon-x/entry.json '"$ST"'/daimon-x/entry.json.aside 2>/dev/null; fi' $T/stub/systemctl
+deploy D
+ok "rolled back to A with y open; x a FAILURE, exit 5, still pending" '[ $rc = 5 ] && grep -q "auto-rollback to A" $T/run.log && [ "$(readlink $R/current)" = A ] && oncurrent y && grep -q "FAILURE x: is pending but .*daimon-x/entry.json is gone" $T/run.log && [ "$(head -1 $R/held-pending)" = A ] && grep -qx x $R/held-pending'
+
+echo "== 29 (r9 #2): naming the release, or --resume, with a listed entry.json gone keeps it pending"
+sandbox s29 A B held
+deploy B
+ok "run 1: x held, pending B x" '[ $rc = 3 ] && [ "$(cat $R/held-pending | tr "\n" " ")" = "B x " ]'
+mv $ST/daimon-x/entry.json $ST/daimon-x/entry.json.aside
+deploy B
+ok "named deploy: exit 5, x a FAILURE, pending B x" '[ $rc = 5 ] && grep -q "FAILURE x: is pending but .*daimon-x/entry.json is gone" $T/run.log && [ "$(cat $R/held-pending | tr "\n" " ")" = "B x " ]'
+deploy --resume
+ok "--resume: exit 5, pending B x" '[ $rc = 5 ] && [ "$(cat $R/held-pending | tr "\n" " ")" = "B x " ]'
+
 [ $fail = 0 ] || { echo "deploy held guard: FAILED"; exit 1; }
 echo "deploy held guard: ok"

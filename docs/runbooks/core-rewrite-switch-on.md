@@ -402,6 +402,16 @@ root, run SabioAstra's r7 and r8 reproductions on the same fixtures). With it:
   moved, unchanged, held or failed), and removes it only when every entry is
   done. A failure in publishing the links is not rolled back automatically:
   exit 5 for a person.
+- A deploy never edits a goal. The live script's `restore-goal.py` call
+  (which set the goal `active`, raised its revision and cleared `paused_by`
+  and `braked` while the entry was stopped) is removed: the core pauses a
+  goal only for a human's stop or pause, never for a restart, so that call
+  could only undo a human's pause or a loop brake, after the stopped-store
+  decision. The target starts on the store exactly as it was decided.
+- Every entry `held-pending` names is accounted for in every mode (a named
+  deploy, `--resume`, the automatic rollback), also when its `entry.json`
+  is gone or names no release: a FAILURE (exit 5), left untouched and kept
+  pending, while the other entries go on.
 - A held or unreadable entry stays pinned there; the log and
   `~/.local/state/daimon-N/rollback-held.txt` say why. Exit codes: 0 done,
   1 a session did not come back open, 3 held, 4 unreadable store, 5 a service
