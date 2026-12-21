@@ -11,13 +11,15 @@
 use std::io::ErrorKind;
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use daimon_core::ids::Timestamp;
 use daimon_core::{Core, Store};
 use serde_json::{Value, json};
 
 use daimon_engine_flag::{ConversationKey, Engine, FlagStore};
+use rusqlite::backup::{Backup, StepResult};
+use rusqlite::{Connection, OpenFlags};
 
 use crate::ingress::{Item, item};
 use crate::{Config, core_config, media};
@@ -53,6 +55,11 @@ pub(crate) fn check(path: &Path) -> Result<Vec<String>, String> {
     for key in NEW_SETTINGS.iter().filter(|k| raw.get(**k).is_some()) {
         blockers.push(format!("remove `{key}` from the configuration"));
     }
+    // Read in the order an item moves: journal, receipt, core. Before its
+    // first receipt, only the journal ties a file (maybe already downloaded)
+    // to its message: every media item that waits blocks, unless the core
+    // applied it or a receipt the earlier entry reads finished it.
+    let waiting = journal_media(&config)?;
     for receipt in receipts(&config.dir.join("media"))? {
         if !media::earlier_reads(&receipt) {
             blockers.push(format!(
@@ -61,10 +68,6 @@ pub(crate) fn check(path: &Path) -> Result<Vec<String>, String> {
             ));
         }
     }
-    // Before its first receipt, only the journal ties a file (maybe already
-    // downloaded) to its message: every media item that waits blocks, unless
-    // the core applied it or a receipt the earlier entry reads finished it.
-    let waiting = journal_media(&config)?;
     let keys: Vec<String> = waiting.iter().map(|seq| format!("journal:{seq}")).collect();
     let (kept, applied) = core_view(&config, &keys)?;
     for (seq, applied) in waiting.iter().zip(applied) {
@@ -135,38 +138,128 @@ fn private_dir() -> Result<PathBuf, String> {
     Err(format!("{}: no free name", base.display()))
 }
 
-/// Copies of these files of a store (each with its write-ahead log) into a
-/// private directory, which `read` gets; the directory goes after.
-fn copied<R>(files: &[&Path], read: impl FnOnce(&Path) -> Result<R, String>) -> Result<R, String> {
-    let copy = private_dir()?;
+/// The tables, with the columns, that a store this check reads must have.
+type Schema = &'static [(&'static str, &'static [&'static str])];
+
+const JOURNAL: Schema = &[
+    (
+        "journal",
+        &[
+            "seq",
+            "conversation",
+            "entry",
+            "kind",
+            "dedup",
+            "payload",
+            "at",
+            "taken_by",
+            "applied",
+        ],
+    ),
+    ("cursors", &["conversation", "engine", "position"]),
+];
+
+const CORE: Schema = &[
+    ("docs", &["kind", "id", "body"]),
+    ("meta", &["key", "value"]),
+];
+
+/// A snapshot of a live store, taken in one read transaction through SQLite
+/// (its log included, whatever is checkpointed meanwhile) into a private
+/// directory, which `read` gets after the snapshot is found to have `schema`;
+/// the directory goes after. The live store is opened read-only and never
+/// initialized: an empty, unrelated or incomplete one is an error.
+fn snapshot<R>(
+    live: &Path,
+    schema: Schema,
+    paused: bool,
+    read: impl FnOnce(&Path) -> Result<R, String>,
+) -> Result<R, String> {
+    let failed = |e: rusqlite::Error| format!("{}: {e}", live.display());
+    let dir = private_dir()?;
+    let copy = dir.join(live.file_name().unwrap_or_default());
     let done = (|| {
-        for file in files {
-            let name = file.file_name().unwrap_or_default().to_string_lossy();
-            for end in ["", "-wal"] {
-                let from = file.with_file_name(format!("{name}{end}"));
-                if there(&from)? {
-                    std::fs::copy(&from, copy.join(format!("{name}{end}")))
-                        .map_err(|e| format!("{}: {e}", from.display()))?;
-                }
+        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let source = Connection::open_with_flags(live, flags).map_err(failed)?;
+        source
+            .busy_timeout(Duration::from_secs(10))
+            .map_err(failed)?;
+        // The read transaction starts here, and every page comes from it.
+        source.execute_batch("BEGIN").map_err(failed)?;
+        let first = "SELECT count(*) FROM sqlite_master";
+        source
+            .query_row(first, [], |r| r.get::<_, i64>(0))
+            .map_err(failed)?;
+        if paused {
+            pause();
+        }
+        let mut target = Connection::open(&copy).map_err(failed)?;
+        {
+            // All of it in one step, from that one transaction.
+            let backup = Backup::new(&source, &mut target).map_err(failed)?;
+            let step = backup.step(-1).map_err(failed)?;
+            if !matches!(step, StepResult::Done) {
+                return Err(format!("{}: not read whole ({step:?})", live.display()));
             }
         }
+        source.execute_batch("COMMIT").map_err(failed)?;
+        has(&target, schema).map_err(|e| format!("{}: {e}", live.display()))?;
+        drop(target);
         read(&copy)
     })();
-    let _ = std::fs::remove_dir_all(&copy);
+    let _ = std::fs::remove_dir_all(&dir);
     done
 }
 
+/// Whether a store has these tables with these columns.
+fn has(store: &Connection, schema: Schema) -> Result<(), String> {
+    for (table, columns) in schema {
+        let mut found = store
+            .prepare("SELECT name FROM pragma_table_info(?1)")
+            .map_err(|e| e.to_string())?;
+        let found: Vec<String> = found
+            .query_map([table], |r| r.get(0))
+            .and_then(Iterator::collect)
+            .map_err(|e| e.to_string())?;
+        if found.is_empty() {
+            return Err(format!("not the store expected: no table `{table}`"));
+        }
+        if let Some(column) = columns.iter().find(|c| !found.iter().any(|f| f == *c)) {
+            return Err(format!(
+                "not the store expected: no column `{column}` in `{table}`"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// A test's hold inside the journal's read transaction: with
+/// `DAIMON_ROLLBACK_PAUSE` naming a file, it is written and the check waits
+/// (a minute at most) until it is gone.
+fn pause() {
+    let Some(marker) = std::env::var_os("DAIMON_ROLLBACK_PAUSE") else {
+        return;
+    };
+    let marker = PathBuf::from(marker);
+    if std::fs::write(&marker, b"paused").is_err() {
+        return;
+    }
+    let until = std::time::Instant::now() + Duration::from_secs(60);
+    while marker.exists() && std::time::Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 /// The media items of this conversation that wait in the journal: claimed and
-/// not confirmed, or not claimed yet. Read from a copy: nothing is claimed or
-/// confirmed. A journal that cannot be read is an error.
+/// not confirmed, or not claimed yet. Read from a snapshot: nothing is claimed
+/// or confirmed. A journal that cannot be read is an error.
 fn journal_media(config: &Config) -> Result<Vec<u64>, String> {
     let store = &config.flag_store;
     if !there(store)? {
         return Err(format!("{}: no journal", store.display()));
     }
-    let name = store.file_name().unwrap_or_default().to_os_string();
-    copied(&[store], |copy| {
-        let flag = FlagStore::open(&copy.join(&name)).map_err(|e| e.to_string())?;
+    snapshot(store, JOURNAL, true, |copy| {
+        let flag = FlagStore::open(copy).map_err(|e| e.to_string())?;
         let key = ConversationKey::new(&config.conversation.id);
         let waiting = flag
             .waiting_conversation(Engine::New, &key)
@@ -179,7 +272,7 @@ fn journal_media(config: &Config) -> Result<Vec<u64>, String> {
 }
 
 /// The originals not settled that carry a kept file, and whether the core
-/// applied each of these journal items, read from a copy of the store. A log
+/// applied each of these journal items, read from a snapshot of the store. A log
 /// without its store is an error.
 fn core_view(config: &Config, keys: &[String]) -> Result<(Vec<String>, Vec<bool>), String> {
     let store = config.dir.join("core.sqlite");
@@ -189,8 +282,8 @@ fn core_view(config: &Config, keys: &[String]) -> Result<(Vec<String>, Vec<bool>
         }
         return Ok((Vec::new(), vec![false; keys.len()]));
     }
-    copied(&[&store], |copy| {
-        let store = Store::open(&copy.join("core.sqlite")).map_err(|e| e.to_string())?;
+    snapshot(&store, CORE, false, |copy| {
+        let store = Store::open(copy).map_err(|e| e.to_string())?;
         // Nothing of the entry is written: no outputs either.
         let mut at_rest = core_config(config);
         at_rest.adapter.outputs = None;

@@ -40,6 +40,9 @@ N15-N17 (round 2): a file downloaded and not yet decided blocks a downgrade,
     for the bound on incoming/.
 N15, N18 (round 3): a media item the journal holds with no receipt yet blocks
     a downgrade too; a file an earlier run downloaded is only ever those bytes.
+N15 (round 4): the check reads each store in one transaction, never created:
+    a checkpoint while it reads hides nothing; an empty or unrelated store is
+    an error.
 What is downloaded and not given as is goes to the session by its path in N3,
 N5 and N13 (#1844).
 What a harness that takes pictures only gets, and one that opens files by their
@@ -537,7 +540,7 @@ def rollback_check():
         before = tree(x.root / 'entry')
         code, got = check()
         assert code == 1 and any(f'{n}.json' in b for b in got['blockers']), got
-        assert tree(x.root / 'entry') == before, 'the check wrote in the entry'
+        assert tree(x.root / 'entry') == before, ('the check wrote in the entry', set(tree(x.root / 'entry')) ^ set(before))
         # What cannot be inspected never passes.
         media = x.root / 'entry' / 'media'
         media.rename(media.with_name('media.aside'))
@@ -588,6 +591,61 @@ def rollback_check():
         [o] = wait('the second document', lambda: [o for o in x.originals() if o['return_address']['message'] == str(n)])
         assert pathlib.Path(o['attachments'][0]['kept_at']).read_bytes() == PDF2, o
 
+        # Round 4: the journal is read in one transaction. A checkpoint and a
+        # write to another conversation while it is read hide nothing, and
+        # nothing of the journal changes.
+        x.entry.kill()
+        x.entry.wait(10)
+        flag = x.root / 'flag.sqlite'
+        def checkpoint():
+            with contextlib.closing(sqlite3.connect(flag, timeout=1)) as db:
+                db.execute('PRAGMA wal_checkpoint(TRUNCATE)').fetchall()
+        # Held open, so that the last writer to close does not fold the log
+        # into the store: the new row is in the log alone.
+        keeper = sqlite3.connect(flag)
+        keeper.execute('SELECT count(*) FROM sqlite_master').fetchall()
+        checkpoint()
+        n = x.send('d3', PDF3, 'document', file={'file_name': 'third.pdf', 'mime_type': 'application/pdf'})
+        assert (x.root / 'flag.sqlite-wal').stat().st_size > 0
+        ours = lambda: (x.journal(f"SELECT seq, taken_by, applied FROM journal WHERE conversation = '{KEY}'"),
+                        x.journal(f"SELECT engine, position FROM cursors WHERE conversation = '{KEY}'"))
+        before = ours()
+        marker = x.root / 'paused'
+        p = subprocess.Popen([str(BIN / 'daimon-entry'), 'rollback-check', str(x.root / 'entry.json')],
+                             env={**os.environ, 'DAIMON_ROLLBACK_PAUSE': str(marker)}, stdout=subprocess.PIPE, text=True)
+        wait('the read', marker.exists)
+        checkpoint()
+        x.flag('admit', '-1001:9', 'old', 'telegram', 'human', 'tg:991', json.dumps({'update_id': 991, 'message': {'text': 'x'}}))
+        marker.unlink()
+        out, _ = p.communicate(timeout=60)
+        assert p.returncode == 1 and f'journal item {n} ' in out, out
+        assert ours() == before, (before, ours())
+        keeper.close()
+        # A store that is empty, or not one, is no evidence: it is an error,
+        # and nothing is created in it.
+        config = json.loads((x.root / 'entry.json').read_text())
+        empty, other = x.root / 'empty.sqlite', x.root / 'other.sqlite'
+        empty.write_bytes(b'')
+        with contextlib.closing(sqlite3.connect(other)) as db, db:
+            db.execute('CREATE TABLE notes(text TEXT)')
+        for bad in (empty, other):
+            (x.root / 'entry.json').write_text(json.dumps({**config, 'flag_store': str(bad)}))
+            code, got = check()
+            assert code == 1 and 'not the store expected' in got.get('error', ''), (bad, got)
+        (x.root / 'entry.json').write_text(json.dumps(config))
+        core = x.root / 'entry' / 'core.sqlite'
+        aside = [(f, f.with_name(f.name + '.aside')) for f in (core, core.with_name('core.sqlite-wal'), core.with_name('core.sqlite-shm')) if f.exists()]
+        for f, a in aside:
+            f.rename(a)
+        for bad in (empty, other):
+            core.write_bytes(bad.read_bytes())
+            code, got = check()
+            assert code == 1 and 'not the store expected' in got.get('error', ''), (bad, got)
+            core.unlink()
+        for f, a in aside:
+            a.rename(f)
+        assert empty.read_bytes() == b'', 'the check created tables'
+
     # The proof that it must block: the entry of the previous release
     # (DAIMON_PREVIOUS_ENTRY, built from the base of this change) gives that
     # document up although it has its bytes.
@@ -623,6 +681,7 @@ def rollback_check():
 
 PDF = b'%PDF-1.4 report'
 PDF2 = b'%PDF-1.4 second'
+PDF3 = b'%PDF-1.4 third'
 
 
 def downloaded_not_decided(x):
@@ -640,8 +699,10 @@ def downloaded_not_decided(x):
 
 
 def tree(root):
-    """Every path under `root`, with its size and time."""
-    return sorted((str(p), p.stat().st_size, p.stat().st_mtime_ns) for p in root.rglob('*'))
+    """Every path under `root`, with its size and time; not the shared-memory
+    index of a store's log, which any SQLite reader, read-only too, updates
+    (it holds no data, and the store is never written)."""
+    return sorted((str(p), p.stat().st_size, p.stat().st_mtime_ns) for p in root.rglob('*') if not p.name.endswith('-shm'))
 
 
 def workspace_edits():

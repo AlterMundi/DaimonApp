@@ -181,9 +181,12 @@ Going back to a release earlier than #1844 (entry and relay together):
    and not yet decided, being written down, or kept), and no media item of
    this conversation waits in the journal (claimed or not) unless the core
    applied it or a receipt the earlier entry reads finished it: before its
-   first receipt only the journal names a downloaded file. The journal is read
-   from a copy too; nothing is claimed or confirmed. What it cannot inspect
-   (a core log without its store included) is an error, never a pass.
+   first receipt only the journal names a downloaded file. Each store (the
+   journal, then the core) is opened read-only and snapshotted through SQLite
+   in one read transaction, its log included, so a checkpoint meanwhile hides
+   nothing; it is never initialized, and nothing is claimed or confirmed. What
+   it cannot inspect (an empty, unrelated or incomplete store, or a core log
+   without its store) is an error, never a pass.
 4. If it blocks: restore the kept entry.json, start this release, let those
    messages settle (or the person decide an uncertain one), stop it and go
    back to 2.
