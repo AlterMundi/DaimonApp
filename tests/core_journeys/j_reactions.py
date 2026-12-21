@@ -124,6 +124,19 @@ def relay_filter():
         assert got == [403] * len(refused), got
 
 
+def refused_recorded(x):
+    """The entry has recorded the 429 (the answer is owed again). The fake
+    Bot API notes the write before it answers: a restart before the entry
+    reads that answer leaves the answer `sending`, which a restart recovers
+    as uncertain and never sends again, by design; these cases are about a
+    restart after the refusal."""
+    def answer_owed_again():
+        # One observation: the answer's delivery is back to pending.
+        answers = [d for d in x.observe()['deliveries'] if d['kind'] == 'answer']
+        return answers and all(d['state']['state'] == 'pending' for d in answers)
+    wait('the refusal recorded', answer_owed_again)
+
+
 def restarted_before_publication():
     with Rig() as x:
         # The answer is refused once for the rate limit: generated, not yet
@@ -133,6 +146,7 @@ def restarted_before_publication():
         asked = x.say('Think [fixture:slow_prepare=800,slow=1500]')
         wait('working', lambda: '✍' in shown(x, asked))
         wait('the answer refused', lambda: any(w['x_limited'] for w in x.bot.writes))
+        refused_recorded(x)
         x.restart()
         wait('the answer', lambda: x.texts('Think'), timeout=30)
         wait('answered', lambda: shown(x, asked)[-1:] == ['👌'], timeout=15)
@@ -144,6 +158,7 @@ def hold_across_processes():
         x.bot.limit_when = lambda method, body: method == 'sendMessage'
         x.say('Hello')
         wait('the answer refused', lambda: any(w['x_limited'] for w in x.bot.writes))
+        refused_recorded(x)
         x.restart()
         wait('the answer', lambda: x.bot.sent, timeout=30)
         with x.bot.lock:

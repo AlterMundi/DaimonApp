@@ -229,24 +229,31 @@ impl Sdk {
             .and_then(|v| v.parse().ok())
             .unwrap_or(30_000);
         let g = p.generation;
-        let ok = kit.wait_for(g, Duration::from_millis(wait), |v| {
+        let init = match kit.wait_for_or_end(g, Duration::from_millis(wait), |v| {
             v["type"] == "control_response" && v["response"]["request_id"] == "init"
-        });
-        if ok.is_none() {
-            let alive = p.alive();
-            p.kill();
-            return Err(if alive {
-                "unconfirmed"
-            } else {
-                "the harness did not start in the workspace"
+        }) {
+            Ok(init) => init,
+            Err(ended) => {
+                // Started and silent for the whole window, or ended (a
+                // refused workspace): read from its output, not raced
+                // against its exit.
+                let silent = !ended && p.alive();
+                p.kill();
+                return Err(if silent {
+                    "unconfirmed"
+                } else {
+                    "the harness did not start in the workspace"
+                }
+                .into());
             }
-            .into());
-        }
-        if let Some(v) = ok.filter(|v| v["response"]["subtype"] != "success") {
+        };
+        if init["response"]["subtype"] != "success" {
             p.kill();
             return Err(format!(
                 "the harness did not initialize: {}",
-                v["response"]["error"].as_str().unwrap_or("no reason given")
+                init["response"]["error"]
+                    .as_str()
+                    .unwrap_or("no reason given")
             ));
         }
         kit.mcp_applied(&offer);

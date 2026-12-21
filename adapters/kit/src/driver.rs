@@ -541,16 +541,31 @@ impl Kit {
         &mut self,
         generation: u64,
         timeout: Duration,
-        mut pick: impl FnMut(&Value) -> bool,
+        pick: impl FnMut(&Value) -> bool,
     ) -> Option<Value> {
+        self.wait_for_or_end(generation, timeout, pick).ok()
+    }
+
+    /// As [`Self::wait_for`], telling why nothing came: `Err(true)` when the
+    /// process ended, `Err(false)` when the time ran out. Its end is read
+    /// from its output; [`crate::Proc::alive`] cannot tell, as the output
+    /// closes before the process can be waited for, so a harness that just
+    /// exited may still look alive.
+    pub fn wait_for_or_end(
+        &mut self,
+        generation: u64,
+        timeout: Duration,
+        mut pick: impl FnMut(&Value) -> bool,
+    ) -> Result<Value, bool> {
         let got = self.wait_msg(
             timeout,
             |m| matches!(m, Msg::Native { generation: g, value } if *g == generation && pick(value)),
             |m| matches!(m, Msg::NativeExit { generation: g } if *g == generation),
         );
         match got {
-            Waited::Took(Msg::Native { value, .. }) => Some(value),
-            _ => None,
+            Waited::Took(Msg::Native { value, .. }) => Ok(value),
+            Waited::Took(_) | Waited::Ended => Err(true),
+            Waited::Timeout => Err(false),
         }
     }
 
