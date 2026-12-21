@@ -64,6 +64,31 @@ pub struct Body {
     /// When a batch was last admitted.
     #[serde(default)]
     pub last_offer_at: Option<u64>,
+    /// The obligation transfer this record began from (#1823 P3): what was
+    /// imported, from which producer, hold and owner revision, and whether
+    /// it was verified.
+    #[serde(default)]
+    pub transfer: Option<Transfer>,
+}
+
+/// An imported inventory's receipt.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Transfer {
+    /// The engine whose producer is held.
+    pub producer: String,
+    /// Its hold generation.
+    pub generation: u64,
+    /// The source binding held.
+    pub binding: String,
+    /// The owner revision the import was made under.
+    pub owner_revision: u64,
+    /// `sha256:` of the inventory document as imported.
+    pub digest: String,
+    /// When it was imported.
+    pub imported_at: u64,
+    /// When `verify` found the record holding exactly the inventory.
+    #[serde(default)]
+    pub verified_at: Option<u64>,
 }
 
 impl Body {
@@ -145,7 +170,8 @@ pub struct ItemState {
     pub scope: String,
     /// Its id.
     pub id: String,
-    /// The revision last seen.
+    /// The revision last seen (empty: imported, adopted silently at the
+    /// first observation that agrees with its state).
     pub revision: String,
     /// Open now.
     pub open: bool,

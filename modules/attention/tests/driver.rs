@@ -52,6 +52,7 @@ fn rig(sources: &[&str]) -> Rig {
         max_wakes_per_hour: 12,
         batch: BatchLimits::default(),
         backlog: BacklogLimits::default(),
+        provenance: None,
         sources: sources
             .iter()
             .map(|id| report(id, &dir.path().join(format!("{id}.json"))))

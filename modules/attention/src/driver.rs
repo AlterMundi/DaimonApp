@@ -496,6 +496,9 @@ fn batch_original(config: &AttentionConfig, batch: &Batch) -> Incoming {
         sources.join(", "),
         batch.id
     );
+    if let Some(p) = &config.provenance {
+        let _ = write!(text, "\nAuthority: {p}");
+    }
     for s in &sources {
         if let Some(v) = config
             .source(s)
@@ -955,7 +958,7 @@ fn charges_in_window(record: &ModuleRecord, now: u64) -> usize {
 }
 
 /// One operator commit on the prepared record (a new control generation).
-fn operate(
+pub(crate) fn operate(
     core: &mut Core,
     now: Timestamp,
     config: &AttentionConfig,

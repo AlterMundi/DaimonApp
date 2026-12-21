@@ -173,11 +173,17 @@ pub const RECORD_BUDGET: usize = 240 * 1024;
 pub const KEY_MAX: usize = 512;
 /// Per occurrence: its JSON framing beyond key and text.
 const OCCURRENCE_FRAME: usize = 400;
+/// The version of an instructions file: the digest of its bytes, pinned in
+/// every batch of its source (design §5.6).
+pub fn instructions_version(bytes: &[u8]) -> String {
+    format!("sha256:{:x}", Sha256::digest(bytes))
+}
+
 /// The longest instruction version (a digest such as `sha256:<64 hex>`).
 pub const VERSION_MAX: usize = 96;
 
-/// The most bytes of a batch's framing, measured from what
-/// `driver::batch_original` writes (review #1855 r2 §3): the header and
+/// The most bytes of a batch's framing beyond its provenance, measured from
+/// what `driver::batch_original` writes (review #1855 r2 §3): the header and
 /// its notice (up to 192), per source its name in the list and its
 /// instructions line (up to 256 with a source id of at most 64 and a
 /// version of at most [`VERSION_MAX`]), a line per re-offered batch and the
@@ -220,6 +226,10 @@ pub struct AttentionConfig {
     /// The sources.
     #[serde(default)]
     pub sources: Vec<SourceConfig>,
+    /// Who authorized this standing attention, carried in every batch as
+    /// its provenance (design §5.6: attention is never self-authorized).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provenance: Option<String>,
 }
 
 impl AttentionConfig {
@@ -253,10 +263,13 @@ impl AttentionConfig {
         if self.sources.len() > MAX_SOURCES {
             return Err(format!("at most {MAX_SOURCES} sources"));
         }
+        if self.provenance.as_ref().is_some_and(|p| p.len() > 512) {
+            return Err("the provenance is over 512 bytes".into());
+        }
         if self.share() < 1024 {
             return Err(format!(
                 "batch.max_inline_bytes leaves under 1 KiB per member after the batch's framing ({} bytes)",
-                header_max(self.sources.len())
+                self.framing()
             ));
         }
         if self.source_budget() < 4096 {
@@ -413,13 +426,15 @@ impl AttentionConfig {
         RECORD_BUDGET.saturating_sub(reserve)
     }
 
+    /// The most bytes of this configuration's batch framing.
+    pub fn framing(&self) -> usize {
+        header_max(self.sources.len()) + self.provenance.as_ref().map_or(0, |p| p.len() + 16)
+    }
+
     /// The bytes each member of a batch may take inline, after the batch's
     /// framing: the final prompt never exceeds `max_inline_bytes`.
     pub fn share(&self) -> usize {
-        self.batch
-            .max_inline_bytes
-            .saturating_sub(header_max(self.sources.len()))
-            / self.batch.max_items.max(1)
+        self.batch.max_inline_bytes.saturating_sub(self.framing()) / self.batch.max_items.max(1)
     }
 
     /// The source of this id.

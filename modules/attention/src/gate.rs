@@ -244,6 +244,13 @@ fn transition(
     }
     let item = state.items.get_mut(id)?;
     item.seen_at = at;
+    // An imported item (no revision yet) seen in the state the inventory
+    // gave it is adopted: nothing the old producer offered is offered again.
+    if item.revision.is_empty() && item.open == seen.open {
+        item.revision = revision;
+        item.severity = seen.severity;
+        return None;
+    }
     // The same revision in the same state is nothing new; a closed item
     // seen open again (identical or not) is a new episode (review
     // #1855 §3: an incident that left the report and returns).
@@ -548,7 +555,7 @@ pub fn drain(body: &mut Body, config: &AttentionConfig) -> Vec<Occurrence> {
     let budget = config
         .batch
         .max_inline_bytes
-        .saturating_sub(crate::config::header_max(config.sources.len()));
+        .saturating_sub(config.framing());
     let mut taken: Vec<Occurrence> = Vec::new();
     let mut bytes = 0usize;
     let mut first_source = None;

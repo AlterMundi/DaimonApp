@@ -35,6 +35,7 @@ pub mod health;
 mod schedule;
 pub mod source;
 pub mod state;
+pub mod transfer;
 
 use daimon_core::Core;
 use daimon_core::engine::Incoming;
@@ -117,6 +118,7 @@ impl Config {
                 max_wakes_per_hour: per_hour,
                 batch: config::BatchLimits::default(),
                 backlog: config::BacklogLimits::default(),
+                provenance: None,
                 sources: vec![SourceConfig {
                     id: "heartbeat".into(),
                     kind: SourceKind::Schedule {
