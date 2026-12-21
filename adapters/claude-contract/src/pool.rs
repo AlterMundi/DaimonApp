@@ -96,6 +96,9 @@ pub struct Pool {
     out: Vec<Out>,
     /// Where `out` is kept for the session's next worker.
     kept: PathBuf,
+    /// Where the seat it runs on is reported, by its slot alone (an entry's
+    /// `/status`, #1825).
+    reported: PathBuf,
     /// The last turn got no seat while Claude worked: its message comes again.
     held_up: bool,
 }
@@ -149,6 +152,7 @@ impl Pool {
         let home = home.ok_or("the account pool needs --env HOME")?.1.clone();
         args.env.retain(|(k, _)| !pays_elsewhere(k));
         let kept = args.state_dir.join(format!("seat-out-{native}.json"));
+        let reported = args.state_dir.join("seat.json");
         Ok(Some(Self {
             file,
             broker,
@@ -157,6 +161,7 @@ impl Pool {
             windows: Vec::new(),
             out: Vec::new(),
             kept,
+            reported,
             held_up: false,
         }))
     }
@@ -358,6 +363,11 @@ impl Pool {
         let moved = self.seat.as_ref() != Some(&seat);
         if moved {
             eprintln!("Claude seat: {}", seat.slot);
+            // Only the slot: the account stays with the pool.
+            let report = json!({ "slot": seat.slot }).to_string();
+            if let Err(e) = std::fs::write(&self.reported, report) {
+                eprintln!("seat not reported: {}: {e}", self.reported.display());
+            }
             args.env.retain(|(k, _)| k != CONFIG_DIR);
             args.env.push((CONFIG_DIR.into(), seat.directory.clone()));
             self.seat = Some(seat);

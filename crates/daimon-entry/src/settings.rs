@@ -1,0 +1,140 @@
+//! What the person chose for this conversation with its commands (#1825):
+//! the model and the effort of the next turns, the topic's name, and a
+//! rename still owed to Telegram. Kept in `settings.json` in the entry's
+//! directory (written whole, then renamed into place), so a restart keeps
+//! them; the core's store knows nothing of them.
+//!
+//! The model and the effort reach the harness as adapter options
+//! (`--option model=...`, `--option effort=...`, after the configured
+//! ones, so they win) when its worker starts: a change asks for the worker
+//! to be restarted once the conversation is at rest
+//! ([`daimon_core::Core::restart_worker_at_rest`]), and the next turn runs
+//! with it, in the same native session.
+
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+use serde::{Deserialize, Serialize};
+
+/// What was chosen.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Chosen {
+    /// The model of the next turns; none: the configured one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// The reasoning effort of the next turns; none: the configured one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    /// The topic's name since the last rename Telegram took.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// A rename owed to Telegram.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rename: Option<Rename>,
+    /// The journal item of the last rename that was settled: the same item
+    /// applied again (a lost acknowledgement) never renames twice.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub renamed: Option<String>,
+    /// The worker is to be restarted at rest, for a model or an effort.
+    #[serde(default)]
+    pub restart: bool,
+}
+
+/// One rename the person asked for.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Rename {
+    /// The journal item that asked it.
+    pub key: String,
+    /// The new name.
+    pub name: String,
+    /// The command's message, which the answer replies to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    /// The Bot API call was (perhaps) made: never made again by itself.
+    #[serde(default)]
+    pub posting: bool,
+}
+
+impl Chosen {
+    /// The adapter options of a worker started now.
+    pub fn options(&self) -> Vec<String> {
+        let mut v = Vec::new();
+        for (key, value) in [("model", &self.model), ("effort", &self.effort)] {
+            if let Some(value) = value {
+                v.push("--option".into());
+                v.push(format!("{key}={value}"));
+            }
+        }
+        v
+    }
+}
+
+/// The settings of this entry, shared by its threads.
+pub(crate) struct Settings {
+    path: PathBuf,
+    chosen: Mutex<Chosen>,
+}
+
+impl Settings {
+    /// Reads them from the entry's directory; none yet is the default. A
+    /// file that cannot be read refuses the start (what the person chose
+    /// is never silently dropped).
+    pub fn open(dir: &Path) -> Result<Self, String> {
+        let path = dir.join("settings.json");
+        let chosen = match std::fs::read(&path) {
+            Ok(bytes) => serde_json::from_slice(&bytes)
+                .map_err(|e| format!("settings {}: {e}", path.display()))?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Chosen::default(),
+            Err(e) => return Err(format!("settings {}: {e}", path.display())),
+        };
+        Ok(Self {
+            path,
+            chosen: Mutex::new(chosen),
+        })
+    }
+
+    /// What is chosen now.
+    pub fn get(&self) -> Chosen {
+        self.chosen.lock().map(|c| c.clone()).unwrap_or_default()
+    }
+
+    /// Changes them, durably: the change holds only once it is written.
+    pub fn update(&self, f: impl FnOnce(&mut Chosen)) -> Result<Chosen, String> {
+        let mut chosen = self.chosen.lock().map_err(|_| "settings lock poisoned")?;
+        let mut next = chosen.clone();
+        f(&mut next);
+        if next != *chosen {
+            let body = serde_json::to_vec_pretty(&next).map_err(|e| e.to_string())?;
+            let new = self.path.with_extension("json.new");
+            std::fs::write(&new, body)
+                .and_then(|()| std::fs::rename(&new, &self.path))
+                .map_err(|e| format!("settings {}: {e}", self.path.display()))?;
+            *chosen = next;
+        }
+        Ok(chosen.clone())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_is_chosen_survives_a_restart_and_becomes_options() {
+        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let s = Settings::open(dir.path()).unwrap_or_else(|e| panic!("{e}"));
+        assert!(s.get().options().is_empty());
+        s.update(|c| {
+            c.model = Some("m-large".into());
+            c.effort = Some("high".into());
+        })
+        .unwrap_or_else(|e| panic!("{e}"));
+        let again = Settings::open(dir.path()).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(
+            again.get().options(),
+            ["--option", "model=m-large", "--option", "effort=high"]
+        );
+        std::fs::write(dir.path().join("settings.json"), "{").unwrap_or_else(|e| panic!("{e}"));
+        assert!(Settings::open(dir.path()).is_err(), "a broken file is read");
+    }
+}

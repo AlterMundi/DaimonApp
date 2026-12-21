@@ -152,7 +152,7 @@ fn the_old_engines_recognition_is_applied_as_it_is() {
             json!({"command": "/stop", "args": "release"}),
             None,
         ),
-        (" /status", json!({"command": "/status", "args": ""}), None),
+        (" /fork", json!({"command": "/fork", "args": ""}), None),
         (
             "/resume",
             json!({"command": "/resume", "args": ""}),
@@ -208,7 +208,7 @@ fn the_old_engines_recognition_is_applied_as_it_is() {
 #[test]
 fn unknown_commands_are_answered_and_never_stop() {
     let c = config();
-    for text in ["/status", "/pause@bot", "/goal ship it"] {
+    for text in ["/fork", "/pause@bot", "/loop ship it", "/status now"] {
         for kind in [IngressKind::Human, IngressKind::Control] {
             let got = item(&c, &entry(EntryPoint::Telegram, kind, update(text)));
             assert!(
@@ -607,4 +607,34 @@ fn attention_returns_are_routine_and_answers_and_humans_evidence() {
         panic!("not an original")
     };
     assert_eq!(o.wake, WakeClass::Evidence);
+}
+
+#[test]
+fn the_offered_commands_are_applied_as_commands() {
+    let c = config();
+    for (text, want) in [
+        ("/status", Command::Status),
+        ("/goal ship it", Command::Goal("ship it".into())),
+        ("/model@bot m-large", Command::Model("m-large".into())),
+        ("/effort high", Command::Effort("high".into())),
+        ("/rename Plan B", Command::Rename("Plan B".into())),
+        ("/new", Command::New(String::new())),
+    ] {
+        for kind in [IngressKind::Human, IngressKind::Control] {
+            let got = item(&c, &entry(EntryPoint::Telegram, kind, update(text)));
+            assert_eq!(got, Item::Command(want.clone()), "{text}");
+        }
+    }
+    // Without the old engine's recognition it is an ordinary message.
+    assert!(matches!(
+        item(
+            &c,
+            &entry(
+                EntryPoint::Telegram,
+                IngressKind::Human,
+                raw_update("/status")
+            )
+        ),
+        Item::Original(_)
+    ));
 }

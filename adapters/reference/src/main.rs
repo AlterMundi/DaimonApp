@@ -31,6 +31,7 @@ fn main() {
     let mut state_dir = PathBuf::from(".");
     let mut version: Option<String> = None;
     let mut harness = "reference".to_string();
+    let mut options = Vec::new();
     let mut it = args.iter().skip(1);
     while let Some(arg) = it.next() {
         match arg.as_str() {
@@ -38,8 +39,9 @@ fn main() {
             "--state-dir" => state_dir = PathBuf::from(it.next().cloned().unwrap_or_default()),
             "--version" => version = it.next().cloned(),
             "--harness" => harness = it.next().cloned().unwrap_or(harness),
-            // For the production adapters; the fixture needs none.
-            "--option" => drop(it.next()),
+            // For the production adapters; the fixture keeps only the model
+            // and the effort, in its records (#1825).
+            "--option" => options.extend(it.next().cloned()),
             other => {
                 eprintln!("unknown argument {other}");
                 std::process::exit(2);
@@ -76,6 +78,7 @@ fn main() {
         }
         let _ = tx.send(None);
     });
-    let mut backend = fixture::Fixture::new(profile, state_dir, version, harness);
+    let mut backend =
+        fixture::Fixture::new(profile, state_dir, version, harness).with_options(options);
     backend.run(&rx);
 }

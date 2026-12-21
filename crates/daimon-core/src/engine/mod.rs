@@ -359,6 +359,9 @@ pub(crate) struct Link {
     /// The prepared turn that carries a continuity block, and the compaction
     /// it repairs (1.13): given once that turn is committed.
     pub reseed: Option<(TurnId, Timestamp)>,
+    /// Ended as soon as the conversation is at rest, before anything else
+    /// starts on it ([`Core::restart_worker_at_rest`]).
+    pub restart_at_rest: bool,
 }
 
 impl Link {

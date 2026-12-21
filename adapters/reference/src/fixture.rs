@@ -181,6 +181,9 @@ struct Received {
     attempt: AttemptId,
     via: String,
     text: String,
+    /// The model and effort options the worker was started with (#1825).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    options: Vec<String>,
 }
 
 /// One native turn.
@@ -258,9 +261,20 @@ pub struct Fixture {
     goal_consult: Option<String>,
     calls: HashMap<RequestId, TurnId>,
     seq: u64,
+    /// The `model=` and `effort=` options given (#1825).
+    options: Vec<String>,
 }
 
 impl Fixture {
+    /// Keeps the `model` and `effort` options it was given, in each record.
+    pub fn with_options(mut self, options: Vec<String>) -> Self {
+        self.options = options
+            .into_iter()
+            .filter(|o| o.starts_with("model=") || o.starts_with("effort="))
+            .collect();
+        self
+    }
+
     pub fn new(profile: Profile, state_dir: PathBuf, version: String, harness: String) -> Self {
         Self {
             harness,
@@ -284,6 +298,7 @@ impl Fixture {
             },
             calls: HashMap::new(),
             seq: 0,
+            options: Vec::new(),
         }
     }
 
@@ -701,6 +716,7 @@ impl Fixture {
                 attempt: input.attempt.clone(),
                 via: "submit".into(),
                 text: input.text.clone(),
+                options: self.options.clone(),
             });
             attempts.push((input.attempt.clone(), SteerAck::Incorporated));
         }
@@ -905,6 +921,7 @@ impl Fixture {
             attempt: input.attempt.clone(),
             via: "steer".into(),
             text: input.text.clone(),
+            options: self.options.clone(),
         });
         if let Some(t) = self.record.turns.iter_mut().find(|t| &t.turn == turn) {
             t.attempts

@@ -755,6 +755,10 @@ impl Backend for Codex {
         if let Some(m) = kit.args.option("model") {
             params["model"] = json!(m);
         }
+        // The reasoning effort a person chose for the next turns (#1825).
+        if let Some(e) = kit.args.option("effort") {
+            params["effort"] = json!(e);
+        }
         // Codex gives a thread its developer instructions once: a resumed one
         // goes on with the old ones. It remembers this context by its key and
         // adds it to the thread only when it changed.

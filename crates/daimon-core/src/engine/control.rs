@@ -581,6 +581,57 @@ impl Core {
         })
     }
 
+    /// Clears the goal (it is complete), as its author decides: a person's
+    /// command (#1825) is the person's, never the session's.
+    pub fn clear_goal(
+        &mut self,
+        now: Timestamp,
+        conversation: &ConversationId,
+        by: Author,
+    ) -> Result<GoalView, CoreError> {
+        self.run(now, |core| {
+            core.conversation(conversation)?;
+            core.outside_input(conversation, &by);
+            Ok(core.clear_goal_inner(conversation, by))
+        })
+    }
+
+    /// Ends the conversation's worker once it is at rest, so the next one
+    /// starts with what the launcher gives now (a model or an effort a person
+    /// chose, #1825): now if nothing of the conversation may still run,
+    /// otherwise as soon as nothing does, before any later turn starts. The
+    /// same native session is resumed by the next worker: nothing is replayed
+    /// or lost. True when it is done or arranged, or when no worker runs (the
+    /// next start takes it); false while a worker opens or ends, which the
+    /// caller asks again later. The arrangement is not stored: a worker
+    /// started after a restart of the entry takes what the launcher gives.
+    pub fn restart_worker_at_rest(
+        &mut self,
+        now: Timestamp,
+        conversation: &ConversationId,
+    ) -> Result<bool, CoreError> {
+        self.run(now, |core| {
+            let conv = core.conversation(conversation)?;
+            let Some(sid) = conv.session else {
+                return Ok(true);
+            };
+            let Some(link) = core.links.get(&sid) else {
+                return Ok(true);
+            };
+            if !link.opened || link.ending.is_some() {
+                return Ok(false);
+            }
+            if core.may_run(conversation) {
+                if let Some(l) = core.links.get_mut(&sid) {
+                    l.restart_at_rest = true;
+                }
+            } else {
+                core.end_worker(&sid);
+            }
+            Ok(true)
+        })
+    }
+
     fn clear_goal_inner(&mut self, conversation: &ConversationId, by: Author) -> GoalView {
         if let Some(mut g) = self.state.goals.get(conversation).cloned() {
             g.status = GoalStatus::Complete;

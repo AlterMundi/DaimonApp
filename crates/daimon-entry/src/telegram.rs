@@ -49,6 +49,7 @@ use daimon_engine_flag::{BotBudget, ConversationKey, Engine, FlagStore};
 use serde_json::{Value, json};
 
 use crate::http::{self, Sent};
+use crate::settings::{Rename, Settings};
 use crate::{Config, Flag, call, now, record};
 
 const TEXT_WAIT: Duration = Duration::from_secs(10);
@@ -268,7 +269,7 @@ fn shown_operation(id: &OriginalId) -> String {
 
 /// The send loop: woken by every core change.
 #[allow(clippy::too_many_lines)]
-pub(crate) fn run(handle: &HostHandle, config: &Config, flag: &Flag) {
+pub(crate) fn run(handle: &HostHandle, config: &Config, flag: &Flag, settings: &Settings) {
     let Some((wake, cursor, owed)) = call(handle, |core, _| {
         (
             core.wake(),
@@ -408,6 +409,17 @@ pub(crate) fn run(handle: &HostHandle, config: &Config, flag: &Flag) {
                 }
             }
         }
+        // A rename the person asked for (#1825), with the same send control.
+        if !replies_owed
+            && !held
+            && let Some(r) = settings.get().rename
+        {
+            if account.held().is_some() || !pace.reply() || !account.write(false) {
+                held = true;
+            } else {
+                held |= rename(handle, config, flag, settings, &r, &mut account);
+            }
+        }
         // What the person sees of their own messages: never while a reply or
         // a topic is owed, never in a rate limit.
         if !replies_owed && !held {
@@ -515,6 +527,127 @@ fn create_topic(
         return !assign_owner(handle, config, flag, &posted, reports);
     }
     wait
+}
+
+/// Renames the topic (`editForumTopic`), tells the person how it went,
+/// once, and settles the rename. It is marked before it is posted: one
+/// posted without an answer is never posted again, and the person is told
+/// it may not have happened. True when it waits for a later pass.
+fn rename(
+    handle: &HostHandle,
+    config: &Config,
+    flag: &Flag,
+    settings: &Settings,
+    r: &Rename,
+    account: &mut Account,
+) -> bool {
+    let done = if r.posting {
+        // Posted before a restart: done if its name was recorded.
+        settings.get().name.as_deref() == Some(r.name.as_str())
+    } else {
+        if settings
+            .update(|c| {
+                if let Some(x) = c.rename.as_mut().filter(|x| x.key == r.key) {
+                    x.posting = true;
+                }
+            })
+            .is_err()
+        {
+            return true;
+        }
+        let (chat, thread) = config.conversation.telegram().unwrap_or((0, 0));
+        let body = json!({ "chat_id": chat, "message_thread_id": thread, "name": r.name });
+        let sent = post(
+            config,
+            "editForumTopic",
+            "application/json",
+            body.to_string().as_bytes(),
+            TEXT_WAIT,
+        );
+        limit(account, &sent);
+        match sent {
+            Sent::Answered { status: 200, .. } => {
+                if settings.update(|c| c.name = Some(r.name.clone())).is_err() {
+                    // Told as uncertain on the next pass, never posted again.
+                    return true;
+                }
+                true
+            }
+            // Proven not posted: asked again on a later pass.
+            Sent::Answered { status: 429, .. } | Sent::Refused => {
+                let _ = settings.update(|c| {
+                    if let Some(x) = c.rename.as_mut().filter(|x| x.key == r.key) {
+                        x.posting = false;
+                    }
+                });
+                return true;
+            }
+            Sent::Answered { status, body } if (400..500).contains(&status) => {
+                let v: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                let why = v["description"]
+                    .as_str()
+                    .map_or_else(|| format!("status {status}"), str::to_string);
+                return tell_renamed(
+                    handle,
+                    config,
+                    settings,
+                    r,
+                    format!("The topic was not renamed: {why}."),
+                );
+            }
+            _ => false,
+        }
+    };
+    let text = if done {
+        // The other entries of this engine ask it by its new name (#1778).
+        if let Some(Err(e)) = flag.with(|s| {
+            s.register_conversation(
+                &ConversationKey::new(&config.conversation.id),
+                &r.name,
+                now(),
+            )
+        }) {
+            eprintln!("daimon-entry: the new name is not registered: {e}");
+        }
+        format!("Topic renamed to \"{}\".", r.name)
+    } else {
+        format!(
+            "The rename to \"{}\" may or may not have reached Telegram: look at the topic's name; it is not sent again.",
+            r.name
+        )
+    };
+    tell_renamed(handle, config, settings, r, text)
+}
+
+/// Tells the person the rename's outcome once, then settles it.
+fn tell_renamed(
+    handle: &HostHandle,
+    config: &Config,
+    settings: &Settings,
+    r: &Rename,
+    text: String,
+) -> bool {
+    let key = format!("{}:renamed", r.key);
+    let address = daimon_core::model::ReturnAddress {
+        surface: Surface::Telegram,
+        conversation: config.conversation.id.clone(),
+        message: r.message.clone(),
+    };
+    let told = call(handle, move |core, now| {
+        core.apply_once(now, &key, |core, now| core.notify(now, address, text))
+            .map(|_| ())
+    });
+    if !matches!(told, Some(Ok(()))) {
+        return true;
+    }
+    settings
+        .update(|c| {
+            if c.rename.as_ref().is_some_and(|x| x.key == r.key) {
+                c.rename = None;
+            }
+            c.renamed = Some(r.key.clone());
+        })
+        .is_err()
 }
 
 /// Records a created topic as the new engine's before anyone hears of it.
@@ -958,7 +1091,9 @@ pub(crate) mod writer_tests {
             let flag = Flag(Mutex::new(flag));
             {
                 let handle = handle.clone();
-                std::thread::spawn(move || super::run(&handle, &config, &flag));
+                let settings =
+                    crate::settings::Settings::open(&config.dir).unwrap_or_else(|e| panic!("{e}"));
+                std::thread::spawn(move || super::run(&handle, &config, &flag, &settings));
             }
             Self {
                 dir,

@@ -9,6 +9,7 @@
 //! a transient failure the conversation's later items wait: two human
 //! decisions are never inverted by a retry.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use daimon_core::CoreError;
@@ -21,8 +22,10 @@ use daimon_engine_flag::{
 };
 use serde_json::Value;
 
+use crate::commands::{self, Command};
 use crate::door::SessionRequest;
 use crate::media::{self, Brought, Media};
+use crate::settings::Settings;
 use crate::{Config, Flag, StartGate, call, human, ledger, now};
 
 /// What one journal item asks of the core.
@@ -42,6 +45,8 @@ pub(crate) enum Item {
     /// this instant, ms): that turn alone, applied once (`SabioAstra` r6
     /// #1797-2).
     Interrupt(u64),
+    /// A command of the person this entry offers (commands.rs), applied once.
+    Command(Command),
     /// An operation this entry does not offer: answered with this notice at
     /// the conversation's home, once; nothing else changes (never a stop).
     Unavailable(String),
@@ -58,7 +63,13 @@ fn unavailable(command: &str) -> Item {
 
 /// The loop: unapplied items first (a crash after the reservation), then
 /// new ones; the ledger's work after each pass.
-pub(crate) fn run(handle: &HostHandle, config: &Config, flag: &Flag, gate: &StartGate) {
+pub(crate) fn run(
+    handle: &HostHandle,
+    config: &Config,
+    flag: &Flag,
+    gate: &StartGate,
+    settings: &Arc<Settings>,
+) {
     let mut media = Media::new(handle, config);
     let mut read = None;
     loop {
@@ -76,6 +87,9 @@ pub(crate) fn run(handle: &HostHandle, config: &Config, flag: &Flag, gate: &Star
                 continue;
             }
         };
+        // Before this pass's items: a message that comes once the turn that
+        // ran ended starts with what the person chose.
+        restart_for_settings(handle, config, settings);
         let asked: Vec<_> = items.iter().map(|e| (e, item(config, e))).collect();
         // The Stops of this pass: the writer starts only once the journal
         // is drained and none is left unapplied (review of #1779, round 2).
@@ -111,7 +125,7 @@ pub(crate) fn run(handle: &HostHandle, config: &Config, flag: &Flag, gate: &Star
                     Some(Ok((_, true))) => {
                         // A Resume after it does not wait for it either.
                         if let Some((e, resume)) = later("resume") {
-                            apply(handle, config, e, resume.clone());
+                            apply(handle, config, settings, e, resume.clone());
                         }
                         None
                     }
@@ -123,8 +137,13 @@ pub(crate) fn run(handle: &HostHandle, config: &Config, flag: &Flag, gate: &Star
                 what = Item::Read(Box::new(message), told);
             }
             // The items after one that waits do too.
-            if !apply(handle, config, e, what) {
+            let chooses = matches!(what, Item::Command(Command::Model(_) | Command::Effort(_)));
+            if !apply(handle, config, settings, e, what) {
                 break;
+            }
+            // A later message of this pass already runs with it.
+            if chooses {
+                restart_for_settings(handle, config, settings);
             }
             settle(flag, &media, e.seq);
             stops.retain(|s| *s != e.seq);
@@ -135,7 +154,24 @@ pub(crate) fn run(handle: &HostHandle, config: &Config, flag: &Flag, gate: &Star
             gate.open();
         }
         ledger::pass(handle, config, flag, &mut read);
+        restart_for_settings(handle, config, settings);
         std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// A model or an effort the person chose reaches the harness: its worker
+/// restarts once the conversation is at rest, and the next one starts with
+/// it (settings.rs).
+fn restart_for_settings(handle: &HostHandle, config: &Config, settings: &Settings) {
+    if !settings.get().restart {
+        return;
+    }
+    let conv = ConversationId::new(&config.conversation.id);
+    if let Some(Ok(true)) = call(handle, move |core, now| {
+        core.restart_worker_at_rest(now, &conv)
+    }) && let Err(e) = settings.update(|c| c.restart = false)
+    {
+        eprintln!("daimon-entry: the worker restarted, and that is not recorded: {e}");
     }
 }
 
@@ -203,10 +239,34 @@ pub(crate) fn settled(seq: u64, result: Option<Result<(), CoreError>>) -> bool {
 }
 
 /// Applies one item; true when it is settled (done, or refused for good).
-fn apply(handle: &HostHandle, config: &Config, e: &JournalEntry, what: Item) -> bool {
+fn apply(
+    handle: &HostHandle,
+    config: &Config,
+    settings: &Arc<Settings>,
+    e: &JournalEntry,
+    what: Item,
+) -> bool {
     let key = item_key(e);
     let conv = ConversationId::new(&config.conversation.id);
     let result = match what {
+        Item::Command(command) => {
+            let (config, settings) = (Arc::new(config.clone()), settings.clone());
+            let author = telegram_author(&config, &e.payload);
+            let address = home(&config, message_of(&e.payload)["message_id"].as_i64());
+            call(handle, move |core, now| {
+                let cx = commands::Context {
+                    config: &config,
+                    settings: &settings,
+                    author,
+                    key: key.clone(),
+                    address,
+                };
+                core.apply_once(now, &key, |core, now| {
+                    commands::apply(core, now, &cx, &command)
+                })
+                .map(|_| ())
+            })
+        }
         Item::Unavailable(text) => {
             let address = home(config, message_of(&e.payload)["message_id"].as_i64());
             call(handle, move |core, now| {
@@ -647,6 +707,9 @@ fn telegram(config: &Config, u: &Value, control: bool) -> Item {
     if let Some(name) = c["command"].as_str() {
         let name = name.to_lowercase();
         let args = c["args"].as_str().unwrap_or_default().trim();
+        if let Some(command) = commands::parse(&name, args) {
+            return Item::Command(command);
+        }
         return match (name.as_str(), args) {
             ("/stop" | "/interrupt", "") => Item::Control("stop".into()),
             ("/resume", "") => Item::Control("resume".into()),
@@ -662,12 +725,7 @@ fn telegram(config: &Config, u: &Value, control: bool) -> Item {
     if control && !album(u) {
         return unavailable("This control");
     }
-    let author = m["from"]["id"].as_i64().map_or_else(
-        || human(config),
-        |id| Author::Human {
-            id: HumanId::new(id.to_string()),
-        },
-    );
+    let author = telegram_author(config, u);
     let brought = media::brought(m);
     if brought.is_none() && text.trim().is_empty() {
         return Item::Refused("a Telegram update with no content".into());
@@ -695,6 +753,16 @@ fn telegram(config: &Config, u: &Value, control: bool) -> Item {
         Some(brought) => Item::Media(Box::new(incoming), brought),
         None => Item::Original(Box::new(incoming)),
     }
+}
+
+/// Who wrote a Telegram update: its sender, or the paired human.
+fn telegram_author(config: &Config, u: &Value) -> Author {
+    message_of(u)["from"]["id"].as_i64().map_or_else(
+        || human(config),
+        |id| Author::Human {
+            id: HumanId::new(id.to_string()),
+        },
+    )
 }
 
 /// An original with the return address given.

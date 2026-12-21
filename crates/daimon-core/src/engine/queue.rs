@@ -325,6 +325,14 @@ impl Core {
             }
             return;
         }
+        // A worker asked to restart at rest goes before the next turn.
+        if self.links.get(&sid).is_some_and(|l| l.restart_at_rest) && !self.may_run(id) {
+            if let Some(l) = self.links.get_mut(&sid) {
+                l.restart_at_rest = false;
+            }
+            self.end_worker(&sid);
+            return;
+        }
         if conv.stop.is_some() {
             // A stop ends the goal's loop too: a resume waits for no one.
             self.resume.remove(id);

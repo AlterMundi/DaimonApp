@@ -18,7 +18,8 @@ I1-I2. the Integradora's session request to #Rewrite is refused by the old
 I3. #Rewrite's consultation of the Integradora is refused before it opens
    (without `gateway` the entry asks no other conversation), with coordination off and on,
    in a new store and in one an earlier entry let ask.
-2. /status is answered as unavailable and never stops #Rewrite.
+2. a command the entry does not offer (/fork) is answered as unavailable and
+   never stops #Rewrite; /status is answered with the status (#1825).
 3. a second entry for the same key refuses to start; another topic owned by
    the new engine keeps its items untaken.
 4. a send whose answer is lost after Telegram took it: one message at the
@@ -500,9 +501,13 @@ def isolated_start(x):
                         'telegram_posts_of_routed': 0}, counts_i
     report('I1-I2 requests and routes into #Rewrite refused before admission', counts_i)
 
-    # 2. /status and other commands, including /stop with a subcommand and a
-    # leading space, are answered as unavailable; never a stop. /STOP stops.
-    for command, notice in [('/status', '/status is not available'), (' /status', '/status is not available'),
+    # 2. Commands not offered, including /stop with a subcommand and a
+    # leading space, are answered as unavailable; never a stop. /status is
+    # answered with the status (#1825). /STOP stops.
+    before = len(x.posts('Harness: reference'))
+    x.say('/status')
+    wait('/status is answered', lambda: len(x.posts('Harness: reference')) > before)
+    for command, notice in [('/fork', '/fork is not available'), (' /fork', '/fork is not available'),
                             ('/stop status', '/stop status is not available'),
                             ('/stop release', '/stop release is not available')]:
         before = len(x.posts(notice))
@@ -526,11 +531,11 @@ def isolated_start(x):
     after = f'after status {time.time_ns()}'
     x.say(after)
     wait('#Rewrite still serves', lambda: x.posts(after))
-    counts_s = {'caption_left_it_stopped': True, 'stopped': False, 'status_notices': len(x.posts('/status is not available')),
+    counts_s = {'caption_left_it_stopped': True, 'stopped': False, 'status_notices': len(x.posts('/fork is not available')),
                 'stop_subcommand_notices': len(x.posts('/stop status is not available')) + len(x.posts('/stop release is not available')),
                 'served_after': len(x.posts(after))}
     assert counts_s == {'caption_left_it_stopped': True, 'stopped': False, 'status_notices': 2, 'stop_subcommand_notices': 2, 'served_after': 1}, counts_s
-    report('2 /status leaves #Rewrite serving', counts_s)
+    report('2 commands leave #Rewrite serving', counts_s)
 
     # 3a. A second entry for the same key refuses to start (one writer):
     # another work dir, and the same store by its path and by a symlink.

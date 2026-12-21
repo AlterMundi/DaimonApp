@@ -39,6 +39,7 @@
 #![forbid(unsafe_code)]
 
 mod alerts;
+mod commands;
 mod door;
 mod gateway;
 mod handover;
@@ -51,6 +52,7 @@ mod operator;
 mod publication;
 mod role;
 mod rollback;
+mod settings;
 mod stream;
 mod telegram;
 
@@ -205,7 +207,7 @@ fn lease_check() -> u64 {
 }
 
 /// Where the adapters keep their state, and what their workers started.
-fn adapter_state(config: &Config) -> PathBuf {
+pub(crate) fn adapter_state(config: &Config) -> PathBuf {
     config.dir.join("adapter")
 }
 
@@ -240,6 +242,20 @@ pub(crate) struct AdapterFile {
     /// The owner's plugin directories for the harness (`--plugin-dir`).
     #[serde(default)]
     plugins: Vec<PathBuf>,
+}
+
+impl AdapterFile {
+    /// The value of an adapter option the configuration gives
+    /// (`--option KEY=VALUE`; the last one wins, as the adapters read them).
+    pub fn option(&self, key: &str) -> Option<&str> {
+        self.args
+            .windows(2)
+            .filter(|w| w[0] == "--option")
+            .filter_map(|w| w[1].split_once('='))
+            .filter(|(k, _)| *k == key)
+            .map(|(_, v)| v)
+            .next_back()
+    }
 }
 
 /// The conversation this entry serves.
@@ -291,6 +307,8 @@ struct EntryLauncher {
     adapter: AdapterFile,
     state_dir: PathBuf,
     attachments: PathBuf,
+    /// The model and effort the person chose, after the configured options.
+    settings: Arc<settings::Settings>,
 }
 
 impl Launcher for EntryLauncher {
@@ -305,6 +323,7 @@ impl Launcher for EntryLauncher {
             .arg("--option")
             .arg(format!("attachments={}", self.attachments.display()))
             .args(&self.adapter.args)
+            .args(self.settings.get().options())
             .env_clear();
         if let Some(list) = &self.adapter.mcp_servers {
             cmd.arg("--mcp-servers").arg(list);
@@ -621,10 +640,12 @@ fn writer_lock(
 
 fn run(config: Config) -> Result<(), String> {
     std::fs::create_dir_all(&config.dir).map_err(|e| e.to_string())?;
+    let settings = Arc::new(settings::Settings::open(&config.dir)?);
     let launcher = EntryLauncher {
         adapter: config.adapter.clone(),
         state_dir: adapter_state(&config),
         attachments: config.attachments(),
+        settings: settings.clone(),
     };
     launcher.check(&config.conversation.harness)?;
     if let Some(file) = &config.relay_secret {
@@ -706,8 +727,13 @@ fn run(config: Config) -> Result<(), String> {
     // A copy a handover imported runs here once the flag released it (also
     // after a restart between the release and this point).
     handover::activate(&mut core, &ConversationId::new(&config.conversation.id))?;
-    // The other entries of this engine find it by its name (#1778).
-    flag.with(|s| s.register_conversation(&key, &config.conversation.name, now()))
+    // The other entries of this engine find it by its name (#1778): the
+    // one a /rename gave it, else the configured one.
+    let name = settings
+        .get()
+        .name
+        .unwrap_or_else(|| config.conversation.name.clone());
+    flag.with(|s| s.register_conversation(&key, &name, now()))
         .ok_or("engine flag store poisoned")?
         .map_err(|e| e.to_string())?;
     if let Some(text) = text {
@@ -724,9 +750,14 @@ fn run(config: Config) -> Result<(), String> {
 
     let gate = Arc::new(StartGate::default());
     {
-        let (handle, config, flag, gate) =
-            (handle.clone(), config.clone(), flag.clone(), gate.clone());
-        std::thread::spawn(move || ingress::run(&handle, &config, &flag, &gate));
+        let (handle, config, flag, gate, settings) = (
+            handle.clone(),
+            config.clone(),
+            flag.clone(),
+            gate.clone(),
+            settings.clone(),
+        );
+        std::thread::spawn(move || ingress::run(&handle, &config, &flag, &gate, &settings));
     }
     {
         let (handle, config) = (handle.clone(), config.clone());
@@ -738,7 +769,7 @@ fn run(config: Config) -> Result<(), String> {
         std::thread::spawn(move || {
             // Never ahead of a Stop the journal held at start.
             gate.wait();
-            telegram::run(&handle, &config, &flag);
+            telegram::run(&handle, &config, &flag, &settings);
         });
     }
     {

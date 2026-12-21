@@ -89,6 +89,7 @@ class FakeBot:
         self.drafts = []          # drafts shown while a turn runs
         self.reactions = []
         self.topics = []          # topics created (createForumTopic)
+        self.renames = []         # topics renamed (editForumTopic)
         self.next_thread = 500
         self.actions = []         # chat actions ("typing")
         self.writes = []          # every write attempt, answered or refused
@@ -130,7 +131,7 @@ class FakeBot:
                 body = upload(kind, body) if kind.startswith('multipart/') else json.loads(body)
                 method = self.path.rsplit('/', 1)[-1]
                 if method in ('sendMessage', 'sendPhoto', 'sendDocument', 'sendMessageDraft', 'setMessageReaction',
-                              'sendChatAction', 'createForumTopic'):
+                              'sendChatAction', 'createForumTopic', 'editForumTopic'):
                     with bot.lock:
                         limited = bool(bot.limit_when and bot.limit_when(method, body))
                         if limited:
@@ -212,6 +213,10 @@ class FakeBot:
                         return
                     return self.reply({'ok': True, 'result': {'message_thread_id': thread, 'name': body.get('name'),
                                                               'icon_color': 7322096}})
+                if method == 'editForumTopic':
+                    with bot.lock:
+                        bot.renames.append(dict(body, t=time.monotonic()))
+                    return self.reply({'ok': True, 'result': True})
                 if method == 'setMessageReaction':
                     with bot.lock:
                         bot.reactions.append(dict(body, t=time.monotonic()))
