@@ -199,8 +199,10 @@ fn an_unconfirmed_file_is_told_once_kept_and_never_sent_again_by_itself() {
         }
         assert!(matches!(p.one().state, DeliveryState::Uncertain { .. }));
         assert!(p.kept(&f).is_some());
-        let told =
-            "[I cannot confirm that m.glb arrived. It is kept and not sent again by itself.]";
+        // In Spanish and in English: the core does not know the
+        // conversation's language (the `BrainStorm` conversation, 2026-12-20).
+        let told = "[No puedo confirmar que m.glb haya llegado. Queda guardado y no lo vuelvo a enviar por mi cuenta.]\n\
+                    [I cannot confirm that m.glb arrived. It is kept and not sent again by itself.]";
         assert_eq!(p.notices(), [told], "restart: {restart}");
         let pending = p.s.core.pending_deliveries(Surface::Telegram);
         assert!(pending.iter().all(|d| d.kind != DeliveryKind::File));

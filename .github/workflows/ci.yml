@@ -561,6 +561,26 @@ jobs:
           chmod +x target/release/telecodex
           (cd target/release && sha256sum --check --strict telecodex.sha256)
           test "$(cat target/release/telecodex-source.txt)" = "$(git rev-parse HEAD)"
+      # The Integradora bridge journey decodes a voice capture.
+      - name: Select voice dependency cache
+        id: voice-image
+        run: echo "image=${ImageOS:-unknown}-${ImageVersion:-unknown}" >> "$GITHUB_OUTPUT"
+      - name: Restore voice dependency packages
+        id: voice-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ~/.cache/telecodex-ffmpeg-apt
+          key: ${{ runner.os }}-${{ runner.arch }}-${{ steps.voice-image.outputs.image }}-ffmpeg-apt-v1
+      - name: Ensure voice decoding prerequisite
+        timeout-minutes: 5
+        run: timeout 270s bash scripts/ci_media_tools.sh "$HOME/.cache/telecodex-ffmpeg-apt"
+      - name: Save voice dependency packages
+        if: steps.voice-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        continue-on-error: true
+        with:
+          path: ~/.cache/telecodex-ffmpeg-apt
+          key: ${{ steps.voice-cache.outputs.cache-primary-key }}
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
         with:
           python-version: '3.11'
@@ -583,6 +603,13 @@ jobs:
           cargo build --locked -p daimon-entry -p daimon-adapter-reference -p daimon-engine-flag
           set -o pipefail
           python3 -B tests/core_journeys/j_entry_handover.py target/debug/daimon-entry target/debug/daimon-reference-adapter target/release/telecodex target/debug/daimon-engine-flag 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-text-io-old-engine.txt" j_entry_handover
+      - name: The Integradora on the new core with the old Gateway as bridge (#1785)
+        run: |
+          cargo build --locked -p daimon-test-entry -p daimon-entry -p daimon-adapter-reference -p daimon-engine-flag
+          # The journey takes telecodex from beside the entry: the qualified release executable.
+          cp target/release/telecodex target/debug/telecodex
+          set -o pipefail
+          python3 -B tests/core_journeys/j_integradora_bridge.py target/debug/daimon-test-entry target/debug/daimon-reference-adapter 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-text-io-old-engine.txt" j_integradora_bridge
       - name: Keep the cases that passed, for the v1 acceptance check (#1638)
         uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
         with:

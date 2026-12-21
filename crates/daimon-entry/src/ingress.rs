@@ -39,7 +39,7 @@ pub(crate) enum Item {
     /// A conversation control (`stop`, `resume`), applied once.
     Control(String),
     /// The person's interruption of the turn that ran when they asked (at
-    /// this instant, ms): that turn alone, applied once (SabioAstra r6
+    /// this instant, ms): that turn alone, applied once (`SabioAstra` r6
     /// #1797-2).
     Interrupt(u64),
     /// An operation this entry does not offer: answered with this notice at
@@ -416,7 +416,7 @@ fn app_author(config: &Config, p: &Value) -> Author {
 /// The most a file of an app original may weigh, as a Telegram file.
 const MAX_WEB_FILE: u64 = 20 * 1024 * 1024;
 
-/// The files an app original brings (SabioAstra r4 #1797-3): staged by the
+/// The files an app original brings (`SabioAstra` r4 #1797-3): staged by the
 /// Gateway beside the flag store, kept here under their digest, as a
 /// Telegram file is. A file that cannot be taken is said in the text, never
 /// silently dropped.

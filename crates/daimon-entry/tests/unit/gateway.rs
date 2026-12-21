@@ -46,7 +46,7 @@ fn the_gateway_gets_the_core_delivery_id_and_its_app_address() {
     assert_eq!(g.text, "hola");
 }
 
-/// SabioAstra r3 #1797-4: a Web delivery a crash left `sending` is handed
+/// `SabioAstra` r3 #1797-4: a Web delivery a crash left `sending` is handed
 /// again after the restart; when that fails (the flag store unavailable)
 /// it is kept and handed at the next pass, not forgotten.
 #[test]
@@ -156,7 +156,7 @@ fn a_delivery_left_sending_is_retried_until_handed() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// SabioAstra r6 #1797-3: the Gateway got the delivery, and both the
+/// `SabioAstra` r6 #1797-3: the Gateway got the delivery, and both the
 /// record of its publication and any later record failed. The writer
 /// holds what it knows and records it at a later pass: the delivery ends
 /// published, the Gateway got it once, and it is never left `sending`.
@@ -259,7 +259,7 @@ fn a_handed_delivery_whose_record_fails_is_published_later() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// SabioAstra r3 #1797-4: a file is handed as a file (name, type,
+/// `SabioAstra` r3 #1797-4: a file is handed as a file (name, type,
 /// digest and size), not as its name in the text.
 #[test]
 fn a_file_is_handed_as_a_file() {
@@ -304,7 +304,7 @@ fn a_file_is_handed_as_a_file() {
 
 /// #1785: a batch whose turn was interrupted (a Stop) is offered again;
 /// only an answered one is reviewed. Unanswered, uncertain and
-/// reconciliation keep their uncertainty (SabioAstra r4 #1797-5).
+/// reconciliation keep their uncertainty (`SabioAstra` r4 #1797-5).
 #[test]
 fn only_an_answer_is_a_review() {
     use daimon_core::ids::TurnId;

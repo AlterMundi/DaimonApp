@@ -402,7 +402,7 @@ impl Core {
     /// The human interrupts the turn that was running when they asked
     /// (`asked_at`), so that what they say next is answered next: that turn
     /// alone, as the old engine interrupts only the run selected at ingress
-    /// (SabioAstra r6 #1797-2). Nothing is stopped or paused, no Resume is
+    /// (`SabioAstra` r6 #1797-2). Nothing is stopped or paused, no Resume is
     /// needed or consumed, and a Stop of the conversation, earlier or later,
     /// stays as it is. A turn that started after `asked_at` is not the one
     /// the human meant and runs on. Returns whether a turn was asked to stop.

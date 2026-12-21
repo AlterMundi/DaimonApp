@@ -162,7 +162,7 @@ impl Place {
     }
 
     /// A message offered to the turn that runs: from the turn's own place,
-    /// the only one whose messages are steered into it (SabioAstra r3
+    /// the only one whose messages are steered into it (`SabioAstra` r3
     /// #1797-3). Its answers are told apart by what they cover.
     pub fn steer(&mut self) -> (OriginalId, AttemptId) {
         let (surface, kind) = (Surface::Telegram, InputKind::Text);

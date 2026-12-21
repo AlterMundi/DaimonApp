@@ -502,6 +502,30 @@ def j15(route):
         e.close()
 
 
+# ---- J20: only the session's own agent speaks to the person ------------------
+def j20_subagent(route):
+    """#BrainStorm, 2026-12-20: Codex spawned a subagent, it answered, the
+    parent sent it a followup and it answered again; its progress and both
+    answers reached Telegram as the parent's. Only the parent's progress
+    and answer are delivered; a subagent's words go to its parent (Claude:
+    the same with its subagent's frames)."""
+    how = 'subagent,work_first=speak,tool_ms=50' if route == 'codex' else 'nested,says_first'
+    e = entry(route)
+    try:
+        u, _ = e.bot.send(*TOPIC, f'Ask for a review [fixture:{how},reply=The parent answers]')
+        tg_settled(e, u)
+        assert shown(e, TOPIC, 'The parent answers'), 'no answer of the parent'
+        time.sleep(0.5)
+        texts = [m.get('text', '') for m in e.bot.messages(*TOPIC)]
+        leaked = [t for t in texts if 'Subagent' in t or 'child draft' in t]
+        assert not leaked, f'a subagent spoke to the person: {leaked}'
+        progress = 'Understood: Ask for a review' if route == 'codex' else 'I am checking'
+        assert any(progress in t for t in texts), f'the parent\'s own progress is lost: {texts}'
+        assert sum('The parent answers' in t for t in texts) == 1, texts
+    finally:
+        e.close()
+
+
 # ---- J16: the deadline measures silence; nothing written is lost (#1680) -----
 def j16(route):
     def notices(text):
@@ -725,7 +749,10 @@ def j21_compaction(route):
     try:
         u1, _ = e.bot.send(*TOPIC, 'Ratios: Carbon as planner, Opus or else Neon as executor')
         tg_settled(e, u1)
-        said = [m['text'] for m in e.bot.messages(*TOPIC) if m.get('text')]
+        # The publication follows the core's outcome (see shown()).
+        deadline = time.time() + 10
+        while not (said := [m['text'] for m in e.bot.messages(*TOPIC) if m.get('text')]) and time.time() < deadline:
+            time.sleep(0.05)
         assert said, 'no answer to the decision'
         # The harness compacts during the request, and answers nothing to it.
         u2, _ = e.bot.send(*TOPIC, 'One release for all topics, please [fixture:compact,reply_empty]')
@@ -836,6 +863,7 @@ def main():
     for r in ('claude-sdk', 'claude-agent-sdk', 'codex'):
         if r in SELECTED:
             cases.append((f'J4 {r}: audiences kept apart, an empty result answers nobody', lambda r=r: j4_audiences(r)))
+            cases.append((f'J20 {r}: a subagent\'s words are not the turn\'s', lambda r=r: j20_subagent(r)))
     for r in SELECTED:
         target = 'codex' if r != 'codex' else 'claude-sdk'
         cases += [(f'J2 {r}: the production entry goes on after its worker is killed', lambda r=r: j2_killed(r)),

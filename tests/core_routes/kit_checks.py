@@ -1528,6 +1528,24 @@ def k23():
     codex_turns(body)
 
 
+def k98():
+    """#BrainStorm, 2026-12-20: a subagent's thread speaks to its parent."""
+    def body(w, state, ws, native):
+        seen = []
+        submit(w, 't1', 'Ask for a review [fixture:subagent,work_first=speak,tool_ms=50,reply=The parent answers]')
+        got = (w.wait('outcome', 20, seen) or {}).get('result') or {}
+        assert got.get('result') == 'completed', got
+        assert answer(got) == ['The parent answers'], got
+        said = [e['text'] for e in seen if e.get('event') in ('message', 'progress', 'late_text')]
+        assert not [t for t in said if 'Subagent' in t], said
+        assert 'Understood: Ask for a review' in said, said
+        # The next turn is the session's own, untouched by the subagent's.
+        submit(w, 't2', 'And now?')
+        got = (w.wait('outcome', 20) or {}).get('result') or {}
+        assert answer(got) and 'Subagent' not in json.dumps(got), got
+    codex_turns(body)
+
+
 def k24():
     for route in ('codex', 'claude-sdk', 'claude-agent-sdk', 'acp-muse'):
         root = pathlib.Path(tempfile.mkdtemp(prefix='kit-k24-'))
@@ -4028,6 +4046,7 @@ def main():
                      ('K21 a frozen owner is ended before its session opens again, a live one never', k21),
                      ('K22 nothing a dead worker or core left works beside the next worker', k22),
                      ('K23 a Codex approval request is declined', k23),
+                     ('K98 only a Codex session\'s own thread speaks, never its subagent\'s', k98),
                      ('K24 a turn whose core died is refused no tool and asked for no words', k24),
                      ('K25 an answer the journal cannot take stays with its worker until it can, or a Stop', k25),
                      ('K25 a worker that could not finish writing who it is can still be ended', k25_short),

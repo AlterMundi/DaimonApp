@@ -762,10 +762,17 @@ fn send_file(
     Some(upload("sendDocument", "document"))
 }
 
+/// The longest multipart boundary the Bot API reads (RFC 2046: 1 to 70
+/// characters). A longer one is refused with a bare 400 before the upload
+/// is read: every document of the `BrainStorm` conversation (2026-12-20) went with a boundary
+/// of 71 and none arrived.
+const MAX_BOUNDARY: usize = 70;
+
 /// The form of one upload and its content type. The boundary names the file's
-/// own digest, which the file cannot contain.
+/// own digest, which the file cannot contain, in 65 characters.
 fn form(address: &Value, field: &str, file: &TurnFile, bytes: &[u8]) -> (String, Vec<u8>) {
-    let boundary = format!("daimon-{}", file.digest.trim_start_matches("sha256:"));
+    let boundary = format!("d{}", file.digest.trim_start_matches("sha256:"));
+    debug_assert!(boundary.len() <= MAX_BOUNDARY, "{boundary}");
     let mut body = Vec::new();
     for (name, value) in address.as_object().into_iter().flatten() {
         let name = format!("Content-Disposition: form-data; name=\"{name}\"");
@@ -785,6 +792,37 @@ fn form(address: &Value, field: &str, file: &TurnFile, bytes: &[u8]) -> (String,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// the `BrainStorm` conversation, 2026-12-20: Telegram refused every `sendDocument` with a
+    /// bare 400, so the document was left uncertain. The boundary was 71
+    /// characters; the Bot API reads 70 at most.
+    #[test]
+    fn an_upload_has_a_boundary_telegram_reads() {
+        let digest = format!("sha256:{}", "9".repeat(64));
+        let file = TurnFile {
+            path: "/tmp/x".into(),
+            name: "BrainStorm-SabioAstra-2026-12-20.txt".into(),
+            media_type: "text/plain".into(),
+            bytes: 5,
+            digest,
+            audience: None,
+        };
+        let address = json!({ "chat_id": 1, "message_thread_id": 2,
+                              "reply_parameters": { "message_id": 3, "allow_sending_without_reply": true } });
+        let (kind, body) = form(&address, "document", &file, b"hello");
+        let boundary = kind
+            .strip_prefix("multipart/form-data; boundary=")
+            .unwrap_or_default();
+        assert!(
+            (1..=MAX_BOUNDARY).contains(&boundary.len()),
+            "{} characters",
+            boundary.len()
+        );
+        let body = String::from_utf8(body).unwrap_or_default();
+        assert!(body.starts_with(&format!("--{boundary}\r\n")), "{body}");
+        assert!(body.ends_with(&format!("\r\n--{boundary}--\r\n")), "{body}");
+        assert!(body.contains("filename=\"BrainStorm-SabioAstra-2026-12-20.txt\""));
+    }
 
     /// Review of #1777, item 3: two replies in a row keep the configured
     /// interval; nothing lets the second one through at once.

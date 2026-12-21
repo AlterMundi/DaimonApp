@@ -283,7 +283,7 @@ fn continuation_audience_fixed_before_first_ack() {
     assert_eq!(s.original(&private).answers, 1);
 }
 
-/// SabioAstra r3 #1797-3: a Web original and a Telegram original of the same
+/// `SabioAstra` r3 #1797-3: a Web original and a Telegram original of the same
 /// audience never share a turn, by submit or steer: the app's answer is never
 /// also posted to Telegram, nor the reverse.
 #[test]
@@ -339,7 +339,7 @@ fn originals_for_two_destinations_never_share_a_turn() {
     }
 }
 
-/// SabioAstra r4 #1797-2: a continuation starts with no originals. A web and
+/// `SabioAstra` r4 #1797-2: a continuation starts with no originals. A web and
 /// a Telegram original arriving before the first acknowledgement are never
 /// both steered into it: the first offer fixes its destination, and the
 /// answer is published in one place only.
@@ -425,7 +425,7 @@ fn continuation_destination_fixed_by_the_first_offer() {
     }
 }
 
-/// SabioAstra r6 #1797-2: a spoken interruption interrupts only the turn
+/// `SabioAstra` r6 #1797-2: a spoken interruption interrupts only the turn
 /// that ran when the person asked; what they say next is never steered into
 /// it and gets the next turn once the adapter confirms the interruption. No
 /// Stop or Resume is involved, so nothing is held behind a pause, and a

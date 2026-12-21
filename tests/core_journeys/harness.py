@@ -52,6 +52,16 @@ ENGINE = os.environ.get('CORE_JOURNEY_ENGINE', '')
 TOKEN = 'TEST'
 
 
+# The longest multipart boundary the Bot API reads (RFC 2046: 1 to 70
+# characters); a longer one is refused with a bare 400.
+MAX_BOUNDARY = 70
+
+
+def boundary(content_type):
+    message = email.message_from_bytes(f'Content-Type: {content_type}\r\n\r\n'.encode(), policy=email.policy.HTTP)
+    return message.get_boundary() or ''
+
+
 def upload(content_type, body):
     """An upload as the human gets it: `file` is its name, type and content."""
     message = email.message_from_bytes(f'Content-Type: {content_type}\r\n\r\n'.encode() + body,
@@ -110,6 +120,10 @@ class FakeBot:
                 length = int(self.headers.get('Content-Length') or 0)
                 body = self.rfile.read(length) or b'{}'
                 kind = self.headers.get('Content-Type') or ''
+                if kind.startswith('multipart/') and len(boundary(kind)) > MAX_BOUNDARY:
+                    # As the Bot API does (2026-12-20, #BrainStorm): a 400
+                    # with no body, before anything is read or published.
+                    return self.reply(b'', 400)
                 body = upload(kind, body) if kind.startswith('multipart/') else json.loads(body)
                 method = self.path.rsplit('/', 1)[-1]
                 if method in ('sendMessage', 'sendPhoto', 'sendDocument', 'sendMessageDraft', 'setMessageReaction',
