@@ -905,6 +905,23 @@ pub struct Delivery {
     /// (#1687).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub said: Option<u32>,
+    /// What a conversation told its human through `tell_human` (#1823
+    /// P10): the key it is told once under, and the turn that asked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tell: Option<Tell>,
+}
+
+/// A `tell_human` notice (#1823 P10): one per (conversation, key), however
+/// often it is asked. Reserved as a pending delivery in the call's own
+/// commit, so the surface's writer marks it `sending` before it posts and an
+/// unanswered post is uncertain, never posted again.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Tell {
+    /// The caller's key: the same key in the same conversation is the same
+    /// notice.
+    pub key: String,
+    /// The turn that asked.
+    pub turn: TurnId,
 }
 
 /// Where a topic creation stands (#1778). It follows a delivery's rule: it

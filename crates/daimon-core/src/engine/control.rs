@@ -1238,6 +1238,7 @@ impl Core {
                 goal,
                 consultation,
                 topic: None,
+                told: None,
             };
         match op {
             ControllerOp::GoalGet => ok(Some(goal_view(self.state.goals.get(&conv.id))), None),
@@ -1338,6 +1339,9 @@ impl Core {
             ControllerOp::CreateTopic { name } => {
                 self.request_topic(&conv, named.map(|t| &t.id), call, name)
             }
+            // Only the internal reaction of a turn carrying attention
+            // originals tells the human (#1823 P10).
+            ControllerOp::TellHuman { text, key } => self.tell_human(&conv, named, text, key),
         }
     }
 

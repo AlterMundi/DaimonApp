@@ -19,6 +19,7 @@ mod files;
 mod handover;
 mod module;
 mod queue;
+pub mod tell;
 mod topics;
 mod turns;
 mod wait;

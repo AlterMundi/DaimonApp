@@ -26,12 +26,19 @@ A8. A restart while attention work runs neither replays nor loses it.
 A9. A schedule source offers its slots on the production entry.
 A10. When the conversation moves away, attention reports off at once,
     writes nothing more, and the old producer may be released.
+A11. tell_human (#1823 P10): the internal reaction tells the human once on
+    Telegram; a later transition asking the same key posts nothing more.
+A12. A notice whose receipt was lost is uncertain and never posted again,
+    neither by a later turn asking its key nor across a restart.
+A13. When the human last wrote from DaimonApp, the notice goes to the app
+    through the Gateway, not to Telegram.
 
 usage: j_attention_entry.py <daimon-test-entry> <daimon-reference-adapter>
 (daimon-entry and daimon-engine-flag are taken from beside them)
 """
 import json
 import secrets
+import sqlite3
 import subprocess
 import time
 import urllib.request
@@ -317,6 +324,65 @@ def ownership_lost():
         x.flag('release-hold', KEY, 'old', '1')
 
 
+TELL = 'x changed [fixture:tell_human=Look at x now,tell_key=x-changed]'
+
+
+def told(x):
+    return [d for d in x.observe()['deliveries'] if d.get('tell')]
+
+
+def settled_attention(x, n):
+    return wait(f'{n} attention originals settled',
+                lambda: len(a := x.attention_originals()) >= n and all(o['outcome'] == 'settled' for o in a) and a)
+
+
+def tells_once():
+    with Entry() as x:
+        proven(x)
+        write_report(x.root, [('x', 'critical', TELL)])
+        wait('told on Telegram', lambda: x.texts('Look at x now'))
+        [d] = wait('the notice published', lambda: [d for d in told(x) if d['state']['state'] == 'published'])
+        assert d['tell']['key'] == 'x-changed' and d['destination']['surface'] == 'telegram', d
+        settled_attention(x, 1)
+        # Another transition of x: its turn asks the same key.
+        write_report(x.root, [('x', 'warning', TELL)])
+        settled_attention(x, 2)
+        time.sleep(1)
+        assert len(x.texts('Look at x now')) == 1, x.texts('Look at x now')
+        assert len(told(x)) == 1, told(x)
+
+
+def lost_receipt():
+    with Entry() as x:
+        proven(x)
+        x.bot.drop_when = lambda body: 'Look at x now' in (body.get('text') or '')
+        write_report(x.root, [('x', 'critical', TELL)])
+        [d] = wait('the notice uncertain', lambda: [d for d in told(x) if d['state']['state'] == 'uncertain'])
+        settled_attention(x, 1)
+        write_report(x.root, [('x', 'warning', TELL)])
+        settled_attention(x, 2)
+        x.restart()
+        time.sleep(2)
+        assert len(x.texts('Look at x now')) == 1, 'posted again'
+        assert [t['state']['state'] for t in told(x)] == ['uncertain'], told(x)
+
+
+def app_path():
+    with Entry() as x:
+        proven(x)
+        x.flag('admit', KEY, 'old', 'web', 'human', 'web:app-1',
+               json.dumps({'text': 'From the app now', 'client_id': 'app-1'}))
+        wait('the app message answered', lambda: any(
+            o['text'] == 'From the app now' and o['outcome'] == 'settled' for o in x.observe()['originals']))
+        write_report(x.root, [('x', 'critical', TELL)])
+        [d] = wait('the notice handed to the app', lambda: [d for d in told(x) if d['state']['state'] == 'published'])
+        assert d['destination']['surface'] == 'web', d
+        with sqlite3.connect(f'file:{x.root / "flag.sqlite"}?mode=ro', uri=True) as db:
+            rows = db.execute('SELECT text FROM gateway_answers WHERE id = ?', (d['id'],)).fetchall()
+        assert rows == [('Look at x now',)], rows
+        assert not x.texts('Look at x now'), 'posted on Telegram too'
+
+
 run([
     ('J6-E A1 attention stays off until the transfer proof, each refusal named', off_until_proven),
     ('J6-E A2 on the proof: the baseline and a reword silent, a change once, the old producer held', active_on_proof),
@@ -328,4 +394,7 @@ run([
     ('J6-E A8 a restart while attention works neither replays nor loses it', restart_with_work),
     ('J6-E A9 a schedule source offers its slots', schedule),
     ('J6-E A10 ownership lost: attention off at once, nothing more written, the old producer freed', ownership_lost),
+    ('J6-E A11 tell_human tells the human once; the same key again posts nothing', tells_once),
+    ('J6-E A12 a notice whose receipt was lost is never posted again, also after a restart', lost_receipt),
+    ('J6-E A13 a human who last wrote from the app is told in the app', app_path),
 ])

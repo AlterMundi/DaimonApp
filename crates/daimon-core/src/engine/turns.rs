@@ -1356,6 +1356,7 @@ impl Core {
             created_at: self.now,
             late: None,
             said: None,
+            tell: None,
         });
         self.emit(EventKind::Delivery {
             delivery: id.clone(),

@@ -309,6 +309,7 @@ fn answer(
         created_at: Timestamp(10),
         late: None,
         said: None,
+        tell: None,
     }
 }
 
