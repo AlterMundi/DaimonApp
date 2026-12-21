@@ -379,6 +379,28 @@ impl EngineFlag {
         })
     }
 
+    /// The conversation's ownership when the flag applies to it: whether
+    /// this engine owns it, and the ownership epoch (the owner record's
+    /// revision, incremented by every committed flip). `None` when the flag
+    /// is inert for it (no store, not opted in, never moved).
+    pub(crate) fn ownership(&self, k: SessionKey) -> Result<Option<(bool, u64)>> {
+        if !self.engaged(k)? {
+            return Ok(None);
+        }
+        Ok(self
+            .with(|s| s.owner(&key(k)))?
+            .map(|o| (o.engine == Engine::Old, o.revision)))
+    }
+
+    /// True when a handover of the conversation is in progress (begun, not
+    /// released or aborted): no direct admission is granted meanwhile.
+    pub(crate) fn handover_in_progress(&self, k: SessionKey) -> Result<bool> {
+        if !self.engaged(k)? {
+            return Ok(false);
+        }
+        Ok(self.with(|s| s.handover(&key(k)))?.flatten().is_some())
+    }
+
     /// True when this engine owns the conversation (always without a flag).
     /// Only an instant's reading: a route that produces an effect holds
     /// [`EngineFlag::try_direct`] instead (cross-check of 2026-12-13, item 2).
@@ -437,6 +459,33 @@ impl EngineFlag {
                 Some(None) => Route::Journaled,
             },
         )
+    }
+
+    /// A bridge reservation of this engine on a conversation the other
+    /// engine owns at `owner_revision` (#1823 review r3): `Here(Some(id))`
+    /// while it holds, released on drop of its guard like a direct
+    /// admission; `Journaled` (nothing recorded) otherwise.
+    pub(crate) fn bridge_reserve(&self, k: SessionKey, owner_revision: u64) -> Result<Route> {
+        if !self.engaged(k)? {
+            return Ok(Route::Journaled);
+        }
+        Ok(
+            match self.with(|s| s.bridge_reserve(&key(k), Engine::Old, owner_revision, now()))? {
+                Some(Some(id)) => Route::Here(Some(id)),
+                _ => Route::Journaled,
+            },
+        )
+    }
+
+    /// Direct admissions and bridge reservations this engine holds on the
+    /// conversation now (0 without a flag for it).
+    pub(crate) fn admissions_held(&self, k: SessionKey) -> Result<u64> {
+        if !self.engaged(k)? {
+            return Ok(0);
+        }
+        Ok(self
+            .with(|s| s.admissions_of(&key(k), Engine::Old))?
+            .unwrap_or(0))
     }
 
     /// Records a cross-session obligation and emits one event of it, as its

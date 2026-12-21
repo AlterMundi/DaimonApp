@@ -961,3 +961,32 @@ owner's cursor at `AFTER` (never rebasing an existing cursor) and excludes
 the listed message ids from automatic offers (already answered by hand).
 Counters, the previous owner's cursor, returns and resources are kept; resume
 is separate. An exact repeat observes the retained `inbox_rebind` receipt.
+
+## Single-writer fence and migration hold (#1823, P6a)
+
+When the new core takes over an entry's attention, this engine stops producing for it. It never writes alongside the core.
+
+- **Activation.** Before a migration, the runbook engages the engine flag for the entry (`[engine_flag] topics`, or an owner record). Until then the fence is inert, and status reports `fence.engaged = false`.
+- **What is fenced.** Each of these passes begins only while this engine owns the entry and no migration hold is set:
+  - the scheduled tick, with its mailbox observation and admission, lane recovery and source check;
+  - delivery recovery (its epoch is taken before the slow readiness read, and the reservation that spends an attempt is itself fenced) and terminal recovery;
+  - the model's manual inbox read (`inbox_next`) and every Matrix reply (prepare, send, outcome);
+  - `rebind-inbox`, and an owner resume (global or lane), which also edits the inventory. Pause and configuration stay available under a hold or another engine's ownership.
+
+  Otherwise the pass does nothing: it consumes no check, moves no cursor and spends nothing.
+- **Checked at commit.** Every write of a pass is checked against the ownership epoch (the engine flag's owner revision) that the pass began under:
+  - The check runs under a direct admission that is held through the write, so no flip can land between the check and the write.
+  - A slow source read that began under one ownership is rejected when it finishes under another, even across old → new → old, because the revision moves on each flip.
+  - The receipt projection of a heartbeat reply is fenced the same way.
+  - The epoch includes the migration hold's generation, which every set and release increments, and hold changes are serialized with fenced writes in the process. A hold set (or set and released) while a pass runs discards the pass's later writes, with or without an engine flag.
+- **Work that continues past a write holds the admission.** A pass holds a direct admission from a return's reservation through its hand-off to the worker, a Matrix reply holds one from preparation to its recorded outcome, and the collector claim before a goal attach holds one through the claim. While it is held no handover reaches rest, so a send already started drains here with its actual receipt or its uncertainty. It is never resent to resolve an unknown outcome.
+- **Delivery carries its pass.** A queued heartbeat return carries the epoch of the pass that selected it, and the worker checks it again at its actual admission, for Codex and Claude alike. A flip after the selection refuses it and writes nothing here: it was never submitted, and the row is transferred as it is. A hold set after the enqueue also refuses it, and it is retained unsent here.
+- **The #1797 bridge stays the same producer.** While the new core owns the conversation (and no handover of it is in progress), this engine is still the heartbeat's only producer: a pass begins in bridge mode and its batch is journaled for the new core (`new_core::journal_heartbeat`, reviewed once applied) instead of a native turn. The same epoch and hold checks apply to every write; each runs under a bridge reservation in the flag store, granted only while the new core owns the conversation at the pass's revision and no handover is in progress, which holds rest like a direct admission through the journal placement and the local outcome. A pass that began native and finds the new core owning (or the reverse) is fenced, and the return stays retained here. Any other heartbeat return is never journaled to another engine.
+- **The producer moves only through the hold.** The producer moves to the new core's attention module only after `heartbeat migration-hold` stops this engine for that conversation (design §9.4): one producer at every instant.
+- **Migration hold.** `heartbeat migration-hold REASON` and `heartbeat migration-release` hold every pass, apart from the owner's global and lane pauses. The hold never reads or writes those pauses, so releasing it restores exactly what the owner had chosen.
+- **Status:**
+  - `producer_engine` (`old`: this engine is the producer until its hold moves it), and `conversation_owner` (`old` or `new`);
+  - `fence` (`engaged`, `bridge`, `epoch`, `handover_in_progress`, `hold_generation`, `producing`; a handover in progress is not producing);
+  - `migration_hold`;
+  - `fence.in_flight` (direct admissions and bridge reservations this engine holds on the entry) and `fence.stopped` (held and drained: nothing of it in flight);
+  - `heartbeat_health.state` reads `migration_hold` (stopped), `migration_hold_draining` or `handover_in_progress` while this engine does not produce.

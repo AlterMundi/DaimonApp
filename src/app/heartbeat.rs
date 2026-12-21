@@ -3,6 +3,7 @@ use super::*;
 use crate::store::HeartbeatCommand;
 use serde_json::Value;
 
+pub(super) mod fence;
 mod readiness;
 
 pub(super) async fn execute(
@@ -43,8 +44,27 @@ pub(super) async fn execute(
         &command,
         HeartbeatCommand::Pause | HeartbeatCommand::SetPaused { paused: true, .. }
     ) || lane.is_some();
+    // A resume also edits the inventory (re-arms attention, retires an
+    // exhausted batch): it runs only while this engine produces (#1823
+    // review). Pause and configuration stay available under a hold or
+    // another engine's ownership.
+    let resume = matches!(
+        &command,
+        HeartbeatCommand::Resume { .. }
+            | HeartbeatCommand::ResumeLane { .. }
+            | HeartbeatCommand::SetPaused { paused: false, .. }
+            | HeartbeatCommand::SetLanePaused { paused: false, .. }
+    );
     // Persist the fence before attempting cancellation or any native read.
-    let mut value = app.shared.store.heartbeat_control(human, entry, command)?;
+    let mut value = if resume {
+        let flag = &app.shared.engine_flag;
+        let pass = fence::begin(flag, &app.shared.store, human, entry)?;
+        fence::commit(flag, &app.shared.store, pass, || {
+            app.shared.store.heartbeat_control(human, entry, command)
+        })?
+    } else {
+        app.shared.store.heartbeat_control(human, entry, command)?
+    };
     let records = app
         .shared
         .store
@@ -126,6 +146,29 @@ pub(super) async fn execute(
             entry,
             Utc::now().timestamp_millis(),
         )?;
+    }
+    // Which engine produces for this entry, its fence and the migration
+    // hold (#1823): kept apart from the owner's pauses above.
+    let fenced = fence::status(&app.shared.engine_flag, &app.shared.store, human, entry)?;
+    for field in [
+        "producer_engine",
+        "conversation_owner",
+        "fence",
+        "migration_hold",
+    ] {
+        value[field] = fenced[field].clone();
+    }
+    if fenced["fence"]["producing"] != true
+        && let Some(health) = value.get_mut("heartbeat_health")
+    {
+        health["state"] = serde_json::json!(if fenced["migration_hold"].is_null() {
+            "handover_in_progress"
+        } else if fenced["fence"]["stopped"] == true {
+            "migration_hold"
+        } else {
+            // Held, with work admitted before the hold still in flight.
+            "migration_hold_draining"
+        });
     }
     readiness::annotate(app, human, entry, &mut value).await;
     Ok(value)
@@ -264,6 +307,38 @@ pub(super) async fn owner(app: &App, human: i64, args: &str) -> Result<Value> {
         }
         return execute(app, human, cfg.entry(), HeartbeatCommand::Status).await;
     }
+    if let Some(reason) = args.strip_prefix("migration-hold ") {
+        // A migration holds every heartbeat pass, apart from the owner's
+        // pauses, which it never changes (#1823, design §9.4).
+        let cfg = super::routing::profile(&app.shared)?;
+        anyhow::ensure!(
+            cfg.human_id == human,
+            "Heartbeat belongs to the configured paired human"
+        );
+        fence::set_hold(
+            &app.shared.store,
+            human,
+            cfg.entry(),
+            Some(reason.trim()),
+            Utc::now().timestamp_millis(),
+        )?;
+        return execute(app, human, cfg.entry(), HeartbeatCommand::Status).await;
+    }
+    if args.trim() == "migration-release" {
+        let cfg = super::routing::profile(&app.shared)?;
+        anyhow::ensure!(
+            cfg.human_id == human,
+            "Heartbeat belongs to the configured paired human"
+        );
+        fence::set_hold(
+            &app.shared.store,
+            human,
+            cfg.entry(),
+            None,
+            Utc::now().timestamp_millis(),
+        )?;
+        return execute(app, human, cfg.entry(), HeartbeatCommand::Status).await;
+    }
     if let Some(rest) = args.strip_prefix("rebind-inbox ") {
         // The being's mailbox moved to another body: read the configured owner
         // from an exact native sequence, excluding originals already handled.
@@ -284,14 +359,18 @@ pub(super) async fn owner(app: &App, human: i64, args: &str) -> Result<Value> {
         );
         let source = mailbox_source(&cfg)
             .context("Configure interaction.matrix_transport and matrix_inbox_channel first")?;
-        app.shared.store.heartbeat_rebind_inbox(
-            human,
-            cfg.entry(),
-            generation.parse()?,
-            source,
-            after.parse()?,
-            excluded,
-        )?;
+        let flag = &app.shared.engine_flag;
+        let epoch = fence::begin(flag, &app.shared.store, human, cfg.entry())?;
+        fence::commit(flag, &app.shared.store, epoch, || {
+            app.shared.store.heartbeat_rebind_inbox(
+                human,
+                cfg.entry(),
+                generation.parse()?,
+                source,
+                after.parse()?,
+                excluded,
+            )
+        })?;
         return execute(app, human, cfg.entry(), HeartbeatCommand::Status).await;
     }
     if let Some(rest) = args.strip_prefix("configure-producer ") {
@@ -354,7 +433,7 @@ pub(super) async fn owner(app: &App, human: i64, args: &str) -> Result<Value> {
             generation: generation.parse()?,
         },
         _ => bail!(
-            "Expected heartbeat status|pause [GENERATION]|resume GENERATION|select-review GENERATION CONTRACT_JSON|renew-window GENERATION PREVIOUS_EXPIRY_MS NEW_EXPIRY_MS|renew-observation GENERATION PREVIOUS_EXPIRY_MS NEW_EXPIRY_MS [MAX_CHECKS]|pause-lane LANE [GLOBAL_GENERATION LANE_GENERATION]|resume-lane LANE [GLOBAL_GENERATION] LANE_GENERATION|configure-resources GENERATION CONTRACT_JSON|configure-producer GENERATION CONTRACT_JSON"
+            "Expected heartbeat status|pause [GENERATION]|resume GENERATION|migration-hold REASON|migration-release|select-review GENERATION CONTRACT_JSON|renew-window GENERATION PREVIOUS_EXPIRY_MS NEW_EXPIRY_MS|renew-observation GENERATION PREVIOUS_EXPIRY_MS NEW_EXPIRY_MS [MAX_CHECKS]|pause-lane LANE [GLOBAL_GENERATION LANE_GENERATION]|resume-lane LANE [GLOBAL_GENERATION] LANE_GENERATION|configure-resources GENERATION CONTRACT_JSON|configure-producer GENERATION CONTRACT_JSON"
         ),
     };
     execute(
@@ -374,19 +453,48 @@ pub(super) async fn tick(app: &App) -> Result<()> {
     let Some(cfg) = app.shared.config.interaction.as_ref() else {
         return Ok(());
     };
+    // Single writer (#1823, P6a): only while this engine owns the entry and
+    // no migration hold is set; each write below is checked against the
+    // ownership epoch the pass began with, at commit.
+    let flag = &app.shared.engine_flag;
+    let epoch = match fence::begin(flag, &app.shared.store, cfg.human_id, cfg.entry()) {
+        Ok(epoch) => epoch,
+        Err(e) if fence::is_fenced(&e) => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    match tick_fenced(app, cfg, epoch).await {
+        Err(e) if fence::is_fenced(&e) => {
+            tracing::info!("Heartbeat pass fenced: {e:#}");
+            Ok(())
+        }
+        other => other,
+    }
+}
+
+async fn tick_fenced(
+    app: &App,
+    cfg: &crate::interaction::InteractionConfig,
+    epoch: fence::Epoch,
+) -> Result<()> {
+    let flag = &app.shared.engine_flag;
+    let entry = cfg.entry();
     let mailbox = if cfg.mailbox_observation() {
-        if observe_mailbox(app, cfg).await.is_err() {
+        if let Err(e) = observe_mailbox(app, cfg, epoch).await {
+            if fence::is_fenced(&e) {
+                return Err(e);
+            }
             tracing::warn!("Mailbox observation remains unconfirmed");
         }
         // Admission also takes jobs retained before a restart. It is local,
         // model-free and keyed by the job id, so repeating it never duplicates.
-        if app
-            .shared
-            .store
-            .mailbox_admit(cfg.human_id, cfg.entry(), Utc::now().timestamp_millis())
-            .is_err()
-        {
-            tracing::warn!("Mailbox admission remains pending");
+        match fence::commit(flag, &app.shared.store, epoch, || {
+            app.shared
+                .store
+                .mailbox_admit(cfg.human_id, entry, Utc::now().timestamp_millis())
+        }) {
+            Err(e) if fence::is_fenced(&e) => return Err(e),
+            Err(_) => tracing::warn!("Mailbox admission remains pending"),
+            Ok(_) => {}
         }
         mailbox_source(cfg)
     } else {
@@ -404,35 +512,39 @@ pub(super) async fn tick(app: &App) -> Result<()> {
     }
     // Self-healing before the check: renew an expiring observation contract
     // and retry recovery of lanes broken past their bound, with back-off.
-    if app
-        .shared
-        .store
-        .heartbeat_lane_recover(
+    match fence::commit(flag, &app.shared.store, epoch, || {
+        app.shared.store.heartbeat_lane_recover(
             cfg.human_id,
-            cfg.entry(),
+            entry,
             mailbox_source(cfg).as_ref(),
             Utc::now().timestamp_millis(),
         )
-        .is_err()
-    {
-        tracing::warn!("Heartbeat lane recovery remains pending");
+    }) {
+        Err(e) if fence::is_fenced(&e) => return Err(e),
+        Err(_) => tracing::warn!("Heartbeat lane recovery remains pending"),
+        Ok(_) => {}
     }
     // #1785: the new core owns the heartbeat's conversation. Batches it
     // applied are recorded as reviewed; no native session of this engine is
     // asked whether it is idle (the new core queues the batch itself).
     if new_owned
-        && let Err(error) = super::new_core::settle_heartbeat(app, cfg.human_id, cfg.entry())
+        && let Err(error) = fence::commit(flag, &app.shared.store, epoch, || {
+            super::new_core::settle_heartbeat(app, cfg.human_id, entry)
+        })
     {
+        if fence::is_fenced(&error) {
+            return Err(error);
+        }
         // Nothing new is produced while what the flag holds is unknown: a
         // batch journaled before a crash could be offered again under
         // another id (SabioAstra r4 #1797-5).
         tracing::warn!("Journaled heartbeat batches not settled yet; no new batch: {error:#}");
         return Ok(());
     }
-    let Some(check): Option<crate::store::HeartbeatCheck> = app
-        .shared
-        .store
-        .heartbeat_begin_check(cfg.human_id, cfg.entry())?
+    let Some(check): Option<crate::store::HeartbeatCheck> =
+        fence::commit(flag, &app.shared.store, epoch, || {
+            app.shared.store.heartbeat_begin_check(cfg.human_id, entry)
+        })?
     else {
         return Ok(());
     };
@@ -498,16 +610,23 @@ pub(super) async fn tick(app: &App) -> Result<()> {
                     Utc::now().timestamp_millis().saturating_sub(since)
                         >= crate::store::MESSAGING_BUSY_BOUND_MS
                 }));
-    let selected = app
-        .shared
-        .store
-        .heartbeat_finish_observation(&check, read, allow_attention)?;
+    // The source read may have taken long: its result is kept only under
+    // the ownership the pass began with (at commit), never across a flip.
+    // The pass holds a direct admission from the reservation through the
+    // hand-off to the worker (#1823 review): no handover reaches rest, and
+    // so no export, in between.
+    let _pass = fence::admit(flag, &app.shared.store, epoch)?;
+    let selected = fence::commit(flag, &app.shared.store, epoch, || {
+        app.shared
+            .store
+            .heartbeat_finish_observation(&check, read, allow_attention)
+    })?;
     // Surface new authenticated delivery evidence without delaying offer admission
     // or confusing receipt availability with inbox health. Both operations remain
     // inside the same scheduled check and use their existing independent owners.
     let receipts = async {
         if let Some(selection) = &receipt_source
-            && super::matrix::refresh_heartbeat_response_receipt(app, cfg, &check, selection)
+            && super::matrix::refresh_heartbeat_response_receipt(app, cfg, &check, selection, epoch)
                 .await
                 .is_err()
         {
@@ -518,15 +637,13 @@ pub(super) async fn tick(app: &App) -> Result<()> {
         if let Some(selected) = selected {
             let id = selected.id.clone();
             let attempt = selected.attempts;
-            if app.shared.shutdown.is_cancelled()
-                || super::workflows::deliver(app, selected).await.is_err()
-            {
-                app.shared.store.workflow_native_outcome_attempt(
-                    &id,
-                    attempt,
-                    "retained_unsent",
-                    None,
-                )?;
+            let sent = if app.shared.shutdown.is_cancelled() {
+                Err(anyhow!("shutdown"))
+            } else {
+                super::workflows::deliver_fenced(app, selected, Some(epoch)).await
+            };
+            if let Err(error) = sent {
+                correct_unsent(app, &id, attempt, &error)?;
             }
         }
         Ok::<(), anyhow::Error>(())
@@ -547,7 +664,10 @@ pub(super) async fn tick(app: &App) -> Result<()> {
             .is_some_and(|g| g.status == "active")
         && let Some(physical) = app.shared.codex.live_native_turn(&native).await?
         && app.shared.store.heartbeat_check_current(&check)?
+        && let Ok(_admitted) = fence::admit(flag, &app.shared.store, epoch)
     {
+        // The admission is held through the collector claim (#1823 review):
+        // no handover reaches rest before it is recorded.
         let args = format!(
             "{} {} {} {}",
             cfg.entry().chat_id,
@@ -593,16 +713,19 @@ fn same_source(
 
 /// One model-free mailbox read per minute: retain originals, distribution
 /// jobs and the cursor together. It never starts a model turn or replies.
-async fn observe_mailbox(app: &App, cfg: &crate::interaction::InteractionConfig) -> Result<()> {
+async fn observe_mailbox(
+    app: &App,
+    cfg: &crate::interaction::InteractionConfig,
+    epoch: fence::Epoch,
+) -> Result<()> {
     let Some(source) = mailbox_source(cfg) else {
         return Ok(());
     };
     let store = &app.shared.store;
-    let Some(scan) = store.mailbox_observation_begin(
-        cfg.human_id,
-        cfg.entry(),
-        Utc::now().timestamp_millis(),
-    )?
+    let flag = &app.shared.engine_flag;
+    let Some(scan) = fence::commit(flag, &app.shared.store, epoch, || {
+        store.mailbox_observation_begin(cfg.human_id, cfg.entry(), Utc::now().timestamp_millis())
+    })?
     else {
         return Ok(());
     };
@@ -611,7 +734,11 @@ async fn observe_mailbox(app: &App, cfg: &crate::interaction::InteractionConfig)
         _ = app.shared.shutdown.cancelled() => return Ok(()),
         result = super::matrix::read_inbox(app, cfg.human_id, cfg.entry(), &source) => result,
     };
-    store.mailbox_observation_finish(scan, read, Utc::now().timestamp_millis())
+    // Retained (and its cursor moved) only under the ownership the read
+    // began with.
+    fence::commit(flag, &app.shared.store, epoch, || {
+        store.mailbox_observation_finish(scan, read, Utc::now().timestamp_millis())
+    })
 }
 
 /// Recover only lifecycle metadata for already admitted exact physical turns.
@@ -624,6 +751,12 @@ pub(super) async fn recover_terminals(app: &App) -> Result<()> {
     if app.shared.shutdown.is_cancelled() || !app.shared.config.codex.shared_app_server {
         return Ok(());
     }
+    let flag = &app.shared.engine_flag;
+    let epoch = match fence::begin(flag, &app.shared.store, cfg.human_id, cfg.entry()) {
+        Ok(epoch) => epoch,
+        Err(e) if fence::is_fenced(&e) => return Ok(()),
+        Err(e) => return Err(e),
+    };
     let records = app
         .shared
         .store
@@ -657,13 +790,15 @@ pub(super) async fn recover_terminals(app: &App) -> Result<()> {
             return Ok(());
         }
         if let Some(observed) = observed {
-            app.shared.store.heartbeat_observed_terminal(
-                cfg.human_id,
-                cfg.entry(),
-                record,
-                &observed.turn_id,
-                &observed.status,
-            )?;
+            fence::commit(flag, &app.shared.store, epoch, || {
+                app.shared.store.heartbeat_observed_terminal(
+                    cfg.human_id,
+                    cfg.entry(),
+                    record,
+                    &observed.turn_id,
+                    &observed.status,
+                )
+            })?;
         }
     }
     Ok(())
@@ -688,6 +823,14 @@ pub(super) async fn recover_unsent(app: &App) -> Result<()> {
     if !new_owned && session.busy {
         return Ok(());
     }
+    // The epoch is taken before the slow readiness read (#1823 review): a
+    // flip or a hold during it fences the reservation below.
+    let flag = &app.shared.engine_flag;
+    let epoch = match fence::begin(flag, &app.shared.store, cfg.human_id, cfg.entry()) {
+        Ok(epoch) => epoch,
+        Err(e) if fence::is_fenced(&e) => return Ok(()),
+        Err(e) => return Err(e),
+    };
     // A local slot can be free while the native goal has a physical writer.
     // Observe that contention before spending a retry or execution envelope;
     // the atomic native admission remains mandatory for races after this read.
@@ -696,24 +839,52 @@ pub(super) async fn recover_unsent(app: &App) -> Result<()> {
     {
         return Ok(());
     }
-    for selected in app
-        .shared
-        .store
-        .heartbeat_returns_recover_unsent(cfg.human_id, cfg.entry())?
-    {
+    // The reservation spends an attempt: it is fenced itself, and the pass
+    // holds a direct admission from it through the hand-off to the worker.
+    let _pass = match fence::admit(flag, &app.shared.store, epoch) {
+        Ok(pass) => pass,
+        Err(e) if fence::is_fenced(&e) => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    let reserved = match fence::commit(flag, &app.shared.store, epoch, || {
+        app.shared
+            .store
+            .heartbeat_returns_recover_unsent(cfg.human_id, cfg.entry())
+    }) {
+        Ok(reserved) => reserved,
+        Err(e) if fence::is_fenced(&e) => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    for selected in reserved {
         let id = selected.id.clone();
         let attempt = selected.attempts;
-        if app.shared.shutdown.is_cancelled()
-            || super::workflows::deliver(app, selected).await.is_err()
-        {
-            app.shared.store.workflow_native_outcome_attempt(
-                &id,
-                attempt,
-                "retained_unsent",
-                None,
-            )?;
+        let sent = if app.shared.shutdown.is_cancelled() {
+            Err(anyhow!("shutdown"))
+        } else {
+            super::workflows::deliver_fenced(app, selected, Some(epoch)).await
+        };
+        if let Err(error) = sent {
+            correct_unsent(app, &id, attempt, &error)?;
         }
     }
+    Ok(())
+}
+
+/// A reserved heartbeat return that was not handed to the worker is
+/// retained unsent again, by the pass that reserved it while it still holds
+/// its direct admission (no export can have taken the reservation). When
+/// the entry is becoming another engine's, nothing is written: it was never
+/// submitted, and the row is transferred as it is.
+fn correct_unsent(app: &App, id: &str, attempt: u8, error: &anyhow::Error) -> Result<()> {
+    if error
+        .downcast_ref::<fence::Fenced>()
+        .is_some_and(fence::Fenced::ownership_moved)
+    {
+        return Ok(());
+    }
+    app.shared
+        .store
+        .workflow_native_outcome_attempt(id, attempt, "retained_unsent", None)?;
     Ok(())
 }
 

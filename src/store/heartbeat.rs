@@ -540,6 +540,115 @@ pub(in crate::store) fn enable_test_lanes(store: &Store, human: i64, entry: Sess
     }
 }
 
+/// The migration hold of an entry's heartbeat (#1823, design §9.4 step 1):
+/// kept apart from the owner's pause controls, so a migration never changes
+/// them and releasing it restores exactly what the owner had chosen.
+fn migration_hold_key(human: i64, entry: SessionKey) -> String {
+    format!(
+        "heartbeat_migration_hold:{human}:{}:{}",
+        entry.chat_id, entry.thread_id
+    )
+}
+
+fn migration_hold_generation_key(human: i64, entry: SessionKey) -> String {
+    format!(
+        "heartbeat_migration_hold_generation:{human}:{}:{}",
+        entry.chat_id, entry.thread_id
+    )
+}
+
+impl Store {
+    /// The migration hold's generation: incremented by every set and
+    /// release, so a pass that began before either is discarded.
+    pub(crate) fn heartbeat_migration_hold_generation(
+        &self,
+        human: i64,
+        entry: SessionKey,
+    ) -> Result<u64> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT value FROM bot_state WHERE key=?1",
+                [migration_hold_generation_key(human, entry)],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(raw.and_then(|raw| raw.parse().ok()).unwrap_or(0))
+    }
+
+    /// The migration hold, if one is set: `{reason, since_unix_ms}`.
+    pub(crate) fn heartbeat_migration_hold(
+        &self,
+        human: i64,
+        entry: SessionKey,
+    ) -> Result<Option<Value>> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT value FROM bot_state WHERE key=?1",
+                [migration_hold_key(human, entry)],
+                |r| r.get(0),
+            )
+            .optional()?;
+        raw.map(|raw| serde_json::from_str(&raw).map_err(Into::into))
+            .transpose()
+    }
+
+    /// Sets (`Some(reason)`) or releases (`None`) the migration hold. The
+    /// owner's global and lane controls are not read or written.
+    pub(crate) fn set_heartbeat_migration_hold(
+        &self,
+        human: i64,
+        entry: SessionKey,
+        reason: Option<&str>,
+        now_ms: i64,
+    ) -> Result<()> {
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction()?;
+        match reason {
+            Some(reason) => {
+                anyhow::ensure!(
+                    !reason.trim().is_empty() && reason.len() <= 256,
+                    "A migration hold names its reason (at most 256 bytes)"
+                );
+                tx.execute(
+                    "INSERT INTO bot_state(key,value) VALUES(?1,?2)
+                     ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                    params![
+                        migration_hold_key(human, entry),
+                        json!({"reason": reason, "since_unix_ms": now_ms}).to_string()
+                    ],
+                )?;
+            }
+            None => {
+                tx.execute(
+                    "DELETE FROM bot_state WHERE key=?1",
+                    [migration_hold_key(human, entry)],
+                )?;
+            }
+        }
+        let generation: u64 = tx
+            .query_row(
+                "SELECT value FROM bot_state WHERE key=?1",
+                [migration_hold_generation_key(human, entry)],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+            .and_then(|raw| raw.parse().ok())
+            .unwrap_or(0);
+        tx.execute(
+            "INSERT INTO bot_state(key,value) VALUES(?1,?2)
+             ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            params![
+                migration_hold_generation_key(human, entry),
+                (generation + 1).to_string()
+            ],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -314,6 +314,10 @@ struct QueuedTurn {
     /// A retained external return's stable id (`engine_flag_returns.dedup`):
     /// the worker records its exposure and outcome on that row.
     flag_return: Option<String>,
+    /// A heartbeat return's pass (#1823 review): its submission is admitted
+    /// only under the ownership epoch and migration hold generation the
+    /// pass that selected it began with.
+    heartbeat_fence: Option<heartbeat::fence::Epoch>,
     request: TurnRequest,
     chat_kind: String,
     update_id: Option<i64>,
@@ -3689,6 +3693,7 @@ impl App {
             .sender
             .send(QueuedTurn {
                 flag_return: None,
+                heartbeat_fence: None,
                 request,
                 chat_kind: chat_kind.to_string(),
                 update_id,
@@ -4061,25 +4066,49 @@ impl App {
                         .ok()
                         .map(|r| (id.clone(), r.attempts))
                 });
-                let (registration, result) = match routing::begin(&app, &turn, &tx) {
-                    Ok(registration) => {
-                        let result = match capacity {
-                            Ok(lease) => {
-                                process_turn(
-                                    app.clone(),
-                                    cancel.clone(),
-                                    steer.clone(),
-                                    turn,
-                                    registration.clone(),
-                                    lease,
-                                )
-                                .await
-                            }
-                            Err(error) => Err(error),
-                        };
-                        (registration, result)
+                // A queued heartbeat return is admitted under its pass before
+                // its first possible inventory write and stays admitted
+                // through the final accounting below (#1823 review r2).
+                let heartbeat_admission = match (&turn.workflow_return, turn.heartbeat_fence) {
+                    (Some(_), Some(pass)) => Some(heartbeat::fence::admit_worker(
+                        &shared.engine_flag,
+                        &shared.store,
+                        pass,
+                    )),
+                    _ => None,
+                };
+                let heartbeat_refused = match &heartbeat_admission {
+                    None | Some(Ok(heartbeat::fence::WorkerAdmission::Admitted { .. })) => None,
+                    Some(Ok(heartbeat::fence::WorkerAdmission::HeldUnsent { .. })) => {
+                        Some(anyhow::Error::new(heartbeat::fence::Fenced::MigrationHold))
                     }
-                    Err(error) => (None, Err(error)),
+                    Some(Ok(heartbeat::fence::WorkerAdmission::Moved)) => {
+                        Some(anyhow::Error::new(heartbeat::fence::Fenced::OwnedElsewhere))
+                    }
+                    Some(Err(error)) => Some(anyhow!("Heartbeat fence unreadable: {error:#}")),
+                };
+                let (registration, result) = match heartbeat_refused {
+                    Some(refused) => (None, Err(refused)),
+                    None => match routing::begin(&app, &turn, &tx) {
+                        Ok(registration) => {
+                            let result = match capacity {
+                                Ok(lease) => {
+                                    process_turn(
+                                        app.clone(),
+                                        cancel.clone(),
+                                        steer.clone(),
+                                        turn,
+                                        registration.clone(),
+                                        lease,
+                                    )
+                                    .await
+                                }
+                                Err(error) => Err(error),
+                            };
+                            (registration, result)
+                        }
+                        Err(error) => (None, Err(error)),
+                    },
                 };
                 *cancel.lock().expect("cancel mutex poisoned") = None;
                 *steer.lock().expect("steer mutex poisoned") = None;
@@ -4097,18 +4126,22 @@ impl App {
                     );
                 }
                 if let Some((id, attempt)) = workflow_return_id {
-                    let phase = if result.as_ref().err().is_some_and(|e| {
-                        e.is::<crate::codex::NativeInputNotSubmitted>()
-                            || e.is::<crate::store::WorkflowReturnSuperseded>()
-                    }) {
-                        "retained_unsent"
-                    } else {
-                        "uncertain"
-                    };
-                    let _ = shared
-                        .store
-                        .workflow_native_outcome_attempt(&id, attempt, phase, None);
+                    let phase = heartbeat::fence::worker_return_phase(
+                        heartbeat_admission.as_ref(),
+                        &result,
+                    );
+                    if let Some(phase) = phase
+                        && let Err(error) = shared
+                            .store
+                            .workflow_native_outcome_attempt(&id, attempt, phase, None)
+                    {
+                        // The row keeps its earlier phase; transfer reads the
+                        // row itself, never this intent (review r3).
+                        tracing::warn!(return_id = %id, phase, "Heartbeat return outcome not recorded: {error:#}");
+                    }
                 }
+                // The final accounting is written: a handover may reach rest.
+                drop(heartbeat_admission);
                 if let Some(id) = flag_return_id {
                     flag_return_outcome(&shared, &id, &result);
                 }

@@ -85,6 +85,14 @@ pub(super) async fn response_tool(
         !closed.is_cancelled() && (!command.mutates() || !app.shared.shutdown.is_cancelled()),
         "Native response caller closed"
     );
+    // A reply is heartbeat producer state (#1823 review): prepared, sent and
+    // its outcome recorded under one direct admission taken under this
+    // engine's ownership and no migration hold. While it is held no handover
+    // reaches rest, so a send already started drains here with its actual
+    // receipt or its uncertainty, never resent to resolve it.
+    let flag = &app.shared.engine_flag;
+    let pass = super::heartbeat::fence::begin(flag, &app.shared.store, human, key)?;
+    let _admitted = super::heartbeat::fence::admit(flag, &app.shared.store, pass)?;
     let prepared = app.shared.store.matrix_response_prepare(
         human,
         key,
@@ -185,6 +193,11 @@ pub(super) async fn tool(
                 },
                 channel_id: channel.into(),
             };
+            // The shared cursor and its mailbox jobs are heartbeat producer
+            // state (#1823 review): read under a pass, retained only under
+            // the same ownership and hold.
+            let flag = &app.shared.engine_flag;
+            let pass = super::heartbeat::fence::begin(flag, &app.shared.store, human, key)?;
             let (selected, page) = tokio::select! {
                 biased;
                 _=closed.cancelled()=>bail!("Inbox read closed; retained cursor unchanged"),
@@ -198,12 +211,14 @@ pub(super) async fn tool(
             );
             // The same cursor serves the mailbox observation: mail read here
             // still becomes exactly one distribution job for the next admission.
-            return app.shared.store.matrix_inbox_retain_distributed(
-                &selected,
-                page,
-                profile.mailbox_observation(),
-                Utc::now().timestamp_millis(),
-            );
+            return super::heartbeat::fence::commit(flag, &app.shared.store, pass, || {
+                app.shared.store.matrix_inbox_retain_distributed(
+                    &selected,
+                    page,
+                    profile.mailbox_observation(),
+                    Utc::now().timestamp_millis(),
+                )
+            });
         }
         if args.receive_next
             && (args.receive_after.is_some()
@@ -705,13 +720,19 @@ pub(super) async fn refresh_heartbeat_response_receipt(
     cfg: &crate::interaction::InteractionConfig,
     check: &crate::store::HeartbeatCheck,
     selection: &crate::store::MatrixInboxSelection,
+    epoch: super::heartbeat::fence::Epoch,
 ) -> Result<()> {
+    use super::heartbeat::fence;
     let transport = cfg
         .matrix_transport
         .as_ref()
         .context("Inbox host unavailable")?;
     let store = &app.shared.store;
-    let Some((message, intent)) = store.heartbeat_claim_response_receipt(check, selection)? else {
+    let flag = &app.shared.engine_flag;
+    let Some((message, intent)) = fence::commit(flag, &app.shared.store, epoch, || {
+        store.heartbeat_claim_response_receipt(check, selection)
+    })?
+    else {
         return Ok(());
     };
     let send = intent["send_id"]
@@ -723,7 +744,9 @@ pub(super) async fn refresh_heartbeat_response_receipt(
         result=host_command_mode(transport,&intent,Some("--response-status"))=>result,
     };
     if let Ok(receipt) = result {
-        store.matrix_response_outcome(cfg.human_id, cfg.entry(), &message, send, Some(receipt))?;
+        fence::commit(flag, &app.shared.store, epoch, || {
+            store.matrix_response_outcome(cfg.human_id, cfg.entry(), &message, send, Some(receipt))
+        })?;
     }
     Ok(())
 }

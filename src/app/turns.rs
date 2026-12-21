@@ -98,8 +98,25 @@ pub(super) async fn process_turn(
         return super::foreground::run_portable_turn(&app, &queued.request, input, cancel_slot)
             .await;
     }
+    // A heartbeat return is submitted only under the pass that selected it
+    // (#1823 review): the same ownership epoch and migration hold generation,
+    // checked here at its actual admission (a flip after the selection, a
+    // hold after the enqueue), and held until this turn returns, through the
+    // supersession check, the link and submission of either harness. The
+    // worker loop holds its own admission from before this call through the
+    // final accounting.
+    let fence_shared = app.shared.clone();
+    let _heartbeat_admitted = match (queued.workflow_return.as_deref(), queued.heartbeat_fence) {
+        (Some(_), Some(pass)) => Some(super::heartbeat::fence::admit(
+            &fence_shared.engine_flag,
+            &fence_shared.store,
+            pass,
+        )?),
+        _ => None,
+    };
     // A heartbeat return whose offered sources already moved on retires here,
-    // before a local turn is recorded or a native turn is started for it.
+    // under its pass's admission (#1823 review r2), before a local turn is
+    // recorded or a native turn is started for it.
     if let Some(id) = queued.workflow_return.as_deref()
         && app.shared.store.workflow_native_retire_superseded(id)?
     {

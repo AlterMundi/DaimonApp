@@ -577,6 +577,45 @@ impl FlagStore {
         Ok(granted)
     }
 
+    /// A bridge reservation (#1823 review r3): the right of `producer`, not
+    /// the owner, to place work for the owner (the old engine's heartbeat
+    /// journaling batches for a conversation the new core owns). Granted
+    /// only while another engine owns the conversation at exactly
+    /// `owner_revision` and no handover of it is in progress. It is a
+    /// direct admission row: it holds the conversation's rest until
+    /// released ([`FlagStore::release_direct`]) or `producer` restarts.
+    pub fn bridge_reserve(
+        &mut self,
+        key: &ConversationKey,
+        producer: Engine,
+        owner_revision: u64,
+        now: u64,
+    ) -> Result<Option<u64>, FlagError> {
+        let tx = self.tx()?;
+        expire_in(&tx, now)?;
+        let owner = owner_in(&tx, key)?;
+        let granted = if owner.engine != producer
+            && owner.revision == owner_revision
+            && handover_of(&tx, key)?.is_none()
+        {
+            Some(grant_direct(&tx, key, producer, now)?)
+        } else {
+            None
+        };
+        tx.commit()?;
+        Ok(granted)
+    }
+
+    /// The direct admissions (bridge reservations included) `engine` holds
+    /// on the conversation now: none means nothing of it is in flight there.
+    pub fn admissions_of(&self, key: &ConversationKey, engine: Engine) -> Result<u64, FlagError> {
+        Ok(u(self.conn.query_row(
+            "SELECT COUNT(*) FROM admissions WHERE conversation = ?1 AND engine = ?2",
+            params![key.as_str(), engine.as_str()],
+            |r| r.get::<_, i64>(0),
+        )?))
+    }
+
     /// Whether a request of the conversation may be handed on now (#1728):
     /// nothing of it waits in its owner's journal and no handover is in
     /// progress (the order a direct admission keeps), and its obligation is
