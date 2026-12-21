@@ -99,7 +99,7 @@ def a_refused_thread_falls_back_to_the_core_seed():
         # core's record; the held one stays held (an automatic renewal).
         obs = e.wait_outcome(lambda o: e.telegram_original(o, u3), 'settled', timeout=20)
         held = e.telegram_original(obs, u2)
-        assert held['outcome'] == 'retained_unsent', held
+        assert held['outcome'] == 'unanswered' and held['held'], held
         after = native_of(e, e.telegram_original(obs, u3)['id'])
         new = [r for r in after if r['seed']]
         assert len(new) == 1 and 'No handover could be written' in new[0]['seed'], after

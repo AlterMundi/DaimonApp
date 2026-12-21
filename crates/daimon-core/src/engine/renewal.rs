@@ -43,7 +43,7 @@ use crate::error::CoreError;
 use crate::events::EventKind;
 use crate::ids::{AttemptId, ConversationId, OriginalId, SessionId, Timestamp, TurnId};
 use crate::model::{
-    Author, Conversation, GoalStatus, InputKind, InterruptCause, InterruptReason, Phase,
+    Author, Conversation, GoalStatus, InputKind, InterruptCause, InterruptReason, Original, Phase,
     RefusalReason, Renewal, SessionHealth, SessionState, Turn, TurnKind, TurnResult, TurnState,
 };
 
@@ -57,9 +57,6 @@ pub const CONTENT_REFUSALS: u32 = 3;
 /// Turns in a row refused for their content, each for messages none of the
 /// earlier ones carried, that make a refusal of the whole thread.
 pub const CONTENT_THREAD: u32 = 2;
-
-/// A retry time no clock reaches: a message kept for the human.
-pub const NEVER: Timestamp = Timestamp(u64::MAX / 2);
 
 /// When a harness's native session is renewed by the core's policy (#1822).
 /// A threshold of a signal the adapter never reports never fires.
@@ -385,10 +382,10 @@ pub fn renewal_seed(
 }
 
 /// The text cut to `max` bytes at a character boundary, saying so.
-/// A message held after the provider's refusals: kept, never retried by
-/// itself (see [`NEVER`]).
-pub(crate) fn is_held(phase: &Phase) -> bool {
-    matches!(phase, Phase::RetainedUnsent { retry_at, .. } if *retry_at == NEVER)
+/// A message held after the provider's refusals: kept for its human, never
+/// sent again by itself ([`Original::held`]).
+pub(crate) fn is_held(o: &Original) -> bool {
+    o.held && matches!(o.phase, Phase::Unanswered { .. })
 }
 
 fn plural(n: usize, one: &str, many: &str) -> String {
@@ -447,18 +444,36 @@ impl Core {
             reason.trim().to_string()
         };
         let busy = self.live_turn_of(conversation).is_some();
+        // A human's ask releases what is held as they ask, and only that:
+        // a message held after it waits for their next decision (review r3
+        // of #1838).
+        let human = matches!(by, Author::Human { .. });
+        let held = if human {
+            self.held_originals(conversation)
+        } else {
+            Vec::new()
+        };
         match conv.renewal.as_mut() {
             Some(r) if r.session == sid => {
-                let human =
-                    matches!(by, Author::Human { .. }) && !matches!(r.by, Author::Human { .. });
-                if (r.turn.is_none() && r.automatic) || human {
-                    // Asked for now: it is no longer the policy's alone, and
-                    // a human's ask makes it theirs (what is held goes with
-                    // it, review r2 of #1838).
+                let mut changed = false;
+                if r.turn.is_none() && r.automatic {
+                    // Asked for now: it is no longer the policy's alone.
                     r.automatic = false;
-                    if human {
-                        r.by = by;
+                    changed = true;
+                }
+                if human && !matches!(r.by, Author::Human { .. }) {
+                    // A human's ask makes it theirs.
+                    r.automatic = false;
+                    r.by = by;
+                    changed = true;
+                }
+                for o in held {
+                    if !r.release.contains(&o) {
+                        r.release.push(o);
+                        changed = true;
                     }
+                }
+                if changed {
                     self.put_conversation(conv);
                 }
             }
@@ -473,6 +488,7 @@ impl Core {
                     turn: None,
                     handover: None,
                     failed: None,
+                    release: held,
                 });
                 self.put_conversation(conv);
             }
@@ -645,9 +661,9 @@ impl Core {
     /// only where it carried messages no earlier refused turn of the streak
     /// carried (a retry of the same message proves nothing of the thread).
     /// Anything else in between ends the streak.
-    pub(crate) fn renewal_turn_ended(&mut self, turn: &Turn, result: &TurnResult) {
+    pub(crate) fn renewal_turn_ended(&mut self, turn: &Turn, result: &TurnResult) -> bool {
         let Some(mut s) = self.state.sessions.get(&turn.session).cloned() else {
-            return;
+            return false;
         };
         let before = s.health.clone();
         let h = &mut s.health;
@@ -679,6 +695,9 @@ impl Core {
                     }
                     None => h.content_refused.push((o.clone(), 1, true)),
                 }
+                if !h.content_retained.contains(o) {
+                    h.content_retained.push(o.clone());
+                }
             }
             if h.content_streak >= CONTENT_THREAD && h.thread_refused.is_none() {
                 h.thread_refused = Some(format!(
@@ -691,6 +710,9 @@ impl Core {
             for (_, _, streak) in &mut h.content_refused {
                 *streak = false;
             }
+            // Whatever this attempt ended in, its messages are no longer
+            // retained for their content.
+            h.content_retained.retain(|o| !turn.originals.contains(o));
             if matches!(result, TurnResult::Completed { .. }) {
                 h.turns = h.turns.saturating_add(1);
                 h.thread_refused = None;
@@ -701,11 +723,12 @@ impl Core {
             }
         }
         if *h == before {
-            return;
+            return content;
         }
         let conversation = s.conversation.clone();
         self.put_session(s);
         self.check_renewal(&conversation);
+        content
     }
 
     /// This message was refused for its content often enough in this
@@ -805,6 +828,7 @@ impl Core {
                 turn: None,
                 handover: None,
                 failed: None,
+                release: Vec::new(),
             });
             self.put_conversation(conv);
             return;
@@ -1001,8 +1025,9 @@ impl Core {
             id: turn.clone(),
             session: sid.clone(),
             conversation: conv.id.clone(),
-            // Stored as a turn of no originals, so that the previous release
-            // reads it; the mark says what it is.
+            // A turn of no originals, marked: the mark stores it under its
+            // own document kind (`handover_turn`), which an earlier release
+            // does not load, and a bundle carries it so.
             kind: TurnKind::Originals,
             originals: Vec::new(),
             state: TurnState::Preparing,
@@ -1205,21 +1230,20 @@ impl Core {
         };
         let id = conv.id.clone();
         let resume = self.goal_was_running(&id);
-        // What the old session refused for its content, before it goes.
+        // What the old session retains for its content now, before it goes.
         let refused: Vec<OriginalId> = conv
             .session
             .as_ref()
             .and_then(|sid| self.state.sessions.get(sid))
-            .map(|s| {
-                s.health
-                    .content_refused
-                    .iter()
-                    .map(|(o, _, _)| o.clone())
-                    .collect()
-            })
+            .map(|s| s.health.content_retained.clone())
             .unwrap_or_default();
-        let by_human = matches!(r.by, Author::Human { .. });
-        let held = self.held_originals(&id);
+        // The held messages the human released when they asked, still held.
+        let held: Vec<OriginalId> = r
+            .release
+            .iter()
+            .filter(|o| self.state.originals.get(*o).is_some_and(is_held))
+            .cloned()
+            .collect();
         conv.renewal = None;
         conv.renewal_stalled = None;
         if r.automatic {
@@ -1233,29 +1257,28 @@ impl Core {
             conv.renewals.push(now);
         }
         let handover = r.handover.is_some();
-        // A message held after its refusals goes to the new session only on
-        // the human's own renewal, and they are told so.
-        let note = if by_human && !held.is_empty() {
+        // A message held after its refusals goes to the new session only
+        // where the human released it when asking, and they are told so.
+        let note = if held.is_empty() {
+            note
+        } else {
             format!(
                 "{note} {} held after the provider's refusals {} sent again in the new session.",
                 plural(held.len(), "message", "messages"),
                 if held.len() == 1 { "is" } else { "are" }
             )
-        } else {
-            note
         };
         self.renew_now(conv, r.by, r.reason, Some(seed), Some(note), handover);
-        // What the refusing thread refused for its content and did not hold
-        // goes to the new session now; any other retry keeps its time (a
-        // quota's reset always), and what is held stays held unless the
-        // human renewed (review r2 of #1838).
+        // What the refusing thread retains for its content goes to the new
+        // session now; any other retry keeps its time (a quota's reset
+        // always), and what is held stays held unless the human released it
+        // (reviews r2 and r3 of #1838).
         let mut again: Vec<OriginalId> = Vec::new();
         if r.refusal {
             again.extend(
                 refused
                     .iter()
                     .filter(|o| self.state.idx.retained.contains(*o))
-                    .filter(|o| !held.contains(*o))
                     .filter(|o| {
                         self.state.originals.get(*o).is_some_and(|o| {
                             o.conversation == id
@@ -1271,9 +1294,7 @@ impl Core {
                     .cloned(),
             );
         }
-        if by_human {
-            again.extend(held);
-        }
+        again.extend(held);
         for oid in again {
             self.force_phase(&oid, Phase::Queued);
         }
@@ -1288,11 +1309,9 @@ impl Core {
     /// their content too often (`retry_at` never), oldest first.
     pub(crate) fn held_originals(&self, conversation: &ConversationId) -> Vec<OriginalId> {
         self.state
-            .idx
-            .retained
-            .iter()
-            .filter_map(|o| self.state.originals.get(o))
-            .filter(|o| &o.conversation == conversation && is_held(&o.phase))
+            .originals
+            .values()
+            .filter(|o| &o.conversation == conversation && is_held(o))
             .map(|o| o.id.clone())
             .collect()
     }

@@ -430,6 +430,13 @@ pub struct Original {
     /// The surface's envelope, from ingress (crosscheck 7f).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub envelope: Option<SurfaceEnvelope>,
+    /// Held for its human after the provider refused it for its content too
+    /// often (#1822): its phase is `unanswered` (its last turn had nothing
+    /// for it), so a release that does not know the mark neither sends it
+    /// again nor waits for it, and lets its human resolve it (review r3 of
+    /// #1838). Cleared when it leaves that phase.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub held: bool,
 }
 
 /// The wake class of an original (#1823, heartbeat design §9.3, §10.1).
@@ -1501,6 +1508,12 @@ pub struct SessionHealth {
     /// whether a turn of the current streak carried it.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub content_refused: Vec<(OriginalId, u32, bool)>,
+    /// The messages whose current retention comes from a refusal for their
+    /// content in this session (not from a quota, a busy harness or any
+    /// other refusal of a later attempt): what a renewal of a refused
+    /// thread sends again at once (review r3 of #1838).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub content_retained: Vec<OriginalId>,
     /// The turn that carries the warning to the conversation: it is taken
     /// once that turn commits, and given again if it never did.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1559,6 +1572,10 @@ pub struct Renewal {
     /// Why no handover could be written: the core's seed stands in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failed: Option<String>,
+    /// The held messages a human's request releases: those held when they
+    /// asked, never one held after (review r3 of #1838).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub release: Vec<OriginalId>,
 }
 
 impl Renewal {

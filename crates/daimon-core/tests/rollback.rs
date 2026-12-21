@@ -618,3 +618,58 @@ fn ordinary_turns_keep_their_kind() {
     let turns = stored_turns(&path);
     assert_eq!(turns, vec![("turn".to_string(), turn.0.clone(), false)]);
 }
+
+/// Review r3 of #1838: a message held for its human after the provider's
+/// refusals. It is stored `unanswered` (its last turn had nothing for it)
+/// with a mark the previous release ignores: there it is neither sent again
+/// nor waited for, and its human can resolve it (dismiss, or send again).
+#[test]
+fn a_held_message_is_one_the_previous_release_can_resolve() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("core.db");
+    let mut s = Sim::with(quick(), Store::open(&path).unwrap(), caps());
+    let sid = s.conversation("c1", "alpha");
+    s.say("c1", "first");
+    s.serve(&sid, "first answer");
+    let a = s.say("c1", "the same words");
+    for _ in 0..daimon_core::engine::CONTENT_REFUSALS {
+        s.advance(60_000);
+        let (turn, _) = s.take_prepare(&sid).expect("A");
+        s.event(&sid, AdapterEvent::Prepared { turn: turn.clone() });
+        let _ = s.take_request(&sid, |r| matches!(r, Request::Commit { .. }));
+        s.event(
+            &sid,
+            AdapterEvent::Health {
+                health: HealthReport {
+                    refused_content: Some(true),
+                    ..HealthReport::default()
+                },
+            },
+        );
+        s.outcome(
+            &sid,
+            &turn,
+            TurnResult::RefusedBeforeWork {
+                reason: RefusalReason::Unavailable,
+                reset: None,
+            },
+        );
+    }
+    let o = s.original(&a);
+    assert!(o.held && o.outcome == "unanswered", "{o:?}");
+    readable(&path, "a held message");
+    let now = s.now + 10;
+    keep_case(
+        &path,
+        "held-message",
+        &json!({"case": "held", "conversation": "c1", "session": sid, "original": a,
+                "text": "the same words", "now": now}),
+    );
+    drop(s);
+    // This core after a restart: still held, never sent by itself.
+    let mut s = Sim::reopen(&path, quick(), caps(), now);
+    s.boot(&sid);
+    s.advance(24 * 3_600_000);
+    assert!(s.take_prepare(&sid).is_none(), "sent by itself");
+    assert!(s.original(&a).held);
+}

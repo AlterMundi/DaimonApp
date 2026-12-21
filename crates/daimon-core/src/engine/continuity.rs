@@ -115,6 +115,10 @@ impl Core {
                     Phase::Queued | Phase::Submitting | Phase::RetainedUnsent { .. }
                 )
             })
+            // A message held after the provider refused it for its content
+            // never reached the model, and quoting it would be refused again
+            // (#1822, review r3 of #1838).
+            .filter(|o| !o.held)
             .filter(|o| {
                 !matches!(
                     o.phase,

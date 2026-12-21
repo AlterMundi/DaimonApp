@@ -535,7 +535,10 @@ impl Core {
             .values()
             .filter(|t| &t.conversation == conversation)
         {
-            put("turn", &t.id.0, serde_json::to_value(t)?);
+            // A handover turn under its own kind, as stored: a core that does
+            // not know it refuses the bundle rather than take the turn as one
+            // of its own (review r3 of #1838).
+            put(super::turn_kind(t), &t.id.0, serde_json::to_value(t)?);
         }
         for d in self
             .state
@@ -787,7 +790,7 @@ impl Core {
                 o.is_some()
             }
             "attempt" => s.attempts.remove(&crate::ids::AttemptId::new(id)).is_some(),
-            "turn" => s
+            "turn" | super::HANDOVER_TURN => s
                 .turns
                 .remove(&crate::ids::TurnId::new(id))
                 .inspect(|t| s.idx.turn(t, false))
@@ -808,7 +811,7 @@ impl Core {
                 "session" => "session",
                 "original" => "original",
                 "attempt" => "attempt",
-                "turn" => "turn",
+                "turn" | super::HANDOVER_TURN => "turn",
                 "delivery" => "delivery",
                 "consultation" => "consultation",
                 "module" => "module",
@@ -832,7 +835,7 @@ impl Core {
             // `consultation_return` below, which does wake it).
             "original" => self.store_original(serde_json::from_value(v)?),
             "attempt" => self.put_attempt(serde_json::from_value(v)?),
-            "turn" => self.put_turn(serde_json::from_value(v)?),
+            "turn" | super::HANDOVER_TURN => self.put_turn(serde_json::from_value(v)?),
             "delivery" => self.put_delivery(serde_json::from_value(v)?),
             "consultation" => self.put_consultation(serde_json::from_value(v)?),
             "goal" => self.put_goal(serde_json::from_value(v)?),

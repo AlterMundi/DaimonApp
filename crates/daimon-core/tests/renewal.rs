@@ -12,7 +12,7 @@ use daimon_core::contract::{
     AdapterEvent, ContinuationDecision, ContinuationRefusal, ControllerOp, ControllerRefusal,
     ControllerReply, HealthReport, Request,
 };
-use daimon_core::engine::{CONTENT_REFUSALS, NEVER, RenewalPolicy, RenewalThresholds};
+use daimon_core::engine::{CONTENT_REFUSALS, RenewalPolicy, RenewalThresholds};
 use daimon_core::events::EventKind;
 use daimon_core::ids::{OriginalId, RequestId, SessionId, Timestamp, TurnId};
 use daimon_core::model::{
@@ -388,7 +388,8 @@ fn a_message_refused_for_its_content_is_kept_after_its_retries() {
     assert_eq!(kept.len(), 1, "{kept:?}");
     s.advance(24 * 60 * 60 * 1000);
     assert!(s.take_prepare(&old).is_none(), "retried after its retries");
-    assert_eq!(s.outcome_of(&id), "retained_unsent");
+    assert_eq!(s.outcome_of(&id), "unanswered");
+    assert!(s.original(&id).held);
     assert!(s.obs().conversations[0].renewal_due.is_none());
 }
 
@@ -1026,6 +1027,12 @@ fn a_running_goal_is_resumed_after_a_renewal() {
 
 // ---- review r2 of #1838: a message held after its refusals ----------------
 
+/// Whether an original is held for its human.
+fn held(s: &Sim, id: &OriginalId) -> bool {
+    let o = s.original(id);
+    o.held && o.outcome == "unanswered"
+}
+
 /// The phase's retry time of an original.
 fn retry_at(s: &Sim, id: &OriginalId) -> Option<Timestamp> {
     match s.original(id).phase {
@@ -1042,7 +1049,7 @@ fn hold_a(s: &mut Sim, sid: &SessionId) -> OriginalId {
         let (_, texts) = refuse(s, sid, true);
         assert_eq!(texts, ["the same words"], "refusal {n}");
     }
-    assert_eq!(retry_at(s, &a), Some(NEVER), "held");
+    assert!(held(s, &a), "held");
     a
 }
 
@@ -1076,7 +1083,7 @@ fn a_messages_refusals_are_not_reset_by_other_messages_successes() {
     let (_, texts) = refuse(&mut s, &old, true);
     assert_eq!(texts, ["A words"], "A's second retry");
     // Its third refusal: held, the human told once.
-    assert_eq!(retry_at(&s, &a), Some(NEVER));
+    assert!(held(&s, &a));
     let kept = told(&s, "Not started: the provider refused your message 3 times");
     assert_eq!(kept.len(), 1, "{kept:?}");
     assert!(kept[0].contains("/renew") && kept[0].contains("/dismiss"));
@@ -1125,7 +1132,7 @@ fn an_automatic_renewal_leaves_a_held_message_held() {
     hand_over(&mut s, &old, "handover");
     let new = session(&s);
     assert_ne!(new, old);
-    assert_eq!(retry_at(&s, &a), Some(NEVER), "A was released");
+    assert!(held(&s, &a), "A was released");
     assert_eq!(retry_at(&s, &e), Some(e_retry), "E's retry moved");
     s.boot(&new);
     let (turn, inputs) = s.take_prepare(&new).expect("B and C again");
@@ -1134,7 +1141,7 @@ fn an_automatic_renewal_leaves_a_held_message_held() {
     s.event(&new, AdapterEvent::Prepared { turn: turn.clone() });
     let _ = s.take_request(&new, |r| matches!(r, Request::Commit { .. }));
     s.complete(&new, &turn, "answered");
-    assert_eq!(retry_at(&s, &a), Some(NEVER));
+    assert!(held(&s, &a));
     assert!(
         !told(&s, "Session renewed")[0].contains("held"),
         "an automatic renewal sends no held message"
@@ -1243,4 +1250,238 @@ fn a_held_message_can_be_resolved() {
     s.drain();
     let (_, inputs) = s.take_prepare(&old).expect("sent again, by the human");
     assert_eq!(inputs[0].text, "the same words");
+}
+
+// ---- review r3 of #1838 ---------------------------------------------------
+
+/// A's first two content refusals; its third attempt prepared and committed
+/// (running), not ended.
+fn a_third_attempt_running(s: &mut Sim, sid: &SessionId) -> (OriginalId, TurnId) {
+    let a = s.say("c1", "the same words");
+    for _ in 0..CONTENT_REFUSALS - 1 {
+        s.advance(60_000);
+        refuse(s, sid, true);
+    }
+    s.advance(60_000);
+    let (turn, inputs) = s.take_prepare(sid).expect("A's third attempt");
+    assert_eq!(inputs[0].text, "the same words");
+    s.event(sid, AdapterEvent::Prepared { turn: turn.clone() });
+    let _ = s.take_request(sid, |r| matches!(r, Request::Commit { .. }));
+    (a, turn)
+}
+
+/// The running attempt of A refused for its content: A is held.
+fn refuse_running(s: &mut Sim, sid: &SessionId, turn: &TurnId) {
+    refused_content(s, sid);
+    s.outcome(sid, turn, UNAVAILABLE);
+}
+
+/// Review r3 of #1838, case 2: the human asks for a renewal while A's third
+/// attempt runs, with nothing held; that attempt is refused and A is held.
+/// The renewal does not send A: the human did not decide on it. Also across
+/// a restart before the handover.
+#[test]
+fn a_pending_renewal_does_not_release_a_message_held_after_it() {
+    for restart in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("core.db");
+        let mut s = Sim::with(quick(), Store::open(&path).unwrap(), caps());
+        let old = s.conversation("c1", "alpha");
+        s.say("c1", "first");
+        s.serve(&old, "first answer");
+        let (a, turn) = a_third_attempt_running(&mut s, &old);
+        let t = s.t();
+        s.core.request_renewal(t, &c("c1"), human(), "").unwrap();
+        s.drain();
+        refuse_running(&mut s, &old, &turn);
+        assert!(held(&s, &a), "restart {restart}: A was not held");
+        assert_eq!(
+            told(&s, "Not started: the provider refused your message 3 times").len(),
+            1
+        );
+        if restart {
+            let now = s.now + 10;
+            drop(s);
+            s = Sim::reopen(&path, quick(), caps(), now);
+            s.boot(&old);
+        }
+        hand_over(&mut s, &old, "handover");
+        let new = session(&s);
+        assert_ne!(new, old);
+        assert!(held(&s, &a), "restart {restart}: A was released");
+        assert!(!told(&s, "Session renewed")[0].contains("held"));
+        s.boot(&new);
+        assert!(
+            s.take_prepare(&new).is_none(),
+            "restart {restart}: A was sent"
+        );
+    }
+}
+
+/// The same, then the human asks again, A held now: their new decision
+/// releases it.
+#[test]
+fn a_later_request_releases_what_is_held_then() {
+    let mut s = sim();
+    let old = s.conversation("c1", "alpha");
+    s.say("c1", "first");
+    s.serve(&old, "first answer");
+    let (a, turn) = a_third_attempt_running(&mut s, &old);
+    let t = s.t();
+    s.core.request_renewal(t, &c("c1"), human(), "").unwrap();
+    s.drain();
+    refuse_running(&mut s, &old, &turn);
+    assert!(held(&s, &a));
+    let t = s.t();
+    s.core.request_renewal(t, &c("c1"), human(), "").unwrap();
+    s.drain();
+    hand_over(&mut s, &old, "handover");
+    let new = session(&s);
+    assert_eq!(s.outcome_of(&a), "queued");
+    assert!(told(&s, "Session renewed")[0].contains("1 message held"));
+    s.boot(&new);
+    let (_, inputs) = s.take_prepare(&new).expect("A again");
+    assert_eq!(inputs[0].text, "the same words");
+}
+
+/// A held message the human asked to release, dismissed during the
+/// handover: it stays dismissed, never sent.
+#[test]
+fn a_message_dismissed_during_the_handover_is_not_sent() {
+    let mut s = sim();
+    let old = s.conversation("c1", "alpha");
+    s.say("c1", "first");
+    s.serve(&old, "first answer");
+    let a = hold_a(&mut s, &old);
+    let t = s.t();
+    s.core.request_renewal(t, &c("c1"), human(), "").unwrap();
+    s.drain();
+    let (hturn, _) = s.start(&old);
+    let t = s.t();
+    s.core.dismiss_held(t, &c("c1"), &human()).unwrap();
+    s.drain();
+    s.complete(&old, &hturn, "handover");
+    let new = session(&s);
+    assert_ne!(new, old);
+    assert_eq!(s.outcome_of(&a), "resolved");
+    assert!(!told(&s, "Session renewed")[0].contains("held"));
+    s.boot(&new);
+    assert!(s.take_prepare(&new).is_none(), "A was sent");
+}
+
+/// Review r3 of #1838, case 2b: two messages of one human in one turn, X
+/// at its third content refusal, Y at its first: the human hears both, the
+/// hold with X and the retry with Y and its time.
+#[test]
+fn a_mixed_batch_tells_the_hold_and_the_retry() {
+    let mut no_steer = caps();
+    no_steer.steer = false;
+    let mut s = Sim::with(quick(), Store::memory().unwrap(), no_steer);
+    let old = s.conversation("c1", "alpha");
+    s.say("c1", "first");
+    s.serve(&old, "first answer");
+    let x = s.say("c1", "X words");
+    for _ in 0..CONTENT_REFUSALS - 1 {
+        s.advance(60_000);
+        let (_, texts) = refuse(&mut s, &old, true);
+        assert_eq!(texts, ["X words"]);
+    }
+    // Z runs while X's retry comes due and Y arrives: X and Y go together.
+    s.say("c1", "Z words");
+    let (z, inputs) = s.take_prepare(&old).expect("Z");
+    assert_eq!(inputs[0].text, "Z words");
+    s.event(&old, AdapterEvent::Prepared { turn: z.clone() });
+    let _ = s.take_request(&old, |r| matches!(r, Request::Commit { .. }));
+    let y = s.say("c1", "Y words");
+    let due = retry_at(&s, &x).expect("X waits").0;
+    s.advance(due.saturating_sub(s.now) + 1);
+    s.complete(&old, &z, "Z answered");
+    let (_, texts) = refuse(&mut s, &old, true);
+    assert_eq!(texts, ["X words", "Y words"], "one turn");
+    assert!(held(&s, &x), "X held");
+    let y_retry = retry_at(&s, &y).expect("Y waits for its retry");
+    let d = s.obs().deliveries;
+    let hold = d
+        .iter()
+        .find(|d| {
+            d.text
+                .starts_with("Not started: the provider refused your message 3")
+        })
+        .expect("the hold was told");
+    assert_eq!(hold.covers, vec![x.clone()]);
+    let retry = d
+        .iter()
+        .rev()
+        .find(|d| d.text.starts_with("Not started (") && d.covers.contains(&y))
+        .expect("the retry was told");
+    assert_eq!(retry.covers, vec![y.clone()]);
+    assert!(retry.text.contains("sent again at"), "{}", retry.text);
+    assert!(y_retry.0 > s.now);
+}
+
+/// Review r3 of #1838, case 3a: a held message the human sends again, then
+/// refused for a quota with a reset (or by a busy harness): it waits for
+/// that reset (or its backoff), not held, and is told so. Its old count
+/// does not make it a content refusal.
+#[test]
+fn a_released_message_refused_for_a_quota_keeps_its_reset() {
+    for reason in [RefusalReason::Quota, RefusalReason::Busy] {
+        let mut s = sim();
+        let old = s.conversation("c1", "alpha");
+        s.say("c1", "first");
+        s.serve(&old, "first answer");
+        let a = hold_a(&mut s, &old);
+        let t = s.t();
+        s.core.resolve(t, &a, ResolveAction::SendAgain).unwrap();
+        s.drain();
+        let (turn, inputs) = s.take_prepare(&old).expect("sent again, by the human");
+        assert_eq!(inputs[0].text, "the same words");
+        s.event(&old, AdapterEvent::Prepared { turn: turn.clone() });
+        let _ = s.take_request(&old, |r| matches!(r, Request::Commit { .. }));
+        let reset = (reason == RefusalReason::Quota).then(|| Timestamp(s.now + 3_600_000));
+        s.outcome(&old, &turn, TurnResult::RefusedBeforeWork { reason, reset });
+        assert!(!held(&s, &a), "{reason:?}: held again");
+        let at = retry_at(&s, &a).expect("waits for a retry");
+        if let Some(reset) = reset {
+            assert_eq!(at, reset, "the quota's reset");
+        } else {
+            assert!(at.0 < s.now + 24 * 3_600_000, "a backoff");
+        }
+        let last = s.obs().deliveries.last().unwrap().text.clone();
+        assert!(last.starts_with("Not started ("), "{reason:?}: {last}");
+    }
+}
+
+/// Review r3 of #1838, case 3b: E refused once for its content, then on its
+/// retry refused otherwise (not for its content). Distinct B and C refused
+/// for their content make the thread's renewal: B and C go at once, E keeps
+/// its time.
+#[test]
+fn a_renewal_sends_only_what_is_retained_for_its_content() {
+    let mut s = sim();
+    let old = s.conversation("c1", "alpha");
+    s.say("c1", "first");
+    s.serve(&old, "first answer");
+    let e = s.say("c1", "E words");
+    let (_, texts) = refuse(&mut s, &old, true);
+    assert_eq!(texts, ["E words"]);
+    s.advance(60_000);
+    let (_, texts) = refuse(&mut s, &old, false);
+    assert_eq!(texts, ["E words"], "E's retry");
+    let e_retry = retry_at(&s, &e).expect("E waits");
+    s.say("c1", "B words");
+    let (_, texts) = refuse(&mut s, &old, true);
+    assert_eq!(texts, ["B words"]);
+    s.say("c1", "C words");
+    let (_, texts) = refuse(&mut s, &old, true);
+    assert_eq!(texts, ["C words"]);
+    assert!(s.obs().conversations[0].renewal_due.is_some(), "the thread");
+    hand_over(&mut s, &old, "handover");
+    let new = session(&s);
+    assert_ne!(new, old);
+    assert_eq!(retry_at(&s, &e), Some(e_retry), "E's time moved");
+    s.boot(&new);
+    let (_, inputs) = s.take_prepare(&new).expect("B and C");
+    let texts: Vec<_> = inputs.iter().map(|i| i.text.as_str()).collect();
+    assert_eq!(texts, ["B words", "C words"]);
 }

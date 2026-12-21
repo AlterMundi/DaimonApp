@@ -1002,7 +1002,7 @@ for every harness.
   | Harness | Reports | Cannot report |
   |---|---|---|
   | Claude (`sdk`, `agent-sdk`) | context of the turn's last model call (input, cache and output tokens of its usage) and the window (`modelUsage[].contextWindow` of the result); each `compact_boundary` | resume bytes (it resumes from its local transcript, no relay limit); a refusal of the thread (its refusals are per turn) |
-  | Codex (`app-server`) | `last.totalTokens` and `modelContextWindow` of the turn's last `thread/tokenUsage/updated`; each compaction once (its `contextCompaction` item, and `thread/compacted` alone where no item came); `refused_content` for the running turn refused as flagged content with no step, word or started tool before (outcome `refused_before_work`; a typed quota stays a quota, a refusal after work or after a tool started stays uncertain). Only the running turn's end and error count: a `turn/completed` that comes before the running turn has its native id waits for it and is dropped if it is an earlier turn's; an error counts only for the turn it names (one naming none, for the running turn once its id is known) | resume bytes (the app-server does not tell them); a refusal of the thread as such |
+  | Codex (`app-server`) | `last.totalTokens` and `modelContextWindow` of the turn's last `thread/tokenUsage/updated`; each compaction once (its `contextCompaction` item, and `thread/compacted` alone where no item came); `refused_content` for the running turn refused as flagged content with no step, word or started tool before (outcome `refused_before_work`; a typed quota stays a quota, a refusal after work or after a tool started stays uncertain). Only the running turn's end and error count: a `turn/completed` that comes before the running turn has its native id waits for it and is dropped if it is an earlier turn's; an error counts only for the turn it names, a later one of another turn replaces nothing, and one that names no turn counts for none (the end stays uncertain) | resume bytes (the app-server does not tell them); a refusal of the thread as such |
   | Antigravity (ACP) | the last `usage_update` (`used`/`size`) of a prompt; `replay_bytes`: the bytes of a successful `session/load` replay, a different stream from the relay's own payload (#1820), so advisory | compactions (ACP tells none); a refusal of the thread (its refusals are not typed) |
 
 - **A refused thread** is the core's to tell, from `refused_content`: two
@@ -1011,17 +1011,25 @@ for every harness.
   nothing; anything else in between (a busy harness, a completed turn, any
   other refusal) ends the streak, and a word for no running turn counts for
   nothing. Each such refusal keeps its messages for a retry; a message
-  refused `CONTENT_REFUSALS` (3) times in a session is *held*: kept for the
-  human, told once, and not sent again by itself. Its count is its own: a
-  completed turn settles only the messages it carried, so other messages'
-  successes in between neither reset it nor end it (they end the thread's
-  streak). A held message keeps a goal from continuing until the human
+  refused `CONTENT_REFUSALS` (3) times in a session, the last time for its
+  content too, is *held*: kept for the human, told once, and not sent again
+  by itself. Only a content refusal of the attempt at hand makes it held: a
+  quota or a busy harness later keeps its own reset or backoff, whatever the
+  count. Its count is its own: a completed turn settles only the messages it
+  carried, so other messages' successes in between neither reset it nor end
+  it (they end the thread's streak). It is stored `unanswered` (its last
+  turn had nothing for it) with the mark `held` (`observe`:
+  `originals[].held`), so a release without the mark neither sends it nor
+  waits for it and lets its human resolve it; it is no part of the core's
+  record. A held message keeps a goal from continuing until the human
   decides, and the notice names the ways out: `/renew` (the human's renewal
-  sends held messages again in the new session, and says so), `/dismiss`
-  (settles every held message unsent, says so, and the goal goes on), or
-  `resolve` of the one message (`dismissed` or `send_again`); sending it
-  again in other words is a new message. No automatic renewal sends a held
-  message. Neither the human's notice nor the next prompt carries the
+  sends again the messages held *when they asked*, and says so; one held
+  later waits for their next decision), `/dismiss` (settles every held
+  message unsent, says so, and the goal goes on), or `resolve` of the one
+  message (`dismissed` or `send_again`); sending it again in other words is
+  a new message. No automatic renewal sends a held message. Messages of one
+  turn are told by address: the held ones in one notice, those that wait
+  for a retry in another, with their times. Neither the human's notice nor the next prompt carries the
   provider's words.
 - **Policy.** Thresholds per harness name (`*` for all) in the entry's
   `core.renewal`; defaults: 3 compactions, 48 MiB of `resume_bytes`, 900‰ of
@@ -1062,8 +1070,8 @@ for every harness.
   uncertain, empty, too slow), with the seed, the record and why. The old
   session is archived read-only, `session_renewed {by, reason, handover}` is
   journaled and the human is told. After a refused thread, the messages
-  the old session refused for their content and did not hold are sent again
-  at once; every other retry keeps its time (a quota's reset, a busy
+  the old session retains for a refusal of their content (their latest
+  attempt's, not an earlier one) are sent again at once; every other retry keeps its time (a quota's reset, a busy
   harness's backoff), and a held message stays held unless the renewal is
   the human's. A goal that was running (its last step a completed
   continuation, or a resume armed) is resumed; one whose step waits for a
@@ -1081,10 +1089,16 @@ for every harness.
   field they ignore, and no event of a kind they do not know is journaled.
   `crates/daimon-core/tests/rollback.rs` checks every step against the
   schemas of 613a0115 and c9ec6138 (`tests/fixtures/release-<rev>-store.json`),
-  and `scripts/rollback_previous_release.sh REV` runs release REV's own core
-  on the stores it leaves: a running handover with its journaled outcome
-  (nothing delivered, the next message served) and the three goal waits
-  after a finished handover (no step run, the quota's at its reset).
+  and `scripts/rollback_previous_release.sh REV [PARENT]` runs release REV's
+  own core on the stores it leaves: a running handover with its journaled
+  outcome (nothing delivered, the next message served), the three goal waits
+  after a finished handover (no step run, the quota's at its reset), and a
+  held message (not sent by itself; dismissed or sent again by its human).
+  The script works in a directory of its own under PARENT and removes only
+  that, and the worktree it added (`scripts/rollback_previous_release_test.sh`).
+  A conversation bundle (engine handover) carries a handover turn under
+  `handover_turn` too, which an earlier core refuses to import; imports
+  between versions are not part of this claim.
 
 ### A.4 Minimal reference harness and conformance suite
 

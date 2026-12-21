@@ -647,10 +647,10 @@ impl Core {
         let pending = self.state.originals.values().any(|o| {
             o.conversation == conv.id
                 && (o.author.is_human() || o.refers_to.is_some())
-                && matches!(
+                && (matches!(
                     o.phase,
                     Phase::Queued | Phase::Submitting | Phase::RetainedUnsent { .. }
-                )
+                ) || super::renewal::is_held(o))
         });
         if pending {
             return Err(ContinuationRefusal::PendingHumanOriginal);
@@ -1509,6 +1509,7 @@ impl Core {
             phase: Phase::Queued,
             attempts: Vec::new(),
             declined_by: Vec::new(),
+            held: false,
             wake: crate::model::WakeClass::Evidence,
             dedup: None,
             envelope: None,
@@ -1837,13 +1838,12 @@ impl Core {
     ) -> Result<(), CoreError> {
         self.run(now, |core| {
             let o = core.original(original)?;
-            // A message held after the provider's refusals is the human's
-            // to settle too (#1822, review r2 of #1838).
+            // A message held after the provider's refusals is `unanswered`:
+            // the human's to settle as any (#1822, reviews r2 and r3 of #1838).
             if !matches!(
                 o.phase,
                 Phase::Uncertain { .. } | Phase::Reconciliation { .. } | Phase::Unanswered { .. }
-            ) && !super::renewal::is_held(&o.phase)
-            {
+            ) {
                 return Err(CoreError::NotUncertain(original.0.clone()));
             }
             let phase = if action == ResolveAction::SendAgain {
@@ -1851,7 +1851,7 @@ impl Core {
             } else {
                 Phase::Resolved { action }
             };
-            let held = super::renewal::is_held(&o.phase);
+            let held = super::renewal::is_held(&o);
             core.force_phase(original, phase);
             if held {
                 core.arm_resume(&o.conversation);
@@ -2099,6 +2099,7 @@ impl Core {
             phase: Phase::Answered,
             attempts: Vec::new(),
             declined_by: Vec::new(),
+            held: false,
             wake: crate::model::WakeClass::Evidence,
             dedup,
             envelope: None,

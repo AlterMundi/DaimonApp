@@ -12,6 +12,9 @@
 //!   serves the next message.
 //! - every other store (a step of a renewal, `NN-<step>.db`): the previous
 //!   release opens it and admits the next message.
+//! - `held`: a message held for its human after the provider's refusals.
+//!   The previous release does not send it by itself, and its human can
+//!   resolve it: dismissed, or sent again.
 //! - `goal-wait`: a goal step waits (uncertain, a reconciliation, a quota
 //!   reset) and a handover finished after it. The previous release resumes
 //!   no goal step, but at the quota reset where there is one.
@@ -27,8 +30,8 @@ use daimon_core::CoreConfig;
 use daimon_core::contract::{
     AdapterEvent, CONTRACT_VERSION, Descriptor, IdentityCheck, RecoveredTurn,
 };
-use daimon_core::ids::{SessionId, TurnId};
-use daimon_core::model::{ResultPart, TurnResult};
+use daimon_core::ids::{OriginalId, SessionId, Timestamp, TurnId};
+use daimon_core::model::{ResolveAction, ResultPart, TurnResult};
 use serde_json::Value;
 
 fn goal_config() -> CoreConfig {
@@ -99,7 +102,10 @@ fn handover_running(path: &Path, case: &Value) {
     // The same outcome, as a late event of the worker.
     s.outcome(&sid, &turn, text(sentinel));
     s.advance(60_000);
-    assert!(!delivered(&s).contains(sentinel), "the handover was delivered");
+    assert!(
+        !delivered(&s).contains(sentinel),
+        "the handover was delivered"
+    );
     assert!(
         s.obs().turns.iter().all(|t| t.id != turn),
         "the previous release took the handover as its turn"
@@ -109,6 +115,40 @@ fn handover_running(path: &Path, case: &Value) {
     s.serve(&sid, "served after the rollback");
     assert!(s.obs().deliveries.len() > before, "nothing served");
     assert!(!delivered(&s).contains(sentinel));
+}
+
+fn held(path: &Path, case: &Value) {
+    let text = case["text"].as_str().unwrap();
+    let sid = SessionId::new(case["session"].as_str().unwrap());
+    let a = OriginalId::new(case["original"].as_str().unwrap());
+    let now = case["now"].as_u64().unwrap();
+    let copy = path.with_extension("again.db");
+    std::fs::copy(path, &copy).unwrap();
+    let sent = |s: &mut Sim| {
+        s.take_prepare(&sid)
+            .is_some_and(|(_, inputs)| inputs.iter().any(|i| i.text == text))
+    };
+    // Not sent by itself; dismissed by its human.
+    let mut s = Sim::reopen(path, config(), caps(), now);
+    s.boot(&sid);
+    s.advance(24 * 3_600_000);
+    assert!(!sent(&mut s), "the held message was sent by itself");
+    let t = Timestamp(s.now + 10);
+    s.core.resolve(t, &a, ResolveAction::Dismissed).unwrap();
+    s.now += 10;
+    s.drain();
+    assert_eq!(s.outcome_of(&a), "resolved");
+    s.advance(60_000);
+    assert!(!sent(&mut s), "a dismissed message was sent");
+    drop(s);
+    // Or sent again by its human.
+    let mut s = Sim::reopen(&copy, config(), caps(), now);
+    s.boot(&sid);
+    let t = Timestamp(s.now + 10);
+    s.core.resolve(t, &a, ResolveAction::SendAgain).unwrap();
+    s.now += 10;
+    s.drain();
+    assert!(sent(&mut s), "not sent again when its human asked");
 }
 
 fn goal_wait(path: &Path, case: &Value) {
@@ -125,7 +165,10 @@ fn goal_wait(path: &Path, case: &Value) {
         s.advance(wait);
         assert!(s.take_prepare(&sid).is_some(), "not tried at the reset");
     }
-    assert!(!delivered(&s).contains(sentinel), "the handover was delivered");
+    assert!(
+        !delivered(&s).contains(sentinel),
+        "the handover was delivered"
+    );
 }
 
 #[test]
@@ -148,7 +191,10 @@ fn the_previous_release_recovers_each_kept_store() {
             failed.push(db);
         }
     }
-    assert!(failed.is_empty(), "the previous release failed on {failed:?}");
+    assert!(
+        failed.is_empty(),
+        "the previous release failed on {failed:?}"
+    );
 }
 
 fn one(db: &Path) {
@@ -161,6 +207,7 @@ fn one(db: &Path) {
         match case["case"].as_str().unwrap() {
             "handover-running" => handover_running(&path, &case),
             "goal-wait" => goal_wait(&path, &case),
+            "held" => held(&path, &case),
             other => panic!("unknown case {other}"),
         }
     } else {

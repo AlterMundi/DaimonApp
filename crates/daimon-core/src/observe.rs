@@ -121,6 +121,9 @@ pub struct OriginalView {
     pub receipts: Receipts,
     /// Surface dedup key.
     pub dedup: Option<String>,
+    /// Held for its human after the provider refused it for its content
+    /// too often (#1822): its outcome is `unanswered`.
+    pub held: bool,
 }
 
 /// One turn's answer to one original, as authored: its parts in order, all
@@ -268,6 +271,8 @@ fn surface_receipt(o: &crate::model::Original) -> Option<SurfaceReceipt> {
         Phase::Answered if o.receipts.publication.is_some() => ReceiptStage::Answered,
         Phase::Answered => ReceiptStage::Incorporated,
         Phase::RetainedUnsent { .. } => ReceiptStage::Held,
+        // Held for its human after the provider's refusals (#1822).
+        Phase::Unanswered { .. } if o.held => ReceiptStage::Held,
         Phase::Uncertain { .. } | Phase::Reconciliation { .. } | Phase::Unanswered { .. } => {
             ReceiptStage::Failed
         }
@@ -669,6 +674,7 @@ impl Core {
                     answers: answers.len(),
                     receipts: o.receipts.clone(),
                     dedup: o.dedup.clone(),
+                    held: o.held,
                 }
             })
             .collect();

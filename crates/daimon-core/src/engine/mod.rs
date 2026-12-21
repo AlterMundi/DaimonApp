@@ -56,7 +56,7 @@ pub use module::{
 };
 pub use queue::{Incoming, Received};
 pub use renewal::{
-    CONTENT_REFUSALS, CONTENT_THREAD, HANDOVER_MAX_BYTES, NEVER, RenewalOverrides, RenewalPolicy,
+    CONTENT_REFUSALS, CONTENT_THREAD, HANDOVER_MAX_BYTES, RenewalOverrides, RenewalPolicy,
     RenewalThresholds, handover_prompt, renewal_seed,
 };
 pub use wait::{Watch, look};

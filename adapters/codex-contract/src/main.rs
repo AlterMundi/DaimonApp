@@ -51,10 +51,11 @@ struct Codex {
     seq: u64,
     draft: String,
     worked: bool,
-    /// The last error Codex gave up on, with the native turn it named (the
-    /// running one where it named none): only that turn's end reads it
-    /// (review r2 of #1838).
-    error: Option<(Option<String>, Value)>,
+    /// The errors Codex gave up on, by the native turn each names: only
+    /// that turn's end reads its own, and a late one of another turn takes
+    /// nothing of it. One that names no turn is no one's: the transport does
+    /// not say whose it is (reviews r2 and r3 of #1838).
+    errors: HashMap<String, Value>,
     /// Turn ends that came while the last `turn/start` had no native turn
     /// id yet: whose they are is known once it has one (review r2 of #1838).
     deferred: Vec<Value>,
@@ -201,12 +202,7 @@ impl Codex {
             .get("error")
             .filter(|e| !e.is_null())
             .cloned()
-            .or_else(|| {
-                self.error
-                    .take()
-                    .filter(|(of, _)| of.as_deref() == Some(id))
-                    .map(|(_, e)| e)
-            });
+            .or_else(|| self.errors.remove(id));
         let info = error
             .as_ref()
             .map(|e| e["codexErrorInfo"].to_string())
@@ -478,15 +474,9 @@ impl Codex {
             "thread/compacted" => self.compaction(&mut out, false),
             m if m.starts_with("item/") => out.push(Native::Busy),
             "error" if p["willRetry"] != true => {
-                // Bound to the turn it names; one that names none is the
-                // running turn's, and while that has no id yet it is no
-                // one's (it cannot be told from an earlier turn's).
-                let of = p["turnId"]
-                    .as_str()
-                    .map(str::to_string)
-                    .or_else(|| self.turn.clone().filter(|_| !self.starting));
-                if of.is_some() {
-                    self.error = Some((of, p["error"].clone()));
+                // Bound to the turn it names, and to no other.
+                if let Some(of) = p["turnId"].as_str() {
+                    self.errors.insert(of.to_string(), p["error"].clone());
                 }
             }
             "turn/completed" => self.turn_completed(p, &mut out),
@@ -860,7 +850,7 @@ impl Backend for Codex {
     fn submit(&mut self, kit: &mut Kit, text: &str) -> Result<(), String> {
         self.draft.clear();
         self.worked = false;
-        self.error = None;
+        self.errors.clear();
         self.deferred.clear();
         self.turn = None;
         self.asked_tools.clear();
@@ -1123,14 +1113,14 @@ mod tests {
     #[test]
     fn a_stale_flagged_end_is_not_the_running_turns() {
         let mut c = running("t2");
-        c.error = Some((
-            Some("t2".into()),
+        c.errors.insert(
+            "t2".into(),
             json!({ "message": "the running turn's", "codexErrorInfo": "other" }),
-        ));
+        );
         let mut out = Vec::new();
         c.turn_completed(&failed("t1", FLAGGED, "other"), &mut out);
         assert!(out.is_empty(), "{out:?}");
-        assert!(c.error.is_some() && c.turn.as_deref() == Some("t2"));
+        assert!(c.errors.contains_key("t2") && c.turn.as_deref() == Some("t2"));
     }
 
     /// One compaction is told once: its item, then the older notice of the
@@ -1250,7 +1240,8 @@ mod tests {
             assert!(matches!(ended(&out), Some(End::Failed(_))), "{out:?}");
             assert!(!content(&out), "named {named}: {out:?}");
         }
-        // B's own error, named or given once B runs, is B's.
+        // B's own error, named, is B's; one that names no turn is no one's,
+        // even while B runs: its failure stays uncertain (review r3).
         for named in [true, false] {
             let mut c = starting();
             c.frame(&started("tB"));
@@ -1259,9 +1250,35 @@ mod tests {
                 "turn/completed",
                 json!({ "turn": { "id": "tB", "status": "failed", "error": null } }),
             ));
-            assert_eq!(ended(&out), Some(&End::Unavailable), "named {named}");
-            assert!(content(&out));
+            if named {
+                assert_eq!(ended(&out), Some(&End::Unavailable));
+                assert!(content(&out));
+            } else {
+                assert!(matches!(ended(&out), Some(End::Failed(_))), "{out:?}");
+                assert!(!content(&out));
+            }
         }
+    }
+
+    /// Review r3 of #1838: B's own error, then A's late error, then B's
+    /// failed end with no error of its own: B's error is read, A's takes
+    /// nothing of it.
+    #[test]
+    fn a_late_error_of_a_does_not_replace_bs_own() {
+        let mut c = starting();
+        c.frame(&started("tB"));
+        c.frame(&msg(
+            "error",
+            json!({ "turnId": "tB", "willRetry": false,
+                    "error": { "message": "usage limit", "codexErrorInfo": "usageLimitExceeded" } }),
+        ));
+        c.frame(&flagged_error(Some("tA")));
+        let out = c.frame(&msg(
+            "turn/completed",
+            json!({ "turn": { "id": "tB", "status": "failed", "error": null } }),
+        ));
+        assert!(matches!(ended(&out), Some(End::Quota { .. })), "{out:?}");
+        assert!(!content(&out));
     }
 
     /// Review r2 of #1838, sequence 3: a tool started (its end never came),
@@ -1450,7 +1467,7 @@ mod tests {
         assert_eq!(ends.len(), 1, "{ends:?}");
         assert!(matches!(ends[0], Native::Ended(End::Completed)));
         assert!(!out.iter().any(|n| matches!(n, Native::GoalSync { .. })));
-        assert!(c.error.is_none(), "a subagent's error is not the turn's");
+        assert!(c.errors.is_empty(), "a subagent's error is not the turn's");
         assert!(c.pending.is_empty(), "nothing was sent to Codex");
         // Its activity keeps the turn at work, as Claude's subagent frames.
         assert!(out.iter().any(|n| matches!(n, Native::Busy)));

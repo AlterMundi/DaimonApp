@@ -173,6 +173,7 @@ impl Core {
             phase: Phase::Queued,
             attempts: Vec::new(),
             declined_by: Vec::new(),
+            held: false,
             dedup: incoming.dedup,
             envelope: incoming.envelope,
         };
