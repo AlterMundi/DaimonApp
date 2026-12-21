@@ -1619,10 +1619,16 @@ impl<B: Backend> Driver<B> {
         // With the entry's base context, a turn that did not end in order is
         // told to the next one (the old engine's quota-boundary and
         // interruption context).
+        // A turn ended at rest for a message that came during it (1.11) was
+        // not cut: that message says so itself.
+        let during = inputs
+            .iter()
+            .any(|i| i.text.starts_with(daimon_core::contract::DURING_TURN));
         let previous = self.journal.turns.last().and_then(|t| t.outcome.as_ref());
         if let Some(note) = previous
             .filter(|_| self.config.base_context.is_some())
             .and_then(crate::context::after)
+            .filter(|note| !(during && *note == crate::context::INTERRUPTED))
         {
             prompt = format!("{note}\n\n{prompt}");
         }
