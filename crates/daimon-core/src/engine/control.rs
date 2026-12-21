@@ -437,6 +437,49 @@ impl Core {
         })
     }
 
+    /// The human's `/renew [REASON]`: the same renewal as
+    /// [`Core::renew_session`], asked by the human, with the core's
+    /// continuity seed. Only at rest, never queued: while a turn runs, a stop
+    /// still settles or no native session is bound yet, nothing changes and
+    /// the human is told why at the conversation's home (send it again then).
+    pub fn renew_or_tell(
+        &mut self,
+        now: Timestamp,
+        conversation: &ConversationId,
+        by: Author,
+        reason: &str,
+    ) -> Result<(), CoreError> {
+        let reason = match reason.trim() {
+            "" => "the human asked for it".to_string(),
+            given => given.to_string(),
+        };
+        self.run(now, |core| {
+            match core.renew_session(now, conversation, by, reason, None) {
+                Ok(_) => Ok(()),
+                Err(e) => {
+                    let why = match &e {
+                        CoreError::Busy(_) => {
+                            "a turn is running; send /renew again once it has ended".to_string()
+                        }
+                        CoreError::StillStopping(_, why) => {
+                            format!("{why}; send /renew again once it has stopped")
+                        }
+                        CoreError::NoHarness(_) => {
+                            "this conversation has no native session yet".to_string()
+                        }
+                        _ => return Err(e),
+                    };
+                    let text = format!("Not renewed: {why}. Nothing was changed.");
+                    if core.notice_home(conversation, Vec::new(), text) {
+                        Ok(())
+                    } else {
+                        Err(e)
+                    }
+                }
+            }
+        })
+    }
+
     /// Refuses a session change beside something that runs: a live turn or
     /// a stop still settling.
     fn at_rest(&self, conv: &Conversation) -> Result<(), CoreError> {

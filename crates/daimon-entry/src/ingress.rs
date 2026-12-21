@@ -39,7 +39,8 @@ pub(crate) enum Item {
     Read(Box<Option<Incoming>>, Option<String>),
     /// A request of an old-engine conversation (`receive_request`).
     Request(Box<SessionRequest>),
-    /// A conversation control (`stop`, `resume`), applied once.
+    /// A conversation control (`stop`, `resume`, `renew`, `renew:REASON`),
+    /// applied once.
     Control(String),
     /// The person's interruption of the turn that ran when they asked (at
     /// this instant, ms): that turn alone, applied once (`SabioAstra` r6
@@ -371,6 +372,17 @@ fn message_of(update: &Value) -> &Value {
     }
 }
 
+/// The human's `/renew [REASON]`: a renewal of the native session now, at
+/// rest. `later` (postponing an automatic renewal) belongs to the automatic
+/// policy, which this entry does not have: said, nothing changed.
+fn renew(args: &str) -> Item {
+    match args.trim() {
+        "" | "now" => Item::Control("renew".into()),
+        "later" => unavailable("The command /renew later"),
+        reason => Item::Control(format!("renew:{reason}")),
+    }
+}
+
 /// One control of the conversation. A stop withdraws the conversation's
 /// requests in the ledger first (a failed write refuses the stop, which
 /// stays in the journal and is applied once the ledger recovers).
@@ -386,6 +398,10 @@ pub(crate) fn control(
             ledger::withdraw_requested_by(conv.as_str()).and_then(|()| core.stop(now, conv, author))
         }
         "resume" => core.resume_or_tell(now, conv),
+        "renew" => core.renew_or_tell(now, conv, author.clone(), ""),
+        op if op.starts_with("renew:") => {
+            core.renew_or_tell(now, conv, author.clone(), &op["renew:".len()..])
+        }
         other => Err(CoreError::Rejected(format!("unknown control {other}"))),
     }
 }
@@ -397,6 +413,8 @@ pub(crate) fn item(config: &Config, e: &JournalEntry) -> Item {
         (EntryPoint::Telegram, kind) => telegram(config, p, kind == IngressKind::Control),
         (_, IngressKind::Control) => match p["op"].as_str() {
             Some(op @ ("stop" | "resume")) => Item::Control(op.into()),
+            // The human's renewal from any surface, as Telegram's /renew.
+            Some("renew") => renew(p["reason"].as_str().or(p["args"].as_str()).unwrap_or("")),
             Some("interrupt") => match p["asked_at"].as_u64() {
                 Some(at) => Item::Interrupt(at),
                 None => Item::Refused("an interruption without its instant".into()),
@@ -516,6 +534,7 @@ fn web(config: &Config, p: &Value) -> Item {
         match text.trim() {
             "/stop" | "/interrupt" => return Item::Control("stop".into()),
             "/resume" => return Item::Control("resume".into()),
+            t if t == "/renew" || t.starts_with("/renew ") => return renew(&t["/renew".len()..]),
             _ => {}
         }
     }
@@ -707,6 +726,7 @@ fn telegram(config: &Config, u: &Value, control: bool) -> Item {
         return match (name.as_str(), args) {
             ("/stop" | "/interrupt", "") => Item::Control("stop".into()),
             ("/resume", "") => Item::Control("resume".into()),
+            ("/renew", args) => renew(args),
             (name, "") => unavailable(&format!("The command {name}")),
             (name, args) => unavailable(&format!("The command {name} {args}")),
         };

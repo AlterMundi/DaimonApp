@@ -1120,6 +1120,45 @@ fn harness_switch_is_refused_unless_at_rest() {
     ));
 }
 
+/// The human's `/renew`: while a turn runs nothing changes and the human is
+/// told why; at rest it renews with the human's reason (or a default one).
+#[test]
+fn the_humans_renew_is_told_when_it_cannot_run() {
+    let mut s = Sim::new();
+    let sid = s.conversation("c1", "alpha");
+    s.say("c1", "work");
+    let (turn, _) = s.start(&sid);
+    let t = s.t();
+    s.core.renew_or_tell(t, &c("c1"), human(), "stuck").unwrap();
+    let o = s.obs();
+    assert_eq!(o.conversations[0].session.as_ref(), Some(&sid));
+    assert!(
+        o.deliveries
+            .iter()
+            .any(|d| d.text.starts_with("Not renewed: a turn is running")),
+        "the human was not told"
+    );
+    s.complete(&sid, &turn, "done");
+    let t = s.t();
+    s.core.renew_or_tell(t, &c("c1"), human(), "stuck").unwrap();
+    let t = s.t();
+    s.core.renew_or_tell(t, &c("c1"), human(), " ").unwrap();
+    let o = s.obs();
+    assert_eq!(o.conversations[0].revision, 3);
+    let told: Vec<_> = o
+        .deliveries
+        .iter()
+        .filter(|d| d.text.starts_with("Session renewed"))
+        .map(|d| d.text.clone())
+        .collect();
+    assert!(
+        told.len() == 2
+            && told[0].ends_with("Reason: stuck")
+            && told[1].ends_with("Reason: the human asked for it"),
+        "{told:?}"
+    );
+}
+
 /// C8: the human stops a conversation; the turn is interrupted, the human
 /// is told, nothing starts until resume; an adapter without native
 /// interrupt is stopped by ending its worker.
