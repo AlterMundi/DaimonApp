@@ -93,6 +93,15 @@ fn refusal(r: Result<daimon_core::engine::ModuleCommitted, CoreError>) -> Module
     }
 }
 
+/// Creates the record (a state-only first commit); returns its revision.
+fn init(s: &mut Sim) -> u64 {
+    let t = s.t();
+    s.core
+        .commit_module(t, commit(expect(0, 1), 1, set(json!({}), None), None, None))
+        .unwrap()
+        .record_revision
+}
+
 fn sim() -> Sim {
     let mut s = Sim::with(config(), Store::memory().unwrap(), caps());
     s.conversation("t", "alpha");
@@ -244,13 +253,14 @@ fn every_stale_expectation_refuses_the_whole_commit() {
 #[test]
 fn the_original_and_the_record_are_committed_together() {
     let mut s = sim();
+    let first = init(&mut s);
     let t = s.t();
     let done = s
         .core
         .commit_module(
             t,
             commit(
-                expect(0, 1),
+                expect(first, 1),
                 1,
                 set(json!({"cursor": 1}), Some("b1")),
                 Some(offer("t", "e1")),
@@ -272,7 +282,7 @@ fn the_original_and_the_record_are_committed_together() {
             commit(
                 ModuleExpect {
                     pending_batch: Some("b1".into()),
-                    ..expect(1, 1)
+                    ..expect(first + 1, 1)
                 },
                 1,
                 set(json!({"cursor": 1}), Some("b1")),
@@ -296,7 +306,7 @@ fn a_spent_budget_refuses_the_original_and_the_record() {
         limit: 2,
         window_ms: 3_600_000,
     });
-    let mut revision = 0;
+    let mut revision = init(&mut s);
     for key in ["a", "b"] {
         let t = s.t();
         let done = s
@@ -371,11 +381,12 @@ fn a_failed_write_rolls_back_both_and_a_retry_lands_once() {
     let path = dir.path().join("core.db");
     let mut s = Sim::with(config(), Store::open(&path).unwrap(), caps());
     let sid = s.conversation("t", "alpha");
+    let first = init(&mut s);
     s.core.inject_commit_failures(1);
     let t = s.t();
     let c1 = || {
         commit(
-            expect(0, 1),
+            expect(first, 1),
             1,
             set(json!({"cursor": 9}), Some("b9")),
             Some(offer("t", "e9")),
@@ -384,18 +395,22 @@ fn a_failed_write_rolls_back_both_and_a_retry_lands_once() {
     };
     let failed = s.core.commit_module(t, c1());
     assert!(matches!(failed, Err(CoreError::Store(_))), "{failed:?}");
-    assert!(s.core.module_record(&c("t"), M).is_none());
+    let kept = s.core.module_record(&c("t"), M).unwrap();
+    assert_eq!((kept.revision, kept.body), (first, json!({})));
     assert_eq!(originals(&s), 0);
     let t = s.t();
     let done = s.core.commit_module(t, c1()).unwrap();
-    assert_eq!(done.record_revision, 1);
+    assert_eq!(done.record_revision, first + 1);
     // Durable across a restart, the record and its original.
     let now = s.now + 10;
     drop(s);
     let mut s = Sim::reopen(&path, config(), caps(), now);
     s.boot(&sid);
     let r = s.core.module_record(&c("t"), M).unwrap();
-    assert_eq!((r.revision, r.body.clone()), (1, json!({"cursor": 9})));
+    assert_eq!(
+        (r.revision, r.body.clone()),
+        (first + 1, json!({"cursor": 9}))
+    );
     assert_eq!(originals(&s), 1);
 }
 
@@ -513,4 +528,300 @@ fn the_record_moves_with_the_conversation_in_a_handover() {
     let later = b.core.export_conversation(&c("t")).unwrap();
     assert!(!b.core.verify_conversation(&bundle).unwrap().is_empty());
     assert!(b.core.verify_conversation(&later).unwrap().is_empty());
+}
+
+/// The first write creates the record, state-only, with nothing pending
+/// and control generation 0 (#1823 review): a poll cannot create it with an
+/// original or under an expectation nothing established.
+#[test]
+fn the_first_write_is_a_state_only_creation() {
+    let mut s = sim();
+    let t = s.t();
+    assert!(matches!(
+        refusal(s.core.commit_module(
+            t,
+            commit(
+                expect(0, 1),
+                1,
+                set(json!({}), None),
+                Some(offer("t", "e")),
+                None
+            )
+        )),
+        ModuleRefusal::Malformed(_)
+    ));
+    let t = s.t();
+    assert_eq!(
+        refusal(s.core.commit_module(
+            t,
+            commit(
+                ModuleExpect {
+                    pending_batch: Some("b0".into()),
+                    ..expect(0, 1)
+                },
+                1,
+                set(json!({}), None),
+                None,
+                None
+            )
+        )),
+        ModuleRefusal::StalePendingBatch
+    );
+    let t = s.t();
+    assert_eq!(
+        refusal(s.core.commit_module(
+            t,
+            commit(
+                ModuleExpect {
+                    control_generation: 3,
+                    ..expect(0, 1)
+                },
+                1,
+                set(json!({}), None),
+                None,
+                None
+            )
+        )),
+        ModuleRefusal::StaleControls {
+            expected: 3,
+            found: 0
+        }
+    );
+    assert!(s.core.module_record(&c("t"), M).is_none());
+    assert_eq!(originals(&s), 0);
+}
+
+/// A control change while a poll runs: the poll read revision 1 under
+/// control generation 0; the owner paused (generation 1, revision 2); the
+/// poll's commit is refused and nothing it offered is admitted.
+#[test]
+fn a_control_change_during_a_poll_refuses_the_polls_commit() {
+    let mut s = sim();
+    let polled = init(&mut s);
+    let t = s.t();
+    s.core
+        .commit_module(
+            t,
+            commit(
+                expect(polled, 1),
+                1,
+                ModuleSet {
+                    control_generation: 1,
+                    ..set(json!({"paused": true}), None)
+                },
+                None,
+                None,
+            ),
+        )
+        .unwrap();
+    let t = s.t();
+    assert!(matches!(
+        refusal(s.core.commit_module(
+            t,
+            commit(
+                expect(polled, 1),
+                1,
+                set(json!({"cursor": 5}), None),
+                Some(offer("t", "late")),
+                None
+            )
+        )),
+        ModuleRefusal::StaleRevision { .. }
+    ));
+    let t = s.t();
+    assert_eq!(
+        refusal(s.core.commit_module(
+            t,
+            commit(
+                expect(polled + 1, 1),
+                1,
+                set(json!({"cursor": 5}), None),
+                Some(offer("t", "late")),
+                None
+            )
+        )),
+        ModuleRefusal::StaleControls {
+            expected: 0,
+            found: 1
+        }
+    );
+    assert_eq!(originals(&s), 0);
+    assert_eq!(
+        s.core.module_record(&c("t"), M).unwrap().body,
+        json!({"paused": true})
+    );
+}
+
+/// A budget the kept charges cannot enforce is refused before anything is
+/// admitted: a limit over 1,024 or of 0, a window of 0 ms (#1823 review).
+#[test]
+fn an_unsupported_budget_is_refused() {
+    let mut s = sim();
+    let revision = init(&mut s);
+    for (limit, window_ms) in [(1_025, 3_600_000), (0, 3_600_000), (12, 0)] {
+        let t = s.t();
+        assert!(
+            matches!(
+                refusal(s.core.commit_module(
+                    t,
+                    commit(
+                        expect(revision, 1),
+                        1,
+                        set(json!({}), None),
+                        Some(offer("t", "x")),
+                        Some(BudgetCharge { limit, window_ms })
+                    )
+                )),
+                ModuleRefusal::Malformed(_)
+            ),
+            "limit {limit}, window {window_ms}"
+        );
+    }
+    assert_eq!(originals(&s), 0);
+    // The largest supported limit is enforced.
+    let charge = Some(BudgetCharge {
+        limit: 1_024,
+        window_ms: 3_600_000,
+    });
+    let mut revision = revision;
+    for i in 0..1_024 {
+        let t = s.t();
+        revision = s
+            .core
+            .commit_module(
+                t,
+                commit(
+                    expect(revision, 1),
+                    1,
+                    set(json!({}), None),
+                    Some(offer("t", &format!("k{i}"))),
+                    charge,
+                ),
+            )
+            .unwrap()
+            .record_revision;
+    }
+    let t = s.t();
+    assert_eq!(
+        refusal(s.core.commit_module(
+            t,
+            commit(
+                expect(revision, 1),
+                1,
+                set(json!({}), None),
+                Some(offer("t", "over")),
+                charge
+            )
+        )),
+        ModuleRefusal::Throttled { limit: 1_024 }
+    );
+}
+
+/// A charge made at timestamp 0 counts until its window has passed.
+#[test]
+fn a_charge_at_time_zero_counts_for_its_whole_window() {
+    let mut s = sim();
+    let mut revision = init(&mut s);
+    let charge = Some(BudgetCharge {
+        limit: 1,
+        window_ms: 3_600_000,
+    });
+    revision = s
+        .core
+        .commit_module(
+            daimon_core::ids::Timestamp(0),
+            commit(
+                expect(revision, 1),
+                1,
+                set(json!({}), None),
+                Some(offer("t", "zero")),
+                charge,
+            ),
+        )
+        .unwrap()
+        .record_revision;
+    assert_eq!(
+        s.core.module_record(&c("t"), M).unwrap().charges,
+        vec![daimon_core::ids::Timestamp(0)]
+    );
+    assert_eq!(
+        refusal(s.core.commit_module(
+            daimon_core::ids::Timestamp(1_000),
+            commit(
+                expect(revision, 1),
+                1,
+                set(json!({}), None),
+                Some(offer("t", "one")),
+                charge
+            )
+        )),
+        ModuleRefusal::Throttled { limit: 1 }
+    );
+    s.core
+        .commit_module(
+            daimon_core::ids::Timestamp(3_600_000),
+            commit(
+                expect(revision, 1),
+                1,
+                set(json!({}), None),
+                Some(offer("t", "one")),
+                charge,
+            ),
+        )
+        .unwrap();
+}
+
+/// An import adopts only the bundle's own conversation's records, canonical
+/// and bounded (#1823 review): a bundle for `t` carrying a self-consistent
+/// record of `u`, or an oversized body, is refused and neither conversation
+/// changes.
+#[test]
+fn an_import_refuses_foreign_or_oversized_module_records() {
+    let mut a = Sim::with(spaced("a"), Store::memory().unwrap(), caps());
+    a.conversation("t", "alpha");
+    init(&mut a);
+    let t = a.t();
+    a.core.hold_for_handover(t, &c("t"), "out").unwrap();
+    let bundle = a.core.export_conversation(&c("t")).unwrap();
+    let mine = bundle.docs["module"]["attention@t"].clone();
+
+    let mut b = Sim::with(spaced("b"), Store::memory().unwrap(), caps());
+    b.conversation("t", "alpha");
+    b.conversation("u", "beta");
+    let t = b.t();
+    b.core.hold_for_handover(t, &c("t"), "dormant").unwrap();
+    let before_t = b.core.export_conversation(&c("t")).unwrap();
+    let before_u = b.core.export_conversation(&c("u")).unwrap();
+
+    let mut foreign = mine.clone();
+    foreign["conversation"] = json!("u");
+    let mut big = mine.clone();
+    big["body"] = json!({"blob": "x".repeat(daimon_core::engine::MODULE_RECORD_MAX_BYTES)});
+    for (id, body) in [("attention@u", foreign), ("attention@t", big)] {
+        let mut docs = bundle.docs.clone();
+        docs.get_mut("module").unwrap().insert(id.into(), body);
+        let tampered = daimon_core::engine::ConversationBundle::new(c("t"), docs);
+        assert!(tampered.intact());
+        let t = b.t();
+        assert!(
+            matches!(
+                b.core.import_conversation(t, &tampered),
+                Err(CoreError::Import(_))
+            ),
+            "{id}"
+        );
+        assert!(
+            b.core.verify_conversation(&before_t).unwrap().is_empty(),
+            "{id}: t unchanged"
+        );
+        assert!(
+            b.core.verify_conversation(&before_u).unwrap().is_empty(),
+            "{id}: u unchanged"
+        );
+        assert!(b.core.module_record(&c("u"), M).is_none());
+    }
+    // The intact bundle imports.
+    let t = b.t();
+    b.core.import_conversation(t, &bundle).unwrap();
+    assert!(b.core.verify_conversation(&bundle).unwrap().is_empty());
 }

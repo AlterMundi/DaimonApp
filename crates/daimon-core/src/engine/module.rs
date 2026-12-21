@@ -40,7 +40,8 @@ pub struct ModuleExpect {
     /// revision of the conversation).
     pub ownership_epoch: u64,
     /// The configuration digest the poll ran with. Ignored for the first
-    /// commit (no record yet).
+    /// commit (no record yet), which must be state-only, expect no pending
+    /// batch and control generation 0.
     pub config_digest: String,
     /// The control generation the poll ran under.
     pub control_generation: u64,
@@ -158,6 +159,45 @@ pub(crate) fn record_id(conversation: &ConversationId, module: &str) -> String {
     format!("{module}@{}", conversation.0)
 }
 
+/// Why an imported module record may not be adopted for `conversation`
+/// (#1823 review): a bundle carries only its own conversation's records,
+/// under their canonical id, within the bounds a commit could have written.
+pub(crate) fn import_problem(
+    conversation: &ConversationId,
+    id: &str,
+    record: &ModuleRecord,
+) -> Option<String> {
+    if &record.conversation != conversation {
+        return Some(format!("module {id} belongs to another conversation"));
+    }
+    if !valid_name(&record.module) {
+        return Some(format!("module {id} has an invalid name"));
+    }
+    if record_id(&record.conversation, &record.module) != id {
+        return Some(format!("module {id} names another record"));
+    }
+    if record.revision == 0 {
+        return Some(format!("module {id} has revision 0"));
+    }
+    if record.charges.len() > MAX_CHARGES {
+        return Some(format!("module {id} holds over {MAX_CHARGES} charges"));
+    }
+    match serde_json::to_vec(&record.body) {
+        Ok(b) if b.len() <= MODULE_RECORD_MAX_BYTES => None,
+        Ok(b) => Some(format!(
+            "module {id} body is {} bytes, over the bound",
+            b.len()
+        )),
+        Err(e) => Some(format!("module {id} body: {e}")),
+    }
+}
+
+/// Whether a budget can be enforced: a limit the kept charges can reach
+/// (1 to [`MAX_CHARGES`]) and a window of at least a millisecond.
+fn supported(charge: BudgetCharge) -> bool {
+    charge.limit >= 1 && charge.limit as usize <= MAX_CHARGES && charge.window_ms >= 1
+}
+
 fn valid_name(module: &str) -> bool {
     !module.is_empty()
         && module.len() <= 32
@@ -205,6 +245,14 @@ impl Core {
                 "the original belongs to another conversation".into(),
             ));
         }
+        if let Some(charge) = c.charge
+            && !supported(charge)
+        {
+            return refuse(ModuleRefusal::Malformed(format!(
+                "unsupported budget: limit {} (1 to {MAX_CHARGES}), window {} ms (at least 1)",
+                charge.limit, charge.window_ms
+            )));
+        }
         let bytes = serde_json::to_vec(&c.set.body)?.len();
         if bytes > MODULE_RECORD_MAX_BYTES {
             return refuse(ModuleRefusal::RecordTooLarge { bytes });
@@ -223,6 +271,26 @@ impl Core {
                 expected: c.expect.record_revision,
                 found,
             });
+        }
+        if stored.is_none() {
+            // The first write creates the record, as a state-only commit with
+            // nothing pending and control generation 0: configuration and
+            // controls exist before any poll can offer an original, and a
+            // poll that began before them is refused by the revision.
+            if c.original.is_some() {
+                return refuse(ModuleRefusal::Malformed(
+                    "a module record is created by a state-only commit".into(),
+                ));
+            }
+            if c.expect.pending_batch.is_some() {
+                return refuse(ModuleRefusal::StalePendingBatch);
+            }
+            if c.expect.control_generation != 0 {
+                return refuse(ModuleRefusal::StaleControls {
+                    expected: c.expect.control_generation,
+                    found: 0,
+                });
+            }
         }
         if let Some(r) = &stored {
             if r.ownership_epoch > c.ownership_epoch {
@@ -246,8 +314,10 @@ impl Core {
         }
         let mut charges: Vec<Timestamp> = stored.map(|r| r.charges).unwrap_or_default();
         if let Some(charge) = c.charge {
-            let from = self.now.0.saturating_sub(charge.window_ms);
-            charges.retain(|t| t.0 > from);
+            // A charge counts until its window has passed (one at time 0
+            // too).
+            let now = self.now.0;
+            charges.retain(|t| t.0.saturating_add(charge.window_ms) > now);
         }
         let mut original = None;
         if let Some(incoming) = c.original {

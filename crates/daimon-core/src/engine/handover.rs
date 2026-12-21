@@ -623,6 +623,14 @@ impl Core {
                     }
                 }
             }
+            // Module records are checked before anything is written (#1823
+            // review): only this conversation's, canonical and bounded.
+            for (id, body) in bundle.docs.get("module").into_iter().flatten() {
+                let m: ModuleRecord = serde_json::from_value(body.clone())?;
+                if let Some(problem) = super::module::import_problem(&conv, id, &m) {
+                    return Err(CoreError::Import(problem));
+                }
+            }
             // Consultations are reconciled by id before anything is replaced:
             // two copies that disagree refuse the import, nothing written.
             let mut keep: Vec<(&str, String)> = Vec::new();
