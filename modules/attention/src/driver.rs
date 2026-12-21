@@ -949,12 +949,12 @@ pub fn run(
                 }
             };
             let now = wall();
-            let observations: Vec<Observation> =
-                if now.saturating_sub(last_read[i]) >= config.interval_ms {
-                    readers[i].iter_mut().map(|r| r.poll(now)).collect()
-                } else {
-                    Vec::new()
-                };
+            let due = now.saturating_sub(last_read[i]) >= config.interval_ms;
+            let observations: Vec<Observation> = if due {
+                readers[i].iter_mut().map(|r| r.poll(now)).collect()
+            } else {
+                Vec::new()
+            };
             let Some(admitted) = ownership.admit(&config.conversation) else {
                 continue;
             };
@@ -977,8 +977,10 @@ pub fn run(
             drop(admitted);
             match r {
                 None => return,
+                // A stale step discarded what it read: read again next tick.
                 Some(Ok(s)) if s.stale => {}
-                Some(Ok(_)) => last_read[i] = now,
+                Some(Ok(_)) if due => last_read[i] = now,
+                Some(Ok(_)) => {}
                 Some(Err(StepError::Core(CoreError::ModuleRefused(r)))) => {
                     eprintln!("daimon-attention: step refused ({r}); the next tick reads again");
                 }
