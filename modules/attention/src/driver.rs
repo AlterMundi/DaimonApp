@@ -143,6 +143,7 @@ impl Pinner for DirPinner {
             media_type: "application/json".into(),
             bytes: body.len() as u64,
             digest: format!("sha256:{hex}"),
+            kept_at: None,
         })
     }
 
@@ -528,6 +529,7 @@ fn batch_original(config: &AttentionConfig, batch: &Batch) -> Incoming {
                 media_type: "application/json".into(),
                 bytes: *bytes,
                 digest: digest.clone(),
+                kept_at: None,
             })
         })
         .collect();
