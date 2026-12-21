@@ -1889,3 +1889,74 @@ async fn a_queued_heartbeat_return_is_fenced_before_its_supersession_check() {
         "{error:#}"
     );
 }
+
+/// SabioAstra r3 #1842, bridge probe 1: a reverse handover that begins
+/// inside a bridge write (after its check) cannot reach rest until the
+/// write's reservation is released.
+#[tokio::test]
+async fn a_bridge_write_holds_rest_until_it_is_done() {
+    let (app, _db, _dir, mut driver) = flagged_app();
+    let (_report, _selected) = heartbeat_batch(&app, A);
+    driver.assign(&key(A), Engine::New, now()).unwrap();
+    let flag = &app.shared.engine_flag;
+    let store = &app.shared.store;
+    let pass = heartbeat::fence::begin(flag, store, 100, A).unwrap();
+    assert!(pass.bridge());
+    let mut handover = None;
+    heartbeat::fence::commit(flag, store, pass, || {
+        let h = driver.begin(&key(A), Engine::Old, now(), 60_000).unwrap();
+        assert!(
+            driver.at_rest(&h.id, now()).is_err(),
+            "rest overtook a bridge write"
+        );
+        handover = Some(h.id);
+        Ok(())
+    })
+    .unwrap();
+    // Released: rest is reached, and a bridge write is now refused.
+    let id = handover.unwrap();
+    driver.at_rest(&id, now()).unwrap();
+    assert!(
+        heartbeat::fence::commit(flag, store, pass, || Ok(()))
+            .is_err_and(|e| heartbeat::fence::is_fenced(&e))
+    );
+}
+
+/// SabioAstra r3 #1842, bridge probe 2: a batch admitted before the
+/// migration hold may still be journaled, and the hold reports stopped only
+/// once that work drained; after it, nothing more is journaled.
+#[tokio::test]
+async fn the_hold_reports_stopped_only_once_bridge_work_drained() {
+    let (app, _db, dir, mut driver) = flagged_app();
+    let (_report, selected) = heartbeat_batch(&app, A);
+    driver.assign(&key(A), Engine::New, now()).unwrap();
+    let flag = &app.shared.engine_flag;
+    let store = &app.shared.store;
+    let pass = heartbeat::fence::begin(flag, store, 100, A).unwrap();
+    let admitted = heartbeat::fence::admit(flag, store, pass).unwrap();
+    heartbeat::fence::set_hold(store, 100, A, Some("cutover"), 1).unwrap();
+    let held = heartbeat::fence::status(flag, store, 100, A).unwrap();
+    assert_eq!(held["fence"]["producing"], false, "{held}");
+    assert_eq!(held["fence"]["stopped"], false, "draining: {held}");
+    assert_eq!(held["fence"]["in_flight"], 1, "{held}");
+    // The work admitted before the hold drains with its actual outcome.
+    new_core::journal_heartbeat(&app, selected.clone())
+        .await
+        .unwrap();
+    drop(admitted);
+    let stopped = heartbeat::fence::status(flag, store, 100, A).unwrap();
+    assert_eq!(stopped["fence"]["stopped"], true, "{stopped}");
+    assert_eq!(stopped["fence"]["in_flight"], 0, "{stopped}");
+    let journaled = || {
+        flag_db(&dir)
+            .query_row("SELECT COUNT(*) FROM journal", [], |r| r.get::<_, i64>(0))
+            .unwrap()
+    };
+    assert_eq!(journaled(), 1);
+    // Stopped: a bridge pass neither begins nor writes, and a delivery is
+    // refused before the journal.
+    assert!(heartbeat::fence::begin(flag, store, 100, A).is_err());
+    assert!(heartbeat::fence::admit(flag, store, pass).is_err());
+    assert!(workflows::deliver(&app, selected).await.is_err());
+    assert_eq!(journaled(), 1);
+}

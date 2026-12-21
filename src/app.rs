@@ -4130,10 +4130,14 @@ impl App {
                         heartbeat_admission.as_ref(),
                         &result,
                     );
-                    if let Some(phase) = phase {
-                        let _ = shared
+                    if let Some(phase) = phase
+                        && let Err(error) = shared
                             .store
-                            .workflow_native_outcome_attempt(&id, attempt, phase, None);
+                            .workflow_native_outcome_attempt(&id, attempt, phase, None)
+                    {
+                        // The row keeps its earlier phase; transfer reads the
+                        // row itself, never this intent (review r3).
+                        tracing::warn!(return_id = %id, phase, "Heartbeat return outcome not recorded: {error:#}");
                     }
                 }
                 // The final accounting is written: a handover may reach rest.

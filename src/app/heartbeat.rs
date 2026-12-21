@@ -163,8 +163,11 @@ pub(super) async fn execute(
     {
         health["state"] = serde_json::json!(if fenced["migration_hold"].is_null() {
             "handover_in_progress"
-        } else {
+        } else if fenced["fence"]["stopped"] == true {
             "migration_hold"
+        } else {
+            // Held, with work admitted before the hold still in flight.
+            "migration_hold_draining"
         });
     }
     readiness::annotate(app, human, entry, &mut value).await;

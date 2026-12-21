@@ -461,6 +461,33 @@ impl EngineFlag {
         )
     }
 
+    /// A bridge reservation of this engine on a conversation the other
+    /// engine owns at `owner_revision` (#1823 review r3): `Here(Some(id))`
+    /// while it holds, released on drop of its guard like a direct
+    /// admission; `Journaled` (nothing recorded) otherwise.
+    pub(crate) fn bridge_reserve(&self, k: SessionKey, owner_revision: u64) -> Result<Route> {
+        if !self.engaged(k)? {
+            return Ok(Route::Journaled);
+        }
+        Ok(
+            match self.with(|s| s.bridge_reserve(&key(k), Engine::Old, owner_revision, now()))? {
+                Some(Some(id)) => Route::Here(Some(id)),
+                _ => Route::Journaled,
+            },
+        )
+    }
+
+    /// Direct admissions and bridge reservations this engine holds on the
+    /// conversation now (0 without a flag for it).
+    pub(crate) fn admissions_held(&self, k: SessionKey) -> Result<u64> {
+        if !self.engaged(k)? {
+            return Ok(0);
+        }
+        Ok(self
+            .with(|s| s.admissions_of(&key(k), Engine::Old))?
+            .unwrap_or(0))
+    }
+
     /// Records a cross-session obligation and emits one event of it, as its
     /// executor (review r8): idempotent by ids.
     pub(crate) fn emit_obligation_event(

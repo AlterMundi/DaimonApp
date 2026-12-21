@@ -25,9 +25,11 @@
 //! handover of it is in progress, this engine is still the heartbeat's only
 //! producer: a pass begins in bridge mode and its batch is journaled for
 //! the new core (`new_core::journal_heartbeat`) instead of a native turn.
-//! The same epoch and hold checks apply to each write; no direct admission
-//! is possible for a conversation this engine does not own, so the flag's
-//! own journal admission (atomic with the owner) is what places the batch.
+//! The same epoch and hold checks apply to each write, under a bridge
+//! reservation in the flag store (granted only while the new core owns the
+//! entry at the pass's revision and no handover is in progress), which
+//! holds rest as a direct admission does, through the journal placement
+//! and the local outcome.
 //! The producer moves to the new core only through the migration hold
 //! (design §9.4): the hold stops the bridge before the core's attention
 //! module produces for that conversation.
@@ -153,10 +155,22 @@ fn check<'a>(
     epoch: Epoch,
 ) -> Result<ConfirmGuard<'a>> {
     let admitted = if epoch.bridge {
-        if flag.handover_in_progress(epoch.entry)? {
-            return Err(Fenced::OwnedElsewhere.into());
+        // A real reservation in the flag store (review r3): granted only
+        // while the new core owns the entry at the pass's revision and no
+        // handover is in progress, and it holds rest while it lives.
+        let route = flag.bridge_reserve(epoch.entry, epoch.owner.unwrap_or(0))?;
+        if route == Route::Journaled {
+            return Err(if flag.handover_in_progress(epoch.entry)? {
+                Fenced::OwnedElsewhere
+            } else {
+                Fenced::EpochChanged {
+                    began: epoch.owner.unwrap_or(0),
+                    now: flag.ownership(epoch.entry)?.map_or(0, |(_, e)| e),
+                }
+            }
+            .into());
         }
-        flag.confirm_on_drop(Route::Here(None))
+        flag.confirm_on_drop(route)
     } else {
         let route = flag.try_direct(epoch.entry)?;
         if route == Route::Journaled {
@@ -362,6 +376,7 @@ pub(crate) fn status(
     let hold = store.heartbeat_migration_hold(human, entry)?;
     let ownership = flag.ownership(entry)?;
     let handover = flag.handover_in_progress(entry)?;
+    let in_flight = flag.admissions_held(entry)?;
     let owner = match ownership {
         Some((false, _)) => "new",
         _ => "old",
@@ -375,7 +390,11 @@ pub(crate) fn status(
             "epoch": ownership.map(|(_, epoch)| epoch),
             "handover_in_progress": handover,
             "hold_generation": store.heartbeat_migration_hold_generation(human, entry)?,
+            "in_flight": in_flight,
             "producing": hold.is_none() && !handover,
+            // Stopped only once held and drained (review r3): no admission
+            // or bridge reservation of this engine is left on the entry.
+            "stopped": hold.is_some() && in_flight == 0,
         },
         "migration_hold": hold,
     }))
