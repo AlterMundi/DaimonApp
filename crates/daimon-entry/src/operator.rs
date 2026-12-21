@@ -2,15 +2,22 @@
 //! only the entry's user can read (`control_secret`), never a human's
 //! command, for the body's operator acting on the conversation it serves.
 //!
-//! - `POST /v1/renew` `{reason, seed?, session?}` with
+//! - `POST /v1/renew` `{reason, seed? | seed_file?, session?}` with
 //!   `Authorization: Bearer <secret>`: renews the conversation's native
 //!   session on the same harness ([`daimon_core::Core::renew_session`]) when
 //!   it is at rest. `session`: the session the operator saw (`/v1/observe`);
 //!   another one now is refused, so a request sent again renews once.
+//!   `seed_file`: an absolute path the entry reads itself, for a seed larger
+//!   than a request body may be ([`http::MAX_BODY`]): a regular file of the
+//!   entry's user that nobody else can read or write, not a symlink, UTF-8,
+//!   at most [`MAX_SEED_FILE`] bytes ([`seed_file`]).
 //! - `daimon-entry renew <config.json> --reason TEXT [--seed-file PATH]
 //!   [--session ID]`: the same request to the running entry, found by its
-//!   `ready_file`.
+//!   `ready_file`. A seed that fits the request goes in it; a larger one goes
+//!   as `seed_file` (so its file must be owner-only).
 
+use std::io::Read as _;
+use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
 use std::path::Path;
 use std::time::Duration;
 
@@ -18,6 +25,7 @@ use daimon_core::CoreError;
 use daimon_core::host::HostHandle;
 use daimon_core::ids::{ConversationId, SessionId};
 use daimon_core::model::Author;
+use rustix::fs::OFlags;
 use serde_json::{Value, json};
 
 use crate::{Config, call, http, media};
@@ -37,6 +45,51 @@ pub(crate) fn control_secret(config: &Config) -> Result<Option<String>, String> 
         .as_deref()
         .map(|p| media::owner_secret(p, "the control secret"))
         .transpose()
+}
+
+/// The most a seed file may hold.
+pub(crate) const MAX_SEED_FILE: u64 = 4 * 1024 * 1024;
+
+/// The text of a seed file the entry reads for the operator: an absolute path
+/// to a regular file (not followed through a symlink) of this user that no
+/// one else can read or write, UTF-8 without NUL, not blank, at most
+/// [`MAX_SEED_FILE`] bytes. Checked on the opened file, not on its name.
+pub(crate) fn seed_file(path: &str) -> Result<String, String> {
+    let at = Path::new(path);
+    if !at.is_absolute() {
+        return Err(format!("seed_file {path}: not an absolute path"));
+    }
+    let unread = |e: std::io::Error| format!("seed_file {path}: it cannot be read ({e})");
+    let flags = OFlags::NOFOLLOW | OFlags::NONBLOCK;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(flags.bits().cast_signed())
+        .open(at)
+        .map_err(unread)?;
+    let meta = file.metadata().map_err(unread)?;
+    if !meta.is_file()
+        || meta.uid() != rustix::process::geteuid().as_raw()
+        || meta.mode() & 0o077 != 0
+    {
+        return Err(format!(
+            "seed_file {path}: not a regular file of this user that only it can read and write (chmod 600)"
+        ));
+    }
+    let mut body = Vec::new();
+    file.take(MAX_SEED_FILE + 1)
+        .read_to_end(&mut body)
+        .map_err(unread)?;
+    if body.len() as u64 > MAX_SEED_FILE {
+        return Err(format!(
+            "seed_file {path}: over the limit of {MAX_SEED_FILE} bytes"
+        ));
+    }
+    match String::from_utf8(body) {
+        Err(_) => Err(format!("seed_file {path}: not UTF-8")),
+        Ok(t) if t.contains('\0') => Err(format!("seed_file {path}: it contains a NUL byte")),
+        Ok(t) if t.trim().is_empty() => Err(format!("seed_file {path}: it is empty")),
+        Ok(t) => Ok(t),
+    }
 }
 
 /// Whether the header carries the secret (compared in constant time).
@@ -73,7 +126,15 @@ pub(crate) fn serve(
     let Some(reason) = body["reason"].as_str().map(str::to_string) else {
         return Some(answer(400, "a renewal names its reason"));
     };
-    let seed = body["seed"].as_str().map(str::to_string);
+    let seed = match (body["seed"].as_str(), body["seed_file"].as_str()) {
+        (Some(_), Some(_)) => return Some(answer(400, "a seed or a seed_file, not both")),
+        (Some(seed), None) => Some(seed.to_string()),
+        (None, Some(path)) => match seed_file(path) {
+            Ok(seed) => Some(seed),
+            Err(e) => return Some(answer(400, &e)),
+        },
+        (None, None) => None,
+    };
     let expected = body["session"].as_str().map(SessionId::new);
     let conv = ConversationId::new(conversation);
     let got = call(handle, move |core, now| {
@@ -161,7 +222,16 @@ fn cli_inner(args: &[String]) -> Result<String, (i32, String)> {
             "--seed-file" => {
                 let seed = std::fs::read_to_string(value)
                     .map_err(|e| (2, format!("seed {value}: {e}")))?;
-                body["seed"] = json!(seed);
+                // Room for the rest of the request; a larger seed is read by the entry.
+                if seed.len() + 4096 <= http::MAX_BODY {
+                    body["seed"] = json!(seed);
+                } else {
+                    let path = std::fs::canonicalize(value)
+                        .map_err(|e| (2, format!("seed {value}: {e}")))?;
+                    let path = path.display().to_string();
+                    seed_file(&path).map_err(|e| (2, e))?;
+                    body["seed_file"] = json!(path);
+                }
             }
             _ => return Err(usage()),
         }
@@ -337,6 +407,49 @@ mod tests {
         });
         let renewed = renewed.and_then(Result::ok).unwrap_or_default();
         assert_eq!(renewed, [(operator(), "refused thread".to_string())]);
+        // A seed larger than a request body (130 kB): read by the entry from
+        // an owner-only file; one others can read is refused.
+        let big = format!(
+            "{}\nthe end of the seed\n",
+            "seed line of the conversation. ".repeat(4400)
+        );
+        assert!(big.len() > http::MAX_BODY * 2);
+        let seed_path = dir.join("seed.md");
+        std::fs::write(&seed_path, &big).unwrap_or_else(|e| panic!("{e}"));
+        std::fs::set_permissions(&seed_path, std::fs::Permissions::from_mode(0o644))
+            .unwrap_or_else(|e| panic!("{e}"));
+        let seed_arg = seed_path.display().to_string();
+        let open = cli_inner(&args(&[
+            "--reason",
+            "a large seed",
+            "--seed-file",
+            &seed_arg,
+        ]));
+        let open = open.unwrap_err();
+        assert!(open.0 == 2 && open.1.contains("chmod 600"), "{open:?}");
+        std::fs::set_permissions(&seed_path, std::fs::Permissions::from_mode(0o600))
+            .unwrap_or_else(|e| panic!("{e}"));
+        let out = cli_inner(&args(&[
+            "--reason",
+            "a large seed",
+            "--seed-file",
+            &seed_arg,
+        ]))
+        .unwrap_or_else(|e| panic!("{e:?}"));
+        let out: Value = serde_json::from_str(&out).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(out, json!({ "previous": "100:8~2", "session": "100:8~3" }));
+        let db = rusqlite::Connection::open(config.dir.join("core.sqlite"))
+            .unwrap_or_else(|e| panic!("{e}"));
+        let bodies: Vec<String> = db
+            .prepare("SELECT body FROM docs WHERE body LIKE '%100:8~3%'")
+            .and_then(|mut q| q.query_map([], |r| r.get(0))?.collect())
+            .unwrap_or_else(|e| panic!("{e}"));
+        let seeded = bodies
+            .iter()
+            .filter_map(|b| serde_json::from_str::<Value>(b).ok());
+        let seeded: Vec<Value> = seeded.filter(|v| v["id"] == "100:8~3").collect();
+        assert_eq!(seeded.len(), 1, "{bodies:?}");
+        assert_eq!(seeded[0]["seed"].as_str(), Some(big.as_str()));
         stop.store(true, Ordering::Relaxed);
         let _ = crate::call(&handle, |_, _| ());
         let _ = host.join();
@@ -364,6 +477,63 @@ mod tests {
             ..req
         };
         assert!(serve(&host.handle(), "100:8", None, &other).is_none());
+    }
+
+    /// A seed file the entry reads: absolute, owner-only, a regular file not
+    /// reached through a symlink, UTF-8, not blank, within the limit.
+    #[test]
+    fn a_seed_file_is_read_only_when_it_is_the_owners_alone() {
+        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let file = |name: &str, body: &[u8], mode: u32| {
+            let p = dir.path().join(name);
+            std::fs::write(&p, body).unwrap_or_else(|e| panic!("{e}"));
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(mode))
+                .unwrap_or_else(|e| panic!("{e}"));
+            p.display().to_string()
+        };
+        let good = file("good.md", b"the seed", 0o600);
+        assert_eq!(seed_file(&good).as_deref(), Ok("the seed"));
+        assert!(seed_file("good.md").unwrap_err().contains("absolute"));
+        assert!(
+            seed_file(&file("open.md", b"x", 0o640))
+                .unwrap_err()
+                .contains("chmod 600")
+        );
+        assert!(
+            seed_file(&file("blank.md", b" \n", 0o600))
+                .unwrap_err()
+                .contains("empty")
+        );
+        assert!(
+            seed_file(&file("bin.md", b"\xff\xfe", 0o600))
+                .unwrap_err()
+                .contains("UTF-8")
+        );
+        let over = vec![b'a'; usize::try_from(MAX_SEED_FILE).unwrap_or(usize::MAX) + 1];
+        assert!(
+            seed_file(&file("big.md", &over, 0o600))
+                .unwrap_err()
+                .contains("limit")
+        );
+        let link = dir.path().join("link.md");
+        std::os::unix::fs::symlink(&good, &link).unwrap_or_else(|e| panic!("{e}"));
+        assert!(seed_file(&link.display().to_string()).is_err());
+        assert!(seed_file(&dir.path().display().to_string()).is_err());
+        // Both forms at once: refused before anything is read.
+        let store = Store::memory().unwrap_or_else(|e| panic!("{e}"));
+        let core = Core::open(store, daimon_core::CoreConfig::default(), Timestamp::now())
+            .unwrap_or_else(|e| panic!("{e}"));
+        let host = Host::new(core, Box::new(NoHarness), Box::new(SystemClock));
+        let secret = "k".repeat(40);
+        let both = json!({"reason": "r", "seed": "a", "seed_file": good});
+        let req = http::Request {
+            method: "POST".into(),
+            path: "/v1/renew".into(),
+            authorization: Some(format!("Bearer {secret}")),
+            body: both.to_string().into_bytes(),
+        };
+        let got = serve(&host.handle(), "100:8", Some(&secret), &req);
+        assert_eq!(got.map(|(s, _)| s), Some(400));
     }
 
     #[test]
