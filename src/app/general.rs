@@ -555,6 +555,7 @@ fn heartbeat_packet(
 pub(super) async fn deliver_claude(
     app: &App,
     selected: crate::store::ReturnDispatch,
+    heartbeat_fence: Option<super::heartbeat::fence::Epoch>,
 ) -> Result<()> {
     let store = &app.shared.store;
     if selected.attention_generation.is_some() {
@@ -595,16 +596,37 @@ pub(super) async fn deliver_claude(
     if selected.attention_generation.is_none() && steer_delivery(app, &selected, &record)? {
         return Ok(());
     }
-    enqueue(
+    enqueue_fenced(
         app,
         &record,
         selected.entry,
         selected.human,
-        None,
         Some(selected.id),
-        None,
-        None,
         selected.epoch,
+        heartbeat_fence,
+    )
+    .await
+}
+
+/// [`enqueue`] of a native return, carrying a heartbeat pass's fence to the
+/// worker (#1823 review).
+async fn enqueue_fenced(
+    app: &App,
+    record: &crate::store::GeneralDeliveryRecord,
+    entry: SessionKey,
+    human: i64,
+    workflow_return: Option<String>,
+    epoch: String,
+    heartbeat_fence: Option<super::heartbeat::fence::Epoch>,
+) -> Result<()> {
+    enqueue_inner(
+        app,
+        record,
+        entry,
+        human,
+        (None, workflow_return, None, None),
+        epoch,
+        heartbeat_fence,
     )
     .await
 }
@@ -623,6 +645,32 @@ async fn enqueue(
     general_goal: Option<String>,
     epoch: String,
 ) -> Result<()> {
+    enqueue_inner(
+        app,
+        record,
+        entry,
+        human,
+        (general_tribu, workflow_return, general_quota, general_goal),
+        epoch,
+        None,
+    )
+    .await
+}
+
+async fn enqueue_inner(
+    app: &App,
+    record: &crate::store::GeneralDeliveryRecord,
+    entry: SessionKey,
+    human: i64,
+    (general_tribu, workflow_return, general_quota, general_goal): (
+        Option<String>,
+        Option<String>,
+        Option<i64>,
+        Option<String>,
+    ),
+    epoch: String,
+    heartbeat_fence: Option<super::heartbeat::fence::Epoch>,
+) -> Result<()> {
     let store = &app.shared.store;
     anyhow::ensure!(
         store.general_delivery_queue(&record.id)?,
@@ -639,6 +687,7 @@ async fn enqueue(
         .sender
         .send(QueuedTurn {
             flag_return: None,
+            heartbeat_fence,
             request: TurnRequest {
                 session_key: entry,
                 from_user_id: human,

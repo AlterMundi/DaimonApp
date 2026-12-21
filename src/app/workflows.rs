@@ -525,25 +525,38 @@ pub(super) async fn foreground(app: &App, human: i64, dialogue: &str) -> Result<
     Ok(())
 }
 pub(super) async fn deliver(app: &App, selected: crate::store::ReturnDispatch) -> Result<()> {
-    // #1785: a heartbeat batch of a conversation the new core owns is
-    // journaled for it, self-contained, instead of a native turn here.
-    if selected.name == "heartbeat_attention" && super::new_core::owned_by_new(app, selected.entry)
-    {
-        return super::new_core::journal_heartbeat(app, selected).await;
-    }
+    deliver_fenced(app, selected, None).await
+}
+
+/// [`deliver`], for a heartbeat return selected by a pass that began at
+/// `pass` (#1823 review): it is admitted only under that pass's ownership
+/// epoch and migration hold generation, and the worker checks them again
+/// at its actual submission.
+pub(super) async fn deliver_fenced(
+    app: &App,
+    selected: crate::store::ReturnDispatch,
+    pass: Option<super::heartbeat::fence::Epoch>,
+) -> Result<()> {
+    use super::heartbeat::fence;
     // Core M4: Matrix, mailbox and heartbeat returns resolve the owning
     // engine. A journaled return stays retained here (its delivery attempt
     // fails as retained_unsent and recovery retries it).
     let dedup = format!("return:{}:{}", selected.name, selected.id);
+    let mut heartbeat_fence = None;
+    let mut heartbeat_admission = None;
     let route = if selected.attention_generation.is_some() {
         // A heartbeat return is never handed to another engine (#1823,
         // single writer): fenced, it stays retained here, and its recovery
         // is fenced too. The owning engine produces its own attention.
-        let route = app.shared.engine_flag.try_direct(selected.entry)?;
-        if route == crate::engine_flag::Route::Journaled {
-            anyhow::bail!("Heartbeat return fenced: another engine owns the conversation");
-        }
-        route
+        let flag = &app.shared.engine_flag;
+        let pass = match pass {
+            Some(pass) => pass,
+            None => fence::begin(flag, &app.shared.store, selected.human, selected.entry)?,
+        };
+        let admitted = fence::admit(flag, &app.shared.store, pass)?;
+        heartbeat_admission = Some(admitted);
+        heartbeat_fence = Some(pass);
+        crate::engine_flag::Route::Here(None)
     } else {
         app.shared.engine_flag.admit(
             selected.entry,
@@ -557,8 +570,9 @@ pub(super) async fn deliver(app: &App, selected: crate::store::ReturnDispatch) -
         anyhow::bail!("Return journaled for the conversation's owning engine");
     }
     let _confirm = app.shared.engine_flag.confirm_on_drop(route);
+    let _heartbeat_admission = heartbeat_admission;
     if super::general::claude(&app.shared, selected.entry).is_some() {
-        return super::general::deliver_claude(app, selected).await;
+        return super::general::deliver_claude(app, selected, heartbeat_fence).await;
     }
     let worker = app.worker_for(selected.entry).await?;
     let active = worker.steer.lock().expect("steer mutex poisoned").clone();
@@ -621,6 +635,7 @@ pub(super) async fn deliver(app: &App, selected: crate::store::ReturnDispatch) -
             .sender
             .send(QueuedTurn {
                 flag_return: None,
+                heartbeat_fence,
                 request: TurnRequest {
                     session_key: selected.entry,
                     from_user_id: selected.human,

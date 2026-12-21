@@ -392,6 +392,15 @@ impl EngineFlag {
             .map(|o| (o.engine == Engine::Old, o.revision)))
     }
 
+    /// True when a handover of the conversation is in progress (begun, not
+    /// released or aborted): no direct admission is granted meanwhile.
+    pub(crate) fn handover_in_progress(&self, k: SessionKey) -> Result<bool> {
+        if !self.engaged(k)? {
+            return Ok(false);
+        }
+        Ok(self.with(|s| s.handover(&key(k)))?.flatten().is_some())
+    }
+
     /// True when this engine owns the conversation (always without a flag).
     /// Only an instant's reading: a route that produces an effect holds
     /// [`EngineFlag::try_direct`] instead (cross-check of 2026-12-13, item 2).

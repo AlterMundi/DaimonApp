@@ -105,6 +105,20 @@ pub(super) async fn process_turn(
     {
         return Err(anyhow::Error::new(crate::store::WorkflowReturnSuperseded));
     }
+    // A heartbeat return is submitted only under the pass that selected it
+    // (#1823 review): the same ownership epoch and migration hold generation,
+    // checked here at its actual admission (a flip after the selection, a
+    // hold after the enqueue), and held until this turn returns, through the
+    // link and submission of either harness.
+    let fence_shared = app.shared.clone();
+    let _heartbeat_admitted = match (queued.workflow_return.as_deref(), queued.heartbeat_fence) {
+        (Some(_), Some(pass)) => Some(super::heartbeat::fence::admit(
+            &fence_shared.engine_flag,
+            &fence_shared.store,
+            pass,
+        )?),
+        _ => None,
+    };
     if let Some(id) = queued.workflow_return.as_deref()
         && super::general::claude(&app.shared, queued.request.session_key).is_some()
     {

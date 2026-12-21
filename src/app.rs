@@ -314,6 +314,10 @@ struct QueuedTurn {
     /// A retained external return's stable id (`engine_flag_returns.dedup`):
     /// the worker records its exposure and outcome on that row.
     flag_return: Option<String>,
+    /// A heartbeat return's pass (#1823 review): its submission is admitted
+    /// only under the ownership epoch and migration hold generation the
+    /// pass that selected it began with.
+    heartbeat_fence: Option<heartbeat::fence::Epoch>,
     request: TurnRequest,
     chat_kind: String,
     update_id: Option<i64>,
@@ -3689,6 +3693,7 @@ impl App {
             .sender
             .send(QueuedTurn {
                 flag_return: None,
+                heartbeat_fence: None,
                 request,
                 chat_kind: chat_kind.to_string(),
                 update_id,
@@ -4097,17 +4102,30 @@ impl App {
                     );
                 }
                 if let Some((id, attempt)) = workflow_return_id {
-                    let phase = if result.as_ref().err().is_some_and(|e| {
+                    let fenced = result
+                        .as_ref()
+                        .err()
+                        .and_then(|e| e.downcast_ref::<heartbeat::fence::Fenced>());
+                    let phase = if fenced.is_some_and(|f| !f.ownership_moved()) {
+                        // Refused by the hold before submission: still ours.
+                        Some("retained_unsent")
+                    } else if fenced.is_some() {
+                        // Never submitted, and no longer ours to correct: the
+                        // row stays as exported for the owning engine.
+                        None
+                    } else if result.as_ref().err().is_some_and(|e| {
                         e.is::<crate::codex::NativeInputNotSubmitted>()
                             || e.is::<crate::store::WorkflowReturnSuperseded>()
                     }) {
-                        "retained_unsent"
+                        Some("retained_unsent")
                     } else {
-                        "uncertain"
+                        Some("uncertain")
                     };
-                    let _ = shared
-                        .store
-                        .workflow_native_outcome_attempt(&id, attempt, phase, None);
+                    if let Some(phase) = phase {
+                        let _ = shared
+                            .store
+                            .workflow_native_outcome_attempt(&id, attempt, phase, None);
+                    }
                 }
                 if let Some(id) = flag_return_id {
                     flag_return_outcome(&shared, &id, &result);

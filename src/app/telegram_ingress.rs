@@ -829,6 +829,7 @@ async fn hand_flag_return(
     }
     let queued = QueuedTurn {
         flag_return: Some(dedup.clone()),
+        heartbeat_fence: None,
         request: TurnRequest {
             session_key: key,
             from_user_id: human,

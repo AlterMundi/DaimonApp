@@ -2200,6 +2200,7 @@ fn enqueue(
     sender
         .send(QueuedTurn {
             flag_return: None,
+            heartbeat_fence: None,
             request: TurnRequest {
                 session_key: input.entry,
                 from_user_id: input.human,

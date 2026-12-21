@@ -722,6 +722,7 @@ async fn maintenance_hold_blocks_queued_turn_and_public_admission() {
         Arc::new(StdMutex::new(None)),
         QueuedTurn {
             flag_return: None,
+            heartbeat_fence: None,
             request: sample_turn_request(key),
             chat_kind: "private".into(),
             update_id: None,
@@ -4114,6 +4115,7 @@ async fn retired_queue_packet_never_runs_after_stop_release() {
     app.shared.store.admit_update(&update).unwrap();
     let packet = QueuedTurn {
         flag_return: None,
+        heartbeat_fence: None,
         request: sample_turn_request(key),
         chat_kind: "private".into(),
         update_id: None,

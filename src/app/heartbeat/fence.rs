@@ -22,13 +22,16 @@
 //! activates the binding before a migration.
 
 use super::*;
-use crate::engine_flag::{EngineFlag, Route};
+use crate::engine_flag::{ConfirmGuard, EngineFlag, Route};
 
 /// Why a pass or a write was fenced.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Fenced {
     /// The migration hold is set.
     MigrationHold,
+    /// The migration hold was set (and perhaps released) since the pass
+    /// began: its work is discarded.
+    HoldChanged,
     /// Another engine owns the entry (or a handover of it is in progress).
     OwnedElsewhere,
     /// The ownership changed since the pass began.
@@ -39,6 +42,9 @@ impl std::fmt::Display for Fenced {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::MigrationHold => f.write_str("Heartbeat migration hold is set"),
+            Self::HoldChanged => f.write_str(
+                "The heartbeat migration hold changed during the pass; its result is discarded",
+            ),
             Self::OwnedElsewhere => {
                 f.write_str("Another engine owns this entry; the heartbeat is fenced")
             }
@@ -52,9 +58,36 @@ impl std::fmt::Display for Fenced {
 
 impl std::error::Error for Fenced {}
 
-/// The ownership a pass began under.
+impl Fenced {
+    /// Whether the entry is (or is becoming) another engine's: its state
+    /// here is no longer this engine's to correct.
+    pub(crate) fn ownership_moved(&self) -> bool {
+        matches!(self, Self::OwnedElsewhere | Self::EpochChanged { .. })
+    }
+}
+
+/// What a pass began under: the entry's ownership epoch (the engine flag's
+/// owner revision; `None` with no flag for it) and the migration hold's
+/// generation, which every set and release increments.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Epoch(Option<u64>);
+pub(crate) struct Epoch {
+    owner: Option<u64>,
+    hold: u64,
+    human: i64,
+    entry: SessionKey,
+}
+
+/// Serializes every fenced check-and-write with every migration hold
+/// change in this process (#1823 review): a hold set while a pass runs is
+/// seen by the pass's next write, never raced by it, with or without an
+/// engine flag.
+static WRITES: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn writes() -> std::sync::MutexGuard<'static, ()> {
+    WRITES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
 
 /// The ownership a pass may begin under: `Err` when held or owned
 /// elsewhere (the pass does nothing, consumes no check, moves no cursor).
@@ -64,42 +97,99 @@ pub(crate) fn begin(
     human: i64,
     entry: SessionKey,
 ) -> Result<Epoch> {
+    let _writes = writes();
     if store.heartbeat_migration_hold(human, entry)?.is_some() {
         return Err(Fenced::MigrationHold.into());
     }
-    match flag.ownership(entry)? {
-        None => Ok(Epoch(None)),
-        Some((true, epoch)) => Ok(Epoch(Some(epoch))),
-        Some((false, _)) => Err(Fenced::OwnedElsewhere.into()),
-    }
+    let hold = store.heartbeat_migration_hold_generation(human, entry)?;
+    let owner = match flag.ownership(entry)? {
+        None => None,
+        Some((true, epoch)) => Some(epoch),
+        Some((false, _)) => return Err(Fenced::OwnedElsewhere.into()),
+    };
+    Ok(Epoch {
+        owner,
+        hold,
+        human,
+        entry,
+    })
 }
 
-/// Runs one write of a pass that began at `epoch`, under a direct admission
-/// held through it, only if the ownership is still that epoch.
-pub(crate) fn commit<T>(
-    flag: &EngineFlag,
-    entry: SessionKey,
+/// Under [`WRITES`]: a direct admission, the same ownership epoch and the
+/// same hold generation (no hold set) as when the pass began.
+fn check<'a>(
+    flag: &'a EngineFlag,
+    store: &crate::store::Store,
     epoch: Epoch,
-    write: impl FnOnce() -> Result<T>,
-) -> Result<T> {
-    let route = flag.try_direct(entry)?;
+) -> Result<ConfirmGuard<'a>> {
+    let route = flag.try_direct(epoch.entry)?;
     if route == Route::Journaled {
         return Err(Fenced::OwnedElsewhere.into());
     }
-    let _admitted = flag.confirm_on_drop(route);
-    let now = match flag.ownership(entry)? {
+    let admitted = flag.confirm_on_drop(route);
+    let now = match flag.ownership(epoch.entry)? {
         None => None,
         Some((true, now)) => Some(now),
         Some((false, _)) => return Err(Fenced::OwnedElsewhere.into()),
     };
-    match (epoch.0, now) {
-        (began, now) if began == now => write(),
-        (began, now) => Err(Fenced::EpochChanged {
-            began: began.unwrap_or(0),
+    if epoch.owner != now {
+        return Err(Fenced::EpochChanged {
+            began: epoch.owner.unwrap_or(0),
             now: now.unwrap_or(0),
         }
-        .into()),
+        .into());
     }
+    if store
+        .heartbeat_migration_hold(epoch.human, epoch.entry)?
+        .is_some()
+    {
+        return Err(Fenced::MigrationHold.into());
+    }
+    if store.heartbeat_migration_hold_generation(epoch.human, epoch.entry)? != epoch.hold {
+        return Err(Fenced::HoldChanged.into());
+    }
+    Ok(admitted)
+}
+
+/// Runs one write of a pass that began at `epoch`, under a direct admission
+/// held through it, only if the ownership and the hold are still as the
+/// pass began.
+pub(crate) fn commit<T>(
+    flag: &EngineFlag,
+    store: &crate::store::Store,
+    epoch: Epoch,
+    write: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    let _writes = writes();
+    let _admitted = check(flag, store, epoch)?;
+    write()
+}
+
+/// The direct admission of work that continues past this call (a send and
+/// its outcome, a queued delivery's submission, a collector claim), taken
+/// only under the pass's epoch and hold generation. While the returned
+/// guard lives no handover reaches rest, so the ownership cannot move; a
+/// hold set meanwhile stops the next pass, and work already started drains
+/// with its actual outcome.
+pub(crate) fn admit<'a>(
+    flag: &'a EngineFlag,
+    store: &crate::store::Store,
+    epoch: Epoch,
+) -> Result<ConfirmGuard<'a>> {
+    let _writes = writes();
+    check(flag, store, epoch)
+}
+
+/// Sets or releases the migration hold, serialized with fenced writes.
+pub(crate) fn set_hold(
+    store: &crate::store::Store,
+    human: i64,
+    entry: SessionKey,
+    reason: Option<&str>,
+    now_ms: i64,
+) -> Result<()> {
+    let _writes = writes();
+    store.set_heartbeat_migration_hold(human, entry, reason, now_ms)
 }
 
 /// Whether an error is a fence (an expected refusal, not a fault).
@@ -107,7 +197,8 @@ pub(crate) fn is_fenced(error: &anyhow::Error) -> bool {
     error.downcast_ref::<Fenced>().is_some()
 }
 
-/// The fence as status shows it: which engine produces for the entry.
+/// The fence as status shows it: which engine produces for the entry. A
+/// handover in progress fences production too (no direct admission).
 pub(crate) fn status(
     flag: &EngineFlag,
     store: &crate::store::Store,
@@ -116,6 +207,7 @@ pub(crate) fn status(
 ) -> Result<Value> {
     let hold = store.heartbeat_migration_hold(human, entry)?;
     let ownership = flag.ownership(entry)?;
+    let handover = flag.handover_in_progress(entry)?;
     let engine = match ownership {
         Some((false, _)) => "new",
         _ => "old",
@@ -125,7 +217,9 @@ pub(crate) fn status(
         "fence": {
             "engaged": ownership.is_some(),
             "epoch": ownership.map(|(_, epoch)| epoch),
-            "producing": engine == "old" && hold.is_none(),
+            "handover_in_progress": handover,
+            "hold_generation": store.heartbeat_migration_hold_generation(human, entry)?,
+            "producing": engine == "old" && hold.is_none() && !handover,
         },
         "migration_hold": hold,
     }))
@@ -186,15 +280,15 @@ mod tests {
         let f = flag(&path);
         let (_file, s) = store();
         let epoch = begin(&f, &s, 100, K).unwrap();
-        assert_eq!(commit(&f, K, epoch, || Ok(7)).unwrap(), 7);
+        assert_eq!(commit(&f, &s, epoch, || Ok(7)).unwrap(), 7);
         // A slow read began under the old epoch; the entry moves to the new
         // engine and back before it finishes: its write is rejected.
         flip(&path, Engine::New);
-        let moved = commit(&f, K, epoch, || Ok(()));
+        let moved = commit(&f, &s, epoch, || Ok(()));
         assert!(moved.as_ref().is_err_and(is_fenced), "{moved:?}");
         assert!(begin(&f, &s, 100, K).is_err_and(|e| is_fenced(&e)));
         flip(&path, Engine::Old);
-        let back = commit(&f, K, epoch, || Ok(()));
+        let back = commit(&f, &s, epoch, || Ok(()));
         assert!(
             matches!(
                 back.as_ref().unwrap_err().downcast_ref::<Fenced>(),
@@ -204,7 +298,7 @@ mod tests {
         );
         // A new pass begins under the current epoch.
         let current = begin(&f, &s, 100, K).unwrap();
-        assert!(commit(&f, K, current, || Ok(())).is_ok());
+        assert!(commit(&f, &s, current, || Ok(())).is_ok());
     }
 
     #[test]
@@ -223,7 +317,7 @@ mod tests {
                 60_000,
             )
             .unwrap();
-        let fenced = commit(&f, K, epoch, || Ok(()));
+        let fenced = commit(&f, &s, epoch, || Ok(()));
         assert!(fenced.is_err_and(|e| is_fenced(&e)));
     }
 
@@ -281,5 +375,192 @@ mod tests {
             s.set_heartbeat_migration_hold(100, K, Some(" "), 3)
                 .is_err()
         );
+    }
+
+    /// Every flag configuration of a hold test: none, and an engaged one.
+    fn flags(dir: &std::path::Path) -> Vec<(&'static str, EngineFlag)> {
+        vec![
+            ("disabled", EngineFlag::disabled()),
+            ("engaged", flag(&dir.join("flag.sqlite"))),
+        ]
+    }
+
+    /// SabioAstra, P6a item 1: a pass began at epoch N, its inbox read is
+    /// slow; the hold is set meanwhile; the read's finish is refused (the
+    /// owner revision did not move). The other interleaving: hold set and
+    /// released during the read: still refused, the hold's generation
+    /// moved. With and without an engine flag.
+    #[test]
+    fn a_hold_set_during_a_pass_fences_its_later_writes_in_both_interleavings() {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, f) in flags(dir.path()) {
+            let (_file, s) = store();
+            let pass = begin(&f, &s, 100, K).unwrap();
+            set_hold(&s, 100, K, Some("migrating"), 1).unwrap();
+            let held = commit(&f, &s, pass, || Ok(()));
+            assert!(
+                matches!(
+                    held.as_ref().unwrap_err().downcast_ref::<Fenced>(),
+                    Some(Fenced::MigrationHold)
+                ),
+                "{name}: {held:?}"
+            );
+            assert!(
+                begin(&f, &s, 100, K).is_err_and(|e| is_fenced(&e)),
+                "{name}"
+            );
+            set_hold(&s, 100, K, None, 2).unwrap();
+            let released = commit(&f, &s, pass, || Ok(()));
+            assert!(
+                matches!(
+                    released.as_ref().unwrap_err().downcast_ref::<Fenced>(),
+                    Some(Fenced::HoldChanged)
+                ),
+                "{name}: work across a hold and its release is discarded: {released:?}"
+            );
+            // Set and released entirely within the read.
+            let pass = begin(&f, &s, 100, K).unwrap();
+            set_hold(&s, 100, K, Some("again"), 3).unwrap();
+            set_hold(&s, 100, K, None, 4).unwrap();
+            assert!(
+                commit(&f, &s, pass, || Ok(())).is_err_and(|e| is_fenced(&e)),
+                "{name}"
+            );
+            let fresh = begin(&f, &s, 100, K).unwrap();
+            assert_eq!(commit(&f, &s, fresh, || Ok(5)).unwrap(), 5, "{name}");
+        }
+    }
+
+    /// A hold change waits for a fenced write in progress: the write and the
+    /// hold never interleave.
+    #[test]
+    fn a_hold_change_is_serialized_with_a_fenced_write() {
+        let (_file, s) = store();
+        let s = std::sync::Arc::new(s);
+        let f = EngineFlag::disabled();
+        let pass = begin(&f, &s, 100, K).unwrap();
+        let (done, set) = std::sync::mpsc::channel();
+        commit(&f, &s, pass, || {
+            let s = s.clone();
+            std::thread::spawn(move || {
+                set_hold(&s, 100, K, Some("migrating"), 1).unwrap();
+                done.send(()).unwrap();
+            });
+            assert!(
+                set.recv_timeout(std::time::Duration::from_millis(200))
+                    .is_err(),
+                "the hold waited for the write"
+            );
+            Ok(())
+        })
+        .unwrap();
+        set.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        assert!(s.heartbeat_migration_hold(100, K).unwrap().is_some());
+    }
+
+    /// SabioAstra, P6a items 2 and 4: a delivery selected by a pass, then an
+    /// old -> new -> old round trip before its actual admission: refused,
+    /// and the refusal says the entry moved (nothing is corrected here). A
+    /// hold set after the enqueue: refused, still ours (retained unsent).
+    #[test]
+    fn a_queued_delivery_is_admitted_only_under_its_selecting_pass() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("flag.sqlite");
+        let f = flag(&path);
+        let (_file, s) = store();
+        let selected = begin(&f, &s, 100, K).unwrap();
+        flip(&path, Engine::New);
+        flip(&path, Engine::Old);
+        let moved = admit(&f, &s, selected).map(|_| ()).unwrap_err();
+        let fenced = moved.downcast_ref::<Fenced>().unwrap();
+        assert!(matches!(fenced, Fenced::EpochChanged { .. }), "{fenced:?}");
+        assert!(fenced.ownership_moved());
+
+        let selected = begin(&f, &s, 100, K).unwrap();
+        set_hold(&s, 100, K, Some("migrating"), 1).unwrap();
+        let held = admit(&f, &s, selected).map(|_| ()).unwrap_err();
+        let fenced = held.downcast_ref::<Fenced>().unwrap();
+        assert_eq!(fenced, &Fenced::MigrationHold);
+        assert!(!fenced.ownership_moved(), "still ours: retained unsent");
+    }
+
+    /// SabioAstra, P6a item 2: a handover begins before the reservation.
+    /// Ownership is still old, but no direct admission is granted: the
+    /// reservation is fenced (nothing spent), and the refusal says the entry
+    /// is moving, so no correction is written either.
+    #[test]
+    fn a_reservation_after_a_handover_began_is_fenced() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("flag.sqlite");
+        let f = flag(&path);
+        let (_file, s) = store();
+        let pass = begin(&f, &s, 100, K).unwrap();
+        let mut driver = FlagStore::open(&path).unwrap();
+        driver
+            .begin(
+                &crate::engine_flag::key(K),
+                Engine::New,
+                crate::engine_flag::now(),
+                60_000,
+            )
+            .unwrap();
+        assert_eq!(f.ownership(K).unwrap(), Some((true, 0)), "still old");
+        let mut reserved = false;
+        let refused = commit(&f, &s, pass, || {
+            reserved = true;
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(!reserved, "the reservation did not run");
+        assert!(refused.downcast_ref::<Fenced>().unwrap().ownership_moved());
+    }
+
+    /// SabioAstra, P6a item 3: a send holds its admission from preparation
+    /// to its recorded outcome. A handover cannot reach rest meanwhile, so
+    /// a late outcome is recorded under the same ownership; once the send
+    /// is done, the handover proceeds.
+    #[test]
+    fn a_send_in_progress_holds_a_handover_until_its_outcome_is_recorded() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("flag.sqlite");
+        let f = flag(&path);
+        let (_file, s) = store();
+        let pass = begin(&f, &s, 100, K).unwrap();
+        let sending = admit(&f, &s, pass).unwrap();
+        let mut driver = FlagStore::open(&path).unwrap();
+        let now = crate::engine_flag::now();
+        let h = driver
+            .begin(&crate::engine_flag::key(K), Engine::New, now, 60_000)
+            .unwrap();
+        assert!(
+            driver.at_rest(&h.id, now).is_err(),
+            "no rest while the send is in progress"
+        );
+        // A hold set during the send does not stop its outcome: it drains.
+        set_hold(&s, 100, K, Some("migrating"), 1).unwrap();
+        drop(sending);
+        driver.at_rest(&h.id, now).unwrap();
+    }
+
+    /// A handover in progress is reported as fencing production.
+    #[test]
+    fn status_reports_a_handover_in_progress_as_not_producing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("flag.sqlite");
+        let f = flag(&path);
+        let (_file, s) = store();
+        let mut driver = FlagStore::open(&path).unwrap();
+        driver
+            .begin(
+                &crate::engine_flag::key(K),
+                Engine::New,
+                crate::engine_flag::now(),
+                60_000,
+            )
+            .unwrap();
+        let v = status(&f, &s, 100, K).unwrap();
+        assert_eq!(v["producer_engine"], "old");
+        assert_eq!(v["fence"]["handover_in_progress"], true);
+        assert_eq!(v["fence"]["producing"], false);
     }
 }
