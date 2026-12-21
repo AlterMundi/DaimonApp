@@ -1,0 +1,2 @@
+# Unified diffs keep a blank context line as a single space (docs/runbooks/deploy-core-held.patch).
+docs/runbooks/*.patch -whitespace

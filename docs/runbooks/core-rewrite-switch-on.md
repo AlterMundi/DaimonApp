@@ -320,16 +320,43 @@ message and, after the next compaction, quote it in its continuity record
 without the human's say (review r4 of #1838). A release knows them when its
 `bin/daimon-entry` carries the line `daimon-entry store-features` prints
 (`... held-originals`). `scripts/core_rollback_guard.py STORE RELEASE_DIR`
-answers for one store (exit 0: may move; exit 3: held, with the reason), and
-every release from this one on ships it in `scripts/`.
+answers for one store: exit 0, it may move (a release that knows held messages
+is checked first, so its stores are not read); exit 3, held, with the reason;
+exit 4, the store exists but cannot be read (locked, corrupt), which also keeps
+the entry where it is but is an error to look at, not a hold. Every release from
+this one on ships the guard in `scripts/`; it may also be installed beside the
+deploy script (`releases/daimon-core/core_rollback_guard.py`), which it then
+prefers. Tests: `scripts/core_rollback_guard_test.py`.
 
 The deploy script lives outside the repository; the guard is the patch
 `docs/runbooks/deploy-core-held.patch` (`patch deploy-core.sh <
 docs/runbooks/deploy-core-held.patch`; `scripts/deploy_core_held_test.sh
-[DEPLOY_CORE_SH]` checks a copy in a sandbox). With it, a held entry is not
-restarted: it stays on the release it runs (its `entry.json` and units pinned
-there, so a later restart does not move it either), the log and
-`~/.local/state/daimon-N/rollback-held.txt` say why, and the deploy ends with
-exit 3 and no automatic rollback. The human resolves the held messages
-(`/dismiss`, `/renew`, or `resolve`); then run the rollback again. Rolling
-forward to a release that knows held messages needs no human.
+[DEPLOY_CORE_SH]` runs a copy through the cases below in a sandbox). With it:
+
+- Before `current` moves, every entry that will restart is pinned to the
+  release it runs (its `entry.json` and units name that directory, checked),
+  so a crash restart before its own turn does not load the new release.
+- The guard runs then (the guard of the target, of the release the entry runs,
+  or of the previous current): an entry with a known hold is not disturbed.
+- It runs again once the entry is stopped, when no refusal can hold another
+  message: a hold that came during the idle wait leaves the entry started
+  again on the release it ran. The same holds on an automatic rollback.
+- A held or unreadable entry stays pinned there; the log and
+  `~/.local/state/daimon-N/rollback-held.txt` say why. The deploy ends with
+  exit 3 (held) or 4 (unreadable store), with no automatic rollback, and
+  `releases/daimon-core/held-pending` names the target and those entries.
+
+Then:
+
+1. The human resolves the held messages (`/dismiss`, `/renew`, or `resolve`);
+   for exit 4, find why the store could not be read.
+2. `deploy-core.sh --resume` moves only the entries still outstanding to the
+   pending target; the others are unchanged and not restarted. Running the
+   same target again (`deploy-core.sh B`) does the same, and keeps a still
+   held entry where it is (exit 3 again).
+3. Do not run `--rollback` again: while a deploy is pending it is refused,
+   because it would undo the entries already moved. To abandon the pending
+   deploy, name the release to go to (`deploy-core.sh A`): entries already on
+   it are unchanged and lose their stale `rollback-held.txt`.
+
+Rolling forward to a release that knows held messages needs no human.

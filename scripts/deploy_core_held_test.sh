@@ -1,54 +1,160 @@
 #!/bin/bash
 # deploy_core_held_test.sh [DEPLOY_CORE_SH]
-# Sandbox check of deploy-core.sh's held-message guard (review r4 of #1838). DEPLOY_CORE_SH (default: the live
-# /srv/development/debian/releases/daimon-core/deploy-core.sh) is only READ: a copy runs against a throwaway
-# releases dir and HOME under mktemp, with systemctl and curl stubbed. Nothing live is touched.
-# Scenario: current=A (knows held messages: marker + scripts/core_rollback_guard.py), previous=B (does not);
-# `--rollback` must leave entry x (its store holds a message) on A, pinned, with rollback-held.txt and exit 3,
-# while entry y (nothing held) moves to B as before.
+# Sandbox check of deploy-core.sh's held-message guard (reviews r4 and r5 of #1838). DEPLOY_CORE_SH (default: the
+# live /srv/development/debian/releases/daimon-core/deploy-core.sh) is only READ: copies run against throwaway
+# releases dirs and HOMEs under mktemp, with systemctl and curl stubbed. Nothing live is touched.
+# Releases: A knows held messages (marker + scripts/core_rollback_guard.py), B does not. Entries: x (port 1) and
+# y (port 2). Scenarios:
+#  1 rollback A -> B with x held: x stays pinned on A, y moves, exit 3, held-pending; deploying B again keeps x on
+#    A (A's guard, though neither B nor current ships one); --rollback is refused while pending; after the hold is
+#    resolved --resume moves x alone (y is not restarted, current stays B).
+#  2 the same, then naming A abandons the pending deploy: x's stale hold record goes, y returns to A.
+#  3 x becomes held during its idle wait: decided again once stopped, started again on A; x never names
+#    current while current is B.
+#  4 a forward deploy B -> A fails for y; on the automatic rollback x becomes held during its wait: it stays on A.
+#  5 x's store is exclusively locked: not moved (fail closed), reported as unreadable (exit 4), not as a hold.
 set -u
 SRC=${1:-/srv/development/debian/releases/daimon-core/deploy-core.sh}
 HERE=$(cd "$(dirname "$0")" && pwd)
 [ -r "$SRC" ] || { echo "FAIL: cannot read $SRC"; exit 1; }
 grep -q core_rollback_guard "$SRC" || { echo "FAIL: $SRC has no held-message guard (see docs/runbooks/deploy-core-held.patch)"; exit 1; }
-T=$(mktemp -d "${TMPDIR:-/tmp}/deploy-held.XXXXXXXX"); trap 'rm -rf "$T"' EXIT
-R=$T/daimon-core H=$T/home U=$T/home/.config/systemd/user ST=$T/home/.local/state STUB=$T/stub
-mkdir -p $R/A/bin $R/A/scripts $R/B/bin $U $ST $STUB
-printf '#!/bin/sh\n# daimon-store-features: handover-turn held-originals\n' > $R/A/bin/daimon-entry
-printf '#!/bin/sh\n# an older core\n' > $R/B/bin/daimon-entry
-chmod +x $R/A/bin/daimon-entry $R/B/bin/daimon-entry
-cp "$HERE/core_rollback_guard.py" $R/A/scripts/
-ln -s A $R/current; echo B > $R/previous
-printf '#!/bin/sh\n[ "$2" = is-active ] && { echo active; echo active; }\nexit 0\n' > $STUB/systemctl
-cat > $STUB/curl <<'C'
+TOP=$(mktemp -d "${TMPDIR:-/tmp}/deploy-held.XXXXXXXX"); trap 'kill $(jobs -p) 2>/dev/null; rm -rf "$TOP"' EXIT
+fail=0
+ok() { if eval "$2"; then echo "ok: $1"; else echo "FAIL: $1"; fail=1; fi; }
+
+# sandbox NAME CURRENT PREVIOUS X_HELD: a fresh releases dir, HOME and stubs under $TOP/NAME; sets T R U ST.
+sandbox() {
+  T=$TOP/$1 R=$TOP/$1/daimon-core U=$TOP/$1/home/.config/systemd/user ST=$TOP/$1/home/.local/state
+  mkdir -p $R/A/bin $R/A/scripts $R/B/bin $U $ST $T/stub $T/ctl
+  printf '#!/bin/sh\n# daimon-store-features: handover-turn held-originals\n' > $R/A/bin/daimon-entry
+  printf '#!/bin/sh\n# an older core\n' > $R/B/bin/daimon-entry
+  chmod +x $R/A/bin/daimon-entry $R/B/bin/daimon-entry
+  cp "$HERE/core_rollback_guard.py" $R/A/scripts/
+  ln -s $2 $R/current; echo $3 > $R/previous
+  cat > $T/stub/systemctl <<S
 #!/bin/sh
-case "$*" in *observe*) echo '{"turns":[],"deliveries":[],"conversations":[{"id":"cx","session_state":"open"},{"id":"cy","session_state":"open"}]}';; *) echo ok;; esac
-C
-chmod +x $STUB/systemctl $STUB/curl
-for n in x y; do
-  S=$ST/daimon-$n; mkdir -p $S/core
-  printf '{"status":"127.0.0.1:1","conversation":{"id":"c%s"},"program":"%s/current/bin/daimon-entry"}\n' $n $R > $S/entry.json
-  printf '[Service]\nExecStart=%s/current/bin/daimon-entry\n' $R > $U/daimon-$n.service
-  printf '[Service]\nExecStart=%s/current/bin/daimon-entry relay\n' $R > $U/daimon-$n-relay.service
-  python3 -I - "$S/core/core.sqlite" $n <<'P'
+echo "\$* | current=\$(readlink $R/current) x-names-current=\$(grep -c '$R/current/' $U/daimon-x.service)" >> $T/systemctl.log
+[ "\$2" = is-active ] && { echo active; echo active; }
+exit 0
+S
+  cat > $T/stub/curl <<S
+#!/bin/sh
+cur=\$(readlink $R/current)
+case "\$*" in
+  *:1/v1/observe*)
+    if [ -e $T/ctl/hold-x ] || { [ -e $T/ctl/hold-x-on-\$cur ]; }; then
+      rm -f $T/ctl/hold-x $T/ctl/hold-x-on-\$cur; python3 -I $T/hold.py $ST/daimon-x/core/core.sqlite 1
+    fi;;
+esac
+y=open; [ -e $T/ctl/fence-y-on-\$cur ] && y=fenced
+case "\$*" in
+  *observe*) echo "{\"turns\":[],\"deliveries\":[],\"conversations\":[{\"id\":\"cx\",\"session_state\":\"open\"},{\"id\":\"cy\",\"session_state\":\"\$y\"}]}";;
+  *) echo ok;;
+esac
+S
+  cat > $T/hold.py <<'P'
 import json, sqlite3, sys
-c = sqlite3.connect(sys.argv[1]); c.execute("create table docs(kind text, id text, body text, primary key(kind,id))")
-held = sys.argv[2] == "x"
-c.execute("insert into docs values('original','o1',?)", (json.dumps({"conversation": "c" + sys.argv[2], "held": held, "phase": {"phase": "unanswered", "turn": "t1"}}),))
+c = sqlite3.connect(sys.argv[1])
+c.execute("update docs set body=? where kind='original' and id='o1'",
+          (json.dumps({"id": "o1", "conversation": "cx", "held": sys.argv[2] == "1", "phase": {"phase": "unanswered", "turn": "t1"}}),))
 c.commit()
 P
-done
-sed "s#^R=.*#R=$R#" "$SRC" > $T/deploy-core.sh; chmod +x $T/deploy-core.sh
-HOME=$H PATH=$STUB:$PATH VERIFY_TRIES=1 timeout 60 $T/deploy-core.sh --rollback; rc=$?
-fail=0; ok() { if eval "$2"; then echo "ok: $1"; else echo "FAIL: $1"; fail=1; fi; }
+  chmod +x $T/stub/systemctl $T/stub/curl
+  local n port=0
+  for n in x y; do
+    port=$((port+1)); S=$ST/daimon-$n; mkdir -p $S/core
+    printf '{"status":"127.0.0.1:%s","conversation":{"id":"c%s"},"adapter":{"program":"%s/current/bin/daimon-entry"}}\n' $port $n $R > $S/entry.json
+    printf '[Service]\nExecStart=%s/current/bin/daimon-entry %s/entry.json\n' $R $S > $U/daimon-$n.service
+    printf '[Service]\nExecStart=%s/current/bin/daimon-entry relay\n' $R > $U/daimon-$n-relay.service
+    python3 -I - "$S/core/core.sqlite" <<'P'
+import sqlite3, sys
+c = sqlite3.connect(sys.argv[1]); c.execute("pragma journal_mode=wal")
+c.execute("create table docs(kind text, id text, body text, primary key(kind,id))")
+c.execute("insert into docs values('original','o1','{}')"); c.commit()
+P
+    python3 -I $T/hold.py $S/core/core.sqlite 0
+  done
+  [ "$4" = held ] && python3 -I $T/hold.py $ST/daimon-x/core/core.sqlite 1
+  sed "s#^R=.*#R=$R#" "$SRC" > $T/deploy-core.sh; chmod +x $T/deploy-core.sh
+}
+# deploy ARGS...: runs the sandbox's copy; rc in $rc; this run's log in $T/run.log.
+deploy() {
+  local before; before=$(cat $R/deploy-log.txt 2>/dev/null | wc -l)
+  : > $T/systemctl.log
+  HOME=$T/home PATH=$T/stub:$PATH VERIFY_TRIES=1 timeout 120 $T/deploy-core.sh "$@" > $T/out.txt 2>&1; rc=$?
+  tail -n +$((before+1)) $R/deploy-log.txt > $T/run.log 2>/dev/null
+}
+pinned() { grep -q "$R/$2/bin/daimon-entry" $ST/daimon-$1/entry.json && grep -q "$R/$2/bin" $U/daimon-$1.service && grep -q "$R/$2/bin" $U/daimon-$1-relay.service; }
+oncurrent() { grep -q "$R/current/bin" $ST/daimon-$1/entry.json && grep -q "$R/current/bin" $U/daimon-$1.service; }
+
+echo "== 1: rollback with x held, B again, --rollback refused, --resume"
+sandbox s1 A B held
+deploy --rollback
 ok "exit 3 (held)" '[ $rc = 3 ]'
-ok "current -> B" '[ "$(readlink $R/current)" = B ]'
-ok "x pinned to A (entry.json)" 'grep -q "$R/A/bin/daimon-entry" $ST/daimon-x/entry.json'
-ok "x pinned to A (units)" 'grep -q "$R/A/bin" $U/daimon-x.service && grep -q "$R/A/bin" $U/daimon-x-relay.service'
+ok "current -> B, previous A" '[ "$(readlink $R/current)" = B ] && [ "$(cat $R/previous)" = A ]'
+ok "x pinned to A (entry.json and units)" 'pinned x A'
 ok "x has rollback-held.txt" '[ -s $ST/daimon-x/rollback-held.txt ]'
-ok "log: x held" 'grep -q "x: HELD for a human decision, not moved to B" $R/deploy-log.txt'
-ok "log: HELD summary" 'grep -q "HELD current=B: x" $R/deploy-log.txt'
-ok "y moved to current" 'grep -q "y: changed" $R/deploy-log.txt && grep -q "$R/current/bin" $ST/daimon-y/entry.json && [ ! -e $ST/daimon-y/rollback-held.txt ]'
-ok "y not held" '! grep -q "y: HELD" $R/deploy-log.txt'
-[ $fail = 0 ] || { echo "--- log"; cat $R/deploy-log.txt; exit 1; }
+ok "log: x held" 'grep -q "x: HELD for a human decision, not moved to B (stays on A)" $T/run.log'
+ok "x not stopped" '! grep -q "stop daimon-x" $T/systemctl.log'
+ok "y moved to current" 'grep -q "y: changed" $T/run.log && oncurrent y && [ ! -e $ST/daimon-y/rollback-held.txt ]'
+ok "held-pending: B, x" '[ "$(cat $R/held-pending | tr "\n" " ")" = "B x " ]'
+deploy B
+ok "B again while held: exit 3" '[ $rc = 3 ]'
+ok "B again: x still pinned to A, record kept, not stopped" 'pinned x A && [ -s $ST/daimon-x/rollback-held.txt ] && ! grep -q "stop daimon-x" $T/systemctl.log'
+ok "B again: y unchanged, previous still A" 'grep -q "y: unchanged" $T/run.log && [ "$(cat $R/previous)" = A ]'
+deploy --rollback
+ok "--rollback refused while pending" '[ $rc = 1 ] && [ "$(readlink $R/current)" = B ] && grep -q "pending for held entries (x )" $T/out.txt'
+python3 -I $T/hold.py $ST/daimon-x/core/core.sqlite 0
+deploy --resume
+ok "--resume after the hold is resolved: exit 0" '[ $rc = 0 ]'
+ok "--resume: current stays B" '[ "$(readlink $R/current)" = B ]'
+ok "--resume: x moved to current, record and pending gone" 'oncurrent x && [ ! -e $ST/daimon-x/rollback-held.txt ] && [ ! -e $R/held-pending ]'
+ok "--resume: y not restarted" 'grep -q "y: unchanged" $T/run.log && ! grep -q "stop daimon-y" $T/systemctl.log'
+deploy --resume
+ok "--resume with nothing pending: refused" '[ $rc = 1 ]'
+
+echo "== 2: naming A abandons the pending deploy"
+sandbox s2 A B held
+deploy --rollback
+ok "rollback held: exit 3" '[ $rc = 3 ]'
+deploy A
+ok "A: exit 0, current A" '[ $rc = 0 ] && [ "$(readlink $R/current)" = A ]'
+ok "A: x unchanged, its stale record gone, pending gone" 'grep -q "x: unchanged" $T/run.log && [ ! -e $ST/daimon-x/rollback-held.txt ] && [ ! -e $R/held-pending ]'
+ok "A: y back on current (A)" 'grep -q "y: changed" $T/run.log && oncurrent y'
+
+echo "== 3: x becomes held during its idle wait"
+sandbox s3 A B clear
+touch $T/ctl/hold-x
+deploy --rollback
+ok "exit 3 (held)" '[ $rc = 3 ]'
+ok "log: held at its stop" 'grep -q "x: HELD for a human decision, not moved to B (stays on A): held: .*(at its stop)" $T/run.log'
+ok "x stopped, then started again, pinned to A" 'grep -q "^--user stop daimon-x daimon-x-relay" $T/systemctl.log && grep -q "^--user start daimon-x-relay daimon-x" $T/systemctl.log && pinned x A'
+ok "x never named current while current was B" '! grep -q "current=B x-names-current=[1-9]" $T/systemctl.log'
+ok "x pinned before current moved" 'grep -q "^--user daemon-reload | current=A x-names-current=0" $T/systemctl.log'
+ok "held-pending: B, x; y moved" '[ "$(cat $R/held-pending | tr "\n" " ")" = "B x " ] && oncurrent y'
+
+echo "== 4: automatic rollback, x becomes held during its wait"
+sandbox s4 B none clear
+touch $T/ctl/fence-y-on-A $T/ctl/hold-x-on-B
+deploy A
+ok "the deploy to A failed for y and rolled back" 'grep -q "FAILED current=A: y fenced" $T/run.log && grep -q "auto-rollback to B" $T/run.log'
+ok "exit 3 (held), current B" '[ $rc = 3 ] && [ "$(readlink $R/current)" = B ]'
+ok "x held at its stop, pinned to A" 'grep -q "x: HELD for a human decision, not moved to B (stays on A)" $T/run.log && pinned x A'
+ok "held-pending: B, x; y back on current" '[ "$(cat $R/held-pending | tr "\n" " ")" = "B x " ] && oncurrent y'
+
+echo "== 5: x's store exclusively locked"
+sandbox s5 A B held
+python3 -I -c "
+import sqlite3, sys, time
+c = sqlite3.connect(sys.argv[1], isolation_level=None); c.execute('pragma locking_mode=exclusive'); c.execute('begin exclusive')
+c.execute(\"update docs set body=body where kind='original'\"); open(sys.argv[2], 'w').close(); time.sleep(300)" $ST/daimon-x/core/core.sqlite $T/ctl/locked &
+LOCKER=$!
+for i in $(seq 50); do [ -e $T/ctl/locked ] && break; sleep 0.1; done
+deploy --rollback
+kill $LOCKER 2>/dev/null; wait $LOCKER 2>/dev/null
+ok "exit 4 (unreadable)" '[ $rc = 4 ]'
+ok "log: x not moved, store unreadable, not a hold" 'grep -q "x: NOT MOVED: its store could not be read (an error, not a hold), not moved to B (stays on A): unreadable" $T/run.log && ! grep -q "x: HELD" $T/run.log'
+ok "x pinned to A, y moved" 'pinned x A && oncurrent y'
+
+[ $fail = 0 ] || { echo "deploy held guard: FAILED"; exit 1; }
 echo "deploy held guard: ok"

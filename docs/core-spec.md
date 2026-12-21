@@ -1102,9 +1102,11 @@ for every harness.
   entry with a held message is moved to such a release: `daimon-entry
   store-features` names what a release's stores may hold (`held-originals`),
   `scripts/core_rollback_guard.py STORE RELEASE_DIR` reads that line from the
-  release's binary and refuses (exit 3), and the deploy script leaves the
-  entry on the release it runs for the human to decide
-  (`docs/runbooks/core-rewrite-switch-on.md` 6a). The previous-release script
+  release's binary and refuses (exit 3; exit 4, also a refusal, when the store
+  cannot be read), and the deploy script leaves the entry on the release it
+  runs for the human to decide: pinned there before `current` moves, checked
+  again once the entry is stopped, and moved later by `deploy-core.sh
+  --resume` alone (`docs/runbooks/core-rewrite-switch-on.md` 6a). The previous-release script
   checks both: the earlier core quoting the held text after a compaction,
   and the guard refusing that store for it and allowing it for this one.
   A store-level marker that earlier cores refuse to open was not chosen: those

@@ -16,8 +16,11 @@ A release knows held messages when its `bin/daimon-entry` carries the line
 `daimon-store-features: ... held-originals` (daimon_core::STORE_FEATURES);
 the binary is read, never run.
 
-Exit 0: it may (no store, no held message, or a release that knows them).
-Exit 3: it may not; why, on stdout. Exit 2: usage.
+Exit 0: it may (a release that knows them, checked first; no store; no held
+message). Exit 3: it may not, a human decides; why, on stdout. Exit 4: the
+store exists but cannot be read (locked, corrupt, not a core store): it may
+not either, and it is an error to report, not a hold (review r5 of #1838:
+fail closed). Exit 2: usage.
 """
 import json
 import pathlib
@@ -28,23 +31,28 @@ MARK = b'daimon-store-features:'
 FEATURE = b'held-originals'
 
 
+class Unreadable(Exception):
+    """The store exists, but what it holds cannot be known."""
+
+
 def held(store):
     """The unresolved held messages of a store, by conversation."""
     if not store.exists():
         return {}
-    db = sqlite3.connect(f'file:{store}?mode=ro', uri=True)
     try:
-        rows = db.execute("SELECT body FROM docs WHERE kind = 'original'").fetchall()
-    except sqlite3.Error:
-        return {}
-    finally:
-        db.close()
-    out = {}
-    for (body,) in rows:
-        o = json.loads(body)
-        if o.get('held') is True and (o.get('phase') or {}).get('phase') == 'unanswered':
-            out.setdefault(o.get('conversation', '?'), []).append(o.get('id', '?'))
-    return out
+        db = sqlite3.connect(f'file:{store}?mode=ro', uri=True, timeout=2)
+        try:
+            rows = db.execute("SELECT body FROM docs WHERE kind = 'original'").fetchall()
+        finally:
+            db.close()
+        out = {}
+        for (body,) in rows:
+            o = json.loads(body)
+            if o.get('held') is True and (o.get('phase') or {}).get('phase') == 'unanswered':
+                out.setdefault(o.get('conversation', '?'), []).append(o.get('id', '?'))
+        return out
+    except (sqlite3.Error, ValueError, TypeError, AttributeError) as e:
+        raise Unreadable(f'{type(e).__name__}: {e}') from e
 
 
 def knows(release):
@@ -66,8 +74,16 @@ def main(argv):
         print('usage: core_rollback_guard.py STORE.sqlite RELEASE_DIR', file=sys.stderr)
         return 2
     store, release = pathlib.Path(argv[1]), pathlib.Path(argv[2])
-    found = held(store)
-    if not found or knows(release):
+    if knows(release):
+        return 0
+    try:
+        found = held(store)
+    except Unreadable as e:
+        print(f"{store} cannot be read ({e}); whether it holds messages for a human decision is unknown, "
+              f"so it is not moved to {release.name}, which does not know held messages. An error to "
+              f"look at, not a hold: the entry stays on the release it runs.")
+        return 4
+    if not found:
         return 0
     n = sum(len(v) for v in found.values())
     where = '; '.join(f"{c}: {', '.join(ids)}" for c, ids in sorted(found.items()))
