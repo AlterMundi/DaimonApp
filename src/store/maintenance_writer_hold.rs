@@ -186,6 +186,24 @@ mod tests {
         );
     }
 
+    /// Review of #1862: an earlier release's continuity exporter refuses
+    /// every table it does not classify, so opening the Gateway store must
+    /// not add the entry journal's publication hold table (or its guard).
+    /// Before, the shared journal init created it here too.
+    #[test]
+    fn opening_the_gateway_store_adds_nothing_an_earlier_exporter_refuses() {
+        let (_dir, store, _key) = store();
+        let conn = store.conn.lock().unwrap();
+        let found: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE name LIKE 'conversation_matrix_publication_hold%'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(found, 0);
+    }
+
     #[test]
     fn foreign_holds_are_neither_adopted_nor_released() {
         let (_dir, store, key) = store();

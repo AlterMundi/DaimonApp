@@ -90,10 +90,15 @@ deadline expired". The command is not routed through the engine flag's direct
 admission: it changes only this engine's own fence, and a cutover must be able
 to lift it while the conversation's publication destination is elsewhere.
 
-The shared journal also carries a durable publication hold of its own
-(`daimon_publication::hold`, table `conversation_matrix_publication_holds`),
-which the new-core entry exposes as `daimon-entry publication-hold`; see
-`docs/core-rewrite-entry.md`. This engine exposes no command for it.
+A new-core entry's standalone journal also carries a durable publication
+hold of its own (`daimon_publication::hold`, table
+`conversation_matrix_publication_holds` and its insert guard), exposed as
+`daimon-entry publication-hold`; see `docs/core-rewrite-entry.md`. This
+engine's store never gets that table: an earlier release's continuity
+exporter refuses a table it does not classify. While this engine's
+maintenance writer hold exists, keep the Gateway on a release that has
+`maintenance writer-hold` (an earlier one still honours the row but cannot
+release it).
 The request binds `not_after_ms` from the original native operation in both its
 native obligation digest and deterministic part UUID. Expired fresh requests
 refuse; existing exact proofs remain inspectable after expiry.

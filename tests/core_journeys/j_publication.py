@@ -21,6 +21,13 @@ P3. a restart keeps the journal: the receipt is inspected unchanged, and a
     conflicting request under its id is refused.
 P4. only `matrix publication` commands, only from this user: anything else
     is refused, and the socket is 0600.
+P5. a durable publication hold (#1829 rollback, review of #1862), placed
+    with the entry stopped: `rollback-check` names it; this release refuses
+    a fresh part under it and still serves a repeat; with
+    DAIMON_PREVIOUS_ENTRY (an entry built from an earlier release, which
+    knows nothing of the hold) the journal itself refuses the fresh part and
+    adds no row. Released at rest, the check passes and the earlier entry
+    commits again.
 
 usage: j_publication.py <daimon-entry> <daimon-reference-adapter>
 (daimon-engine-flag is taken from beside daimon-entry)
@@ -31,11 +38,13 @@ import json
 import os
 import pathlib
 import socket
+import sqlite3
 import stat
+import subprocess
 import uuid
 
 from harness import run
-from j_files import Rig, wait
+from j_files import BIN, Rig, wait
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 FIXTURE = json.loads((ROOT / 'tests' / 'fixtures' / 'matrix-publication-v1.json').read_text())
@@ -169,8 +178,51 @@ def owner_only():
         assert x.observe()['conversations'][0]['stopped'] is False
 
 
+def held_across_releases():
+    def cli(*args):
+        p = subprocess.run([str(BIN / 'daimon-entry'), *args], capture_output=True, text=True, timeout=60)
+        return p.returncode, json.loads(p.stdout) if p.stdout.strip() else p.stderr
+
+    def rows(x):
+        with sqlite3.connect(f"file:{x.root / 'entry' / 'publications.sqlite'}?mode=ro", uri=True) as db:
+            return db.execute('SELECT count(*) FROM conversation_matrix_publications').fetchone()[0]
+
+    def stopped(x):
+        x.entry.kill()
+        x.entry.wait(10)
+
+    previous = os.environ.get('DAIMON_PREVIOUS_ENTRY')
+    with rig() as x:
+        config = str(x.root / 'entry.json')
+        first = request()
+        receipt = ok(x, 'matrix publication commit ' + canonical(first))
+        stopped(x)
+        code, placed = cli('publication-hold', config, 'acquire', 'cutover-1829:p5')
+        assert code == 0 and placed['hold']['mode'] == 'closed', placed
+        code, got = cli('rollback-check', config)
+        assert code == 1 and any('publication hold cutover-1829:p5' in b for b in got['blockers']), got
+        fresh = request(obligation=b'under the hold')
+        for program in [previous, None] if previous else [None]:
+            x.start(program)
+            refused = exchange(x, 'matrix publication commit ' + canonical(fresh))
+            assert refused['ok'] is False and 'publication hold' in refused['error'], (program, refused)
+            assert ok(x, 'matrix publication commit ' + canonical(first)) == receipt, program
+            assert ok(x, 'matrix publication inspect ' + first['publication_id']) == receipt, program
+            assert rows(x) == 1, program
+            stopped(x)
+        assert cli('publication-hold', config, 'release', 'cutover-1829:other')[0] != 0
+        code, lifted = cli('publication-hold', config, 'release', 'cutover-1829:p5')
+        assert code == 0 and lifted['hold'] is None, lifted
+        code, got = cli('rollback-check', config)
+        assert code == 0, got
+        x.start(previous)
+        verify(ok(x, 'matrix publication commit ' + canonical(fresh)), RESOURCE, fresh)
+        assert rows(x) == 2
+
+
 if __name__ == '__main__':
     run([('P1 a commit is signed, repeated, inspected, acknowledged and listed', committed),
          ('P2 a Stop pauses new publications, not repeats', paused),
          ('P3 a restart keeps the journal; a conflict is refused', restarted),
-         ('P4 only publication commands, only from this user', owner_only)])
+         ('P4 only publication commands, only from this user', owner_only),
+         ('P5 a publication hold holds across releases until its cutover releases it', held_across_releases)])

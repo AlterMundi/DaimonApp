@@ -76,7 +76,21 @@ fn owner(binding: &str) -> Owner {
 }
 
 impl Rig {
+    /// A commit as the entry asks it: its admission asks the hold.
     fn commit(&mut self, r: &PublicationRequest, at: i64) -> Result<Value> {
+        commit(
+            &mut self.conn,
+            &self.cfg,
+            r,
+            Some(at),
+            None,
+            |_| Ok(owner("b1")),
+            |tx| hold::admits(tx, 1, false),
+        )
+    }
+    /// A commit as a writer of an earlier release asks it: the same shared
+    /// commit with an admission that knows nothing of the hold.
+    fn commit_unaware(&mut self, r: &PublicationRequest, at: i64) -> Result<Value> {
         commit(
             &mut self.conn,
             &self.cfg,
@@ -370,7 +384,7 @@ fn a_publication_hold_closes_and_drains_admission_and_only_its_cutover_lifts_it(
             Some(NOT_AFTER + 1),
             Some(&completion),
             |_| Ok(owner("b1")),
-            |_| Ok(()),
+            |tx| hold::admits(tx, 1, true),
         )
     };
     assert!(complete(&mut x).is_err(), "closed refuses a completion too");
@@ -409,4 +423,106 @@ fn a_publication_hold_closes_and_drains_admission_and_only_its_cutover_lifts_it(
     );
     ok(x.commit(&fresh, 1_000));
     assert_eq!(x.rows(), 3);
+}
+
+fn fresh_part(cfg: &PublicationConfig, tag: &str) -> PublicationRequest {
+    let mut fresh = request(cfg, 0, 1);
+    fresh.binding_sha256 = publication_digest(&json!(tag));
+    fresh.publication_id = Uuid::new_v5(
+        &Uuid::NAMESPACE_URL,
+        format!("dm:visibility:{}:{NOT_AFTER}:0", fresh.binding_sha256).as_bytes(),
+    )
+    .to_string();
+    fresh
+}
+
+/// `SabioAstra`'s review of #1862: a writer of an earlier release (147b6866)
+/// knows nothing of the hold and committed a fresh part on a `closed`
+/// journal. The journal now refuses that insert itself, for any writer,
+/// and adds no row: through the shared commit with an unaware admission,
+/// and through a bare INSERT as that release writes it. `drain` still lets a
+/// completion through; after the hold is released at rest, the unaware
+/// writer commits again (an ordinary downgrade works). Before the guard,
+/// both unaware writes added a row.
+#[test]
+fn a_writer_that_ignores_the_hold_cannot_insert_while_it_is_held() {
+    let mut x = rig();
+    let first = request(&x.cfg, 0, 2);
+    let second = request(&x.cfg, 1, 2);
+    let receipt = ok(x.commit_unaware(&first, 1_000));
+    ok(hold::acquire(
+        &mut x.conn,
+        1,
+        "cutover-1829:d",
+        "operator:test",
+        5,
+    ));
+    let fresh = fresh_part(&x.cfg, "unaware");
+    let e = x.commit_unaware(&fresh, 1_000).unwrap_err().to_string();
+    assert!(e.contains("a publication hold holds it"), "{e}");
+    let bare = |conn: &Connection, id: &str, completion: Option<&str>| {
+        conn.execute(
+            "INSERT INTO conversation_matrix_publications(publication_id,human_id,entry_session,binding,resource,receipt_key,request,request_sha256,committed_at_ms,not_after_ms,completion_json)
+             VALUES(?1,100,1,'b1','r','k','{}','s',1,?2,?3)",
+            params![id, NOT_AFTER, completion],
+        )
+    };
+    assert!(bare(&x.conn, "bare-fresh", None).is_err());
+    assert_eq!(x.rows(), 1, "nothing was added");
+    assert_eq!(
+        ok(x.commit_unaware(&first, 1_000)),
+        receipt,
+        "a repeat is served"
+    );
+    // Drain: an unaware fresh insert is still refused; a completion is not.
+    ok(hold::set_mode(&mut x.conn, 1, "cutover-1829:d", true, 6));
+    assert!(x.commit_unaware(&fresh, 1_000).is_err());
+    assert!(bare(&x.conn, "bare-fresh", None).is_err());
+    let completion = PublicationCompletion {
+        schema: "dm.visibility.publication-completion/v1".into(),
+        recovery_id: Uuid::new_v5(&Uuid::NAMESPACE_URL, b"fixture-recovery").to_string(),
+        issued_at_ms: NOT_AFTER,
+        expires_at_ms: NOT_AFTER + 60_000,
+        request: second.clone(),
+    };
+    ok(commit(
+        &mut x.conn,
+        &x.cfg,
+        &second,
+        Some(NOT_AFTER + 1),
+        Some(&completion),
+        |_| Ok(owner("b1")),
+        |_| Ok(()),
+    ));
+    assert_eq!(x.rows(), 2);
+    ok(hold::release(&mut x.conn, 1, "cutover-1829:d"));
+    ok(x.commit_unaware(&fresh, 1_000));
+    assert_eq!(x.rows(), 3);
+}
+
+/// The old engine's store gets neither the hold table nor its guard: an
+/// earlier release's continuity exporter refuses a table it does not know
+/// (review of #1862). Only a standalone journal has them.
+#[test]
+fn only_a_standalone_journal_carries_the_hold() {
+    let objects = |conn: &Connection| -> Vec<String> {
+        let mut q = ok(conn.prepare(
+            "SELECT name FROM sqlite_master WHERE name LIKE 'conversation_matrix_publication_hold%' ORDER BY name",
+        ));
+        ok(q.query_map([], |r| r.get(0)).and_then(Iterator::collect))
+    };
+    let mut store = ok(Connection::open_in_memory());
+    ok(store.execute_batch(
+        "CREATE TABLE sessions(id INTEGER PRIMARY KEY); INSERT INTO sessions VALUES(1);",
+    ));
+    ok(init(&mut store));
+    assert!(objects(&store).is_empty(), "{:?}", objects(&store));
+    let x = rig();
+    assert_eq!(
+        objects(&x.conn),
+        [
+            "conversation_matrix_publication_hold_guard",
+            "conversation_matrix_publication_holds"
+        ]
+    );
 }

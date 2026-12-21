@@ -186,11 +186,16 @@ impl Publisher {
             None,
             completion,
             |_| Ok(owner),
-            |_| match paused {
-                Some(why) => {
-                    anyhow::bail!("Publication admission is paused for this conversation: {why}")
+            |tx| {
+                // The journal's durable hold first, in the same transaction
+                // (its trigger refuses the same parts to any writer).
+                daimon_publication::hold::admits(tx, self.session, completion.is_some())?;
+                match paused {
+                    Some(why) => anyhow::bail!(
+                        "Publication admission is paused for this conversation: {why}"
+                    ),
+                    None => Ok(()),
                 }
-                None => Ok(()),
             },
         )
     }

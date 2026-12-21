@@ -4,24 +4,39 @@
 //! It lives in the journal itself, so it outlasts a restart of its host and
 //! owes nothing to an engine flag lease: a handover lease that expires, or a
 //! conversation that stays with its engine, leaves it in place. While it is
-//! `closed`, [`crate::commit`] refuses every new part, fresh or completion;
-//! while it is `drain`, only a completion of a pinned group's missing part
-//! (still bounded by its own window and anchor checks) is admitted. Exact
-//! repeats, receipts, confirmations, the list and retirement are served
-//! throughout, because they are answered before or without admission. It
-//! pauses publication only: the conversation's ordinary inputs and its
-//! owner are not involved. Only the cutover that placed it changes or lifts
-//! it.
+//! `closed`, every new part is refused, fresh or completion; while it is
+//! `drain`, only a completion of a pinned group's missing part (still
+//! bounded by its own window and anchor checks) is admitted. Exact repeats,
+//! receipts, confirmations, the list and retirement are served throughout,
+//! because they are answered before or without admission. It pauses
+//! publication only: the conversation's ordinary inputs and its owner are not
+//! involved. Only the cutover that placed it changes or lifts it.
+//!
+//! **Across versions.** The host checks it in its admission callback
+//! ([`admits`]) for a precise refusal, and the journal enforces it itself: a
+//! trigger refuses the insert of a part the hold forbids. A trigger is part
+//! of the database file, so a writer of an earlier release, which knows
+//! nothing of the hold (`SabioAstra`'s review of #1862: 147b6866 committed a
+//! fresh part on a `closed` journal), is refused too and adds no row. The
+//! table and the trigger exist only in a standalone journal (a new-core
+//! entry's, [`crate::init_standalone`]); the old engine's store, whose
+//! continuity exporter of earlier releases refuses an unknown table, never
+//! gets them.
 
 use anyhow::{Result, bail};
 use rusqlite::{Connection, OptionalExtension as _, params};
 use serde_json::{Value, json};
 
-/// The table, created with the journal.
+/// The table and its guard, created with a standalone journal only.
 pub(crate) const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS conversation_matrix_publication_holds(
     entry_session INTEGER PRIMARY KEY REFERENCES sessions(id),cutover_id TEXT NOT NULL,
     actor TEXT NOT NULL,acquired_at_ms INTEGER NOT NULL,
-    mode TEXT NOT NULL CHECK(mode IN ('closed','drain')),changed_at_ms INTEGER NOT NULL);";
+    mode TEXT NOT NULL CHECK(mode IN ('closed','drain')),changed_at_ms INTEGER NOT NULL);
+    CREATE TRIGGER IF NOT EXISTS conversation_matrix_publication_hold_guard
+    BEFORE INSERT ON conversation_matrix_publications
+    WHEN EXISTS(SELECT 1 FROM conversation_matrix_publication_holds h
+      WHERE h.entry_session=NEW.entry_session AND (h.mode='closed' OR NEW.completion_json IS NULL))
+    BEGIN SELECT RAISE(ABORT,'Publication admission is paused for this conversation: a publication hold holds it'); END;";
 
 /// A cutover id is an operator-chosen label: bounded, printable, no spaces.
 pub fn valid_cutover_id(id: &str) -> bool {
@@ -49,9 +64,11 @@ pub fn read(conn: &Connection, session: i64) -> Result<Option<Value>> {
         .optional()?)
 }
 
-/// Refuses a new part while a hold forbids it (called inside the commit's
-/// transaction, so no acquire can come between this and the write).
-pub(crate) fn admits(conn: &Connection, session: i64, completion: bool) -> Result<()> {
+/// Refuses a new part while a hold forbids it. The host calls it from the
+/// commit's admission callback, inside the commit's transaction, so no
+/// acquire can come between this and the write; the journal's trigger
+/// refuses the same parts for any writer.
+pub fn admits(conn: &Connection, session: i64, completion: bool) -> Result<()> {
     let held: Option<(String, String)> = conn
         .query_row(
             "SELECT cutover_id,mode FROM conversation_matrix_publication_holds WHERE entry_session=?1",
@@ -79,7 +96,8 @@ fn reply(conn: &Connection, session: i64, changed: bool) -> Result<Value> {
 }
 
 /// Places a `closed` hold, or confirms that this cutover already holds
-/// (keeping its attribution, time and mode). Another cutover's hold refuses.
+/// (keeping its attribution, time and mode, so a repeat preserves `drain`).
+/// Another cutover's hold refuses.
 pub fn acquire(
     conn: &mut Connection,
     session: i64,
@@ -107,6 +125,8 @@ pub fn acquire(
         back["hold"]["cutover_id"] == cutover_id,
         "Publication hold did not read back"
     );
+    // A repeated acquire keeps the hold as it is, `drain` included: after a
+    // recovery, `close` (and `status`) establishes `closed`.
     Ok(back)
 }
 
@@ -137,8 +157,10 @@ pub fn set_mode(
     };
     tx.commit()?;
     let back = reply(conn, session, changed)?;
+    // Both the owner and the mode: another cutover cannot have taken it
+    // between the commit and this read without this one noticing.
     anyhow::ensure!(
-        back["hold"]["mode"] == mode,
+        back["hold"]["cutover_id"] == cutover_id && back["hold"]["mode"] == mode,
         "Publication hold did not read back"
     );
     Ok(back)

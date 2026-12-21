@@ -315,11 +315,6 @@ const RULES: &[(&str, Class, &str)] = &[
         "entry_session=:s",
     ),
     (
-        "conversation_matrix_publication_holds",
-        C("C7 publications"),
-        "entry_session=:s",
-    ),
-    (
         "interaction_artifacts",
         C("C7 artifacts"),
         "source_session=:s",

@@ -1,11 +1,11 @@
 //! `daimon-entry rollback-check <config.json>` (#1844): whether an entry of a
-//! release before #1844 may take this conversation over, checked at rest with
+//! earlier release may take this conversation over, checked at rest with
 //! this entry stopped. That entry would hand a kept file to the harness as is
 //! (and fail on one over 50 MB), cannot read the receipts of a file that was
 //! kept or is being written down, gives up a document it finds downloaded
 //! with no receipt yet (only the journal names it then), and refuses the new
-//! settings. Nothing is
-//! written: the core store is read from a private copy, without outputs. What
+//! settings, and has no operation for a durable publication hold (#1829).
+//! Nothing is written: the core store is read from a private copy, without outputs. What
 //! cannot be inspected is an error, never a pass. Exit 0 when nothing blocks.
 
 use std::io::ErrorKind;
@@ -83,7 +83,50 @@ pub(crate) fn check(path: &Path) -> Result<Vec<String>, String> {
             "original {id} carries a kept file and is not settled"
         ));
     }
+    blockers.extend(publication_holds(&config)?);
     Ok(blockers)
+}
+
+/// The durable publication hold (#1829, review of #1862): an earlier entry
+/// has no admission for it and no operation to drain, close or release it.
+/// The journal's own trigger still refuses the parts it forbids, but a held
+/// journal stays with a release that knows the hold; it is never cleared to
+/// let a downgrade through. A journal that is not there holds nothing; one
+/// that cannot be read is an error.
+fn publication_holds(config: &Config) -> Result<Vec<String>, String> {
+    let journal = config.dir.join("publications.sqlite");
+    if !there(&journal)? {
+        return Ok(Vec::new());
+    }
+    let failed = |e: rusqlite::Error| format!("{}: {e}", journal.display());
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let conn = Connection::open_with_flags(&journal, flags).map_err(failed)?;
+    conn.busy_timeout(Duration::from_secs(10)).map_err(failed)?;
+    let known: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='conversation_matrix_publication_holds')",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(failed)?;
+    if !known {
+        return Ok(Vec::new());
+    }
+    let mut rows = conn
+        .prepare("SELECT cutover_id, mode FROM conversation_matrix_publication_holds ORDER BY entry_session")
+        .map_err(failed)?;
+    let held: Vec<(String, String)> = rows
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .and_then(Iterator::collect)
+        .map_err(failed)?;
+    Ok(held
+        .into_iter()
+        .map(|(id, mode)| {
+            format!(
+                "publication hold {id} ({mode}) holds this conversation's journal: an earlier entry neither enforces nor releases it; keep this release until that cutover releases it"
+            )
+        })
+        .collect())
 }
 
 /// The receipts of the files being read. Only a directory that is not there
