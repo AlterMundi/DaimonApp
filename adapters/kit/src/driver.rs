@@ -124,6 +124,9 @@ pub enum Native {
     NeverRan,
     /// The drafts so far were provisional: only the parts are the answer.
     DraftsOver,
+    /// A new top-level native message begins (not a subagent's): a draft
+    /// before it is not this message's, nor its evidence (#1846 r7).
+    MessageStarted,
     /// The answer to a steer, by its attempt: equal texts are different
     /// messages.
     SteerAck {
@@ -2087,6 +2090,15 @@ impl<B: Backend> Driver<B> {
                     self.forget_draft();
                 }
             }
+            // Outside any turn, the pending draft of an earlier message that
+            // no part finalized is provisional and dropped with its evidence,
+            // as a draft is replaced in a turn; wakes and the parts written
+            // stay (#1846 r7). In a turn its next text replaces the draft.
+            Native::MessageStarted => {
+                if !self.in_turn() {
+                    self.forget_draft();
+                }
+            }
             Native::Text(draft) => {
                 self.seen();
                 // An empty chunk is no evidence that the model started.
@@ -3040,6 +3052,162 @@ mod tests {
             }
         }
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// The late texts outside any turn, by text: each with its turn.
+    fn lates(d: &Driver<Stub>) -> Vec<(String, Option<String>)> {
+        let late = d.journal.late.iter();
+        late.map(|l| (l.text.clone(), l.turn.as_ref().map(|t| t.0.clone())))
+            .collect()
+    }
+
+    /// A driver idle outside any turn: T0's wake if `t0`, then a top-level
+    /// message drafts "already here", then T1's wake, after its last byte.
+    fn drafted_then_woken(t0: bool) -> Driver<Stub> {
+        let mut d = idle();
+        d.started_by.insert("tool0".into(), TurnId::new("t0"));
+        d.started_by.insert("tool1".into(), TurnId::new("t1"));
+        if t0 {
+            d.native(Native::Woken(Some("tool0".into())));
+        }
+        d.native(Native::MessageStarted);
+        d.native(Native::Working);
+        d.native(Native::Text("already here".into()));
+        d.native(Native::Woken(Some("tool1".into())));
+        d
+    }
+
+    /// The review's closing probe (#1846 r7), as the Claude parser now
+    /// gives each path: an assistant frame then the result; the Stop hook's
+    /// last message (no assistant frame) then the result; the result alone.
+    /// The final part is attributed with its draft's evidence before the
+    /// drafts' end drops it: T0, or nobody without T0's wake, never T1.
+    #[test]
+    fn every_closing_path_attributes_the_final_part_with_its_drafts_evidence() {
+        let part = || Native::Part("already here".into());
+        let paths: [(&str, Vec<Native>); 3] = [
+            (
+                "assistant, then result",
+                vec![part(), Native::DraftsOver, Native::Ended(End::Completed)],
+            ),
+            (
+                "stop hook, then result",
+                vec![
+                    part(),
+                    Native::DraftsOver,
+                    Native::StopHook("h1".into()),
+                    Native::DraftsOver,
+                    Native::Ended(End::Completed),
+                ],
+            ),
+            (
+                "result alone",
+                vec![part(), Native::DraftsOver, Native::Ended(End::Completed)],
+            ),
+        ];
+        for t0 in [true, false] {
+            for (name, events) in &paths {
+                let mut d = drafted_then_woken(t0);
+                for e in events.clone() {
+                    d.native(e);
+                }
+                let origin = t0.then(|| "t0".to_string());
+                assert_eq!(
+                    lates(&d),
+                    [("already here".to_string(), origin)],
+                    "t0 {t0}, {name}"
+                );
+            }
+        }
+    }
+
+    /// The review's message probe (#1846 r7): after the draft and T1's wake,
+    /// a new top-level message writes the same words, or fresh ones, and its
+    /// assistant frame finalizes them. Equal words in another message are
+    /// not the first message's evidence: both wakes are outstanding (None),
+    /// or only T1's (T1).
+    #[test]
+    fn a_new_message_with_the_same_words_does_not_inherit_the_earlier_turn() {
+        for t0 in [true, false] {
+            for text in ["already here", "fresh text"] {
+                let mut d = drafted_then_woken(t0);
+                d.native(Native::MessageStarted);
+                d.native(Native::Working);
+                d.native(Native::Text(text.into()));
+                d.native(Native::Part(text.into()));
+                d.native(Native::DraftsOver);
+                d.native(Native::Ended(End::Completed));
+                let origin = (!t0).then(|| "t1".to_string());
+                assert_eq!(lates(&d), [(text.to_string(), origin)], "t0 {t0}, {text}");
+            }
+        }
+    }
+
+    /// The adversarial pass over the other ways a draft ends (#1846 r7).
+    #[test]
+    fn a_draft_ends_with_its_own_evidence_however_it_ends() {
+        let t0 = || Some("t0".to_string());
+        // Extended after T1's wake: the bytes it adds may be T1's.
+        let mut d = drafted_then_woken(true);
+        d.native(Native::Text("already here, and more".into()));
+        d.native(Native::Part("already here, and more".into()));
+        d.native(Native::Ended(End::Completed));
+        assert_eq!(
+            lates(&d),
+            [("already here, and more".into(), None)],
+            "extended"
+        );
+        // A genuine discard: no part, so nothing is written, and the wakes stay.
+        let mut d = drafted_then_woken(true);
+        d.native(Native::DraftsOver);
+        d.native(Native::Ended(End::Completed));
+        assert!(lates(&d).is_empty(), "discarded: {:?}", lates(&d));
+        // Interrupted: the draft is kept with its own evidence.
+        let mut d = drafted_then_woken(true);
+        d.native(Native::Ended(End::Interrupted));
+        assert_eq!(lates(&d), [("already here".into(), t0())], "interrupted");
+        // A new message that writes nothing drops the old draft, not the wakes:
+        // the next report has both behind it.
+        let mut d = drafted_then_woken(true);
+        d.native(Native::MessageStarted);
+        d.native(Native::Part("Only B".into()));
+        d.native(Native::Ended(End::Completed));
+        assert_eq!(lates(&d), [("Only B".into(), None)], "a new message");
+        // A part already written keeps its turn across a later message.
+        let mut d = drafted_then_woken(true);
+        d.native(Native::Part("already here".into()));
+        d.native(Native::MessageStarted);
+        d.native(Native::Text("Only B".into()));
+        d.native(Native::Ended(End::Completed));
+        assert_eq!(
+            lates(&d),
+            [("already here".into(), t0()), ("Only B".into(), None)],
+            "parts kept"
+        );
+    }
+
+    /// In a turn, a new message changes nothing of the turn's answer: its
+    /// drafts and parts are the turn's, as before (#1846 r7).
+    #[test]
+    fn a_message_boundary_in_a_turn_keeps_its_answer() {
+        let mut d = idle();
+        let mut a = Active::new(TurnId::new("t2"), false);
+        a.committed = true;
+        d.turn = Some(a);
+        d.native(Native::Echoed);
+        d.native(Native::MessageStarted);
+        d.native(Native::Text("first".into()));
+        d.native(Native::Part("first".into()));
+        d.native(Native::MessageStarted);
+        d.native(Native::Text("second".into()));
+        d.native(Native::Part("second".into()));
+        d.native(Native::DraftsOver);
+        let daimon_core::model::TurnResult::Completed { parts, .. } = d.completed() else {
+            panic!("not completed")
+        };
+        let texts: Vec<_> = parts.iter().map(|p| p.text.as_str()).collect();
+        assert_eq!(texts, ["first", "second"]);
+        assert!(lates(&d).is_empty());
     }
 
     /// A person's turn whose prompt the native session read takes the hold

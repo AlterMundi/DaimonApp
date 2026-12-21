@@ -744,6 +744,9 @@ impl Sdk {
                 }
                 if e["type"] == "message_start" {
                     self.draft.clear();
+                    // The kit's draft ends here too: words of another native
+                    // message are never its evidence (#1846 r7).
+                    out.push(Native::MessageStarted);
                 }
                 if e["type"] == "content_block_delta" && e["delta"]["type"] == "text_delta" {
                     self.draft
@@ -861,15 +864,18 @@ impl Sdk {
 
     /// The turn's final text as its end gives it: part of the answer unless
     /// its last message, or the end of that message, said exactly the same
-    /// (`echoes`). The drafts were provisional.
+    /// (`echoes`). The drafts were provisional: they are over after that
+    /// final part, which the kit attributes with its draft's evidence; with
+    /// no part they are dropped (#1846 r7).
     fn said(&mut self, last: &Value) -> Vec<Native> {
-        let mut out = vec![Native::DraftsOver];
+        let mut out = Vec::new();
         let t = last.as_str().unwrap_or_default();
         let given = (0..self.last.len()).any(|i| echoes(&self.last[i..], t));
         if !given && !t.trim().is_empty() {
             self.last = vec![t.to_string()];
             out.push(Native::Part(t.to_string()));
         }
+        out.push(Native::DraftsOver);
         out
     }
 

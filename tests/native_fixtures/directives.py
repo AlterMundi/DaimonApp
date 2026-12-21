@@ -26,7 +26,9 @@ KEYS = {'step_words', 'steer_late', 'steer_order', 'start_reply_late', 'reply', 
         # reports for both), wake=early notifies before the turn's own result,
         # wake=thinking does too and then only thinks outside any turn;
         # wake=overtaken drafts its whole text, then the other pending
-        # jobs notify, then the same text is final;
+        # jobs notify, then the same text is final (overtaken_hook: only in
+        # the Stop hook and the result; overtaken_result: only in the
+        # result; remessage: a new message writes and finalizes it again);
         # wake_anon names no tool, wake_text is what it says.
         # deaf: the harness never hears an interrupt; approval: Codex asks to
         # run a command, and approval.json keeps the answer.

@@ -648,17 +648,29 @@ class Sdk(Harness):
         if d.get('wake') == 'notice':
             return
         self.said = '' if d.get('wake') == 'silent' else d.get('wake_text') or 'Background report'
-        if self.said and d.get('wake') == 'overtaken':
+        how = d.get('wake')
+        if self.said and how in ('overtaken', 'overtaken_hook', 'overtaken_result', 'remessage'):
             # Its whole text is drafted; the other jobs' notifications arrive
             # after its last byte, before that same text is final: they
-            # explain none of it (#1846 r6).
+            # explain none of it (#1846 r6). It is final in an assistant
+            # frame, only in the Stop hook's last message and the result, or
+            # only in the result (#1846 r7). With remessage, a new message
+            # writes the same words and finalizes them: they are not the
+            # first message's (#1846 r7).
             self.draft(self.said)
             for w in list(self.wakes):
                 self.wakes.remove(w)
                 self.tasks()
                 self.notified(*w[1:])
-            self.answer_part(self.said)
-        elif self.said:
+            if how == 'remessage':
+                self.draft(self.said)
+            if how in ('overtaken', 'remessage'):
+                self.answer_part(self.said)
+            if how != 'overtaken_result':
+                self.stop_hook(False)
+            self.finished()
+            return
+        if self.said:
             self.draft('Reading the result')
             time.sleep(float(d.get('wake_slow') or 0) / 1000.0)
             self.answer_part(self.said)

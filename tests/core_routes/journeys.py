@@ -578,7 +578,13 @@ def j16_wakes(route):
                                    ('wake=early', '', None), ('wake=thinking', '', None),
                                    # #1846 r6: the second job notifies after the first report's
                                    # whole text was drafted, before it is final: it is the first's.
-                                   ('wake=overtaken', 'background=30000', '200')):
+                                   ('wake=overtaken', 'background=30000', '200'),
+                                   # #1846 r7: final with no assistant frame, through the Stop
+                                   # hook or the result alone: the same; a new message with the
+                                   # same words is not the first's: both wakes are behind it.
+                                   ('wake=overtaken_hook', 'background=30000', '200'),
+                                   ('wake=overtaken_result', 'background=30000', '200'),
+                                   ('wake=remessage', 'background=30000', None)):
         e = entry(route)
         try:
             for i, (who, how) in enumerate((('200', first), ('300', second))):
