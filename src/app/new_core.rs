@@ -181,6 +181,7 @@ pub(super) fn routed_from_telegram(source: &crate::interaction::SourceInput) -> 
 /// answers it in its own topic, with the human's authority, and shows there
 /// what was routed. `return` names the topic's own Telegram home: an answer
 /// at the routing topic would need a writer there that the target has not.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn telegram_route(
     app: &App,
     instruction: &str,
@@ -189,6 +190,7 @@ pub(super) fn telegram_route(
     human: i64,
     from: SessionKey,
     message: i64,
+    files: usize,
 ) -> Value {
     let from_name = app
         .shared
@@ -197,10 +199,20 @@ pub(super) fn telegram_route(
         .ok()
         .flatten()
         .and_then(|s| s.session_title);
-    route_item(instruction, dedup, text, human, from, from_name, message)
+    route_item(
+        instruction,
+        dedup,
+        text,
+        human,
+        from,
+        from_name,
+        message,
+        files,
+    )
 }
 
 /// The item itself (see [`telegram_route`]).
+#[allow(clippy::too_many_arguments)]
 fn route_item(
     instruction: &str,
     dedup: &str,
@@ -209,15 +221,22 @@ fn route_item(
     from: SessionKey,
     from_name: Option<String>,
     message: i64,
+    files: usize,
 ) -> Value {
     let from_key = format!("{}:{}", from.chat_id, from.thread_id);
-    json!({
+    let mut item = json!({
         "instruction": instruction, "dedup": dedup, "text": text, "author": human,
         "route": {
             "from": from_key, "from_name": from_name, "surface": "telegram",
             "origin": {"surface": "telegram", "conversation": from_key, "message": message.to_string()},
         },
-    })
+    });
+    // The files it brought, which the route does not carry: said to the
+    // topic that answers it (#1851 review r2).
+    if files > 0 {
+        item["route"]["files_omitted"] = json!(files);
+    }
+    item
 }
 
 /// The files and the selected picture an app original brings, staged beside
@@ -553,6 +572,7 @@ mod route_tests {
             SessionKey::new(-100, Some(7)),
             Some("Integradora".into()),
             55,
+            0,
         );
         assert_eq!(
             item,
@@ -560,5 +580,18 @@ mod route_tests {
                    "route": {"from": "-100:7", "from_name": "Integradora", "surface": "telegram",
                              "origin": {"surface": "telegram", "conversation": "-100:7", "message": "55"}}})
         );
+        // SabioAstra r2 (#1851): the files it brought are said, never dropped
+        // silently.
+        let item = route_item(
+            "i2",
+            "instruction:i2",
+            "mirá esto",
+            100,
+            SessionKey::new(-100, Some(7)),
+            None,
+            56,
+            3,
+        );
+        assert_eq!(item["route"]["files_omitted"], 3);
     }
 }

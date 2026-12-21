@@ -19,8 +19,9 @@ R4. new -> old: a target the old engine owns is asked through the old
 R5. old -> new: the item the old Gateway journals for a human's Telegram
     message routed from its general (`new_core::telegram_route`) is answered
     by the new core in its own topic, as the human's.
-R6. a route to the general itself, or to a key of another chat, is refused
-    and told; nothing is journaled.
+R6. a route to the general itself, to a key of another chat, or to a
+    registered topic of another chat the new engine owns (by title or key),
+    is refused and told; nothing is journaled.
 
 usage: j_routes.py <daimon-test-entry> <daimon-reference-adapter>
 (daimon-entry and daimon-engine-flag are taken from beside them)
@@ -181,7 +182,17 @@ def refused():
         wait('told', lambda: told(alpha, 'it names this conversation itself'), 30)
         alpha.say('Elsewhere [fixture:route=-5:3]')
         wait('told', lambda: told(alpha, 'names a conversation of another chat'), 30)
-        assert [r['state']['state'] for r in routes(alpha)] == ['refused', 'refused']
+        # A registered topic of another chat that the new engine owns, by its
+        # title and by its key (SabioAstra r2): refused all the same.
+        with contextlib.closing(sqlite3.connect(flag, timeout=10)) as db, db:
+            db.execute("INSERT INTO conversations(id, name, at) VALUES('-5:4', 'Faraway', 0)")
+            db.execute("INSERT INTO owners(conversation, engine, revision, position, changed_at) "
+                       "VALUES('-5:4', 'new', 0, 0, 0)")
+        alpha.say('Far by title [fixture:route=Faraway]')
+        wait('told by title', lambda: told(alpha, 'is a conversation of another chat'), 30)
+        alpha.say('Far by key [fixture:route=-5:4]')
+        wait('told by key', lambda: len(told(alpha, 'is a conversation of another chat')) == 2, 30)
+        assert [r['state']['state'] for r in routes(alpha)] == ['refused'] * 4
         assert not rows(flag, "SELECT 1 FROM journal WHERE dedup LIKE 'instruction:route-%'")
         assert not routed_at(beta)
 

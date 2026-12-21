@@ -743,6 +743,82 @@ fn a_route_whose_surface_origin_and_return_disagree_reaches_no_surface() {
     }
 }
 
+/// `SabioAstra` r2 (#1851): her receiving probes. A Web origin answered at
+/// another app address, a return of only the surface, the author `"0"`, a
+/// Telegram route with an empty origin or a Matrix origin, or one whose
+/// origin is not its router: none reaches a surface. A Tribu message the
+/// router answered at its Telegram home is still taken.
+#[test]
+fn a_route_is_answered_only_where_it_came_from() {
+    let tg = json!({"surface": "telegram", "conversation": "100:7", "message": "55"});
+    let web = json!({"surface": "web", "conversation": "100:7", "message": "in-5"});
+    let routed = |surface: &str, author: Value, origin: Value, ret: Option<Value>| {
+        let mut p = json!({"instruction": "i9", "text": "x", "author": author,
+                           "route": {"from": "100:7", "surface": surface, "origin": origin}});
+        if let Some(r) = ret {
+            p["return"] = r;
+        }
+        p
+    };
+    for p in [
+        routed(
+            "web",
+            json!(100),
+            web.clone(),
+            Some(json!({"surface": "web", "conversation": "100:9", "message": "in-88"})),
+        ),
+        routed(
+            "web",
+            json!(100),
+            web.clone(),
+            Some(json!({"surface": "web"})),
+        ),
+        routed(
+            "web",
+            json!(100),
+            json!({"surface": "web", "conversation": "100:7"}),
+            Some(json!({"surface": "web", "conversation": "100:7"})),
+        ),
+        routed("telegram", json!("0"), tg.clone(), None),
+        routed("telegram", json!(0), tg.clone(), None),
+        routed("telegram", json!(100), json!({}), None),
+        routed(
+            "telegram",
+            json!(100),
+            json!({"surface": "matrix", "conversation": "100:7", "message": "$e"}),
+            None,
+        ),
+        routed(
+            "telegram",
+            json!(100),
+            json!({"surface": "telegram", "conversation": "100:9", "message": "55"}),
+            None,
+        ),
+    ] {
+        assert!(
+            matches!(
+                item(
+                    &config(),
+                    &entry(EntryPoint::SessionRequest, IngressKind::Return, p.clone())
+                ),
+                Item::Refused(_)
+            ),
+            "{p}"
+        );
+    }
+    let Item::Routed(o, Some(_)) = item(
+        &config(),
+        &entry(
+            EntryPoint::SessionRequest,
+            IngressKind::Return,
+            routed("matrix", json!("100"), tg, None),
+        ),
+    ) else {
+        panic!("a Tribu message answered at its router's Telegram home is taken")
+    };
+    assert_eq!(o.surface, Surface::Matrix);
+}
+
 #[test]
 fn omitted_files_are_said_to_the_target() {
     let p = json!({"instruction": "i8", "text": "mirá esto", "author": 100,

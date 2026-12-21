@@ -372,3 +372,84 @@ fn a_route_proven_unsent_is_open_again_and_files_are_said() {
         "{msgs:?}"
     );
 }
+
+/// `SabioAstra` r2 (#1851): a file without a caption has no words to hand
+/// on; a route carries none of its files, so it is refused before anything
+/// is recorded.
+#[test]
+fn a_message_without_words_is_not_routed() {
+    use daimon_core::engine::Incoming;
+    use daimon_core::model::{Attachment, Audience, InputKind, ReturnAddress};
+    let mut s = sim(false);
+    let sid = s.conversation("c1", "alpha");
+    let t = s.t();
+    s.core
+        .receive(
+            t,
+            Incoming {
+                conversation: c("c1"),
+                author: common::human(),
+                surface: Surface::Telegram,
+                kind: InputKind::File,
+                text: String::new(),
+                attachments: vec![Attachment {
+                    name: "a.jpg".into(),
+                    media_type: "image/jpeg".into(),
+                    bytes: 1,
+                    digest: daimon_core::files::digest(b"a"),
+                }],
+                return_address: ReturnAddress {
+                    surface: Surface::Telegram,
+                    conversation: "c1".into(),
+                    message: Some("6".into()),
+                },
+                audience: Audience::Everyone,
+                wake: WakeClass::Evidence,
+                dedup: Some("tg:6".into()),
+                envelope: None,
+            },
+        )
+        .unwrap();
+    s.drain();
+    let (turn, _) = s.start(&sid);
+    let reply = route(&mut s, &sid, &turn, "k", "Rewrite");
+    assert!(
+        matches!(
+            reply,
+            ControllerReply::Refused {
+                reason: ControllerRefusal::InvalidArguments
+            }
+        ),
+        "{reply:?}"
+    );
+    assert!(s.core.routes().is_empty());
+}
+
+/// `SabioAstra` r2 (#1851): a Stop marks a route being handed on withdrawn in
+/// its own write, and a Resume does not clear it; proven unsent, it is
+/// withdrawn, never opened again.
+#[test]
+fn a_stop_marks_a_route_being_handed_on_and_a_resume_keeps_it() {
+    let mut s = sim(false);
+    let sid = s.conversation("c1", "alpha");
+    s.say("c1", "for Rewrite");
+    let (turn, _) = s.start(&sid);
+    let r = id(&route(&mut s, &sid, &turn, "k", "Rewrite"));
+    let t = s.t();
+    s.core
+        .route_handing(t, &r, "100:8".into(), "key".into())
+        .unwrap();
+    s.complete(&sid, &turn, "done");
+    let t = s.t();
+    s.core.stop(t, &c("c1"), &common::human()).unwrap();
+    let t = s.t();
+    s.core.resume(t, &c("c1")).unwrap();
+    assert!(s.core.routes()[0].withdrawn);
+    let t = s.t();
+    s.core.route_unsent(t, &r).unwrap();
+    assert!(
+        matches!(state(&s, &r), RouteState::Refused { ref reason } if reason.contains("stopped")),
+        "{:?}",
+        state(&s, &r)
+    );
+}

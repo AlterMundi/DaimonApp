@@ -100,6 +100,12 @@ impl Core {
         {
             return refused(ControllerRefusal::OutOfScope);
         }
+        // A route carries the human's words, never their files: a message
+        // with no words (a file without a caption) has nothing to hand on
+        // (#1851 review r2).
+        if original.text.trim().is_empty() {
+            return refused(ControllerRefusal::InvalidArguments);
+        }
         let call_key = call.map_or_else(
             || format!("{}/{}", turn.id.0, original.id.0),
             |c| format!("{}/{c}", turn.id.0),
@@ -129,6 +135,7 @@ impl Core {
             created_at: self.now,
             told: false,
             files: original.attachments.len(),
+            withdrawn: false,
         });
         self.emit(EventKind::Route {
             route: id.clone(),
@@ -190,6 +197,9 @@ impl Core {
     /// Proven not written at the destination it chose (the old engine owns
     /// it now): the route is open again, to be resolved again.
     pub fn route_unsent(&mut self, now: Timestamp, id: &RouteId) -> Result<(), CoreError> {
+        if self.state.routes.get(id).is_some_and(|r| r.withdrawn) {
+            return self.route_refused(now, id, WITHDRAWN.into());
+        }
         self.route_step(now, id, |s| match s {
             RouteState::Handing { .. } => Some(RouteState::Requested),
             _ => None,
@@ -335,10 +345,27 @@ impl Core {
 
     /// A Stop withdraws, in its own write, the routes of the stopped
     /// conversation the entry has not started to hand on; the conversation
-    /// is told. One being handed on (`handing`) is not withdrawn here: it
-    /// may be in its destination's journal already, so the entry settles it
-    /// by what that journal holds under its key (#1851 review).
+    /// is told. One being handed on (`handing`) may be in its destination's
+    /// journal already: the Stop marks it withdrawn in the same write, and
+    /// the entry settles it by what that journal holds under its key (found:
+    /// admitted; proven absent: withdrawn, never written, even after a
+    /// Resume; #1851 review r2).
     pub(crate) fn withdraw_routes(&mut self, conversation: &ConversationId) {
+        let handing: Vec<Route> = self
+            .state
+            .routes
+            .values()
+            .filter(|r| {
+                &r.conversation == conversation
+                    && matches!(r.state, RouteState::Handing { .. })
+                    && !r.withdrawn
+            })
+            .cloned()
+            .collect();
+        for mut r in handing {
+            r.withdrawn = true;
+            self.put_route(r);
+        }
         let requested: Vec<Route> = self
             .state
             .routes

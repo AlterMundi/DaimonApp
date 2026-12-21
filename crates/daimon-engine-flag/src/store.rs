@@ -15,7 +15,7 @@ use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, 
 use serde_json::{Value, json};
 
 use crate::handover::{Handover, Step, StopOutcome, WriterEvidence};
-use crate::journal::{Admission, EntryPoint, IngressKind, JournalEntry};
+use crate::journal::{Admission, EntryPoint, IngressKind, JournalEntry, OwnedAdmission};
 use crate::{ConversationKey, Engine, FlagError, Owner};
 
 /// 2: `obligations.epoch` and `obligations.withdrawn_at` (review r10)
@@ -575,6 +575,57 @@ impl FlagStore {
         Ok(admission)
     }
 
+    /// An item only `owner` reads (a human message routed to a conversation
+    /// of the new engine, #1826), in one transaction with the check that
+    /// `owner` owns the conversation and no handover of it is in progress.
+    /// An item already there under `dedup` is found whoever owns it now;
+    /// otherwise nothing is written unless the check holds.
+    #[allow(clippy::too_many_arguments)]
+    pub fn admit_owned(
+        &mut self,
+        key: &ConversationKey,
+        owner: Engine,
+        entry: EntryPoint,
+        kind: IngressKind,
+        dedup: &str,
+        payload: &Value,
+        now: u64,
+    ) -> Result<OwnedAdmission, FlagError> {
+        let tx = self.tx()?;
+        expire_in(&tx, now)?;
+        let existing: Option<i64> = tx
+            .query_row(
+                "SELECT seq FROM journal WHERE conversation = ?1 AND dedup = ?2",
+                params![key.as_str(), dedup],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let outcome = if let Some(seq) = existing {
+            OwnedAdmission::Journaled {
+                seq: u(seq),
+                duplicate: true,
+            }
+        } else if handover_of(&tx, key)?.is_some() {
+            OwnedAdmission::Handover
+        } else {
+            let current = owner_in(&tx, key)?.engine;
+            if current == owner {
+                tx.execute(
+                    "INSERT INTO journal(conversation, entry, kind, dedup, payload, at) VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
+                    params![key.as_str(), entry.as_str(), kind.as_str(), dedup, payload.to_string(), i(now)],
+                )?;
+                OwnedAdmission::Journaled {
+                    seq: u(tx.last_insert_rowid()),
+                    duplicate: false,
+                }
+            } else {
+                OwnedAdmission::Owner(current)
+            }
+        };
+        tx.commit()?;
+        Ok(outcome)
+    }
+
     /// A direct admission for an operation that is answered synchronously
     /// and cannot wait in the journal (a controller call of the session):
     /// granted only when `receiving` owns the conversation, no handover is
@@ -970,6 +1021,7 @@ impl FlagStore {
         let tx = self.tx()?;
         let n = tx.execute(
             "DELETE FROM journal WHERE at < ?1 AND applied = 1
+               AND dedup NOT LIKE 'instruction:route-%'
                AND NOT EXISTS(SELECT 1 FROM handovers h WHERE h.conversation = journal.conversation)
                AND seq <= COALESCE((SELECT position FROM cursors c WHERE c.conversation = journal.conversation
                    AND c.engine = COALESCE((SELECT engine FROM owners o WHERE o.conversation = journal.conversation), 'old')), 0)",
@@ -1004,6 +1056,19 @@ impl FlagStore {
         // Crosscheck review: the owner settles an open stop before it lets go.
         if crate::intent::stop_open(&tx, key)? {
             return Err(FlagError::StopSettling(key.clone()));
+        }
+        // #1826: a routed human message only the new engine reads is applied
+        // there before the conversation moves to the old engine.
+        if to == Engine::Old {
+            let routed: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM journal WHERE conversation = ?1 AND applied = 0
+                   AND (dedup LIKE 'instruction:route-%' OR json_extract(payload, '$.route') IS NOT NULL)",
+                params![key.as_str()],
+                |r| r.get(0),
+            )?;
+            if routed > 0 {
+                return Err(FlagError::RoutesPending(key.clone(), u(routed)));
+            }
         }
         let n: i64 = tx.query_row("SELECT COUNT(*) FROM history", [], |r| r.get(0))?;
         let h = Handover {

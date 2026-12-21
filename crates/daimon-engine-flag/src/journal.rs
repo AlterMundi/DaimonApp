@@ -140,3 +140,24 @@ pub enum Admission {
         handover: bool,
     },
 }
+
+/// An item for the conversation's owner, written only while `owner` owns it
+/// with no handover in progress ([`crate::FlagStore::admit_owned`], #1826):
+/// one the owner could not read is never left for another engine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OwnedAdmission {
+    /// The item is in the journal: written now, or found under its key
+    /// (`duplicate`), whoever owns the conversation now.
+    Journaled {
+        /// Its position.
+        seq: u64,
+        /// It was already there under the same key.
+        duplicate: bool,
+    },
+    /// A handover of the conversation is in progress: nothing was written;
+    /// ask again once it ends.
+    Handover,
+    /// Another engine owns the conversation: nothing was written, and no
+    /// item is there under the key.
+    Owner(crate::Engine),
+}

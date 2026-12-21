@@ -1086,6 +1086,11 @@ pub struct Route {
     /// target and in the receipt.
     #[serde(default, skip_serializing_if = "is_zero_usize")]
     pub files: usize,
+    /// A Stop came while it was being handed on (#1851 review r2): it may
+    /// still be found in its destination's journal, but nothing is written
+    /// there any more, even after a Resume.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub withdrawn: bool,
 }
 
 #[allow(clippy::trivially_copy_pass_by_ref)]

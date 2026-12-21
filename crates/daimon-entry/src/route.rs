@@ -30,7 +30,7 @@ use daimon_core::host::HostHandle;
 use daimon_core::ids::Timestamp;
 use daimon_core::model::{Author, Route, RouteState, Surface};
 use daimon_core::{Core, CoreError};
-use daimon_engine_flag::{Admission, ConversationKey, Engine, EntryPoint, IngressKind};
+use daimon_engine_flag::{ConversationKey, Engine, EntryPoint, IngressKind, OwnedAdmission};
 use serde_json::{Value, json};
 
 use crate::{Config, Flag, call, ledger};
@@ -110,17 +110,23 @@ fn choose(
         Some((to, _)) if to.as_str() == home => {
             core.route_refused(now, &r.id, "it names this conversation itself".into())
         }
+        // Only a conversation of this chat, however it was named (#1851
+        // review r2; docs/core-rewrite-entry.md, the same-chat rule).
+        Some((to, _)) if !same_chat(home, to.as_str()) => {
+            core.route_refused(now, &r.id, other_chat(to.as_str()))
+        }
         Some((to, _)) => {
             // The same original already handed to that conversation under
             // another selector (`Rewrite`, `#rewrite`, `100:8`): its key is
             // the same, so nothing more is written; this route says so.
             let key = key(home, r, to.as_str());
+            let written = receipt(&key, to.as_str());
             if let Some(other) = core.routes().into_iter().find(|o| {
                 o.id != r.id
                     && o.conversation == r.conversation
                     && match &o.state {
                         RouteState::Handing { key: k, .. } => *k == key,
-                        RouteState::Admitted { receipt, .. } => receipt.contains(&key),
+                        RouteState::Admitted { receipt, .. } => *receipt == written,
                         _ => false,
                     }
             }) {
@@ -145,10 +151,13 @@ fn choose(
 
 /// A route being handed on to `target` under `key`: admitted once the item
 /// is in its journal (found there, or written now). After a Stop of this
-/// conversation nothing is written: an item found is still admitted (it is
+/// conversation, recorded on the route by the Stop itself, nothing is
+/// written, even after a Resume: an item found is still admitted (it is
 /// there, and its target answers it), none found is withdrawn, which is
-/// then true. A destination the old engine owns now proves nothing was
-/// written: the route is open again.
+/// then true. The item is written only while the new engine owns the
+/// target with no handover in progress, in the same transaction (#1851
+/// review r2): during a handover it waits; a destination the old engine
+/// owns proves nothing was written, and the route is open again.
 #[allow(clippy::too_many_arguments)]
 fn settle(
     core: &mut Core,
@@ -161,7 +170,7 @@ fn settle(
     key: &str,
 ) -> Result<(), CoreError> {
     let to = ConversationKey::new(target);
-    let receipt = format!("journal item {key} of {target}");
+    let receipt = receipt(key, target);
     let found = flag.with(|s| -> Result<bool, daimon_engine_flag::FlagError> {
         Ok(s.journal_applied(&to, key)?.is_some() || s.journal_outcome(&to, key)?.is_some())
     });
@@ -171,19 +180,24 @@ fn settle(
         // Not known now: it stays as it is, for the next pass.
         _ => return Ok(()),
     }
-    if core.stopped(&r.conversation) {
+    if r.withdrawn || core.stopped(&r.conversation) {
         return core.route_refused(
             now,
             &r.id,
             "the conversation was stopped before it was handed on".into(),
         );
     }
+    // A destination chosen before this rule (or recovered from elsewhere)
+    // is still held to it before anything is written.
+    if !same_chat(home, target) {
+        return core.route_refused(now, &r.id, other_chat(target));
+    }
     let instruction = key.strip_prefix("instruction:").unwrap_or(key);
     let body = payload(home, name, r, instruction, key);
     let admitted = flag.with(|s| {
-        s.admit(
+        s.admit_owned(
             &to,
-            Engine::Old,
+            Engine::New,
             EntryPoint::SessionRequest,
             IngressKind::Return,
             key,
@@ -192,13 +206,34 @@ fn settle(
         )
     });
     match admitted {
-        Some(Ok(Admission::Journaled { .. })) => core.route_admitted(now, &r.id, receipt),
-        Some(Ok(Admission::Direct { id, .. })) => {
-            let _ = flag.with(|s| s.release_direct(id));
-            core.route_unsent(now, &r.id)
-        }
+        Some(Ok(OwnedAdmission::Journaled { .. })) => core.route_admitted(now, &r.id, receipt),
+        Some(Ok(OwnedAdmission::Owner(_))) => core.route_unsent(now, &r.id),
+        // A handover of the target, or a store that cannot be read now: it
+        // waits, as it is, for the next pass.
         _ => Ok(()),
     }
+}
+
+/// What an admitted route records of its item: its exact identity, compared
+/// whole (never as a part of another key, #1851 review r2).
+fn receipt(key: &str, target: &str) -> String {
+    format!("journal item {key} of {target}")
+}
+
+/// Whether two conversation keys are topics of one chat; a key that names
+/// no chat is not.
+fn same_chat(home: &str, target: &str) -> bool {
+    match (
+        daimon_engine_flag::explicit_key(home),
+        daimon_engine_flag::explicit_key(target),
+    ) {
+        (Some((a, _)), Some((b, _))) => a == b,
+        _ => false,
+    }
+}
+
+fn other_chat(target: &str) -> String {
+    format!("{target} is a conversation of another chat; a route stays in this chat")
 }
 
 /// The key of a route's item in its destination's journal: one per
@@ -265,6 +300,16 @@ fn question(name: &str, r: &Route) -> String {
          to answer for the human. This request is shown in your topic; answer it there.]\n\n{}",
         r.text
     );
+    match r.files {
+        0 => {}
+        1 => text.push_str("\n\n[The message brought 1 file, which the route did not carry.]"),
+        n => {
+            let _ = write!(
+                text,
+                "\n\n[The message brought {n} files, which the route did not carry.]"
+            );
+        }
+    }
     if let Some(note) = &r.note {
         let _ = write!(
             text,

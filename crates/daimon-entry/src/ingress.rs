@@ -670,7 +670,9 @@ fn routed(config: &Config, p: &Value, text: &str, dedup: String) -> Item {
     // paired human when the item does not say (#1851 review).
     let author = match &p["author"] {
         Value::Number(n) if n.as_i64().is_some_and(|n| n > 0) => n.to_string(),
-        Value::String(s) if !s.trim().is_empty() && s.chars().all(|c| c.is_ascii_digit()) => {
+        Value::String(s)
+            if s.chars().all(|c| c.is_ascii_digit()) && s.parse::<u64>().is_ok_and(|n| n > 0) =>
+        {
             s.clone()
         }
         _ => {
@@ -696,26 +698,18 @@ fn routed(config: &Config, p: &Value, text: &str, dedup: String) -> Item {
         }
     };
     // Where it is answered follows from where it was written, and the item
-    // must say the same thing three ways: a message of the app comes from
-    // the app and returns to the app; any other message has no app return.
-    // Otherwise it reaches no surface at all.
-    let web_origin = r["origin"]["surface"] == "web";
-    let web_return_given = !p["return"].is_null();
-    let consistent = if surface == Surface::Web {
-        web_origin && p["return"]["surface"] == "web"
-    } else {
-        !web_origin && !web_return_given
-    };
-    if !consistent || !r["origin"].is_object() {
+    // must say the same thing three ways (#1851 review r2): a message of the
+    // app comes from the app (a conversation and an input) and returns to
+    // exactly that address; a Telegram message, or a Tribu message the
+    // router answered at its Telegram home, comes from the router's own
+    // Telegram home and has no app return. Anything else reaches no surface.
+    let Some(address) = route_address(surface, from, &r["origin"], &p["return"]) else {
         return Item::Refused(format!(
             "a routed instruction {dedup} whose surface, origin and return disagree"
         ));
-    }
-    let (address, post) = if p["return"]["surface"] == "web" {
-        match web_return(config, p, None) {
-            Some(address) => (address, None),
-            None => return Item::Refused(format!("a routed instruction {dedup} with no return")),
-        }
+    };
+    let (address, post) = if let Answered::App(address) = address {
+        (address, None)
     } else {
         let mut shown = plain(text, ROUTED_SHOWN);
         if shown.chars().count() < text.chars().count() {
@@ -765,6 +759,42 @@ fn routed(config: &Config, p: &Value, text: &str, dedup: String) -> Item {
         });
     }
     Item::Routed(Box::new(incoming), post)
+}
+
+/// Where a routed message is answered.
+enum Answered {
+    /// In the app, at this address.
+    App(ReturnAddress),
+    /// In this conversation's topic.
+    Topic,
+}
+
+/// Where a routed message is answered, when its surface, origin and return
+/// agree; `None` when they disagree.
+fn route_address(surface: Surface, from: &str, origin: &Value, ret: &Value) -> Option<Answered> {
+    let text = |v: &Value| {
+        v.as_str()
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_string)
+    };
+    let conversation = text(&origin["conversation"])?;
+    match (surface, origin["surface"].as_str()?) {
+        (Surface::Web, "web") => {
+            let message = text(&origin["message"])?;
+            let same = ret["surface"] == "web"
+                && text(&ret["conversation"]).as_deref() == Some(conversation.as_str())
+                && text(&ret["message"]).as_deref() == Some(message.as_str());
+            same.then_some(Answered::App(ReturnAddress {
+                surface: Surface::Web,
+                conversation,
+                message: Some(message),
+            }))
+        }
+        (Surface::Telegram | Surface::Matrix, "telegram") => {
+            (ret.is_null() && conversation == from).then_some(Answered::Topic)
+        }
+        _ => None,
+    }
 }
 
 /// What the envelope keeps of a route: where the message came from.

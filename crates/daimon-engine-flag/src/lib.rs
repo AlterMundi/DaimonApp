@@ -50,7 +50,7 @@ pub use gateway::{
 };
 pub use handover::{Handover, Step, StopOutcome, WriterEvidence};
 pub use intent::WithdrawalIntent;
-pub use journal::{Admission, EntryPoint, IngressKind, JournalEntry};
+pub use journal::{Admission, EntryPoint, IngressKind, JournalEntry, OwnedAdmission};
 pub use obligation::{EffectAdmission, Obligation, ObligationEvent, Request, request_content};
 // The shared contract: `EventKind` is its `Disposition`, `declaration` its
 // reader, `disposition` its rule (the old engine computes the rule's four
@@ -223,4 +223,12 @@ pub enum FlagError {
     /// progress: it may not take journal items.
     #[error("{1} does not own conversation {0} now")]
     NotOwner(ConversationKey, Engine),
+    /// Human messages routed to a conversation of the new engine (#1826)
+    /// wait in its journal, applied by no one yet: the old engine has no
+    /// reader for them, so the conversation moves to it only once they are
+    /// applied (or reconciled by hand).
+    #[error(
+        "conversation {0}: {1} routed message(s) not applied yet; let its engine apply them first"
+    )]
+    RoutesPending(ConversationKey, u64),
 }

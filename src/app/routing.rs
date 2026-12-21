@@ -2506,17 +2506,25 @@ pub(super) async fn dispatch(app: &App, id: &str, human: i64) -> Result<()> {
         // #1826: the human's Telegram message routed from another topic (the
         // general) is journaled with where it came from: the new core answers
         // it as the human's, in its own topic.
-        let telegram = super::new_core::routed_from_telegram(&source);
+        // A message with no words (a file without a caption) is not routed:
+        // a route carries words, never files (#1851 review r2); it is
+        // cancelled below, visibly.
+        let telegram =
+            super::new_core::routed_from_telegram(&source).filter(|_| !i.text.trim().is_empty());
+        let files = source.telegram_files.len();
         if web || telegram.is_some() {
             let dedup = format!("instruction:{}", i.id);
-            let route = app.shared.engine_flag.admit(
+            // Only while the new core owns the topic with no handover in
+            // progress (#1851 review r2): during a handover it stays queued
+            // here and is retried; a topic this engine owns again runs here.
+            let route = app.shared.engine_flag.admit_to_new(
                 i.target,
                 crate::engine_flag::EntryPoint::SessionRequest,
                 crate::engine_flag::IngressKind::Return,
                 &dedup,
                 || match telegram {
                     Some(message) => super::new_core::telegram_route(
-                        app, &i.id, &dedup, &i.text, human, entry, message,
+                        app, &i.id, &dedup, &i.text, human, entry, message, files,
                     ),
                     None => serde_json::json!({
                         "instruction": i.id, "dedup": dedup, "text": i.text, "author": human,
@@ -2524,12 +2532,15 @@ pub(super) async fn dispatch(app: &App, id: &str, human: i64) -> Result<()> {
                     }),
                 },
             )?;
-            let _confirm = app.shared.engine_flag.confirm_on_drop(route);
-            if route == crate::engine_flag::Route::Journaled {
-                app.shared
-                    .store
-                    .interaction_journaled_for_new_core(&i.id, human, &dedup)?;
-                return Ok(());
+            match route {
+                Some(true) => {
+                    app.shared
+                        .store
+                        .interaction_journaled_for_new_core(&i.id, human, &dedup)?;
+                    return Ok(());
+                }
+                Some(false) => return Ok(()),
+                None => {}
             }
         }
     }

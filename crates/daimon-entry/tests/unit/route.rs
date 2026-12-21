@@ -39,6 +39,7 @@ fn route(id: &str, surface: Surface, to: &str, source: &str) -> Route {
         created_at: Timestamp(0),
         told: false,
         files: 0,
+        withdrawn: false,
     }
 }
 
@@ -170,6 +171,26 @@ impl Rig {
             .iter()
             .filter(|e| e.dedup.starts_with("instruction:route-"))
             .count()
+    }
+
+    fn register(&self, key: &str, name: &str, engine: Engine) {
+        let k = ConversationKey::new(key);
+        let _ = self.flag.with(|s| {
+            s.assign(&k, engine, 1)?;
+            s.register_conversation(&k, name, 1)
+        });
+    }
+
+    /// The new engine takes and applies every item waiting for it.
+    fn apply_all(&self) {
+        let _ = self
+            .flag
+            .with(|s| -> Result<(), daimon_engine_flag::FlagError> {
+                for e in s.claim(Engine::New, 1, 100)? {
+                    s.ack(Engine::New, e.seq)?;
+                }
+                Ok(())
+            });
     }
 
     fn rename(&self, key: &str, name: &str) {
@@ -322,5 +343,208 @@ fn an_app_message_is_not_asked_of_the_old_engine() {
         receipts(&core)
             .iter()
             .any(|t| t.contains("not yet confirmed delivered"))
+    );
+}
+
+fn human() -> Author {
+    Author::Human {
+        id: HumanId::new("100"),
+    }
+}
+
+fn handing(id: &str, target: &str) -> Route {
+    let mut r = route(id, Surface::Telegram, target, "tg:12");
+    r.state = RouteState::Handing {
+        target: target.into(),
+        key: key(HOME, &r, target),
+    };
+    r
+}
+
+/// `SabioAstra` r2 #1: a registered topic of another chat, named by its key
+/// or by its title, is never a destination; nor is one recovered from a
+/// handoff chosen before the rule.
+#[test]
+fn a_registered_topic_of_another_chat_is_refused_by_key_and_title() {
+    let rig = Rig::new();
+    rig.register("-5:3", "Elsewhere", Engine::New);
+    let mut by_key = route("rt-k", Surface::Telegram, "-5:3", "tg:12");
+    by_key.original = OriginalId::new("o4");
+    let mut core = rig.with_routes(&[
+        route("rt-t", Surface::Telegram, "Elsewhere", "tg:12"),
+        by_key,
+        handing("rt-h", "-5:3"),
+    ]);
+    rig.pass(&mut core);
+    for id in ["rt-t", "rt-k", "rt-h"] {
+        assert!(
+            matches!(state(&core, id), RouteState::Refused { ref reason } if reason.contains("another chat")),
+            "{id}: {:?}",
+            state(&core, id)
+        );
+    }
+    assert_eq!(rig.items("-5:3"), 0);
+}
+
+/// `SabioAstra` r2 #2: a Stop while a route is being handed on (its
+/// destination's journal empty), then a Resume, each in its own reopening:
+/// the route is withdrawn, never written.
+#[test]
+fn a_stop_then_resume_never_revives_a_route_being_handed_on() {
+    let rig = Rig::new();
+    let mut core = rig.with_routes(&[handing("rt-a", "100:8")]);
+    core.stop(Timestamp::now(), &ConversationId::new(HOME), &human())
+        .unwrap_or_else(|e| panic!("{e}"));
+    drop(core);
+    let mut core = rig.open();
+    core.resume(Timestamp::now(), &ConversationId::new(HOME))
+        .unwrap_or_else(|e| panic!("{e}"));
+    drop(core);
+    let mut core = rig.open();
+    rig.pass(&mut core);
+    assert!(
+        matches!(state(&core, "rt-a"), RouteState::Refused { ref reason } if reason.contains("stopped")),
+        "{:?}",
+        state(&core, "rt-a")
+    );
+    assert_eq!(rig.items("100:8"), 0);
+    assert_eq!(receipts(&core).len(), 1);
+}
+
+/// `SabioAstra` r2 #2, second limit: the item was admitted and applied, the
+/// source's settlement failed, the journal was compacted, then a Stop. The
+/// item's evidence is kept: the receipt never says it was not handed on.
+#[test]
+fn a_compacted_journal_keeps_the_evidence_of_a_route() {
+    let rig = Rig::new();
+    let mut core = rig.with_routes(&[route("rt-a", Surface::Telegram, "Rewrite", "tg:12")]);
+    core.inject_commit_failures_after(1, 1);
+    rig.pass(&mut core);
+    core.inject_commit_failures(0);
+    assert!(matches!(state(&core, "rt-a"), RouteState::Handing { .. }));
+    rig.apply_all();
+    let _ = rig.flag.with(|s| s.compact(u64::MAX / 2, 0));
+    core.stop(Timestamp::now(), &ConversationId::new(HOME), &human())
+        .unwrap_or_else(|e| panic!("{e}"));
+    rig.pass(&mut core);
+    assert!(
+        matches!(state(&core, "rt-a"), RouteState::Admitted { .. }),
+        "{:?}",
+        state(&core, "rt-a")
+    );
+    assert_eq!(rig.items("100:8"), 1);
+}
+
+/// `SabioAstra` r2 #3: during a handover of the target nothing is written;
+/// the route waits and is written once the handover ends.
+#[test]
+fn a_target_being_moved_takes_no_route_until_the_move_ends() {
+    let rig = Rig::new();
+    let k = ConversationKey::new("100:8");
+    let id = rig
+        .flag
+        .with(|s| s.begin(&k, Engine::Old, 1, u64::MAX / 4))
+        .and_then(Result::ok)
+        .map_or_else(|| panic!("no handover"), |h| h.id);
+    let mut core = rig.with_routes(&[handing("rt-a", "100:8")]);
+    rig.pass(&mut core);
+    assert!(matches!(state(&core, "rt-a"), RouteState::Handing { .. }));
+    assert_eq!(rig.items("100:8"), 0);
+    let _ = rig.flag.with(|s| s.abort(&id, "test", 2));
+    rig.pass(&mut core);
+    assert!(matches!(state(&core, "rt-a"), RouteState::Admitted { .. }));
+    assert_eq!(rig.items("100:8"), 1);
+}
+
+/// `SabioAstra` r2 #3: a target the old engine owns now, with earlier work
+/// waiting in its journal, takes no item it could not read: the route is
+/// asked of the old engine instead.
+#[test]
+fn an_old_owner_with_a_backlog_takes_no_route_item() {
+    let rig = Rig::new();
+    rig.register("100:6", "Sixth", Engine::Old);
+    let k = ConversationKey::new("100:6");
+    let backlog = rig.flag.with(|s| {
+        s.admit(
+            &k,
+            Engine::New,
+            EntryPoint::Telegram,
+            IngressKind::Human,
+            "tg:1",
+            &json!({}),
+            2,
+        )
+    });
+    assert!(
+        matches!(
+            backlog,
+            Some(Ok(daimon_engine_flag::Admission::Journaled { .. }))
+        ),
+        "{backlog:?}"
+    );
+    let mut core = rig.with_routes(&[handing("rt-a", "100:6")]);
+    rig.pass(&mut core);
+    rig.pass(&mut core);
+    assert_eq!(rig.items("100:6"), 0);
+    assert!(
+        matches!(state(&core, "rt-a"), RouteState::Consulting { .. }),
+        "{:?}",
+        state(&core, "rt-a")
+    );
+}
+
+/// `SabioAstra` r2 #3: a topic does not move to the old engine while a
+/// routed message waits in its journal, unclaimed or not applied.
+#[test]
+fn a_topic_moves_to_the_old_engine_only_after_its_routes_are_applied() {
+    let rig = Rig::new();
+    let mut core = rig.with_routes(&[route("rt-a", Surface::Telegram, "Rewrite", "tg:12")]);
+    rig.pass(&mut core);
+    assert_eq!(rig.items("100:8"), 1);
+    let k = ConversationKey::new("100:8");
+    let begun = rig.flag.with(|s| s.begin(&k, Engine::Old, 3, 1_000));
+    assert!(
+        matches!(
+            begun,
+            Some(Err(daimon_engine_flag::FlagError::RoutesPending(_, 1)))
+        ),
+        "{begun:?}"
+    );
+    rig.apply_all();
+    let begun = rig.flag.with(|s| s.begin(&k, Engine::Old, 4, 1_000));
+    assert!(matches!(begun, Some(Ok(_))), "{begun:?}");
+}
+
+/// `SabioAstra` r2 #4: one original routed to `100:80`, then to `100:8`:
+/// each topic gets its item; the second is not taken for the first.
+#[test]
+fn a_key_that_begins_like_another_is_not_already_routed() {
+    let rig = Rig::new();
+    rig.register("100:80", "Eighty", Engine::New);
+    let mut core = rig.with_routes(&[
+        route("rt-a", Surface::Telegram, "100:80", "tg:12"),
+        route("rt-b", Surface::Telegram, "100:8", "tg:12"),
+    ]);
+    rig.pass(&mut core);
+    assert_eq!((rig.items("100:80"), rig.items("100:8")), (1, 1));
+    for id in ["rt-a", "rt-b"] {
+        assert!(
+            matches!(state(&core, id), RouteState::Admitted { .. }),
+            "{id}: {:?}",
+            state(&core, id)
+        );
+    }
+}
+
+/// `SabioAstra` r2 #4: the old engine is told of the files a route does not
+/// carry.
+#[test]
+fn the_old_engine_is_told_of_the_files_a_route_omits() {
+    let mut r = route("rt-f", Surface::Telegram, "Viejo", "tg:12");
+    assert!(!question("Integradora", &r).contains("file"));
+    r.files = 3;
+    assert!(
+        question("Integradora", &r)
+            .contains("[The message brought 3 files, which the route did not carry.]")
     );
 }
