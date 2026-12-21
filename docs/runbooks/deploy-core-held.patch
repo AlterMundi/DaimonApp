@@ -1,6 +1,6 @@
 --- deploy-core.sh	(live: /srv/development/debian/releases/daimon-core/deploy-core.sh, sha256 562a1f60...)
-+++ deploy-core.sh	(with the held-message guard and the rollback.safe gate, review r10 of #1838)
-@@ -9,18 +9,73 @@
++++ deploy-core.sh	(with the held-message guard, the rollback.safe gate and #1844's rollback-check, review r10 of #1838)
+@@ -9,18 +9,76 @@
  # runs and RELEASE is not restarted ("unchanged"). $S/entry.json.next, if present, is installed at stop time (the old
  # one kept as entry.json.before-RELEASE, restored if the session does not come back open); then
  # $S/entry.json.next.hook, if executable, runs with (S, RELEASE) and is renamed .done.
@@ -25,6 +25,9 @@
 +# it. An entry held-pending names is accounted for in every mode, also when its entry.json is gone (a FAILURE,
 +# kept pending, while the others go on); its units are pinned to the release they run before current moves, and
 +# a listed entry leaves held-pending only once the guard lets its store be on the target.
++# Media files (#1844): onto a release without #1844's media format, from one with it, the stopped entry also needs
++# the source's `daimon-entry rollback-check` (on entry.json.next when one is staged) to answer {"ok":true};
++# anything else recovers it on its source (verified): a FAILURE, exit 5, pending.
 +# One deploy-core.sh at a time ($R/.deploy.lock). current is published only by a verified link to the checked
 +# RELEASE (nothing is stopped or started otherwise; previous and held-pending are kept). Every start is checked:
 +# the start itself, each unit active, and the session open. The idle wait is bounded (DEPLOY_IDLE_MAX, 7200 s): a
@@ -78,7 +81,7 @@
  
  # changed N: 0 if entry N must restart into $NEW, 1 if every release file it uses is byte-identical.
  changed() {
-@@ -39,21 +94,189 @@
+@@ -39,21 +97,208 @@
    return 1
  }
  
@@ -163,6 +166,8 @@
 +
 +# wake REL: release REL's entry has the wake class (#1840): its health reports rollback.goals_waiting_behind_routine.
 +wake() { grep -qa goals_waiting_behind_routine "$R/$1/bin/daimon-entry" 2>/dev/null; }
++# media REL: release REL's entry has #1844's media format (kept files, receipts) and answers `rollback-check`.
++media() { grep -qa 'daimon-entry rollback-check' "$R/$1/bin/daimon-entry" 2>/dev/null; }
 +# rollback_safe PORT: "true" only for an explicit rollback.safe == true in /v1/health; else false, missing or
 +# unreachable, with what the health said.
 +rollback_safe() {
@@ -266,13 +271,30 @@
 +      fi
 +      echo "  rollback.safe is true on its stopped store ($SRC)"
 +    fi
++    # #1844 on the stopped store: onto a release without its media format, the source's own rollback-check (it
++    # reads a private copy, writes nothing) must answer {"ok":true} for the configuration the target starts with.
++    if media "$SRC" && ! media "$NEW"; then
++      local cfg=$S/entry.json said err chk_rc
++      [ -e $S/entry.json.next ] && cfg=$S/entry.json.next
++      err=$(mktemp)
++      said=$(timeout 600 "$R/$SRC/bin/daimon-entry" rollback-check "$cfg" 2>$err)
++      chk_rc=$?
++      if [ $chk_rc != 0 ] || ! printf '%s' "$said" | python3 -I -c "import json,sys;sys.exit(0 if json.loads(sys.stdin.read()).get('ok') is True else 1)" 2>/dev/null; then
++        failure $N "rollback-check does not pass on its stopped store (source $SRC said, exit $chk_rc: $(printf '%s %s' "$said" "$(cat $err)" | head -c 400)); kept on $SRC, nothing switched"
++        rm -f $err
++        recover $N "$SRC"
++        return
++      fi
++      rm -f $err
++      echo "  rollback-check passes on its stopped store ($SRC, $(basename $cfg))"
++    fi
      cp -a $S/core $S/backup-$(date -u +%Y%m%d%H%M)-core
 -    rm -f $S/.deploy-force-restart
 +    rm -f $S/.deploy-force-restart $S/rollback-held.txt
      local swapped=
      if [ -e $S/entry.json.next ]; then
        cp -a $S/entry.json $S/entry.json.before-$NEW && mv -f $S/entry.json.next $S/entry.json && swapped=1
-@@ -63,19 +286,34 @@
+@@ -63,19 +308,34 @@
          mv -f $S/entry.json.next.hook $S/entry.json.next.hook.done-$NEW
        fi
      fi
@@ -320,7 +342,7 @@
      if [ "$st" != open ]; then
        echo "  FAIL $N: session=$st after restart into $NEW"; echo "$N $st" >> $FAILS
        if [ -n "$swapped" ]; then
-@@ -85,24 +323,127 @@
+@@ -85,24 +345,127 @@
      fi
    } >> $LOG 2>&1
  }
@@ -332,12 +354,12 @@
 +TODO=$(mktemp)
 +tidy() { rm -f $FAILS $KEPT $HELDS $OPFAILS $TODO; }
 +abort() { echo "$(date -u +%FT%TZ) ABORTED: $1; current stays $PREV, nothing restarted" >> $LOG; echo "ABORTED: $1"; tidy; exit 5; }
-+
+ 
+-for e in $ST/daimon-*/entry.json; do
 +# Which entries: on --resume only those the pending deploy names; otherwise every new-core entry and every one the
 +# pending deploy names, also when its entry.json is gone (it is accounted for, never dropped).
 +ENTRIES=$( { [ "${1:-}" = --resume ] || ls $ST/daimon-*/entry.json 2>/dev/null; for N in $LISTED; do echo $ST/daimon-$N/entry.json; done; } | awk '!seen[$0]++')
- 
--for e in $ST/daimon-*/entry.json; do
++
 +# Before current moves: decide which entries restart, leave the known holds alone, pin the rest where they run.
 +PINNED=
 +for e in $ENTRIES; do

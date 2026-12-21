@@ -29,6 +29,9 @@
 #  30-32 (r10) such an entry's units are pinned to the release they run before current moves, and a later --resume
 #    or named deploy asks the guard for it (config gone, or naming no release); a listed entry already on the
 #    target leaves held-pending only if the guard passes.
+#  33-35 (#1844) onto a release without the media format, the source's rollback-check on the stopped entry: a
+#    blocker (or any answer but {"ok":true}) keeps it on its source (exit 5, pending); ok moves it, checking a
+#    staged entry.json.next; a target with the format, or a source without the subcommand, is not asked.
 #  SabioAstra's r7 and r8 probes, kept verbatim: scripts/sabioastra-1838-r7-probes.sh and -r8-probes.sh
 #  DEPLOY_CORE_SH (from the repository root).
 set -u
@@ -54,6 +57,15 @@ if [ "\$1" = rollback-safe ]; then
   exec python3 -I -c "import json,sys
 r = json.load(open(sys.argv[1])).get('rollback', {})
 print(json.dumps(r)); sys.exit(0 if r.get('safe') is True else 3)" $T/ctl/health-\$port
+fi
+# ... and \`rollback-check CONFIG\` (#1844) from ctl/rbcheck-PORT, noting the config it was given (ctl/rbcheck-asked-PORT).
+if [ "\$1" = rollback-check ]; then
+  port=\$(python3 -I -c "import json,sys;print(json.load(open(sys.argv[1]))['status'].split(':')[1])" "\$2") || exit 1
+  echo "\$2" > $T/ctl/rbcheck-asked-\$port
+  [ -f $T/ctl/rbcheck-\$port ] || { echo '{"ok":false,"error":"no store"}'; exit 1; }
+  echo 'a warning on stderr' >&2
+  exec python3 -I -c "import json,sys
+r = json.load(open(sys.argv[1])); print(json.dumps(r)); sys.exit(0 if r.get('ok') is True else 1)" $T/ctl/rbcheck-\$port
 fi
 A
   printf '#!/bin/sh\n# an older core\n' > $R/B/bin/daimon-entry
@@ -140,6 +152,10 @@ deploy() {
 }
 # wake_aware: release A's entry has the wake class (#1840) and answers rollback.safe; B does not.
 wake_aware() { printf '# goals_waiting_behind_routine\n' >> $R/A/bin/daimon-entry; }
+# media_aware REL...: those releases' entries have #1844's media format (and answer rollback-check: only A's does).
+media_aware() { local r; for r; do printf '# usage: daimon-entry rollback-check <config.json>\n' >> $R/$r/bin/daimon-entry; done; }
+# rbcheck PORT JSON: what A's rollback-check answers for that entry.
+rbcheck() { printf '%s\n' "$2" > $T/ctl/rbcheck-$1; }
 # health PORT JSON: what that entry's /v1/health answers.
 health() { printf '%s\n' "$2" > $T/ctl/health-$1; }
 pinned() { grep -q "$R/$2/bin/daimon-entry" $ST/daimon-$1/entry.json && grep -q "$R/$2/bin" $U/daimon-$1.service && grep -q "$R/$2/bin" $U/daimon-$1-relay.service; }
@@ -486,6 +502,34 @@ ok "x unchanged on B with a held message: exit 3, pending B x, never 'unchanged 
 python3 -I $T/hold.py $ST/daimon-x/core/core.sqlite 0
 deploy --resume
 ok "once resolved: exit 0, held-pending gone" '[ $rc = 0 ] && grep -q "x: unchanged between B and B" $T/run.log && [ ! -e $R/held-pending ]'
+
+echo "== 33 (#1844): onto a release without the media format, a blocking rollback-check keeps x on its source"
+sandbox s33 A B clear
+media_aware A
+rbcheck 1 '{"ok":false,"blockers":["an original that waits carries a kept file"]}'; rbcheck 2 '{"ok":true,"blockers":[]}'
+deploy --rollback
+ok "exit 5: x recovered on A (verified), pending, the blocker said; y moved to B" '[ $rc = 5 ] && grep -q "FAILURE x: rollback-check does not pass on its stopped store (source A said, exit 1: .*kept file" $T/run.log && grep -q "back on A: session=open" $T/run.log && pinned x A && grep -qx x $R/held-pending && oncurrent y && [ "$(readlink $R/current)" = B ]'
+rbcheck 1 'not json'
+deploy --resume
+ok "an answer that is not {\"ok\":true} also keeps it: exit 5, pending" '[ $rc = 5 ] && grep -q "FAILURE x: rollback-check does not pass" $T/run.log && pinned x A && grep -qx x $R/held-pending'
+
+echo "== 34 (#1844): rollback-check ok: the entries move; a staged entry.json.next is what is checked"
+sandbox s34 A B clear
+media_aware A
+rbcheck 1 '{"ok":true,"blockers":[]}'; rbcheck 2 '{"ok":true,"blockers":[]}'
+cp $ST/daimon-x/entry.json $ST/daimon-x/entry.json.next
+deploy --rollback
+ok "exit 0, x and y on B, each checked (x on its entry.json.next)" '[ $rc = 0 ] && oncurrent x && oncurrent y && grep -q "rollback-check passes on its stopped store (A, entry.json.next)" $T/run.log && grep -q "rollback-check passes on its stopped store (A, entry.json)" $T/run.log && [ "$(cat $T/ctl/rbcheck-asked-1)" = $ST/daimon-x/entry.json.next ] && [ "$(cat $T/ctl/rbcheck-asked-2)" = $ST/daimon-y/entry.json ]'
+
+echo "== 35 (#1844): not asked onto a release that has the media format, nor from a source without it"
+sandbox s35 A B clear
+media_aware A B
+deploy --rollback
+ok "target with #1844: exit 0, x and y on B, never asked" '[ $rc = 0 ] && oncurrent x && oncurrent y && ! ls $T/ctl/rbcheck-asked-* >/dev/null 2>&1 && ! grep -q "rollback-check" $T/run.log'
+sandbox s35b A B clear
+# Neither release carries the marker (A's binary would still answer if it were asked).
+deploy --rollback
+ok "source without the subcommand: exit 0, moved, never asked" '[ $rc = 0 ] && oncurrent x && oncurrent y && ! ls $T/ctl/rbcheck-asked-* >/dev/null 2>&1 && ! grep -q "rollback-check" $T/run.log'
 
 [ $fail = 0 ] || { echo "deploy held guard: FAILED"; exit 1; }
 echo "deploy held guard: ok"

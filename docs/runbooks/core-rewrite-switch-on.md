@@ -402,6 +402,19 @@ root, run SabioAstra's r7 and r8 reproductions on the same fixtures). With it:
   moved, unchanged, held or failed), and removes it only when every entry is
   done. A failure in publishing the links is not rolled back automatically:
   exit 5 for a person.
+- Media files (#1844): moving an entry off a release with #1844's media
+  format (its `bin/daimon-entry` carries `daimon-entry rollback-check`) onto
+  one without it, the stopped entry is asked by the source release's own
+  `daimon-entry rollback-check` (above: it reads a private copy and writes
+  nothing), on `entry.json.next` when one is staged (the configuration the
+  target starts with, which must leave out `max_file_bytes` and
+  `incoming_max_bytes`), else on `entry.json`. Anything but exit 0 with
+  `{"ok":true}` starts the entry again on its source (checked) and is a
+  FAILURE, exit 5, pending. A move onto a release with the format is not
+  asked, nor is a source without it (it holds no such receipts). The relay
+  unit's `--download-api`, `--max-download` and `--getfile-timeout` are not
+  rewritten by the deploy: remove them first (step 5 above); an earlier
+  relay that refuses them does not start, which the start check reports.
 - A deploy never edits a goal. The live script's `restore-goal.py` call
   (which set the goal `active`, raised its revision and cleared `paused_by`
   and `braked` while the entry was stopped) is removed: the core pauses a
