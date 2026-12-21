@@ -38,6 +38,8 @@ N15-N17 (round 2): a file downloaded and not yet decided blocks a downgrade,
     which the previous release's entry proves (DAIMON_PREVIOUS_ENTRY); a copy
     whose original is gone is never given as the file; a Stop does not wait
     for the bound on incoming/.
+N15, N18 (round 3): a media item the journal holds with no receipt yet blocks
+    a downgrade too; a file an earlier run downloaded is only ever those bytes.
 What is downloaded and not given as is goes to the session by its path in N3,
 N5 and N13 (#1844).
 What a harness that takes pictures only gets, and one that opens files by their
@@ -549,6 +551,43 @@ def rollback_check():
         assert pathlib.Path(o['attachments'][0]['kept_at']).read_bytes() == PDF, o
         assert 'd1' not in x.bot.downloads, x.bot.downloads
 
+        # Round 3: before the first receipt only the journal names the file.
+        # Journaled and not claimed; claimed with the download cut; downloaded
+        # under its digest with no receipt yet: each blocks.
+        x.entry.kill()
+        x.entry.wait(10)
+        n = x.send('d2', PDF2, 'document', file={'file_name': 'second.pdf', 'mime_type': 'application/pdf'})
+        def blocked(stage):
+            code, got = check()
+            assert code == 1 and any(f'journal item {n} ' in b for b in got['blockers']), (stage, got)
+        blocked('journaled')
+        x.bot.give.clear()
+        x.start()
+        wait('the download', lambda: 'd2' in x.bot.downloads)
+        x.entry.kill()
+        x.entry.wait(10)
+        assert x.journal(f"SELECT taken_by, applied FROM journal WHERE seq = {n}") == [('new', 0)]
+        blocked('claimed')
+        x.bot.give.set()
+        assert not (x.root / 'entry' / 'media' / f'{n}.json').exists()
+        kept = x.root / 'entry' / 'attachments'
+        (kept / hashlib.sha256(PDF2).hexdigest()).write_bytes(PDF2)
+        blocked('downloaded')
+        # A log without its store is not a store that is not there.
+        store = x.root / 'entry' / 'core.sqlite'
+        store.rename(store.with_name('core.aside'))
+        wal = store.with_name('core.sqlite-wal')
+        had_wal = wal.exists()
+        wal.touch()
+        code, got = check()
+        assert code == 1 and 'a log without its store' in got.get('error', ''), got
+        if not had_wal:
+            wal.unlink()
+        store.with_name('core.aside').rename(store)
+        x.start()
+        [o] = wait('the second document', lambda: [o for o in x.originals() if o['return_address']['message'] == str(n)])
+        assert pathlib.Path(o['attachments'][0]['kept_at']).read_bytes() == PDF2, o
+
     # The proof that it must block: the entry of the previous release
     # (DAIMON_PREVIOUS_ENTRY, built from the base of this change) gives that
     # document up although it has its bytes.
@@ -563,11 +602,27 @@ def rollback_check():
             wait('the earlier reader', lambda: x.texts('was not read: only pictures and sound are'), 30)
             assert not [o for o in x.originals() if o['attachments']], x.originals()
             assert not any(str(n) == o['return_address']['message'] for o in x.originals()), x.originals()
+        # Round 3: downloaded under its digest, no receipt yet. The check
+        # blocks; that release gives it up.
+        with In() as x:
+            x.entry.kill()
+            x.entry.wait(10)
+            n = x.send('d2', PDF2, 'document', file={'file_name': 'second.pdf', 'mime_type': 'application/pdf'})
+            kept = x.root / 'entry' / 'attachments'
+            kept.mkdir(mode=0o700, exist_ok=True)
+            (kept / hashlib.sha256(PDF2).hexdigest()).write_bytes(PDF2)
+            p = subprocess.run([str(BIN / 'daimon-entry'), 'rollback-check', str(x.root / 'entry.json')],
+                               capture_output=True, text=True, timeout=60)
+            assert p.returncode == 1 and f'journal item {n} ' in p.stdout, p.stdout
+            x.start(previous)
+            wait('the earlier reader', lambda: x.texts('was not read: only pictures and sound are'), 30)
+            assert not any(str(n) == o['return_address']['message'] for o in x.originals()), x.originals()
     else:
         print('  (DAIMON_PREVIOUS_ENTRY not set: the previous reader is not run)')
 
 
 PDF = b'%PDF-1.4 report'
+PDF2 = b'%PDF-1.4 second'
 
 
 def downloaded_not_decided(x):
@@ -671,6 +726,35 @@ def stop_while_bounding():
         assert big.exists(), 'its name is not the digest of what it holds'
 
 
+def kept_then_changed():
+    """SabioAstra's review of #1850, round 3: an earlier run downloaded a
+    file and wrote it down, its bytes went, and Telegram now gives other bytes
+    of the same length: those were kept as the file. Only the same bytes are."""
+    with In() as x:
+        def crashed(file_id, given):
+            x.entry.kill()
+            x.entry.wait(10)
+            n = x.send(file_id, given, 'document', caption=f'Report {file_id}',
+                       file={'file_name': 'report.pdf', 'mime_type': 'application/pdf'})
+            digest = hashlib.sha256(PDF).hexdigest()
+            file = {'name': 'report.pdf', 'media_type': 'application/pdf', 'bytes': len(PDF), 'digest': f'sha256:{digest}'}
+            (x.root / 'entry' / 'media').mkdir(mode=0o700, exist_ok=True)
+            (x.root / 'entry' / 'media' / f'{n}.json').write_text(json.dumps({'Kept': file}))
+            (x.root / 'entry' / 'attachments' / digest).unlink(missing_ok=True)
+            x.start()
+            return n
+        other = bytes(b ^ 1 for b in PDF)
+        n = crashed('k1', other)
+        wait('the notice', lambda: x.texts('[The document was not read: what Telegram gives now is not the file that came before')
+             and x.texts('lo que Telegram entrega ahora no es el archivo que llegó antes'), 30)
+        [o] = wait('the caption', lambda: [o for o in x.originals() if o['return_address']['message'] == str(n)])
+        assert o['attachments'] == [] and 'Report k1' in o['text'], o
+        n = crashed('k2', PDF)
+        [o] = wait('the document', lambda: [o for o in x.originals() if o['return_address']['message'] == str(n)])
+        assert pathlib.Path(o['attachments'][0]['kept_at']).read_bytes() == PDF, o
+        assert x.bot.downloads == ['k1', 'k2'], x.bot.downloads
+
+
 if __name__ == '__main__':
     run([('N1 a picture is downloaded once and goes with its message', picture),
          ('N2 a voice message is written down once, in its place', voice),
@@ -689,4 +773,5 @@ if __name__ == '__main__':
          ('N14 a download shorter than Telegram says is never kept', truncated),
          ('N15 a downgrade is checked at rest: no kept or undecided file may wait', rollback_check),
          ('N16 a copy changed in the workspace is never replaced nor given as the file', workspace_edits),
-         ('N17 a Stop does not wait for the copies in incoming/ to be read', stop_while_bounding)])
+         ('N17 a Stop does not wait for the copies in incoming/ to be read', stop_while_bounding),
+         ('N18 a file downloaded before is only ever those bytes', kept_then_changed)])

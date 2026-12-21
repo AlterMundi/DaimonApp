@@ -163,7 +163,10 @@ Downloads shorter than the size Telegram gives are asked again and never kept.
 `incoming_max_bytes` (default 50 GiB) bounds the copies: the oldest go once over
 it, never one younger than a day, one a message that waits needs (one that ended
 uncertain, which the person may send again, included), or one a person changed.
-A copy is written first in `incoming/.gateway-staging/`, the entry's own; only
+A file an earlier run downloaded is only ever those bytes: downloaded again,
+other content is told as not read. A copy is never removed while a message
+takes it: choosing a copy until its receipt is written, and the last check
+before a removal, exclude each other. A copy is written first in `incoming/.gateway-staging/`, the entry's own; only
 what it left there goes after a day, never another file of `incoming/`. The
 bound is kept by a thread of its own: a Stop never waits for it.
 
@@ -174,9 +177,13 @@ Going back to a release earlier than #1844 (entry and relay together):
 3. Run `daimon-entry rollback-check $ST/entry.json` from this release. It
    writes nothing (it reads a private copy of the store) and must answer
    `{"ok":true,...}`: no original that waits (an uncertain one included)
-   carries a kept file, and no receipt of this release waits (a file downloaded
-   and not yet decided, being written down, or kept). What it cannot inspect
-   is an error, never a pass.
+   carries a kept file, no receipt of this release waits (a file downloaded
+   and not yet decided, being written down, or kept), and no media item of
+   this conversation waits in the journal (claimed or not) unless the core
+   applied it or a receipt the earlier entry reads finished it: before its
+   first receipt only the journal names a downloaded file. The journal is read
+   from a copy too; nothing is claimed or confirmed. What it cannot inspect
+   (a core log without its store included) is an error, never a pass.
 4. If it blocks: restore the kept entry.json, start this release, let those
    messages settle (or the person decide an uncertain one), stop it and go
    back to 2.

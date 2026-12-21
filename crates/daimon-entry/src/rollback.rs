@@ -2,7 +2,9 @@
 //! release before #1844 may take this conversation over, checked at rest with
 //! this entry stopped. That entry would hand a kept file to the harness as is
 //! (and fail on one over 50 MB), cannot read the receipts of a file that was
-//! kept or is being written down, and refuses the new settings. Nothing is
+//! kept or is being written down, gives up a document it finds downloaded
+//! with no receipt yet (only the journal names it then), and refuses the new
+//! settings. Nothing is
 //! written: the core store is read from a private copy, without outputs. What
 //! cannot be inspected is an error, never a pass. Exit 0 when nothing blocks.
 
@@ -15,6 +17,9 @@ use daimon_core::ids::Timestamp;
 use daimon_core::{Core, Store};
 use serde_json::{Value, json};
 
+use daimon_engine_flag::{ConversationKey, Engine, FlagStore};
+
+use crate::ingress::{Item, item};
 use crate::{Config, core_config, media};
 
 /// Settings of this release that an earlier entry refuses.
@@ -56,7 +61,21 @@ pub(crate) fn check(path: &Path) -> Result<Vec<String>, String> {
             ));
         }
     }
-    for id in kept_waiting(&config)? {
+    // Before its first receipt, only the journal ties a file (maybe already
+    // downloaded) to its message: every media item that waits blocks, unless
+    // the core applied it or a receipt the earlier entry reads finished it.
+    let waiting = journal_media(&config)?;
+    let keys: Vec<String> = waiting.iter().map(|seq| format!("journal:{seq}")).collect();
+    let (kept, applied) = core_view(&config, &keys)?;
+    for (seq, applied) in waiting.iter().zip(applied) {
+        let receipt = config.dir.join("media").join(format!("{seq}.json"));
+        if !applied && !media::earlier_finished(&receipt) {
+            blockers.push(format!(
+                "journal item {seq} carries a file this release has not finished reading"
+            ));
+        }
+    }
+    for id in kept {
         blockers.push(format!(
             "original {id} carries a kept file and is not settled"
         ));
@@ -116,32 +135,73 @@ fn private_dir() -> Result<PathBuf, String> {
     Err(format!("{}: no free name", base.display()))
 }
 
-/// The originals not settled that carry a kept file, read from a copy of the
-/// store.
-fn kept_waiting(config: &Config) -> Result<Vec<String>, String> {
-    if !there(&config.dir.join("core.sqlite"))? {
-        return Ok(Vec::new());
-    }
+/// Copies of these files of a store (each with its write-ahead log) into a
+/// private directory, which `read` gets; the directory goes after.
+fn copied<R>(files: &[&Path], read: impl FnOnce(&Path) -> Result<R, String>) -> Result<R, String> {
     let copy = private_dir()?;
-    let read = (|| {
-        for end in ["", "-wal"] {
-            let from = config.dir.join(format!("core.sqlite{end}"));
-            if there(&from)? {
-                std::fs::copy(&from, copy.join(format!("core.sqlite{end}")))
-                    .map_err(|e| format!("{}: {e}", from.display()))?;
+    let done = (|| {
+        for file in files {
+            let name = file.file_name().unwrap_or_default().to_string_lossy();
+            for end in ["", "-wal"] {
+                let from = file.with_file_name(format!("{name}{end}"));
+                if there(&from)? {
+                    std::fs::copy(&from, copy.join(format!("{name}{end}")))
+                        .map_err(|e| format!("{}: {e}", from.display()))?;
+                }
             }
         }
+        read(&copy)
+    })();
+    let _ = std::fs::remove_dir_all(&copy);
+    done
+}
+
+/// The media items of this conversation that wait in the journal: claimed and
+/// not confirmed, or not claimed yet. Read from a copy: nothing is claimed or
+/// confirmed. A journal that cannot be read is an error.
+fn journal_media(config: &Config) -> Result<Vec<u64>, String> {
+    let store = &config.flag_store;
+    if !there(store)? {
+        return Err(format!("{}: no journal", store.display()));
+    }
+    let name = store.file_name().unwrap_or_default().to_os_string();
+    copied(&[store], |copy| {
+        let flag = FlagStore::open(&copy.join(&name)).map_err(|e| e.to_string())?;
+        let key = ConversationKey::new(&config.conversation.id);
+        let waiting = flag
+            .waiting_conversation(Engine::New, &key)
+            .map_err(|e| e.to_string())?;
+        let media = waiting
+            .iter()
+            .filter(|e| matches!(item(config, e), Item::Media(..)));
+        Ok(media.map(|e| e.seq).collect())
+    })
+}
+
+/// The originals not settled that carry a kept file, and whether the core
+/// applied each of these journal items, read from a copy of the store. A log
+/// without its store is an error.
+fn core_view(config: &Config, keys: &[String]) -> Result<(Vec<String>, Vec<bool>), String> {
+    let store = config.dir.join("core.sqlite");
+    if !there(&store)? {
+        if there(&config.dir.join("core.sqlite-wal"))? {
+            return Err(format!("{}: a log without its store", store.display()));
+        }
+        return Ok((Vec::new(), vec![false; keys.len()]));
+    }
+    copied(&[&store], |copy| {
         let store = Store::open(&copy.join("core.sqlite")).map_err(|e| e.to_string())?;
         // Nothing of the entry is written: no outputs either.
         let mut at_rest = core_config(config);
         at_rest.adapter.outputs = None;
         let core = Core::open(store, at_rest, Timestamp::now()).map_err(|e| e.to_string())?;
-        Ok(core
+        let kept = core
             .kept_waiting()
             .into_iter()
-            .map(|id| id.as_str().to_string())
-            .collect())
-    })();
-    let _ = std::fs::remove_dir_all(&copy);
-    read
+            .map(|id| id.as_str().to_string());
+        let applied = keys
+            .iter()
+            .map(|k| core.applied(k).map_err(|e| e.to_string()));
+        Ok((kept.collect(), applied.collect::<Result<_, _>>()?))
+    })
 }

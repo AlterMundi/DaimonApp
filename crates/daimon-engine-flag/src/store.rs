@@ -874,6 +874,26 @@ impl FlagStore {
         )
     }
 
+    /// Every item of one conversation that waits for this engine, read and
+    /// reserved nothing: those it reserved and did not confirm, and those it
+    /// would reserve next (#1844, the check before a downgrade).
+    pub fn waiting_conversation(
+        &self,
+        engine: Engine,
+        key: &ConversationKey,
+    ) -> Result<Vec<JournalEntry>, FlagError> {
+        entries(
+            &self.conn,
+            &format!(
+                "SELECT {ENTRY_COLUMNS} FROM journal j WHERE j.conversation = ?2 AND j.applied = 0
+                   AND (j.taken_by = ?1 OR (j.taken_by IS NULL
+                        AND j.seq > COALESCE((SELECT position FROM cursors c WHERE c.conversation = j.conversation AND c.engine = ?1), 0)))
+                 ORDER BY j.seq"
+            ),
+            &[&engine.as_str(), &key.as_str()],
+        )
+    }
+
     /// The engine durably applied the item (its original is accepted, its
     /// control done).
     pub fn ack(&mut self, engine: Engine, seq: u64) -> Result<(), FlagError> {

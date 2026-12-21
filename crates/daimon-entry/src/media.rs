@@ -79,6 +79,9 @@ const INCOMING: &str = "incoming";
 /// Where in `incoming/` this entry writes a copy before it has a name: its
 /// own, so that only what it left there is ever removed.
 const STAGING: &str = ".gateway-staging";
+/// Telegram's file is not the one an earlier run downloaded (the review of
+/// #1850, round 3).
+const CHANGED: &str = "what Telegram gives now is not the file that came before; send it again";
 /// A kept copy that cannot be made again (the review of #1850, round 2).
 const LOST: &str = "its copy in the workspace changed and its original is no longer here nor at Telegram; send it again";
 
@@ -325,6 +328,10 @@ fn spanish(why: &str) -> String {
         (
             "it could not be written down; send it again or write it",
             "no se pudo transcribir; envialo de nuevo o escribilo",
+        ),
+        (
+            CHANGED,
+            "lo que Telegram entrega ahora no es el archivo que llegó antes; envialo de nuevo",
         ),
         (
             LOST,
@@ -625,12 +632,40 @@ impl Media {
 /// core's originals carry, and those of the receipts of messages it does not
 /// have yet. `None` while the core cannot say.
 fn needed_now(handle: &HostHandle, receipts: &Path) -> Option<BTreeSet<String>> {
-    let mut needed = call(handle, |core, _| core.attached())?;
-    for receipt in std::fs::read_dir(receipts).into_iter().flatten().flatten() {
-        let step = step(&receipt.path()).ok().flatten();
-        needed.extend(step.and_then(Step::file).map(|f| f.digest));
+    needed_in(receipts, || call(handle, |core, _| core.attached()))
+}
+
+/// As [`needed_now`], with `attached` asking the core.
+fn needed_in(
+    receipts: &Path,
+    attached: impl FnOnce() -> Option<BTreeSet<String>>,
+) -> Option<BTreeSet<String>> {
+    // The receipts first: a file goes from its receipt to its original in the
+    // core, and the receipt is removed only after; read the other way round,
+    // one moving meanwhile would be in neither. One that cannot be read
+    // answers nothing.
+    let mut needed = BTreeSet::new();
+    match std::fs::read_dir(receipts) {
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(_) => return None,
+        Ok(found) => {
+            for receipt in found {
+                let file = step(&receipt.ok()?.path()).ok()?.and_then(Step::file);
+                needed.extend(file.map(|f| f.digest));
+            }
+        }
     }
+    needed.extend(attached()?);
     Some(needed)
+}
+
+/// Held while a copy in `incoming/` is chosen for a message until its receipt
+/// says so, and while one is let go after its last check: a copy is never
+/// removed as it is taken (the review of #1850, round 3).
+static ADOPTING: Mutex<()> = Mutex::new(());
+
+fn adopting() -> std::sync::MutexGuard<'static, ()> {
+    ADOPTING.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// Whether a copy named by these first characters of a digest is needed.
@@ -715,7 +750,12 @@ fn sweep_incoming(
                     .trim_start_matches("sha256:")
                     .starts_with(&hex))
         });
-        if !read.unwrap_or(false) || still(&hex) {
+        if !read.unwrap_or(false) {
+            continue;
+        }
+        // The last check and the removal, with no copy taken meanwhile.
+        let _held = adopting();
+        if still(&hex) {
             continue;
         }
         let now = std::fs::symlink_metadata(&path);
@@ -804,6 +844,12 @@ pub(crate) fn earlier_reads(receipt: &Path) -> bool {
         ))
         | Err(_) => false,
     }
+}
+
+/// Whether an entry before #1844 finds this item finished in its receipt:
+/// done with a file given as is, with speech, or with nothing.
+pub(crate) fn earlier_finished(receipt: &Path) -> bool {
+    matches!(step(receipt), Ok(Some(Step::Done(_)))) && earlier_reads(receipt)
 }
 
 /// The step an item reached; an error when there is one that cannot be read.
@@ -917,12 +963,17 @@ impl Reader {
         b: &Brought,
         before: Option<Attachment>,
     ) -> Result<(Attachment, PathBuf), String> {
-        if let Some(file) = before
-            && let Some(path) = self.here(&file)
+        if let Some(file) = &before
+            && let Some(path) = self.here(file)
         {
-            return Ok((file, path));
+            return Ok((file.clone(), path));
         }
         let (file, path) = self.download(b)?;
+        // What an earlier run kept is the file: other bytes are not it (the
+        // review of #1850, round 3).
+        if before.is_some_and(|before| before.digest != file.digest) {
+            return Err(CHANGED.into());
+        }
         self.reached(&Step::Kept(file.clone()))?;
         Ok((file, path))
     }
@@ -1025,6 +1076,8 @@ impl Reader {
         let workspace = workspace.flatten().map(PathBuf::from);
         let own = self.config.dir.join("workspace");
         let mut at = path.to_path_buf();
+        // Until the receipt names the copy, it is not let go.
+        let _held = adopting();
         for dir in [workspace.unwrap_or_else(|| own.clone()), own] {
             let incoming = dir.join(INCOMING);
             match place(path, &incoming, b, &file.digest, &self.stopped) {
@@ -1037,11 +1090,18 @@ impl Reader {
             }
         }
         let kept_at = Some(at.display().to_string());
-        Ok(Got::Kept {
+        let got = Got::Kept {
             file: Attachment { kept_at, ..file },
             said,
             why: why.into(),
-        })
+        };
+        if let Err(e) = self.reached(&Step::Done(got.clone())) {
+            if self.stopped.is() {
+                return Err(STOPPED.into());
+            }
+            eprintln!("daimon-entry: {}: {e}", self.receipt.display());
+        }
+        Ok(got)
     }
 
     /// Whether the harness takes files of this type, once it has said so.
@@ -1485,6 +1545,7 @@ mod tests {
             "nothing is heard in it",
             "it could not be written down; send it again or write it",
             LOST,
+            CHANGED,
         ] {
             assert_ne!(spanish(why), why, "{why}");
         }
@@ -1639,6 +1700,112 @@ mod tests {
         let spent = read() - before;
         assert!(spent < 1 << 20, "{spent} bytes read");
         assert!(young.exists() && needed.exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The review of #1850 round 3 (Sabio Astra): a file went from its
+    /// receipt to its original in the core between the two reads of what is
+    /// needed, and was needed by neither. Moving before both, or between
+    /// them, it is needed.
+    #[test]
+    fn a_file_moving_from_its_receipt_to_the_core_is_needed() {
+        let dir = std::env::temp_dir().join(format!("daimon-moving-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{e}"));
+        let file = Attachment {
+            name: "m.pdf".into(),
+            media_type: "application/pdf".into(),
+            bytes: 4,
+            digest: "sha256:abcd".into(),
+            kept_at: Some("/w/incoming/abcd-m.pdf".into()),
+        };
+        let receipt = dir.join("7.json");
+        let got = Got::Kept {
+            file,
+            said: None,
+            why: "w".into(),
+        };
+        let write = || {
+            write(
+                &receipt,
+                json!(Step::Done(got.clone())).to_string().as_bytes(),
+            )
+        };
+        let core: BTreeSet<String> = ["sha256:abcd".to_string()].into_iter().collect();
+        // Between the reads: the core does not have it yet when asked, and the
+        // receipt goes right after.
+        write().unwrap_or_else(|e| panic!("{e}"));
+        let between = needed_in(&dir, || {
+            let _ = std::fs::remove_file(&receipt);
+            Some(BTreeSet::new())
+        });
+        assert!(
+            between.is_some_and(|n| n.contains("sha256:abcd")),
+            "between the reads"
+        );
+        // Before both.
+        let before = needed_in(&dir, || Some(core.clone()));
+        assert!(
+            before.is_some_and(|n| n.contains("sha256:abcd")),
+            "before both"
+        );
+        // A receipt that cannot be read answers nothing.
+        std::fs::write(&receipt, b"{").unwrap_or_else(|e| panic!("{e}"));
+        assert!(needed_in(&dir, || Some(core.clone())).is_none());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The review of #1850 round 3 (Sabio Astra): a message took an old copy
+    /// over the bound while the sweep made its last check, and the copy its
+    /// receipt named was then removed. Taking a copy and letting one go
+    /// exclude each other: the message gets a copy that is there.
+    #[test]
+    fn a_copy_is_never_removed_as_a_message_takes_it() {
+        let dir = std::env::temp_dir().join(format!("daimon-adopt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let from = dir.join("original");
+        std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{e}"));
+        std::fs::write(&from, b"the meeting").unwrap_or_else(|e| panic!("{e}"));
+        let digest = daimon_core::files::digest(b"the meeting");
+        let b = brought(&json!({"audio": {"file_id": "a", "file_name": "m.m4a"}}))
+            .unwrap_or_else(|| panic!("no file"));
+        let incoming = dir.join(INCOMING);
+        let old = place(&from, &incoming, &b, &digest, &Stopped::default())
+            .unwrap_or_else(|e| panic!("{e}"));
+        let long_ago = SystemTime::now() - 3 * KEPT;
+        let f = std::fs::File::open(&old).and_then(|f| f.set_modified(long_ago));
+        f.unwrap_or_else(|e| panic!("{e}"));
+        // A reader takes it as the sweep asks for the last time.
+        let taken = Arc::new(Mutex::new(None));
+        let reader = Mutex::new(None);
+        let still = |_: &str| {
+            let (from, incoming, b, digest) =
+                (from.clone(), incoming.clone(), b.clone(), digest.clone());
+            let taken = taken.clone();
+            let (done, finished) = std::sync::mpsc::channel();
+            *reader.lock().unwrap_or_else(PoisonError::into_inner) =
+                Some(std::thread::spawn(move || {
+                    let _held = adopting();
+                    let at = place(&from, &incoming, &b, &digest, &Stopped::default());
+                    *taken.lock().unwrap_or_else(PoisonError::into_inner) = at.ok();
+                    let _ = done.send(());
+                }));
+            // It has taken it, or waits until the sweep is done.
+            let _ = finished.recv_timeout(Duration::from_millis(500));
+            false
+        };
+        sweep_incoming(std::slice::from_ref(&incoming), 1, &BTreeSet::new(), &still);
+        let reader = reader.lock().unwrap_or_else(PoisonError::into_inner).take();
+        let reader = reader.unwrap_or_else(|| panic!("never asked"));
+        reader.join().unwrap_or_else(|_| panic!("reader"));
+        let at = taken.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        let at = at.unwrap_or_else(|| panic!("nothing taken"));
+        assert_eq!(
+            std::fs::read(&at).ok().as_deref(),
+            Some(&b"the meeting"[..]),
+            "{}",
+            at.display()
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 
