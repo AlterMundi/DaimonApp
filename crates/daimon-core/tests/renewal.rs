@@ -1027,6 +1027,14 @@ fn a_running_goal_is_resumed_after_a_renewal() {
 
 // ---- review r2 of #1838: a message held after its refusals ----------------
 
+/// The message an original's notices reply to: the simulator's `say`
+/// replies to message `m<n>` of its update `u<n>`.
+fn reply_to(s: &Sim, id: &OriginalId) -> Option<String> {
+    s.original(id)
+        .dedup
+        .and_then(|d| d.strip_prefix('u').map(|n| format!("m{n}")))
+}
+
 /// Whether an original is held for its human.
 fn held(s: &Sim, id: &OriginalId) -> bool {
     let o = s.original(id);
@@ -1416,6 +1424,10 @@ fn a_mixed_batch_tells_the_hold_and_the_retry() {
         .expect("the retry was told");
     assert_eq!(retry.covers, vec![y.clone()]);
     assert!(retry.text.contains("sent again at"), "{}", retry.text);
+    // Each replies to its own message (review r4 of #1838).
+    assert_ne!(reply_to(&s, &x), reply_to(&s, &y));
+    assert_eq!(hold.destination.message, reply_to(&s, &x), "the hold");
+    assert_eq!(retry.destination.message, reply_to(&s, &y), "the retry");
     assert!(y_retry.0 > s.now);
 }
 

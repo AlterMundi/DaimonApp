@@ -1096,6 +1096,20 @@ for every harness.
   held message (not sent by itself; dismissed or sent again by its human).
   The script works in a directory of its own under PARENT and removes only
   that, and the worktree it added (`scripts/rollback_previous_release_test.sh`).
+  One thing an earlier release cannot do right is a held message: it sees an
+  ordinary unanswered one and, after a compaction, quotes it in its
+  continuity record (twice, at dfd9ecc4) without the human's say. So no
+  entry with a held message is moved to such a release: `daimon-entry
+  store-features` names what a release's stores may hold (`held-originals`),
+  `scripts/core_rollback_guard.py STORE RELEASE_DIR` reads that line from the
+  release's binary and refuses (exit 3), and the deploy script leaves the
+  entry on the release it runs for the human to decide
+  (`docs/runbooks/core-rewrite-switch-on.md` 6a). The previous-release script
+  checks both: the earlier core quoting the held text after a compaction,
+  and the guard refusing that store for it and allowing it for this one.
+  A store-level marker that earlier cores refuse to open was not chosen: those
+  releases cannot be changed, and a store they cannot open is a fenced session
+  and a failed deploy, which rolls every entry back.
   A conversation bundle (engine handover) carries a handover turn under
   `handover_turn` too, which an earlier core refuses to import; imports
   between versions are not part of this claim.

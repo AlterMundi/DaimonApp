@@ -1,0 +1,69 @@
+--- deploy-core.sh	(live: /srv/development/debian/releases/daimon-core/deploy-core.sh, as of 2026-12-20)
++++ deploy-core.sh	(with the held-message guard, review r4 of #1838)
+@@ -9,6 +9,11 @@
+ # runs and RELEASE is not restarted ("unchanged"). $S/entry.json.next, if present, is installed at stop time (the old
+ # one kept as entry.json.before-RELEASE, restored if the session does not come back open); then
+ # $S/entry.json.next.hook, if executable, runs with (S, RELEASE) and is renamed .done.
++# Held messages (#1822): an entry whose store holds messages for a human decision is never moved to a release
++# that does not know them (scripts/core_rollback_guard.py of RELEASE or of the release it runs; a release without
++# the guard on both sides is not checked). It stays on the release it runs (pinned there, not restarted), the log
++# and $S/rollback-held.txt say why, and the deploy ends with exit 3 ("held") without an automatic rollback: the
++# human resolves the held messages (/dismiss, /renew, resolve) or the deploy rolls forward; then run it again.
+ set -u
+ export XDG_RUNTIME_DIR=/run/user/$(id -u)
+ R=/srv/development/debian/releases/daimon-core
+@@ -86,12 +91,37 @@
+   } >> $LOG 2>&1
+ }
+ FAILS=$(mktemp)
++HELDS=$(mktemp)
++
++# held N: 0 if entry N's store holds messages RELEASE does not know (why on stdout), 1 if it may move.
++held() {
++  local N=$1 S=$ST/daimon-$1 G
++  G=$R/$NEW/scripts/core_rollback_guard.py; [ -f "$G" ] || G=$R/$PREV/scripts/core_rollback_guard.py
++  [ -f "$G" ] || return 1
++  local why; why=$(python3 -I "$G" "$S/core/core.sqlite" "$R/$NEW" 2>&1) && return 1
++  echo "$why"; return 0
++}
++
++# pin N REL: entry N's files name release REL, not current/ (it keeps running; a restart stays on REL).
++pin() {
++  local N=$1 REL=$2 S=$ST/daimon-$1 f
++  sed -i -E "s#/daimon-core/current/#/daimon-core/$REL/#g" $S/entry.json
++  for f in daimon-$N.service daimon-$N-relay.service; do [ -f $U/$f ] && sed -i -E "s#/daimon-core/current/#/daimon-core/$REL/#g" $U/$f; done
++  systemctl --user daemon-reload
++}
+ 
+ for e in $ST/daimon-*/entry.json; do
+   N=$(basename $(dirname $e)); N=${N#daimon-}
+   grep -q '/daimon-core/' $e || continue
+   systemctl --user cat daimon-$N >/dev/null 2>&1 || continue
+   if ! why=$(changed $N); then echo "$(date -u +%FT%TZ) $N: unchanged between $PREV and $NEW, not restarted" >> $LOG; continue; fi
++  if hwhy=$(held $N); then
++    [ "$PREV" != none ] && pin $N "$PREV"
++    { echo "$(date -u +%FT%TZ) $N: HELD for a human decision, not moved to $NEW (stays on $PREV): $hwhy"; } >> $LOG
++    echo "$(date -u +%FT%TZ) not moved to $NEW, stays on $PREV: $hwhy" > $ST/daimon-$N/rollback-held.txt
++    echo "$N" >> $HELDS; continue
++  fi
++  rm -f $ST/daimon-$N/rollback-held.txt
+   echo "$(date -u +%FT%TZ) $N: changed ($why), restart at its first idle moment" >> $LOG
+   restart_one $N &
+ done
+@@ -100,9 +130,14 @@
+   echo "$(date -u +%FT%TZ) FAILED current=$NEW: $(tr '\n' ';' < $FAILS)" >> $LOG
+   if [ "${1:-}" != "--rollback" ] && [ "$PREV" != none ] && [ -z "${NO_AUTO_ROLLBACK:-}" ]; then
+     echo "$(date -u +%FT%TZ) auto-rollback to $PREV" >> $LOG
+-    rm -f $FAILS; exec "$0" --rollback
++    rm -f $FAILS $HELDS; exec "$0" --rollback
+   fi
+-  rm -f $FAILS; exit 1
++  rm -f $FAILS $HELDS; exit 1
+ fi
+ rm -f $FAILS
++if [ -s $HELDS ]; then
++  echo "$(date -u +%FT%TZ) HELD current=$NEW: $(tr '\n' ' ' < $HELDS)stay on $PREV for a human decision (see their rollback-held.txt)" >> $LOG
++  rm -f $HELDS; exit 3
++fi
++rm -f $HELDS
+ echo "$(date -u +%FT%TZ) done current=$NEW" >> $LOG

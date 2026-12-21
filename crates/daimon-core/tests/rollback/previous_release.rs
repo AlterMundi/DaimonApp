@@ -14,7 +14,11 @@
 //!   release opens it and admits the next message.
 //! - `held`: a message held for its human after the provider's refusals.
 //!   The previous release does not send it by itself, and its human can
-//!   resolve it: dismissed, or sent again.
+//!   resolve it: dismissed, or sent again. After a compaction and a human's
+//!   next message, how often the next prompt quotes the held text is
+//!   written to `DIR/<name>.quotes` (review r4 of #1838): a release that
+//!   quotes it must never serve such a store, which the script checks with
+//!   `scripts/core_rollback_guard.py`.
 //! - `goal-wait`: a goal step waits (uncertain, a reconciliation, a quota
 //!   reset) and a handover finished after it. The previous release resumes
 //!   no goal step, but at the quota reset where there is one.
@@ -124,6 +128,8 @@ fn held(path: &Path, case: &Value) {
     let now = case["now"].as_u64().unwrap();
     let copy = path.with_extension("again.db");
     std::fs::copy(path, &copy).unwrap();
+    let compacted = path.with_extension("compacted.db");
+    std::fs::copy(path, &compacted).unwrap();
     let sent = |s: &mut Sim| {
         s.take_prepare(&sid)
             .is_some_and(|(_, inputs)| inputs.iter().any(|i| i.text == text))
@@ -149,6 +155,38 @@ fn held(path: &Path, case: &Value) {
     s.now += 10;
     s.drain();
     assert!(sent(&mut s), "not sent again when its human asked");
+    drop(s);
+    // After a compaction (613a0115 knows no such event: 0) and the human's
+    // next message: how often the next prompt quotes the held text.
+    let mut s = Sim::reopen(&compacted, config(), caps(), now);
+    s.boot(&sid);
+    let quotes =
+        match serde_json::from_value::<AdapterEvent>(serde_json::json!({"event": "compacted"})) {
+            Ok(compaction) => {
+                s.event(&sid, compaction);
+                s.say(
+                    case["conversation"].as_str().unwrap(),
+                    "an unrelated follow-up",
+                );
+                s.sent
+                    .iter()
+                    .filter(|(at, r)| {
+                        at == &sid && serde_json::to_value(r).unwrap()["op"] == "prepare"
+                    })
+                    .map(|(_, r)| serde_json::to_string(r).unwrap().matches(text).count())
+                    .sum::<usize>()
+            }
+            Err(_) => 0,
+        };
+    if let Ok(dir) = std::env::var("ROLLBACK_SNAPSHOTS") {
+        let name = case["name"].as_str().unwrap_or("held-message");
+        std::fs::write(
+            Path::new(&dir).join(format!("{name}.quotes")),
+            quotes.to_string(),
+        )
+        .unwrap();
+    }
+    println!("held: the next prompt after a compaction quotes the held text {quotes} time(s)");
 }
 
 fn goal_wait(path: &Path, case: &Value) {

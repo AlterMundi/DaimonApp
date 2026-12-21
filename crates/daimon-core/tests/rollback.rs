@@ -662,8 +662,8 @@ fn a_held_message_is_one_the_previous_release_can_resolve() {
     keep_case(
         &path,
         "held-message",
-        &json!({"case": "held", "conversation": "c1", "session": sid, "original": a,
-                "text": "the same words", "now": now}),
+        &json!({"case": "held", "name": "held-message", "conversation": "c1", "session": sid,
+                "original": a, "text": "the same words", "now": now}),
     );
     drop(s);
     // This core after a restart: still held, never sent by itself.
@@ -672,4 +672,20 @@ fn a_held_message_is_one_the_previous_release_can_resolve() {
     s.advance(24 * 3_600_000);
     assert!(s.take_prepare(&sid).is_none(), "sent by itself");
     assert!(s.original(&a).held);
+    // Review r4 of #1838: after a compaction and the human's next message,
+    // the next prompt quotes nothing of it (in its continuity block either).
+    s.event(&sid, AdapterEvent::Compacted { turn: None });
+    s.say("c1", "an unrelated follow-up");
+    let prepare = s
+        .sent
+        .iter()
+        .find(|(at, r)| at == &sid && matches!(r, Request::Prepare { .. }))
+        .map(|(_, r)| serde_json::to_string(r).unwrap())
+        .expect("the follow-up's prompt");
+    assert!(prepare.contains("an unrelated follow-up"), "{prepare}");
+    assert!(
+        prepare.contains("\"continuity\""),
+        "no continuity block: {prepare}"
+    );
+    assert_eq!(prepare.matches("the same words").count(), 0, "{prepare}");
 }

@@ -42,3 +42,13 @@ pub mod wake;
 pub use engine::{Core, CoreConfig, Effect};
 pub use error::CoreError;
 pub use store::Store;
+
+/// What a store this core writes may hold that an earlier core does not
+/// read as meant (#1822): a renewal's handover turn under its own document
+/// kind, and messages held for their human (`held`), which an earlier core
+/// takes as ordinary unanswered requests and quotes in its continuity
+/// record. `daimon-entry store-features` prints it, and the line is in the
+/// binary: `scripts/core_rollback_guard.py` looks for it in a release's
+/// `daimon-entry` before that release may serve a store with held messages
+/// (review r4 of #1838).
+pub const STORE_FEATURES: &str = "daimon-store-features: handover-turn held-originals";

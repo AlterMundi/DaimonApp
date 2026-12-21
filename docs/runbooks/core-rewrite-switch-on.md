@@ -35,7 +35,7 @@ C=$(git -C $W rev-parse --short=8 HEAD)
 PKG=/srv/development/debian/releases/daimon-core/rewrite-$C
 mkdir -p $PKG/bin $PKG/scripts $PKG/seed $PKG/adapters/claude-contract
 cp /srv/development/debian/build/rewrite-entry-target/release/{daimon-entry,daimon-claude-adapter,daimon-engine-flag} $PKG/bin/
-cp $W/scripts/m5/telegram_relay.py $PKG/scripts/
+cp $W/scripts/m5/telegram_relay.py $W/scripts/core_rollback_guard.py $PKG/scripts/
 cp $W/docs/rewrite-seed.md $PKG/seed/
 cp $W/adapters/claude-contract/agent-sdk-bridge.mjs $PKG/adapters/claude-contract/
 (cd $PKG && sha256sum bin/* scripts/* seed/* adapters/*/* > release.sha256)
@@ -310,3 +310,26 @@ again applies what was held, once. If #Rewrite must be abandoned, say so in
 the topic and create a new one; never `assign` it to `old` or run R3 on it.
 A Gateway release without `[engine_flag]` must not be deployed while the
 record exists (that release would serve #Rewrite beside the entry).
+
+### 6a. Rolling back a core release: held messages (#1822)
+
+`deploy-core.sh --rollback` (or a deploy of an older release) must not move an
+entry whose store holds a message for a human decision onto a release that does
+not know held messages: that release would treat it as an ordinary unanswered
+message and, after the next compaction, quote it in its continuity record
+without the human's say (review r4 of #1838). A release knows them when its
+`bin/daimon-entry` carries the line `daimon-entry store-features` prints
+(`... held-originals`). `scripts/core_rollback_guard.py STORE RELEASE_DIR`
+answers for one store (exit 0: may move; exit 3: held, with the reason), and
+every release from this one on ships it in `scripts/`.
+
+The deploy script lives outside the repository; the guard is the patch
+`docs/runbooks/deploy-core-held.patch` (`patch deploy-core.sh <
+docs/runbooks/deploy-core-held.patch`; `scripts/deploy_core_held_test.sh
+[DEPLOY_CORE_SH]` checks a copy in a sandbox). With it, a held entry is not
+restarted: it stays on the release it runs (its `entry.json` and units pinned
+there, so a later restart does not move it either), the log and
+`~/.local/state/daimon-N/rollback-held.txt` say why, and the deploy ends with
+exit 3 and no automatic rollback. The human resolves the held messages
+(`/dismiss`, `/renew`, or `resolve`); then run the rollback again. Rolling
+forward to a release that knows held messages needs no human.

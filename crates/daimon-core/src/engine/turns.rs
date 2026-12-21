@@ -25,8 +25,9 @@ use crate::model::{
 /// since the question, as context.
 pub(crate) const CORRECTIONS: &str = "\n\nSince the question, the human also wrote: ";
 
-/// What one address is told of a turn refused before work: its held
-/// messages, and those waiting for a retry with their times.
+/// What one address (surface, conversation and message replied to) is told
+/// of a turn refused before work: its held messages, and those waiting for
+/// a retry with their times.
 type Told = (ReturnAddress, Vec<OriginalId>, Vec<(OriginalId, Timestamp)>);
 
 impl Core {
@@ -816,7 +817,9 @@ impl Core {
                     }
                     let at = told
                         .iter()
-                        .position(|(a, _, _)| a.conversation == o.return_address.conversation)
+                        // The full address: each notice replies to its own
+                        // messages (review r4 of #1838).
+                        .position(|(a, _, _)| a == &o.return_address)
                         .unwrap_or_else(|| {
                             told.push((o.return_address.clone(), Vec::new(), Vec::new()));
                             told.len() - 1

@@ -30,6 +30,9 @@
 //! There is no way back and no direct ingress: moving a conversation back is
 //! not a path this entry offers (Nicolás, 2026-12-13).
 //!
+//! `daimon-entry store-features` prints what its stores may hold that an
+//! earlier release does not read as meant (`daimon_core::STORE_FEATURES`).
+//!
 //! `daimon-entry <config.json>`; see [`Config`]. When ready it writes
 //! `{"status": "127.0.0.1:PORT", "pid": N}` to `ready_file`.
 //! Status (loopback): `GET /v1/health`, `GET /v1/observe`; with a
@@ -467,6 +470,11 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().map(String::as_str) == Some("renew") {
         std::process::exit(operator::cli(&args[1..]));
+    }
+    if args.first().map(String::as_str) == Some("store-features") {
+        // What its stores may hold (scripts/core_rollback_guard.py).
+        println!("{}", daimon_core::STORE_FEATURES);
+        return;
     }
     if args.first().map(String::as_str) == Some("rollback-check") {
         std::process::exit(rollback::cli(&args[1..]));
