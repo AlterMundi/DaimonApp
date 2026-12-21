@@ -113,7 +113,9 @@
     for (const event of events) {
       const d = doc(event);
       if (event.kind === "status") {
-        if (event.source === "interaction_instructions") {
+        // A conversation the new core serves records the same phases and
+        // turn statuses under its own sources (daimon-entry app_stream).
+        if (event.source === "interaction_instructions" || event.source === "core_originals") {
           const original = originals.get(key(d.input_id));
           if (!original) continue;
           if (d.native_accepted === true) { original.native_accepted = true; continue; }
@@ -147,7 +149,7 @@
               byTurn.get(turn).push(original);
             }
           }
-        } else if (event.source === "turns") {
+        } else if (event.source === "turns" || event.source === "core_turns") {
           const turn = key(d.local_turn);
           if (turn && typeof d.status === "string") turnStatus.set(turn, d.status);
         } else if (event.source === "topic_publications" && d.kind === "handoff_acknowledgement") {
