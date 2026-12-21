@@ -213,17 +213,19 @@ def j6(route):
     try:
         mods = lambda o, k=None: [x for x in o['originals'] if x['author']['kind'] == 'module'  # noqa: E731
                                   and (k is None or x['author'].get('name') == k)]
-        e.wait('two heartbeats settled', lambda o: sum(1 for x in mods(o, 'heartbeat') if x['outcome'] == 'settled') >= 2, 30)
+        e.wait('two heartbeats settled', lambda o: sum(1 for x in mods(o, 'attention') if x['outcome'] == 'settled') >= 2, 30)
         first = e.attention('topic', 'inbox', 'i1', 'An inbox item')['original']
         assert e.attention('topic', 'inbox', 'i1', 'An inbox item')['original'] == first
         lost = e.attention('topic', 'alert', 'a1', 'An alert whose outcome is lost [fixture:lost_outcome_once]')['original']
         find = lambda i: (lambda o: next((x for x in o['originals'] if x['id'] == i), None))  # noqa: E731
         e.wait_outcome(find(first), 'settled', 30)
-        e.wait_outcome(find(lost), 'resolved', 40)
-        n = sum(1 for x in mods(e.observe(), 'heartbeat') if x['outcome'] == 'settled')
-        e.wait('heartbeats go on', lambda o: sum(1 for x in mods(o, 'heartbeat') if x['outcome'] == 'settled') > n, 30)
+        # Lost: stays uncertain, never resent nor dismissed by age (#1823).
+        e.wait_outcome(find(lost), 'uncertain', 40)
+        n = sum(1 for x in mods(e.observe(), 'attention') if x['outcome'] == 'settled')
+        e.wait('heartbeats go on', lambda o: sum(1 for x in mods(o, 'attention') if x['outcome'] == 'settled') > n, 30)
         assert received(e, 'An alert whose outcome is lost') == 1, 'the lost return was sent again'
         assert all(x['answers'] <= 1 for x in mods(e.observe()))
+        assert find(lost)(e.observe())['outcome'] == 'uncertain', 'dismissed'
     finally:
         e.close()
 

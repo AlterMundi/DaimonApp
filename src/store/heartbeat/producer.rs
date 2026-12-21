@@ -234,7 +234,7 @@ pub(in crate::store) struct Parent {
     /// Exact mailbox originals the owner excluded from automatic offers
     /// (already answered by hand). Bounded; never a review or a reply.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    inbox_excluded: Vec<String>,
+    pub(in crate::store) inbox_excluded: Vec<String>,
     /// Since when a Messaging check has seen offerable inbox originals it could
     /// not offer because the native conversation was busy. Cleared once none
     /// wait. Bounds how long `native_busy` can hold Messaging back.

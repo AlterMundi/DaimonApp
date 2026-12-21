@@ -16,6 +16,7 @@ mod reports;
 pub use reports::HeartbeatReportSource;
 mod resources;
 pub(in crate::store) mod review;
+mod transfer;
 pub(super) use executions::{claim_on as execution_claim_on, recover_departed_collection_on};
 pub use resources::HeartbeatResources;
 #[cfg(test)]
@@ -23,6 +24,8 @@ pub(in crate::store) use resources::test_contract;
 pub use review::{HeartbeatReviewContract, HeartbeatReviewTask};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+pub(in crate::store) use transfer::reply_blocked_on as transfer_reply_blocked_on;
+pub(crate) use transfer::{MAX_INVENTORY_BYTES, TransferRefusal, digest as transfer_digest};
 
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]

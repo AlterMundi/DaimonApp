@@ -1,0 +1,172 @@
+{
+  "attachments": [],
+  "binding": "BINDING",
+  "charges": [],
+  "control_generation": 0,
+  "conversation": "CONVERSATION",
+  "generation": 1,
+  "next_seq": 0,
+  "offers": [],
+  "paused": false,
+  "producer": "old",
+  "retires": null,
+  "schema": "daimon.attention-inventory/v2",
+  "sources": {
+    "incidents": {
+      "collections": [
+        "/incidents"
+      ],
+      "gap": null,
+      "items": [
+        {
+          "episode": 1,
+          "id": "x",
+          "open": true,
+          "opened_at": 0,
+          "reminders": 0,
+          "revision": "caf0c1d8c5567d52",
+          "scope": "/incidents#tribe#p",
+          "severity": "warning",
+          "transition": 1
+        },
+        {
+          "episode": 0,
+          "id": "y",
+          "open": false,
+          "opened_at": 0,
+          "reminders": 0,
+          "revision": "1d14c58e9986bf45",
+          "scope": "/incidents#tribe#p",
+          "severity": "critical",
+          "transition": 0
+        }
+      ],
+      "last_slot": null
+    },
+    "tribe": {
+      "collections": [],
+      "gap": null,
+      "inbox": {
+        "channel_id": "tribe",
+        "cursor": 6,
+        "excluded": 1,
+        "messages": [
+          {
+            "attempts": 0,
+            "author": {
+              "being_ref": "dm:being:v1:BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB",
+              "embodiment_id": "embodiment:peer"
+            },
+            "batch": "heartbeat:H:S:2",
+            "handling": "unreconciled",
+            "inbox_sequence": 1,
+            "item": {
+              "author": {
+                "being_ref": "dm:being:v1:BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB",
+                "embodiment_id": "embodiment:peer"
+              },
+              "coordination": null,
+              "destination": null,
+              "inbox_sequence": 1,
+              "message_hash": "1111111111111111111111111111111111111111111111111111111111111111",
+              "message_id": "00000000-0000-7000-8000-000000000001",
+              "response_context": null,
+              "state": "available",
+              "text": "hello 1",
+              "thread_id": "00000000-0000-7000-8000-000000000a01"
+            },
+            "key": "matrix-inbox:00000000-0000-7000-8000-000000000001@r1",
+            "mailbox": false,
+            "message_hash": "1111111111111111111111111111111111111111111111111111111111111111",
+            "message_id": "00000000-0000-7000-8000-000000000001",
+            "thread_id": "00000000-0000-7000-8000-000000000a01"
+          },
+          {
+            "attempts": 0,
+            "author": {
+              "being_ref": "dm:being:v1:BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB",
+              "embodiment_id": "embodiment:peer"
+            },
+            "handling": "unhandled",
+            "inbox_sequence": 2,
+            "item": {
+              "author": {
+                "being_ref": "dm:being:v1:BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB",
+                "embodiment_id": "embodiment:peer"
+              },
+              "coordination": null,
+              "destination": null,
+              "inbox_sequence": 2,
+              "message_hash": "2222222222222222222222222222222222222222222222222222222222222222",
+              "message_id": "00000000-0000-7000-8000-000000000002",
+              "response_context": null,
+              "state": "available",
+              "text": "hello 2",
+              "thread_id": "00000000-0000-7000-8000-000000000a02"
+            },
+            "mailbox": false,
+            "message_hash": "2222222222222222222222222222222222222222222222222222222222222222",
+            "message_id": "00000000-0000-7000-8000-000000000002",
+            "thread_id": "00000000-0000-7000-8000-000000000a02"
+          },
+          {
+            "attempts": 1,
+            "author": {
+              "being_ref": "dm:being:v1:BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB",
+              "embodiment_id": "embodiment:peer"
+            },
+            "handling": "reviewed",
+            "inbox_sequence": 3,
+            "item": {
+              "author": {
+                "being_ref": "dm:being:v1:BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB",
+                "embodiment_id": "embodiment:peer"
+              },
+              "coordination": null,
+              "destination": null,
+              "inbox_sequence": 3,
+              "message_hash": "3333333333333333333333333333333333333333333333333333333333333333",
+              "message_id": "00000000-0000-7000-8000-000000000003",
+              "response_context": null,
+              "state": "available",
+              "text": "hello 3",
+              "thread_id": "00000000-0000-7000-8000-000000000a03"
+            },
+            "mailbox": false,
+            "message_hash": "3333333333333333333333333333333333333333333333333333333333333333",
+            "message_id": "00000000-0000-7000-8000-000000000003",
+            "reply": {
+              "effect_not_after_ms": 1700000000000,
+              "send_id": "00000000-0000-7000-8000-000000000c03",
+              "state": "uncertain",
+              "text": "on it"
+            },
+            "thread_id": "00000000-0000-7000-8000-000000000a03"
+          }
+        ],
+        "own": 1,
+        "owner": {
+          "being_ref": "dm:being:v1:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+          "embodiment_id": "embodiment:source"
+        }
+      },
+      "items": [],
+      "last_slot": null
+    }
+  },
+  "unreconciled": [
+    {
+      "admitted_at": 0,
+      "batch": "heartbeat:H:S:2",
+      "dedup": "heartbeat:H:S:2",
+      "members": [
+        "matrix-inbox:00000000-0000-7000-8000-000000000001@r1"
+      ],
+      "phase": "uncertain",
+      "pins": [],
+      "review": "unreviewed",
+      "settled_at": 0,
+      "size": 1
+    }
+  ]
+}

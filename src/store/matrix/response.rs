@@ -182,6 +182,13 @@ impl Store {
         // physical caller still has a live generic controller connection.
         let attention =
             super::super::heartbeat::owner_for_turn_on(&tx, human, entry, native, physical)?;
+        // The new core replied to this original, or may have, while it
+        // owned the conversation (#1823 P6b reverse transfer): never again.
+        anyhow::ensure!(
+            !matches!(command, Command::Reply { .. })
+                || !super::super::heartbeat::transfer_reply_blocked_on(&tx, human, entry, id)?,
+            "The new core replied to this original (or its reply is not known) while it owned the conversation; it is never answered again here"
+        );
         let observed = super::super::presentation::source_on(
             &tx,
             human,
@@ -418,6 +425,41 @@ mod tests {
             revision: revision.into(),
             text: "An attributed reply.".into(),
         }
+    }
+    /// An original the new core replied to (or may have) while it owned
+    /// the conversation, recorded by the reverse transfer (#1823 P6b), is
+    /// never answered here again; a no-reply disposition stays possible.
+    #[test]
+    fn an_original_the_new_core_replied_to_is_never_answered_again() {
+        let (_f, s, e, owner, id, revision) = setup();
+        s.conn
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO bot_state(key,value) VALUES(?1,?2)",
+                params![
+                    format!("heartbeat_transfer:100:{}:{}", e.chat_id, e.thread_id),
+                    json!({"generation": 1, "binding": "b", "replied": [id]}).to_string()
+                ],
+            )
+            .unwrap();
+        let refused = call(&s, e, &owner, reply(&id, &revision)).unwrap_err();
+        assert!(
+            refused.to_string().contains("never answered again"),
+            "{refused:#}"
+        );
+        assert!(
+            s.conn
+                .lock()
+                .unwrap()
+                .query_row(
+                    "SELECT handling IS NULL FROM interaction_matrix_inbox WHERE message_id=?1",
+                    [&id],
+                    |r| r.get::<_, bool>(0)
+                )
+                .unwrap(),
+            "no intent was reserved"
+        );
     }
     #[test]
     fn conversation_pages_exact_original_and_uncertain_response_without_reoffering_original() {

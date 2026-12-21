@@ -46,6 +46,7 @@ pub use heartbeat::{
     HeartbeatCommand, HeartbeatInboxSource, HeartbeatLane, HeartbeatProducerContract,
     HeartbeatPurpose, HeartbeatResources, HeartbeatReviewContract, HeartbeatReviewTask,
 };
+pub(crate) use heartbeat::{MAX_INVENTORY_BYTES, TransferRefusal, transfer_digest};
 mod execution;
 mod general_deliveries;
 pub(crate) use general_deliveries::{

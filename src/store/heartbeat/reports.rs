@@ -53,7 +53,7 @@ pub(super) fn validate(sources: &[HeartbeatReportSource]) -> Result<()> {
     Ok(())
 }
 
-fn selected(source: &HeartbeatReportSource) -> Result<Value> {
+fn document(source: &HeartbeatReportSource) -> Result<Value> {
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -66,7 +66,10 @@ fn selected(source: &HeartbeatReportSource) -> Result<Value> {
     let mut bytes = Vec::new();
     file.take(262145).read_to_end(&mut bytes)?;
     anyhow::ensure!(bytes.len() <= 262144, "Report document capacity");
-    let document: Value = serde_json::from_slice(&bytes)?;
+    Ok(serde_json::from_slice(&bytes)?)
+}
+
+fn select(source: &HeartbeatReportSource, document: &Value) -> Result<Value> {
     let mut value = serde_json::Map::new();
     for pointer in &source.pointers {
         let part = document
@@ -134,16 +137,31 @@ fn attention_projection(value: &Value) -> Value {
 pub(super) fn snapshot(source: &HeartbeatReportSource) -> Result<(Value, String)> {
     // Failure is an explicit stable observation, not an empty successful read.
     // Never expose a path, private I/O error or arbitrary document in the offer.
-    let value = selected(source).unwrap_or_else(|_| json!({"state":"unavailable"}));
+    let value = document(source)
+        .and_then(|doc| select(source, &doc))
+        .unwrap_or_else(|_| json!({"state":"unavailable"}));
+    Ok((value.clone(), revision_of(&value)?))
+}
+
+/// The revision of a selected value (see [`snapshot`]).
+fn revision_of(value: &Value) -> Result<String> {
     // The revision is the actionable state only: the same incident set as one
     // already offered (reviewed or attempted) is not offered again, while a new
     // incident, a state or severity change and a resolution are. The reader
     // still returns the current full text under this revision.
-    let revision = format!(
+    Ok(format!(
         "{:x}",
-        Sha256::digest(serde_json::to_vec(&attention_projection(&value))?)
-    );
-    Ok((value, revision))
+        Sha256::digest(serde_json::to_vec(&attention_projection(value))?)
+    ))
+}
+
+/// One read of a selected report for a transfer (#1823 P6b): the whole
+/// document and the revision of its selection, from the same bytes, so the
+/// items a transfer names are exactly the state that revision covers.
+pub(super) fn read(source: &HeartbeatReportSource) -> Result<(Value, String)> {
+    let doc = document(source)?;
+    let revision = revision_of(&select(source, &doc)?)?;
+    Ok((doc, revision))
 }
 
 pub(super) fn offers(sources: &[HeartbeatReportSource]) -> Result<Vec<producer::Offer>> {

@@ -230,6 +230,29 @@ fn cursor(conn: &Connection, s: &Selection) -> Result<u64> {
         .transpose()?
         .unwrap_or(0))
 }
+/// The inbox cursor of the configured owner and channel under the entry's
+/// current binding (#1823 P6b transfer inventory): 0 when none was kept.
+pub(in crate::store) fn transfer_cursor_on(
+    conn: &Connection,
+    human: i64,
+    entry: SessionKey,
+    owner: &MatrixAuthor,
+    channel: &str,
+) -> Result<u64> {
+    let (session, native) = super::super::presentation::entry_on(conn, human, entry)?;
+    let selected = Selection {
+        human,
+        entry,
+        session,
+        binding: super::super::presentation::entry_binding(conn, human, entry, session)?,
+        epoch: super::super::stopping::admission_epoch_on(conn, entry)?,
+        native,
+        owner: owner.clone(),
+        channel: channel.into(),
+        after: 0,
+    };
+    cursor(conn, &selected)
+}
 fn current(conn: &Connection, s: &Selection) -> Result<bool> {
     let (session, native) = super::super::presentation::entry_on(conn, s.human, s.entry)?;
     Ok(session == s.session
