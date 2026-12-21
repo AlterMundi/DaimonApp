@@ -332,7 +332,12 @@ fn give_up_or_wait(app: &App, d: &daimon_engine_flag::GatewayDelivery, error: &a
         return;
     }
     let mut receipt = format!("unshown:{failure}");
-    receipt.truncate(receipt.floor_char_boundary(512));
+    // `str::floor_char_boundary` is newer than the old engine's MSRV (1.85).
+    let mut end = receipt.len().min(512);
+    while !receipt.is_char_boundary(end) {
+        end -= 1;
+    }
+    receipt.truncate(end);
     tracing::error!(delivery = %d.id, conversation = %d.conversation.as_str(), tries,
         "New-core answer given up: {failure}");
     if let Err(e) = app
