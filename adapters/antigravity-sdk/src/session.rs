@@ -327,20 +327,25 @@ impl Session {
             p.kill();
             return Err("localharness does not read".into());
         }
-        let opened = kit.wait_for(g, self.confirm.unwrap_or(wait), |v| {
+        let opened = match kit.wait_for_or_end(g, self.confirm.unwrap_or(wait), |v| {
             v.get("initializeConversationResponse").is_some()
-        });
-        let Some(opened) = opened else {
-            let alive = p.alive();
-            p.kill();
-            return Err(if alive {
-                "unconfirmed".into()
-            } else {
-                format!(
-                    "localharness did not open session {} ({how:?})",
-                    self.native
-                )
-            });
+        }) {
+            Ok(opened) => opened,
+            Err(ended) => {
+                // Started and silent for the whole window, or ended (a
+                // refused workspace): read from its output, not raced
+                // against its exit, which left a refused move unsettled.
+                let silent = !ended && p.alive();
+                p.kill();
+                return Err(if silent {
+                    "unconfirmed".into()
+                } else {
+                    format!(
+                        "localharness did not open session {} ({how:?})",
+                        self.native
+                    )
+                });
+            }
         };
         let id = opened["initializeConversationResponse"]["cascadeId"]
             .as_str()

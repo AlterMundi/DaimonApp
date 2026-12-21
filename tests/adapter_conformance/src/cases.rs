@@ -858,19 +858,27 @@ fn relocate(a: &AdapterSpec, p: &str, c: &Capabilities) -> Outcome {
         .relocate(Timestamp::now(), &c1, refused)
         .map_err(|e| e.to_string())?;
     x.apply();
-    x.idle(300)?;
+    // Each move may restart the harness in the new workspace and, unless
+    // confirmed, again in the old one: the unanswered move above holds its
+    // confirmation window first. Generous bounds for a loaded runner; what
+    // is waited for is the adapter's answer, never a settlement by time.
+    x.wait("the refusal answered", Duration::from_secs(30), |o| {
+        o.conversations
+            .iter()
+            .any(|c| c.id == c1 && c.relocating_to.is_none())
+    })?;
     let v = x
         .obs()
         .conversations
         .into_iter()
         .find(|c| c.id == c1)
         .ok_or("c1")?;
-    ensure!(v.workspace == home, "settled on failure");
+    ensure!(v.workspace == home, "settled on failure: {}", v.workspace);
     x.core()
         .relocate(Timestamp::now(), &c1, moved.clone())
         .map_err(|e| e.to_string())?;
     x.apply();
-    x.wait("relocated", Duration::from_secs(5), |o| {
+    x.wait("relocated", Duration::from_secs(30), |o| {
         o.conversations
             .iter()
             .any(|c| c.id.as_str() == "c1" && c.workspace == moved && c.relocating_to.is_none())
