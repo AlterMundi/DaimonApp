@@ -648,7 +648,17 @@ class Sdk(Harness):
         if d.get('wake') == 'notice':
             return
         self.said = '' if d.get('wake') == 'silent' else d.get('wake_text') or 'Background report'
-        if self.said:
+        if self.said and d.get('wake') == 'overtaken':
+            # Its whole text is drafted; the other jobs' notifications arrive
+            # after its last byte, before that same text is final: they
+            # explain none of it (#1846 r6).
+            self.draft(self.said)
+            for w in list(self.wakes):
+                self.wakes.remove(w)
+                self.tasks()
+                self.notified(*w[1:])
+            self.answer_part(self.said)
+        elif self.said:
             self.draft('Reading the result')
             time.sleep(float(d.get('wake_slow') or 0) / 1000.0)
             self.answer_part(self.said)

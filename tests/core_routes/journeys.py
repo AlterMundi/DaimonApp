@@ -572,9 +572,13 @@ def j16(route):
 def j16_wakes(route):
     """Two people's background work wakes the session: its report reaches the
     one it is certain to be of, or is kept and shown to nobody."""
-    for first, second, certain in (('wake=silent', 'wake_anon', False), ('wake=silent,wake_anon', '', True),
-                                   ('wake=notice', 'wake_anon', False), ('wake=notice,wake_anon', '', False),
-                                   ('wake=early', '', False), ('wake=thinking', '', False)):
+    # certain: the person the report is certain to be of (None: it is kept).
+    for first, second, certain in (('wake=silent', 'wake_anon', None), ('wake=silent,wake_anon', '', '300'),
+                                   ('wake=notice', 'wake_anon', None), ('wake=notice,wake_anon', '', None),
+                                   ('wake=early', '', None), ('wake=thinking', '', None),
+                                   # #1846 r6: the second job notifies after the first report's
+                                   # whole text was drafted, before it is final: it is the first's.
+                                   ('wake=overtaken', 'background=30000', '200')):
         e = entry(route)
         try:
             for i, (who, how) in enumerate((('200', first), ('300', second))):
@@ -589,7 +593,7 @@ def j16_wakes(route):
 
             e.wait('the report', found)
             time.sleep(0.5)
-            expected = ([('Only B', '300')], []) if certain else ([], ['Only B'])
+            expected = ([('Only B', certain)], []) if certain else ([], ['Only B'])
             assert found(e.observe()) == expected, f'{first} then {second}: {found(e.observe())}'
         finally:
             e.close()

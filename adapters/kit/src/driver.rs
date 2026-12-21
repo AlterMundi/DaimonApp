@@ -791,9 +791,12 @@ pub(crate) struct Driver<B: Backend> {
     woken: Vec<Option<TurnId>>,
     /// How many of the first `woken` the report text outside any turn has
     /// accounted for: what was written to the journal (`explained`), and
-    /// the pending draft (`draft_explains`, while it has text). A takeover
-    /// retires only those; a wake no text explained yet stays (#1846 r5).
+    /// the pending draft (`draft_explains`, the wakes there were when its
+    /// text last changed; `draft_from`, when it began). A takeover retires
+    /// only those, and the same evidence attributes the draft: a wake after
+    /// its last new byte changes neither (#1846 r5, r6).
     explained: usize,
+    draft_from: usize,
     draft_explains: usize,
     /// The turn ended before the native result it is due (at its last message
     /// or its stop hook).
@@ -967,6 +970,7 @@ fn driver<B: Backend>(b: B, kit: Kit, caps: Capabilities) -> Driver<B> {
         reported_background: Some((Vec::new(), false)),
         woken: Vec::new(),
         explained: 0,
+        draft_from: 0,
         draft_explains: 0,
         result_due: false,
         background: Vec::new(),
@@ -1803,9 +1807,32 @@ impl<B: Backend> Driver<B> {
 
     /// The one turn whose background work runs outside any turn, if known.
     fn origin(&self) -> Option<TurnId> {
-        let first = self.woken.first()?;
-        let one = self.woken.iter().all(|t| t == first);
+        self.origin_of(self.woken.len())
+    }
+
+    /// The one turn behind the first `n` wakes, if known: none behind no
+    /// wake (text with no evidence of its origin stays unattributed).
+    fn origin_of(&self, n: usize) -> Option<TurnId> {
+        let woken = &self.woken[..n.min(self.woken.len())];
+        let first = woken.first()?;
+        let one = woken.iter().all(|t| t == first);
         first.clone().filter(|_| one)
+    }
+
+    /// How many wakes the pending draft outside any turn accounts for: none
+    /// if it has no text, or if it began before any wake (#1846 r6).
+    fn draft_evidence(&self) -> usize {
+        if self.outside_draft.trim().is_empty() || self.draft_from == 0 {
+            0
+        } else {
+            self.draft_explains.min(self.woken.len())
+        }
+    }
+
+    fn forget_draft(&mut self) {
+        self.outside_draft.clear();
+        self.draft_from = 0;
+        self.draft_explains = 0;
     }
 
     /// Text outside any turn: it goes to the journal, then to the core.
@@ -1902,19 +1929,18 @@ impl<B: Backend> Driver<B> {
     /// r4).
     fn take_over_outside(&mut self) {
         if self.outside {
-            let drafted = !self.outside_draft.trim().is_empty();
             let explained = self
                 .explained
-                .max(if drafted { self.draft_explains } else { 0 })
+                .max(self.draft_evidence())
                 .min(self.woken.len());
             self.outside_over();
             // Only the wakes that text accounted for are consumed: it went
             // to their origin. A wake no text explained yet (the session
-            // only thought, or wrote nothing) is still owed and keeps its
-            // part in a later report's origin (#1846 r4, r5).
+            // only thought, wrote nothing, or repeated what it had written
+            // before that wake) is still owed and keeps its part in a later
+            // report's origin (#1846 r4, r5, r6).
             self.woken.drain(..explained);
             self.explained = 0;
-            self.draft_explains = 0;
         }
     }
 
@@ -1922,13 +1948,16 @@ impl<B: Backend> Driver<B> {
     fn forget_wakes(&mut self) {
         self.woken.clear();
         self.explained = 0;
+        self.draft_from = 0;
         self.draft_explains = 0;
     }
 
     /// What the native session did outside any turn is over.
     fn outside_over(&mut self) {
+        let origin = self.origin_of(self.draft_evidence());
         let draft = std::mem::take(&mut self.outside_draft);
-        self.late(self.origin(), &draft);
+        self.forget_draft();
+        self.late(origin, &draft);
         self.outside = false;
         self.report_background();
     }
@@ -1954,22 +1983,51 @@ impl<B: Backend> Driver<B> {
                 self.seen();
                 self.outside = true;
                 self.report_background();
-                self.draft_explains = if draft.trim().is_empty() {
-                    0
+                let before = self.outside_draft.trim().to_owned();
+                if draft.trim().is_empty() {
+                    self.draft_from = 0;
+                    self.draft_explains = 0;
                 } else {
-                    self.woken.len()
-                };
+                    // A new draft begins with the wakes there are now; a
+                    // snapshot that adds nothing keeps its evidence: a wake
+                    // after its last new byte explains none of it (#1846 r6).
+                    if before.is_empty() || !draft.trim().starts_with(&before) {
+                        self.draft_from = self.woken.len();
+                    }
+                    if draft.trim() != before {
+                        self.draft_explains = self.woken.len();
+                    }
+                }
                 self.outside_draft = draft;
             }
             Native::Part(text) if !self.in_turn() => {
                 self.seen();
                 self.outside = true;
                 self.report_background();
-                self.outside_draft.clear();
-                self.draft_explains = 0;
-                self.late(self.origin(), &text);
+                // The final form of the pending draft carries its evidence;
+                // only bytes it adds are explained by the wakes there are now
+                // (#1846 r6).
+                let before = self.outside_draft.trim().to_owned();
+                let drafted = !before.is_empty();
+                let from = if drafted && text.trim().starts_with(&before) {
+                    self.draft_from
+                } else {
+                    self.woken.len()
+                };
+                let explains = if drafted && text.trim() == before {
+                    self.draft_explains
+                } else {
+                    self.woken.len()
+                };
+                let n = if from == 0 {
+                    0
+                } else {
+                    explains.min(self.woken.len())
+                };
+                self.forget_draft();
+                self.late(self.origin_of(n), &text);
                 if !text.trim().is_empty() {
-                    self.explained = self.woken.len();
+                    self.explained = self.explained.max(n);
                 }
             }
             Native::Elsewhere { tool, text } => {
@@ -2026,8 +2084,7 @@ impl<B: Backend> Driver<B> {
                 if let Some(a) = self.turn.as_mut().filter(|a| a.echoed) {
                     a.draft.clear();
                 } else {
-                    self.outside_draft.clear();
-                    self.draft_explains = 0;
+                    self.forget_draft();
                 }
             }
             Native::Text(draft) => {
@@ -2900,6 +2957,89 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The review's later-wake probe (#1846 r6), through both takeover
+    /// paths: the session writes a draft ("already here") after T0's wake,
+    /// or before any wake; T1's wake comes after its last byte, and then the
+    /// session writes no more, repeats the same cumulative snapshot,
+    /// finalizes exactly that text (also after a repeated snapshot, as the
+    /// Claude parser gives it), or drops the draft. No new text answers T1,
+    /// so its wake stays owed: the earlier draft keeps its own origin (T0,
+    /// or none without a wake before it), and the later "Only B" of T2 is
+    /// kept unattributed.
+    #[test]
+    fn a_wake_after_the_draft_changes_neither_its_origin_nor_what_it_retires() {
+        type Then = fn(&mut Driver<Stub>);
+        let rows: [(&str, Then); 5] = [
+            ("no more text", |_| {}),
+            ("the same snapshot", |d| {
+                d.native(Native::Text("already here".into()));
+            }),
+            ("a part identical to the draft", |d| {
+                d.native(Native::Part("already here".into()));
+            }),
+            ("the same snapshot, then an identical part", |d| {
+                d.native(Native::Text("already here".into()));
+                d.native(Native::Part("already here".into()));
+            }),
+            ("drafts over", |d| d.native(Native::DraftsOver)),
+        ];
+        let mut wrong = Vec::new();
+        for t0 in [true, false] {
+            for (name, then) in rows {
+                for hook in [true, false] {
+                    let mut d = idle();
+                    d.started_by.insert("tool0".into(), TurnId::new("t0"));
+                    d.started_by.insert("tool1".into(), TurnId::new("t1"));
+                    if t0 {
+                        d.native(Native::Woken(Some("tool0".into())));
+                    }
+                    d.native(Native::Working);
+                    d.native(Native::Text("already here".into()));
+                    d.native(Native::Woken(Some("tool1".into())));
+                    d.native(Native::Working);
+                    then(&mut d);
+                    if hook {
+                        let mut a = Active::new(TurnId::new("t2"), true);
+                        a.echoed = false;
+                        a.due = Some(Due::Hook("token".into(), true));
+                        d.turn = Some(a);
+                        d.give();
+                    } else {
+                        let mut a = Active::new(TurnId::new("t2"), false);
+                        a.committed = true;
+                        d.turn = Some(a);
+                        d.native(Native::Echoed);
+                    }
+                    d.native(Native::ToolStart("tool2".into()));
+                    d.native(Native::Ended(End::Completed));
+                    d.native(Native::Woken(Some("tool2".into())));
+                    d.native(Native::Text("Only B".into()));
+                    d.native(Native::Ended(End::Completed));
+                    let of = |text: &str| -> Vec<Option<String>> {
+                        let lates = d.journal.late.iter().filter(|l| l.text == text);
+                        lates
+                            .map(|l| l.turn.as_ref().map(|t| t.0.clone()))
+                            .collect()
+                    };
+                    let case = format!("t0 {t0}, {name}, hook {hook}");
+                    let earlier: Vec<_> = if name == "drafts over" {
+                        Vec::new()
+                    } else {
+                        vec![t0.then(|| "t0".to_string())]
+                    };
+                    let got = (of("already here"), of("Only B"));
+                    if got != (earlier.clone(), vec![None]) {
+                        wrong.push(format!(
+                            "{case}: {got:?}, not {:?}",
+                            (earlier, [None::<String>])
+                        ));
+                    }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
     /// A person's turn whose prompt the native session read takes the hold
