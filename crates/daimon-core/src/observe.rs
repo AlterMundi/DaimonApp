@@ -309,6 +309,14 @@ pub struct TurnView {
     /// The core asked it to end at rest for a person's message that came
     /// meanwhile (emulated steer, contract 1.11).
     pub rest_requested: bool,
+    /// When it started.
+    pub started_at: Timestamp,
+    /// When it finished, once it did.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub finished_at: Option<Timestamp>,
+    /// For a continuation, the goal revision it was checked against.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub goal_revision: Option<u64>,
 }
 
 /// A running turn's latest draft, for a surface's projection.
@@ -674,6 +682,15 @@ impl Core {
                 progress: t.progress.clone(),
                 stopped_early: t.stopped_early.clone(),
                 rest_requested: t.rest_requested.is_some(),
+                started_at: t.started_at,
+                finished_at: match &t.state {
+                    TurnState::Finished { at, .. } => Some(*at),
+                    _ => None,
+                },
+                goal_revision: match t.kind {
+                    TurnKind::Continuation { goal_revision } => Some(goal_revision),
+                    TurnKind::Originals => None,
+                },
             })
             .collect();
         Observation {

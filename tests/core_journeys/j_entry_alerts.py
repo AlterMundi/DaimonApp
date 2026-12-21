@@ -1,0 +1,328 @@
+#!/usr/bin/env python3
+"""The core's Alerts client on the production entry (#1824), through
+daimon-entry and its relay, with the reference adapter, a fake Bot API and a
+fake Alerts command that speaks the old engine's contract (one
+`daimon-alerts/v1` projection on stdin, the service's receipt on stdout).
+
+A1. three failed turns in a row open one incident (revision 1, phase
+    topic_turns); a completed turn resolves it (revision 2, the same
+    provenance). The general (owned by the old engine) is given each stage
+    once, attributed to the alerts module, never as human speech; nothing is
+    sent to the human about it.
+A2. an Alerts command that refuses keeps the open: offered again with the
+    same content until accepted; the resolution never goes before it. Across
+    a restart of the entry nothing is opened again.
+A3. a general owned by the new core gets the stage journaled for its entry
+    (never a direct admission), which takes it as the alerts module's.
+A4. the loop brake's pause of a goal opens an incident; a person's message
+    lifts it, its turn completes the goal, and the incident resolves.
+A5. (#1848) the receiving general on the new core consumes an alert (the
+    alerts module's payload, and an old engine's alert without a module)
+    while its goal is braked: each is retained once, across a restart, and
+    the brake stays (routine attention, #1840).
+A6. (#1848) the entry dies right after the service accepted a projection,
+    before it recorded the receipt, for the open and for the resolution: the
+    restart replays the same content (one incident, byte-identical offers),
+    and the general gets one journal item per stage.
+A7. (#1848) with no valid standing identity the entry still refuses to
+    start, and the identity incident is opened before it does, also to the
+    configured general; refused twice, it opens one; the next start that
+    serves resolves it.
+A8. (#1848 r2) a second entry for the same conversation, blocked by the
+    writer lock, with no valid identity, reports nothing and leaves the
+    serving producer's state alone.
+A9. (#1848 r3) an incident keeps its general: opened and told to one, the
+    entry restarts with another general configured; the resolution goes to
+    the first one, the new general gets nothing of it, and the next incident
+    goes to the new general.
+
+usage: j_entry_alerts.py <daimon-test-entry> <daimon-reference-adapter>
+(daimon-entry and daimon-engine-flag are taken from beside them)
+"""
+import json
+import subprocess
+import sys
+import time
+
+from harness import run
+from j_files import BIN, CHAT, KEY, Rig, wait
+
+GENERAL = f'{CHAT}:7'
+
+FAKE = r'''
+import json, pathlib, sys
+here = pathlib.Path(sys.argv[1])
+p = json.loads(sys.stdin.read())
+with open(here / 'alerts.log', 'a') as f:
+    f.write(json.dumps(p) + '\n')
+if (here / 'refuse').exists():
+    sys.exit(1)
+print(json.dumps({'schema': 'daimon-alerts/v1', 'producer_id': p['producer_id'], 'incident_id': p['incident_id'],
+                  'revision': p['revision'], 'accepted_at': 1, 'idempotent': False}), flush=True)
+crash = here / 'crash'
+if crash.exists():
+    # The entry dies once the service accepted, before it records it.
+    crash.unlink()
+    import os, signal
+    os.kill(os.getppid(), signal.SIGKILL)
+'''
+
+
+def alerts_config(general=GENERAL):
+    def make(root):
+        (root / 'fake_alerts.py').write_text(FAKE)
+        return {'command': [sys.executable, '-I', str(root / 'fake_alerts.py'), str(root)],
+                'producer_id': 'core-journey', 'receiving_scope': 'fictional-human',
+                'resource_ref': 'fictional-topics', 'general': general, 'goal_after_seconds': 600}
+    return make
+
+
+def published(x):
+    log = x.root / 'alerts.log'
+    return [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
+
+
+def journal(x, key):
+    return x.flag('journal', key)
+
+
+def failing_turns(x, n, start=1):
+    for i in range(start, start + n):
+        x.say(f'Work {i} [fixture:quota_after_work]')
+        wait(f'turn {i} failed', lambda: sum(1 for t in x.observe()['turns']
+                                             if (t.get('result') or {}).get('result') == 'interrupted') >= i - start + 1)
+
+
+def streak():
+    with Rig(alerts=alerts_config()) as x:
+        x.flag('assign', GENERAL, 'old')
+        failing_turns(x, 3)
+        [opened] = wait('the incident', lambda: published(x), 30)
+        assert (opened['revision'], opened['phase'], opened['processing_state']) == (1, 'topic_turns', 'open'), opened
+        assert opened['problem_code'] == 'quota_exhausted' and opened['schema'] == 'daimon-alerts/v1', opened
+        [told] = wait('the general is told', lambda: journal(x, GENERAL), 30)
+        assert (told['entry'], told['kind'], told['payload']['module']) == ('alert', 'return', 'alerts'), told
+        assert told['payload']['text'].startswith(f'[Core topic alert · {opened["incident_id"]} · open]')
+        assert 'not human speech' in told['payload']['text']
+        x.say('All good now')
+        wait('the answer', lambda: x.texts('All good now'))
+        got = wait('resolved', lambda: published(x)[1:], 30)
+        resolved = got[0]
+        assert (resolved['revision'], resolved['processing_state']) == (2, 'resolved'), resolved
+        for field in ('incident_id', 'operation_id', 'source_at', 'phase', 'receiving_scope', 'resource_ref'):
+            assert resolved[field] == opened[field], field
+        told = wait('the general hears it ended', lambda: journal(x, GENERAL)[1:], 30)
+        assert told[0]['payload']['text'].startswith(f'[Core topic alert · {opened["incident_id"]} · resolved]')
+        assert not x.texts('Core topic alert'), 'an alert reached the human'
+        assert len(published(x)) == 2 and len(journal(x, GENERAL)) == 2
+
+
+def refused_then_accepted():
+    with Rig(alerts=alerts_config()) as x:
+        x.flag('assign', GENERAL, 'old')
+        (x.root / 'refuse').write_text('')
+        failing_turns(x, 3)
+        wait('offered twice', lambda: len(published(x)) >= 2, 30)
+        x.say('Healed')
+        wait('the answer', lambda: x.texts('Healed'))
+        offers = published(x)
+        assert {o['revision'] for o in offers} == {1}, 'a resolution before its open was accepted'
+        assert len({json.dumps(o, sort_keys=True) for o in offers}) == 1, 'the open changed between offers'
+        x.restart()
+        (x.root / 'refuse').unlink()
+        wait('resolved', lambda: any(o['revision'] == 2 for o in published(x)), 30)
+        incidents = {o['incident_id'] for o in published(x)}
+        assert len(incidents) == 1, incidents
+        # Settled once its receipt is recorded (a replay before that is the
+        # contract: the service takes the same content again).
+        state = x.root / 'entry' / 'alerts.json'
+        wait('settled', lambda: state.exists() and not json.loads(state.read_text())['outbox']
+             and not json.loads(state.read_text())['active'], 30)
+        n = len(published(x))
+        x.restart()
+        x.say('Still fine')
+        wait('the answer', lambda: x.texts('Still fine'))
+        time.sleep(6)
+        assert len(published(x)) == n, 'offered again after it was settled'
+
+
+def general_on_the_new_core():
+    with Rig(alerts=alerts_config()) as x:
+        x.flag('assign', GENERAL, 'new')
+        failing_turns(x, 3)
+        [told] = wait('journaled for the general', lambda: journal(x, GENERAL), 30)
+        assert told['payload']['dedup'].startswith('alert:topic_failure_alert:'), told
+
+
+def loop_brake():
+    with Rig(alerts=alerts_config(general=None),
+             core={'automatic_limit': 3, 'human_goal_limit': 3, 'wait_backoff_ms': 0}) as x:
+        x.say('Start [fixture:goal=Polish the draft,repeat_continuations]')
+        braked = wait('braked', lambda: [o for o in published(x) if o['phase'] == 'loop_brake'], 60)
+        assert braked[0]['revision'] == 1, braked
+        x.say('Enough, the draft is done [fixture:goal_clear]')
+        wait('resolved', lambda: any(o['phase'] == 'loop_brake' and o['revision'] == 2 for o in published(x)), 60)
+
+
+def braked_goal(x):
+    x.say('Start [fixture:goal=Polish the draft,repeat_continuations]')
+
+    def goal():
+        return next((g for g in x.observe()['goals'] if g['status'] == 'active' and g.get('braked')), None)
+    return wait('braked', goal, 60)
+
+
+def receiving_general():
+    with Rig(core={'automatic_limit': 3, 'human_goal_limit': 3, 'wait_backoff_ms': 0}) as x:
+        g = braked_goal(x)
+        continuations = sum(1 for t in x.observe()['turns'] if t['continuation'])
+        new = {'kind': 'topic_failure_alert', 'source': 'core-loop_brake-x-1:open', 'module': 'alerts',
+               'dedup': 'alert:topic_failure_alert:core-loop_brake-x-1:open',
+               'text': '[Core topic alert · core-loop_brake-x-1 · open] not human speech'}
+        old = {'kind': 'topic_failure_alert', 'source': 'old-incident',
+               'text': '[Topic failure alert] from the old engine'}
+        for dedup, payload in ((new['dedup'], new), ('alert:topic_failure_alert:old-incident', old)):
+            x.flag('admit', KEY, 'old', 'alert', 'return', dedup, json.dumps(payload))
+
+        def kept(text):
+            return [o for o in x.observe()['originals'] if o['text'] == text]
+        [a] = wait('the alert is taken', lambda: kept(new['text']), 30)
+        [b] = wait('the old alert is taken', lambda: kept(old['text']), 30)
+        assert a['author'] == {'kind': 'module', 'name': 'alerts'}, a
+        assert b['author'] == {'kind': 'module', 'name': 'return'}, b
+        time.sleep(3)
+        after = next(h for h in x.observe()['goals'] if h['conversation'] == g['conversation'])
+        assert after.get('braked'), f'an alert lifted the goal brake: {after}'
+        assert after['revision'] == g['revision'], after
+        assert sum(1 for t in x.observe()['turns'] if t['continuation']) == continuations, 'the goal went on'
+        x.restart()
+        time.sleep(2)
+        assert len(kept(new['text'])) == 1 and len(kept(old['text'])) == 1, 'not retained once'
+        assert next(h for h in x.observe()['goals'] if h['conversation'] == g['conversation']).get('braked')
+
+
+def crash_after_acceptance():
+    with Rig(alerts=alerts_config()) as x:
+        x.flag('assign', GENERAL, 'old')
+        (x.root / 'crash').write_text('')
+        failing_turns(x, 3)
+        wait('the entry died after the receipt', lambda: x.entry.poll() is not None, 30)
+        x.restart()
+        wait('the open again', lambda: len(published(x)) >= 2, 30)
+        (x.root / 'crash').write_text('')
+        x.say('Healed')
+        wait('the answer', lambda: x.texts('Healed'))
+        wait('the entry died after the resolution', lambda: x.entry.poll() is not None, 30)
+        x.restart()
+        wait('the resolution again', lambda: sum(1 for o in published(x) if o['revision'] == 2) >= 2, 30)
+        state = x.root / 'entry' / 'alerts.json'
+        wait('settled', lambda: not json.loads(state.read_text())['outbox'], 30)
+        offers = published(x)
+        assert len({o['incident_id'] for o in offers}) == 1, offers
+        for revision in (1, 2):
+            same = {json.dumps(o, sort_keys=True) for o in offers if o['revision'] == revision}
+            assert len(same) == 1, f'revision {revision} changed between offers: {same}'
+        told = wait('the general', lambda: journal(x, GENERAL)[1:] and journal(x, GENERAL), 30)
+        assert sorted(t['dedup'] for t in told) == sorted({t['dedup'] for t in told}), told
+        assert len(told) == 2, told
+
+
+def standing(root):
+    f = root / 'identity.md'
+    f.write_text('You are the test being.\n')
+    f.chmod(0o600)
+    return str(f)
+
+
+def unusable(x):
+    """No valid standing identity at all: the file is group-writable and no
+    revision is kept."""
+    (x.root / 'identity.md').chmod(0o666)
+    (x.root / 'entry' / 'standing-identity.last-valid').unlink(missing_ok=True)
+
+
+def entry_once(x):
+    return subprocess.run([str(BIN / 'daimon-entry'), str(x.root / 'entry.json')], capture_output=True, text=True,
+                          timeout=60)
+
+
+def identity_refusal():
+    with Rig(alerts=alerts_config(), standing_identity=standing) as x:
+        x.flag('assign', GENERAL, 'old')
+        x.entry.kill()
+        x.entry.wait(10)
+        unusable(x)
+        for _ in range(2):
+            p = entry_once(x)
+            assert p.returncode != 0, p.stderr
+            assert 'no valid revision is kept' in p.stderr, p.stderr
+        [opened] = [o for o in published(x) if o['phase'] == 'identity']
+        assert (opened['revision'], opened['problem_code']) == (1, 'authentication_failed'), opened
+        # The configured general is told, once, also from a refused start.
+        told = [t for t in journal(x, GENERAL) if opened['incident_id'] in t['dedup']]
+        assert len(told) == 1 and told[0]['dedup'].endswith(':open'), told
+        (x.root / 'identity.md').chmod(0o600)
+        x.start()
+        wait('resolved', lambda: any(o['phase'] == 'identity' and o['revision'] == 2 for o in published(x)), 30)
+        assert len([o for o in published(x) if o['phase'] == 'identity' and o['revision'] == 1]) == 1
+        wait('the general hears it ended',
+             lambda: any(t['dedup'].endswith(f'{opened["incident_id"]}:resolved') for t in journal(x, GENERAL)), 30)
+
+
+def blocked_duplicate():
+    with Rig(alerts=alerts_config(), standing_identity=standing) as x:
+        x.flag('assign', GENERAL, 'old')
+        state = x.root / 'entry' / 'alerts.json'
+        x.say('Hello')
+        wait('serving', lambda: x.texts('Hello'))
+        unusable(x)
+        before = state.read_text() if state.exists() else None
+        p = entry_once(x)
+        assert p.returncode != 0 and 'one writer only' in p.stderr, p.stderr
+        assert not any('standing_identity_unreadable' in json.dumps(o) for o in published(x)), \
+            'a blocked duplicate reported a startup incident'
+        assert not any('identity_unreadable' in json.dumps(t) for t in journal(x, GENERAL))
+        # The serving producer's own state is its own: no startup episode in it.
+        after = state.read_text() if state.exists() else None
+        assert after is None or 'standing_identity_unreadable' not in after, (before, after)
+
+
+def destination_kept():
+    other = f'{CHAT}:9'
+    with Rig(alerts=alerts_config()) as x:
+        x.flag('assign', GENERAL, 'old')
+        x.flag('assign', other, 'old')
+        failing_turns(x, 3)
+        [opened] = wait('the incident', lambda: published(x), 30)
+        wait('the general is told', lambda: journal(x, GENERAL), 30)
+        config = json.loads((x.root / 'entry.json').read_text())
+        config['alerts']['general'] = other
+        (x.root / 'entry.json').write_text(json.dumps(config))
+        x.restart()
+        x.say('All good now')
+        wait('the answer', lambda: x.texts('All good now'))
+        wait('resolved', lambda: published(x)[1:], 30)
+        told = wait('the first general hears it ended', lambda: journal(x, GENERAL)[1:], 30)
+        assert told[0]['payload']['text'].startswith(f'[Core topic alert · {opened["incident_id"]} · resolved]')
+        time.sleep(2)
+        assert not journal(x, other), f'the resolution went to {other}: {journal(x, other)}'
+        for i in range(4, 7):
+            x.say(f'Work {i} [fixture:quota_after_work]')
+            wait(f'turn {i} failed', lambda: sum(1 for t in x.observe()['turns']
+                                                 if (t.get('result') or {}).get('result') == 'interrupted') >= i)
+        wait('the next incident', lambda: len(published(x)) >= 3, 30)
+        [new] = wait('the new general is told', lambda: journal(x, other), 30)
+        assert '· open]' in new['payload']['text'], new
+        assert len(journal(x, GENERAL)) == 2, journal(x, GENERAL)
+
+
+if __name__ == '__main__':
+    run([('A1 a failure streak opens and resolves one incident; the general is told each stage', streak),
+         ('A2 a refused open is offered again unchanged; no resolution before it; restarts open nothing', refused_then_accepted),
+         ('A3 a general on the new core gets the alert through its journal', general_on_the_new_core),
+         ('A4 the loop brake opens an incident; a person lifts it and it resolves', loop_brake),
+         ('A5 the receiving general keeps an alert once and its goal stays braked', receiving_general),
+         ('A6 a crash after an acceptance replays the same content, one incident', crash_after_acceptance),
+         ('A7 a start refused for the identity opens its incident first, and tells the general', identity_refusal),
+         ('A8 a duplicate blocked by the writer lock leaves the producer alone', blocked_duplicate),
+         ('A9 an incident keeps its general across a configuration change', destination_kept)])

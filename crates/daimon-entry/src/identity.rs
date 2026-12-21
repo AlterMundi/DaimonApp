@@ -99,6 +99,11 @@ impl Identity {
         self.fault.lock().ok().and_then(|f| f.clone())
     }
 
+    /// Why the configured file is not valid now, if it is not (#1824).
+    pub fn invalid(&self) -> Option<String> {
+        self.fault().map(|f| f.reason)
+    }
+
     /// What `/v1/health` says of it.
     pub fn health(&self) -> serde_json::Value {
         self.fault().map_or_else(

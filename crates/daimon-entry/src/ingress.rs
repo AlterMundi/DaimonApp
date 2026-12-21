@@ -374,7 +374,7 @@ pub(crate) fn item(config: &Config, e: &JournalEntry) -> Item {
             "a human item from {} this entry does not read",
             other.as_str()
         )),
-        (entry, IngressKind::Return) => returned(config, entry, p),
+        (entry, IngressKind::Return) => returned(config, entry, p, &e.dedup),
     }
 }
 
@@ -544,8 +544,9 @@ fn heartbeat(config: &Config, p: &Value, text: &str) -> Item {
     Item::Original(Box::new(batch))
 }
 
-/// A return or routed instruction for the conversation.
-fn returned(config: &Config, entry: EntryPoint, p: &Value) -> Item {
+/// A return or routed instruction for the conversation, journaled under
+/// `dedup` (the key of an attention return whose payload names none).
+fn returned(config: &Config, entry: EntryPoint, p: &Value, dedup: &str) -> Item {
     let text = p["text"].as_str().unwrap_or_default();
     if text.trim().is_empty() {
         return Item::Refused("a return with no text".into());
@@ -554,10 +555,17 @@ fn returned(config: &Config, entry: EntryPoint, p: &Value) -> Item {
         return heartbeat(config, p, text);
     }
     let Some(instruction) = p["instruction"].as_str() else {
-        // An attention return (alert, inbox, mailbox) or another module's.
-        let dedup = p["dedup"].as_str().unwrap_or("return").into();
+        // An attention return (alert, inbox, mailbox) or another module's,
+        // attributed to the module that names itself (the core's alerts,
+        // #1824). Each is its own: one whose payload names no key keeps the
+        // journal's, never a shared one that would make later ones copies.
+        let dedup = p["dedup"].as_str().unwrap_or(dedup).into();
         let author = Author::Module {
-            name: "return".into(),
+            name: match p["module"].as_str() {
+                Some("alerts") => "alerts",
+                _ => "return",
+            }
+            .into(),
         };
         // A journaled alert, mailbox or heartbeat return is routine
         // attention (#1823, design §9.3): it runs as its own turn, and never

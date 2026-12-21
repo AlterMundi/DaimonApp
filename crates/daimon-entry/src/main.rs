@@ -38,6 +38,7 @@
 
 #![forbid(unsafe_code)]
 
+mod alerts;
 mod door;
 mod gateway;
 mod handover;
@@ -140,6 +141,10 @@ pub(crate) struct Config {
     /// port (only the entry's user can read it). None: no control is served.
     #[serde(default)]
     pub control_secret: Option<PathBuf>,
+    /// The core's Alerts client (#1824): an incident per failure episode,
+    /// and its stages told to the general. None: no alert is published.
+    #[serde(default)]
+    pub alerts: Option<alerts::AlertsConfig>,
     /// The conversation's role in the daimon (#1785): `{"name": "general"}`
     /// gives it the general's duties (role.rs). None: a topic like any other.
     #[serde(default)]
@@ -249,6 +254,10 @@ pub(crate) struct Tunables {
     consultation_deadline_ms: Option<u64>,
     /// The first re-check after a goal continuation that ran no tool (0: none).
     wait_backoff_ms: Option<u64>,
+    /// The loop brake's bounds (#1636): turns nobody outside asked for, and
+    /// continuations of a person's goal.
+    automatic_limit: Option<u32>,
+    human_goal_limit: Option<u32>,
 }
 
 struct EntryLauncher {
@@ -457,6 +466,8 @@ fn core_config(config: &Config) -> CoreConfig {
         interrupt_grace_ms: t.interrupt_grace_ms.unwrap_or(d.interrupt_grace_ms),
         retry_backoff_ms: t.retry_backoff_ms.unwrap_or(d.retry_backoff_ms),
         wait_backoff_ms: t.wait_backoff_ms.unwrap_or(d.wait_backoff_ms),
+        automatic_limit: t.automatic_limit.unwrap_or(d.automatic_limit),
+        human_goal_limit: t.human_goal_limit.unwrap_or(d.human_goal_limit),
         consultation_deadline_ms: t
             .consultation_deadline_ms
             .unwrap_or(d.consultation_deadline_ms),
@@ -589,12 +600,10 @@ fn run(config: Config) -> Result<(), String> {
         .standing_identity
         .as_ref()
         .map(|file| Arc::new(identity::Identity::new(file, &config.dir)));
-    let text = standing.as_ref().map(|i| i.read()).transpose()?;
     // A role whose duties cannot be read refuses the start.
     if let Some(role) = &config.role {
         role.duties()?;
     }
-    let text = role::compose(&config, text);
     let key = ConversationKey::new(&config.conversation.id);
     // Opening makes the store when there is none, so it has a path to lock.
     let mut store = FlagStore::open(&config.flag_store).map_err(|e| e.to_string())?;
@@ -618,6 +627,21 @@ fn run(config: Config) -> Result<(), String> {
             ));
         }
     };
+    // No valid standing identity refuses the start. Not silent: holding the
+    // writer lock, and with the flag naming this engine the owner, its
+    // identity episode is opened first (#1848); a blocked duplicate never
+    // gets here.
+    let text = match standing.as_ref().map(|i| i.read()).transpose() {
+        Ok(text) => text,
+        Err(e) => {
+            if let Some(a) = config.alerts.as_ref().filter(|_| !held) {
+                let flag = Flag(Mutex::new(store));
+                alerts::startup_refused(&config, a, &flag, &e);
+            }
+            return Err(e);
+        }
+    };
+    let text = role::compose(&config, text);
     // An earlier process of this entry is gone (the lock says so): its direct
     // admissions for this conversation stop holding anything. Another
     // conversation's admissions belong to its own entry.
@@ -685,6 +709,18 @@ fn run(config: Config) -> Result<(), String> {
     {
         let (handle, config, flag) = (handle.clone(), config.clone(), flag.clone());
         std::thread::spawn(move || gateway::run(&handle, &config, &flag));
+    }
+    if let Some(a) = config.alerts.clone() {
+        let state = alerts::load(&config)?;
+        let (handle, config, flag, identity) = (
+            handle.clone(),
+            config.clone(),
+            flag.clone(),
+            standing.clone(),
+        );
+        std::thread::spawn(move || {
+            alerts::run(&handle, &config, &a, &flag, identity.as_ref(), state);
+        });
     }
     if let Some(identity) = standing.clone() {
         let (handle, config) = (handle.clone(), config.clone());

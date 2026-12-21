@@ -326,9 +326,11 @@ a resumed thread the text as a context of its turns, which Codex adds only when 
 changed. The earlier text stays before the new one in the history of Codex and of
 Antigravity (its system prompt gets the new text after the old). A harness that gets
 its identity in the first prompt (Goose) takes it in its next
-native session. There is no Alerts producer in the new core yet, so the incident
-is the notice and the health field; `--identity-check` and `--identity-write` of
-the old engine still validate the same file.
+native session. With `alerts` configured (below), an invalid file is also an
+`identity` episode of the entry's Alerts client, and a start refused for want of
+any valid revision opens it before the refusal. Otherwise the incident is the
+notice and the health field. `--identity-check` and `--identity-write` of the old
+engine still validate the same file.
 
 ## The conversation's role (#1785)
 
@@ -339,6 +341,109 @@ owner's own `"duties": FILE`, checked as the standing identity) are given with
 the standing identity at every native start, and `/v1/health` shows `role`.
 The Gateway's duties are tools: the `gateway` server of the owner's list with
 custody `gateway_controller` (below).
+
+## Alerts (#1824, `src/alerts.rs`)
+
+`alerts` in the entry's configuration turns on the core's Alerts client:
+
+```json
+"alerts": {"command": ["python3", "scripts/goal_recovery_alerts.py", "--config", "/private/alerts.json"],
+           "producer_id": "...", "receiving_scope": "...", "resource_ref": "...",
+           "general": "CHAT:THREAD", "goal_after_seconds": 600}
+```
+
+The client looks at the conversation every 5 s. It opens one Daimon Alerts
+incident per failure episode and resolves it when the episode ends. The
+episodes are:
+
+- `topic_turns`, as the old guard (`src/store/turn_failure_guard.rs`):
+  three failed turns (refused before work, uncertain, or out of quota after
+  work) of the current session within an hour of the newest, itself no
+  older than an hour, with no completed turn after them. Stops and holds
+  are neutral. Only a turn that completes after the newest failure ends it.
+- `identity`: the session fenced as `IdentityRefused`, a standing identity
+  file that is not valid (the last valid revision is served), or no valid
+  revision at all. In the last case the entry still refuses to start; the
+  incident is opened, written and offered first, and the next start that
+  serves resolves it.
+- `loop_brake`: the loop brake paused the conversation or its active goal.
+- `goal_recovery`: the active goal's own continuations (its revision, its
+  session) keep failing for `goal_after_seconds` from the first failure
+  observed. A new revision or session supersedes the chain.
+
+The contract is the old engine's `[goal_recovery.alerts]`:
+
+- The same operator command receives one `daimon-alerts/v1` projection on
+  stdin and answers with the service's receipt; writing, answering and
+  ending fit in 8 s.
+- Revision 1 opens the incident; revision 2 resolves it with the same
+  provenance.
+- The operator helper's private configuration must name the same
+  `producer_id`, `receiving_scope` and `resource_ref` (it checks them).
+
+Delivery (`alerts.json`, written whole, synced, then renamed into place
+and its directory synced):
+
+- Each decision (its incident id, its exact projection and the general's
+  notice) is written before it is offered anywhere. A state that cannot be
+  written delivers nothing until it is.
+- Deliveries wait in an ordered outbox, apart from the episodes in
+  progress, so an episode that ends and comes back opens again. Each
+  destination takes them in order: a resolution never goes before its open
+  there.
+- An incident has one destination for its whole life (#1848 r3): the
+  general named when it opened, kept with the episode in `active` (`to`,
+  `pinned`; `to` absent with `pinned` is a decision to tell no general).
+  Its resolution goes there too, even when the configuration now names
+  another general or none; a changed `general` applies to new incidents
+  only. Each outbox row carries its general (`to`) and is never redirected,
+  nor marked told unless it was journaled: a resolution the old general
+  cannot take stays owed there, for reconciliation. (An episode written
+  before `pinned` existed resolves to the general named now.)
+- A general that refuses a notice holds back only its own later notices in
+  that pass (order is per destination); other generals are still told. A
+  checkpoint that cannot be written stops the whole pass.
+- An episode in `active` is the local view, not the service's: its open
+  may still be in the outbox, not yet accepted. A resolution can likewise
+  still be owed in the outbox after its episode left `active`.
+- A start refused for the identity reports only once the entry holds the
+  conversation's writer lock and the flag names it the owner: a blocked
+  duplicate leaves the serving producer's state alone.
+- Each acceptance is written at once. A crash before that replays the same
+  content under the same key (the service's upsert, the journal's key).
+- The outbox holds 64. Past that no new episode opens (counted in
+  `overflow`, logged) until there is room; a resolution always has its
+  place.
+
+Each stage is also given once to the daimon's general conversation
+(`general`, unless it is this conversation). It goes as an `alert` return
+journaled for whichever engine owns the general
+(`FlagStore::journal_for_owner`, never a direct admission), with
+`module: "alerts"`. The general's new-core entry takes it as the alerts
+module's message, as routine attention (#1840): it never lifts that
+conversation's loop brake or ends a goal's wait. The old engine retains it
+as an attention return. Nothing is sent to the human, and nothing is
+started, retried or replayed. Journey: `tests/core_journeys/j_entry_alerts.py`.
+
+Rollback to an entry without the client (for example to 4103bc9b):
+
+1. Quiesce: stop ingress on the affected entries, including the receiving
+   general's, and require #1840's rollback gate (`rollback.safe`) at rest
+   there.
+2. Restore the matching entry configuration with the binary. Remove
+   `alerts`, `core.automatic_limit`, `core.human_goal_limit` and any
+   `core.background_report_ms` (#1846); the earlier `Config` and `Tunables`
+   deny unknown fields.
+3. Keep `alerts.json` and reconcile each destination by actual receipt.
+   An `outbox` row is owed to the service while `accepted` is false (an
+   open not yet accepted, or a resolution) and to its general (`to`) while
+   `told` is false (possibly a stage the service already accepted). An
+   `active` episode is open locally; it is open at the service only once
+   no outbox row for its open is still unaccepted, and its general is its
+   `to` (or the configured one when not `pinned`). Resolve each at the service (the
+   stored revision-2 payload where there is one) and give each general what
+   it is owed, or hand them to the old engine's client, before the file is
+   retired.
 
 ## MCP servers of the owner (#1630)
 

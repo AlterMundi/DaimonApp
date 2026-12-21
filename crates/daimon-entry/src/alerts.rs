@@ -1,0 +1,943 @@
+//! The core's Alerts client (#1824): what keeps failing in this conversation
+//! must not fail silently once it runs on the new core.
+//!
+//! Each failure episode opens one Daimon Alerts incident and resolves it when
+//! it ends:
+//! - `topic_turns`: as the old guard: three failed turns (refused before
+//!   work, uncertain, or out of quota after work) of the current session
+//!   within an hour of the newest, itself no older than an hour, with no
+//!   completed turn after them; stops and holds are neutral. A turn that
+//!   completes after the newest failure ends it, nothing else;
+//! - `identity`: the session is fenced as `IdentityRefused`, or the owner's
+//!   standing identity file is not valid (the last valid revision is
+//!   served), or there is no valid revision and the entry refuses to start
+//!   ([`startup_refused`]: opened before the refusal, resolved by the next
+//!   start that serves);
+//! - `loop_brake`: the loop brake paused the conversation or its goal;
+//! - `goal_recovery`: the active goal's own continuations (its revision, its
+//!   session) keep failing for `goal_after_seconds` from the first failure
+//!   observed; a new revision or session supersedes the chain.
+//!
+//! The contract is the old engine's (`[goal_recovery.alerts]`,
+//! docs/goal-service.md): the same operator command (for example
+//! `scripts/goal_recovery_alerts.py --config PRIVATE_JSON`) is given one
+//! `daimon-alerts/v1` projection on its standard input and answers with the
+//! service's receipt, within 8 s. Revision 1 opens, revision 2 resolves.
+//!
+//! Every decision (its incident id, its exact projection and the general's
+//! notice) is written to the state before it is offered anywhere; a state
+//! that cannot be written delivers nothing until it is. Deliveries wait in an
+//! ordered, bounded outbox, apart from the episodes in progress, so an
+//! episode that ends and comes back opens again; each destination takes
+//! them in order (a resolution never before its open there), each
+//! acceptance is written at once, and a crash before that replays the same
+//! content under the same key (the service's upsert and the journal's key
+//! take it again).
+//!
+//! Each stage (open, resolved) is also given once to the daimon's general
+//! conversation (`general`), attributed to this module, never as human
+//! speech: an `alert` return journaled for whichever engine owns it, as the
+//! old engine's `topic_failure_alert` deliveries. The receiving new core
+//! takes it as routine attention (#1840): it never lifts that
+//! conversation's loop brake or ends a goal's wait. Nothing here starts,
+//! retries or replays work, and nothing is sent to the human.
+//!
+//! State: `alerts.json` in the entry's directory (written whole, then
+//! renamed into place).
+
+use std::collections::BTreeMap;
+use std::io::{Read as _, Write as _};
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use daimon_core::host::HostHandle;
+use daimon_core::model::{GoalStatus, InterruptCause, TurnResult};
+use daimon_core::observe::{Observation, TurnView};
+use daimon_engine_flag::{ConversationKey, EntryPoint, IngressKind};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::identity::Identity;
+use crate::{Config, Flag, call, now};
+
+/// Failed turns that open an episode (the old engine's streak), within
+/// [`STREAK_WINDOW_MS`] of the newest, which is itself recent.
+pub(crate) const FAILURE_STREAK: usize = 3;
+/// The old guard's window (`src/store/turn_failure_guard.rs`).
+pub(crate) const STREAK_WINDOW_MS: u64 = 3_600_000;
+/// How many deliveries may wait at once: past it no new episode is opened
+/// (counted in `overflow`, and opened once there is room); a resolution of
+/// an open one always has its place.
+pub(crate) const MAX_OUTBOX: usize = 64;
+/// How often the conversation is looked at.
+const EVERY: Duration = Duration::from_secs(5);
+/// How long the operator command may take, writing its input and ending
+/// included (the old engine's deadline).
+const DEADLINE: Duration = Duration::from_secs(8);
+/// The largest projection and answer (the old engine's bounds).
+const MAX_INPUT: usize = 16_384;
+const MAX_OUTPUT: usize = 32_768;
+/// The general delivery kind, as the old engine names it.
+pub(crate) const KIND: &str = "topic_failure_alert";
+/// The fence of a session whose identity was refused, as observed.
+const IDENTITY_FENCE: &str = "fenced:IdentityRefused";
+
+/// The Alerts client's configuration (the old engine's
+/// `[goal_recovery.alerts]`, and the general to tell).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct AlertsConfig {
+    /// Trusted operator argv; credentials belong in its private file, which
+    /// names the same producer, scope and resource.
+    pub command: Vec<String>,
+    pub producer_id: String,
+    pub receiving_scope: String,
+    pub resource_ref: String,
+    /// The general conversation's key (`CHAT:THREAD`). None, or this
+    /// conversation itself: no general delivery.
+    #[serde(default)]
+    pub general: Option<String>,
+    /// How long a goal's chain of failed continuations lasts before it is
+    /// told.
+    #[serde(default = "goal_after")]
+    pub goal_after_seconds: u64,
+}
+
+fn goal_after() -> u64 {
+    600
+}
+
+/// The kinds of episodes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Kind {
+    TopicTurns,
+    Identity,
+    LoopBrake,
+    GoalRecovery,
+}
+
+impl Kind {
+    fn name(self) -> &'static str {
+        match self {
+            Kind::TopicTurns => "topic_turns",
+            Kind::Identity => "identity",
+            Kind::LoopBrake => "loop_brake",
+            Kind::GoalRecovery => "goal_recovery",
+        }
+    }
+}
+
+/// An episode in progress: its incident and the exact open projection its
+/// resolution keeps the provenance of.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub(crate) struct Active {
+    pub incident: String,
+    pub open: Value,
+    /// For failed turns: when the newest failure that opened it finished
+    /// (ms); a completed turn after it ends the episode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub newest_failure: Option<u64>,
+    /// The general this incident's notices go to, decided with its open and
+    /// kept for its whole life, its resolution included (#1848 r3): `to`
+    /// None with `pinned` is a decision to tell no general. A general named
+    /// later applies to new incidents only. `pinned` false: written before
+    /// the destination was kept with the episode; the general named now.
+    #[serde(default)]
+    pub pinned: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to: Option<String>,
+}
+
+/// A stage of an episode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Stage {
+    Open,
+    Resolved,
+}
+
+impl Stage {
+    fn name(self) -> &'static str {
+        match self {
+            Stage::Open => "open",
+            Stage::Resolved => "resolved",
+        }
+    }
+}
+
+/// A delivery owed, kept exactly as it was decided: replayed with the same
+/// content to the service and under the same journal key to the general.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub(crate) struct Pending {
+    pub incident: String,
+    pub kind: Kind,
+    pub stage: Stage,
+    /// The projection.
+    pub payload: Value,
+    /// The general's notice (None: no general was configured when the stage
+    /// was decided).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notice: Option<Value>,
+    /// The general it is for, as decided with the stage: never redirected
+    /// when the configuration names another one later (the journal's key is
+    /// per conversation), nor dropped while it is absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to: Option<String>,
+    /// The service's receipt matched it.
+    #[serde(default)]
+    pub accepted: bool,
+    /// The general's owner journaled it, or no general was configured when
+    /// the stage was decided.
+    #[serde(default)]
+    pub told: bool,
+}
+
+/// A goal's chain of failed continuations, from its first observation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct GoalChain {
+    pub revision: u64,
+    pub session: String,
+    /// When the first failure of the uninterrupted chain finished (ms), as
+    /// the history shows it: a completed continuation after it starts
+    /// another chain, also one seen only after a restart.
+    pub first_failure: u64,
+    pub since_ms: u64,
+}
+
+/// What the client keeps (`alerts.json`), written before anything of it is
+/// delivered.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub(crate) struct State {
+    /// The episode in progress of each kind.
+    #[serde(default)]
+    pub active: BTreeMap<Kind, Active>,
+    /// The deliveries owed, in the order they were decided; each destination
+    /// takes them in that order.
+    #[serde(default)]
+    pub outbox: Vec<Pending>,
+    /// Episodes not opened because the outbox was full.
+    #[serde(default)]
+    pub overflow: u64,
+    /// The active goal's chain of failed continuations.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goal: Option<GoalChain>,
+}
+
+/// A failure the conversation is in now: its kind and a bounded reason class.
+pub(crate) type Failing = BTreeMap<Kind, String>;
+
+/// How a turn counts in a streak.
+enum Count {
+    Failed(String),
+    Completed,
+    /// A stop, a hold or a worker ended for one: neither.
+    Neutral,
+}
+
+fn count(result: &TurnResult) -> Count {
+    match result {
+        TurnResult::RefusedBeforeWork { reason, .. } => {
+            Count::Failed(format!("refused_{}", format!("{reason:?}").to_lowercase()))
+        }
+        TurnResult::Uncertain => Count::Failed("uncertain".into()),
+        TurnResult::Interrupted {
+            cause: InterruptCause::QuotaAfterWork { .. },
+            ..
+        } => Count::Failed("quota_after_work".into()),
+        TurnResult::Interrupted { .. } => Count::Neutral,
+        TurnResult::Completed { .. } => Count::Completed,
+    }
+}
+
+fn failed(result: &TurnResult) -> Option<String> {
+    match count(result) {
+        Count::Failed(why) => Some(why),
+        _ => None,
+    }
+}
+
+/// The failures of the conversation in this observation. `state` keeps
+/// the goal's chain and tells which episodes are in progress.
+pub(crate) fn failing(
+    obs: &Observation,
+    conversation: &str,
+    identity: Option<&str>,
+    state: &mut State,
+    now_ms: u64,
+    goal_after_ms: u64,
+) -> Failing {
+    let mut out = Failing::new();
+    let conv = obs
+        .conversations
+        .iter()
+        .find(|c| c.id.as_str() == conversation);
+    let mut finished: Vec<(&TurnView, &TurnResult, u64)> = obs
+        .turns
+        .iter()
+        .filter(|t| t.conversation.as_str() == conversation)
+        .filter_map(|t| Some((t, t.result.as_ref()?, t.finished_at?.0)))
+        .collect();
+    finished.sort_by(|a, b| a.2.cmp(&b.2).then_with(|| a.0.id.cmp(&b.0.id)));
+    if let Some(why) = turns_failing(
+        &finished,
+        conv.and_then(|c| c.session.as_ref()),
+        state,
+        now_ms,
+    ) {
+        out.insert(Kind::TopicTurns, why);
+    }
+    if conv.is_some_and(|c| c.session_state == IDENTITY_FENCE) {
+        out.insert(Kind::Identity, "identity_refused".into());
+    } else if identity.is_some() {
+        out.insert(Kind::Identity, "standing_identity_invalid".into());
+    }
+    let goal = obs
+        .goals
+        .iter()
+        .find(|g| g.conversation.as_str() == conversation)
+        .filter(|g| g.status == GoalStatus::Active);
+    if conv.is_some_and(|c| c.loop_paused.is_some()) || goal.is_some_and(|g| g.braked.is_some()) {
+        out.insert(Kind::LoopBrake, "loop_brake".into());
+    }
+    // The uninterrupted chain of the active goal's own failed
+    // continuations (its revision, its session; stops are neutral, a
+    // completed one ends it), counted from its first observation. Another
+    // chain (a new revision or session, or a completion in between, also one
+    // only the history shows) starts a fresh interval; an episode open for
+    // the chain before resolves first.
+    let chain = goal.and_then(|g| {
+        let mut why = None;
+        let mut first = None;
+        for (t, r, at) in finished.iter().rev() {
+            if !(t.continuation && t.goal_revision == Some(g.revision) && t.session == g.session) {
+                continue;
+            }
+            match count(r) {
+                Count::Failed(w) => {
+                    why.get_or_insert(w);
+                    first = Some(*at);
+                }
+                Count::Completed => break,
+                Count::Neutral => {}
+            }
+        }
+        Some((g, why?, first?))
+    });
+    match chain {
+        Some((g, why, first)) => {
+            let same = state.goal.as_ref().is_some_and(|c| {
+                c.revision == g.revision
+                    && c.session == g.session.as_str()
+                    && c.first_failure == first
+            });
+            let fresh = !same;
+            if fresh {
+                state.goal = Some(GoalChain {
+                    revision: g.revision,
+                    session: g.session.as_str().to_string(),
+                    first_failure: first,
+                    since_ms: now_ms,
+                });
+            }
+            let since = state.goal.as_ref().map_or(now_ms, |c| c.since_ms);
+            let resolving = fresh && state.active.contains_key(&Kind::GoalRecovery);
+            if !resolving && now_ms.saturating_sub(since) >= goal_after_ms {
+                out.insert(Kind::GoalRecovery, why);
+            }
+        }
+        None => state.goal = None,
+    }
+    out
+}
+
+/// Failed turns: an episode in progress lasts until a turn completes after
+/// its newest failure; a new one opens on [`FAILURE_STREAK`] failures of the
+/// current session within [`STREAK_WINDOW_MS`] of the newest, itself no
+/// older than that, with no completed turn after them. Stops and holds are
+/// neutral: they neither count nor end a streak.
+fn turns_failing(
+    finished: &[(&TurnView, &TurnResult, u64)],
+    session: Option<&daimon_core::ids::SessionId>,
+    state: &State,
+    now_ms: u64,
+) -> Option<String> {
+    if let Some(a) = state.active.get(&Kind::TopicTurns) {
+        let since = a.newest_failure.unwrap_or(0);
+        let healed = finished
+            .iter()
+            .any(|(_, r, at)| *at > since && matches!(count(r), Count::Completed));
+        return (!healed).then(|| "continuing".into());
+    }
+    let session = session?;
+    let mut fails = Vec::new();
+    for (_, r, at) in finished
+        .iter()
+        .rev()
+        .filter(|(t, _, _)| &t.session == session)
+    {
+        match count(r) {
+            Count::Failed(why) => fails.push((why, *at)),
+            Count::Completed => break,
+            Count::Neutral => {}
+        }
+    }
+    let (why, newest) = fails.first().cloned()?;
+    let recent = now_ms.saturating_sub(newest) <= STREAK_WINDOW_MS;
+    let within = fails
+        .iter()
+        .filter(|(_, at)| newest.saturating_sub(*at) <= STREAK_WINDOW_MS)
+        .count();
+    (recent && within >= FAILURE_STREAK).then_some(why)
+}
+
+/// When the newest failure of the current session finished.
+fn newest_failure(obs: &Observation, conversation: &str) -> Option<u64> {
+    obs.turns
+        .iter()
+        .filter(|t| t.conversation.as_str() == conversation)
+        .filter(|t| t.result.as_ref().and_then(failed).is_some())
+        .filter_map(|t| t.finished_at.map(|f| f.0))
+        .max()
+}
+
+fn problem_code(kind: Kind, reason: &str) -> &'static str {
+    match kind {
+        Kind::Identity => "authentication_failed",
+        _ if reason.contains("quota") => "quota_exhausted",
+        Kind::GoalRecovery => "provider_error",
+        _ => "dispatch_unresolved",
+    }
+}
+
+fn summary(kind: Kind, reason: &str, name: &str) -> (String, String) {
+    match kind {
+        Kind::TopicTurns => (
+            format!("Turns in the new-core topic {name} keep failing ({FAILURE_STREAK} or more in a row, no completed turn between them). Reason class: {reason}."),
+            "Inspect the topic's turn outcomes (/v1/observe of its entry) and its harness. The human's messages are retained; this notice starts no work.".into(),
+        ),
+        Kind::Identity => (
+            format!("The new-core topic {name} cannot use its identity ({reason})."),
+            "Inspect the session's identity binding or the owner's standing identity file; the last valid revision, if any, is served.".into(),
+        ),
+        Kind::LoopBrake => (
+            format!("The loop brake paused the new-core topic {name} or its goal (repetition or spend without progress)."),
+            "Inspect the goal and the last continuations. A human message or a goal decision lifts it; this notice resumes nothing.".into(),
+        ),
+        Kind::GoalRecovery => (
+            format!("A goal of the new-core topic {name} remains blocked: its last continuation failed ({reason})."),
+            "Inspect the goal and its continuation outcomes. Acknowledging this notice does not resume work.".into(),
+        ),
+    }
+}
+
+/// The open projection of a new episode.
+pub(crate) fn open_payload(
+    a: &AlertsConfig,
+    incident: &str,
+    kind: Kind,
+    reason: &str,
+    name: &str,
+    now_s: u64,
+) -> Value {
+    let (summary, action) = summary(kind, reason, name);
+    json!({"schema": "daimon-alerts/v1", "producer_id": a.producer_id,
+        "incident_id": incident, "operation_id": incident, "revision": 1,
+        "receiving_scope": a.receiving_scope, "phase": kind.name(),
+        "resource_ref": a.resource_ref, "severity": "error",
+        "problem_code": problem_code(kind, reason), "summary": summary, "action": action,
+        "source_at": now_s, "updated_at": now_s, "processing_state": "open", "work_preserved": true})
+}
+
+/// Its resolution: the same provenance, revision 2.
+pub(crate) fn resolved_payload(open: &Value, now_s: u64) -> Value {
+    let mut p = open.clone();
+    p["revision"] = json!(2);
+    p["processing_state"] = json!("resolved");
+    p["updated_at"] = json!(now_s);
+    p["summary"] = json!("The failure episode ended: the condition is no longer observed.");
+    p["action"] =
+        json!("No action is needed for this episode. No work was started by this notice.");
+    p
+}
+
+/// Who the client speaks for: this topic, and the general it tells.
+pub(crate) struct Topic<'a> {
+    pub key: &'a str,
+    pub name: &'a str,
+    pub general: Option<&'a str>,
+}
+
+/// The client's decisions for one observation: resolve what ended, open what
+/// began. Each decision is a delivery owed, kept exactly; the caller writes
+/// the state before anything is delivered. True when the state changed.
+pub(crate) fn decide(
+    a: &AlertsConfig,
+    topic: &Topic<'_>,
+    state: &mut State,
+    now: &Failing,
+    newest_failure: Option<u64>,
+    now_ms: u64,
+) -> bool {
+    let mut changed = false;
+    let seconds = now_ms / 1000;
+    let ended: Vec<Kind> = state
+        .active
+        .keys()
+        .filter(|k| !now.contains_key(k))
+        .copied()
+        .collect();
+    for kind in ended {
+        let Some(e) = state.active.remove(&kind) else {
+            continue;
+        };
+        let payload = resolved_payload(&e.open, seconds);
+        // The resolution goes where its open went, even when the
+        // configuration names another general (or none) now.
+        let to = if e.pinned {
+            e.to.as_deref()
+        } else {
+            topic.general
+        };
+        state.outbox.push(pending(
+            topic,
+            to,
+            &e.incident,
+            kind,
+            Stage::Resolved,
+            payload,
+        ));
+        changed = true;
+    }
+    for (kind, reason) in now {
+        if state.active.contains_key(kind) {
+            continue;
+        }
+        if state.outbox.len() >= MAX_OUTBOX {
+            state.overflow += 1;
+            eprintln!(
+                "daimon-entry: alerts outbox full ({MAX_OUTBOX}): the {} episode opens once there is room ({} so far)",
+                kind.name(),
+                state.overflow
+            );
+            changed = true;
+            continue;
+        }
+        let plain: String = topic
+            .key
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+            .collect();
+        let incident = format!("core-{}-{plain}-{now_ms}", kind.name());
+        let open = open_payload(a, &incident, *kind, reason, topic.name, seconds);
+        state.outbox.push(pending(
+            topic,
+            topic.general,
+            &incident,
+            *kind,
+            Stage::Open,
+            open.clone(),
+        ));
+        state.active.insert(
+            *kind,
+            Active {
+                incident,
+                open,
+                newest_failure: (*kind == Kind::TopicTurns)
+                    .then_some(newest_failure)
+                    .flatten(),
+                pinned: true,
+                to: topic.general.map(str::to_string),
+            },
+        );
+        changed = true;
+    }
+    changed
+}
+
+/// A stage owed: to the service, and to `general` (the incident's).
+fn pending(
+    topic: &Topic<'_>,
+    general: Option<&str>,
+    incident: &str,
+    kind: Kind,
+    stage: Stage,
+    payload: Value,
+) -> Pending {
+    let notice = general.map(|_| {
+        let source = format!("{incident}:{}", stage.name());
+        let dedup = format!("alert:{KIND}:{source}");
+        json!({ "kind": KIND, "source": source, "dedup": dedup, "module": "alerts",
+                "text": general_text(topic, incident, &payload, stage) })
+    });
+    Pending {
+        incident: incident.to_string(),
+        kind,
+        stage,
+        to: general.map(str::to_string),
+        told: notice.is_none(),
+        payload,
+        notice,
+        accepted: false,
+    }
+}
+
+/// Gives one projection to the operator command: its receipt, checked.
+/// Writing the input, reading the answer and ending the command all fit in
+/// [`DEADLINE`].
+fn publish(a: &AlertsConfig, payload: &Value) -> Result<(), String> {
+    let input = payload.to_string();
+    if input.len() > MAX_INPUT {
+        return Err("the projection exceeds its bound".into());
+    }
+    let (program, args) = a.command.split_first().ok_or("no alerts command")?;
+    let until = Instant::now() + DEADLINE;
+    let mut child = Command::new(program)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("alerts command: {e}"))?;
+    let (stdin, stdout) = (child.stdin.take(), child.stdout.take());
+    let (wrote_tx, wrote) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let wrote = stdin.map(|mut s| s.write_all(input.as_bytes()));
+        let _ = wrote_tx.send(matches!(wrote, Some(Ok(()))));
+    });
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut raw = Vec::new();
+        let read = stdout.map(|s| s.take(MAX_OUTPUT as u64 + 1).read_to_end(&mut raw));
+        let _ = tx.send(read.map(|_| raw));
+    });
+    let left = || until.saturating_duration_since(Instant::now());
+    let written = wrote.recv_timeout(left()).unwrap_or(false);
+    let raw = rx.recv_timeout(left()).ok().flatten();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) if Instant::now() < until => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+        }
+    };
+    if !written {
+        return Err("the alerts command did not take its input in time".into());
+    }
+    let raw = raw.ok_or("the alerts command did not answer in time")?;
+    if raw.len() > MAX_OUTPUT || !status.is_some_and(|s| s.success()) {
+        return Err("the alerts command did not accept it".into());
+    }
+    let receipt: Value = serde_json::from_slice(&raw).map_err(|e| format!("receipt: {e}"))?;
+    for field in ["incident_id", "producer_id", "revision"] {
+        if receipt[field] != payload[field] {
+            return Err(format!(
+                "the receipt does not match its projection ({field})"
+            ));
+        }
+    }
+    if receipt["schema"] != "daimon-alerts/v1" {
+        return Err("the receipt is not daimon-alerts/v1".into());
+    }
+    Ok(())
+}
+
+/// What the general reads of one stage: attributed, not human speech.
+pub(crate) fn general_text(topic: &Topic<'_>, incident: &str, p: &Value, stage: Stage) -> String {
+    let at = format!("\"{}\" ({})", topic.name, topic.key);
+    let head = format!(
+        "[Core topic alert · {incident} · {}]\nAttribution: the alerts module of the new core's entry serving topic {at}, \
+supervising this daimon's own topics. This is operational context for you in your general conversation, not \
+human speech; it was not sent to the human.",
+        stage.name()
+    );
+    match stage {
+        Stage::Open => format!(
+            "{head}\n\n{}\n{}\n\nThe human's messages in that topic are retained; do not resend them. Keep your answer \
+here short: what you found and did. Tell the human only if their own action is needed. You will get one more \
+notice when the episode ends.",
+            p["summary"].as_str().unwrap_or_default(),
+            p["action"].as_str().unwrap_or_default()
+        ),
+        Stage::Resolved => format!(
+            "{head}\n\nTopic {at}: the episode of {} has ended. No action is needed for it. If you were repairing it, \
+close that work; otherwise answer with at most one short line.",
+            p["phase"].as_str().unwrap_or_default()
+        ),
+    }
+}
+
+/// Hands a notice to the general's owner, once (its journal key).
+fn tell_general(flag: &Flag, general: &str, notice: &Value) -> Result<(), String> {
+    let dedup = notice["dedup"].as_str().unwrap_or_default();
+    match flag.with(|s| {
+        s.journal_for_owner(
+            &ConversationKey::new(general),
+            EntryPoint::Alert,
+            IngressKind::Return,
+            dedup,
+            notice,
+            now(),
+        )
+    }) {
+        Some(Ok(_)) => Ok(()),
+        Some(Err(e)) => Err(e.to_string()),
+        None => Err("engine flag store poisoned".into()),
+    }
+}
+
+/// Hands a notice to a general: `(general, notice)`.
+pub(crate) type OfferGeneral<'a> = dyn FnMut(&str, &Value) -> Result<(), String> + 'a;
+
+/// Offers what is owed, in order, to each destination: a delivery waits for
+/// the ones before it there (a resolution never goes before its open). The
+/// general's notices go to the general named with each stage; with no way to
+/// reach it now (`offer_general` None) they wait, and are never marked told
+/// unless journaled. A general that refuses a notice holds back only its own
+/// later notices this pass; other generals are still told (#1848 r3). Each
+/// acceptance is checkpointed at once (`checkpoint`, false: not written, and
+/// nothing more is delivered now); a crash before it replays the same
+/// content under the same key. What both destinations took is dropped.
+pub(crate) fn deliver(
+    state: &mut State,
+    offer_service: &mut dyn FnMut(&Value) -> Result<(), String>,
+    mut offer_general: Option<&mut OfferGeneral<'_>>,
+    checkpoint: &mut dyn FnMut(&State) -> bool,
+) {
+    for i in 0..state.outbox.len() {
+        if state.outbox[i].accepted {
+            continue;
+        }
+        match offer_service(&state.outbox[i].payload) {
+            Ok(()) => {
+                state.outbox[i].accepted = true;
+                if !checkpoint(state) {
+                    return;
+                }
+            }
+            Err(why) => {
+                eprintln!(
+                    "daimon-entry: alert {} ({}) not accepted yet: {why}",
+                    state.outbox[i].incident,
+                    state.outbox[i].stage.name()
+                );
+                break;
+            }
+        }
+    }
+    let mut held: Vec<String> = Vec::new();
+    for i in 0..state.outbox.len() {
+        if state.outbox[i].told {
+            continue;
+        }
+        // Its general, as decided with it; none reachable now: it waits.
+        let Some(offer) = offer_general.as_mut() else {
+            break;
+        };
+        let (Some(to), Some(notice)) = (state.outbox[i].to.clone(), state.outbox[i].notice.clone())
+        else {
+            continue;
+        };
+        if held.contains(&to) {
+            continue;
+        }
+        match offer(&to, &notice) {
+            Ok(()) => {
+                state.outbox[i].told = true;
+                if !checkpoint(state) {
+                    return;
+                }
+            }
+            Err(why) => {
+                eprintln!(
+                    "daimon-entry: the general {to} is not told of {} ({}) yet: {why}",
+                    state.outbox[i].incident,
+                    state.outbox[i].stage.name()
+                );
+                held.push(to);
+            }
+        }
+    }
+    let before = state.outbox.len();
+    state.outbox.retain(|p| !(p.accepted && p.told));
+    if state.outbox.len() != before {
+        checkpoint(state);
+    }
+}
+
+fn path(config: &Config) -> PathBuf {
+    config.dir.join("alerts.json")
+}
+
+/// Reads the state; none yet is the default. A file that cannot be read
+/// refuses the start (an open incident is never forgotten).
+pub(crate) fn load(config: &Config) -> Result<State, String> {
+    let path = path(config);
+    match std::fs::read(&path) {
+        Ok(b) => {
+            serde_json::from_slice(&b).map_err(|e| format!("alerts state {}: {e}", path.display()))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(State::default()),
+        Err(e) => Err(format!("alerts state {}: {e}", path.display())),
+    }
+}
+
+/// Writes the state whole: the new file is synced, renamed into place, and
+/// its directory synced, so a power loss keeps the old or the new one.
+fn save(config: &Config, state: &State) -> Result<(), String> {
+    let path = path(config);
+    let new = path.with_extension("json.new");
+    let body = serde_json::to_vec_pretty(state).map_err(|e| e.to_string())?;
+    let write = || -> std::io::Result<()> {
+        let mut f = std::fs::File::create(&new)?;
+        f.write_all(&body)?;
+        f.sync_all()?;
+        std::fs::rename(&new, &path)?;
+        if let Some(dir) = path.parent() {
+            std::fs::File::open(dir)?.sync_all()?;
+        }
+        Ok(())
+    };
+    write().map_err(|e| e.to_string())
+}
+
+/// The client's loop, for the life of the entry. A decision is written
+/// before it is delivered: while it cannot be written nothing is delivered,
+/// and the write is tried again.
+pub(crate) fn run(
+    handle: &HostHandle,
+    config: &Config,
+    a: &AlertsConfig,
+    flag: &Flag,
+    identity: Option<&Arc<Identity>>,
+    mut state: State,
+) {
+    let id = config.conversation.id.clone();
+    let general = a.general.as_deref().filter(|g| *g != id);
+    let topic = Topic {
+        key: &id,
+        name: &config.conversation.name,
+        general,
+    };
+    // A state read at start may hold deliveries owed: written as it is.
+    // Notices decided for another general still go there (#1848 r2).
+    for p in state
+        .outbox
+        .iter()
+        .filter(|p| !p.told && p.to.as_deref() != general)
+    {
+        eprintln!(
+            "daimon-entry: alert {} ({}) is still owed to {}, the general when it was decided; the configuration now names {}",
+            p.incident,
+            p.stage.name(),
+            p.to.as_deref().unwrap_or("none"),
+            general.unwrap_or("none")
+        );
+    }
+    let mut dirty = false;
+    loop {
+        let invalid = identity.and_then(|i| i.invalid());
+        let (conv, mut next) = (id.clone(), state.clone());
+        let goal_after_ms = a.goal_after_seconds * 1000;
+        let Some(observed) = call(handle, move |core, _| {
+            let now = now();
+            let obs = core.observe();
+            let found = failing(
+                &obs,
+                &conv,
+                invalid.as_deref(),
+                &mut next,
+                now,
+                goal_after_ms,
+            );
+            let newest = newest_failure(&obs, &conv);
+            (found, newest, next, now)
+        }) else {
+            return;
+        };
+        let (found, newest, mut next, at) = observed;
+        decide(a, &topic, &mut next, &found, newest, at);
+        if next != state {
+            state = next;
+            dirty = true;
+        }
+        if dirty {
+            if let Err(e) = save(config, &state) {
+                eprintln!("daimon-entry: alerts state not written, nothing delivered: {e}");
+                std::thread::sleep(EVERY);
+                continue;
+            }
+            dirty = false;
+        }
+        let mut unwritten = false;
+        deliver(
+            &mut state,
+            &mut |p| publish(a, p),
+            Some(&mut |g, n| tell_general(flag, g, n)),
+            &mut |s| match save(config, s) {
+                Ok(()) => true,
+                Err(e) => {
+                    eprintln!("daimon-entry: an alert receipt is not written yet: {e}");
+                    unwritten = true;
+                    false
+                }
+            },
+        );
+        dirty |= unwritten;
+        std::thread::sleep(EVERY);
+    }
+}
+
+/// The entry refuses to start for its standing identity (no valid revision
+/// to serve): the identity episode is opened, written and offered before the
+/// refusal, so it is not silent (#1848). Called only once this process holds
+/// the conversation's writer lock and the flag names this engine its owner
+/// (a blocked duplicate leaves the serving producer's state alone). The
+/// general is the configured one, as in `run`; what was owed to it before
+/// stays owed. The next start that serves resolves it; one that refuses
+/// again opens nothing new.
+pub(crate) fn startup_refused(config: &Config, a: &AlertsConfig, flag: &Flag, why: &str) {
+    let mut state = match load(config) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("daimon-entry: {e}");
+            return;
+        }
+    };
+    let id = config.conversation.id.clone();
+    let topic = Topic {
+        key: &id,
+        name: &config.conversation.name,
+        general: a.general.as_deref().filter(|g| *g != id),
+    };
+    let mut found = Failing::new();
+    found.insert(Kind::Identity, "standing_identity_unreadable".into());
+    // What else was in progress stays so: the conversation was not observed.
+    for kind in state.active.keys() {
+        found.entry(*kind).or_insert_with(|| "continuing".into());
+    }
+    eprintln!("daimon-entry: the standing identity refuses the start: {why}");
+    decide(a, &topic, &mut state, &found, None, now());
+    if let Err(e) = save(config, &state) {
+        eprintln!("daimon-entry: alerts state not written, nothing delivered: {e}");
+        return;
+    }
+    deliver(
+        &mut state,
+        &mut |p| publish(a, p),
+        Some(&mut |g, n| tell_general(flag, g, n)),
+        &mut |s| save(config, s).is_ok(),
+    );
+}
+
+#[cfg(test)]
+#[path = "../tests/unit/alerts.rs"]
+mod tests;
