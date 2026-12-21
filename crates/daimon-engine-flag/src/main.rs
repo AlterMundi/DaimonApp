@@ -24,6 +24,11 @@
 //! daimon-engine-flag STORE stop KEY
 //! daimon-engine-flag STORE admit KEY old|new ENTRY human|return|control DEDUP PAYLOAD_JSON
 //! daimon-engine-flag STORE recover
+//! daimon-engine-flag STORE hold KEY old|new
+//! daimon-engine-flag STORE publish-hold KEY old|new GENERATION BINDING
+//! daimon-engine-flag STORE release-hold KEY old|new GENERATION
+//! daimon-engine-flag STORE bridge-reserve KEY old|new OWNER_REVISION
+//! daimon-engine-flag STORE release-direct ADMISSION
 //! ```
 
 #![forbid(unsafe_code)]
@@ -49,6 +54,10 @@ fn num(args: &[String], n: usize) -> Result<u64, String> {
     arg(args, n)?
         .parse()
         .map_err(|_| format!("argument {n} is not a number"))
+}
+
+fn engine(args: &[String], n: usize) -> Result<Engine, String> {
+    Engine::parse(arg(args, n)?).map_err(|e| e.to_string())
 }
 
 fn value<T: serde::Serialize>(r: Result<T, FlagError>) -> Result<Value, String> {
@@ -113,6 +122,17 @@ fn command(store: &mut FlagStore, args: &[String]) -> Result<Value, String> {
             value(store.admit(&key()?, receiving, entry, kind, arg(args, 5)?, &payload, t))
         }
         "recover" => value(store.recover(t)),
+        // Producer holds (#1823 P3): what the other engine's attention
+        // verifies before it starts.
+        "hold" => value(store.hold(&key()?, engine(args, 2)?)),
+        "publish-hold" => {
+            value(store.publish_hold(&key()?, engine(args, 2)?, num(args, 3)?, arg(args, 4)?, t))
+        }
+        "release-hold" => value(store.release_hold(&key()?, engine(args, 2)?, num(args, 3)?, t)),
+        "bridge-reserve" => {
+            value(store.bridge_reserve(&key()?, engine(args, 2)?, num(args, 3)?, t))
+        }
+        "release-direct" => value(store.release_direct(num(args, 1)?)),
         other => Err(format!("unknown command {other}")),
     }
 }
