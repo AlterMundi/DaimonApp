@@ -392,6 +392,7 @@ fn internal(conversation: &str, name: &str, text: String, dedup: String) -> Inco
         audience: Audience::Everyone,
         dedup: Some(dedup),
         envelope: None,
+        wake: daimon_core::model::WakeClass::Evidence,
     }
 }
 

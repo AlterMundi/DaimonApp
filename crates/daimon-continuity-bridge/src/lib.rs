@@ -502,6 +502,7 @@ pub fn old_to_core(m1: &Value, target: &Target) -> Result<ConversationBundle, Br
                 phase,
                 attempts: Vec::new(),
                 declined_by: Vec::new(),
+                wake: daimon_core::model::WakeClass::Evidence,
                 dedup: Some(format!("tg:{update}")),
                 envelope: Some(SurfaceEnvelope::telegram(&payload)),
             },
@@ -1236,6 +1237,7 @@ fn original(
         phase,
         attempts: Vec::new(),
         declined_by: Vec::new(),
+        wake: daimon_core::model::WakeClass::Evidence,
         dedup: Some(dedup),
         envelope: None,
     })

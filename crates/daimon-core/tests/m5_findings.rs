@@ -187,6 +187,7 @@ fn report(a: &mut Sim, conv: &str, home: &str, text: &str) -> OriginalId {
                 audience: Audience::Everyone,
                 dedup: Some(format!("event:{text}")),
                 envelope: None,
+                wake: daimon_core::model::WakeClass::Evidence,
             },
         )
         .unwrap();

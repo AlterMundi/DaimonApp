@@ -454,6 +454,7 @@ impl Core {
             phase: Phase::Queued,
             attempts: Vec::new(),
             declined_by: Vec::new(),
+            wake: crate::model::WakeClass::Evidence,
             dedup: None,
             envelope: None,
         });

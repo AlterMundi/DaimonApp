@@ -1145,3 +1145,57 @@ fn another_engines_request_is_a_step_with_no_human_authority() {
         obs.consultations
     );
 }
+
+/// Routine attention (#1823, design §9.3): a heartbeat runs as its own
+/// outside-asked turn while the goal is braked, and leaves the brake, the
+/// pause and the count as they are; only evidence lifts them.
+#[test]
+fn routine_module_input_leaves_the_brake_and_counters_as_they_are() {
+    let mut s = sim(caps());
+    let sid = with_goal(&mut s);
+    // The count: routine attention between continuations does not start it
+    // again.
+    continue_times(&mut s, &sid, LIMIT - 1);
+    s.routine("c1", "[attention] incidents changed");
+    let (turn, inputs) = s.start(&sid);
+    assert!(inputs[0].text.contains("incidents changed"));
+    s.complete(&sid, &turn, "noted");
+    continue_times(&mut s, &sid, 1);
+    assert_eq!(ask(&mut s, &sid), Err(ContinuationRefusal::Braked));
+    let reason = paused(&s);
+    assert!(reason.is_some());
+    // Braked: routine attention still runs as its own turn, and the goal
+    // stays braked.
+    s.routine("c1", "[attention] sysops report");
+    let (turn, inputs) = s.start(&sid);
+    assert!(inputs[0].text.contains("sysops report"));
+    s.complete(&sid, &turn, "noted");
+    assert_eq!(paused(&s), reason, "the pause stays");
+    assert!(s.obs().goals[0].braked.is_some(), "the brake stays");
+    assert_eq!(ask(&mut s, &sid), Err(ContinuationRefusal::Braked));
+    // Evidence still lifts it, as before.
+    s.module("c1", "CI finished: green");
+    assert_eq!(paused(&s), None);
+    s.serve(&sid, "ok");
+    continue_times(&mut s, &sid, LIMIT);
+}
+
+/// A Stop still holds routine attention; it runs after the resume.
+#[test]
+fn a_stop_still_holds_routine_attention() {
+    let mut s = sim(caps());
+    let sid = with_goal(&mut s);
+    let t = s.t();
+    s.core.stop(t, &c("c1"), &human()).unwrap();
+    s.drain();
+    let o = s.routine("c1", "[attention] alert");
+    s.advance(5_000);
+    assert!(s.take_prepare(&sid).is_none(), "held by the stop");
+    assert_eq!(s.outcome_of(&o), "held");
+    let t = s.t();
+    s.core.resume(t, &c("c1")).unwrap();
+    s.drain();
+    let (turn, inputs) = s.start(&sid);
+    assert!(inputs[0].text.contains("alert"));
+    s.complete(&sid, &turn, "seen");
+}

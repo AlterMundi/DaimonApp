@@ -944,6 +944,7 @@ fn a_cross_session_return_keeps_its_event_id_both_ways() {
         audience: daimon_core::model::Audience::Everyone,
         dedup: Some(format!("event:{event}")),
         envelope: None,
+        wake: daimon_core::model::WakeClass::Evidence,
     };
     let received = core.receive(Timestamp(4), retry).unwrap();
     assert_eq!(received.original.0, "o-instr-x1");

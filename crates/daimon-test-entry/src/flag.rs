@@ -382,6 +382,7 @@ pub(crate) fn apply_return(
         audience: Audience::Everyone,
         dedup: body["dedup"].as_str().map(str::to_string),
         envelope: None,
+        wake: daimon_core::model::WakeClass::Evidence,
     };
     crate::receive_core(handle, incoming).map(|o| Some(o.0))
 }
@@ -720,6 +721,7 @@ fn deliver_obligation_events(handle: &HostHandle, flag: &Flag) {
             audience: Audience::Everyone,
             dedup: Some(format!("event:{}", e.event_id)),
             envelope: None,
+            wake: daimon_core::model::WakeClass::Evidence,
         };
         // The return an earlier delivery, a retry or R2 left is found first;
         // otherwise the admission is serialized with the withdrawal: both

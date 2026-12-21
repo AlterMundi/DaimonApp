@@ -13,7 +13,7 @@ use crate::model::{
     Attachment, Attempt, AttemptState, AttemptVia, Audience, Author, BindingState, Delivery,
     DeliveryKind, DeliveryState, Evidence, EvidenceKind, FenceReason, InputKind, InterruptCause,
     Obligation, ObligationState, Original, Phase, Receipts, ReturnAddress, Session, SessionState,
-    Shown, Surface, SurfaceEnvelope, Turn, TurnKind, TurnResult, TurnState,
+    Shown, Surface, SurfaceEnvelope, Turn, TurnKind, TurnResult, TurnState, WakeClass,
 };
 
 /// An original as a transport hands it to the core.
@@ -40,6 +40,10 @@ pub struct Incoming {
     /// The surface's envelope (crosscheck 7f).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub envelope: Option<SurfaceEnvelope>,
+    /// Its wake class (#1823): only `Evidence` starts the loop brake's count
+    /// again, lifts a goal's brake and ends a goal's wait. Absent: evidence.
+    #[serde(default)]
+    pub wake: WakeClass,
 }
 
 /// The result of receiving an original.
@@ -136,7 +140,11 @@ impl Core {
                 });
             }
         }
-        self.outside_input(&incoming.conversation, &incoming.author);
+        // Routine attention never resets the count or lifts a brake: only
+        // the evidence a goal waits for does (#1823, design §9.3).
+        if incoming.wake == WakeClass::Evidence {
+            self.outside_input(&incoming.conversation, &incoming.author);
+        }
         let id = OriginalId::new(self.next_id("o"));
         // A person's message owes its surface the reaction of its final
         // stage until the surface confirms it (review of #1777, round 2).
@@ -151,6 +159,7 @@ impl Core {
             attachments: incoming.attachments,
             return_address: incoming.return_address,
             audience: incoming.audience,
+            wake: incoming.wake,
             receipts: Receipts {
                 reception: self.now,
                 incorporation: None,
@@ -528,8 +537,21 @@ impl Core {
 
     fn start_turn(&mut self, sid: &SessionId, conv: &ConversationId, batch: &[OriginalId]) {
         // What was queued goes first; the stop hook at its end asks for the
-        // goal's continuation, so the core need not resume it.
-        self.resume.remove(conv);
+        // goal's continuation, so the core need not resume it. Routine
+        // attention leaves a timed wait as it was (#1823): the hook's request
+        // after it is refused until the wait is over, and the core's own
+        // retry still runs when it is due.
+        let routine = !batch.is_empty()
+            && batch.iter().all(|o| {
+                self.state
+                    .originals
+                    .get(o)
+                    .is_some_and(|o| o.wake == WakeClass::Routine)
+            });
+        let timed = self.resume.get(conv).is_some_and(|r| r.due > self.now);
+        if !(routine && timed) {
+            self.resume.remove(conv);
+        }
         let cut = self.last_was_cut(conv);
         let rested = self.rested_spans(conv);
         let turn_id = TurnId::new(self.next_id("t"));

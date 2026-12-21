@@ -312,6 +312,7 @@ fn a_turn_takes_the_files_that_fit() {
             audience: Audience::Everyone,
             dedup: None,
             envelope: None,
+            wake: daimon_core::model::WakeClass::Evidence,
         };
         sent.push(p.s.core.receive(t, incoming).unwrap().original);
     }

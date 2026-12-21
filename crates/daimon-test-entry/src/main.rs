@@ -797,6 +797,7 @@ fn web_incoming(id: &str, body: &Value) -> Incoming {
         audience,
         dedup: client.map(|c| format!("web:{c}")),
         envelope: None,
+        wake: daimon_core::model::WakeClass::Evidence,
     }
 }
 
@@ -989,6 +990,7 @@ pub(crate) fn telegram_item(config: &Config, u: &Value) -> Option<(String, Teleg
         // The update as received: chat type, forum topic, file references
         // (crosscheck 7f), so a move back hands the original over whole.
         envelope: Some(daimon_core::model::SurfaceEnvelope::telegram(u)),
+        wake: daimon_core::model::WakeClass::Evidence,
     };
     Some((conv, TelegramItem::Original(Box::new(incoming))))
 }
