@@ -817,33 +817,34 @@ impl Core {
         }
     }
 
-    /// The active goals a binary without the wake class would resume too
-    /// early (#1823 review, the rollback gate): their wait (an uncertain
-    /// step, a quota after work, a reset or backoff not yet due) sits behind
-    /// a routine-only turn, which that binary takes for an ordinary one.
-    /// Empty: a downgrade is safe. Otherwise hold or pause these goals
-    /// first.
+    /// The active goals a binary without the wake class would resume
+    /// earlier than this one (#1823 review, the rollback gate): that binary
+    /// reads the same stored turns but takes a routine-only turn for an
+    /// ordinary one, so it stops its scan there. Its wait is compared with
+    /// this one's, effective deadline against effective deadline: a goal is
+    /// named when this binary waits for a human and the parent would not,
+    /// or when its retry is not yet due and the parent's is earlier (or
+    /// none), including a routine turn inside a refusal streak, which
+    /// shortens the parent's backoff (review r2). Empty: a downgrade
+    /// is safe now. Otherwise hold or pause these goals first.
     pub fn goals_waiting_behind_routine(&self) -> Vec<ConversationId> {
         let mut out = Vec::new();
         for (conversation, goal) in &self.state.goals {
             if goal.status != GoalStatus::Active {
                 continue;
             }
-            let newest = self
-                .state
-                .turns
-                .values()
-                .filter(|t| &t.conversation == conversation && t.state != TurnState::Withdrawn)
-                .max_by(|a, b| (a.started_at, &a.id).cmp(&(b.started_at, &b.id)));
-            if !newest.is_some_and(|t| self.routine_only(t)) {
-                continue;
-            }
-            let binding = match self.history_wait(conversation) {
-                HistoryWait::Human => true,
-                HistoryWait::Retry { due, .. } => due > self.now,
-                HistoryWait::Free => false,
+            let earlier = match (
+                self.history_wait(conversation),
+                self.wait_scan(conversation, false),
+            ) {
+                (HistoryWait::Human, parent) => parent != HistoryWait::Human,
+                (HistoryWait::Retry { due, .. }, HistoryWait::Free) => due > self.now,
+                (HistoryWait::Retry { due, .. }, HistoryWait::Retry { due: parent, .. }) => {
+                    due > self.now && parent < due
+                }
+                (HistoryWait::Retry { .. }, HistoryWait::Human) | (HistoryWait::Free, _) => false,
             };
-            if binding {
+            if earlier {
                 out.push(conversation.clone());
             }
         }
@@ -870,6 +871,13 @@ impl Core {
     /// handover, since turns and originals are stored). Any other turn that
     /// is not a continuation (a human's message, evidence) ends the wait.
     pub(crate) fn history_wait(&self, conversation: &ConversationId) -> HistoryWait {
+        self.wait_scan(conversation, true)
+    }
+
+    /// [`Self::history_wait`], or with `look_through_routine` false the
+    /// reading of a binary without the wake class (a routine-only turn ends
+    /// the scan as any other non-continuation turn does).
+    fn wait_scan(&self, conversation: &ConversationId, look_through_routine: bool) -> HistoryWait {
         let mut turns: Vec<&Turn> = self
             .state
             .turns
@@ -881,7 +889,7 @@ impl Core {
         let mut latest: Option<(Option<Timestamp>, Timestamp)> = None;
         let mut routine = false;
         for t in turns {
-            if self.routine_only(t) {
+            if look_through_routine && self.routine_only(t) {
                 routine |= latest.is_none();
                 continue;
             }

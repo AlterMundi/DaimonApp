@@ -524,12 +524,13 @@ fn tribe(config: &Config, p: &Value) -> Item {
 
 /// A heartbeat batch the Gateway journaled (#1785): attributed to the
 /// heartbeat, never to the human; what the conversation says about it is
-/// shown in its topic (the old `telegram_entry_projection` echo).
+/// shown in its topic (the old `telegram_entry_projection` echo). Routine
+/// attention (#1823): it never lifts a goal's brake or ends a goal's wait.
 fn heartbeat(config: &Config, p: &Value, text: &str) -> Item {
     let Some(dedup) = p["dedup"].as_str().filter(|d| !d.is_empty()) else {
         return Item::Refused("a heartbeat batch without its key".into());
     };
-    Item::Original(Box::new(incoming(
+    let mut batch = incoming(
         config,
         Author::Module {
             name: "heartbeat".into(),
@@ -538,7 +539,9 @@ fn heartbeat(config: &Config, p: &Value, text: &str) -> Item {
         text,
         home(config, None),
         dedup.into(),
-    )))
+    );
+    batch.wake = WakeClass::Routine;
+    Item::Original(Box::new(batch))
 }
 
 /// A return or routed instruction for the conversation.
@@ -704,6 +707,7 @@ fn incoming(
         audience: Audience::Everyone,
         dedup: Some(dedup),
         envelope: None,
+        wake: WakeClass::Evidence,
     }
 }
 

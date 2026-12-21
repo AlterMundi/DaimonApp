@@ -57,6 +57,7 @@ fn offer(conv: &str, key: &str) -> Incoming {
         audience: Audience::Everyone,
         dedup: Some(format!("attention:{key}")),
         envelope: None,
+        wake: daimon_core::model::WakeClass::Routine,
     }
 }
 

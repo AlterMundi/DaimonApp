@@ -818,3 +818,86 @@ fn goals_whose_wait_sits_behind_routine_attention_are_named_for_a_rollback() {
         );
     }
 }
+
+/// Review r2 of #1840: routine attention inside a refusal streak. The
+/// parent binary stops its scan at the routine turn and counts one refusal
+/// (a shorter backoff) where this one counts two: it would resume earlier,
+/// so the goal is named, and no longer once this binary's retry is due (the
+/// due-time control). With `ROLLBACK_SNAPSHOTS=DIR` the store at the
+/// checked instant is copied to `DIR/routine-in-streak.db` (with its
+/// simulated time in `.json`) for a run of the previous release's own core.
+#[test]
+fn a_routine_turn_inside_a_refusal_streak_is_named_for_a_rollback() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("core.db");
+    let (s, sid) = with_goal(&path);
+    let refuse = |s: &mut Sim, turn: &TurnId| {
+        s.outcome(
+            &sid,
+            turn,
+            TurnResult::RefusedBeforeWork {
+                reason: RefusalReason::Busy,
+                reset: None,
+            },
+        );
+    };
+    let mut s = restart(s, &path, &sid);
+    let (turn, _) = resumed(&mut s, &sid).unwrap();
+    refuse(&mut s, &turn);
+    routine_turn(&mut s, &sid);
+    s.advance(600);
+    let (turn, _) = resumed(&mut s, &sid).expect("tried again after the backoff");
+    refuse(&mut s, &turn);
+    s.advance(600);
+    assert!(
+        resumed(&mut s, &sid).is_none(),
+        "this binary's backoff runs"
+    );
+    assert_eq!(
+        s.core.goals_waiting_behind_routine(),
+        vec![c("c1")],
+        "the parent's backoff (one refusal) has already run out"
+    );
+    if let Some(out) = std::env::var_os("ROLLBACK_SNAPSHOTS") {
+        let out = Path::new(&out);
+        std::fs::create_dir_all(out).unwrap();
+        std::fs::copy(&path, out.join("routine-in-streak.db")).unwrap();
+        std::fs::write(
+            out.join("routine-in-streak.json"),
+            format!(r#"{{"now":{},"session":"{}"}}"#, s.now, sid.as_str()),
+        )
+        .unwrap();
+    }
+    // The due-time control: once this binary's retry is due, both binaries
+    // resume, and the gate names nothing.
+    s.advance(1_000);
+    assert!(s.core.goals_waiting_behind_routine().is_empty());
+    assert!(resumed(&mut s, &sid).is_some(), "resumed when due");
+}
+
+/// The gate does not name a goal whose wait both binaries read alike: two
+/// refusals in a row with no routine turn between them.
+#[test]
+fn a_refusal_streak_without_routine_attention_is_not_named() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("core.db");
+    let (s, sid) = with_goal(&path);
+    let refuse = |s: &mut Sim, turn: &TurnId| {
+        s.outcome(
+            &sid,
+            turn,
+            TurnResult::RefusedBeforeWork {
+                reason: RefusalReason::Busy,
+                reset: None,
+            },
+        );
+    };
+    let mut s = restart(s, &path, &sid);
+    let (turn, _) = resumed(&mut s, &sid).unwrap();
+    refuse(&mut s, &turn);
+    s.advance(600);
+    let (turn, _) = resumed(&mut s, &sid).unwrap();
+    refuse(&mut s, &turn);
+    s.advance(10);
+    assert!(s.core.goals_waiting_behind_routine().is_empty());
+}

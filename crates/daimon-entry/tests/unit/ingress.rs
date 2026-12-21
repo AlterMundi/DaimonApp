@@ -432,6 +432,8 @@ fn a_heartbeat_batch_is_the_heartbeats_and_shown_in_the_topic() {
         }
     );
     assert_eq!(o.dedup.as_deref(), Some("heartbeat:heartbeat:1:2:x:r"));
+    // Routine attention (#1823): a batch never ends a goal's wait.
+    assert_eq!(o.wake, WakeClass::Routine);
     assert_eq!(o.return_address.surface, Surface::Telegram);
     assert_eq!(o.return_address.conversation, "100:8");
     let p = json!({"heartbeat": {}, "text": "batch"});
