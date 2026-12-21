@@ -265,3 +265,146 @@ fn only_a_delivery_for_everyone_or_the_paired_human_is_shown() {
         "100"
     ));
 }
+
+// ---- review of #1849, round 2 ----------------------------------------
+
+use daimon_core::model::DeliveryState;
+
+fn observed(deliveries: Vec<daimon_core::model::Delivery>) -> Observation {
+    Observation {
+        conversations: Vec::new(),
+        originals: Vec::new(),
+        turns: Vec::new(),
+        deliveries,
+        consultations: Vec::new(),
+        goals: Vec::new(),
+        holds: Vec::new(),
+        topics: Vec::new(),
+        reserved_attachment_bytes: 0,
+    }
+}
+
+fn answer(
+    covers: &[&str],
+    state: daimon_core::model::DeliveryState,
+) -> daimon_core::model::Delivery {
+    use daimon_core::ids::{DeliveryId, OriginalId, TurnId};
+    daimon_core::model::Delivery {
+        id: DeliveryId::new("d-e0000000006"),
+        conversation: None,
+        turn: Some(TurnId::new("t-e0000000002")),
+        covers: covers.iter().map(|c| OriginalId::new(*c)).collect(),
+        destination: daimon_core::model::ReturnAddress {
+            surface: Surface::Telegram,
+            conversation: "-1001:8".into(),
+            message: Some("1".into()),
+        },
+        audience: Audience::Everyone,
+        part: 0,
+        parts: 1,
+        kind: DeliveryKind::Answer,
+        text: "World".into(),
+        file: None,
+        state,
+        created_at: Timestamp(10),
+        late: None,
+        said: None,
+    }
+}
+
+fn published() -> DeliveryState {
+    DeliveryState::Published {
+        message: Some("7".into()),
+        at: Timestamp(12),
+    }
+}
+
+/// Round 2, finding 3: a steer acknowledged after the answer was written
+/// makes the answer cover one more original. A restart writes the history
+/// again: a replay, never a conflict, and the answer stays one reply.
+#[test]
+fn an_answer_whose_coverage_grows_is_replayed_not_a_conflict() {
+    let dir = ok(tempfile::tempdir());
+    let path = store(dir.path(), true);
+    let now = Timestamp(20);
+    let first = rows(
+        &observed(vec![answer(&["o-e0000000001"], published())]),
+        "-1001:8",
+        "e",
+        "100",
+        now,
+    );
+    let mut w = ok(Writer::new(&path, "100", "-1001:8"));
+    assert_eq!(ok(w.write(&first)).map(|d| d.new), Some(1));
+    let grown = rows(
+        &observed(vec![answer(
+            &["o-e0000000001", "o-e0000000004"],
+            published(),
+        )]),
+        "-1001:8",
+        "e",
+        "100",
+        now,
+    );
+    assert_eq!(ok(w.write(&grown)).map(|d| d.new), Some(0));
+    let mut again = ok(Writer::new(&path, "100", "-1001:8"));
+    assert_eq!(
+        ok(again.write(&grown)),
+        Some(Written {
+            new: 0,
+            replayed: 1,
+            conflicting: 0
+        })
+    );
+    assert_eq!(keys(&path).len(), 1);
+}
+
+/// Round 2, finding 2: only what Telegram acknowledged (or the human
+/// settled as seen) is a reply in the app.
+#[test]
+fn only_an_acknowledged_reply_is_written() {
+    use daimon_core::model::ResolveAction;
+    let now = Timestamp(20);
+    let shown = |state: DeliveryState| {
+        rows(
+            &observed(vec![answer(&["o-e0000000001"], state)]),
+            "-1001:8",
+            "e",
+            "100",
+            now,
+        )
+        .iter()
+        .filter(|r| r.kind == "reply")
+        .count()
+    };
+    assert_eq!(shown(DeliveryState::Pending), 0, "pending");
+    assert_eq!(
+        shown(DeliveryState::Sending {
+            since: Timestamp(11)
+        }),
+        0,
+        "sending"
+    );
+    assert_eq!(
+        shown(DeliveryState::Uncertain {
+            since: Timestamp(11)
+        }),
+        0,
+        "uncertain"
+    );
+    assert_eq!(
+        shown(DeliveryState::Resolved {
+            action: ResolveAction::Dismissed
+        }),
+        0,
+        "dismissed"
+    );
+    assert_eq!(shown(published()), 1, "acknowledged");
+    assert_eq!(
+        shown(DeliveryState::Resolved {
+            action: ResolveAction::Settled
+        }),
+        1,
+        "settled as seen"
+    );
+}

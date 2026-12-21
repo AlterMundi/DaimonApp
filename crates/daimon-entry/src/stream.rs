@@ -32,8 +32,15 @@
 //!   different, it is a conflict, told and not taken as written. A status
 //!   is keyed by what it says and the attempt's turn (`ID:PHASE:TURN`), so
 //!   a retry in a later turn is recorded, not folded into the first.
-//! - **Only an answer completes.** A reply carries its turn only when it
-//!   answers (an answer, a file of it); a notice on a turn completes nothing.
+//! - **Only what was seen, and only its own answer completes.** A reply is
+//!   written once Telegram acknowledged it (or the human settled it as
+//!   seen); a pending, uncertain or dismissed one is not. An original is
+//!   answered by its own publication receipt, the last part of its answer
+//!   acknowledged, in a status of its own (`ID:answered:TURN`); a reply to
+//!   another message, a shared turn or a notice completes nothing. A reply
+//!   carries its turn only when it answers (an answer, a file of it), and
+//!   nothing that can change after it is written: the originals it covers
+//!   can grow (a steer acknowledged late), so they are not part of it.
 //! - **Never the old engine's sources.** Only the read model is written: no
 //!   table the Gateway acts on (its Telegram outbox, its turns) is touched.
 //!
@@ -48,7 +55,9 @@ use std::time::Duration;
 use daimon_core::Core;
 use daimon_core::host::HostHandle;
 use daimon_core::ids::Timestamp;
-use daimon_core::model::{Audience, Author, DeliveryKind, Surface, TurnResult};
+use daimon_core::model::{
+    Audience, Author, DeliveryKind, DeliveryState, ResolveAction, Surface, TurnResult,
+};
 use daimon_core::observe::Observation;
 use rusqlite::{Connection, OpenFlags, OptionalExtension as _, params};
 use serde::Deserialize;
@@ -203,8 +212,17 @@ pub(crate) fn rows(
             });
         }
         let name = phase(&o.outcome);
+        // Answered is what the human saw: the original's own publication
+        // receipt (the last part of its answer acknowledged by Telegram),
+        // never the core's settlement alone, a reply to another message or
+        // a turn it shares. Until then its earlier phase stands (review of
+        // #1849, round 2).
+        let published = o.receipts.publication;
+        if name == "answered" && published.is_none() {
+            continue;
+        }
         let at = match name {
-            "answered" => o.receipts.publication.or(o.receipts.incorporation),
+            "answered" => published,
             "accepted" => o.receipts.incorporation,
             _ => None,
         }
@@ -215,7 +233,11 @@ pub(crate) fn rows(
             key: format!("{}:{name}:{attempt}", o.id.0),
             at,
             text: None,
-            doc: json!({"input_id": o.id.0, "phase": name, "local_turn": turn}),
+            doc: if name == "answered" {
+                json!({"input_id": o.id.0, "phase": name, "local_turn": turn, "published": true})
+            } else {
+                json!({"input_id": o.id.0, "phase": name, "local_turn": turn})
+            },
         });
     }
     let mut answered = std::collections::HashMap::new();
@@ -230,27 +252,38 @@ pub(crate) fn rows(
             DeliveryKind::Notice => ("notice", false),
             DeliveryKind::Progress => continue,
         };
-        if !shown {
+        // Only what Telegram acknowledged, or the human settled as seen: a
+        // pending, sending, uncertain or dismissed delivery was not seen.
+        let seen = match &d.state {
+            DeliveryState::Published { at, .. } => Some(at.0),
+            DeliveryState::Resolved {
+                action: ResolveAction::Settled,
+            } => Some(d.created_at.0),
+            _ => None,
+        };
+        let (true, Some(at)) = (shown, seen) else {
             continue;
-        }
+        };
         if let Some(t) = &d.turn {
             seen_turns.insert(t.clone());
             if answers {
                 let last = answered.entry(t.clone()).or_insert(0);
-                *last = d.created_at.0.max(*last);
+                *last = at.max(*last);
             }
         }
         // Only an answer completes its turn in the app: a notice (a quota
         // refusal, a stop) says something about the turn and answers nothing.
         let turn = d.turn.as_ref().filter(|_| answers).map(|t| t.0.clone());
+        // Nothing that changes after it is written: the originals a reply
+        // covers can grow (a steer acknowledged late), so coverage is the
+        // originals' own answered status, not part of the reply.
         out.push(Row {
             kind: "reply",
             source: "core_deliveries",
             key: d.id.0.clone(),
-            at: d.created_at.0,
+            at,
             text: Some(bounded(&d.text)),
             doc: json!({"delivery": d.id.0, "kind": kind, "local_turn": turn,
-                "covers": d.covers.iter().map(|o| o.0.clone()).collect::<Vec<_>>(),
                 "part": d.part, "parts": d.parts, "conversation": home, "engine": "new"}),
         });
     }

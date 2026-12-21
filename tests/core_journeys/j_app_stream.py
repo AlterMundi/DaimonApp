@@ -38,6 +38,19 @@ S8. a message refused for quota and retried in a later turn shows that
 S9. a notice on a turn (its deadline) does not mark the message done at
     any moment of the stream: only an answer completes.
 
+Round 2 of that review (sabioastra-1849-r2), each a reproduction that
+failed on 38a34b5c:
+S10. a message held while the conversation is stopped stays held when a
+     turnless notice that covers nothing follows it, at every prefix.
+S11. a steer acknowledged only after its turn's answer: neither message is
+     done before its own answer is published; once the late steer is
+     covered it is; a restart then replays every row with no conflict and
+     the answer is one reply.
+S12. a reply Telegram has not acknowledged is not in the app: pending
+     behind a 429, handed over and never acknowledged (sending, then
+     uncertain), or one part of two lost; the message is done only once its
+     whole answer is acknowledged.
+
 usage: j_app_stream.py <daimon-entry> <daimon-reference-adapter> <telecodex (release)>
 (daimon-engine-flag is taken from beside daimon-entry)
 """
@@ -152,7 +165,7 @@ class Gateway:
     def rows(self):
         """Every row of the stream table, whoever may read it."""
         with closing(sqlite3.connect(self.db)) as db:
-            return db.execute('SELECT session_id,source,source_key,kind,text,doc FROM integrator_stream').fetchall()
+            return db.execute('SELECT session_id,source,source_key,kind,text,doc FROM integrator_stream ORDER BY seq').fetchall()
 
     def until(self, what, holds):
         """The moved topic's events once they satisfy `holds`."""
@@ -363,6 +376,128 @@ def notice_on_turn():
         assert events[notice]['doc']['local_turn'] is None, events[notice]
 
 
+def prefixes(g, events, holds):
+    """`holds(items)` at every prefix of the topic's stream."""
+    for end in range(1, len(events) + 1):
+        items = g.thread(events[:end])
+        assert holds(items), (end, items, kinds(events[:end]))
+
+
+def user(items, start):
+    return next(i for i in items if i['role'] == 'user' and i['text'].startswith(start))
+
+
+def held_notice():
+    with Gateway() as g, rig(g) as x:
+        x.say('/stop', control={'command': '/stop', 'args': ''})
+        x.say('Waiting while stopped')
+        g.until('the held message', lambda m: [i for i in g.thread(m) if i.get('receipt') == 'held'])
+        x.say('/frobnicate', control={'command': '/frobnicate', 'args': ''})
+        events = g.until('a turnless notice', lambda m: any(
+            e['kind'] == 'reply' and (e['doc'] or {}).get('kind') == 'notice' for e in m))
+        notice = next(e for e in events if e['kind'] == 'reply')
+        assert notice['doc']['local_turn'] is None, notice
+        time.sleep(2)
+        events = g.mine()
+        prefixes(g, events, lambda items: not [i for i in items if i['role'] == 'user'] or
+                 user(items, 'Waiting').get('receipt') in ('received', 'held'))
+        assert user(g.thread(events), 'Waiting')['receipt'] == 'held', g.thread(events)
+
+
+def late_steer():
+    with Gateway() as g, rig(g) as x:
+        x.say('First [fixture:slow=2500,steer_ack_late,reply=Uno]')
+        wait('the turn running', lambda: any(t['state'] == 'running' for t in x.observe()['turns']))
+        x.say('Second, steered')
+
+        def settled():
+            obs = x.observe()
+            mine = [o for o in obs['originals'] if o['text'].startswith(('First', 'Second'))]
+            return len(mine) == 2 and all(o['receipts'].get('publication') for o in mine)
+        wait('both answered by the one answer', settled, 60)
+        time.sleep(2)
+        events = g.mine()
+        # A restart writes the history again: every row is a replay (the
+        # answer's coverage grew from one original to two after it was
+        # written), and the answer stays one reply.
+        before = g.rows()
+        x.restart()
+        x.say('After the restart [fixture:reply=Tres]')
+        g.until('the next answer', lambda m: any('Tres' in (e['text'] or '') for e in m))
+        time.sleep(2)
+        log = (x.root / 'entry.log').read_text()
+        assert 'already holds another row' not in log, log[-2000:]
+        after = g.rows()
+        assert after[:len(before)] == before
+        replies = [r for r in after if r[3] == 'reply' and 'Uno' in (r[4] or '')]
+        assert len(replies) == 1, replies
+        # Neither message is done before its own answered status, at any
+        # prefix of what the app read.
+        ids = {e['text'].split(' ')[0].rstrip(','): (e['doc'] or {})['input_id']
+               for e in events if e['kind'] == 'original'}
+        published = {(e['doc'] or {}).get('input_id'): i for i, e in enumerate(events)
+                     if (e['doc'] or {}).get('published') is True}
+        for end in range(1, len(events) + 1):
+            for item in g.thread(events[:end]):
+                if item['role'] == 'user' and item.get('receipt') == 'done':
+                    which = ids[item['text'].split(' ')[0].rstrip(',')]
+                    assert published.get(which, len(events)) < end, (end, item, kinds(events[:end]))
+        assert set(published) >= set(ids.values()), (ids, kinds(events))
+        assert [i.get('receipt') for i in g.thread(events) if i['role'] == 'user'] == ['done', 'done'], g.thread(events)
+
+
+def acknowledged_only():
+    with Gateway() as g, rig(g) as x:
+        # Pending: the Bot API holds every write for a while (429).
+        x.bot.retry_after = 4
+        x.bot.limit_when = lambda method, body: method == 'sendMessage' and 'Mundo' in body.get('text', '')
+        x.say('Hola [fixture:reply=Mundo]')
+        wait('the answer held by the Bot API', lambda: any(w['x_limited'] for w in x.bot.writes))
+        assert any(d['state']['state'] in ('pending', 'sending') for d in x.observe()['deliveries'])
+        time.sleep(2)
+        events = g.mine()
+        assert not [e for e in events if e['kind'] == 'reply'], kinds(events)
+        assert user(g.thread(events), 'Hola').get('receipt') != 'done', g.thread(events)
+        events = g.until('its answered status', lambda m: any((e['doc'] or {}).get('published') for e in m))
+        assert [e for e in events if e['kind'] == 'reply'], kinds(events)
+        at = next(i for i, e in enumerate(events) if (e['doc'] or {}).get('published'))
+        for end in range(1, at + 1):
+            [item] = [i for i in g.thread(events[:end]) if i['role'] == 'user']
+            assert item.get('receipt') != 'done', (end, item, kinds(events[:end]))
+        assert user(g.thread(events), 'Hola')['receipt'] == 'done'
+        # Sending, then lost: handed to Telegram, never acknowledged.
+        x.bot.release.clear()
+        x.bot.hold_when = lambda body: 'Perdido' in body.get('text', '')
+        x.say('Otra [fixture:reply=Perdido]')
+        wait('the answer sending', lambda: any(
+            d['state']['state'] == 'sending' and 'Perdido' in d['text'] for d in x.observe()['deliveries']))
+        time.sleep(2)
+        assert not [e for e in g.mine() if e['kind'] == 'reply' and 'Perdido' in (e['text'] or '')], kinds(g.mine())
+        x.bot.release.set()
+        wait('the lost answer uncertain', lambda: any(
+            d['state']['state'] == 'uncertain' and 'Perdido' in d['text'] for d in x.observe()['deliveries']), 60)
+        time.sleep(2)
+        events = g.mine()
+        assert not [e for e in events if e['kind'] == 'reply' and 'Perdido' in (e['text'] or '')], kinds(events)
+        assert user(g.thread(events), 'Otra').get('receipt') != 'done', g.thread(events)
+        # Two parts, the second lost: the first is shown, the message is not done.
+        seen = []
+
+        def second(body):
+            if 'Dos partes' in body.get('text', '') or seen:
+                seen.append(body.get('text', ''))
+            return len(seen) == 2
+        x.bot.drop_when = second
+        x.say('Dos partes [fixture:parts=2]')
+        wait('a part uncertain', lambda: any(d['state']['state'] == 'uncertain' and d['parts'] == 2
+                                             for d in x.observe()['deliveries']), 60)
+        time.sleep(2)
+        events = g.mine()
+        parts = [e for e in events if e['kind'] == 'reply' and (e['doc'] or {}).get('parts') == 2]
+        assert len(parts) == 1, kinds(events)
+        assert user(g.thread(events), 'Dos partes').get('receipt') != 'done', g.thread(events)
+
+
 if __name__ == '__main__':
     assert OLD, 'usage: j_app_stream.py <daimon-entry> <daimon-reference-adapter> <telecodex (release)>'
     run([("S1 a moved topic's message and answer reach the Mini App", answered),
@@ -373,4 +508,7 @@ if __name__ == '__main__':
          ('S6 an internal request and a part for another human are never copied', internal_hidden),
          ('S7 a topic without the paired human\'s binding gets no row', unbound),
          ('S8 a retry in a later turn is its own status, not the refused turn', quota_retry),
-         ('S9 a notice on a turn completes nothing', notice_on_turn)])
+         ('S9 a notice on a turn completes nothing', notice_on_turn),
+         ('S10 a held message stays held after a turnless notice', held_notice),
+         ('S11 a late steer: each done by its own answer; a restart replays with no conflict', late_steer),
+         ('S12 only acknowledged replies; done once the whole answer is acknowledged', acknowledged_only)])
