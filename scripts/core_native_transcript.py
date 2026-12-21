@@ -3,10 +3,16 @@
 Markdown file in the conversation's own workspace, so the harness it moved to
 (`daimon-entry switch-harness`) can read it when a detail is missing.
 
-Source: the JSONL transcript the Antigravity SDK adapter keeps for a native
-session (`<brain>/<native>/.system_generated/logs/transcript_full.jsonl`), one
-object per step: `step_index`, `source`, `type`, `status`, `created_at`,
-`content`. In the export, in order:
+Sources (the format is told from the lines):
+- the JSONL transcript the Antigravity SDK adapter keeps for a native session
+  (`<brain>/<native>/.system_generated/logs/transcript_full.jsonl`), one
+  object per step: `step_index`, `source`, `type`, `status`, `created_at`,
+  `content`;
+- a Codex rollout (`~/.codex/sessions/YYYY/MM/DD/rollout-*-<thread>.jsonl`):
+  its user and assistant messages are the turn inputs and answers, its tool
+  calls and developer messages the condensed steps (reasoning is left out).
+
+In the export, in order:
 - every `USER_INPUT` (what the session was given: a person's message, another
   conversation's request, a seed) in full, as `### Turn input N`;
 - every `PLANNER_RESPONSE` (what the model said) in full, as `### Answer N`;
@@ -27,14 +33,39 @@ KEPT = {'USER_INPUT': 'Turn input', 'PLANNER_RESPONSE': 'Answer'}
 FENCE = '`````'
 
 
+def codex_step(i, r):
+    """A Codex rollout line as a step, or None when it is not one."""
+    p = r.get('payload') or {}
+    if r.get('type') != 'response_item':
+        return None
+    kind = p.get('type')
+    if kind == 'message':
+        text = '\n'.join(c.get('text', '') for c in p.get('content') or [] if isinstance(c, dict))
+        role = p.get('role')
+        step_type = {'user': 'USER_INPUT', 'assistant': 'PLANNER_RESPONSE'}.get(role, 'SYSTEM_MESSAGE')
+        return {'step_index': i, 'type': step_type, 'status': role, 'created_at': r.get('timestamp'), 'content': text}
+    if kind in ('custom_tool_call', 'function_call', 'local_shell_call', 'web_search_call'):
+        detail = p.get('input') or p.get('arguments') or json.dumps(p.get('action') or {})
+        return {'step_index': i, 'type': 'TOOL ' + str(p.get('name') or kind), 'status': p.get('status') or 'call',
+                'created_at': r.get('timestamp'), 'content': str(detail)}
+    if kind in ('custom_tool_call_output', 'function_call_output'):
+        out = p.get('output')
+        return {'step_index': i, 'type': 'TOOL OUTPUT', 'status': 'done', 'created_at': r.get('timestamp'),
+                'content': out if isinstance(out, str) else json.dumps(out)}
+    return None
+
+
 def steps(source):
-    out = []
+    rows = []
     with open(source, encoding='utf-8') as f:
         for line in f:
             line = line.strip()
             if line:
-                out.append(json.loads(line))
-    return sorted(out, key=lambda r: r.get('step_index', 0))
+                rows.append(json.loads(line))
+    if any('payload' in r for r in rows[:5]):
+        found = (codex_step(i, r) for i, r in enumerate(rows))
+        return [s for s in found if s]
+    return sorted(rows, key=lambda r: r.get('step_index', 0))
 
 
 def condensed(step):

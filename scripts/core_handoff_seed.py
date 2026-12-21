@@ -10,9 +10,10 @@ It reads, never writes:
   the conversation, its session, its goal, its recent human messages, its
   recent answers, its open requests and what still waits;
 - the identity seed of the conversation (`conversation.seed_file`);
-- optionally a native transcript in the JSONL form the Antigravity SDK
-  adapter keeps (`.system_generated/logs/transcript_full.jsonl`): its latest
-  compaction summary (CHECKPOINT) and its last user requests;
+- optionally a native transcript, in the JSONL form the Antigravity SDK
+  adapter keeps (`.system_generated/logs/transcript_full.jsonl`; its latest
+  compaction summary, CHECKPOINT, is quoted) or a Codex rollout: its last
+  turn inputs after that summary;
 - the workspace's file list.
 
 It writes one Markdown file, mode 0600, that ends with pointers (paths) to
@@ -86,16 +87,10 @@ def author(a):
 
 
 def transcript(path):
-    rows = []
-    with open(path, encoding='utf-8') as f:
-        for line in f:
-            line = line.strip()
-            if line:
-                try:
-                    rows.append(json.loads(line))
-                except ValueError:
-                    pass
-    return rows
+    """The steps of a native transcript (Antigravity SDK or Codex rollout)."""
+    sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+    import core_native_transcript  # noqa: PLC0415
+    return core_native_transcript.steps(path)
 
 
 def build(args):

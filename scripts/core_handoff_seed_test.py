@@ -107,6 +107,27 @@ class Tests(unittest.TestCase):
         os.chmod(out, 0o600)
         self.assertFalse(core_native_transcript.verify(str(self.x.source), str(out))['ok'])
 
+    def test_a_codex_rollout_exports_and_verifies(self):
+        source = self.x.root / 'rollout.jsonl'
+        lines = [
+            {'type': 'session_meta', 'payload': {'id': 't'}},
+            {'type': 'response_item', 'timestamp': 'T1', 'payload': {
+                'type': 'message', 'role': 'user', 'content': [{'type': 'input_text', 'text': 'first ask'}]}},
+            {'type': 'response_item', 'timestamp': 'T2', 'payload': {'type': 'reasoning', 'summary': []}},
+            {'type': 'response_item', 'timestamp': 'T3', 'payload': {
+                'type': 'custom_tool_call', 'name': 'exec', 'input': 'ls -la\nmore'}},
+            {'type': 'response_item', 'timestamp': 'T4', 'payload': {
+                'type': 'message', 'role': 'assistant', 'content': [{'type': 'output_text', 'text': 'the answer'}]}},
+        ]
+        source.write_text(''.join(json.dumps(r) + '\n' for r in lines))
+        out = self.x.root / 'codex.md'
+        counts = core_native_transcript.export(str(source), str(out))
+        self.assertEqual((counts['turn_inputs'], counts['answers'], counts['condensed_steps']), (1, 1, 1))
+        text = out.read_text()
+        self.assertIn('TOOL exec (call): ls -la', text)
+        self.assertLess(text.index('first ask'), text.index('the answer'))
+        self.assertTrue(core_native_transcript.verify(str(source), str(out))['ok'])
+
     def test_export_refuses_a_symlink(self):
         target = self.x.root / 'elsewhere.md'
         target.write_text('kept')
