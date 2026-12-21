@@ -372,7 +372,7 @@ fn run(config: &Config) -> Result<(), String> {
         let flag = flag.clone();
         let conversations: Vec<String> =
             config.conversations.iter().map(|c| c.id.clone()).collect();
-        std::thread::spawn(move || attention::run(&handle, &att, flag.as_deref(), &conversations));
+        std::thread::spawn(move || attention::run(&handle, &att, flag, &conversations));
     }
     if let Some(matrix) = config.matrix.clone() {
         let handle = handle.clone();

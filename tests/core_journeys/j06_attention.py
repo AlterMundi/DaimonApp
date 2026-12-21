@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
-"""J6 (C4; F1, F2, F10): attention returns (heartbeat, alerts, inbox,
-mailbox) are offered, settled and never left stuck, through the attention
-module of the new core."""
+"""J6 (C4; F1, F2, F10; #1823): attention returns (heartbeat, alerts,
+inbox, mailbox) are offered, settled and never left stuck, through the
+attention module of the new core. The heartbeat is a schedule source of the
+shared driver: its batches are module originals of `attention`, one pending
+at a time. A return whose outcome is lost stays uncertain: never resent and
+never dismissed by age (design §9.1)."""
 import json
 import time
 
@@ -23,9 +26,9 @@ def entry(**kw):
 def heartbeat_plain():
     e = entry()
     try:
-        e.wait('three heartbeats settled', lambda o: sum(1 for x in returns(o, kind='heartbeat') if x['outcome'] == 'settled') >= 3, 20)
+        e.wait('three heartbeats settled', lambda o: sum(1 for x in returns(o, kind='attention') if x['outcome'] == 'settled') >= 3, 20)
         obs = e.observe()
-        beats = returns(obs, kind='heartbeat')
+        beats = returns(obs, kind='attention')
         assert all(b['answers'] <= 1 for b in beats)
         assert sum(1 for b in beats if b['outcome'] != 'settled') <= 1, 'heartbeats piled up'
         for b in beats:
@@ -102,10 +105,12 @@ def never_stuck():
     try:
         a = e.attention('topic', 'alert', 'lost', 'An alert whose outcome is lost [fixture:lost_outcome_once]')['original']
         find = lambda o: next((x for x in o['originals'] if x['id'] == a), None)  # noqa: E731
-        obs = e.wait_outcome(find, 'resolved', 20)
-        assert 'dismissed' in json.dumps(find(obs)['phase']), find(obs)['phase']
+        e.wait_outcome(find, 'uncertain', 20)
+        e.wait('a heartbeat after it', lambda o: any(x['outcome'] == 'settled' for x in returns(o, kind='attention')), 15)
+        x = find(e.observe())
+        assert x['outcome'] == 'uncertain', x
+        assert 'dismissed' not in json.dumps(x['phase']), 'dismissed by age'
         assert e.received(a) == 1, 'the lost return was sent again'
-        e.wait('a heartbeat after it', lambda o: any(x['outcome'] == 'settled' for x in returns(o, kind='heartbeat')), 15)
     finally:
         e.close()
 
@@ -116,13 +121,13 @@ def stop_holds_heartbeats():
         e.control('topic', 'stop')
         time.sleep(3)
         obs = e.observe()
-        pending = [b for b in returns(obs, kind='heartbeat') if b['outcome'] != 'settled']
+        pending = [b for b in returns(obs, kind='attention') if b['outcome'] != 'settled']
         assert len(pending) <= 1, f'{len(pending)} heartbeats piled up behind the stop'
-        assert not any(b['outcome'] == 'settled' for b in returns(obs, kind='heartbeat')), 'served while stopped'
+        assert not any(b['outcome'] == 'settled' for b in returns(obs, kind='attention')), 'served while stopped'
         other = e.web_send('general', 'The general goes on', 'g1')
         e.wait_outcome(lambda o: e.web_original(o, 'g1'), 'settled')
         e.control('topic', 'resume')
-        e.wait('served after resume', lambda o: any(x['outcome'] == 'settled' for x in returns(o, kind='heartbeat')), 15)
+        e.wait('served after resume', lambda o: any(x['outcome'] == 'settled' for x in returns(o, kind='attention')), 15)
         assert other
     finally:
         e.close()
@@ -134,6 +139,6 @@ run([
     ('J6 a human original goes before an attention return', human_first),
     ('J6 terminal recovery: a return in flight survives a restart, not replayed', terminal_recovery),
     ('J6 F10: retained_unsent, then settled, never relabeled', retained_then_settled),
-    ('J6 a return whose outcome is lost is dismissed by the module, never stuck', never_stuck),
+    ('J6 a return whose outcome is lost stays uncertain, is never resent, and heartbeats go on', never_stuck),
     ('J6 F1: a stop holds heartbeats without piling them; others go on', stop_holds_heartbeats),
 ])

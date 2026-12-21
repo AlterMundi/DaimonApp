@@ -19,7 +19,7 @@ unchanged.
 | Native fixture harnesses | [`tests/native_fixtures`](../tests/native_fixtures) | Fake Claude Code (stream-JSON and console), Codex app-server and ACP agent acting out the suite's `[fixture:...]` directives in each native protocol |
 | Routes, R4 runner, M3 journeys, new-engine soak | [`tests/core_routes`](../tests/core_routes) | `routes.py`, `conformance.py`, `journeys.py`, `soak.py` |
 | Test entry | [`crates/daimon-test-entry`](../crates/daimon-test-entry) | Adapter per harness with arguments, placeholders, workspaces created, `relocate` and `select_harness` controls, drafts as projections |
-| Attention module | [`modules/attention`](../modules/attention) | Heartbeat, alerts, inbox and mailbox returns as module originals; never queued twice, never piled, never stuck (J6) |
+| Attention module | [`modules/attention`](../modules/attention) | Heartbeat, alerts, inbox and mailbox returns as module originals; sources, gate, bounded backlog and batches in the conversation's module record (#1823); never queued twice, never piled, a lost outcome kept and raised, never dismissed (J6) |
 | Core fixes found by the adapters | [`m3_findings.rs`](../crates/daimon-core/tests/m3_findings.rs) | See below; contract 1.1 |
 
 ## The M3 gate (§2.1)
@@ -67,7 +67,7 @@ pass on both Claude modes and on Codex: the real stop-hook form of J5/J7
 | J4, consultation both ways | `claude-sdk` ↔ `codex`, `claude-console` ↔ `codex` | one answer at the promised place whose text covers both the consulted side's return and the 60/40 correction; the harness received the correction once and before the return; the correction has its own answer (ADR 0007); no replay exception at all |
 | J4, audiences and empty results | `claude-sdk`, `claude-console`, `codex` | a private web original (human 200) and a public Telegram original never share a turn; the private one is answered only to its human, nothing of it reaches Telegram; an empty result delivers nothing (no made-up text) and leaves the original unanswered |
 | J5 on Codex | `codex` | the model resumes its native goal behind the adapter's back while the core's goal is paused: the runner's own turn is interrupted at once, the pause holds, no continuation runs |
-| J6 | every route | heartbeats settle on schedule; an inbox item offered twice is queued once; an alert whose outcome is lost is dismissed by the module, never sent again, and heartbeats go on |
+| J6 | every route | heartbeats settle on schedule; an inbox item offered twice is queued once; an alert whose outcome is lost stays uncertain (never sent again, never dismissed by age: #1823 design §9.1), and heartbeats go on |
 | J8 | every route (relocate, then a harness change to Codex, or to Claude from Codex) | the conversation keeps its relocated workspace, the new native session works there and receives the continuity seed |
 | J9 | every route | a turn completes while the identity host is silent; a refused binding stops new work |
 | J10 | every route | the harness receives the standing identity (system-prompt rank for Claude and Codex, first prompt for ACP); the core records the attestation |
@@ -85,10 +85,15 @@ unchanged, through the reference adapter (`tests/core_journeys`, all pass).
 piled; alert, inbox and mailbox settled once with duplicates not queued; a
 human original first; a return in flight across a restart, not replayed;
 `retained_unsent` then settled, never relabeled (F10); a lost return
-dismissed by the module, never stuck; a stop holds heartbeats without piling
+kept uncertain, never resent nor dismissed by age, while heartbeats go on
+(#1823); a stop holds heartbeats without piling
 them while other conversations go on (F1)), and one case per production
 route (above). The M4 branch routes the old engine's heartbeat and alert
-producers; on the new engine they call `daimon_attention::offer`.
+producers; on the new engine they call `daimon_attention::offer`. Since
+#1823 P2 the heartbeat is a schedule source of the module's shared driver
+(`daimon_attention::driver::run`): its batches are originals of the module
+`attention`, one pending per conversation, kept in the conversation's
+module record.
 
 ### Parity soak on each route (new engine) against the old engine's baseline
 
