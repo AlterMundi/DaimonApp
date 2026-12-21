@@ -2,7 +2,7 @@ use super::*;
 
 fn items(read: &Read) -> (&[ObservedItem], bool) {
     match read {
-        Read::Items { items, complete } => (items, *complete),
+        Read::Items { items, partial } => (items, partial.is_none()),
         Read::Failed { reason } => panic!("{reason}"),
     }
 }
@@ -80,4 +80,43 @@ fn a_report_file_is_read_as_a_regular_bounded_document() {
     std::os::unix::fs::symlink(&path, &link).unwrap();
     source.path = link;
     assert!(matches!(source.poll(3).read, Read::Failed { .. }));
+}
+
+/// review #1855 §3: the same producer and id in two receiving scopes
+/// are two incidents.
+#[test]
+fn receiving_scopes_are_part_of_an_incidents_identity() {
+    let doc = json!({"receiving_scope": "home", "incidents": [
+        {"producer_id": "p", "incident_id": "i1"},
+        {"producer_id": "p", "incident_id": "i1", "receiving_scope": "other"}]});
+    let r = project(&doc, &["/incidents".into()], Projection::IncidentSet);
+    let (list, complete) = items(&r);
+    assert!(complete);
+    assert_ne!(list[0].scope, list[1].scope);
+}
+
+/// §3: an attention report reads only the selected lists.
+#[test]
+fn an_attention_report_reads_only_its_pointers() {
+    let doc = json!({"items": [{"id": "a"}], "other": [{"id": "b"}]});
+    let r = project(&doc, &["/other".into()], Projection::AttentionReport);
+    let (list, _) = items(&r);
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].id, "b");
+    let bad = json!({"items": [{"id": "a"}, {"state": "open"}]});
+    let r = project(&bad, &["/items".into()], Projection::AttentionReport);
+    assert!(!items(&r).1, "an invalid item makes the read partial");
+}
+
+/// §4: evidence is never cut at the source: it is the whole entry.
+#[test]
+fn evidence_is_the_whole_entry() {
+    let entry = json!({"incident_id": "i1", "detail": "d".repeat(70_000)});
+    let r = project(
+        &json!({"incidents": [entry.clone()]}),
+        &["/incidents".into()],
+        Projection::IncidentSet,
+    );
+    let parsed: Value = serde_json::from_str(&items(&r).0[0].evidence).unwrap_or_default();
+    assert_eq!(parsed, entry);
 }

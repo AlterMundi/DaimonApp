@@ -20,8 +20,6 @@ use crate::config::{Projection, Severity, SourceConfig, SourceKind};
 
 /// The largest report document read.
 pub const MAX_REPORT_BYTES: u64 = 256 * 1024;
-/// The largest projection of one item kept as its evidence.
-pub const MAX_EVIDENCE_BYTES: usize = 64 * 1024;
 /// The most items one read yields (more: the read is incomplete).
 pub const MAX_ITEMS: usize = 256;
 
@@ -39,9 +37,11 @@ pub struct ObservedItem {
     /// Its significant projection: its revision is computed over this and
     /// its state and severity, never over free text.
     pub significant: Value,
-    /// A short plain text for the conversation (at most 512 bytes).
+    /// A short plain text for the conversation (at most 512 bytes): a
+    /// preview, never the evidence.
     pub summary: String,
-    /// The projected evidence the conversation may read (bounded).
+    /// The whole projected evidence (valid JSON, never cut: the report is
+    /// bounded): inline when it fits, otherwise pinned whole.
     pub evidence: String,
 }
 
@@ -61,8 +61,9 @@ pub enum Read {
     Items {
         /// What it saw.
         items: Vec<ObservedItem>,
-        /// False for a truncated or partial read: absence proves nothing.
-        complete: bool,
+        /// Why the read was partial (truncated, invalid entries, over the
+        /// bound): absence and resolutions then prove nothing. None: whole.
+        partial: Option<String>,
     },
     /// The read failed (never an empty successful read).
     Failed {
@@ -172,7 +173,10 @@ fn libc_flags() -> i32 {
 
 /// Projects a document to items (pure; the tests drive it directly).
 pub fn project(doc: &Value, pointers: &[String], projection: Projection) -> Read {
-    let truncated = doc.get("truncated").and_then(Value::as_bool) == Some(true);
+    let mut partial: Vec<String> = Vec::new();
+    if doc.get("truncated").and_then(Value::as_bool) == Some(true) {
+        partial.push("the report says it is truncated".into());
+    }
     let mut fields = Map::new();
     for p in pointers {
         match doc.pointer(p) {
@@ -186,46 +190,64 @@ pub fn project(doc: &Value, pointers: &[String], projection: Projection) -> Read
             }
         }
     }
+    let receiving = doc["receiving_scope"].as_str().unwrap_or("-");
     let mut items = Vec::new();
     match projection {
         Projection::Whole => items.push(whole("document", &Value::Object(fields))),
         Projection::IncidentSet => {
             for (pointer, field) in &fields {
-                // An empty list or map is an empty incident set.
-                let empty = match field {
-                    Value::Array(a) => a.is_empty(),
-                    Value::Object(m) => m.is_empty(),
-                    _ => false,
-                };
-                if empty {
-                    continue;
-                }
-                match incidents(field) {
+                match collection(field) {
+                    // A collection of entries: each a valid incident, or the
+                    // read is partial (an entry without an id never becomes
+                    // a whole-field item, and clears nothing).
                     Some(list) => {
+                        let mut invalid = 0usize;
                         for entry in list {
-                            items.push(incident(pointer, entry));
+                            match incident(pointer, receiving, entry) {
+                                Some(item) => items.push(item),
+                                None => invalid += 1,
+                            }
+                        }
+                        if invalid > 0 {
+                            partial.push(format!(
+                                "{invalid} entr(ies) of {pointer} are not incidents"
+                            ));
                         }
                     }
+                    // A separate value (a level, a state): one whole item.
                     None => items.push(whole(pointer, field)),
                 }
             }
         }
         Projection::AttentionReport => {
-            let Some(list) = doc.get("items").and_then(Value::as_array) else {
-                return Read::Failed {
-                    reason: "the report has no items list".into(),
+            let scope = doc["producer"].as_str().unwrap_or("report");
+            for (pointer, field) in &fields {
+                let Some(list) = field.as_array() else {
+                    return Read::Failed {
+                        reason: format!("{pointer} is not a list of report items"),
+                    };
                 };
-            };
-            for entry in list {
-                if let Some(item) = report_item(doc, entry) {
-                    items.push(item);
+                let mut invalid = 0usize;
+                for entry in list {
+                    match report_item(scope, pointer, entry) {
+                        Some(item) => items.push(item),
+                        None => invalid += 1,
+                    }
+                }
+                if invalid > 0 {
+                    partial.push(format!("{invalid} item(s) of {pointer} are invalid"));
                 }
             }
         }
     }
-    let complete = !truncated && items.len() <= MAX_ITEMS;
-    items.truncate(MAX_ITEMS);
-    Read::Items { items, complete }
+    if items.len() > MAX_ITEMS {
+        partial.push(format!("over {MAX_ITEMS} items"));
+        items.truncate(MAX_ITEMS);
+    }
+    Read::Items {
+        items,
+        partial: (!partial.is_empty()).then(|| partial.join("; ")),
+    }
 }
 
 fn bounded(text: &str, most: usize) -> String {
@@ -249,34 +271,38 @@ fn whole(scope: &str, value: &Value) -> ObservedItem {
         severity: None,
         significant: value.clone(),
         summary: bounded(&evidence, 512),
-        evidence: bounded(&evidence, MAX_EVIDENCE_BYTES),
+        evidence,
     }
 }
 
-/// The incidents a field holds: a non-empty list (or map) whose every entry
-/// is an object with a string `incident_id`.
-fn incidents(value: &Value) -> Option<Vec<&Value>> {
+/// The entries of an incident collection: a list or a map whose entries
+/// are all objects (an empty one is an empty collection). Anything else is
+/// a separate value.
+fn collection(value: &Value) -> Option<Vec<&Value>> {
     let entries: Vec<&Value> = match value {
         Value::Array(items) => items.iter().collect(),
         Value::Object(map) => map.values().collect(),
         _ => return None,
     };
-    (!entries.is_empty() && entries.iter().all(|e| e["incident_id"].is_string())).then_some(entries)
+    entries.iter().all(|e| e.is_object()).then_some(entries)
 }
 
 /// The states of an incident that close it.
 const CLOSED: [&str; 4] = ["resolved", "closed", "cleared", "recovered"];
 
-/// One incident by its actionable identity (producer, incident, processing
-/// state, severity): free text, clocks and counters are left out.
-fn incident(pointer: &str, entry: &Value) -> ObservedItem {
+/// One incident by its actionable identity (receiving scope, producer,
+/// incident; processing state and severity are its revision): free text,
+/// clocks and counters are left out. None: not an incident (no id).
+fn incident(pointer: &str, receiving: &str, entry: &Value) -> Option<ObservedItem> {
+    let id = entry["incident_id"].as_str().filter(|s| !s.is_empty())?;
     let producer = entry["producer_id"].as_str().unwrap_or("-");
-    let id = entry["incident_id"].as_str().unwrap_or_default();
+    let receiving = entry["receiving_scope"].as_str().unwrap_or(receiving);
     let state = entry["processing_state"].as_str().unwrap_or("open");
     let severity = entry["severity"].as_str().and_then(Severity::parse);
     let significant = json!({
         "producer_id": entry.get("producer_id"),
         "incident_id": id,
+        "receiving_scope": receiving,
         "processing_state": state,
         "severity": entry.get("severity"),
     });
@@ -284,29 +310,36 @@ fn incident(pointer: &str, entry: &Value) -> ObservedItem {
         .as_str()
         .or_else(|| entry["problem"].as_str())
         .unwrap_or(id);
-    ObservedItem {
-        scope: format!("{pointer}#{producer}"),
+    Some(ObservedItem {
+        scope: format!("{pointer}#{receiving}#{producer}"),
         id: id.to_string(),
         open: !CLOSED.contains(&state),
         severity,
         significant,
         summary: bounded(summary, 512),
-        evidence: bounded(&entry.to_string(), MAX_EVIDENCE_BYTES),
-    }
+        evidence: entry.to_string(),
+    })
 }
 
-/// One item of a `daimon.attention-report/v1` document.
-fn report_item(doc: &Value, entry: &Value) -> Option<ObservedItem> {
+/// One item of a `daimon.attention-report/v1` list. None: invalid.
+fn report_item(scope: &str, pointer: &str, entry: &Value) -> Option<ObservedItem> {
     let id = entry["id"].as_str().filter(|s| !s.is_empty())?;
-    let state = entry["state"].as_str().unwrap_or("open");
+    let state = match entry.get("state") {
+        None => "open",
+        Some(v) => v.as_str()?,
+    };
+    let severity = match entry.get("severity") {
+        None => None,
+        Some(v) => Some(Severity::parse(v.as_str()?)?),
+    };
     Some(ObservedItem {
-        scope: doc["producer"].as_str().unwrap_or("report").to_string(),
+        scope: format!("{pointer}#{scope}"),
         id: id.to_string(),
         open: !CLOSED.contains(&state),
-        severity: entry["severity"].as_str().and_then(Severity::parse),
+        severity,
         significant: json!({"state": state, "significant": entry.get("significant")}),
         summary: bounded(entry["summary"].as_str().unwrap_or(id), 512),
-        evidence: bounded(&entry.to_string(), MAX_EVIDENCE_BYTES),
+        evidence: entry.to_string(),
     })
 }
 

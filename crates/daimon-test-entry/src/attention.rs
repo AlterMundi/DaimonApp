@@ -60,6 +60,7 @@ pub fn run(
     config: &Config,
     flag: Option<Arc<crate::flag::Flag>>,
     conversations: &[String],
+    dir: &std::path::Path,
 ) {
     let configs: Vec<AttentionConfig> = config
         .attention()
@@ -68,9 +69,15 @@ pub fn run(
         .collect();
     let host = Host(handle);
     let tick = Duration::from_millis(200);
+    // Evidence over the inline limit is staged here and handed to the
+    // attachments the harness reads with its batch.
+    let pinner = driver::DirPinner {
+        staging: dir.join("attention").join("staging"),
+        store: dir.join("attachments"),
+    };
     match flag {
-        Some(f) => driver::run(&host, &configs, &Flagged(f), None, tick),
-        None => driver::run(&host, &configs, &driver::Always, None, tick),
+        Some(f) => driver::run(&host, &configs, &Flagged(f), Some(&pinner), tick),
+        None => driver::run(&host, &configs, &driver::Always, Some(&pinner), tick),
     }
 }
 

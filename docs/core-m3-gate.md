@@ -93,7 +93,12 @@ producers; on the new engine they call `daimon_attention::offer`. Since
 #1823 P2 the heartbeat is a schedule source of the module's shared driver
 (`daimon_attention::driver::run`): its batches are originals of the module
 `attention`, one pending per conversation, kept in the conversation's
-module record.
+module record. A batch that was interrupted, or whose outcome is uncertain,
+is kept unreconciled with its membership and never offered again on that
+inference; each step commits only against the snapshot its poll began
+under; every key carries the record's sequence number; and each source's
+state, the backlog and the batch text stay within their bounds (review of
+#1855).
 
 ### Parity soak on each route (new engine) against the old engine's baseline
 

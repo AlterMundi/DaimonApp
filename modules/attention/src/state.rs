@@ -10,12 +10,15 @@ use serde::{Deserialize, Serialize};
 use crate::config::Severity;
 
 /// The schema of the body.
-pub const SCHEMA: u32 = 1;
-/// Batch outcomes kept for traceability.
+pub const SCHEMA: u32 = 2;
+/// Batch outcomes kept for traceability (settled work only, without their
+/// members: a bounded history).
 pub const MAX_OUTCOMES: usize = 16;
-/// Unreconciled batches kept (older ones are counted).
-pub const MAX_UNRECONCILED: usize = 32;
-/// Items tracked per source (closed ones are forgotten first).
+/// Unreconciled batches kept, each with its whole membership: at this
+/// bound no new batch is admitted (review #1855 §1); none is forgotten.
+pub const MAX_UNRECONCILED: usize = 16;
+/// Items tracked per source (closed ones are forgotten first; their keys
+/// never repeat, the sequence is the record's).
 pub const MAX_TRACKED: usize = 256;
 
 /// The module record body.
@@ -32,14 +35,13 @@ pub struct Body {
     /// The batch admitted and not yet settled: at most one.
     #[serde(default)]
     pub pending: Option<Batch>,
-    /// Batches whose work may have had effects without a review
-    /// (uncertain, reconciliation, unanswered): kept, raised, never offered
-    /// again.
+    /// Batches whose work may have had effects without a review (an
+    /// interruption, uncertain, reconciliation, unanswered): the slot is
+    /// free, the membership kept and raised, never offered again; each is
+    /// checked again at every step until its original is answered or
+    /// resolved.
     #[serde(default)]
     pub unreconciled: Vec<Settled>,
-    /// Unreconciled batches forgotten past the bound.
-    #[serde(default)]
-    pub unreconciled_dropped: u64,
     /// The last batch outcomes, newest last.
     #[serde(default)]
     pub outcomes: Vec<Settled>,
@@ -49,10 +51,10 @@ pub struct Body {
     /// The wake budget was spent at this instant (and still is).
     #[serde(default)]
     pub throttled_since: Option<u64>,
-    /// A batch a Stop dropped, offered again: its id and next admission
-    /// number.
+    /// The record's sequence: every occurrence key carries the next number,
+    /// so no key repeats, whatever was pruned, removed or restored.
     #[serde(default)]
-    pub redrive: Option<(String, u32)>,
+    pub next_seq: u64,
     /// The source the last batch began its round-robin with.
     #[serde(default)]
     pub drained_after: Option<String>,
@@ -87,6 +89,10 @@ pub struct SourceHealth {
     pub reason: Option<String>,
     /// The first failure of the current run of failures.
     pub failing_since: Option<u64>,
+    /// The last successful read was partial (truncated, invalid entries or
+    /// over the bound): nothing was cleared by it.
+    #[serde(default)]
+    pub partial: Option<String>,
 }
 
 /// Occurrences a full backlog share could not retain (design §10.2).
@@ -153,13 +159,15 @@ pub struct ItemState {
 pub enum OccurrenceKind {
     /// An item opened (a state entry): latched.
     Opened,
-    /// An open item changed: replaceable by a newer change before its offer.
+    /// An open item changed: replaceable by a newer change of the same
+    /// episode, when nothing of the item follows it in the backlog.
     Changed,
     /// An open item closed or went away in a complete read: latched.
     Cleared,
     /// An item still open after `remind_after_ms`.
     Reminder,
-    /// A schedule slot: replaceable by a newer slot (no catch-up burst).
+    /// A schedule slot (each distinct slot is kept; only the current one
+    /// is ever produced, so downtime makes no burst).
     Slot,
     /// Occurrences lost to a full backlog share.
     Gap,
@@ -174,10 +182,13 @@ pub struct Occurrence {
     pub source: String,
     /// What kind.
     pub kind: OccurrenceKind,
-    /// A replaceable occurrence's identity: a newer one of the same
-    /// identity takes its place before the offer.
+    /// A replaceable occurrence's identity (item and episode): a newer one
+    /// takes its place before the offer, when nothing of the item follows.
     #[serde(default)]
     pub replaces: Option<String>,
+    /// The item it is about (`source\nscope\nid`), if any.
+    #[serde(default)]
+    pub item: Option<String>,
     /// Its severity.
     #[serde(default)]
     pub severity: Option<Severity>,
@@ -185,8 +196,9 @@ pub struct Occurrence {
     pub text: String,
     /// When it was observed.
     pub observed_at: u64,
-    /// Its full evidence pinned in the core's content store, when the text
-    /// had to be cut (`sha256:…`, bytes).
+    /// Its whole evidence, staged by digest, when it does not fit inline
+    /// (`sha256:…`, bytes): the file is kept while a committed reference
+    /// names it and handed to the core with the batch.
     #[serde(default)]
     pub pinned: Option<(String, u64)>,
     /// The evidence observed with it, until the driver folds it into the
@@ -205,17 +217,14 @@ impl Occurrence {
 /// A batch: its identity is its membership.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Batch {
-    /// Digest of the member keys.
+    /// Digest of the member keys (unique: keys never repeat).
     pub id: String,
-    /// The dedup key of its original (the id and an admission number: a
-    /// batch a Stop dropped is admitted again under the next number).
+    /// The dedup key of its original.
     pub dedup: String,
     /// Its members, in order.
     pub members: Vec<Occurrence>,
     /// When it was admitted.
     pub admitted_at: u64,
-    /// Its admission number.
-    pub admission: u32,
 }
 
 /// What became of a batch (#1797's review semantics).
@@ -224,8 +233,9 @@ pub struct Batch {
 pub enum Review {
     /// Answered: reviewed; its members are done.
     Reviewed,
-    /// A Stop or hold interrupted it before any result: its members are
-    /// offered again.
+    /// Interrupted (a Stop or a hold): #1797's "dropped". An interruption
+    /// does not prove that no work ran (a tool may have), so its members are
+    /// kept unreconciled, never offered again on that inference alone.
     Dropped,
     /// It may have had effects but nothing proves a review: kept as
     /// unreconciled, never offered again.
@@ -241,8 +251,14 @@ pub struct Settled {
     pub batch: String,
     /// Its original's dedup key.
     pub dedup: String,
-    /// Its member keys.
+    /// Its member keys (empty in the bounded outcome history).
     pub members: Vec<String>,
+    /// How many members it had.
+    #[serde(default)]
+    pub size: usize,
+    /// The evidence files it references (staged digests).
+    #[serde(default)]
+    pub pins: Vec<String>,
     /// What became of it.
     pub review: Review,
     /// The original's phase name.

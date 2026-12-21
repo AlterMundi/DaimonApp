@@ -163,6 +163,20 @@ fn wakes() -> u32 {
 pub const MAX_INLINE_BYTES: usize = 16 * 1024;
 /// The most sources of one conversation.
 pub const MAX_SOURCES: usize = 16;
+/// The most members of one batch.
+pub const MAX_BATCH_ITEMS: usize = 8;
+/// What the module record may hold, under the core's 256 KiB limit with
+/// room to spare: the state of every source, the backlog, the pending
+/// batch, the unreconciled batches and the outcome history together.
+pub const RECORD_BUDGET: usize = 240 * 1024;
+/// The longest occurrence key (source, sequence, item parts, numbers).
+pub const KEY_MAX: usize = 512;
+/// Per occurrence: its JSON framing beyond key and text.
+const OCCURRENCE_FRAME: usize = 400;
+/// The most bytes of a batch's framing (header, instruction versions).
+pub fn header_max(sources: usize) -> usize {
+    256 + 128 * sources
+}
 
 /// The attention configuration of one conversation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -202,19 +216,35 @@ impl AttentionConfig {
         if !(1..=1024).contains(&self.max_wakes_per_hour) {
             return Err("max_wakes_per_hour must be 1 to 1024".into());
         }
-        if !(1..=16).contains(&self.batch.max_items) {
-            return Err("batch.max_items must be 1 to 16".into());
+        if !(1..=MAX_BATCH_ITEMS).contains(&self.batch.max_items) {
+            return Err(format!("batch.max_items must be 1 to {MAX_BATCH_ITEMS}"));
         }
-        if !(256..=MAX_INLINE_BYTES).contains(&self.batch.max_inline_bytes) {
+        if self.batch.max_inline_bytes > MAX_INLINE_BYTES {
             return Err(format!(
-                "batch.max_inline_bytes must be 256 to {MAX_INLINE_BYTES}"
+                "batch.max_inline_bytes must be at most {MAX_INLINE_BYTES}"
             ));
         }
-        if self.backlog.max_items == 0 || self.backlog.max_bytes < 256 {
-            return Err("the backlog bounds are too small".into());
+        if self.backlog.max_items == 0
+            || self.backlog.max_items > 128
+            || !(1024..=64 * 1024).contains(&self.backlog.max_bytes)
+        {
+            return Err(
+                "backlog.max_items must be 1 to 128 and backlog.max_bytes 1 KiB to 64 KiB".into(),
+            );
         }
         if self.sources.len() > MAX_SOURCES {
             return Err(format!("at most {MAX_SOURCES} sources"));
+        }
+        if self.share() < 1024 {
+            return Err(format!(
+                "batch.max_inline_bytes leaves under 1 KiB per member after the batch's framing ({} bytes)",
+                header_max(self.sources.len())
+            ));
+        }
+        if self.source_budget() < 4096 {
+            return Err(format!(
+                "the bounds leave under 4 KiB of the {RECORD_BUDGET}-byte record for each source's state"
+            ));
         }
         let mut ids = std::collections::BTreeSet::new();
         for s in &self.sources {
@@ -225,6 +255,27 @@ impl AttentionConfig {
                     .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
             if !valid || !ids.insert(&s.id) {
                 return Err(format!("source id {:?} is invalid or repeated", s.id));
+            }
+            if s.min_severity.is_some()
+                && matches!(
+                    s.kind,
+                    SourceKind::Schedule { .. }
+                        | SourceKind::ReportFile {
+                            projection: Projection::Whole,
+                            ..
+                        }
+                )
+            {
+                return Err(format!(
+                    "source {}: min_severity filters only incidents or report items",
+                    s.id
+                ));
+            }
+            if s.remind_after_ms.is_some() && matches!(s.kind, SourceKind::Schedule { .. }) {
+                return Err(format!(
+                    "source {}: a schedule has no open items to remind",
+                    s.id
+                ));
             }
             if s.remind_after_ms == Some(0) {
                 return Err(format!(
@@ -284,8 +335,12 @@ impl AttentionConfig {
                             ));
                         }
                     }
-                    if text.trim().is_empty() || text.len() > 4096 {
-                        return Err(format!("source {}: the text must be 1 to 4096 bytes", s.id));
+                    if text.trim().is_empty() || text.len() + 160 > self.share() {
+                        return Err(format!(
+                            "source {}: the text must be 1 to {} bytes (its share of a batch)",
+                            s.id,
+                            self.share().saturating_sub(160)
+                        ));
                     }
                 }
             }
@@ -298,6 +353,32 @@ impl AttentionConfig {
     pub fn digest(&self) -> String {
         let canonical = serde_json::to_vec(self).unwrap_or_default();
         format!("sha256:{:x}", Sha256::digest(canonical))
+    }
+
+    /// The bytes each source's state may take in the record, after the
+    /// backlog, the pending and unreconciled batches, the gaps and the
+    /// outcome history are reserved: a source over it is refused (and
+    /// said so) without blocking the others.
+    pub fn source_budget(&self) -> usize {
+        let b = &self.batch;
+        let reserve = self.backlog.max_bytes
+            + self.backlog.max_items * OCCURRENCE_FRAME
+            + MAX_SOURCES * (KEY_MAX + OCCURRENCE_FRAME)
+            + b.max_inline_bytes
+            + b.max_items * (KEY_MAX + OCCURRENCE_FRAME)
+            + crate::state::MAX_UNRECONCILED * (b.max_items * (KEY_MAX + 96) + OCCURRENCE_FRAME)
+            + crate::state::MAX_OUTCOMES * OCCURRENCE_FRAME
+            + 4096;
+        RECORD_BUDGET.saturating_sub(reserve) / self.sources.len().max(1)
+    }
+
+    /// The bytes each member of a batch may take inline, after the batch's
+    /// framing: the final prompt never exceeds `max_inline_bytes`.
+    pub fn share(&self) -> usize {
+        self.batch
+            .max_inline_bytes
+            .saturating_sub(header_max(self.sources.len()))
+            / self.batch.max_items.max(1)
     }
 
     /// The source of this id.

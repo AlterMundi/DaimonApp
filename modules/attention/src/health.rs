@@ -45,8 +45,25 @@ pub fn health(core: &Core, now: Timestamp, config: &AttentionConfig) -> Value {
             "phase": found.as_ref().map(|(_, p, _)| p.name()),
         });
     }
-    if !body.unreconciled.is_empty() || body.unreconciled_dropped > 0 {
+    if !body.unreconciled.is_empty() {
         reasons.push("unreconciled".into());
+    }
+    if body.unreconciled.len() >= crate::state::MAX_UNRECONCILED {
+        // No new batch until some are reconciled (none is forgotten).
+        reasons.push("unreconciled_full".into());
+    }
+    // State or backlog of a source no longer configured: kept until
+    // reconciled, never dropped by a configuration change.
+    let mut retired: Vec<&String> = body
+        .sources
+        .keys()
+        .chain(body.backlog.iter().map(|o| &o.source))
+        .filter(|s| config.source(s).is_none())
+        .collect();
+    retired.sort();
+    retired.dedup();
+    for s in retired {
+        reasons.push(format!("retired_source:{s}"));
     }
     let mut sources = serde_json::Map::new();
     for sc in &config.sources {
@@ -61,6 +78,9 @@ pub fn health(core: &Core, now: Timestamp, config: &AttentionConfig) -> Value {
         if st.backlog_full || st.gap.is_some() {
             reasons.push(format!("backlog_full:{}", sc.id));
         }
+        if st.health.partial.is_some() {
+            reasons.push(format!("source_partial:{}", sc.id));
+        }
         let oldest = body
             .backlog
             .iter()
@@ -70,7 +90,14 @@ pub fn health(core: &Core, now: Timestamp, config: &AttentionConfig) -> Value {
         sources.insert(
             sc.id.clone(),
             json!({
-                "state": if st.health.failures > 0 { "failing" } else { "ok" },
+                "state": if st.health.failures > 0 {
+                    "failing"
+                } else if st.health.partial.is_some() {
+                    "partial"
+                } else {
+                    "ok"
+                },
+                "partial": st.health.partial,
                 "last_check_at": st.health.last_check_at,
                 "last_success_at": st.health.last_success_at,
                 "failures": st.health.failures,
@@ -105,7 +132,6 @@ pub fn health(core: &Core, now: Timestamp, config: &AttentionConfig) -> Value {
         "pending": pending,
         "backlog": body.backlog.len(),
         "unreconciled": body.unreconciled,
-        "unreconciled_dropped": body.unreconciled_dropped,
         "outcomes": body.outcomes,
         "sources": sources,
     })
