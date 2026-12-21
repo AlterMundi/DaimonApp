@@ -17,7 +17,7 @@
 //! Resume. The command may be paid by use, so in doubt it is not asked. What
 //! cannot be downloaded or kept is told, in Spanish and English, never dropped.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::io::{ErrorKind, Read as _, Write as _};
 use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _, PermissionsExt as _};
@@ -76,6 +76,11 @@ const SHOWN: usize = 1_800;
 const DOWNLOAD_WAIT: Duration = Duration::from_secs(16 * 60);
 /// Where a kept file goes, in the conversation's workspace.
 const INCOMING: &str = "incoming";
+/// Where in `incoming/` this entry writes a copy before it has a name: its
+/// own, so that only what it left there is ever removed.
+const STAGING: &str = ".gateway-staging";
+/// A kept copy that cannot be made again (the review of #1850, round 2).
+const LOST: &str = "its copy in the workspace changed and its original is no longer here nor at Telegram; send it again";
 
 /// Who writes speech down: `transcription_command` and `timeout_seconds` of
 /// the old engine's `[voice]`. The command gets the file's path as its last
@@ -243,6 +248,9 @@ pub(crate) enum Got {
         said: Option<String>,
         why: String,
     },
+    /// What was said in a voice message whose file could not be kept again
+    /// for the session, and why (the review of #1850, round 2).
+    Unkept { said: String, why: String },
 }
 
 /// A size as a person reads it.
@@ -317,6 +325,10 @@ fn spanish(why: &str) -> String {
         (
             "it could not be written down; send it again or write it",
             "no se pudo transcribir; envialo de nuevo o escribilo",
+        ),
+        (
+            LOST,
+            "su copia en el workspace cambió y su original ya no está aquí ni en Telegram; envialo de nuevo",
         ),
     ];
     const PREFIX: &[(&str, &str)] = &[
@@ -439,6 +451,23 @@ pub(crate) fn finish(
             message.attachments = vec![file];
             (Some(message), Some(told))
         }
+        Got::Unkept { said, why } => {
+            let told = format!(
+                "{}\n[No se pudo guardar {}: {}.]\n[The {what} was not kept: {why}.]",
+                transcript(&said),
+                brought.spanish(),
+                spanish(&why)
+            );
+            let note = format!("[The Telegram {what} of this message was not kept: {why}.]");
+            let mut text = Vec::new();
+            if caption {
+                text.push(message.text.clone());
+            }
+            text.extend([said, note]);
+            message.text = text.join("\n");
+            message.kind = InputKind::VoiceTranscript;
+            (Some(message), Some(told))
+        }
         Got::Nothing(why) if caption => {
             message.text = format!(
                 "[A Telegram {what} came with this message and was not read: {why}.]\n{}",
@@ -490,6 +519,8 @@ pub(crate) struct Media {
     config: Config,
     jobs: BTreeMap<u64, (JoinHandle<Got>, Stopped)>,
     swept: Option<Instant>,
+    /// The look through `incoming/`, which runs off the loop of items.
+    bounding: Option<JoinHandle<()>>,
 }
 
 impl Media {
@@ -499,6 +530,7 @@ impl Media {
             config: config.clone(),
             jobs: BTreeMap::new(),
             swept: None,
+            bounding: None,
         }
     }
 
@@ -550,26 +582,27 @@ impl Media {
     }
 
     /// Removes, now and then, what nobody needs any more. `items` are all that
-    /// are not settled.
+    /// are not settled. The copies in `incoming/` are bounded by a thread of
+    /// their own: reading them never holds up a Stop.
     pub fn sweep(&mut self, items: &[JournalEntry]) {
         if self.swept.is_some_and(|at| at.elapsed() < SWEEP) {
             return;
         }
-        let Some(mut needed) = call(&self.handle, |core, _| core.attached()) else {
+        let waits = |name: &str| items.iter().any(|e| e.seq.to_string() == name);
+        if call(&self.handle, |_, _| ()).is_none() {
+            return;
+        }
+        self.swept = Some(Instant::now());
+        sweep(&self.receipts(), waits);
+        let Some(needed) = needed_now(&self.handle, &self.receipts()) else {
             return;
         };
-        self.swept = Some(Instant::now());
-        let waits = |name: &str| items.iter().any(|e| e.seq.to_string() == name);
-        sweep(&self.receipts(), waits);
-        // A receipt that is left is of a message the core does not have yet.
-        let receipts = std::fs::read_dir(self.receipts());
-        for receipt in receipts.into_iter().flatten().flatten() {
-            let step = step(&receipt.path()).ok().flatten();
-            needed.extend(step.and_then(Step::file).map(|f| f.digest));
-        }
         sweep(&self.config.attachments(), |name| {
             needed.contains(&format!("sha256:{name}"))
         });
+        if self.bounding.as_ref().is_some_and(|b| !b.is_finished()) {
+            return;
+        }
         let conversation = ConversationId::new(&self.config.conversation.id);
         let workspace = call(&self.handle, move |core, _| core.workspace(&conversation));
         let own = self.config.dir.join("workspace");
@@ -578,20 +611,73 @@ impl Media {
             dirs.insert(0, dir.join(INCOMING));
         }
         dirs.dedup();
-        sweep_incoming(&dirs, self.config.incoming_max_bytes, &needed);
+        let (handle, receipts) = (self.handle.clone(), self.receipts());
+        let most = self.config.incoming_max_bytes;
+        self.bounding = Some(std::thread::spawn(move || {
+            // Asked again right before a copy goes: a message may need it now.
+            let still = |hex: &str| needed_now(&handle, &receipts).is_none_or(|n| pending(&n, hex));
+            sweep_incoming(&dirs, most, &needed, &still);
+        }));
     }
 }
 
+/// The digests of the files that messages not settled still need: those the
+/// core's originals carry, and those of the receipts of messages it does not
+/// have yet. `None` while the core cannot say.
+fn needed_now(handle: &HostHandle, receipts: &Path) -> Option<BTreeSet<String>> {
+    let mut needed = call(handle, |core, _| core.attached())?;
+    for receipt in std::fs::read_dir(receipts).into_iter().flatten().flatten() {
+        let step = step(&receipt.path()).ok().flatten();
+        needed.extend(step.and_then(Step::file).map(|f| f.digest));
+    }
+    Some(needed)
+}
+
+/// Whether a copy named by these first characters of a digest is needed.
+fn pending(needed: &BTreeSet<String>, hex: &str) -> bool {
+    needed
+        .iter()
+        .any(|d| d.trim_start_matches("sha256:").starts_with(hex))
+}
+
+/// What a file is: the same file, unchanged, when all of it is the same.
+fn identity(meta: &std::fs::Metadata) -> (u64, u64, u64, Option<SystemTime>) {
+    use std::os::unix::fs::MetadataExt as _;
+    (meta.dev(), meta.ino(), meta.len(), meta.modified().ok())
+}
+
 /// Bounds what this entry left in the `incoming/` directories: an interrupted
-/// copy goes a day after it stopped; past `most` bytes in all, the oldest
-/// copies go, never one younger than a day, one a message not settled still
-/// needs, nor one whose content is not the one its name gives (a person
-/// changed it, or it is theirs).
-fn sweep_incoming(dirs: &[PathBuf], most: u64, needed: &std::collections::BTreeSet<String>) {
+/// copy (only in this entry's own staging directory there) goes a day after it
+/// stopped; past `most` bytes in all, the oldest copies go, never one younger
+/// than a day, one a message not settled needs (`needed`, and `still` asked
+/// again right before it goes), one changed since it was looked at, nor one
+/// whose content is not the one its name gives (a person changed it, or it is
+/// theirs). Only a copy that may go is read.
+fn sweep_incoming(
+    dirs: &[PathBuf],
+    most: u64,
+    needed: &BTreeSet<String>,
+    still: &dyn Fn(&str) -> bool,
+) {
     let now = SystemTime::now();
     let old = |t: SystemTime| now.duration_since(t).is_ok_and(|age| age > KEPT);
     let mut copies = Vec::new();
     for dir in dirs {
+        for entry in std::fs::read_dir(dir.join(STAGING))
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
+            let meta = entry.metadata();
+            let changed = meta
+                .as_ref()
+                .ok()
+                .filter(|m| m.is_file())
+                .and_then(|m| m.modified().ok());
+            if changed.is_some_and(old) {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
         for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
             let path = entry.path();
             let name = entry.file_name().to_string_lossy().into_owned();
@@ -604,32 +690,36 @@ fn sweep_incoming(dirs: &[PathBuf], most: u64, needed: &std::collections::BTreeS
             if !meta.is_file() {
                 continue;
             }
-            if name.starts_with('.') && path.extension().is_some_and(|e| e == "part") {
-                if old(changed) {
-                    let _ = std::fs::remove_file(&path);
-                }
-                continue;
-            }
             let hex = name
                 .get(..16)
                 .filter(|h| h.bytes().all(|c| c.is_ascii_hexdigit()));
             if let Some(hex) = hex.filter(|_| name.as_bytes().get(16) == Some(&b'-')) {
-                copies.push((changed, meta.len(), path, hex.to_string()));
+                copies.push((changed, meta.len(), path, hex.to_string(), identity(&meta)));
             }
         }
     }
     let mut total: u64 = copies.iter().map(|c| c.1).sum();
     copies.sort();
-    for (changed, bytes, path, hex) in copies {
+    for (changed, bytes, path, hex, was) in copies {
         if total <= most {
             break;
         }
-        let pending = needed
-            .iter()
-            .any(|d| d.trim_start_matches("sha256:").starts_with(&hex));
-        let read = std::fs::File::open(&path).and_then(digest_of);
-        let its_own = read.is_ok_and(|(d, _)| d.trim_start_matches("sha256:").starts_with(&hex));
-        if old(changed) && !pending && its_own && std::fs::remove_file(&path).is_ok() {
+        if !old(changed) || pending(needed, &hex) {
+            continue;
+        }
+        let read = std::fs::File::open(&path).and_then(|f| {
+            let same = identity(&f.metadata()?) == was;
+            Ok(same
+                && digest_of(f)?
+                    .0
+                    .trim_start_matches("sha256:")
+                    .starts_with(&hex))
+        });
+        if !read.unwrap_or(false) || still(&hex) {
+            continue;
+        }
+        let now = std::fs::symlink_metadata(&path);
+        if now.is_ok_and(|m| identity(&m) == was) && std::fs::remove_file(&path).is_ok() {
             total -= bytes;
         }
     }
@@ -674,7 +764,7 @@ impl Step {
             | Self::AskedWith(file)
             | Self::Done(Got::File(file) | Got::Kept { file, .. }) => Some(file),
             Self::Done(Got::Speech(_, file)) => file,
-            Self::Asked | Self::Done(Got::Nothing(_)) => None,
+            Self::Asked | Self::Done(Got::Nothing(_) | Got::Unkept { .. }) => None,
         }
     }
 }
@@ -699,14 +789,20 @@ pub(crate) fn owner_secret(path: &Path, what: &str) -> Result<String, String> {
     plain.ok_or(format!("{what} is not one line of 32 characters or more"))
 }
 
-/// Whether an entry before #1844 reads this receipt as this one does: not
-/// when it names a kept file or one being written down, nor when it cannot be
-/// read at all.
+/// Whether an entry before #1844 reads this receipt as this one does: only
+/// one that is done with a file given as is, with speech, or with nothing.
+/// Not a file downloaded and not yet decided (that entry gives up a document
+/// it has the bytes of, and downloads sound again under its old limit), one
+/// being written down, one kept for the session, nor one that cannot be read.
 pub(crate) fn earlier_reads(receipt: &Path) -> bool {
     match step(receipt) {
-        Ok(Some(Step::AskedWith(_) | Step::Done(Got::Kept { .. }))) | Err(_) => false,
-        Ok(Some(Step::Kept(file) | Step::Done(Got::File(file)))) => file.kept_at.is_none(),
-        Ok(_) => true,
+        Ok(Some(Step::Done(Got::File(file)))) => file.kept_at.is_none(),
+        Ok(Some(Step::Done(Got::Speech(_, file)))) => file.is_none_or(|f| f.kept_at.is_none()),
+        Ok(None | Some(Step::Asked | Step::Done(Got::Nothing(_)))) => true,
+        Ok(Some(
+            Step::Kept(_) | Step::AskedWith(_) | Step::Done(Got::Kept { .. } | Got::Unkept { .. }),
+        ))
+        | Err(_) => false,
     }
 }
 
@@ -762,8 +858,10 @@ impl Reader {
     }
 
     /// What became of it, as an earlier run wrote it down: a kept copy that is
-    /// gone or was changed in the workspace is made again from the kept
-    /// original, under a name no other file has.
+    /// gone or was changed in the workspace is made again, under a name no
+    /// other file has, from the kept original; when that is gone too, from
+    /// Telegram's file only when it is the same content. A path whose content
+    /// is not the file is never given, and what was said is never asked again.
     fn recovered(&self, b: &Brought, got: Got) -> Got {
         let Got::Kept { file, said, why } = &got else {
             return got;
@@ -772,17 +870,27 @@ impl Reader {
         if at.is_some_and(|at| same(at, &file.digest)) {
             return got;
         }
-        let Some(path) = self.here(file) else {
-            return got;
-        };
         let file = Attachment {
             kept_at: None,
             ..file.clone()
         };
-        match self.for_session(b, file, &path, said.clone(), why) {
-            Ok(again) => self.done(again),
-            Err(_) => got,
-        }
+        let path = match self.here(&file) {
+            Some(path) => Ok(path),
+            None => match self.download(b) {
+                Ok((again, path)) if again.digest == file.digest => Ok(path),
+                Ok(_) | Err(_) if self.stopped.is() => Err(STOPPED.to_string()),
+                Ok(_) | Err(_) => Err(LOST.to_string()),
+            },
+        };
+        let again = path.and_then(|path| self.for_session(b, file, &path, said.clone(), why));
+        self.done(match (again, said) {
+            (Ok(again), _) => again,
+            (Err(why), Some(said)) => Got::Unkept {
+                said: said.clone(),
+                why,
+            },
+            (Err(why), None) => Got::Nothing(why),
+        })
     }
 
     /// Writes down what became of it, and gives it.
@@ -1136,18 +1244,17 @@ fn place(
 }
 
 /// A private copy of a file, whole or none, for this user only, under a name
-/// no file has. A Stop ends it between pieces, and no copy is named after it.
+/// no file has. It is written in a file of its own, made new for this copy in
+/// this entry's staging directory, and only that file is removed after: one an
+/// earlier copy left, which may be the very file a name now has, is never
+/// written again. A Stop ends it between pieces, and no copy is named after it.
 fn copy(from: &Path, to: &Path, stopped: &Stopped) -> std::io::Result<()> {
-    if let Some(dir) = to.parent() {
-        let mut new = std::fs::DirBuilder::new();
-        new.recursive(true).mode(0o700).create(dir)?;
-    }
-    let name = to.file_name().unwrap_or_default().to_string_lossy();
-    let part = to.with_file_name(format!(".{name}.part"));
+    let dir = to.parent().unwrap_or(Path::new("."));
+    let staging = dir.join(STAGING);
+    let mut new = std::fs::DirBuilder::new();
+    new.recursive(true).mode(0o700).create(&staging)?;
+    let (part, mut out) = fresh(&staging)?;
     let copied = (|| {
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create(true).truncate(true).mode(0o600);
-        let mut out = options.open(&part)?;
         let mut source = std::fs::File::open(from)?;
         let mut piece = vec![0; 256 * 1024];
         loop {
@@ -1167,10 +1274,29 @@ fn copy(from: &Path, to: &Path, stopped: &Stopped) -> std::io::Result<()> {
             .unless(|| std::fs::hard_link(&part, to))
             .unwrap_or_else(|| Err(std::io::Error::other(STOPPED)))
     })();
+    drop(out);
     let _ = std::fs::remove_file(&part);
     copied?;
-    to.parent()
-        .map_or(Ok(()), |dir| std::fs::File::open(dir)?.sync_all())
+    std::fs::File::open(dir)?.sync_all()
+}
+
+/// A file made new in `dir`, under a name no file had.
+fn fresh(dir: &Path) -> std::io::Result<(PathBuf, std::fs::File)> {
+    static MADE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let nanos = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    loop {
+        let n = MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let part = dir.join(format!("{}-{nanos}-{n}.part", std::process::id()));
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true).mode(0o600);
+        match options.open(&part) {
+            Ok(out) => return Ok((part, out)),
+            Err(e) if e.kind() == ErrorKind::AlreadyExists && n < u64::from(u32::MAX) => {}
+            Err(e) => return Err(e),
+        }
+    }
 }
 
 /// The type of a picture a model is shown, by its content.
@@ -1316,6 +1442,7 @@ mod tests {
             audience: daimon_core::model::Audience::Everyone,
             dedup: None,
             envelope: None,
+            wake: daimon_core::model::WakeClass::Evidence,
         };
         let why = "the harness of this conversation takes no sound".to_string();
         let got = Got::Kept {
@@ -1357,6 +1484,7 @@ mod tests {
             "it cannot be decoded, or is longer than two minutes",
             "nothing is heard in it",
             "it could not be written down; send it again or write it",
+            LOST,
         ] {
             assert_ne!(spanish(why), why, "{why}");
         }
@@ -1443,14 +1571,117 @@ mod tests {
         let (young, _) = copy(b"young", "d", false);
         let theirs = dir.join("notes.txt");
         std::fs::write(&theirs, b"theirs").unwrap_or_else(|e| panic!("{e}"));
-        let partial = dir.join(".x.part");
-        std::fs::write(&partial, b"cut").unwrap_or_else(|e| panic!("{e}"));
-        let f = std::fs::File::open(&partial).and_then(|f| f.set_modified(long_ago));
-        f.unwrap_or_else(|e| panic!("{e}"));
+        // The review of #1850 round 2 (Sabio Astra): a person's own partial
+        // file is theirs, however old; only what this entry left in its
+        // staging directory goes.
+        let aged = |path: &Path, body: &[u8], old: bool| {
+            std::fs::write(path, body).unwrap_or_else(|e| panic!("{e}"));
+            if old {
+                let f = std::fs::File::open(path).and_then(|f| f.set_modified(long_ago));
+                f.unwrap_or_else(|e| panic!("{e}"));
+            }
+        };
+        let notes = dir.join(".notes.part");
+        aged(&notes, b"theirs, cut", true);
+        std::fs::create_dir_all(dir.join(STAGING)).unwrap_or_else(|e| panic!("{e}"));
+        let (cut, cutting) = (
+            dir.join(STAGING).join("1.part"),
+            dir.join(STAGING).join("2.part"),
+        );
+        aged(&cut, b"cut", true);
+        aged(&cutting, b"cutting", false);
+        // Needed again by the time it would go.
+        let (asked, _) = copy(b"asked again", "e", true);
+        let asked_hex = asked
+            .file_name()
+            .map(|n| n.to_string_lossy()[..16].to_string());
         let needed_set = [needed_digest].into_iter().collect();
-        sweep_incoming(std::slice::from_ref(&dir), 1, &needed_set);
-        let left = [&oldest, &needed, &changed, &young, &theirs, &partial].map(|p| p.exists());
-        assert_eq!(left, [false, true, true, true, true, false]);
+        let still = |hex: &str| asked_hex.as_deref() == Some(hex);
+        sweep_incoming(std::slice::from_ref(&dir), 1, &needed_set, &still);
+        let left = [&oldest, &needed, &changed, &young, &theirs, &asked].map(|p| p.exists());
+        assert_eq!(left, [false, true, true, true, true, true]);
+        let left = [&notes, &cut, &cutting].map(|p| p.exists());
+        assert_eq!(left, [true, false, true]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The review of #1850 round 2 (Sabio Astra): a copy that cannot go (too
+    /// young, or needed) is not read at all, so a pass is not spent on it.
+    #[test]
+    fn only_a_copy_that_may_go_is_read() {
+        let dir = std::env::temp_dir().join(format!("daimon-unread-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{e}"));
+        let body = vec![7u8; 32 << 20];
+        let digest = daimon_core::files::digest(&body);
+        let young = dir.join(format!("{}-young", &digest[7..23]));
+        std::fs::write(&young, &body).unwrap_or_else(|e| panic!("{e}"));
+        let mut other = body.clone();
+        other[0] = 8;
+        let pending_digest = daimon_core::files::digest(&other);
+        let needed = dir.join(format!("{}-needed", &pending_digest[7..23]));
+        std::fs::write(&needed, &other).unwrap_or_else(|e| panic!("{e}"));
+        let long_ago = SystemTime::now() - 3 * KEPT;
+        let f = std::fs::File::open(&needed).and_then(|f| f.set_modified(long_ago));
+        f.unwrap_or_else(|e| panic!("{e}"));
+        // What this thread read, as the kernel counts it.
+        let read = || {
+            let io = std::fs::read_to_string("/proc/thread-self/io").unwrap_or_default();
+            let line = io
+                .lines()
+                .find_map(|l| l.strip_prefix("rchar: ").map(str::to_string));
+            line.and_then(|n| n.trim().parse::<u64>().ok())
+                .unwrap_or_else(|| panic!("no /proc/thread-self/io"))
+        };
+        let before = read();
+        let needed_set = [pending_digest].into_iter().collect();
+        sweep_incoming(std::slice::from_ref(&dir), 1, &needed_set, &|_| false);
+        let spent = read() - before;
+        assert!(spent < 1 << 20, "{spent} bytes read");
+        assert!(young.exists() && needed.exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The review of #1850 round 2 (Sabio Astra): an earlier copy stopped
+    /// after its name was linked and before its partial file went. That file
+    /// is the published copy, which a person then moved aside and edited: the
+    /// next copy under the freed name must not write into it.
+    #[test]
+    fn a_partial_left_linked_to_a_copy_is_never_written_again() {
+        let dir = std::env::temp_dir().join(format!("daimon-linked-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let from = dir.join("original");
+        std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{e}"));
+        std::fs::write(&from, b"the meeting").unwrap_or_else(|e| panic!("{e}"));
+        let digest = daimon_core::files::digest(b"the meeting");
+        let b = brought(&json!({"audio": {"file_id": "a", "file_name": "m.m4a"}}))
+            .unwrap_or_else(|| panic!("no file"));
+        let incoming = dir.join(INCOMING);
+        let place = || {
+            place(&from, &incoming, &b, &digest, &Stopped::default())
+                .unwrap_or_else(|e| panic!("{e}"))
+        };
+        let first = place();
+        let name = first.file_name().unwrap_or_default().to_string_lossy();
+        // Every name a partial of it had or may have had.
+        let mut left = vec![incoming.join(format!(".{name}.part"))];
+        left.extend((0..4).map(|n| incoming.join(STAGING).join(format!("{n}.part"))));
+        let _ = std::fs::create_dir_all(incoming.join(STAGING));
+        for part in &left {
+            std::fs::hard_link(&first, part).unwrap_or_else(|e| panic!("{e}"));
+        }
+        let moved = dir.join("moved.m4a");
+        std::fs::rename(&first, &moved).unwrap_or_else(|e| panic!("{e}"));
+        std::fs::write(&moved, b"my edits").unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(place(), first, "the freed name is used");
+        assert_eq!(
+            std::fs::read(&moved).ok().as_deref(),
+            Some(&b"my edits"[..])
+        );
+        assert_eq!(
+            std::fs::read(&first).ok().as_deref(),
+            Some(&b"the meeting"[..])
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 

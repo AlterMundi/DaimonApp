@@ -101,11 +101,12 @@ class Rig:
         assert p.returncode == 0, p.stdout + p.stderr
         return json.loads(p.stdout)
 
-    def start(self):
+    def start(self, program=None):
+        """The entry: this release's, or `program` (an earlier one)."""
         ready = self.root / 'ready.json'
         ready.unlink(missing_ok=True)
         with open(self.root / 'entry.log', 'ab') as log:
-            self.entry = child([str(BIN / 'daimon-entry'), str(self.root / 'entry.json')], stdout=log, stderr=log,
+            self.entry = child([str(program or BIN / 'daimon-entry'), str(self.root / 'entry.json')], stdout=log, stderr=log,
                                env={**os.environ, 'PATH': f'{self.root}/bin:{os.environ["PATH"]}'})
         self.procs.append(self.entry)
         wait('the entry', lambda: ready.exists() and ready.read_text().strip())

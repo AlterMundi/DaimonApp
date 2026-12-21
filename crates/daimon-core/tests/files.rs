@@ -381,6 +381,7 @@ fn a_kept_file_stays_with_its_original_and_is_not_given() {
             audience: Audience::Everyone,
             dedup: None,
             envelope: None,
+            wake: daimon_core::model::WakeClass::Evidence,
         };
         sent.push(p.s.core.receive(t, incoming).unwrap().original);
     }
@@ -403,6 +404,57 @@ fn a_kept_file_stays_with_its_original_and_is_not_given() {
         "neither waits for a turn of its own"
     );
     p.s.complete(&sid, &turn, "ok");
+}
+
+/// The review of #1850 round 2 (Sabio Astra), finding 1: an original whose
+/// turn ended uncertain (or in reconciliation) still waits for the human,
+/// who may send it again: its kept file is protected from eviction and from
+/// a downgrade until that decision, and no longer after a dismissal.
+#[test]
+fn a_kept_file_of_an_uncertain_original_waits_for_the_human() {
+    let mut p = place();
+    let sid = p.sid.clone();
+    let t = p.s.t();
+    let incoming = daimon_core::engine::Incoming {
+        conversation: c("a"),
+        author: human(),
+        surface: Surface::Telegram,
+        kind: InputKind::File,
+        text: "[kept at /w/incoming]".into(),
+        attachments: vec![daimon_core::model::Attachment {
+            name: "1.m4a".into(),
+            media_type: "audio/mp4".into(),
+            bytes: 90 << 20,
+            digest: "sha256:1".into(),
+            kept_at: Some("/w/incoming/1.m4a".into()),
+        }],
+        return_address: daimon_core::model::ReturnAddress {
+            surface: Surface::Telegram,
+            conversation: "a".into(),
+            message: None,
+        },
+        audience: Audience::Everyone,
+        dedup: None,
+        envelope: None,
+        wake: daimon_core::model::WakeClass::Evidence,
+    };
+    let sent = p.s.core.receive(t, incoming).unwrap().original;
+    p.s.drain();
+    let (turn, _) = p.s.start(&sid);
+    p.s.outcome(&sid, &turn, daimon_core::model::TurnResult::Uncertain);
+    p.s.drain();
+    assert_eq!(
+        p.s.core.kept_waiting(),
+        vec![sent.clone()],
+        "kept for a resend"
+    );
+    assert!(p.s.core.attached().contains("sha256:1"), "not evicted");
+    let t = p.s.t();
+    let dismissed = daimon_core::model::ResolveAction::Dismissed;
+    p.s.core.resolve(t, &sent, dismissed).unwrap();
+    p.s.drain();
+    assert!(p.s.core.kept_waiting().is_empty(), "settled by the human");
+    assert!(p.s.core.attached().is_empty());
 }
 
 #[test]

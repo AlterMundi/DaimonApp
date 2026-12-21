@@ -34,6 +34,10 @@ N14-N16. SabioAstra's review of #1850: a download shorter than Telegram says
     is asked again and never kept; `daimon-entry rollback-check` names what
     keeps an earlier entry from taking over; a copy changed in the workspace,
     also one a receipt names, is never replaced.
+N15-N17 (round 2): a file downloaded and not yet decided blocks a downgrade,
+    which the previous release's entry proves (DAIMON_PREVIOUS_ENTRY); a copy
+    whose original is gone is never given as the file; a Stop does not wait
+    for the bound on incoming/.
 What is downloaded and not given as is goes to the session by its path in N3,
 N5 and N13 (#1844).
 What a harness that takes pictures only gets, and one that opens files by their
@@ -95,12 +99,12 @@ class In(Rig):
     def __init__(self, **config):
         super().__init__(**config, voice=lambda root: {'transcription_command': [str(root / 'asr'), '--fixture'], 'timeout_seconds': 30})
 
-    def start(self):
+    def start(self, program=None):
         (self.root / 'bin').mkdir(exist_ok=True)
         for path, text in ((self.root / 'bin' / 'ffmpeg', FFMPEG), (self.root / 'asr', ASR)):
             path.write_text(text)
             path.chmod(0o700)
-        super().start()
+        super().start(program)
 
     def send(self, file_id, body, kind='voice', journaled='human', **extra):
         self.bot.files[file_id] = body
@@ -296,7 +300,9 @@ def unread():
             sent = str(x.send(file_id, body, kind, **extra))
             [o] = wait(why, lambda: [o for o in x.originals() if o['return_address']['message'] == sent])
             assert why in o['text'] and kept_bytes(o) == body, o
-        assert len(x.texts('📎 ')) == 5 and not x.texts('was not read'), x.bot.sent
+        # The notice goes out after the message reaches the core: waited for.
+        wait('the five notices', lambda: len(x.texts('📎 ')) == 5)
+        assert not x.texts('was not read'), x.bot.sent
         # What is not downloaded is told, in both languages.
         x.send('f', b'x', 'document', file={'mime_type': 'image/png', 'file_size': 3 << 30})
         wait('over 2048 MB', lambda: x.texts('The document was not read: it is over 2048 MB')
@@ -519,6 +525,69 @@ def rollback_check():
         x.entry.wait(10)
         assert check() == (0, {'ok': True, 'blockers': []}), check()
 
+        # Round 2: a document downloaded, its receipt written, and the entry
+        # gone before it was decided. The check blocks, writes nothing, and
+        # this release then keeps it for the session.
+        n = downloaded_not_decided(x)
+        outputs = x.root / 'entry' / 'outputs'
+        if outputs.is_dir() and not any(outputs.iterdir()):
+            outputs.rmdir()
+        before = tree(x.root / 'entry')
+        code, got = check()
+        assert code == 1 and any(f'{n}.json' in b for b in got['blockers']), got
+        assert tree(x.root / 'entry') == before, 'the check wrote in the entry'
+        # What cannot be inspected never passes.
+        media = x.root / 'entry' / 'media'
+        media.rename(media.with_name('media.aside'))
+        media.write_text('')
+        code, got = check()
+        assert code == 1 and 'not a directory' in got.get('error', ''), got
+        media.unlink()
+        media.with_name('media.aside').rename(media)
+        x.start()
+        [o] = wait('the kept document', lambda: [o for o in x.originals() if o['return_address']['message'] == str(n)])
+        assert pathlib.Path(o['attachments'][0]['kept_at']).read_bytes() == PDF, o
+        assert 'd1' not in x.bot.downloads, x.bot.downloads
+
+    # The proof that it must block: the entry of the previous release
+    # (DAIMON_PREVIOUS_ENTRY, built from the base of this change) gives that
+    # document up although it has its bytes.
+    previous = os.environ.get('DAIMON_PREVIOUS_ENTRY')
+    if previous:
+        with In() as x:
+            x.entry.kill()
+            x.entry.wait(10)
+            n = downloaded_not_decided(x)
+            x.start(previous)
+            # It reads the receipt, and gives the document up for its type.
+            wait('the earlier reader', lambda: x.texts('was not read: only pictures and sound are'), 30)
+            assert not [o for o in x.originals() if o['attachments']], x.originals()
+            assert not any(str(n) == o['return_address']['message'] for o in x.originals()), x.originals()
+    else:
+        print('  (DAIMON_PREVIOUS_ENTRY not set: the previous reader is not run)')
+
+
+PDF = b'%PDF-1.4 report'
+
+
+def downloaded_not_decided(x):
+    """A document whose entry stopped after it was downloaded and kept under
+    its digest, and before it was decided: the receipt that run wrote."""
+    n = x.send('d1', PDF, 'document', file={'file_name': 'report.pdf', 'mime_type': 'application/pdf'})
+    digest = hashlib.sha256(PDF).hexdigest()
+    kept = x.root / 'entry' / 'attachments'
+    kept.mkdir(mode=0o700, exist_ok=True)
+    (kept / digest).write_bytes(PDF)
+    file = {'name': 'report.pdf', 'media_type': 'application/pdf', 'bytes': len(PDF), 'digest': f'sha256:{digest}'}
+    (x.root / 'entry' / 'media').mkdir(mode=0o700, exist_ok=True)
+    (x.root / 'entry' / 'media' / f'{n}.json').write_text(json.dumps({'Kept': file}))
+    return n
+
+
+def tree(root):
+    """Every path under `root`, with its size and time."""
+    return sorted((str(p), p.stat().st_size, p.stat().st_mtime_ns) for p in root.rglob('*'))
+
 
 def workspace_edits():
     """SabioAstra's review of #1850: a copy edited in the workspace was
@@ -545,6 +614,62 @@ def workspace_edits():
         assert (first.read_bytes(), second.read_bytes()) == (b'my notes', b'more notes')
         assert x.bot.downloads == ['v1', 'v2'], x.bot.downloads
 
+        # Round 2: the copy changed and the original kept under its digest
+        # gone too. The edit stays; the bytes come again from Telegram only
+        # when they are the file's, and what was said is not asked again.
+        original = x.root / 'entry' / 'attachments' / o['attachments'][0]['digest'].removeprefix('sha256:')
+        def lost(file_id, body, kept_at, said):
+            x.entry.kill()
+            x.entry.wait(10)
+            n = x.send(file_id, body, 'video')
+            file = {**o['attachments'][0], 'kept_at': str(kept_at)}
+            receipt = {'Done': {'Kept': {'file': file, 'said': said, 'why': 'it is a video'}}}
+            (x.root / 'entry' / 'media' / f'{n}.json').write_text(json.dumps(receipt))
+            original.unlink()
+            x.start()
+            return n
+        third.write_bytes(b'third notes')
+        fourth, again = kept(lost('v4', b'clip one', third, 'words heard'))
+        assert fourth not in (first, second, third) and fourth.read_bytes() == b'clip one', fourth
+        assert third.read_bytes() == b'third notes' and 'words heard' in again['text'], again
+        assert x.bot.downloads == ['v1', 'v2', 'v4'], x.bot.downloads
+        wait('the transcript', lambda: x.texts('Automatic voice transcript:\nwords heard'))
+        # Telegram now gives other bytes, and the copy is gone: nothing is
+        # given as the file, the person is told in both languages, and what
+        # was said still arrives.
+        n = lost('v5', b'not the clip', third.with_name('gone.mp4'), 'more words')
+        wait('the notice', lambda: x.texts('[The video was not kept: its copy in the workspace changed')
+             and x.texts('[No se pudo guardar el video'), 30)
+        [o5] = wait('its original', lambda: [o for o in x.originals() if o['return_address']['message'] == str(n)])
+        assert o5['attachments'] == [] and o5['text'].startswith('more words'), o5
+        assert 'gone.mp4' not in o5['text'] and third.read_bytes() == b'third notes', o5
+        assert not x.asked(), x.asked()
+
+
+def stop_while_bounding():
+    """SabioAstra's review of #1850, round 2: the copies in incoming/ were
+    read on the loop that applies a Stop. Over the bound, a large copy that may
+    go is read to be sure it is unchanged: the Stop does not wait for that."""
+    size = 2 << 30
+    with In(incoming_max_bytes=1) as x:
+        x.say('Hello')
+        wait('the answer', lambda: x.texts('Hello'))
+        x.entry.kill()
+        x.entry.wait(10)
+        incoming = x.root / 'entry' / 'workspace' / 'incoming'
+        incoming.mkdir(parents=True, exist_ok=True)
+        big = incoming / '0123456789abcdef-big.bin'
+        with open(big, 'wb') as f:
+            f.truncate(size)  # Sparse: nothing on the disk, all of it to read.
+        os.utime(big, (time.time() - 3 * 86400,) * 2)
+        x.start()
+        x.command('/stop')
+        wait('the stop', lambda: x.texts('Stopped'), 60)
+        with open(f'/proc/{x.entry.pid}/io') as io:
+            read = int(next(l for l in io if l.startswith('rchar:')).split()[1])
+        assert read < size, f'the Stop waited for {read} bytes read'
+        assert big.exists(), 'its name is not the digest of what it holds'
+
 
 if __name__ == '__main__':
     run([('N1 a picture is downloaded once and goes with its message', picture),
@@ -562,5 +687,6 @@ if __name__ == '__main__':
          ('N12 a file goes a day after it was last needed', kept_a_day),
          ('N13 a file over 20 MB comes through a local Bot API, and is kept when not given as is', big_files),
          ('N14 a download shorter than Telegram says is never kept', truncated),
-         ('N15 a downgrade is checked at rest: no kept file may wait', rollback_check),
-         ('N16 a copy changed in the workspace is never replaced', workspace_edits)])
+         ('N15 a downgrade is checked at rest: no kept or undecided file may wait', rollback_check),
+         ('N16 a copy changed in the workspace is never replaced nor given as the file', workspace_edits),
+         ('N17 a Stop does not wait for the copies in incoming/ to be read', stop_while_bounding)])

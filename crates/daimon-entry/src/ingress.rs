@@ -76,7 +76,6 @@ pub(crate) fn run(handle: &HostHandle, config: &Config, flag: &Flag, gate: &Star
                 continue;
             }
         };
-        media.sweep(&items);
         let asked: Vec<_> = items.iter().map(|e| (e, item(config, e))).collect();
         // The Stops of this pass: the writer starts only once the journal
         // is drained and none is left unapplied (review of #1779, round 2).
@@ -130,6 +129,8 @@ pub(crate) fn run(handle: &HostHandle, config: &Config, flag: &Flag, gate: &Star
             settle(flag, &media, e.seq);
             stops.retain(|s| *s != e.seq);
         }
+        // After the items: a Stop among them never waits for it.
+        media.sweep(&items);
         if drained && stops.is_empty() && !gate.is_open() {
             gate.open();
         }
