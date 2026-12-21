@@ -31,6 +31,10 @@ A7. (#1848) with no valid standing identity the entry still refuses to
 A8. (#1848 r2) a second entry for the same conversation, blocked by the
     writer lock, with no valid identity, reports nothing and leaves the
     serving producer's state alone.
+A9. (#1848 r3) an incident keeps its general: opened and told to one, the
+    entry restarts with another general configured; the resolution goes to
+    the first one, the new general gets nothing of it, and the next incident
+    goes to the new general.
 
 usage: j_entry_alerts.py <daimon-test-entry> <daimon-reference-adapter>
 (daimon-entry and daimon-engine-flag are taken from beside them)
@@ -283,6 +287,35 @@ def blocked_duplicate():
         assert after is None or 'standing_identity_unreadable' not in after, (before, after)
 
 
+def destination_kept():
+    other = f'{CHAT}:9'
+    with Rig(alerts=alerts_config()) as x:
+        x.flag('assign', GENERAL, 'old')
+        x.flag('assign', other, 'old')
+        failing_turns(x, 3)
+        [opened] = wait('the incident', lambda: published(x), 30)
+        wait('the general is told', lambda: journal(x, GENERAL), 30)
+        config = json.loads((x.root / 'entry.json').read_text())
+        config['alerts']['general'] = other
+        (x.root / 'entry.json').write_text(json.dumps(config))
+        x.restart()
+        x.say('All good now')
+        wait('the answer', lambda: x.texts('All good now'))
+        wait('resolved', lambda: published(x)[1:], 30)
+        told = wait('the first general hears it ended', lambda: journal(x, GENERAL)[1:], 30)
+        assert told[0]['payload']['text'].startswith(f'[Core topic alert · {opened["incident_id"]} · resolved]')
+        time.sleep(2)
+        assert not journal(x, other), f'the resolution went to {other}: {journal(x, other)}'
+        for i in range(4, 7):
+            x.say(f'Work {i} [fixture:quota_after_work]')
+            wait(f'turn {i} failed', lambda: sum(1 for t in x.observe()['turns']
+                                                 if (t.get('result') or {}).get('result') == 'interrupted') >= i)
+        wait('the next incident', lambda: len(published(x)) >= 3, 30)
+        [new] = wait('the new general is told', lambda: journal(x, other), 30)
+        assert '· open]' in new['payload']['text'], new
+        assert len(journal(x, GENERAL)) == 2, journal(x, GENERAL)
+
+
 if __name__ == '__main__':
     run([('A1 a failure streak opens and resolves one incident; the general is told each stage', streak),
          ('A2 a refused open is offered again unchanged; no resolution before it; restarts open nothing', refused_then_accepted),
@@ -291,4 +324,5 @@ if __name__ == '__main__':
          ('A5 the receiving general keeps an alert once and its goal stays braked', receiving_general),
          ('A6 a crash after an acceptance replays the same content, one incident', crash_after_acceptance),
          ('A7 a start refused for the identity opens its incident first, and tells the general', identity_refusal),
-         ('A8 a duplicate blocked by the writer lock leaves the producer alone', blocked_duplicate)])
+         ('A8 a duplicate blocked by the writer lock leaves the producer alone', blocked_duplicate),
+         ('A9 an incident keeps its general across a configuration change', destination_kept)])

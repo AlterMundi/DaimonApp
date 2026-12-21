@@ -584,9 +584,10 @@ fn a_broken_chain_resolves_its_open_episode_before_a_recurrence() {
     assert_eq!(opens, 2, "the recurrence is a new incident");
 }
 
-/// A notice stays with the general it was decided for: a lost
-/// acknowledgment, then the configuration names another general (or none),
-/// and it is offered again to the first one only.
+/// An incident's notices all go to the general it was opened for (#1848
+/// r3): an open whose acknowledgment was lost, then the configuration
+/// names another general (or none) across a restart; the open is offered
+/// again to the first one only, and the resolution goes there too.
 #[test]
 fn a_notice_is_never_redirected_to_another_or_dropped_for_an_absent_general() {
     let mut state = State::default();
@@ -607,18 +608,10 @@ fn a_notice_is_never_redirected_to_another_or_dropped_for_an_absent_general() {
     let disk = written(&state);
     for general in [Some("100:9"), None] {
         let mut s = reread(&disk);
-        let topic = Topic {
-            key: KEY,
-            name: "Rewrite",
-            general,
-        };
-        // A new stage is for the general named now.
-        let mut clear = obs(S1, Vec::new());
-        clear.goals = vec![goal(S1, 1, false)];
-        let found = failing(&clear, KEY, None, &mut s, 2_000, 600_000);
-        decide(&alerts(), &topic, &mut s, &found, None, 2_000);
-        assert_eq!(s.outbox[1].to.as_deref(), general);
-        assert_eq!(s.outbox[1].told, general.is_none());
+        resolve_braked(&mut s, general);
+        assert_eq!(s.outbox[1].stage, Stage::Resolved);
+        assert_eq!(s.outbox[1].to.as_deref(), Some("100:7"), "{general:?}");
+        assert!(!s.outbox[1].told);
         deliver(
             &mut s,
             &mut |_| Ok(()),
@@ -630,11 +623,240 @@ fn a_notice_is_never_redirected_to_another_or_dropped_for_an_absent_general() {
         );
         assert!(s.outbox.is_empty(), "{:?}", s.outbox);
     }
-    assert!(
-        to.iter().filter(|g| *g == "100:7").count() == 3,
-        "the open went to 100:7 each time: {to:?}"
+    assert_eq!(
+        to,
+        ["100:7", "100:7", "100:7", "100:7", "100:7"],
+        "both stages went to 100:7 each time"
     );
-    assert_eq!(to.iter().filter(|g| *g == "100:9").count(), 1, "{to:?}");
+}
+
+/// Clears the brake of `braked` under a configuration naming `general`.
+fn resolve_braked(s: &mut State, general: Option<&str>) {
+    let topic = Topic {
+        key: KEY,
+        name: "Rewrite",
+        general,
+    };
+    let mut clear = obs(S1, Vec::new());
+    clear.goals = vec![goal(S1, 1, false)];
+    let found = failing(&clear, KEY, None, s, 2_000, 600_000);
+    decide(&alerts(), &topic, s, &found, None, 2_000);
+}
+
+/// The review's probe (#1848 r3): an open delivered to 100:7 and drained
+/// from the outbox; after a restart the general is changed or removed. The
+/// resolution still goes to 100:7, never to 100:9, and is owed there until
+/// journaled; a new incident goes to the general named now.
+#[test]
+fn a_drained_open_is_resolved_in_the_conversation_it_was_told_to() {
+    let mut state = State::default();
+    let mut braked = obs(S1, Vec::new());
+    braked.goals = vec![goal(S1, 1, true)];
+    step(&mut state, &braked, 1_000);
+    deliver(
+        &mut state,
+        &mut |_| Ok(()),
+        Some(&mut |_, _| Ok(())),
+        &mut |_| true,
+    );
+    assert!(state.outbox.is_empty());
+    let disk = written(&state);
+    for general in [Some("100:9"), None] {
+        let mut s = reread(&disk);
+        resolve_braked(&mut s, general);
+        let [resolved] = s.outbox.as_slice() else {
+            panic!("{:?}", s.outbox)
+        };
+        assert_eq!(
+            (
+                resolved.to.as_deref(),
+                resolved.told,
+                resolved.notice.is_some()
+            ),
+            (Some("100:7"), false, true),
+            "{general:?}"
+        );
+        // Accepted by the service, the general unreachable: still owed.
+        deliver(
+            &mut s,
+            &mut |_| Ok(()),
+            Some(&mut |_, _| Err("down".into())),
+            &mut |_| true,
+        );
+        assert_eq!(s.outbox.len(), 1, "the resolution for 100:7 was dropped");
+        // A new incident goes to the general named now.
+        let topic = Topic {
+            key: KEY,
+            name: "Rewrite",
+            general,
+        };
+        let mut found = Failing::new();
+        found.insert(Kind::Identity, "identity_refused".into());
+        decide(&alerts(), &topic, &mut s, &found, None, 3_000);
+        assert_eq!(s.outbox[1].to.as_deref(), general);
+        assert_eq!(s.active[&Kind::Identity].to.as_deref(), general);
+    }
+}
+
+/// An incident opened with no general keeps that decision: a general named
+/// later does not get its resolution alone.
+#[test]
+fn an_incident_opened_with_no_general_is_resolved_with_none() {
+    let mut state = State::default();
+    let topic = Topic {
+        key: KEY,
+        name: "Rewrite",
+        general: None,
+    };
+    let mut found = Failing::new();
+    found.insert(Kind::LoopBrake, "loop_brake".into());
+    decide(&alerts(), &topic, &mut state, &found, None, 1_000);
+    assert!(state.active[&Kind::LoopBrake].pinned);
+    deliver(&mut state, &mut |_| Ok(()), None, &mut |_| true);
+    assert!(state.outbox.is_empty());
+    let mut s = reread(&written(&state));
+    resolve_braked(&mut s, Some("100:9"));
+    let [resolved] = s.outbox.as_slice() else {
+        panic!("{:?}", s.outbox)
+    };
+    assert_eq!((resolved.to.as_deref(), resolved.told), (None, true));
+}
+
+/// An episode written before the destination was kept with it resolves to
+/// the general named now, as it did.
+#[test]
+fn an_episode_written_before_pinning_resolves_to_the_general_named_now() {
+    let mut state = State::default();
+    let mut braked = obs(S1, Vec::new());
+    braked.goals = vec![goal(S1, 1, true)];
+    step(&mut state, &braked, 1_000);
+    deliver(
+        &mut state,
+        &mut |_| Ok(()),
+        Some(&mut |_, _| Ok(())),
+        &mut |_| true,
+    );
+    let mut legacy: serde_json::Value = serde_json::from_str(&written(&state)).unwrap_or_default();
+    for a in legacy["active"]
+        .as_object_mut()
+        .into_iter()
+        .flat_map(|m| m.values_mut())
+    {
+        a.as_object_mut()
+            .map(|o| (o.remove("pinned"), o.remove("to")));
+    }
+    let mut s = reread(&legacy.to_string());
+    assert!(!s.active[&Kind::LoopBrake].pinned);
+    resolve_braked(&mut s, Some("100:9"));
+    assert_eq!(s.outbox[0].to.as_deref(), Some("100:9"));
+}
+
+/// The review's probe (#1848 r3): an open owed to 100:7, which refuses it,
+/// and a later incident for 100:9. The failure of 100:7 holds back only
+/// 100:7's later notices; 100:9 is told in the same pass.
+#[test]
+fn a_failing_general_does_not_hold_back_another_ones_notices() {
+    let mut state = State::default();
+    let mut braked = obs(S1, Vec::new());
+    braked.goals = vec![goal(S1, 1, true)];
+    step(&mut state, &braked, 1_000);
+    let topic = Topic {
+        key: KEY,
+        name: "Rewrite",
+        general: Some("100:9"),
+    };
+    let mut found = Failing::new();
+    found.insert(Kind::LoopBrake, "loop_brake".into());
+    found.insert(Kind::Identity, "identity_refused".into());
+    decide(&alerts(), &topic, &mut state, &found, None, 2_000);
+    // The brake ends: its resolution is owed to 100:7 after its open.
+    let mut found = Failing::new();
+    found.insert(Kind::Identity, "identity_refused".into());
+    decide(&alerts(), &topic, &mut state, &found, None, 3_000);
+    let order: Vec<_> = state
+        .outbox
+        .iter()
+        .map(|p| (p.to.clone().unwrap_or_default(), p.stage))
+        .collect();
+    assert_eq!(
+        order,
+        [
+            ("100:7".to_string(), Stage::Open),
+            ("100:9".to_string(), Stage::Open),
+            ("100:7".to_string(), Stage::Resolved)
+        ]
+    );
+    let mut offered = Vec::new();
+    deliver(
+        &mut state,
+        &mut |_| Ok(()),
+        Some(&mut |g, n| {
+            offered.push((
+                g.to_string(),
+                n["source"].as_str().unwrap_or_default().to_string(),
+            ));
+            if g == "100:7" {
+                Err("down".into())
+            } else {
+                Ok(())
+            }
+        }),
+        &mut |_| true,
+    );
+    assert_eq!(
+        offered.len(),
+        2,
+        "100:7's resolution went before its open: {offered:?}"
+    );
+    assert_eq!(offered[0].0, "100:7");
+    assert_eq!(offered[1].0, "100:9");
+    let left: Vec<_> = state
+        .outbox
+        .iter()
+        .map(|p| (p.to.clone(), p.stage))
+        .collect();
+    assert_eq!(
+        left,
+        [
+            (Some("100:7".into()), Stage::Open),
+            (Some("100:7".into()), Stage::Resolved)
+        ]
+    );
+}
+
+/// A failed durable checkpoint still stops the whole pass.
+#[test]
+fn a_failed_checkpoint_stops_every_destination() {
+    let mut state = State::default();
+    let mut braked = obs(S1, Vec::new());
+    braked.goals = vec![goal(S1, 1, true)];
+    step(&mut state, &braked, 1_000);
+    let topic = Topic {
+        key: KEY,
+        name: "Rewrite",
+        general: Some("100:9"),
+    };
+    let mut found = Failing::new();
+    found.insert(Kind::LoopBrake, "loop_brake".into());
+    found.insert(Kind::Identity, "identity_refused".into());
+    decide(&alerts(), &topic, &mut state, &found, None, 2_000);
+    for p in &mut state.outbox {
+        p.accepted = true;
+    }
+    let mut offered = 0;
+    deliver(
+        &mut state,
+        &mut |_| Ok(()),
+        Some(&mut |_, _| {
+            offered += 1;
+            Ok(())
+        }),
+        &mut |_| false,
+    );
+    assert_eq!(
+        offered, 1,
+        "a notice was delivered after a checkpoint failed"
+    );
 }
 
 /// With no way to reach the general now, a notice waits: it is never

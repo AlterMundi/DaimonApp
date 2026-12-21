@@ -140,6 +140,15 @@ pub(crate) struct Active {
     /// (ms); a completed turn after it ends the episode.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub newest_failure: Option<u64>,
+    /// The general this incident's notices go to, decided with its open and
+    /// kept for its whole life, its resolution included (#1848 r3): `to`
+    /// None with `pinned` is a decision to tell no general. A general named
+    /// later applies to new incidents only. `pinned` false: written before
+    /// the destination was kept with the episode; the general named now.
+    #[serde(default)]
+    pub pinned: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to: Option<String>,
 }
 
 /// A stage of an episode.
@@ -485,9 +494,21 @@ pub(crate) fn decide(
             continue;
         };
         let payload = resolved_payload(&e.open, seconds);
-        state
-            .outbox
-            .push(pending(topic, &e.incident, kind, Stage::Resolved, payload));
+        // The resolution goes where its open went, even when the
+        // configuration names another general (or none) now.
+        let to = if e.pinned {
+            e.to.as_deref()
+        } else {
+            topic.general
+        };
+        state.outbox.push(pending(
+            topic,
+            to,
+            &e.incident,
+            kind,
+            Stage::Resolved,
+            payload,
+        ));
         changed = true;
     }
     for (kind, reason) in now {
@@ -511,9 +532,14 @@ pub(crate) fn decide(
             .collect();
         let incident = format!("core-{}-{plain}-{now_ms}", kind.name());
         let open = open_payload(a, &incident, *kind, reason, topic.name, seconds);
-        state
-            .outbox
-            .push(pending(topic, &incident, *kind, Stage::Open, open.clone()));
+        state.outbox.push(pending(
+            topic,
+            topic.general,
+            &incident,
+            *kind,
+            Stage::Open,
+            open.clone(),
+        ));
         state.active.insert(
             *kind,
             Active {
@@ -522,6 +548,8 @@ pub(crate) fn decide(
                 newest_failure: (*kind == Kind::TopicTurns)
                     .then_some(newest_failure)
                     .flatten(),
+                pinned: true,
+                to: topic.general.map(str::to_string),
             },
         );
         changed = true;
@@ -529,8 +557,16 @@ pub(crate) fn decide(
     changed
 }
 
-fn pending(topic: &Topic<'_>, incident: &str, kind: Kind, stage: Stage, payload: Value) -> Pending {
-    let notice = topic.general.map(|_| {
+/// A stage owed: to the service, and to `general` (the incident's).
+fn pending(
+    topic: &Topic<'_>,
+    general: Option<&str>,
+    incident: &str,
+    kind: Kind,
+    stage: Stage,
+    payload: Value,
+) -> Pending {
+    let notice = general.map(|_| {
         let source = format!("{incident}:{}", stage.name());
         let dedup = format!("alert:{KIND}:{source}");
         json!({ "kind": KIND, "source": source, "dedup": dedup, "module": "alerts",
@@ -540,7 +576,7 @@ fn pending(topic: &Topic<'_>, incident: &str, kind: Kind, stage: Stage, payload:
         incident: incident.to_string(),
         kind,
         stage,
-        to: topic.general.map(str::to_string),
+        to: general.map(str::to_string),
         told: notice.is_none(),
         payload,
         notice,
@@ -665,7 +701,8 @@ pub(crate) type OfferGeneral<'a> = dyn FnMut(&str, &Value) -> Result<(), String>
 /// the ones before it there (a resolution never goes before its open). The
 /// general's notices go to the general named with each stage; with no way to
 /// reach it now (`offer_general` None) they wait, and are never marked told
-/// unless journaled. Each
+/// unless journaled. A general that refuses a notice holds back only its own
+/// later notices this pass; other generals are still told (#1848 r3). Each
 /// acceptance is checkpointed at once (`checkpoint`, false: not written, and
 /// nothing more is delivered now); a crash before it replays the same
 /// content under the same key. What both destinations took is dropped.
@@ -696,18 +733,22 @@ pub(crate) fn deliver(
             }
         }
     }
+    let mut held: Vec<String> = Vec::new();
     for i in 0..state.outbox.len() {
         if state.outbox[i].told {
             continue;
         }
         // Its general, as decided with it; none reachable now: it waits.
-        let (Some(to), Some(notice)) = (state.outbox[i].to.clone(), state.outbox[i].notice.clone())
-        else {
-            break;
-        };
         let Some(offer) = offer_general.as_mut() else {
             break;
         };
+        let (Some(to), Some(notice)) = (state.outbox[i].to.clone(), state.outbox[i].notice.clone())
+        else {
+            continue;
+        };
+        if held.contains(&to) {
+            continue;
+        }
         match offer(&to, &notice) {
             Ok(()) => {
                 state.outbox[i].told = true;
@@ -717,11 +758,11 @@ pub(crate) fn deliver(
             }
             Err(why) => {
                 eprintln!(
-                    "daimon-entry: the general is not told of {} ({}) yet: {why}",
+                    "daimon-entry: the general {to} is not told of {} ({}) yet: {why}",
                     state.outbox[i].incident,
                     state.outbox[i].stage.name()
                 );
-                break;
+                held.push(to);
             }
         }
     }

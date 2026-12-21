@@ -381,7 +381,8 @@ The contract is the old engine's `[goal_recovery.alerts]`:
 - The operator helper's private configuration must name the same
   `producer_id`, `receiving_scope` and `resource_ref` (it checks them).
 
-Delivery (`alerts.json`, written whole, then renamed into place):
+Delivery (`alerts.json`, written whole, synced, then renamed into place
+and its directory synced):
 
 - Each decision (its incident id, its exact projection and the general's
   notice) is written before it is offered anywhere. A state that cannot be
@@ -390,9 +391,21 @@ Delivery (`alerts.json`, written whole, then renamed into place):
   progress, so an episode that ends and comes back opens again. Each
   destination takes them in order: a resolution never goes before its open
   there.
-- A notice goes to the general named when its stage was decided (`to`),
-  never redirected when the configuration later names another one, nor
-  marked told unless it was journaled.
+- An incident has one destination for its whole life (#1848 r3): the
+  general named when it opened, kept with the episode in `active` (`to`,
+  `pinned`; `to` absent with `pinned` is a decision to tell no general).
+  Its resolution goes there too, even when the configuration now names
+  another general or none; a changed `general` applies to new incidents
+  only. Each outbox row carries its general (`to`) and is never redirected,
+  nor marked told unless it was journaled: a resolution the old general
+  cannot take stays owed there, for reconciliation. (An episode written
+  before `pinned` existed resolves to the general named now.)
+- A general that refuses a notice holds back only its own later notices in
+  that pass (order is per destination); other generals are still told. A
+  checkpoint that cannot be written stops the whole pass.
+- An episode in `active` is the local view, not the service's: its open
+  may still be in the outbox, not yet accepted. A resolution can likewise
+  still be owed in the outbox after its episode left `active`.
 - A start refused for the identity reports only once the entry holds the
   conversation's writer lock and the flag names it the owner: a blocked
   duplicate leaves the serving producer's state alone.
@@ -425,7 +438,9 @@ Rollback to an entry without the client (for example to 4103bc9b):
    An `outbox` row is owed to the service while `accepted` is false (an
    open not yet accepted, or a resolution) and to its general (`to`) while
    `told` is false (possibly a stage the service already accepted). An
-   `active` episode is open at the service. Resolve each at the service (the
+   `active` episode is open locally; it is open at the service only once
+   no outbox row for its open is still unaccepted, and its general is its
+   `to` (or the configured one when not `pinned`). Resolve each at the service (the
    stored revision-2 payload where there is one) and give each general what
    it is owed, or hand them to the old engine's client, before the file is
    retired.
