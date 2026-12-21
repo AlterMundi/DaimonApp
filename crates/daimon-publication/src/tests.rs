@@ -303,3 +303,110 @@ fn times_read_as_chrono_writes_them() {
     );
     assert_eq!(rfc3339(-1), None);
 }
+
+/// The durable publication hold (#1829 rollback): closed refuses every new
+/// part, drain admits only a completion, repeats and receipts are served,
+/// it survives reopening the journal, and only its own cutover lifts it.
+#[test]
+fn a_publication_hold_closes_and_drains_admission_and_only_its_cutover_lifts_it() {
+    let mut x = rig();
+    let first = request(&x.cfg, 0, 2);
+    let second = request(&x.cfg, 1, 2);
+    let receipt = ok(x.commit(&first, 1_000));
+    let placed = ok(hold::acquire(
+        &mut x.conn,
+        1,
+        "cutover-1829:r",
+        "operator:test",
+        5,
+    ));
+    assert_eq!(
+        (placed["changed"].as_bool(), placed["hold"]["mode"].as_str()),
+        (Some(true), Some("closed"))
+    );
+    assert_eq!(placed["hold"]["actor"], "operator:test");
+    // Idempotent, keeping the first attribution; another cutover is refused.
+    let again = ok(hold::acquire(
+        &mut x.conn,
+        1,
+        "cutover-1829:r",
+        "someone",
+        9,
+    ));
+    assert_eq!(
+        (again["changed"].as_bool(), &again["hold"]),
+        (Some(false), &placed["hold"])
+    );
+    assert!(hold::acquire(&mut x.conn, 1, "cutover-1829:other", "operator:test", 9).is_err());
+    let mut fresh = request(&x.cfg, 0, 1);
+    fresh.binding_sha256 = "c".repeat(64);
+    fresh.publication_id = Uuid::new_v5(
+        &Uuid::NAMESPACE_URL,
+        format!("dm:visibility:{}:{NOT_AFTER}:0", fresh.binding_sha256).as_bytes(),
+    )
+    .to_string();
+    let e = x.commit(&fresh, 1_000).unwrap_err().to_string();
+    assert!(e.contains("paused") && e.contains("cutover-1829:r"), "{e}");
+    // Expired and unused: refused by the hold before the deadline is read.
+    let e = x.commit(&fresh, NOT_AFTER + 1).unwrap_err().to_string();
+    assert!(e.contains("paused"), "{e}");
+    assert_eq!(ok(x.commit(&first, 1_000)), receipt, "a repeat is served");
+    assert_eq!(
+        ok(receipt_of(&x.conn, &x.cfg, &first.publication_id)),
+        receipt
+    );
+    let completion = PublicationCompletion {
+        schema: "dm.visibility.publication-completion/v1".into(),
+        recovery_id: Uuid::new_v5(&Uuid::NAMESPACE_URL, b"fixture-recovery").to_string(),
+        issued_at_ms: NOT_AFTER,
+        expires_at_ms: NOT_AFTER + 60_000,
+        request: second.clone(),
+    };
+    let complete = |x: &mut Rig| {
+        commit(
+            &mut x.conn,
+            &x.cfg,
+            &second,
+            Some(NOT_AFTER + 1),
+            Some(&completion),
+            |_| Ok(owner("b1")),
+            |_| Ok(()),
+        )
+    };
+    assert!(complete(&mut x).is_err(), "closed refuses a completion too");
+    assert_eq!(x.rows(), 1);
+    // Survives reopening the journal (a restart of its host).
+    let path = ok(x.conn.path().map(PathBuf::from).ok_or("path"));
+    x.conn = ok(Connection::open(&path));
+    assert_eq!(ok(init_standalone(&mut x.conn, "-1001:8")), 1);
+    assert_eq!(ok(hold::read(&x.conn, 1)), Some(placed["hold"].clone()));
+    assert!(hold::set_mode(&mut x.conn, 1, "cutover-1829:other", true, 10).is_err());
+    let drained = ok(hold::set_mode(&mut x.conn, 1, "cutover-1829:r", true, 10));
+    assert_eq!(drained["hold"]["mode"], "drain");
+    assert!(
+        x.commit(&fresh, 1_000)
+            .unwrap_err()
+            .to_string()
+            .contains("only completions")
+    );
+    assert_eq!(
+        ok(complete(&mut x))["publication_id"],
+        second.publication_id
+    );
+    ok(hold::set_mode(&mut x.conn, 1, "cutover-1829:r", false, 11));
+    assert!(x.commit(&fresh, 1_000).is_err());
+    let e = hold::release(&mut x.conn, 1, "cutover-1829:other").unwrap_err();
+    assert!(e.to_string().contains("another operation"), "{e}");
+    assert!(ok(hold::read(&x.conn, 1)).is_some());
+    let lifted = ok(hold::release(&mut x.conn, 1, "cutover-1829:r"));
+    assert_eq!(
+        (lifted["changed"].as_bool(), lifted["hold"].is_null()),
+        (Some(true), true)
+    );
+    assert_eq!(
+        ok(hold::release(&mut x.conn, 1, "cutover-1829:r"))["changed"],
+        false
+    );
+    ok(x.commit(&fresh, 1_000));
+    assert_eq!(x.rows(), 3);
+}

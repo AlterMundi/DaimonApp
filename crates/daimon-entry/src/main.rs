@@ -467,9 +467,12 @@ fn main() {
     if args.first().map(String::as_str) == Some("rollback-check") {
         std::process::exit(rollback::cli(&args[1..]));
     }
+    if args.first().map(String::as_str) == Some("publication-hold") {
+        std::process::exit(publication::hold_cli(&args[1..]));
+    }
     let path = args.first().cloned().unwrap_or_else(|| {
         eprintln!(
-            "usage: daimon-entry <config.json> | renew <config.json> --reason TEXT | rollback-check <config.json>"
+            "usage: daimon-entry <config.json> | renew <config.json> --reason TEXT | rollback-check <config.json> | publication-hold <config.json> ..."
         );
         std::process::exit(2);
     });

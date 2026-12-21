@@ -63,6 +63,37 @@ body before the backend signs it. Exact duplicate requests recover the same
 proof; changed content, binding, owner, audience or signing key refuses. Missing
 acknowledgment requires inspecting that identity, never reauthoring speech.
 Existing Stop and maintenance admission fences apply to fresh publication.
+
+### Maintenance writer hold
+
+A publication cutover (#1829) pauses this conversation's writers, publication
+admission included, with the attributed maintenance writer hold and never with
+a topic Stop:
+
+```text
+telecodex --control CONFIG maintenance writer-hold acquire CHAT THREAD CUTOVER_ID
+telecodex --control CONFIG maintenance writer-hold release CHAT THREAD CUTOVER_ID
+```
+
+Owner socket only, from the paired human. `acquire` writes only
+`native_writer_hold:CHAT:THREAD` with `{schema, cutover_id, actor,
+acquired_at_ms}` for a known conversation; repeating it with the same id keeps
+the first attribution, and any other hold (another cutover, a migration's)
+refuses. `release` deletes that row only when its `cutover_id` matches; an
+absent hold is success, so a repeat after a lost reply is harmless. Both reply
+with the row as read back from the store after the commit. Neither reads for
+writing nor changes a Stop, its operation or its epoch: a human Stop held
+before, during or after the cutover stays until its own Resume. While the hold
+is in place an unused, already-expired request answers "Publication admission
+is paused" without writing; after release it answers "Fresh publication
+deadline expired". The command is not routed through the engine flag's direct
+admission: it changes only this engine's own fence, and a cutover must be able
+to lift it while the conversation's publication destination is elsewhere.
+
+The shared journal also carries a durable publication hold of its own
+(`daimon_publication::hold`, table `conversation_matrix_publication_holds`),
+which the new-core entry exposes as `daimon-entry publication-hold`; see
+`docs/core-rewrite-entry.md`. This engine exposes no command for it.
 The request binds `not_after_ms` from the original native operation in both its
 native obligation digest and deterministic part UUID. Expired fresh requests
 refuse; existing exact proofs remain inspectable after expiry.

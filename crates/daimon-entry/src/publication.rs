@@ -40,6 +40,16 @@
 //!   every Stop the journal held at start (the start gate), nothing new is
 //!   committed. A repeat of a committed one, a receipt, a confirmation and
 //!   the list are served throughout.
+//! - **A durable publication hold.** `daimon-entry publication-hold
+//!   <config.json> status | acquire|drain|close|release CUTOVER_ID` places,
+//!   switches or lifts the journal's own attributed hold
+//!   (`daimon_publication::hold`) in `publications.sqlite`, with the entry
+//!   running or not. Unlike a handover's flag lease it survives expiry and
+//!   restarts and leaves the conversation where it is and its inputs
+//!   flowing: `closed` refuses every new part, `drain` admits only a
+//!   completion of a pinned group's missing part, and repeats, receipts,
+//!   confirmations and the list are served throughout. Only the cutover id
+//!   that placed it changes or lifts it (#1829 rollback).
 
 use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -302,6 +312,67 @@ pub(crate) fn serve(listener: &UnixListener, socket: &Arc<Socket>) {
             let _ = writeln!(&stream, "{answer}");
         });
     }
+}
+
+/// `daimon-entry publication-hold <config.json> status |
+/// acquire|drain|close|release CUTOVER_ID`: prints the hold as read back
+/// from the journal.
+pub(crate) fn hold_cli(args: &[String]) -> i32 {
+    match hold_cli_inner(args) {
+        Ok(out) => {
+            println!("{out}");
+            0
+        }
+        Err((code, e)) => {
+            eprintln!("daimon-entry publication-hold: {e}");
+            code
+        }
+    }
+}
+
+fn hold_cli_inner(args: &[String]) -> Result<Value, (i32, String)> {
+    let usage = || {
+        (
+            2,
+            "usage: daimon-entry publication-hold <config.json> status | acquire|drain|close|release CUTOVER_ID".to_string(),
+        )
+    };
+    let (path, verb, id) = match args {
+        [path, verb] if verb == "status" => (path, verb.as_str(), None),
+        [path, verb, id] => (path, verb.as_str(), Some(id.as_str())),
+        _ => return Err(usage()),
+    };
+    let config: Config = std::fs::read(path)
+        .map_err(|e| e.to_string())
+        .and_then(|b| serde_json::from_slice(&b).map_err(|e| e.to_string()))
+        .map_err(|e| (2, format!("bad config: {e}")))?;
+    if config.matrix_publication.is_none() {
+        return Err((2, "matrix_publication is not configured".into()));
+    }
+    let failed = |e: anyhow::Error| (1, e.to_string());
+    let mut conn =
+        Connection::open(config.dir.join("publications.sqlite")).map_err(|e| (1, e.to_string()))?;
+    conn.busy_timeout(Duration::from_secs(5))
+        .map_err(|e| (1, e.to_string()))?;
+    let session =
+        daimon_publication::init_standalone(&mut conn, &config.conversation.id).map_err(failed)?;
+    let now = i64::try_from(crate::now()).unwrap_or(i64::MAX);
+    let actor = format!("operator:uid:{}", rustix::process::geteuid().as_raw());
+    let hold = &mut conn;
+    match (verb, id) {
+        ("status", None) => daimon_publication::hold::read(hold, session)
+            .map(|h| json!({"changed": false, "hold": h})),
+        ("acquire", Some(id)) => daimon_publication::hold::acquire(hold, session, id, &actor, now),
+        ("drain", Some(id)) => daimon_publication::hold::set_mode(hold, session, id, true, now),
+        ("close", Some(id)) => daimon_publication::hold::set_mode(hold, session, id, false, now),
+        ("release", Some(id)) => daimon_publication::hold::release(hold, session, id),
+        _ => return Err(usage()),
+    }
+    .map(|mut v| {
+        v["conversation"] = json!(config.conversation.id);
+        v
+    })
+    .map_err(failed)
 }
 
 /// The socket's configuration: both or neither.

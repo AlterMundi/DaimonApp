@@ -145,16 +145,20 @@ impl Launcher for NoHarness {
 
 const KEY: &str = "-1001:8";
 
-/// The production socket over a real core host and flag store, the start
-/// gate open as after start.
-fn socket(dir: &Path) -> Socket {
-    let config: Config = ok(serde_json::from_value(json!({
+fn entry_config(dir: &Path) -> Value {
+    json!({
         "dir": dir, "adapter": {"program": "a", "profile": "p"},
         "conversation": {"id": KEY, "name": "Integradora", "harness": "h"},
         "flag_store": dir.join("flag.sqlite"), "telegram": "http://127.0.0.1:1/bot",
         "status": "127.0.0.1:0", "ready_file": dir.join("ready"),
         "human": "100", "being": "b", "embodiment": "e"
-    })));
+    })
+}
+
+/// The production socket over a real core host and flag store, the start
+/// gate open as after start.
+fn socket(dir: &Path) -> Socket {
+    let config: Config = ok(serde_json::from_value(entry_config(dir)));
     let mut store = ok(FlagStore::open(&config.flag_store));
     ok(store.assign(&ConversationKey::new(KEY), Engine::New, 1));
     let (tx, rx) = std::sync::mpsc::channel();
@@ -327,4 +331,83 @@ fn a_renewal_between_the_read_and_the_write_binds_the_new_session() {
         |r| r.get(0),
     ));
     assert_eq!(binding, s.publisher.binding(renewed.as_deref()));
+}
+
+// ---- review of plan r3 (#1829 rollback): a durable publication hold -----
+
+/// `SabioAstra`'s reproduction, then the fix: a handover lease toward the
+/// old engine expires while the conversation stays on the new one, and the
+/// flag admission reopens by itself. With the durable publication hold in
+/// place, fresh admission stays closed through that expiry and a restart of
+/// the journal, while a repeat and a receipt are served; only the hold's own
+/// cutover id lifts it.
+#[test]
+fn a_publication_hold_keeps_admission_closed_after_the_lease_expires() {
+    let dir = ok(tempfile::tempdir());
+    let mut s = socket(dir.path());
+    let key = ConversationKey::new(KEY);
+    let expired_handover = |s: &Socket| {
+        let begun = s
+            .flag
+            .with(|f| f.begin(&key, Engine::Old, crate::now() - 1_000, 100));
+        assert!(matches!(begun, Some(Ok(_))), "{begun:?}");
+    };
+    let before = ok(s.run(&format!("commit {}", request(0, "Before the rollback"))));
+    // Without a hold: the lease lapses and a fresh part commits.
+    expired_handover(&s);
+    ok(s.run(&format!("commit {}", request(0, "After the lease lapsed"))));
+    assert_eq!(listed(&s), 2);
+    // The operator's command, as the CLI runs it, on the entry's journal.
+    let mut config = entry_config(dir.path());
+    config["matrix_publication"] = json!({
+        "surface_ref": s.publisher.cfg.surface_ref,
+        "audience": s.publisher.cfg.audience,
+        "signing_key_file": s.publisher.cfg.signing_key_file,
+    });
+    let path = dir.path().join("entry.json");
+    ok(std::fs::write(&path, config.to_string()));
+    let cli = |verb: &str, id: &str| {
+        let args: Vec<String> = [path.to_string_lossy().as_ref(), verb, id]
+            .iter()
+            .filter(|a| !a.is_empty())
+            .map(|a| (*a).to_owned())
+            .collect();
+        hold_cli_inner(&args)
+    };
+    let placed = ok(cli("acquire", "cutover-1829:rb"));
+    assert_eq!(placed["hold"]["mode"], "closed");
+    assert!(
+        placed["hold"]["actor"]
+            .as_str()
+            .is_some_and(|a| a.starts_with("operator:uid:"))
+    );
+    expired_handover(&s);
+    let e = paused(s.run(&format!("commit {}", request(0, "Once it lapsed again"))));
+    assert!(e.contains("publication hold cutover-1829:rb"), "{e}");
+    // A restart: the journal is reopened; the hold is still there.
+    s.publisher = Arc::new(publisher(dir.path()));
+    let e = paused(s.run(&format!("commit {}", request(0, "After the restart"))));
+    assert!(e.contains("publication hold"), "{e}");
+    assert_eq!(listed(&s), 2, "nothing new while held");
+    let raw = request(0, "Before the rollback");
+    assert_eq!(
+        ok(s.run(&format!("commit {raw}"))),
+        before,
+        "a repeat is served"
+    );
+    let id = before["publication_id"].as_str().unwrap_or_default();
+    assert_eq!(
+        ok(s.run(&format!("inspect {id}"))),
+        before,
+        "a receipt is served"
+    );
+    assert!(cli("release", "cutover-1829:other").is_err());
+    assert_eq!(
+        ok(cli("status", ""))["hold"]["cutover_id"],
+        "cutover-1829:rb"
+    );
+    let lifted = ok(cli("release", "cutover-1829:rb"));
+    assert!(lifted["hold"].is_null());
+    ok(s.run(&format!("commit {}", request(0, "After the release"))));
+    assert_eq!(listed(&s), 3);
 }

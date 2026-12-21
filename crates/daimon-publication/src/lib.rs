@@ -36,6 +36,8 @@ use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 use uuid::Uuid;
 
+pub mod hold;
+
 /// Most parts one conversation retains.
 pub const MAX_PARTS: i64 = 4096;
 /// Most bytes one conversation retains.
@@ -298,6 +300,7 @@ pub fn init(database: &mut Connection) -> Result<()> {
          CREATE TABLE IF NOT EXISTS conversation_matrix_publication_retention(
          human_id INTEGER NOT NULL,entry_session INTEGER NOT NULL REFERENCES sessions(id),
          retired_deadline_ms INTEGER NOT NULL,PRIMARY KEY(human_id,entry_session));")?;
+    conn.execute_batch(hold::SCHEMA)?;
     let mut migrate_group_ack = false;
     let mut migrate_completion_floor = false;
     for (table, column, statement) in [
@@ -385,7 +388,8 @@ pub fn init_standalone(database: &mut Connection, conversation: &str) -> Result<
 /// In one immediate transaction: `resolve` names the conversation in the
 /// caller's store; a publication already retained under the id answers with
 /// its same signed receipt (or is refused if anything differs); otherwise
-/// `admit` may refuse while admission is paused, then the deadline, the
+/// a durable publication hold ([`hold`]) and then `admit` may refuse while
+/// admission is paused, then the deadline, the
 /// retirement fence and the capacity are checked, eligible confirmed copies
 /// are retired, the request and its receipt body are committed, and only
 /// then is the body signed. `clock` is the commit time (ms), the current
@@ -437,6 +441,7 @@ pub fn commit(
         tx.commit()?;
         return Ok(signed(&body, &key));
     }
+    hold::admits(&tx, session, completion.is_some())?;
     admit(&tx)?;
     if let (Some(completion), Some(control)) = (completion, completion_json.as_deref()) {
         anyhow::ensure!(

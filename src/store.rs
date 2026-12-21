@@ -72,6 +72,7 @@ pub(crate) use silence::{
 };
 mod live_context;
 mod live_tasks;
+mod maintenance_writer_hold;
 pub(crate) use late_originals::{LATE_AUTHOR, LATE_CHANNEL, LateHeader, LateWindow};
 mod original_delivery;
 pub use goal_controls::{GoalAction, GoalPlan};
