@@ -629,17 +629,18 @@ class Sdk(Harness):
     def tasks(self):
         """What runs in the background now, as Claude Code lists it."""
         self.emit({'type': 'system', 'subtype': 'background_tasks_changed', 'session_id': self.session,
-                   'tasks': [{'task_id': 'task-' + w[1], 'task_type': w[2].get('task_type') or 'local_bash',
-                              'description': 'work', 'tool_use_id': w[1]} for w in self.wakes]})
+                   'tasks': [{'task_id': w[2].get('task_id') or 'task-' + w[1],
+                              'task_type': w[2].get('task_type') or 'local_bash', 'description': 'work',
+                              **({} if w[2].get('list_anon') else {'tool_use_id': w[1]})} for w in self.wakes]})
 
     def notified(self, tool, d):
         named = {} if d.get('wake_anon') else {'tool_use_id': tool}
         self.emit({'type': 'system', 'subtype': 'task_notification', 'session_id': self.session,
-                   'task_id': 'task-' + tool, **named, 'status': 'completed',
+                   'task_id': d.get('task_id') or 'task-' + tool, **named, 'status': 'completed',
                    'summary': 'done', 'output_file': f'/tmp/fixture-tasks/{tool}.output'})
         if self.seat:  # what a check reads: this completion was sent (flushed)
             with open(pathlib.Path(self.seat) / 'notified', 'a') as marker:
-                marker.write('task-' + tool + '\n')
+                marker.write((d.get('task_id') or 'task-' + tool) + '\n')
 
     def wake(self, tool, d):
         """Its end wakes the session: a native turn nobody submitted."""

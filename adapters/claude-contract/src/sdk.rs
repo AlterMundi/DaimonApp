@@ -388,7 +388,8 @@ impl Sdk {
             // Claude is told of it whenever it starts, by this worker or the
             // next one. Work that cannot be kept is not ended.
             let file = file.ok_or("no place to keep it")?;
-            keep_cut(file, c, background, turning).map_err(|e| e.to_string())?;
+            let id = crate::new_id();
+            keep_cut(file, c, &id, background, turning).map_err(|e| e.to_string())?;
             // Claude ends with its background work (the bridge's tree, or
             // Claude's own children with it) before its history is copied.
             // That work is over: the core hears it as that process ends.
@@ -396,7 +397,7 @@ impl Sdk {
             if let Some(mut p) = proc.take() {
                 *cut_generation = Some(p.generation);
                 p.kill();
-                outgoing = Some((p.generation, tasks));
+                outgoing = Some((p.generation, id, tasks));
             }
             Ok(())
         };
@@ -404,8 +405,8 @@ impl Sdk {
         // What that process said of its tasks before it ended, while the
         // broker was asked, is read now, before anything tells the new
         // Claude of the cut (#1801 review r2).
-        if let (Some((generation, tasks)), Some(file)) = (outgoing, self.cut_file.as_deref()) {
-            settle_cut(kit, file, generation, tasks);
+        if let (Some((generation, id, tasks)), Some(file)) = (outgoing, self.cut_file.as_deref()) {
+            settle_cut(kit, file, generation, &id, tasks);
         }
         match taken {
             Ok(Taken { moved, transcript }) => {
@@ -980,8 +981,17 @@ impl Sdk {
 
 /// Keeps what a move cut, added to what an earlier one cut and nobody told
 /// yet. Nothing is kept when nothing was cut. Each task is kept as not
-/// settled: the process may still tell its end before it is gone.
-fn keep_cut(file: &Path, cut: &Cut, tasks: &[Task], turning: bool) -> std::io::Result<()> {
+/// settled, under this cut's own id: the process may still tell its end
+/// before it is gone, and only this cut's entries are settled by it. Task
+/// ids may repeat across processes (or be the positional `#0`), so an entry
+/// of an earlier cut is never taken for one of this cut.
+fn keep_cut(
+    file: &Path,
+    cut: &Cut,
+    id: &str,
+    tasks: &[Task],
+    turning: bool,
+) -> std::io::Result<()> {
     if tasks.is_empty() && !turning {
         return Ok(());
     }
@@ -989,16 +999,31 @@ fn keep_cut(file: &Path, cut: &Cut, tasks: &[Task], turning: bool) -> std::io::R
     kept["why"] = json!(cut.why);
     kept["reply"] = json!(turning || kept["reply"] == true);
     let mut list = kept_tasks(&mut kept);
-    for t in tasks {
-        if !list.iter().any(|k| k["task"] == t.id.as_str()) {
-            list.push(
-                json!({ "task": t.id, "tool": t.tool, "described": t.described,
-                              "state": UNSETTLED }),
-            );
-        }
-    }
+    list.extend(tasks.iter().map(|t| entry(t, id, &Value::Null, UNSETTLED)));
     kept["tasks"] = json!(list);
     write_cut(file, &kept)
+}
+
+/// A task as the record keeps it: its ids, the cut it belongs to, its state,
+/// and what its notification said where one came.
+fn entry(t: &Task, cut: &str, frame: &Value, state: &str) -> Value {
+    let mut e = json!({ "task": t.id, "tool": t.tool, "described": t.described,
+                        "cut": cut, "state": state });
+    for (from, to) in [
+        ("status", "status"),
+        ("summary", "summary"),
+        ("output_file", "output"),
+    ] {
+        if let Some(v) = frame[from].as_str() {
+            e[to] = json!(v);
+        }
+    }
+    e
+}
+
+/// The same task: the same id, and no two different tool calls.
+fn same(t: &Task, id: &str, tool: Option<&str>) -> bool {
+    t.id == id && (t.tool.is_none() || tool.is_none() || t.tool.as_deref() == tool)
 }
 
 /// A task the cut process may still have finished: what it is told as until
@@ -1039,10 +1064,11 @@ fn task_frame(v: &Value) -> bool {
 /// end does not come in time, the tasks stay unsettled: told as possibly
 /// finished, never as surely failed. The other frames of that process stay
 /// in the stream, its end included.
-fn settle_cut(kit: &mut Kit, file: &Path, generation: u64, mut tasks: Vec<Task>) {
+fn settle_cut(kit: &mut Kit, file: &Path, generation: u64, cut: &str, tasks: Vec<Task>) {
     let deadline = Instant::now() + SETTLE;
-    // Each task that ended, with its notification where one came.
-    let mut ended: Vec<(String, Value)> = Vec::new();
+    // Each task, with how it ended: `None` while it runs, `Some(Null)` for a
+    // list that left it out, else its notification.
+    let mut settling: Vec<(Task, Option<Value>)> = tasks.into_iter().map(|t| (t, None)).collect();
     let complete = loop {
         let left = deadline.saturating_duration_since(Instant::now());
         let got = kit.wait_msg(
@@ -1051,9 +1077,7 @@ fn settle_cut(kit: &mut Kit, file: &Path, generation: u64, mut tasks: Vec<Task>)
             |m| matches!(m, Msg::NativeExit { generation: g } if *g == generation),
         );
         match got {
-            Waited::Took(Msg::Native { value, .. }) => {
-                settle_frame(&value, &mut tasks, &mut ended);
-            }
+            Waited::Took(Msg::Native { value, .. }) => settle_frame(&value, &mut settling),
             Waited::Took(_) => {}
             Waited::Ended => break true,
             Waited::Timeout => break false,
@@ -1062,24 +1086,31 @@ fn settle_cut(kit: &mut Kit, file: &Path, generation: u64, mut tasks: Vec<Task>)
     if !complete {
         eprintln!("the cut Claude did not end in time: its tasks are told as possibly finished");
     }
-    if let Err(e) = settle_kept(file, &tasks, &ended, complete) {
+    if let Err(e) = settle_kept(file, cut, &settling, complete) {
         // The record stays as kept: unsettled, so nothing is told as failed.
         eprintln!("what the move cut could not be settled: {e}");
     }
 }
 
-/// One frame of the cut process about its tasks.
-fn settle_frame(v: &Value, tasks: &mut Vec<Task>, ended: &mut Vec<(String, Value)>) {
+/// One frame of the cut process about its tasks. A tool id first given by a
+/// later list or by the notification is kept: the answer about that work
+/// goes to the turn that started it.
+fn settle_frame(v: &Value, settling: &mut Vec<(Task, Option<Value>)>) {
     if v["subtype"] == "background_tasks_changed" {
         let now = background_tasks(&v["tasks"]);
-        for t in tasks.iter() {
-            if !now.iter().any(|n| n.id == t.id) && !ended.iter().any(|(id, _)| *id == t.id) {
-                ended.push((t.id.clone(), Value::Null));
+        for (t, end) in settling.iter_mut() {
+            match now.iter().find(|n| same(t, &n.id, n.tool.as_deref())) {
+                Some(n) if t.tool.is_none() => t.tool.clone_from(&n.tool),
+                None if end.is_none() => *end = Some(Value::Null),
+                _ => {}
             }
         }
         for n in now {
-            if !tasks.iter().any(|t| t.id == n.id) {
-                tasks.push(n);
+            if !settling
+                .iter()
+                .any(|(t, _)| same(t, &n.id, n.tool.as_deref()))
+            {
+                settling.push((n, None));
             }
         }
         return;
@@ -1087,57 +1118,34 @@ fn settle_frame(v: &Value, tasks: &mut Vec<Task>, ended: &mut Vec<(String, Value
     let Some(id) = v["task_id"].as_str() else {
         return;
     };
-    if !tasks.iter().any(|t| t.id == id) {
-        return;
-    }
-    if let Some(at) = ended.iter_mut().find(|(t, _)| t == id) {
-        at.1 = v.clone();
-    } else {
-        ended.push((id.to_string(), v.clone()));
+    let tool = v["tool_use_id"].as_str();
+    if let Some((t, end)) = settling.iter_mut().find(|(t, _)| same(t, id, tool)) {
+        if t.tool.is_none() {
+            t.tool = tool.map(String::from);
+        }
+        *end = Some(v.clone());
     }
 }
 
-/// Writes how the cut process's tasks ended. Only the tasks of that process
-/// are settled: an earlier cut's unsettled ones stay as they are.
+/// Writes how the cut process's tasks ended: the entries of this cut only.
+/// An earlier cut's entries, settled or not, stay as they are.
 fn settle_kept(
     file: &Path,
-    tasks: &[Task],
-    ended: &[(String, Value)],
+    cut: &str,
+    settling: &[(Task, Option<Value>)],
     complete: bool,
 ) -> std::io::Result<()> {
     let Some(mut kept) = read_cut(file) else {
         return Ok(()); // nothing was kept, so nothing was cut
     };
     let mut list = kept_tasks(&mut kept);
-    for t in tasks {
-        if !list.iter().any(|k| k["task"] == t.id.as_str()) {
-            list.push(
-                json!({ "task": t.id, "tool": t.tool, "described": t.described,
-                              "state": UNSETTLED }),
-            );
-        }
-    }
-    for k in &mut list {
-        let Some(id) = k["task"].as_str().map(String::from) else {
-            continue;
-        };
-        if k["state"] != UNSETTLED || !tasks.iter().any(|t| t.id == id) {
-            continue;
-        }
-        if let Some((_, frame)) = ended.iter().find(|(t, _)| *t == id) {
-            k["state"] = json!("ended");
-            for (from, to) in [
-                ("status", "status"),
-                ("summary", "summary"),
-                ("output_file", "output"),
-            ] {
-                if let Some(v) = frame[from].as_str() {
-                    k[to] = json!(v);
-                }
-            }
-        } else if complete {
-            k["state"] = json!("killed");
-        }
+    list.retain(|k| k["cut"] != cut);
+    for (t, end) in settling {
+        list.push(match end {
+            Some(frame) => entry(t, cut, frame, "ended"),
+            None if complete => entry(t, cut, &Value::Null, "killed"),
+            None => entry(t, cut, &Value::Null, UNSETTLED),
+        });
     }
     kept["tasks"] = json!(list);
     write_cut(file, &kept)

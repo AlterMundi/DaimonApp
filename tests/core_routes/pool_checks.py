@@ -477,7 +477,7 @@ def finished_work_is_not_cut(p):
     told_late(w, 't1')
 
 
-def completed_while_the_broker_is_asked(p, also_long):
+def completed_while_the_broker_is_asked(p, also_long, anon=False):
     """A task completes while the broker is asked for a seat, before the cut
     (#1801 review r2, point 1): its completion wins. It is never told as
     killed or to be started again; a task still running is, by its ids."""
@@ -485,7 +485,7 @@ def completed_while_the_broker_is_asked(p, also_long):
     native = w.opened()
     if also_long:
         texts(w.run('t0', 'Long [fixture:background=60000,task_type=local_agent]'))
-    texts(w.run('t1', 'Short [fixture:background=2500,wake=notice]'))
+    texts(w.run('t1', 'Short [fixture:background=2500,wake=notice' + (',list_anon=1]' if anon else ']')))
     origin = p.pin(native)
     marker = p.seat(origin) / 'notified'
     pid = int((w.state / 'claude.pid').read_text())
@@ -512,6 +512,39 @@ def completed_while_the_broker_is_asked(p, also_long):
     else:
         assert not long_ and 'Start it again' not in note, note
     assert times(w, 'Second') == 1, w.history()
+    if anon:
+        # The tool id came with the completion only: the answer about that
+        # work still goes to the turn that started it (#1801 review r3).
+        assert '<tool-use-id>bg-' in short[0], note
+        told_late(w, 't1')
+
+
+def task_id_used_again(p):
+    """A later process uses a task id again, with another tool call, while
+    the earlier cut is not heard yet (its notice refused): the later cut keeps
+    both, each by its own tool id (#1801 review r3, point 1)."""
+    w = p.worker()
+    native = w.opened()
+    long_ = 'background=60000,task_type=local_agent,task_id=task-same'
+    texts(w.run('t1', f'First [fixture:{long_}]'))
+    first = p.pin(native)
+    for s in ('s1', 's2', 's3'):
+        (p.seat(s) / 'busy-notice').write_text('0')
+    p.old_engine_saw(first, p.limit(first, 600))
+    texts(w.run('t2', 'Second', 30))
+    second = p.pin(native)
+    assert second != first and list(w.state.glob('seat-cut-*.json'))
+    (p.seat(second) / 'busy-notice').write_text('0')
+    texts(w.run('t3', f'Third [fixture:{long_}]', 30))
+    assert p.pin(native) == second and list(w.state.glob('seat-cut-*.json'))
+    p.old_engine_saw(second, p.limit(second, 600))
+    texts(w.run('t4', 'Fourth', 30))
+    assert p.pin(native) not in (first, second)
+    note = noted(w)[-1]
+    blocks = [b for b in note.split('<task-notification>')[1:] if '<task-id>task-same</task-id>' in b]
+    tools = {b.split('<tool-use-id>')[1].split('</tool-use-id>')[0] for b in blocks}
+    assert len(blocks) == 2 and len(tools) == 2, note
+    assert all('<status>killed</status>' in b for b in blocks), note
 
 
 def stopped_before_commit(p):
@@ -1250,6 +1283,9 @@ CHECKS = [
     ('a task that completes while the broker is asked is not told as killed',
      functools.partial(completed_while_the_broker_is_asked, also_long=False)),
     ('... nor beside a running one, which is', functools.partial(completed_while_the_broker_is_asked, also_long=True)),
+    ('... and keeps the tool id only its completion gave',
+     functools.partial(completed_while_the_broker_is_asked, also_long=False, anon=True)),
+    ('a task id used again by a later process is another task', task_id_used_again),
     ('a finished task is not cut; the running one is told by its ids', finished_work_is_not_cut),
     ('a turn that background work woke on a seat that is out is cut', own_turn_cut),
     ('no seat to move to: the earliest reset, nothing cut', nowhere_to_move),
