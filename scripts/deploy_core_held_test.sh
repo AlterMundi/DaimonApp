@@ -1,6 +1,6 @@
 #!/bin/bash
 # deploy_core_held_test.sh [DEPLOY_CORE_SH]
-# Sandbox check of deploy-core.sh's held-message guard (reviews r4 to r7 of #1838). DEPLOY_CORE_SH (default: the
+# Sandbox check of deploy-core.sh's held-message guard (reviews r4 to r10 of #1838). DEPLOY_CORE_SH (default: the
 # live /srv/development/debian/releases/daimon-core/deploy-core.sh) is only READ: copies run against throwaway
 # releases dirs and HOMEs under mktemp, with systemctl and curl stubbed. Nothing live is touched.
 # Releases: A knows held messages (marker + scripts/core_rollback_guard.py), B does not. Entries: x (port 1) and
@@ -22,9 +22,15 @@
 #    missing, an error, no JSON or no answer keeps the entry on its release (exit 5, pending); a source before the
 #    field, or a target with it, is not asked.
 #  21-24 (r8) the automatic rollback goes to the captured source, a failed publication puts previous back,
-#    held-pending survives into the rollback, a wake-class source that cannot answer on its stopped store keeps x.
-#  SabioAstra's r7 and r8 probes, kept verbatim: scripts/sabioastra-1838-r7-probes.sh and -r8-probes.sh.
-#  SabioAstra's r7 probes, kept verbatim: scripts/sabioastra-1838-r7-probes.sh DEPLOY_CORE_SH (from the repo root).
+#    held-pending survives into the rollback, a wake-class source that cannot answer on its stopped store keeps x;
+#    25 safety that changes between the health check and the stop is decided on the stopped store.
+#  26-29 (r9) a deploy never edits a goal (a human pause and a loop brake survive); a listed entry whose entry.json
+#    is gone stays pending as a FAILURE on an automatic rollback, a named deploy and --resume.
+#  30-32 (r10) such an entry's units are pinned to the release they run before current moves, and a later --resume
+#    or named deploy asks the guard for it (config gone, or naming no release); a listed entry already on the
+#    target leaves held-pending only if the guard passes.
+#  SabioAstra's r7 and r8 probes, kept verbatim: scripts/sabioastra-1838-r7-probes.sh and -r8-probes.sh
+#  DEPLOY_CORE_SH (from the repository root).
 set -u
 SRC=${1:-/srv/development/debian/releases/daimon-core/deploy-core.sh}
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -92,6 +98,8 @@ turns=; case "\$*" in *:1/v1/observe*) [ -e $T/ctl/busy-x ] && turns='{"state":"
 case "\$*" in
   *observe*) echo "{\"turns\":[\$turns],\"deliveries\":[],\"conversations\":[{\"id\":\"cx\",\"session_state\":\"\$x\"},{\"id\":\"cy\",\"session_state\":\"\$y\"}]}";;
   *v1/health*) port=\$(echo "\$*" | sed -E 's#.*127[.]0[.]0[.]1:([0-9]+)/.*#\\1#')
+    # ctl/on-health-PORT-REL: runs once, at that entry's health call while current is REL.
+    hook=$T/ctl/on-health-\$port-\$cur; [ -f \$hook ] && { mv -f \$hook \$hook.ran; sh \$hook.ran; }
     if [ -e $T/ctl/health-\$port ]; then cat $T/ctl/health-\$port
     elif [ -e $T/ctl/health-down-\$port ]; then exit 7
     else echo ok; fi;;
@@ -438,6 +446,46 @@ deploy B
 ok "named deploy: exit 5, x a FAILURE, pending B x" '[ $rc = 5 ] && grep -q "FAILURE x: is pending but .*daimon-x/entry.json is gone" $T/run.log && [ "$(cat $R/held-pending | tr "\n" " ")" = "B x " ]'
 deploy --resume
 ok "--resume: exit 5, pending B x" '[ $rc = 5 ] && [ "$(cat $R/held-pending | tr "\n" " ")" = "B x " ]'
+
+# r10: x (listed) loses its config at its last health call on A, after its writer opened, with a held message
+# then; its relay failed, so the run rolls back to B. KIND gone: entry.json moved aside; norel: it names no release.
+r10_run1() {
+  sandbox $1 B none clear
+  cp $ST/daimon-x/entry.json $T/x-entry.json
+  touch $T/ctl/fail-start-daimon-x-relay
+  case $2 in
+    gone) echo "python3 -I $T/hold.py $ST/daimon-x/core/core.sqlite 1; mv -f $ST/daimon-x/entry.json $ST/daimon-x/entry.json.aside" > $T/ctl/on-health-1-A;;
+    norel) echo "python3 -I $T/hold.py $ST/daimon-x/core/core.sqlite 1; sed -i 's#$R/current/bin/daimon-entry#/usr/bin/false#' $ST/daimon-x/entry.json" > $T/ctl/on-health-1-A;;
+  esac
+  deploy A
+}
+r10_repair() { cp $T/x-entry.json $ST/daimon-x/entry.json; rm -f $T/ctl/fail-start-daimon-x-relay; echo active > $T/state/daimon-x-relay; }
+xon() { grep -q "$R/$1/bin/daimon-entry" $U/daimon-x.service && grep -q "$R/$1/bin" $U/daimon-x-relay.service && ! grep -q "$R/current/" $U/daimon-x.service $U/daimon-x-relay.service; }
+for kind in gone norel; do
+  echo "== 30-$kind (r10): a listed entry whose config is unusable keeps its units on its release; --resume asks the guard"
+  r10_run1 s30-$kind $kind
+  ok "$kind: rolled back to B, exit 5, y on B, pending B x, x's units pinned to A (not current)" '[ $rc = 5 ] && grep -q "auto-rollback to B" $T/run.log && [ "$(readlink $R/current)" = B ] && oncurrent y && [ "$(cat $R/held-pending | tr "\n" " ")" = "B x " ] && xon A && grep -q "FAILURE x: is pending but .*; its units stay on A" $T/run.log'
+  r10_repair
+  deploy --resume
+  ok "$kind: config back, --resume: x held on A (guard 3), exit 3, pending B x" '[ $rc = 3 ] && grep -q "x: HELD for a human decision, not moved to B" $T/run.log && xon A && [ "$(cat $R/held-pending | tr "\n" " ")" = "B x " ]'
+
+  echo "== 31-$kind (r10): the same, then the release named again"
+  r10_run1 s31-$kind $kind
+  r10_repair
+  deploy B
+  ok "$kind: named deploy: x held on A, exit 3, pending B x" '[ $rc = 3 ] && grep -q "x: HELD for a human decision, not moved to B" $T/run.log && xon A && [ "$(cat $R/held-pending | tr "\n" " ")" = "B x " ]'
+done
+
+echo "== 32 (r10): a listed entry already on the target leaves held-pending only if the guard passes"
+sandbox s32 B none held
+# x reached B with a held message (as through the r9 hole); the guard is installed beside the deploy script.
+cp $R/A/scripts/core_rollback_guard.py $R/
+printf 'B\nx\n' > $R/held-pending
+deploy --resume
+ok "x unchanged on B with a held message: exit 3, pending B x, never 'unchanged ... not restarted'" '[ $rc = 3 ] && grep -q "x: HELD for a human decision" $T/run.log && ! grep -q "x: unchanged between" $T/run.log && [ "$(cat $R/held-pending | tr "\n" " ")" = "B x " ]'
+python3 -I $T/hold.py $ST/daimon-x/core/core.sqlite 0
+deploy --resume
+ok "once resolved: exit 0, held-pending gone" '[ $rc = 0 ] && grep -q "x: unchanged between B and B" $T/run.log && [ ! -e $R/held-pending ]'
 
 [ $fail = 0 ] || { echo "deploy held guard: FAILED"; exit 1; }
 echo "deploy held guard: ok"

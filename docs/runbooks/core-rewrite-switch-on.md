@@ -411,7 +411,14 @@ root, run SabioAstra's r7 and r8 reproductions on the same fixtures). With it:
 - Every entry `held-pending` names is accounted for in every mode (a named
   deploy, `--resume`, the automatic rollback), also when its `entry.json`
   is gone or names no release: a FAILURE (exit 5), left untouched and kept
-  pending, while the other entries go on.
+  pending, while the other entries go on. Its unit files are still pinned
+  to the release they run (when they follow `current`), and that reload must
+  succeed, before `current` moves; otherwise the deploy aborts with the link
+  where it was. Once the config is back, the next `--resume` or deploy sees
+  the entry on that release and asks the guard for the real move.
+- A listed entry leaves `held-pending` only when the guard lets its store be
+  on the target, also when it is already there (unchanged): otherwise it is
+  held again (exit 3).
 - A held or unreadable entry stays pinned there; the log and
   `~/.local/state/daimon-N/rollback-held.txt` say why. Exit codes: 0 done,
   1 a session did not come back open, 3 held, 4 unreadable store, 5 a service
