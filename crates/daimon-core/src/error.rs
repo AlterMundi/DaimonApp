@@ -62,6 +62,10 @@ pub enum CoreError {
     /// A delivery receipt arrived in a state that cannot take it.
     #[error("delivery {0} cannot take this receipt in its current state")]
     DeliveryTransition(DeliveryId),
+    /// A module commit was refused (#1823): a stale expectation, a spent
+    /// budget or an oversized record. Nothing was written.
+    #[error("module commit refused: {0}")]
+    ModuleRefused(crate::engine::ModuleRefusal),
 }
 
 impl CoreError {

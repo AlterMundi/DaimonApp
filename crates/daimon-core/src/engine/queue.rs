@@ -122,7 +122,7 @@ impl Core {
         self.run(now, |core| core.receive_inner(incoming))
     }
 
-    fn receive_inner(&mut self, incoming: Incoming) -> Result<Received, CoreError> {
+    pub(crate) fn receive_inner(&mut self, incoming: Incoming) -> Result<Received, CoreError> {
         self.conversation(&incoming.conversation)?;
         if let Some(key) = &incoming.dedup {
             if let Some(existing) = self

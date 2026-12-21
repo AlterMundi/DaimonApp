@@ -27,8 +27,8 @@ use crate::error::CoreError;
 use crate::events::EventKind;
 use crate::ids::{ConsultationId, ConversationId, HoldId, OriginalId, Timestamp};
 use crate::model::{
-    Author, Consultation, ConsultationState, Delivery, DeliveryState, Hold, HoldScope, Phase,
-    SessionState,
+    Author, Consultation, ConsultationState, Delivery, DeliveryState, Hold, HoldScope,
+    ModuleRecord, Phase, SessionState,
 };
 
 use super::Core;
@@ -556,6 +556,15 @@ impl Core {
         if let Some(g) = self.state.goals.get(conversation) {
             put("goal", &conversation.0, serde_json::to_value(g)?);
         }
+        // Module records (#1823) move with the conversation.
+        for (id, m) in self
+            .state
+            .modules
+            .iter()
+            .filter(|(_, m)| &m.conversation == conversation)
+        {
+            put("module", id, serde_json::to_value(m)?);
+        }
         Ok(docs)
     }
 
@@ -612,6 +621,14 @@ impl Core {
                             "{kind} {id} belongs to another conversation here"
                         )));
                     }
+                }
+            }
+            // Module records are checked before anything is written (#1823
+            // review): only this conversation's, canonical and bounded.
+            for (id, body) in bundle.docs.get("module").into_iter().flatten() {
+                let m: ModuleRecord = serde_json::from_value(body.clone())?;
+                if let Some(problem) = super::module::import_problem(&conv, id, &m) {
+                    return Err(CoreError::Import(problem));
                 }
             }
             // Consultations are reconciled by id before anything is replaced:
@@ -782,6 +799,7 @@ impl Core {
                 .is_some(),
             "consultation" => s.consultations.remove(&ConsultationId::new(id)).is_some(),
             "goal" => s.goals.remove(&ConversationId::new(id)).is_some(),
+            "module" => s.modules.remove(id).is_some(),
             _ => false,
         };
         if known {
@@ -793,6 +811,7 @@ impl Core {
                 "turn" => "turn",
                 "delivery" => "delivery",
                 "consultation" => "consultation",
+                "module" => "module",
                 _ => "goal",
             };
             self.dirty.insert((kind, id.to_string()));
@@ -810,6 +829,17 @@ impl Core {
             "delivery" => self.put_delivery(serde_json::from_value(v)?),
             "consultation" => self.put_consultation(serde_json::from_value(v)?),
             "goal" => self.put_goal(serde_json::from_value(v)?),
+            "module" => {
+                let m: ModuleRecord = serde_json::from_value(v)?;
+                if super::module::record_id(&m.conversation, &m.module) != id {
+                    return Err(CoreError::Import(format!(
+                        "module {id} names another record"
+                    )));
+                }
+                self.put_module(id.to_string(), m);
+                // A record id carries no counter.
+                return Ok(());
+            }
             other => {
                 return Err(CoreError::Import(format!(
                     "unknown document kind {other} ({id})"
