@@ -1,9 +1,12 @@
 use super::*;
 use daimon_core::ids::{ConversationId, SessionId, Timestamp, TurnId};
 use daimon_core::model::{Author, Brake, Goal, RefusalReason, ResultPart, Spend};
-use daimon_core::observe::TurnView;
+use daimon_core::observe::{ConversationView, TurnView};
 
 const KEY: &str = "100:8";
+const S1: &str = "100:8~1";
+const S2: &str = "100:8~2";
+const MIN: u64 = 60_000;
 
 fn alerts() -> AlertsConfig {
     serde_json::from_value(json!({
@@ -13,18 +16,38 @@ fn alerts() -> AlertsConfig {
     .unwrap_or_else(|e| panic!("{e}"))
 }
 
-fn turn(n: u64, continuation: bool, result: TurnResult) -> TurnView {
+fn topic() -> Topic<'static> {
+    Topic {
+        key: KEY,
+        name: "Rewrite",
+        general: Some("100:7"),
+    }
+}
+
+/// A turn of `session` that finished at `at` ms.
+fn turn(n: u64, session: &str, at: u64, result: TurnResult) -> TurnView {
     TurnView {
         id: TurnId::new(format!("t-e{n:010}")),
         conversation: ConversationId::new(KEY),
-        session: SessionId::new("100:8~1"),
-        continuation,
+        session: SessionId::new(session),
+        continuation: false,
         state: "finished".into(),
         result: Some(result),
         originals: Vec::new(),
         progress: Vec::new(),
         stopped_early: None,
         rest_requested: false,
+        started_at: Timestamp(at.saturating_sub(10)),
+        finished_at: Some(Timestamp(at)),
+        goal_revision: None,
+    }
+}
+
+fn continuation(n: u64, session: &str, at: u64, revision: u64, result: TurnResult) -> TurnView {
+    TurnView {
+        continuation: true,
+        goal_revision: Some(revision),
+        ..turn(n, session, at, result)
     }
 }
 
@@ -42,9 +65,34 @@ fn refused() -> TurnResult {
     }
 }
 
-fn obs(turns: Vec<TurnView>) -> Observation {
+fn stopped() -> TurnResult {
+    TurnResult::interrupted(InterruptCause::Requested)
+}
+
+fn conv(session: &str, session_state: &str) -> ConversationView {
+    ConversationView {
+        id: ConversationId::new(KEY),
+        harness: Some("h".into()),
+        session: Some(SessionId::new(session)),
+        revision: 1,
+        session_state: session_state.into(),
+        stopped: false,
+        stop_state: None,
+        workspace: "/w".into(),
+        relocating_to: None,
+        native_session: None,
+        identity: None,
+        external_writes: false,
+        loop_paused: None,
+        goal_waiting: None,
+        kept_texts: Vec::new(),
+        compacted: None,
+    }
+}
+
+fn obs(session: &str, turns: Vec<TurnView>) -> Observation {
     Observation {
-        conversations: Vec::new(),
+        conversations: vec![conv(session, "open")],
         originals: Vec::new(),
         turns,
         deliveries: Vec::new(),
@@ -56,12 +104,12 @@ fn obs(turns: Vec<TurnView>) -> Observation {
     }
 }
 
-fn goal(braked: bool) -> Goal {
+fn goal(session: &str, revision: u64, braked: bool) -> Goal {
     Goal {
         conversation: ConversationId::new(KEY),
-        session: SessionId::new("100:8~1"),
+        session: SessionId::new(session),
         objective: "o".into(),
-        revision: 1,
+        revision,
         status: GoalStatus::Active,
         paused_by: None,
         budget: None,
@@ -70,7 +118,7 @@ fn goal(braked: bool) -> Goal {
         updated_by: Author::Core,
         updated_at: Timestamp(1),
         braked: braked.then(|| Brake {
-            revision: 1,
+            revision,
             reason: "repetition".into(),
             at: Timestamp(1),
         }),
@@ -79,60 +127,74 @@ fn goal(braked: bool) -> Goal {
     }
 }
 
+/// One observation through the client, as `run` does: what is failing,
+/// then the decisions.
+fn step(state: &mut State, o: &Observation, now_ms: u64) -> Failing {
+    let found = failing(o, KEY, None, state, now_ms, 600_000);
+    decide(
+        &alerts(),
+        &topic(),
+        state,
+        &found,
+        newest_failure(o, KEY),
+        now_ms,
+    );
+    found
+}
+
+/// What a crash leaves: the state as it was last written.
+fn reread(written: &str) -> State {
+    serde_json::from_str(written).unwrap_or_else(|e| panic!("{e}"))
+}
+
+fn written(state: &State) -> String {
+    serde_json::to_string(state).unwrap_or_else(|e| panic!("{e}"))
+}
+
+// ---- failed turns, as the old guard ------------------------------------
+
 #[test]
-fn three_failed_turns_in_a_row_open_an_episode_and_a_completed_one_ends_it() {
+fn three_failures_of_the_session_within_the_hour_open_and_only_a_completed_turn_ends_it() {
     let mut state = State::default();
-    let two = obs(vec![
-        turn(1, false, completed()),
-        turn(2, false, refused()),
-        turn(3, false, refused()),
-    ]);
-    assert!(failing(&two, KEY, None, &mut state, 0, 1).is_empty());
-    let three = obs(vec![
-        turn(2, false, refused()),
-        turn(3, false, TurnResult::Uncertain),
-        turn(4, false, refused()),
-    ]);
-    let found = failing(&three, KEY, None, &mut state, 0, 1);
+    let t0 = 10 * 3_600_000;
+    let two = obs(
+        S1,
+        vec![
+            turn(1, S1, t0, completed()),
+            turn(2, S1, t0 + MIN, refused()),
+            turn(3, S1, t0 + 2 * MIN, refused()),
+        ],
+    );
+    assert!(step(&mut state, &two, t0 + 3 * MIN).is_empty());
+    // A human stop between them is neutral: it neither counts nor breaks it.
+    let mut three = two.clone();
+    three.turns.push(turn(4, S1, t0 + 3 * MIN, stopped()));
+    three
+        .turns
+        .push(turn(5, S1, t0 + 4 * MIN, TurnResult::Uncertain));
+    let found = step(&mut state, &three, t0 + 5 * MIN);
     assert_eq!(
         found.get(&Kind::TopicTurns).map(String::as_str),
-        Some("refused_unavailable")
+        Some("uncertain")
     );
-    // A human stop is not a failure, and ends no streak by itself.
-    let stopped = TurnResult::interrupted(InterruptCause::Requested);
-    let four = obs(vec![
-        turn(2, false, refused()),
-        turn(3, false, refused()),
-        turn(4, false, refused()),
-        turn(5, false, stopped),
-    ]);
-    assert!(
-        failing(&four, KEY, None, &mut state, 0, 1).is_empty(),
-        "a stop is the newest turn: no streak at the tail"
-    );
-    assert!(decide(&alerts(), KEY, "Rewrite", &mut state, found, 5_000));
-    let e = state.episodes[&Kind::TopicTurns].clone();
-    assert_eq!(e.open.0["phase"], "topic_turns");
-    assert_eq!(e.open.0["revision"], 1);
-    assert_eq!(e.incident, "core-topic_turns-100_8-5000");
-    // Seen again: nothing new.
-    let again = failing(&three, KEY, None, &mut state, 6_000, 1);
-    assert!(!decide(&alerts(), KEY, "Rewrite", &mut state, again, 6_000));
-    let healed = obs(vec![turn(4, false, refused()), turn(5, false, completed())]);
-    let found = failing(&healed, KEY, None, &mut state, 7_000, 1);
-    assert!(decide(&alerts(), KEY, "Rewrite", &mut state, found, 7_000));
-    let (resolved, accepted) = state.episodes[&Kind::TopicTurns]
-        .resolved
-        .clone()
-        .unwrap_or_else(|| panic!("not resolved"));
-    assert!(!accepted);
+    let e = state.active[&Kind::TopicTurns].clone();
     assert_eq!(
-        (
-            resolved["revision"].clone(),
-            resolved["processing_state"].clone()
-        ),
-        (json!(2), json!("resolved"))
+        e.incident,
+        format!("core-topic_turns-100_8-{}", t0 + 5 * MIN)
     );
+    assert_eq!(e.newest_failure, Some(t0 + 4 * MIN));
+    // A later stop, and time, resolve nothing: no work completed.
+    let mut later = three.clone();
+    later.turns.push(turn(6, S1, t0 + 6 * MIN, stopped()));
+    step(&mut state, &later, t0 + 3 * 3_600_000);
+    assert!(state.active.contains_key(&Kind::TopicTurns));
+    assert_eq!(state.outbox.len(), 1, "only its open is owed");
+    later.turns.push(turn(7, S1, t0 + 7 * MIN, completed()));
+    step(&mut state, &later, t0 + 3 * 3_600_000 + 1);
+    assert!(state.active.is_empty());
+    let resolved = &state.outbox[1];
+    assert_eq!(resolved.stage, Stage::Resolved);
+    assert_eq!(resolved.payload["revision"], 2);
     for field in [
         "producer_id",
         "incident_id",
@@ -143,70 +205,327 @@ fn three_failed_turns_in_a_row_open_an_episode_and_a_completed_one_ends_it() {
         "resource_ref",
     ] {
         assert_eq!(
-            resolved[field], e.open.0[field],
+            resolved.payload[field], e.open[field],
             "immutable provenance: {field}"
         );
     }
 }
 
 #[test]
-fn identity_loop_brake_and_a_failed_goal_are_episodes() {
+fn stale_or_spread_failures_and_another_sessions_open_nothing() {
+    let t0 = 10 * 3_600_000;
     let mut state = State::default();
-    let found = failing(&obs(vec![]), KEY, Some("not owner-only"), &mut state, 0, 1);
+    // Three, but the newest is more than an hour old.
+    let old = obs(
+        S1,
+        vec![
+            turn(1, S1, t0, refused()),
+            turn(2, S1, t0 + MIN, refused()),
+            turn(3, S1, t0 + 2 * MIN, refused()),
+        ],
+    );
+    assert!(step(&mut state, &old, t0 + 2 * MIN + 3_600_001).is_empty());
+    // Three, more than an hour apart.
+    let spread = obs(
+        S1,
+        vec![
+            turn(1, S1, t0, refused()),
+            turn(2, S1, t0 + 50 * MIN, refused()),
+            turn(3, S1, t0 + 70 * MIN, refused()),
+        ],
+    );
+    assert!(step(&mut state, &spread, t0 + 71 * MIN).is_empty());
+    // A renewed session does not inherit the failures of the one before.
+    let renewed = obs(
+        S2,
+        vec![
+            turn(1, S1, t0, refused()),
+            turn(2, S1, t0 + MIN, refused()),
+            turn(3, S2, t0 + 2 * MIN, refused()),
+        ],
+    );
+    assert!(step(&mut state, &renewed, t0 + 3 * MIN).is_empty());
+    assert!(state.outbox.is_empty());
+}
+
+// ---- identity, loop brake, goal recovery -------------------------------
+
+#[test]
+fn identity_matches_the_fence_reason_exactly() {
+    let mut state = State::default();
+    let mut o = obs(S1, Vec::new());
+    o.conversations[0].session_state = "fenced:OpenFailed { reason: \"Identity file\" }".into();
+    assert!(!failing(&o, KEY, None, &mut state, 0, 1).contains_key(&Kind::Identity));
+    o.conversations[0].session_state = "fenced:IdentityRefused".into();
     assert_eq!(
-        found.get(&Kind::Identity).map(String::as_str),
+        failing(&o, KEY, None, &mut state, 0, 1)
+            .get(&Kind::Identity)
+            .map(String::as_str),
+        Some("identity_refused")
+    );
+    let o = obs(S1, Vec::new());
+    assert_eq!(
+        failing(&o, KEY, Some("not owner-only"), &mut state, 0, 1)
+            .get(&Kind::Identity)
+            .map(String::as_str),
         Some("standing_identity_invalid")
     );
-    let mut o = obs(vec![]);
-    o.goals = vec![goal(true)];
+    let mut o = obs(S1, Vec::new());
+    o.goals = vec![goal(S1, 1, true)];
     assert!(failing(&o, KEY, None, &mut state, 0, 1).contains_key(&Kind::LoopBrake));
-    // A goal whose last continuation failed is told only after the delay.
-    let mut o = obs(vec![turn(1, true, completed()), turn(2, true, refused())]);
-    o.goals = vec![goal(false)];
-    assert!(!failing(&o, KEY, None, &mut state, 1_000, 600_000).contains_key(&Kind::GoalRecovery));
-    assert!(failing(&o, KEY, None, &mut state, 601_000, 600_000).contains_key(&Kind::GoalRecovery));
-    o.turns.push(turn(3, true, completed()));
-    assert!(
-        !failing(&o, KEY, None, &mut state, 602_000, 600_000).contains_key(&Kind::GoalRecovery)
-    );
-    assert_eq!(state.goal_failing_since, None);
 }
 
 #[test]
-fn a_resolution_waits_for_its_open_and_the_general_reads_an_attributed_notice() {
+fn a_goal_is_told_for_its_own_failed_continuations_and_a_replacement_supersedes_them() {
+    let mut state = State::default();
+    let mut o = obs(S1, vec![continuation(1, S1, 1_000, 1, refused())]);
+    o.goals = vec![goal(S1, 1, false)];
+    assert!(!step(&mut state, &o, 2_000).contains_key(&Kind::GoalRecovery));
+    assert_eq!(state.goal.as_ref().map(|c| c.since_ms), Some(2_000));
+    // The goal and its session are replaced: no continuation of it yet.
+    let mut replaced = obs(S2, vec![continuation(1, S1, 1_000, 1, refused())]);
+    replaced.goals = vec![goal(S2, 2, false)];
+    assert!(!step(&mut state, &replaced, 700_000).contains_key(&Kind::GoalRecovery));
+    assert_eq!(state.goal, None, "the chain of the old goal is gone");
+    // Its own continuation fails: its chain starts then.
+    replaced
+        .turns
+        .push(continuation(2, S2, 800_000, 2, refused()));
+    assert!(!step(&mut state, &replaced, 801_000).contains_key(&Kind::GoalRecovery));
+    assert!(step(&mut state, &replaced, 1_401_000).contains_key(&Kind::GoalRecovery));
+    // A new revision supersedes it: the episode resolves.
+    let mut newer = replaced.clone();
+    newer.goals = vec![goal(S2, 3, false)];
+    assert!(!step(&mut state, &newer, 1_402_000).contains_key(&Kind::GoalRecovery));
+    assert!(!state.active.contains_key(&Kind::GoalRecovery));
+    assert_eq!(
+        state.outbox.last().map(|p| (p.kind, p.stage)),
+        Some((Kind::GoalRecovery, Stage::Resolved))
+    );
+}
+
+// ---- persistence, recurrence and order ----------------------------------
+
+#[test]
+fn a_decision_written_before_delivery_survives_a_crash_with_one_incident() {
+    // The review's probe: one continuous loop-brake episode at 1000 and
+    // 6000 ms, the memory dropped after the first delivery attempt.
+    let mut state = State::default();
+    let mut o = obs(S1, Vec::new());
+    o.goals = vec![goal(S1, 1, true)];
+    step(&mut state, &o, 1_000);
+    let disk = written(&state);
+    let mut refused_offers = Vec::new();
+    deliver(
+        None,
+        &mut state,
+        &mut |p| {
+            refused_offers.push(p.clone());
+            Err("refused".into())
+        },
+        &mut |_, _| Ok(()),
+        &mut |_| true,
+    );
+    let mut state = reread(&disk);
+    step(&mut state, &o, 6_000);
+    assert_eq!(state.outbox.len(), 1, "{:?}", state.outbox);
+    assert_eq!(
+        state.outbox[0].payload, refused_offers[0],
+        "the same content"
+    );
+}
+
+#[test]
+fn a_crash_after_each_acceptance_replays_the_same_content_under_the_same_key() {
+    let mut state = State::default();
+    let mut o = obs(S1, Vec::new());
+    o.goals = vec![goal(S1, 1, true)];
+    step(&mut state, &o, 1_000);
+    o.goals = vec![goal(S1, 1, false)];
+    step(&mut state, &o, 2_000);
+    assert_eq!(
+        state.outbox.iter().map(|p| p.stage).collect::<Vec<_>>(),
+        [Stage::Open, Stage::Resolved]
+    );
+    let mut disk = written(&state);
+    let mut service: Vec<Value> = Vec::new();
+    let mut general: Vec<Value> = Vec::new();
+    // Each acceptance, at each destination, is followed by a crash before
+    // its checkpoint: the state is read again as it was last written.
+    let mut crashed = false;
+    for _ in 0..20 {
+        let mut s = reread(&disk);
+        if s.outbox.is_empty() {
+            break;
+        }
+        deliver(
+            Some("100:7"),
+            &mut s,
+            &mut |p| {
+                service.push(p.clone());
+                Ok(())
+            },
+            &mut |_, n| {
+                general.push(n.clone());
+                Ok(())
+            },
+            &mut |next| {
+                // Every other checkpoint is lost to a crash.
+                if crashed {
+                    disk = written(next);
+                    crashed = false;
+                    true
+                } else {
+                    crashed = true;
+                    false
+                }
+            },
+        );
+    }
+    assert!(reread(&disk).outbox.is_empty(), "settled at last");
+    let distinct = |v: &[Value]| {
+        v.iter()
+            .map(ToString::to_string)
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    let opened = service.iter().filter(|p| p["revision"] == 1).count();
+    assert!(opened >= 2, "the open was replayed: {service:?}");
+    assert_eq!(
+        distinct(&service).len(),
+        2,
+        "one exact open, one exact resolution"
+    );
+    let keys: std::collections::BTreeSet<_> =
+        general.iter().map(|n| n["dedup"].to_string()).collect();
+    assert_eq!(keys.len(), 2, "one journal key per stage: {general:?}");
+    assert_eq!(distinct(&general).len(), 2);
+    // Revision 2 never before revision 1, at either destination.
+    let first_resolved = service.iter().position(|p| p["revision"] == 2);
+    let first_open = service.iter().position(|p| p["revision"] == 1);
+    assert!(first_open < first_resolved);
+}
+
+#[test]
+fn an_episode_that_ends_and_comes_back_during_an_outage_opens_again_in_order() {
+    let mut state = State::default();
+    let mut braked = obs(S1, Vec::new());
+    braked.goals = vec![goal(S1, 1, true)];
+    let mut clear = obs(S1, Vec::new());
+    clear.goals = vec![goal(S1, 1, false)];
+    step(&mut state, &braked, 1_000);
+    step(&mut state, &clear, 2_000);
+    step(&mut state, &braked, 3_000);
+    step(&mut state, &clear, 4_000);
+    let order: Vec<_> = state
+        .outbox
+        .iter()
+        .map(|p| (p.incident.clone(), p.stage))
+        .collect();
+    assert_eq!(
+        order,
+        [
+            ("core-loop_brake-100_8-1000".to_string(), Stage::Open),
+            ("core-loop_brake-100_8-1000".to_string(), Stage::Resolved),
+            ("core-loop_brake-100_8-3000".to_string(), Stage::Open),
+            ("core-loop_brake-100_8-3000".to_string(), Stage::Resolved),
+        ]
+    );
+    // The outage ends; the general fails once on its first notice.
+    let mut service = Vec::new();
+    let mut general = Vec::new();
+    let mut first = true;
+    let offer = |state: &mut State,
+                 service: &mut Vec<String>,
+                 general: &mut Vec<String>,
+                 first: &mut bool| {
+        deliver(
+            Some("100:7"),
+            state,
+            &mut |p| {
+                service.push(format!("{}#{}", p["incident_id"], p["revision"]));
+                Ok(())
+            },
+            &mut |_, n| {
+                if std::mem::take(first) {
+                    return Err("busy".into());
+                }
+                general.push(n["source"].to_string());
+                Ok(())
+            },
+            &mut |_| true,
+        );
+    };
+    offer(&mut state, &mut service, &mut general, &mut first);
+    assert!(general.is_empty(), "nothing after a failed first notice");
+    assert_eq!(
+        state.outbox.len(),
+        4,
+        "the service took all; the general none"
+    );
+    offer(&mut state, &mut service, &mut general, &mut first);
+    assert_eq!(
+        general,
+        [
+            "\"core-loop_brake-100_8-1000:open\"",
+            "\"core-loop_brake-100_8-1000:resolved\"",
+            "\"core-loop_brake-100_8-3000:open\"",
+            "\"core-loop_brake-100_8-3000:resolved\"",
+        ]
+    );
+    assert_eq!(service.len(), 4);
+    assert!(state.outbox.is_empty());
+}
+
+#[test]
+fn a_full_outbox_defers_new_episodes_visibly_and_keeps_resolutions() {
+    let mut state = State::default();
+    for i in 0..MAX_OUTBOX {
+        state.outbox.push(Pending {
+            incident: format!("x{i}"),
+            kind: Kind::Identity,
+            stage: Stage::Open,
+            payload: json!({}),
+            notice: None,
+            accepted: false,
+            told: true,
+        });
+    }
+    let mut braked = obs(S1, Vec::new());
+    braked.goals = vec![goal(S1, 1, true)];
+    step(&mut state, &braked, 1_000);
+    assert_eq!(state.overflow, 1);
+    assert!(state.active.is_empty(), "opened once there is room");
+    state.outbox.truncate(MAX_OUTBOX - 1);
+    step(&mut state, &braked, 2_000);
+    assert!(state.active.contains_key(&Kind::LoopBrake));
+    // Full again: its resolution still has its place.
+    let mut clear = obs(S1, Vec::new());
+    clear.goals = vec![goal(S1, 1, false)];
+    step(&mut state, &clear, 3_000);
+    assert_eq!(state.outbox.len(), MAX_OUTBOX + 1);
+    assert_eq!(state.outbox.last().map(|p| p.stage), Some(Stage::Resolved));
+}
+
+#[test]
+fn the_general_reads_an_attributed_notice_once_through_the_journal() {
     let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
     let flag = Flag(std::sync::Mutex::new(
         daimon_engine_flag::FlagStore::open(&dir.path().join("flag.sqlite"))
             .unwrap_or_else(|e| panic!("{e}")),
     ));
-    let config: Config = serde_json::from_value(json!({
-        "dir": dir.path(), "adapter": {"program": "a", "profile": "p"},
-        "conversation": {"id": KEY, "name": "Rewrite", "harness": "h"},
-        "flag_store": dir.path().join("flag.sqlite"), "telegram": "http://127.0.0.1:1/bot",
-        "status": "127.0.0.1:0", "ready_file": dir.path().join("r"), "human": "100",
-        "being": "b", "embodiment": "e"
-    }))
-    .unwrap_or_else(|e| panic!("{e}"));
-    let mut a = alerts();
-    // A command that refuses everything: nothing is accepted.
-    a.command = vec!["false".into()];
     let mut state = State::default();
-    let mut found = Failing::new();
-    found.insert(Kind::LoopBrake, "loop_brake".into());
-    decide(&a, KEY, "Rewrite", &mut state, found, 1_000);
-    decide(&a, KEY, "Rewrite", &mut state, Failing::new(), 2_000);
-    deliver(&config, &a, &flag, &mut state);
-    let e = &state.episodes[&Kind::LoopBrake];
-    assert!(
-        !e.open.1 && !e.resolved.as_ref().is_some_and(|r| r.1),
-        "a refused open holds its resolution"
-    );
-    assert_eq!(e.told, ["open", "resolved"]);
+    let mut braked = obs(S1, Vec::new());
+    braked.goals = vec![goal(S1, 1, true)];
+    step(&mut state, &braked, 1_000);
+    let notice = state.outbox[0].notice.clone().unwrap_or_default();
+    for _ in 0..2 {
+        tell_general(&flag, "100:7", &notice).unwrap_or_else(|e| panic!("{e}"));
+    }
     let journal = flag
         .with(|s| s.journal(&ConversationKey::new("100:7")))
         .and_then(Result::ok)
         .unwrap_or_default();
-    assert_eq!(journal.len(), 2);
+    assert_eq!(journal.len(), 1, "one journal item per key");
     let text = journal[0].payload["text"].as_str().unwrap_or_default();
     assert!(
         text.starts_with("[Core topic alert · core-loop_brake-100_8-1000 · open]"),
@@ -214,11 +533,5 @@ fn a_resolution_waits_for_its_open_and_the_general_reads_an_attributed_notice() 
     );
     assert!(text.contains("not human speech"), "{text}");
     assert_eq!(journal[0].payload["module"], "alerts");
-    // Told once: delivered again, nothing more is journaled.
-    deliver(&config, &a, &flag, &mut state);
-    let again = flag
-        .with(|s| s.journal(&ConversationKey::new("100:7")))
-        .and_then(Result::ok)
-        .unwrap_or_default();
-    assert_eq!(again.len(), 2);
+    assert_eq!(journal[0].entry, EntryPoint::Alert);
 }

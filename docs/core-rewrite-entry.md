@@ -354,31 +354,62 @@ The client looks at the conversation every 5 s. It opens one Daimon Alerts
 incident per failure episode and resolves it when the episode ends. The
 episodes are:
 
-- `topic_turns`: three or more failed turns in a row (refused before work,
-  uncertain, or out of quota after work).
-- `identity`: an identity refused, or a standing identity file that is not
-  valid.
+- `topic_turns`, as the old guard (`src/store/turn_failure_guard.rs`):
+  three failed turns (refused before work, uncertain, or out of quota after
+  work) of the current session within an hour of the newest, itself no
+  older than an hour, with no completed turn after them. Stops and holds
+  are neutral. Only a turn that completes after the newest failure ends it.
+- `identity`: the session fenced as `IdentityRefused`, a standing identity
+  file that is not valid (the last valid revision is served), or no valid
+  revision at all. In the last case the entry still refuses to start; the
+  incident is opened, written and offered first, and the next start that
+  serves resolves it.
 - `loop_brake`: the loop brake paused the conversation or its active goal.
-- `goal_recovery`: an active goal whose last continuation failed, still so
-  after `goal_after_seconds`.
+- `goal_recovery`: the active goal's own continuations (its revision, its
+  session) keep failing for `goal_after_seconds` from the first failure
+  observed. A new revision or session supersedes the chain.
 
 The contract is the old engine's `[goal_recovery.alerts]`:
 
 - The same operator command receives one `daimon-alerts/v1` projection on
-  stdin and answers with the service's receipt within 8 s.
+  stdin and answers with the service's receipt; writing, answering and
+  ending fit in 8 s.
 - Revision 1 opens the incident; revision 2 resolves it with the same
   provenance.
-- A projection is kept exactly in `alerts.json` and offered again until its
-  receipt matches. A resolution never goes before its open is accepted.
+- The operator helper's private configuration must name the same
+  `producer_id`, `receiving_scope` and `resource_ref` (it checks them).
+
+Delivery (`alerts.json`, written whole, then renamed into place):
+
+- Each decision (its incident id, its exact projection and the general's
+  notice) is written before it is offered anywhere. A state that cannot be
+  written delivers nothing until it is.
+- Deliveries wait in an ordered outbox, apart from the episodes in
+  progress, so an episode that ends and comes back opens again. Each
+  destination takes them in order: a resolution never goes before its open
+  there.
+- Each acceptance is written at once. A crash before that replays the same
+  content under the same key (the service's upsert, the journal's key).
+- The outbox holds 64. Past that no new episode opens (counted in
+  `overflow`, logged) until there is room; a resolution always has its
+  place.
 
 Each stage is also given once to the daimon's general conversation
 (`general`, unless it is this conversation). It goes as an `alert` return
 journaled for whichever engine owns the general
 (`FlagStore::journal_for_owner`, never a direct admission), with
 `module: "alerts"`. The general's new-core entry takes it as the alerts
-module's message; the old engine retains it as an attention return. Nothing is
-sent to the human, and nothing is started, retried or replayed. Journey:
-`tests/core_journeys/j_entry_alerts.py`.
+module's message, as routine attention (#1840): it never lifts that
+conversation's loop brake or ends a goal's wait. The old engine retains it
+as an attention return. Nothing is sent to the human, and nothing is
+started, retried or replayed. Journey: `tests/core_journeys/j_entry_alerts.py`.
+
+Rollback to an entry without the client: restore the matching entry
+configuration with the binary. Remove `alerts`, `core.automatic_limit` and
+`core.human_goal_limit` (the earlier `Config` and `Tunables` deny unknown
+fields). Keep `alerts.json`: an incident it holds in `active` or `outbox`
+is open at the service. Resolve those (or hand them to the old engine's
+client) before the file is retired.
 
 ## MCP servers of the owner (#1630)
 

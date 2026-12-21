@@ -16,16 +16,28 @@ A3. a general owned by the new core gets the stage journaled for its entry
     (never a direct admission), which takes it as the alerts module's.
 A4. the loop brake's pause of a goal opens an incident; a person's message
     lifts it, its turn completes the goal, and the incident resolves.
+A5. (#1848) the receiving general on the new core consumes an alert (the
+    alerts module's payload, and an old engine's alert without a module)
+    while its goal is braked: each is retained once, across a restart, and
+    the brake stays (routine attention, #1840).
+A6. (#1848) the entry dies right after the service accepted a projection,
+    before it recorded the receipt, for the open and for the resolution: the
+    restart replays the same content (one incident, byte-identical offers),
+    and the general gets one journal item per stage.
+A7. (#1848) with no valid standing identity the entry still refuses to
+    start, and the identity incident is opened before it does; the next
+    start that serves resolves it.
 
 usage: j_entry_alerts.py <daimon-test-entry> <daimon-reference-adapter>
 (daimon-entry and daimon-engine-flag are taken from beside them)
 """
 import json
+import subprocess
 import sys
 import time
 
 from harness import run
-from j_files import CHAT, Rig, wait
+from j_files import BIN, CHAT, KEY, Rig, wait
 
 GENERAL = f'{CHAT}:7'
 
@@ -38,7 +50,13 @@ with open(here / 'alerts.log', 'a') as f:
 if (here / 'refuse').exists():
     sys.exit(1)
 print(json.dumps({'schema': 'daimon-alerts/v1', 'producer_id': p['producer_id'], 'incident_id': p['incident_id'],
-                  'revision': p['revision'], 'accepted_at': 1, 'idempotent': False}))
+                  'revision': p['revision'], 'accepted_at': 1, 'idempotent': False}), flush=True)
+crash = here / 'crash'
+if crash.exists():
+    # The entry dies once the service accepted, before it records it.
+    crash.unlink()
+    import os, signal
+    os.kill(os.getppid(), signal.SIGKILL)
 '''
 
 
@@ -110,7 +128,8 @@ def refused_then_accepted():
         # Settled once its receipt is recorded (a replay before that is the
         # contract: the service takes the same content again).
         state = x.root / 'entry' / 'alerts.json'
-        wait('settled', lambda: state.exists() and not json.loads(state.read_text())['episodes'], 30)
+        wait('settled', lambda: state.exists() and not json.loads(state.read_text())['outbox']
+             and not json.loads(state.read_text())['active'], 30)
         n = len(published(x))
         x.restart()
         x.say('Still fine')
@@ -137,8 +156,97 @@ def loop_brake():
         wait('resolved', lambda: any(o['phase'] == 'loop_brake' and o['revision'] == 2 for o in published(x)), 60)
 
 
+def braked_goal(x):
+    x.say('Start [fixture:goal=Polish the draft,repeat_continuations]')
+
+    def goal():
+        return next((g for g in x.observe()['goals'] if g['status'] == 'active' and g.get('braked')), None)
+    return wait('braked', goal, 60)
+
+
+def receiving_general():
+    with Rig(core={'automatic_limit': 3, 'human_goal_limit': 3, 'wait_backoff_ms': 0}) as x:
+        g = braked_goal(x)
+        continuations = sum(1 for t in x.observe()['turns'] if t['continuation'])
+        new = {'kind': 'topic_failure_alert', 'source': 'core-loop_brake-x-1:open', 'module': 'alerts',
+               'dedup': 'alert:topic_failure_alert:core-loop_brake-x-1:open',
+               'text': '[Core topic alert · core-loop_brake-x-1 · open] not human speech'}
+        old = {'kind': 'topic_failure_alert', 'source': 'old-incident',
+               'text': '[Topic failure alert] from the old engine'}
+        for dedup, payload in ((new['dedup'], new), ('alert:topic_failure_alert:old-incident', old)):
+            x.flag('admit', KEY, 'old', 'alert', 'return', dedup, json.dumps(payload))
+
+        def kept(text):
+            return [o for o in x.observe()['originals'] if o['text'] == text]
+        [a] = wait('the alert is taken', lambda: kept(new['text']), 30)
+        [b] = wait('the old alert is taken', lambda: kept(old['text']), 30)
+        assert a['author'] == {'kind': 'module', 'name': 'alerts'}, a
+        assert b['author'] == {'kind': 'module', 'name': 'return'}, b
+        time.sleep(3)
+        after = next(h for h in x.observe()['goals'] if h['conversation'] == g['conversation'])
+        assert after.get('braked'), f'an alert lifted the goal brake: {after}'
+        assert after['revision'] == g['revision'], after
+        assert sum(1 for t in x.observe()['turns'] if t['continuation']) == continuations, 'the goal went on'
+        x.restart()
+        time.sleep(2)
+        assert len(kept(new['text'])) == 1 and len(kept(old['text'])) == 1, 'not retained once'
+        assert next(h for h in x.observe()['goals'] if h['conversation'] == g['conversation']).get('braked')
+
+
+def crash_after_acceptance():
+    with Rig(alerts=alerts_config()) as x:
+        x.flag('assign', GENERAL, 'old')
+        (x.root / 'crash').write_text('')
+        failing_turns(x, 3)
+        wait('the entry died after the receipt', lambda: x.entry.poll() is not None, 30)
+        x.restart()
+        wait('the open again', lambda: len(published(x)) >= 2, 30)
+        (x.root / 'crash').write_text('')
+        x.say('Healed')
+        wait('the answer', lambda: x.texts('Healed'))
+        wait('the entry died after the resolution', lambda: x.entry.poll() is not None, 30)
+        x.restart()
+        wait('the resolution again', lambda: sum(1 for o in published(x) if o['revision'] == 2) >= 2, 30)
+        state = x.root / 'entry' / 'alerts.json'
+        wait('settled', lambda: not json.loads(state.read_text())['outbox'], 30)
+        offers = published(x)
+        assert len({o['incident_id'] for o in offers}) == 1, offers
+        for revision in (1, 2):
+            same = {json.dumps(o, sort_keys=True) for o in offers if o['revision'] == revision}
+            assert len(same) == 1, f'revision {revision} changed between offers: {same}'
+        told = wait('the general', lambda: journal(x, GENERAL)[1:] and journal(x, GENERAL), 30)
+        assert sorted(t['dedup'] for t in told) == sorted({t['dedup'] for t in told}), told
+        assert len(told) == 2, told
+
+
+def identity_refusal():
+    def standing(root):
+        f = root / 'identity.md'
+        f.write_text('You are the test being.\n')
+        f.chmod(0o600)
+        return str(f)
+    with Rig(alerts=alerts_config(general=None), standing_identity=standing) as x:
+        x.entry.kill()
+        x.entry.wait(10)
+        (x.root / 'identity.md').chmod(0o666)
+        (x.root / 'entry' / 'standing-identity.last-valid').unlink()
+        p = subprocess.run([str(BIN / 'daimon-entry'), str(x.root / 'entry.json')], capture_output=True, text=True,
+                           timeout=60)
+        assert p.returncode != 0, p.stderr
+        assert 'no valid revision is kept' in p.stderr, p.stderr
+        [opened] = [o for o in published(x) if o['phase'] == 'identity']
+        assert (opened['revision'], opened['problem_code']) == (1, 'authentication_failed'), opened
+        (x.root / 'identity.md').chmod(0o600)
+        x.start()
+        wait('resolved', lambda: any(o['phase'] == 'identity' and o['revision'] == 2 for o in published(x)), 30)
+        assert len([o for o in published(x) if o['phase'] == 'identity' and o['revision'] == 1]) == 1
+
+
 if __name__ == '__main__':
     run([('A1 a failure streak opens and resolves one incident; the general is told each stage', streak),
          ('A2 a refused open is offered again unchanged; no resolution before it; restarts open nothing', refused_then_accepted),
          ('A3 a general on the new core gets the alert through its journal', general_on_the_new_core),
-         ('A4 the loop brake opens an incident; a person lifts it and it resolves', loop_brake)])
+         ('A4 the loop brake opens an incident; a person lifts it and it resolves', loop_brake),
+         ('A5 the receiving general keeps an alert once and its goal stays braked', receiving_general),
+         ('A6 a crash after an acceptance replays the same content, one incident', crash_after_acceptance),
+         ('A7 a start refused for the identity opens its incident first', identity_refusal)])

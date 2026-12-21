@@ -600,7 +600,16 @@ fn run(config: Config) -> Result<(), String> {
         .standing_identity
         .as_ref()
         .map(|file| Arc::new(identity::Identity::new(file, &config.dir)));
-    let text = standing.as_ref().map(|i| i.read()).transpose()?;
+    let text = match standing.as_ref().map(|i| i.read()).transpose() {
+        Ok(text) => text,
+        Err(e) => {
+            // Not silent: its identity episode is opened first (#1848).
+            if let Some(a) = &config.alerts {
+                alerts::startup_refused(&config, a, &e);
+            }
+            return Err(e);
+        }
+    };
     // A role whose duties cannot be read refuses the start.
     if let Some(role) = &config.role {
         role.duties()?;
