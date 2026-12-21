@@ -4066,25 +4066,49 @@ impl App {
                         .ok()
                         .map(|r| (id.clone(), r.attempts))
                 });
-                let (registration, result) = match routing::begin(&app, &turn, &tx) {
-                    Ok(registration) => {
-                        let result = match capacity {
-                            Ok(lease) => {
-                                process_turn(
-                                    app.clone(),
-                                    cancel.clone(),
-                                    steer.clone(),
-                                    turn,
-                                    registration.clone(),
-                                    lease,
-                                )
-                                .await
-                            }
-                            Err(error) => Err(error),
-                        };
-                        (registration, result)
+                // A queued heartbeat return is admitted under its pass before
+                // its first possible inventory write and stays admitted
+                // through the final accounting below (#1823 review r2).
+                let heartbeat_admission = match (&turn.workflow_return, turn.heartbeat_fence) {
+                    (Some(_), Some(pass)) => Some(heartbeat::fence::admit_worker(
+                        &shared.engine_flag,
+                        &shared.store,
+                        pass,
+                    )),
+                    _ => None,
+                };
+                let heartbeat_refused = match &heartbeat_admission {
+                    None | Some(Ok(heartbeat::fence::WorkerAdmission::Admitted { .. })) => None,
+                    Some(Ok(heartbeat::fence::WorkerAdmission::HeldUnsent { .. })) => {
+                        Some(anyhow::Error::new(heartbeat::fence::Fenced::MigrationHold))
                     }
-                    Err(error) => (None, Err(error)),
+                    Some(Ok(heartbeat::fence::WorkerAdmission::Moved)) => {
+                        Some(anyhow::Error::new(heartbeat::fence::Fenced::OwnedElsewhere))
+                    }
+                    Some(Err(error)) => Some(anyhow!("Heartbeat fence unreadable: {error:#}")),
+                };
+                let (registration, result) = match heartbeat_refused {
+                    Some(refused) => (None, Err(refused)),
+                    None => match routing::begin(&app, &turn, &tx) {
+                        Ok(registration) => {
+                            let result = match capacity {
+                                Ok(lease) => {
+                                    process_turn(
+                                        app.clone(),
+                                        cancel.clone(),
+                                        steer.clone(),
+                                        turn,
+                                        registration.clone(),
+                                        lease,
+                                    )
+                                    .await
+                                }
+                                Err(error) => Err(error),
+                            };
+                            (registration, result)
+                        }
+                        Err(error) => (None, Err(error)),
+                    },
                 };
                 *cancel.lock().expect("cancel mutex poisoned") = None;
                 *steer.lock().expect("steer mutex poisoned") = None;
@@ -4102,31 +4126,18 @@ impl App {
                     );
                 }
                 if let Some((id, attempt)) = workflow_return_id {
-                    let fenced = result
-                        .as_ref()
-                        .err()
-                        .and_then(|e| e.downcast_ref::<heartbeat::fence::Fenced>());
-                    let phase = if fenced.is_some_and(|f| !f.ownership_moved()) {
-                        // Refused by the hold before submission: still ours.
-                        Some("retained_unsent")
-                    } else if fenced.is_some() {
-                        // Never submitted, and no longer ours to correct: the
-                        // row stays as exported for the owning engine.
-                        None
-                    } else if result.as_ref().err().is_some_and(|e| {
-                        e.is::<crate::codex::NativeInputNotSubmitted>()
-                            || e.is::<crate::store::WorkflowReturnSuperseded>()
-                    }) {
-                        Some("retained_unsent")
-                    } else {
-                        Some("uncertain")
-                    };
+                    let phase = heartbeat::fence::worker_return_phase(
+                        heartbeat_admission.as_ref(),
+                        &result,
+                    );
                     if let Some(phase) = phase {
                         let _ = shared
                             .store
                             .workflow_native_outcome_attempt(&id, attempt, phase, None);
                     }
                 }
+                // The final accounting is written: a handover may reach rest.
+                drop(heartbeat_admission);
                 if let Some(id) = flag_return_id {
                     flag_return_outcome(&shared, &id, &result);
                 }

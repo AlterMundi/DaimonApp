@@ -285,7 +285,7 @@ pub(super) fn sample_defaults() -> SessionDefaults {
     }
 }
 
-fn sample_turn_request(session_key: SessionKey) -> TurnRequest {
+pub(super) fn sample_turn_request(session_key: SessionKey) -> TurnRequest {
     TurnRequest {
         session_key,
         from_user_id: 100,

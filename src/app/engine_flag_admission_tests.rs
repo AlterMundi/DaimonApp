@@ -1839,3 +1839,53 @@ async fn every_target_indication_of_a_control_is_valid_and_agrees() {
         }
     }
 }
+
+/// SabioAstra r2 #1842-1: a queued heartbeat return is checked against its
+/// pass before any inventory read or write (supersession included): a stale
+/// pass is refused by the fence, never by the return's own row.
+#[tokio::test]
+async fn a_queued_heartbeat_return_is_fenced_before_its_supersession_check() {
+    let (app, _db, _dir, mut driver) = flagged_app();
+    let pass = heartbeat::fence::begin(&app.shared.engine_flag, &app.shared.store, 100, A).unwrap();
+    // Old -> new -> old while the return waits in the channel.
+    for to in [Engine::New, Engine::Old] {
+        let t = now();
+        let h = driver.begin(&key(A), to, t, 60_000).unwrap();
+        for step in 1..=6 {
+            advance(&mut driver, &h.id, step);
+        }
+        driver.flip(&h.id, t).unwrap();
+        driver.release(&h.id, t).unwrap();
+    }
+    let turn = QueuedTurn {
+        flag_return: None,
+        heartbeat_fence: Some(pass),
+        request: super::tests::sample_turn_request(A),
+        chat_kind: "supergroup".into(),
+        update_id: None,
+        conversation_input: None,
+        // No such row: reading it first would fail with another error.
+        workflow_return: Some("heartbeat-return-not-in-this-store".into()),
+        tribu_admission: None,
+        general_tribu: None,
+        general_quota: None,
+        general_goal: None,
+        goal: None,
+        stop_resume: None,
+        interaction: None,
+        admission_epoch: app.shared.store.stop_admission_epoch(A).unwrap(),
+        nexus: None,
+        merge: None,
+    };
+    let cancel = Arc::new(StdMutex::new(None));
+    let steer = Arc::new(StdMutex::new(None));
+    let result = turns::process_turn(app.clone(), cancel, steer, turn, None, None).await;
+    let error = result.unwrap_err();
+    assert!(
+        matches!(
+            error.downcast_ref::<heartbeat::fence::Fenced>(),
+            Some(heartbeat::fence::Fenced::EpochChanged { .. })
+        ),
+        "{error:#}"
+    );
+}

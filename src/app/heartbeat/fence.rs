@@ -223,6 +223,116 @@ pub(crate) fn admit<'a>(
     check(flag, store, epoch)
 }
 
+/// How the worker may treat a queued heartbeat return (#1823 review r2).
+pub(crate) enum WorkerAdmission<'a> {
+    /// Still under its pass: submit it, holding this admission through the
+    /// turn and its final accounting.
+    Admitted { _held: ConfirmGuard<'a> },
+    /// Refused by the migration hold while the entry is still this engine's
+    /// at the pass's owner revision: record it known-unsent under this
+    /// admission, then release it.
+    HeldUnsent { _held: ConfirmGuard<'a> },
+    /// The ownership moved (or cannot be held): write nothing; the row is
+    /// transferred as it is.
+    Moved,
+}
+
+/// The worker's admission of a queued heartbeat return, taken before its
+/// first possible inventory write (supersession included) and held by the
+/// caller through the turn and its final accounting, so no handover reaches
+/// rest between them.
+pub(crate) fn admit_worker<'a>(
+    flag: &'a EngineFlag,
+    store: &crate::store::Store,
+    epoch: Epoch,
+) -> Result<WorkerAdmission<'a>> {
+    let _writes = writes();
+    let refused = match check(flag, store, epoch) {
+        Ok(admitted) => return Ok(WorkerAdmission::Admitted { _held: admitted }),
+        Err(error) => match error.downcast_ref::<Fenced>() {
+            Some(fenced) if fenced.ownership_moved() => return Ok(WorkerAdmission::Moved),
+            Some(_) => error,
+            None => return Err(error),
+        },
+    };
+    // Held, not moved: the correction is this owner's only under a direct
+    // admission at the same owner revision.
+    match owner_only(flag, epoch) {
+        Ok(admitted) => Ok(WorkerAdmission::HeldUnsent { _held: admitted }),
+        Err(error) if is_fenced(&error) => {
+            tracing::info!("Heartbeat return fenced ({refused:#}); ownership moved: {error:#}");
+            Ok(WorkerAdmission::Moved)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// The final accounting of a queued heartbeat return, written by the worker
+/// while it still holds `admission` (`None`: the turn carried no pass).
+/// `None` returned: write nothing (not this engine's to correct).
+pub(crate) fn worker_return_phase(
+    admission: Option<&Result<WorkerAdmission<'_>>>,
+    result: &Result<()>,
+) -> Option<&'static str> {
+    match admission {
+        None | Some(Ok(WorkerAdmission::Admitted { .. })) => {}
+        // Refused by the hold before any write, still ours at the pass's
+        // owner revision: known unsent, recorded under that admission.
+        Some(Ok(WorkerAdmission::HeldUnsent { .. })) => return Some("retained_unsent"),
+        // Never submitted, and not ours to correct: the row stays as it is
+        // for the owning engine.
+        Some(Ok(WorkerAdmission::Moved) | Err(_)) => return None,
+    }
+    // A completed turn's own outcome is already recorded; this "uncertain"
+    // changes nothing recorded (the store keeps an acknowledged terminal).
+    let Err(error) = result else {
+        return Some("uncertain");
+    };
+    match error.downcast_ref::<Fenced>() {
+        Some(fenced) if fenced.ownership_moved() => None,
+        // Refused by a hold under the worker's admission.
+        Some(_) => Some("retained_unsent"),
+        None if error.is::<crate::codex::NativeInputNotSubmitted>()
+            || error.is::<crate::store::WorkflowReturnSuperseded>() =>
+        {
+            Some("retained_unsent")
+        }
+        None => Some("uncertain"),
+    }
+}
+
+/// A direct admission at the pass's owner revision, whatever the hold.
+fn owner_only(flag: &EngineFlag, epoch: Epoch) -> Result<ConfirmGuard<'_>> {
+    if epoch.bridge {
+        // Nothing of a bridge pass is queued to a worker here.
+        return Err(Fenced::OwnedElsewhere.into());
+    }
+    let route = flag.try_direct(epoch.entry)?;
+    if route == Route::Journaled {
+        return Err(Fenced::OwnedElsewhere.into());
+    }
+    let admitted = flag.confirm_on_drop(route);
+    let now = match flag.ownership(epoch.entry)? {
+        None => None,
+        Some((true, now)) => Some(now),
+        Some((false, now)) => {
+            return Err(Fenced::EpochChanged {
+                began: epoch.owner.unwrap_or(0),
+                now,
+            }
+            .into());
+        }
+    };
+    if now != epoch.owner {
+        return Err(Fenced::EpochChanged {
+            began: epoch.owner.unwrap_or(0),
+            now: now.unwrap_or(0),
+        }
+        .into());
+    }
+    Ok(admitted)
+}
+
 /// Sets or releases the migration hold, serialized with fenced writes.
 pub(crate) fn set_hold(
     store: &crate::store::Store,
@@ -344,16 +454,22 @@ mod tests {
             )
             .unwrap();
         assert!(matches!(
-            commit(&f, &s, bridge, || Ok(())).unwrap_err().downcast_ref::<Fenced>(),
+            commit(&f, &s, bridge, || Ok(()))
+                .unwrap_err()
+                .downcast_ref::<Fenced>(),
             Some(Fenced::OwnedElsewhere)
         ));
         assert!(begin(&f, &s, 100, K).is_err_and(|e| is_fenced(&e)));
-        driver.abort(&h.id, "test", crate::engine_flag::now()).unwrap();
+        driver
+            .abort(&h.id, "test", crate::engine_flag::now())
+            .unwrap();
         let bridge = begin(&f, &s, 100, K).unwrap();
         assert!(commit(&f, &s, bridge, || Ok(())).is_ok());
         fence_hold(&s);
         assert!(matches!(
-            commit(&f, &s, bridge, || Ok(())).unwrap_err().downcast_ref::<Fenced>(),
+            commit(&f, &s, bridge, || Ok(()))
+                .unwrap_err()
+                .downcast_ref::<Fenced>(),
             Some(Fenced::MigrationHold)
         ));
     }
@@ -443,6 +559,7 @@ mod tests {
         let v = status(&f, &s, 100, K).unwrap();
         assert_eq!(v["fence"]["producing"], false);
         assert!(begin(&f, &s, 100, K).is_err_and(|e| is_fenced(&e)));
+        set_hold(&s, 100, K, None, 2).unwrap();
         // Without a flag the fence is inert, and says so.
         let inert = status(&EngineFlag::disabled(), &s, 100, K).unwrap();
         assert_eq!(inert["fence"]["engaged"], false);
@@ -670,5 +787,117 @@ mod tests {
         assert_eq!(v["producer_engine"], "old");
         assert_eq!(v["fence"]["handover_in_progress"], true);
         assert_eq!(v["fence"]["producing"], false);
+    }
+
+    /// SabioAstra r2 #1842-2: the worker's admission is held through its
+    /// final accounting, so a handover cannot reach rest before the outcome
+    /// is recorded; a hold refusal is recorded known-unsent only under a
+    /// direct admission at the pass's owner revision.
+    #[test]
+    fn a_worker_admission_holds_rest_through_its_final_accounting() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("flag.sqlite");
+        let f = flag(&path);
+        let (_file, s) = store();
+        let pass = begin(&f, &s, 100, K).unwrap();
+        let admitted = admit_worker(&f, &s, pass).unwrap();
+        assert!(matches!(admitted, WorkerAdmission::Admitted { .. }));
+        let mut driver = FlagStore::open(&path).unwrap();
+        let now = crate::engine_flag::now();
+        let h = driver
+            .begin(&crate::engine_flag::key(K), Engine::New, now, 60_000)
+            .unwrap();
+        // The barrier: until the worker has written its outcome and dropped
+        // the admission, rest waits.
+        assert!(driver.at_rest(&h.id, now).is_err());
+        let accounted = Ok(admitted);
+        assert_eq!(
+            worker_return_phase(Some(&accounted), &Ok(())),
+            Some("uncertain")
+        );
+        assert!(driver.at_rest(&h.id, now).is_err());
+        drop(accounted);
+        driver.at_rest(&h.id, now).unwrap();
+        // A stale worker after the handover began writes nothing.
+        let stale = admit_worker(&f, &s, pass).unwrap();
+        assert!(matches!(stale, WorkerAdmission::Moved));
+        assert_eq!(
+            worker_return_phase(Some(&Ok(stale)), &Err(Fenced::OwnedElsewhere.into())),
+            None
+        );
+    }
+
+    #[test]
+    fn a_held_worker_records_unsent_only_while_the_entry_is_still_ours() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("flag.sqlite");
+        let f = flag(&path);
+        let (_file, s) = store();
+        let pass = begin(&f, &s, 100, K).unwrap();
+        fence_hold(&s);
+        let held = admit_worker(&f, &s, pass).unwrap();
+        assert!(matches!(held, WorkerAdmission::HeldUnsent { .. }));
+        // The known-unsent correction is written under that admission:
+        // no handover reaches rest meanwhile.
+        let mut driver = FlagStore::open(&path).unwrap();
+        let now = crate::engine_flag::now();
+        let h = driver
+            .begin(&crate::engine_flag::key(K), Engine::New, now, 60_000)
+            .unwrap();
+        assert!(driver.at_rest(&h.id, now).is_err());
+        let held = Ok(held);
+        assert_eq!(
+            worker_return_phase(Some(&held), &Err(Fenced::MigrationHold.into())),
+            Some("retained_unsent")
+        );
+        drop(held);
+        driver.abort(&h.id, "test", now).unwrap();
+        set_hold(&s, 100, K, None, 2).unwrap();
+        // Old -> new -> old under a stale pass: nothing is corrected.
+        flip(&path, Engine::New);
+        flip(&path, Engine::Old);
+        let moved = admit_worker(&f, &s, pass).unwrap();
+        assert!(matches!(moved, WorkerAdmission::Moved));
+        assert_eq!(
+            worker_return_phase(
+                Some(&Ok(moved)),
+                &Err(anyhow::Error::new(crate::store::WorkflowReturnSuperseded))
+            ),
+            None
+        );
+        // Held and moved: still nothing.
+        fence_hold(&s);
+        flip(&path, Engine::New);
+        flip(&path, Engine::Old);
+        assert!(matches!(
+            admit_worker(&f, &s, pass).unwrap(),
+            WorkerAdmission::Moved
+        ));
+    }
+
+    #[test]
+    fn the_final_accounting_of_an_admitted_worker_keeps_the_old_rules() {
+        let none = None;
+        let superseded = Err(anyhow::Error::new(crate::store::WorkflowReturnSuperseded));
+        assert_eq!(
+            worker_return_phase(none, &superseded),
+            Some("retained_unsent")
+        );
+        assert_eq!(
+            worker_return_phase(None, &Err(anyhow::anyhow!("lost"))),
+            Some("uncertain")
+        );
+        assert_eq!(
+            worker_return_phase(None, &Err(Fenced::HoldChanged.into())),
+            Some("retained_unsent")
+        );
+        assert_eq!(
+            worker_return_phase(None, &Err(Fenced::EpochChanged { began: 1, now: 2 }.into())),
+            None
+        );
+        assert_eq!(
+            worker_return_phase(Some(&Err(anyhow::anyhow!("flag unreadable"))), &Ok(())),
+            None
+        );
     }
 }
