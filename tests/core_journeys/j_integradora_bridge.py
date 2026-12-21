@@ -99,7 +99,17 @@ class Rig:
             fh.write(f'\n[engine_flag]\nstore = "{self.store}"\n')
         self.proc = None
         j = self.j
+        # As Telegram does, the fixture confirms an update only through the
+        # next poll's offset: the Gateway stopped below may drop a poll's
+        # answer it had not taken yet, and is then given the update again
+        # (#1845: the fixture's default handed `/status` once, and a stop that
+        # caught that answer in flight lost it from the old store).
+        j.acknowledged_updates = True
         j.prepare(seed_entry=True)
+        # Each update the fixture sent is the old engine's before it stops, so
+        # the final continuity check never depends on when that stop came.
+        j.wait(lambda: j.row('SELECT count(*) FROM incoming_updates WHERE update_id BETWEEN 1 AND ?',
+                             (j.sequence,))[0][0] == j.sequence, 30)
         # Tribu and voice need the interaction profile prepare() wrote.
         j.stop()
         self.tribu_setup()
