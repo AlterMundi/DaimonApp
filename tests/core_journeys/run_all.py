@@ -11,6 +11,7 @@ import concurrent.futures
 import pathlib
 import subprocess
 import sys
+import tempfile
 
 import run_scope
 
@@ -24,7 +25,12 @@ BINARIES = [str(pathlib.Path(p).resolve()) for p in sys.argv[1:3]]
 
 
 def one(name):
-    r = subprocess.run([sys.executable, '-B', str(HERE / name), *BINARIES], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, cwd=HERE)
+    # Output goes to a file, not a pipe: a process a journey leaves behind can
+    # then never hold run_all.py open after the journey has exited (#1823).
+    with tempfile.TemporaryFile('w+') as out:
+        r = subprocess.run([sys.executable, '-B', str(HERE / name), *BINARIES], stdout=out, stderr=subprocess.STDOUT, text=True, cwd=HERE)
+        out.seek(0)
+        r.stdout = out.read()
     return name, r
 
 
