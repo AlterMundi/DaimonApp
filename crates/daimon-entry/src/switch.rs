@@ -61,7 +61,9 @@ pub(crate) const MAX_SEED_FILE: u64 = 4 * 1024 * 1024;
 /// to a regular file (a final symlink is not followed) of this user,
 /// owner-only (no group or other permission bits), UTF-8 without NUL, not
 /// blank, at most [`MAX_SEED_FILE`] bytes; checked on the opened file, not on
-/// its name. The rules of #1838's `seed_file` (it replaces this one there).
+/// its name. The rules of `/v1/renew-file`'s `seed_file` (#1838, and the
+/// small PR that brings that route alone): once it is on master this one
+/// goes and the switch reads its seed through that one.
 pub(crate) fn seed_file(path: &str) -> Result<String, String> {
     if !Path::new(path).is_absolute() {
         return Err(format!("seed_file {path}: not an absolute path"));
