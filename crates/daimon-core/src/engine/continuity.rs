@@ -36,6 +36,9 @@ const DECISION_CHARS: usize = 300;
 /// What begins the block: why it is there, and what it is worth.
 pub const HEAD: &str = "Your harness compacted this conversation's context: earlier messages are now its own summary, which can lose what the human said and what you answered. Below is the Gateway's record, verbatim and trimmed. Where the summary and this record differ, the record is right. Do not ask again for what the human already decided, and treat their requests as theirs.";
 
+/// What begins the record in a renewed session's seed (#1822).
+pub const RENEWAL_HEAD: &str = "Below is the Gateway's record of this conversation with the human, verbatim and trimmed: what you lose with the previous native session. Where your handover and this record differ, the record is right. Do not ask again for what the human already decided, and treat their requests as theirs. What waits to be sent comes to you as messages, not here.";
+
 /// Words that state a decision or a standing instruction, in the languages
 /// our humans write (lowercase, matched inside a sentence).
 const DECISION_MARKERS: &[&str] = &[
@@ -85,6 +88,20 @@ impl Core {
         conv: &ConversationId,
         compacted: Timestamp,
     ) -> Option<String> {
+        self.record(
+            conv,
+            &format!("{HEAD}\nCompacted at {}.\n", when(compacted)),
+        )
+    }
+
+    /// The record for the seed of a renewed session (#1822): the same, under
+    /// its own head; what waits to be sent is left out as for a compaction,
+    /// since it comes as messages.
+    pub(crate) fn renewal_record(&self, conv: &ConversationId) -> Option<String> {
+        self.record(conv, &format!("{RENEWAL_HEAD}\n"))
+    }
+
+    fn record(&self, conv: &ConversationId, head: &str) -> Option<String> {
         let mut humans: Vec<&Original> = self
             .state
             .originals
@@ -98,6 +115,10 @@ impl Core {
                     Phase::Queued | Phase::Submitting | Phase::RetainedUnsent { .. }
                 )
             })
+            // A message held after the provider refused it for its content
+            // never reached the model, and quoting it would be refused again
+            // (#1822, review r3 of #1838).
+            .filter(|o| !o.held)
             .filter(|o| {
                 !matches!(
                     o.phase,
@@ -148,7 +169,7 @@ impl Core {
         let mut keep = exchanges.len().min(EXCHANGES);
         loop {
             let text = render(
-                compacted,
+                head,
                 &exchanges[exchanges.len() - keep..],
                 &open,
                 &decisions,
@@ -332,13 +353,8 @@ impl Core {
     }
 }
 
-fn render(
-    compacted: Timestamp,
-    exchanges: &[Exchange<'_>],
-    open: &[String],
-    decisions: &[String],
-) -> String {
-    let mut s = format!("{HEAD}\nCompacted at {}.\n", when(compacted));
+fn render(head: &str, exchanges: &[Exchange<'_>], open: &[String], decisions: &[String]) -> String {
+    let mut s = head.to_string();
     if !exchanges.is_empty() {
         s.push_str("\nLast exchanges with the human, oldest first:\n");
         for x in exchanges {

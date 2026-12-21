@@ -19,6 +19,9 @@ pub struct CoreEvent {
 /// What happened.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
+// An event is journaled once and read as JSON: the size of its largest
+// variant in memory (`session_renewed`, with its author) costs nothing.
+#[allow(clippy::large_enum_variant)]
 pub enum EventKind {
     /// An original was received.
     OriginalReceived {
@@ -106,6 +109,10 @@ pub enum EventKind {
         by: crate::model::Author,
         /// Why.
         reason: String,
+        /// The new session starts from a handover the conversation wrote
+        /// (#1822); otherwise from the core's own seed.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        handover: bool,
     },
     /// A session changed state.
     SessionState {

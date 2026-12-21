@@ -61,6 +61,24 @@ impl Store {
         Self::init(conn)
     }
 
+    /// An existing store file opened read-only: nothing is created, migrated
+    /// or written (a write fails). For questions asked of a stopped entry's
+    /// store ([`crate::engine::Core::inspect`]).
+    pub fn read_only(path: &Path) -> Result<Self, CoreError> {
+        let flags =
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let conn = Connection::open_with_flags(path, flags)?;
+        conn.query_row("SELECT value FROM meta WHERE key = 'schema'", [], |r| {
+            r.get::<_, String>(0)
+        })?;
+        Ok(Self {
+            conn,
+            fail_commits: 0,
+            pass_commits: 0,
+            stats: StoreStats::default(),
+        })
+    }
+
     /// An in-memory store for tests.
     pub fn memory() -> Result<Self, CoreError> {
         Self::init(Connection::open_in_memory()?)

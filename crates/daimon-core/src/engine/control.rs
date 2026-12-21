@@ -111,6 +111,9 @@ impl Core {
                 untold_pause: None,
                 kept_texts: Vec::new(),
                 home_surface: None,
+                renewal: None,
+                renewals: Vec::new(),
+                renewal_stalled: None,
             });
             Ok(())
         })
@@ -162,38 +165,22 @@ impl Core {
     ) -> Result<SessionId, CoreError> {
         self.run(now, |core| {
             let conv = core.conversation(conversation)?;
-            let (Some(harness), Some(previous)) = (conv.harness.clone(), conv.session.clone())
-            else {
+            if conv.harness.is_none() || conv.session.is_none() {
                 return Err(CoreError::NoHarness(conversation.clone()));
-            };
+            }
             if reason.trim().is_empty() {
                 return Err(CoreError::Rejected(
                     "a session renewal names its reason".into(),
                 ));
             }
             core.at_rest(&conv)?;
-            let sid = core.open_session(conv, harness, seed);
-            core.notice_home(
-                conversation,
-                Vec::new(),
-                format!(
-                    "Session renewed: this conversation continues in a new native session on the same harness; the previous one is archived read-only. Reason: {reason}"
-                ),
-            );
-            core.emit(EventKind::SessionRenewed {
-                conversation: conversation.clone(),
-                previous,
-                session: sid.clone(),
-                by,
-                reason,
-            });
-            Ok(sid)
+            Ok(core.renew_now(conv, by, reason, seed, None, false))
         })
     }
 
     /// Refuses a session change beside something that runs: a live turn or
     /// a stop still settling.
-    fn at_rest(&self, conv: &Conversation) -> Result<(), CoreError> {
+    pub(crate) fn at_rest(&self, conv: &Conversation) -> Result<(), CoreError> {
         self.still_stopping(conv)?;
         if self.live_turn_of(&conv.id).is_some() {
             return Err(CoreError::Busy(conv.id.clone()));
@@ -204,7 +191,7 @@ impl Core {
     /// Opens a new session of this harness at the conversation's next
     /// revision, seeded (the continuity seed when none is given), archives
     /// the old one read-only and moves the goal to the new one.
-    fn open_session(
+    pub(crate) fn open_session(
         &mut self,
         mut conv: Conversation,
         harness: HarnessName,
@@ -226,6 +213,8 @@ impl Core {
             self.failures.remove(&old.id);
         }
         conv.revision += 1;
+        // A new session owes no renewal: one that was due is done.
+        conv.renewal = None;
         let sid = SessionId::new(format!("{}~{}", conv.id, conv.revision));
         let seed = seed.or_else(|| {
             previous.map(|p| {
@@ -248,6 +237,7 @@ impl Core {
             external_writes: false,
             relocating_to: None,
             compacted: None,
+            health: crate::model::SessionHealth::default(),
         });
         conv.harness = Some(harness.clone());
         conv.session = Some(sid.clone());
@@ -635,6 +625,8 @@ impl Core {
             || self.link(sid).leaving().is_some()
             || conv.session.as_ref() != Some(sid)
             || self.held(&conv.id, sid)
+            // A renewal that is due takes the next rest (#1822).
+            || conv.renewal.as_ref().is_some_and(|r| &r.session == sid)
         {
             return Err(ContinuationRefusal::Held);
         }
@@ -655,10 +647,10 @@ impl Core {
         let pending = self.state.originals.values().any(|o| {
             o.conversation == conv.id
                 && (o.author.is_human() || o.refers_to.is_some())
-                && matches!(
+                && (matches!(
                     o.phase,
                     Phase::Queued | Phase::Submitting | Phase::RetainedUnsent { .. }
-                )
+                ) || super::renewal::is_held(o))
         });
         if pending {
             return Err(ContinuationRefusal::PendingHumanOriginal);
@@ -734,6 +726,7 @@ impl Core {
                     read: Vec::new(),
                     heard: Vec::new(),
                     messages: 0,
+                    handover: false,
                 });
                 self.count_continuation(&session.conversation, &turn);
                 self.emit(EventKind::TurnStarted {
@@ -911,6 +904,11 @@ impl Core {
         let mut latest: Option<(Option<Timestamp>, Timestamp)> = None;
         let mut routine = false;
         for t in turns {
+            // The core's handover turn is no step of the goal: what the step
+            // before it waits for still holds (#1822 review).
+            if t.handover {
+                continue;
+            }
             if look_through_routine && self.routine_only(t) {
                 routine |= latest.is_none();
                 continue;
@@ -1021,6 +1019,13 @@ impl Core {
         // A turn of the core's own: no original is behind it, and its answer
         // goes to the conversation's home, as a granted continuation's does.
         // The input's ids name the turn; no attempt of an original is stored.
+        let mut text = wake
+            .clone()
+            .unwrap_or_else(|| continuation_prompt(&goal.objective));
+        if let Some(warning) = self.take_warning(sid, &turn) {
+            text.push_str("\n\n");
+            text.push_str(&warning);
+        }
         let input = TurnInput {
             original: OriginalId::new(format!("{turn}-goal")),
             attempt: AttemptId::new(format!("{turn}-goal")),
@@ -1028,9 +1033,7 @@ impl Core {
             place,
             surface: None,
             kind: InputKind::Text,
-            text: wake
-                .clone()
-                .unwrap_or_else(|| continuation_prompt(&goal.objective)),
+            text,
             attachments: Vec::new(),
         };
         self.put_turn(Turn {
@@ -1054,6 +1057,7 @@ impl Core {
             read: Vec::new(),
             heard: Vec::new(),
             messages: 0,
+            handover: false,
         });
         if wake.is_some() {
             self.wake_carried(conversation, &turn);
@@ -1338,6 +1342,22 @@ impl Core {
             ControllerOp::CreateTopic { name } => {
                 self.request_topic(&conv, named.map(|t| &t.id), call, name)
             }
+            // The conversation renews its own session, or postpones a coming
+            // renewal once (#1822).
+            ControllerOp::Renew { later } => {
+                let by = Author::Conversation {
+                    id: conv.id.clone(),
+                };
+                let done = if later {
+                    self.postpone_inner(&conv.id, by)
+                } else {
+                    self.request_renewal_inner(&conv.id, by, "the conversation asked for it")
+                };
+                match done {
+                    Ok(()) => ok(None, None),
+                    Err(_) => refused(ControllerRefusal::NotPostponable),
+                }
+            }
         }
     }
 
@@ -1489,6 +1509,7 @@ impl Core {
             phase: Phase::Queued,
             attempts: Vec::new(),
             declined_by: Vec::new(),
+            held: false,
             wake: crate::model::WakeClass::Evidence,
             dedup: None,
             envelope: None,
@@ -1817,6 +1838,8 @@ impl Core {
     ) -> Result<(), CoreError> {
         self.run(now, |core| {
             let o = core.original(original)?;
+            // A message held after the provider's refusals is `unanswered`:
+            // the human's to settle as any (#1822, reviews r2 and r3 of #1838).
             if !matches!(
                 o.phase,
                 Phase::Uncertain { .. } | Phase::Reconciliation { .. } | Phase::Unanswered { .. }
@@ -1828,7 +1851,11 @@ impl Core {
             } else {
                 Phase::Resolved { action }
             };
+            let held = super::renewal::is_held(&o);
             core.force_phase(original, phase);
+            if held {
+                core.arm_resume(&o.conversation);
+            }
             Ok(())
         })
     }
@@ -2072,6 +2099,7 @@ impl Core {
             phase: Phase::Answered,
             attempts: Vec::new(),
             declined_by: Vec::new(),
+            held: false,
             wake: crate::model::WakeClass::Evidence,
             dedup,
             envelope: None,

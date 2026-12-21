@@ -601,6 +601,24 @@
           "type": "object"
         },
         {
+          "description": "Size and health signals of the native session (1.14, optional,\n#1822): the core's renewal policy reads them.",
+          "properties": {
+            "event": {
+              "const": "health",
+              "type": "string"
+            },
+            "health": {
+              "$ref": "#/$defs/HealthReport",
+              "description": "What the adapter learned."
+            }
+          },
+          "required": [
+            "event",
+            "health"
+          ],
+          "type": "object"
+        },
+        {
           "description": "Input someone wrote directly into the native session. With an id it may\nbe sent again after a reopen, for a core that may have missed it (1.9).",
           "properties": {
             "event": {
@@ -1089,6 +1107,24 @@
             "name"
           ],
           "type": "object"
+        },
+        {
+          "description": "Renew this conversation's native session at its next rest, from a\nhandover it writes first; or, with `later`, postpone a coming\nautomatic renewal once (1.14, #1822).",
+          "properties": {
+            "later": {
+              "default": false,
+              "description": "Postpone instead of renewing.",
+              "type": "boolean"
+            },
+            "op": {
+              "const": "renew",
+              "type": "string"
+            }
+          },
+          "required": [
+            "op"
+          ],
+          "type": "object"
         }
       ]
     },
@@ -1148,6 +1184,11 @@
         {
           "const": "goal_changed",
           "description": "The call comes from a continuation of a goal revision that is no\nlonger current: the goal was replaced or cleared while the turn ran.\nNothing was changed (review of #1798, round 4).",
+          "type": "string"
+        },
+        {
+          "const": "not_postponable",
+          "description": "A renewal cannot be postponed: none is coming, it was postponed once\nalready, or the provider refuses the thread (1.14, #1822).",
           "type": "string"
         }
       ]
@@ -1336,6 +1377,62 @@
         "objective",
         "revision"
       ],
+      "type": "object"
+    },
+    "HealthReport": {
+      "description": "Size and health signals of the native session (1.14, optional, #1822).\nEvery field is optional: an adapter sends what its harness tells, when it\nlearns it (typically at the end of a turn or after an open), and never\nguesses what it cannot read. Compactions are not here: each one is its\n`compacted` event (1.13).",
+      "properties": {
+        "context_tokens": {
+          "description": "Tokens in the model's context now (the latest model call's input and\noutput).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "context_window": {
+          "description": "The model's context window, in tokens.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "refused_content": {
+          "description": "The running turn is refused before any work for its content (a\ncontent filter, flagged), sent just before that turn's outcome\n`refused_before_work`. Only for the turn running now, only with no\nsign of work.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "replay_bytes": {
+          "description": "Bytes the adapter saw near a resume where the harness's own payload\nis out of its sight (a replay of the session over the adapter's\nstream): advisory, shown and never a trigger by itself.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "resume_bytes": {
+          "description": "Bytes the harness itself reads to resume the native session, as it\ntells them.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "thread_refused": {
+          "description": "The provider says, as a fact of the thread, that it refuses the native\nthread as a whole (never one turn's content, never a quota). No\nadapter infers it from refusals of turns: the core does, from\n`refused_content` (#1822 review).",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
       "type": "object"
     },
     "HumanId": {

@@ -35,7 +35,7 @@ C=$(git -C $W rev-parse --short=8 HEAD)
 PKG=/srv/development/debian/releases/daimon-core/rewrite-$C
 mkdir -p $PKG/bin $PKG/scripts $PKG/seed $PKG/adapters/claude-contract
 cp /srv/development/debian/build/rewrite-entry-target/release/{daimon-entry,daimon-claude-adapter,daimon-engine-flag} $PKG/bin/
-cp $W/scripts/m5/telegram_relay.py $PKG/scripts/
+cp $W/scripts/m5/telegram_relay.py $W/scripts/core_rollback_guard.py $PKG/scripts/
 cp $W/docs/rewrite-seed.md $PKG/seed/
 cp $W/adapters/claude-contract/agent-sdk-bridge.mjs $PKG/adapters/claude-contract/
 (cd $PKG && sha256sum bin/* scripts/* seed/* adapters/*/* > release.sha256)
@@ -310,3 +310,228 @@ again applies what was held, once. If #Rewrite must be abandoned, say so in
 the topic and create a new one; never `assign` it to `old` or run R3 on it.
 A Gateway release without `[engine_flag]` must not be deployed while the
 record exists (that release would serve #Rewrite beside the entry).
+
+### 6a. Rolling back a core release: held messages (#1822)
+
+`deploy-core.sh --rollback` (or a deploy of an older release) must not move an
+entry whose store holds a message for a human decision onto a release that does
+not know held messages: that release would treat it as an ordinary unanswered
+message and, after the next compaction, quote it in its continuity record
+without the human's say (review r4 of #1838). A release knows them when its
+`bin/daimon-entry` carries the line `daimon-entry store-features` prints
+(`... held-originals`). `scripts/core_rollback_guard.py STORE RELEASE_DIR`
+answers for one store: exit 0, it may move (a release that knows held messages
+is checked first, so its stores are not read); exit 3, held, with the reason;
+exit 4, the store exists but cannot be read (locked, corrupt), which also keeps
+the entry where it is but is an error to look at, not a hold. Every release from
+this one on ships the guard in `scripts/`; it may also be installed beside the
+deploy script (`releases/daimon-core/core_rollback_guard.py`), which it then
+prefers. Install it there before the patched deploy script runs: an entry
+`held-pending` names whose releases (target, source, previous) ship no guard
+cannot leave the list without one (a FAILURE, exit 5). Tests:
+`scripts/core_rollback_guard_test.py`.
+
+The deploy script lives outside the repository; the guard is the patch
+`docs/runbooks/deploy-core-held.patch` (`patch deploy-core.sh <
+docs/runbooks/deploy-core-held.patch`; `scripts/deploy_core_held_test.sh
+[DEPLOY_CORE_SH]` runs a copy through the cases below in a sandbox;
+`scripts/sabioastra-1838-r7-probes.sh DEPLOY_CORE_SH` and
+`scripts/sabioastra-1838-r8-probes.sh DEPLOY_CORE_SH`, from the repository
+root, run SabioAstra's r7 and r8 reproductions on the same fixtures). With it:
+
+- One `deploy-core.sh` runs at a time (`releases/daimon-core/.deploy.lock`);
+  a second is refused with exit 5 and changes nothing.
+- `current` is published only as a link naming exactly the checked release:
+  `previous` is recorded first (written, then read back as the release
+  `current` named); if that fails the deploy aborts (exit 5) and says what
+  both links name. If `current` then cannot be replaced, `previous` is put
+  back (checked) and the deploy aborts (exit 5) before any stop, unpin or
+  start, with `held-pending` as it was. Before an entry's target is started,
+  `current` must still name it.
+
+- Before `current` moves, every entry that will restart is pinned to the
+  release it runs (its `entry.json` and units name that directory, checked),
+  and one `systemctl --user daemon-reload` of those pins must succeed (also
+  on a retry whose files are already pinned), so a crash restart before its
+  own turn does not load the new release. A unit file that exists but cannot
+  be inspected (`systemctl --user cat` fails; or any entry the pending deploy
+  names), a pin or that reload failing, aborts the deploy there: exit 5,
+  `current` not moved, nothing restarted, `held-pending` kept.
+- The guard runs then (the guard of the target, of the release the entry runs,
+  or of the previous current): an entry with a known hold is not disturbed.
+- It runs again once the entry is stopped and both its units are confirmed
+  inactive, when no refusal can hold another message: a hold that came during
+  the idle wait leaves the entry started again on the release it ran, and
+  that recovery must come back open. The same holds on an automatic rollback.
+- A stop that fails (or leaves a unit active), a switch or reload that fails,
+  or a recovery that does not come back, keeps the entry on the release
+  it ran and is a **FAILURE** in the log (`FAILURE N: …`), exit 5: a person
+  looks before anything else runs. Every recovery onto the source is checked
+  like a start (the start command, each unit active, the session open) and
+  logged either `back on SRC: session=open` or `RECOVERY FAILED: not back on
+  SRC (start …; units: …; session=…)`.
+  Restoring the source's pins is itself checked; when it fails the entry is
+  left stopped rather than started through the wrong link.
+- Every start is checked: the start command, each unit (the entry and, where
+  it has one, its relay) active, and the session open. An entry that is open
+  with a failed relay is a FAILURE (exit 5), kept pending.
+- Goals waiting behind routine turns (#1840): moving an entry off a release
+  with the wake class (its `bin/daimon-entry` carries
+  `goals_waiting_behind_routine`) onto one without it needs its
+  `/v1/health` to report `rollback.safe == true`, asked at rest (no running
+  turn, no pending delivery) immediately before its stop. `false` (with the
+  goals named), a missing field, an error, or no answer keeps the entry on
+  its release, not stopped: a FAILURE, exit 5, pending. That answer is only
+  an early refusal: a goal may be admitted between it and the stop. So once
+  the entry and its relay are confirmed stopped (nothing admitted any more),
+  the source release's own binary is asked again on the quiescent store,
+  read only: `daimon-entry rollback-safe ENTRY.json` (exit 0 with
+  `{"safe":true}`; 3 not safe, with the goals; 4 the store could not be
+  read; 2 usage). Anything but exit 0 with `safe` true, including a source
+  binary without the subcommand, starts the entry again on its source
+  (checked) and is a FAILURE, exit 5, pending: nothing is switched. Pause or
+  settle those goals, then `--resume`. A source release before the field is
+  not asked (the held-message guard decides); nor is a move onto a release
+  with it.
+- The idle wait is bounded (`DEPLOY_IDLE_MAX`, 7200 s). A writer the service
+  manager shows stopped (inactive or failed) is not waited for: nothing runs
+  to interrupt, and the stopped-store guard still decides. A writer that runs
+  and never comes to rest is not interrupted: it is kept on its release as a
+  FAILURE (exit 5), pending.
+- A failed deploy rolls back automatically to exactly the release it
+  replaced (captured at its start, passed as `--rollback-to REL`; never
+  re-read from `previous`, which another writer may have changed). It keeps
+  `held-pending`, which the rollback then accounts for, and removes it only
+  when every entry is done. The rollback undoes the moves of that run and
+  nothing else: each entry the run switched to its target is recorded at the
+  switch (`~/.local/state/daimon-N/.deploy-moved`: source, target, and
+  whether a staged config was installed; a record that cannot be written
+  undoes the switch). Only a recorded entry returns, and one that moved with
+  a staged config returns with the source's own `entry.json.before-TARGET`
+  (installed and verified like a staged file, under every check below; if it
+  is gone the entry stays where it runs, pending). The rollback never
+  installs a staged `entry.json.next` nor runs a hook (a file staged for it
+  is kept and named in the log). An entry the run did not move is never
+  restarted by it: a FAILURE of that run stays pending as one (exit 5), an
+  entry whose files differ is pinned where it runs and stays pending, an
+  unchanged one is accounted for where it runs (a listed one: units, open
+  session, guard). A failure in publishing the links is not rolled back
+  automatically: exit 5 for a person.
+- An entry left stopped because its own configuration could not be verified
+  back (a failed restore before or after a switch, or after a failed start)
+  is marked `~/.local/state/daimon-N/.deploy-unrecovered`. While any entry is
+  marked there is no automatic rollback (it would start that entry on
+  another release's configuration), and every later run (`--resume`, a named
+  deploy) leaves it untouched, its `entry.json.before-*` too, as a FAILURE
+  (exit 5, pending). A person puts its own `entry.json` back (from
+  `entry.json.before-RELEASE`), checks it, removes the marker, then runs
+  `--resume`. An older `entry.json.before-RELEASE` that differs from the one
+  about to be written is kept aside as `entry.json.before-RELEASE.kept-TIME`,
+  never overwritten.
+- Media files and publication holds (#1844, #1862): on every downgrade (a
+  `--rollback`, the automatic rollback, a deploy naming the recorded
+  `previous`, or a `--resume` of one of them: `held-pending.downgrade`), and
+  moving an entry off a release with #1844's media format (its
+  `bin/daimon-entry` carries `daimon-entry rollback-check`) onto one without
+  it, or off one with #1862's publication hold (`daimon-entry
+  publication-hold`) onto one without it, the stopped entry is asked by the
+  source release's own
+  `daimon-entry rollback-check` (above: it reads a private copy and writes
+  nothing), on the `entry.json` that is active once a staged
+  `entry.json.next` is installed and its hook has run (the configuration the
+  target starts with, which must leave out `max_file_bytes` and
+  `incoming_max_bytes`). Anything but exit 0 with `{"ok":true}` puts the
+  source's `entry.json` back (the staged file is kept), starts the entry
+  again on its source (checked) and is a FAILURE, exit 5, pending. Its
+  publication-hold blocker keeps a held journal on a release that knows the
+  hold, also on the automatic rollback to a media-aware predecessor. An
+  upgrade onto a release with the format (and the hold, when the source has
+  it) is not asked, nor is a source with neither (it holds no such receipts
+  or holds). On a downgrade between two media-aware releases the check is
+  conservative (a kept file not yet settled also blocks). The relay
+  unit's `--download-api`, `--max-download` and `--getfile-timeout` are not
+  rewritten by the deploy: remove them first (step 5 above); an earlier
+  relay that refuses them does not start, which the start check reports.
+- A deploy never edits a goal. The live script's `restore-goal.py` call
+  (which set the goal `active`, raised its revision and cleared `paused_by`
+  and `braked` while the entry was stopped) is removed: the core pauses a
+  goal only for a human's stop or pause, never for a restart, so that call
+  could only undo a human's pause or a loop brake, after the stopped-store
+  decision. The target starts on the store exactly as it was decided.
+- Every entry `held-pending` names is accounted for in every mode (a named
+  deploy, `--resume`, the automatic rollback), also when its `entry.json`
+  is gone or names no release: a FAILURE (exit 5), left untouched and kept
+  pending, while the other entries go on. Its unit files are still pinned
+  to the release they run (when they follow `current`), and that reload must
+  succeed, before `current` moves; otherwise the deploy aborts with the link
+  where it was. Once the config is back, the next `--resume` or deploy sees
+  the entry on that release and asks the guard for the real move.
+- A listed entry leaves `held-pending` only when the guard lets its store be
+  on the target, also when it is already there (unchanged): otherwise it is
+  held again (exit 3). With no guard to ask (none beside the script, none in
+  the releases involved) it is a FAILURE (exit 5) and stays pending: a
+  missing guard is never a pass for it.
+- A staged `entry.json.next` is installed before anything checks what the
+  target starts with: copied aside as `entry.json.before-RELEASE`, then
+  copied in and renamed over `entry.json`, each step verified. If any step
+  fails, `entry.json` stays the source's, the staged file and its hook are
+  kept, the entry is started again on its source (checked) and the deploy
+  fails (exit 5, pending): the target is never started on a configuration
+  that was not installed. The staged file is set aside
+  (`entry.json.next.installed-RELEASE`) only once every check has passed
+  (verified: a failed set-aside is a FAILURE on the source, never a start on
+  the target), and put back on its own if the switch then fails.
+- Every check reads the entry's canonical store, `~/.local/state/daimon-N/core`
+  (the guard, `rollback-safe` and `rollback-check` alike), so the
+  configuration the target starts with must open it, named by an absolute
+  `dir` outside the releases tree (no `/daimon-core/` in it: the switch and
+  the pins rewrite release references, which then never touch the store):
+  an active or staged `entry.json` whose `dir` is another directory, or a
+  path through a release (`releases/daimon-core/A/data`), or a hook that
+  points it elsewhere, is refused (kept on the source, pending): moving a
+  store is a separate migration, not a deploy. Early refusals stay (before
+  the stop, and the guard once stopped); the final checks run with the
+  writer stopped after every install and hook, on exactly the configuration
+  the target starts with: its store directory, the held-message guard (a
+  hold a hook set is a hold, exit 3: the source's config back, the staged
+  file kept, the entry started again on its source), `rollback-safe` and
+  `rollback-check`; the directory is checked once more after the switch's
+  rewrite. Every live entry uses `~/.local/state/daimon-N/core`.
+- Before any start on the source after its files changed (a failed switch,
+  or a refusal after the staged file was installed), the source's own
+  `entry.json` is put back from `entry.json.before-RELEASE` and its pins
+  restored, each verified, and the reload must succeed; otherwise the entry is
+  left stopped (exit 5, pending) with the surviving files named. After a
+  failed start on the target, if the source's `entry.json` cannot be put
+  back, there is no automatic rollback (it would start the source on the
+  target's configuration).
+- Any pin written before `current` moves is reloaded before it moves,
+  whatever was decided for that entry (held, failed, missing guard, refused).
+- A held or unreadable entry stays pinned there; the log and
+  `~/.local/state/daimon-N/rollback-held.txt` say why. Exit codes: 0 done,
+  1 a session did not come back open, 3 held, 4 unreadable store, 5 a service
+  operation failed. Holds never roll back automatically, and
+  `releases/daimon-core/held-pending` names the target and every entry not
+  done: held, unreadable, failed, or still not open.
+
+Then:
+
+1. The human resolves the held messages (`/dismiss`, `/renew`, or `resolve`);
+   for exit 4, find why the store could not be read; for exit 5, fix the
+   failed service operation (the log's `FAILURE` and `ABORTED` lines).
+2. `deploy-core.sh --resume` touches only the entries `held-pending` names:
+   the others, and their staged `entry.json.next` or hooks, are left alone.
+   It never moves `current`: a pending target that is not the published
+   release is stale and refused (exit 5); name a release for a full deploy.
+   An entry already on the target leaves the list only once its units run
+   and its session is open; one that fails stays in it. If `held-pending`
+   cannot be written the run says so (exit 5). Running the same target again
+   (`deploy-core.sh B`) is a new deploy of every entry, which also keeps a
+   still held entry where it is (exit 3 again) and keeps a listed entry
+   whose session is not open.
+3. Do not run `--rollback` again: while a deploy is pending it is refused,
+   because it would undo the entries already moved. To abandon the pending
+   deploy, name the release to go to (`deploy-core.sh A`): entries already on
+   it are unchanged and lose their stale `rollback-held.txt`.
+
+Rolling forward to a release that knows held messages needs no human.

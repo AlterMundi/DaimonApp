@@ -19,6 +19,7 @@ mod files;
 mod handover;
 mod module;
 mod queue;
+mod renewal;
 mod topics;
 mod turns;
 mod wait;
@@ -54,6 +55,10 @@ pub use module::{
     ModuleRefusal, ModuleSet,
 };
 pub use queue::{Incoming, Received};
+pub use renewal::{
+    CONTENT_REFUSALS, CONTENT_THREAD, HANDOVER_MAX_BYTES, RenewalOverrides, RenewalPolicy,
+    RenewalThresholds, handover_prompt, renewal_seed,
+};
 pub use wait::{Watch, look};
 
 /// Tunables of the core. Every bound of F12 is here.
@@ -135,6 +140,9 @@ pub struct CoreConfig {
     /// checked again then, whatever the harness reported (a process that
     /// died without its worker reports nothing more).
     pub wait_background_max_ms: u64,
+    /// When the core renews a conversation's native session by itself, per
+    /// harness (#1822).
+    pub renewal: RenewalPolicy,
 }
 
 impl Default for CoreConfig {
@@ -165,6 +173,7 @@ impl Default for CoreConfig {
             wait_backoff_max_ms: 30 * 60 * 1000,
             wait_background_grace_ms: 10 * 60 * 1000,
             wait_background_max_ms: 2 * 60 * 60 * 1000,
+            renewal: RenewalPolicy::default(),
         }
     }
 }
@@ -475,6 +484,14 @@ struct Keyed<T> {
     value: T,
 }
 
+/// The document kind of a renewal's handover turn (see [`State::load`]).
+pub(crate) const HANDOVER_TURN: &str = "handover_turn";
+
+/// The document kind a turn is stored under.
+pub(crate) fn turn_kind(t: &Turn) -> &'static str {
+    if t.handover { HANDOVER_TURN } else { "turn" }
+}
+
 impl State {
     fn load(store: &Store) -> Result<Self, CoreError> {
         let mut state = State::default();
@@ -496,9 +513,15 @@ impl State {
         for a in decode::<Attempt>(store, "attempt")? {
             state.attempts.insert(a.id.clone(), a);
         }
-        for t in decode::<Turn>(store, "turn")? {
-            state.idx.turn(&t, true);
-            state.turns.insert(t.id.clone(), t);
+        // A renewal's handover turn is stored under a kind of its own, which
+        // a core of the previous release does not read (a rollback): there it
+        // is neither recovered nor published, and no goal history sees it
+        // (#1822).
+        for kind in ["turn", HANDOVER_TURN] {
+            for t in decode::<Turn>(store, kind)? {
+                state.idx.turn(&t, true);
+                state.turns.insert(t.id.clone(), t);
+            }
         }
         for d in decode::<Delivery>(store, "delivery")? {
             state.idx.delivery(&d, true);
@@ -543,7 +566,8 @@ impl State {
             "session" => enc(self.sessions.get(&SessionId::new(id))),
             "original" => enc(self.originals.get(&OriginalId::new(id))),
             "attempt" => enc(self.attempts.get(&AttemptId::new(id))),
-            "turn" => enc(self.turns.get(&TurnId::new(id))),
+            "turn" => enc(self.turns.get(&TurnId::new(id)).filter(|t| !t.handover)),
+            HANDOVER_TURN => enc(self.turns.get(&TurnId::new(id)).filter(|t| t.handover)),
             "delivery" => enc(self.deliveries.get(&DeliveryId::new(id))),
             "consultation" => enc(self.consultations.get(&ConsultationId::new(id))),
             "goal" => enc(self.goals.get(&ConversationId::new(id))),
@@ -577,10 +601,28 @@ impl Core {
     /// uncertain, attempts never exposed are proven not sent, and running
     /// turns wait for their adapter's recovered evidence.
     pub fn open(store: Store, config: CoreConfig, now: Timestamp) -> Result<Self, CoreError> {
+        let mut core = Self::loaded(store, config, now)?;
+        core.run(now, |core| {
+            core.recover();
+            Ok(())
+        })?;
+        Ok(core)
+    }
+
+    /// The core of a store as it is, without the recovery [`Self::open`]
+    /// runs: for read-only questions on a stopped entry's store (with
+    /// [`Store::read_only`], any write fails), such as
+    /// [`Self::goals_waiting_behind_routine`] before a downgrade (#1840,
+    /// review r8 of #1838). It is not a running core: run no operation on it.
+    pub fn inspect(store: Store, config: CoreConfig, now: Timestamp) -> Result<Self, CoreError> {
+        Self::loaded(store, config, now)
+    }
+
+    fn loaded(store: Store, config: CoreConfig, now: Timestamp) -> Result<Self, CoreError> {
         let state = State::load(&store)?;
         let outputs = config.adapter.outputs.as_ref();
         let output_root = outputs.and_then(|dir| Root::made(dir.as_ref()).ok());
-        let mut core = Self {
+        let core = Self {
             state,
             store,
             config,
@@ -605,10 +647,6 @@ impl Core {
             volatile: false,
             wake: std::sync::Arc::default(),
         };
-        core.run(now, |core| {
-            core.recover();
-            Ok(())
-        })?;
         Ok(core)
     }
 
@@ -845,7 +883,7 @@ impl Core {
         self.state.attempts.insert(v.id.clone(), v);
     }
     pub(crate) fn put_turn(&mut self, v: Turn) {
-        self.dirty.insert(("turn", v.id.0.clone()));
+        self.dirty.insert((turn_kind(&v), v.id.0.clone()));
         self.put_turn_volatile(v);
     }
     /// Changes a turn in memory only: what it changes is replaceable and

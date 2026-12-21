@@ -145,6 +145,11 @@ class Agent:
         d = parse(text)
         earlier = len(self.native.record['history'])
         self.native.received('submit', text)
+        if self.native.record.get('refuses'):  # #1822: this session refuses all
+            return self.fail(msg, 'The model refused to continue this conversation')
+        if d.get('refuse_next'):
+            self.native.record['refuses'] = True
+            self.native.save()
         if d.get('quota_once') and self.native.once('quota', text):
             return self.fail(msg, self.QUOTA)
         if d.get('refuse') and self.native.once('refuse', text):
@@ -191,6 +196,9 @@ class Agent:
             self.update(sessionUpdate='agent_message_chunk', messageId=f'w{n}', content={'type': 'text', 'text': f'Understood: {text}'})
             if self.STEPS:
                 self.update(sessionUpdate='usage_update', used=1, size=2)
+        if d.get('usage'):
+            used, size = str(d['usage']).split('/')
+            self.update(sessionUpdate='usage_update', used=int(used), size=int(size))
         self.first_work(d, text)
         self.at_work(d)
         if d.get('long_tool'):

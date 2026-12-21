@@ -25,6 +25,11 @@ use crate::model::{
 /// since the question, as context.
 pub(crate) const CORRECTIONS: &str = "\n\nSince the question, the human also wrote: ";
 
+/// What one address (surface, conversation and message replied to) is told
+/// of a turn refused before work: its held messages, and those waiting for
+/// a retry with their times.
+type Told = (ReturnAddress, Vec<OriginalId>, Vec<(OriginalId, Timestamp)>);
+
 impl Core {
     /// Handles one event from a session's worker.
     pub fn on_adapter(
@@ -224,7 +229,11 @@ impl Core {
                 self.external_original(sid, id, label, text);
             }
             AdapterEvent::Background { tasks } => self.on_background(sid, tasks),
-            AdapterEvent::Compacted { .. } => self.on_compacted(sid),
+            AdapterEvent::Compacted { .. } => {
+                self.on_compacted(sid);
+                self.count_compaction(sid);
+            }
+            AdapterEvent::Health { health } => self.on_health(sid, health),
         }
     }
 
@@ -464,6 +473,7 @@ impl Core {
         t.state = TurnState::Running;
         self.put_turn(t);
         self.continuity_prepared(sid, turn);
+        self.warning_committed(sid, turn);
         self.send(sid, Request::Commit { turn: turn.clone() });
     }
 
@@ -583,6 +593,8 @@ impl Core {
         if let Some(mut o) = self.state.originals.get(id).cloned() {
             if o.phase != phase {
                 o.phase = phase;
+                // A held message leaves its hold with its phase.
+                o.held = false;
                 let name = o.phase.name().to_string();
                 self.put_original(o);
                 self.emit(EventKind::PhaseChanged {
@@ -590,6 +602,21 @@ impl Core {
                     phase: name,
                 });
             }
+        }
+    }
+
+    /// Holds a message for its human after the provider refused it for its
+    /// content too often: `unanswered` by `turn`, marked held.
+    pub(crate) fn hold_original(&mut self, id: &OriginalId, turn: &TurnId) {
+        if let Some(mut o) = self.state.originals.get(id).cloned() {
+            o.phase = Phase::Unanswered { turn: turn.clone() };
+            o.held = true;
+            let name = o.phase.name().to_string();
+            self.put_original(o);
+            self.emit(EventKind::PhaseChanged {
+                original: id.clone(),
+                phase: name,
+            });
         }
     }
 
@@ -638,6 +665,32 @@ impl Core {
         if !turn.is_live() {
             return;
         }
+        // A warning this turn carried and never gave goes with the next one.
+        self.warning_not_given(&turn.session, tid);
+        if turn.handover {
+            // Its answer is the handover, delivered to nobody (#1822).
+            turn.state = TurnState::Finished {
+                result: result.clone(),
+                at: self.now,
+            };
+            self.put_turn(turn.clone());
+            self.emit(EventKind::TurnFinished {
+                turn: tid.clone(),
+                result: result_name(&result).into(),
+            });
+            self.handover_ended(&turn, Some(&result));
+            let link = self.link(&turn.session);
+            if result == TurnResult::Uncertain {
+                self.left.insert(turn.session.clone());
+                if link.opened && link.leaving().is_none() {
+                    self.end_worker(&turn.session);
+                }
+            }
+            return;
+        }
+        // Whether this attempt was refused for its content: only that makes
+        // a message held (review r3 of #1838).
+        let content = self.renewal_turn_ended(&turn, &result);
         let past_deadline = self.past_deadline(&turn);
         if matches!(
             &result,
@@ -733,30 +786,87 @@ impl Core {
                     self.mark_uncertain(oid, &turn);
                 }
                 let reset = *reset;
-                let mut told = Vec::new();
+                // What each address is told: its held messages and those that
+                // wait for a retry, each with its time (review r3 of #1838).
+                let mut told: Vec<Told> = Vec::new();
                 for oid in &not_sent {
-                    let retry_at = reset.unwrap_or_else(|| self.now.plus(self.retry_delay(oid)));
-                    self.force_phase(
-                        oid,
-                        Phase::RetainedUnsent {
-                            retry_at,
-                            reason: *reason,
-                        },
-                    );
-                    if let Ok(o) = self.original(oid) {
-                        if o.author.is_human() && !told.contains(&o.return_address.conversation) {
-                            told.push(o.return_address.conversation.clone());
-                            self.notice(
-                                Some(&o.conversation),
-                                o.return_address.clone(),
-                                vec![o.id.clone()],
-                                format!(
-                                    "Not started ({}). Your message is kept and is sent again at {}.",
-                                    reason_name(*reason),
-                                    people_time(retry_at)
-                                ),
-                            );
-                        }
+                    // Refused for its content often enough here, this time
+                    // for its content too: held for the human, not sent
+                    // again by itself (#1822 review). Any other refusal keeps
+                    // its own time (a quota's reset, the backoff).
+                    let exhausted = content && self.content_exhausted(&turn.session, oid);
+                    let retry_at = if exhausted {
+                        None
+                    } else {
+                        Some(reset.unwrap_or_else(|| self.now.plus(self.retry_delay(oid))))
+                    };
+                    if let Some(retry_at) = retry_at {
+                        self.force_phase(
+                            oid,
+                            Phase::RetainedUnsent {
+                                retry_at,
+                                reason: *reason,
+                            },
+                        );
+                    } else {
+                        self.hold_original(oid, &turn.id);
+                    }
+                    let Ok(o) = self.original(oid) else { continue };
+                    if !o.author.is_human() {
+                        continue;
+                    }
+                    let at = told
+                        .iter()
+                        // The full address: each notice replies to its own
+                        // messages (review r4 of #1838).
+                        .position(|(a, _, _)| a == &o.return_address)
+                        .unwrap_or_else(|| {
+                            told.push((o.return_address.clone(), Vec::new(), Vec::new()));
+                            told.len() - 1
+                        });
+                    if let Some(t) = retry_at {
+                        told[at].2.push((o.id.clone(), t));
+                    } else {
+                        told[at].1.push(o.id.clone());
+                    }
+                }
+                for (address, held, timed) in told {
+                    if !held.is_empty() {
+                        let what = if held.len() == 1 {
+                            "your message".to_string()
+                        } else {
+                            format!("{} of your messages", held.len())
+                        };
+                        let text = format!(
+                            "Not started: the provider refused {what} {} times before any work, for its content. {} kept and not sent again by itself, and a goal waits for your decision: /renew sends it again in a new native session, /dismiss lets it go unsent. You can also send it again in other words.",
+                            super::renewal::CONTENT_REFUSALS,
+                            if held.len() == 1 { "It is" } else { "They are" }
+                        );
+                        self.notice(Some(&turn.conversation), address.clone(), held, text);
+                    }
+                    if !timed.is_empty() {
+                        let mut times: Vec<Timestamp> = timed.iter().map(|(_, t)| *t).collect();
+                        times.sort_unstable();
+                        times.dedup();
+                        let when = times
+                            .iter()
+                            .map(|t| people_time(*t))
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        let text = if timed.len() == 1 {
+                            format!(
+                                "Not started ({}). Your message is kept and is sent again at {when}.",
+                                reason_name(*reason)
+                            )
+                        } else {
+                            format!(
+                                "Not started ({}). Your {} messages are kept and are sent again at {when}.",
+                                reason_name(*reason),
+                                timed.len()
+                            )
+                        };
+                        let ids = timed.into_iter().map(|(o, _)| o).collect();
+                        self.notice(Some(&turn.conversation), address, ids, text);
                     }
                 }
             }
@@ -983,7 +1093,10 @@ impl Core {
                 &t.state,
                 TurnState::Finished { result, .. } if *result == TurnResult::Uncertain
             );
-            t.conversation == written.conversation && t.originals.is_empty() && uncertain
+            t.conversation == written.conversation
+                && t.originals.is_empty()
+                && !t.handover
+                && uncertain
         };
         if self.state.turns.values().any(lost_step) {
             self.tell_lost_step(&written.conversation);
@@ -1539,6 +1652,7 @@ impl Core {
             phase: Phase::Queued,
             attempts: Vec::new(),
             declined_by: Vec::new(),
+            held: false,
             wake: crate::model::WakeClass::Evidence,
             dedup: None,
             envelope: None,
@@ -1755,6 +1869,8 @@ impl Core {
         t.state = TurnState::Withdrawn;
         self.put_turn(t.clone());
         self.resume_ended(&t, ResumeEnd::Withdrawn);
+        self.handover_ended(&t, None);
+        self.warning_not_given(&t.session, &t.id);
         for mut a in self.attempts_of(&t.id) {
             if a.state == AttemptState::Pending {
                 a.state = AttemptState::NotSent;
@@ -1787,6 +1903,7 @@ impl Core {
         });
         self.left = newest.into_keys().collect();
         self.recover_topics();
+        self.recount_served();
         let sending: Vec<Delivery> = self
             .state
             .deliveries
@@ -1903,7 +2020,9 @@ impl Core {
                     self.end_worker(&t.session);
                 }
                 None if t.state == TurnState::Preparing => {}
-                None if t.deadline <= now => self.request_interrupt(&t, InterruptReason::Deadline),
+                None if t.deadline <= now || self.handover_overdue(&t) => {
+                    self.request_interrupt(&t, InterruptReason::Deadline);
+                }
                 // The worker that waits for a turn's owner bounds that itself;
                 // ending it would leave the owner alone with the turn.
                 Some((at, _))

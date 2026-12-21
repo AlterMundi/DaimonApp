@@ -1,0 +1,3606 @@
+{
+ "about": "The stored documents' JSON schema and the outbox event kinds of the release before #1810 and #1822 (613a0115), generated there with schemars from daimon_core::model: what a rollback to it must read (#1822 review).",
+ "docs": {
+  "attempt": {
+   "$defs": {
+    "AttemptId": {
+     "type": "string"
+    },
+    "AttemptState": {
+     "oneOf": [
+      {
+       "const": "pending",
+       "type": "string"
+      },
+      {
+       "const": "not_sent",
+       "type": "string"
+      },
+      {
+       "const": "incorporated",
+       "type": "string"
+      },
+      {
+       "const": "exposed_unconfirmed",
+       "type": "string"
+      },
+      {
+       "const": "unknown",
+       "type": "string"
+      }
+     ]
+    },
+    "AttemptVia": {
+     "oneOf": [
+      {
+       "const": "submit",
+       "type": "string"
+      },
+      {
+       "const": "steer",
+       "type": "string"
+      }
+     ]
+    },
+    "Evidence": {
+     "properties": {
+      "at": {
+       "$ref": "#/$defs/Timestamp"
+      },
+      "kind": {
+       "$ref": "#/$defs/EvidenceKind"
+      }
+     },
+     "required": [
+      "at",
+      "kind"
+     ],
+     "type": "object"
+    },
+    "EvidenceKind": {
+     "oneOf": [
+      {
+       "const": "exposed",
+       "type": "string"
+      },
+      {
+       "const": "acknowledged",
+       "type": "string"
+      },
+      {
+       "const": "declined",
+       "type": "string"
+      },
+      {
+       "const": "late_acknowledged",
+       "type": "string"
+      },
+      {
+       "const": "withdrawn_before_exposure",
+       "type": "string"
+      },
+      {
+       "const": "no_acknowledgement",
+       "type": "string"
+      }
+     ]
+    },
+    "OriginalId": {
+     "type": "string"
+    },
+    "Timestamp": {
+     "minimum": 0,
+     "type": "integer"
+    },
+    "TurnId": {
+     "type": "string"
+    }
+   },
+   "properties": {
+    "evidence": {
+     "items": {
+      "$ref": "#/$defs/Evidence"
+     },
+     "type": "array"
+    },
+    "id": {
+     "$ref": "#/$defs/AttemptId"
+    },
+    "original": {
+     "$ref": "#/$defs/OriginalId"
+    },
+    "state": {
+     "$ref": "#/$defs/AttemptState"
+    },
+    "turn": {
+     "$ref": "#/$defs/TurnId"
+    },
+    "via": {
+     "$ref": "#/$defs/AttemptVia"
+    }
+   },
+   "required": [
+    "id",
+    "original",
+    "turn",
+    "via",
+    "state",
+    "evidence"
+   ],
+   "type": "object"
+  },
+  "binding": {
+   "$defs": {
+    "Timestamp": {
+     "minimum": 0,
+     "type": "integer"
+    }
+   },
+   "oneOf": [
+    {
+     "properties": {
+      "state": {
+       "const": "unknown",
+       "type": "string"
+      }
+     },
+     "required": [
+      "state"
+     ],
+     "type": "object"
+    },
+    {
+     "properties": {
+      "at": {
+       "$ref": "#/$defs/Timestamp"
+      },
+      "state": {
+       "const": "verified",
+       "type": "string"
+      }
+     },
+     "required": [
+      "state",
+      "at"
+     ],
+     "type": "object"
+    },
+    {
+     "properties": {
+      "at": {
+       "$ref": "#/$defs/Timestamp"
+      },
+      "state": {
+       "const": "refused",
+       "type": "string"
+      }
+     },
+     "required": [
+      "state",
+      "at"
+     ],
+     "type": "object"
+    }
+   ]
+  },
+  "consultation": {
+   "$defs": {
+    "Audience": {
+     "oneOf": [
+      {
+       "properties": {
+        "kind": {
+         "const": "everyone",
+         "type": "string"
+        }
+       },
+       "required": [
+        "kind"
+       ],
+       "type": "object"
+      },
+      {
+       "properties": {
+        "id": {
+         "$ref": "#/$defs/HumanId"
+        },
+        "kind": {
+         "const": "human",
+         "type": "string"
+        }
+       },
+       "required": [
+        "kind",
+        "id"
+       ],
+       "type": "object"
+      },
+      {
+       "properties": {
+        "id": {
+         "$ref": "#/$defs/ConversationId"
+        },
+        "kind": {
+         "const": "conversation",
+         "type": "string"
+        }
+       },
+       "required": [
+        "kind",
+        "id"
+       ],
+       "type": "object"
+      }
+     ]
+    },
+    "Author": {
+     "oneOf": [
+      {
+       "properties": {
+        "id": {
+         "$ref": "#/$defs/HumanId"
+        },
+        "kind": {
+         "const": "human",
+         "type": "string"
+        }
+       },
+       "required": [
+        "kind",
+        "id"
+       ],
+       "type": "object"
+      },
+      {
+       "properties": {
+        "kind": {
+         "const": "module",
+         "type": "string"
+        },
+        "name": {
+         "type": "string"
+        }
+       },
+       "required": [
+        "kind",
+        "name"
+       ],
+       "type": "object"
+      },
+      {
+       "properties": {
+        "id": {
+         "$ref": "#/$defs/ConversationId"
+        },
+        "kind": {
+         "const": "conversation",
+         "type": "string"
+        }
+       },
+       "required": [
+        "kind",
+        "id"
+       ],
+       "type": "object"
+      },
+      {
+       "properties": {
+        "arbiter": {
+         "type": "boolean"
+        },
+        "depth": {
+         "minimum": 0,
+         "type": "integer"
+        },
+        "id": {
+         "type": "string"
+        },
+        "kind": {
+         "const": "session",
+         "type": "string"
+        },
+        "name": {
+         "type": [
+          "string",
+          "null"
+         ]
+        },
+        "parent": {
+         "anyOf": [
+          {
+           "$ref": "#/$defs/HumanParent"
+          },
+          {
+           "type": "null"
+          }
+         ]
+        },
+        "request": {
+         "type": "string"
+        }
+       },
+       "required": [
+        "kind",
+        "id",
+        "request"
+       ],
+       "type": "object"
+      },
+      {
+       "properties": {
+        "kind": {
+         "const": "external_writer",
+         "type": "string"
+        },
+        "label": {
+         "type": "string"
+        }
+       },
+       "required": [
+        "kind",
+        "label"
+       ],
+       "type": "object"
+      },
+      {
+       "properties": {
+        "kind": {
+         "const": "core",
+         "type": "string"
+        }
+       },
+       "required": [
+        "kind"
+       ],
+       "type": "object"
+      }
+     ]
+    },
+    "ConsultScope": {
+     "oneOf": [
+      {
+       "const": "arbiter",
+       "type": "string"
+      },
+      {
+       "const": "conversation",
+       "type": "string"
+      }
+     ]
+    },
+    "ConsultationId": {
+     "type": "string"
+    },
+    "ConsultationState": {
+     "oneOf": [
+      {
+       "properties": {
+        "state": {
+         "const": "open",
+         "type": "string"
+        }
+       },
+       "required": [
+        "state"
+       ],
+       "type": "object"
+      },
+      {
+       "properties": {
+        "original": {
+         "$ref": "#/$defs/OriginalId"
+        },
+        "state": {
+         "const": "returned",
+         "type": "string"
+        }
+       },
+       "required": [
+        "state",
+        "original"
+       ],
+       "type": "object"
+      },
+      {
+       "properties": {
+        "original": {
+         "$ref": "#/$defs/OriginalId"
+        },
+        "state": {
+         "const": "expired",
+         "type": "string"
+        }
+       },
+       "required": [
+        "state",
+        "original"
+       ],
+       "type": "object"
+      }
+     ]
+    },
+    "ConversationId": {
+     "type": "string"
+    },
+    "EarlyStop": {
+     "properties": {
+      "can_continue": {
+       "type": "boolean"
+      },
+      "deadline": {
+       "type": "boolean"
+      },
+      "reason": {
+       "type": "string"
+      }
+     },
+     "required": [
+      "reason"
+     ],
+     "type": "object"
+    },
+    "HumanId": {
+     "type": "string"
+    },
+    "HumanParent": {
+     "additionalProperties": false,
+     "properties": {
+      "channel": {
+       "type": "string"
+      },
+      "human": {
+       "$ref": "#/$defs/HumanId"
+      },
+      "instruction": {
+       "type": "string"
+      }
+     },
+     "required": [
+      "instruction",
+      "human",
+      "channel"
+     ],
+     "type": "object"
+    },
+    "OriginalId": {
+     "type": "string"
+    },
+    "ResultPart": {
+     "properties": {
+      "audience": {
+       "anyOf": [
+        {
+         "$ref": "#/$defs/Audience"
+        },
+        {
+         "type": "null"
+        }
+       ]
+      },
+      "text": {
+       "type": "string"
+      }
+     },
+     "required": [
+      "text"
+     ],
+     "type": "object"
+    },
+    "Timestamp": {
+     "minimum": 0,
+     "type": "integer"
+    },
+    "Visibility": {
+     "oneOf": [
+      {
+       "const": "private",
+       "type": "string"
+      },
+      {
+       "const": "shared",
+       "type": "string"
+      }
+     ]
+    }
+   },
+   "properties": {
+    "answer": {
+     "type": [
+      "string",
+      "null"
+     ]
+    },
+    "chain_revoked": {
+     "type": "boolean"
+    },
+    "deadline": {
+     "$ref": "#/$defs/Timestamp"
+    },
+    "depth": {
+     "minimum": 0,
+     "type": "integer"
+    },
+    "effective_author": {
+     "$ref": "#/$defs/Author"
+    },
+    "from": {
+     "$ref": "#/$defs/ConversationId"
+    },
+    "goal_revision": {
+     "minimum": 0,
+     "type": [
+      "integer",
+      "null"
+     ]
+    },
+    "id": {
+     "$ref": "#/$defs/ConsultationId"
+    },
+    "opened_at": {
+     "$ref": "#/$defs/Timestamp"
+    },
+    "original": {
+     "anyOf": [
+      {
+       "$ref": "#/$defs/OriginalId"
+      },
+      {
+       "type": "null"
+      }
+     ]
+    },
+    "question": {
+     "type": "string"
+    },
+    "request": {
+     "$ref": "#/$defs/OriginalId"
+    },
+    "result": {
+     "items": {
+      "$ref": "#/$defs/ResultPart"
+     },
+     "type": "array"
+    },
+    "return_to": {
+     "$ref": "#/$defs/ConversationId"
+    },
+    "scope": {
+     "$ref": "#/$defs/ConsultScope"
+    },
+    "state": {
+     "$ref": "#/$defs/ConsultationState"
+    },
+    "stopped_early": {
+     "anyOf": [
+      {
+       "$ref": "#/$defs/EarlyStop"
+      },
+      {
+       "type": "null"
+      }
+     ]
+    },
+    "to": {
+     "$ref": "#/$defs/ConversationId"
+    },
+    "visibility": {
+     "$ref": "#/$defs/Visibility"
+    }
+   },
+   "required": [
+    "id",
+    "from",
+    "to",
+    "effective_author",
+    "return_to",
+    "visibility",
+    "scope",
+    "question",
+    "request",
+    "state",
+    "deadline"
+   ],
+   "type": "object"
+  },
+  "conversation": {
+   "$defs": {
+    "Author": {
+     "oneOf": [
+      {
+       "properties": {
+        "id": {
+         "$ref": "#/$defs/HumanId"
+        },
+        "kind": {
+         "const": "human",
+         "type": "string"
+        }
+       },
+       "required": [
+        "kind",
+        "id"
+       ],
+       "type": "object"
+      },
+      {
+       "properties": {
+        "kind": {
+         "const": "module",
+         "type": "string"
+        },
+        "name": {
+         "type": "string"
+        }
+       },
+       "required": [
+        "kind",
+        "name"
+       ],
+       "type": "object"
+      },
+      {
+       "properties": {
+        "id": {
+         "$ref": "#/$defs/ConversationId"
+        },
+        "kind": {
+         "const": "conversation",
+         "type": "string"
+        }
+       },
+       "required": [
+        "kind",
+        "id"
+       ],
+       "type": "object"
+      },
+      {
+       "properties": {
+        "arbiter": {
+         "type": "boolean"
+        },
+        "depth": {
+         "minimum": 0,
+         "type": "integer"
+        },
+        "id": {
+         "type": "string"
+        },
+        "kind": {
+         "const": "session",
+         "type": "string"
+        },
+        "name": {
+         "type": [
+          "string",
+          "null"
+         ]
+        },
+        "parent": {
+         "anyOf": [
+          {
+           "$ref": "#/$defs/HumanParent"
+          },
+          {
+           "type": "null"
+          }
+         ]
+        },
+        "request": {
+         "type": "string"
+        }
+       },
+       "required": [
+        "kind",
+        "id",
+        "request"
+       ],
+       "type": "object"
+      },
+      {
+       "properties": {
+        "kind": {
+         "const": "external_writer",
+         "type": "string"
+        },
+        "label": {
+         "type": "string"
+        }
+       },
+       "required": [
+        "kind",
+        "label"
+       ],
+       "type": "object"
+      },
+      {
+       "properties": {
+        "kind": {
+         "const": "core",
+         "type": "string"
+        }
+       },
+       "required": [
+        "kind"
+       ],
+       "type": "object"
+      }
+     ]
+    },
+    "Automatic": {
+     "properties": {
+      "consult_rounds": {
+       "minimum": 0,
+       "type": "integer"
+      },
+      "continuations": {
+       "minimum": 0,
+       "type": "integer"
+      },
+      "idle": {
+       "minimum": 0,
+       "type": "integer"
+      },
+      "late_texts": {
+       "minimum": 0,
+       "type": "integer"
+      },
+      "own_goal": {
+       "minimum": 0,
+       "type": "integer"
+      },
+      "paused": {
+       "anyOf": [
+        {
+         "$ref": "#/$defs/LoopPause"
+        },
+        {
+         "type": "null"
+        }
+       ]
+      },
+      "quick": {
+       "minimum": 0,
+       "type": "integer"
+      },
+      "turn": {
+       "anyOf": [
+        {
+         "$ref": "#/$defs/TurnId"
+        },
+        {
+         "type": "null"
+        }
+       ]
+      }
+     },
+     "type": "object"
+    },
+    "ConversationId": {
+     "type": "string"
+    },
+    "Embodiment": {
+     "properties": {
+      "being": {
+       "type": "string"
+      },
+      "embodiment": {
+       "type": "string"
+      }
+     },
+     "required": [
+      "being",
+      "embodiment"
+     ],
+     "type": "object"
+    },
+    "HarnessName": {
+     "type": "string"
+    },
+    "HumanId": {
+     "type": "string"
+    },
+    "HumanParent": {
+     "additionalProperties": false,
+     "properties": {
+      "channel": {
+       "type": "string"
+      },
+      "human": {
+       "$ref": "#/$defs/HumanId"
+      },
+      "instruction": {
+       "type": "string"
+      }
+     },
+     "required": [
+      "instruction",
+      "human",
+      "channel"
+     ],
+     "type": "object"
+    },
+    "KeptText": {
+     "properties": {
+      "at": {
+       "$ref": "#/$defs/Timestamp"
+      },
+      "id": {
+       "type": "string"
+      },
+      "text": {
+       "type": "string"
+      },
+      "turn": {
+       "anyOf": [
+        {
+         "$ref": "#/$defs/TurnId"
+        },
+        {
+         "type": "null"
+        }
+       ]
+      }
+     },
+     "required": [
+      "id",
+      "text",
+      "at"
+     ],
+     "type": "object"
+    },
+    "LoopPause": {
+     "properties": {
+      "at": {
+       "$ref": "#/$defs/Timestamp"
+      },
+      "reason": {
+       "type": "string"
+      },
+      "stalled": {
+       "type": "boolean"
+      }
+     },
+     "required": [
+      "reason",
+      "at"
+     ],
+     "type": "object"
+    },
+    "SessionId": {
+     "type": "string"
+    },
+    "StopRecord": {
+     "properties": {
+      "at": {
+       "$ref": "#/$defs/Timestamp"
+      },
+      "by": {
+       "$ref": "#/$defs/Author"
+      },
+      "confirmed_at": {
+       "anyOf": [
+        {
+         "$ref": "#/$defs/Timestamp"
+        },
+        {
+         "type": "null"
+        }
+       ]
+      }
+     },
+     "required": [
+      "by",
+      "at"
+     ],
+     "type": "object"
+    },
+    "Surface": {
+     "oneOf": [
+      {
+       "const": "telegram",
+       "type": "string"
+      },
+      {
+       "const": "web",
+       "type": "string"
+      },
+      {
+       "const": "matrix",
+       "type": "string"
+      },
+      {
+       "const": "internal",
+       "type": "string"
+      }
+     ]
+    },
+    "Timestamp": {
+     "minimum": 0,
+     "type": "integer"
+    },
+    "TurnId": {
+     "type": "string"
+    }
+   },
+   "properties": {
+    "arbiter": {
+     "type": "boolean"
+    },
+    "automatic": {
+     "$ref": "#/$defs/Automatic"
+    },
+    "embodiment": {
+     "$ref": "#/$defs/Embodiment"
+    },
+    "harness": {
+     "anyOf": [
+      {
+       "$ref": "#/$defs/HarnessName"
+      },
+      {
+       "type": "null"
+      }
+     ]
+    },
+    "home_surface": {
+     "anyOf": [
+      {
+       "$ref": "#/$defs/Surface"
+      },
+      {
+       "type": "null"
+      }
+     ]
+    },
+    "id": {
+     "$ref": "#/$defs/ConversationId"
+    },
+    "kept_texts": {
+     "items": {
+      "$ref": "#/$defs/KeptText"
+     },
+     "type": "array"
+    },
+    "owner": {
+     "type": "string"
+    },
+    "participants": {
+     "items": {
+      "$ref": "#/$defs/HumanId"
+     },
+     "type": "array"
+    },
+    "reachable": {
+     "items": {
+      "$ref": "#/$defs/ConversationId"
+     },
+     "type": "array"
+    },
+    "revision": {
+     "minimum": 0,
+     "type": "integer"
+    },
+    "session": {
+     "anyOf": [
+      {
+       "$ref": "#/$defs/SessionId"
+      },
+      {
+       "type": "null"
+      }
+     ]
+    },
+    "stop": {
+     "anyOf": [
+      {
+       "$ref": "#/$defs/StopRecord"
+      },
+      {
+       "type": "null"
+      }
+     ]
+    },
+    "untold_pause": {
+     "type": [
+      "string",
+      "null"
+     ]
+    },
+    "workspace": {
+     "type": "string"
+    }
+   },
+   "required": [
+    "id",
+    "owner",
+    "participants",
+    "workspace",
+    "embodiment",
+    "revision",
+    "reachable",
+    "arbiter"
+   ],
+   "type": "object"
+  },
+  "delivery": {
+   "$defs": {
+    "Audience": {
+     "oneOf": [
+      {
+       "properties": {
+        "kind": {
+         "const": "everyone",
+         "type": "string"
+        }
+       },
+       "required": [
+        "kind"
+       ],
+       "type": "object"
+      },
+      {
+       "properties": {
+        "id": {
+         "$ref": "#/$defs/HumanId"
+        },
+        "kind": {
+         "const": "human",
+         "type": "string"
+        }
+       },
+       "required": [
+        "kind",
+        "id"
+       ],
+       "type": "object"
+      },
+      {
+       "properties": {
+        "id": {
+         "$ref": "#/$defs/ConversationId"
+        },
+        "kind": {
+         "const": "conversation",
+         "type": "string"
+        }
+       },
+       "required": [
+        "kind",
+        "id"
+       ],
+       "type": "object"
+      }
+     ]
+    },
+    "ConversationId": {
+     "type": "string"
+    },
+    "DeliveryId": {
+     "type": "string"
+    },
+    "DeliveryKind": {
+     "oneOf": [
+      {
+       "const": "answer",
+       "type": "string"
+      },
+      {
+       "const": "progress",
+       "type": "string"
+      },
+      {
+       "const": "notice",
+       "type": "string"
+      },
+      {
+       "const": "file",
+       "type": "string"
+      }
+     ]
+    },
+    "DeliveryState": {
+     "oneOf": [
+      {
+       "properties": {
+        "state": {
+         "const": "pending",
+         "type": "string"
+        }
+       },
+       "required": [
+        "state"
+       ],
+       "type": "object"
+      },
+      {
+       "properties": {
+        "since": {
+         "$ref": "#/$defs/Timestamp"
+        },
+        "state": {
+         "const": "sending",
+         "type": "string"
+        }
+       },
+       "required": [
+        "state",
+        "since"
+       ],
+       "type": "object"
+      },
+      {
+       "properties": {
+        "at": {
+         "$ref": "#/$defs/Timestamp"
+        },
+        "message": {
+         "type": [
+          "string",
+          "null"
+         ]
+        },
+        "state": {
+         "const": "published",
+         "type": "string"
+        }
+       },
+       "required": [
+        "state",
+        "at"
+       ],
+       "type": "object"
+      },
+      {
+       "properties": {
+        "since": {
+         "$ref": "#/$defs/Timestamp"
+        },
+        "state": {
+         "const": "uncertain",
+         "type": "string"
+        }
+       },
+       "required": [
+        "state",
+        "since"
+       ],
+       "type": "object"
+      },
+      {
+       "properties": {
+        "action": {
+         "$ref": "#/$defs/ResolveAction"
+        },
+        "state": {
+         "const": "resolved",
+         "type": "string"
+        }
+       },
+       "required": [
+        "state",
+        "action"
+       ],
+       "type": "object"
+      }
+     ]
+    },
+    "HumanId": {
+     "type": "string"
+    },
+    "OriginalId": {
+     "type": "string"
+    },
+    "ResolveAction": {
+     "oneOf": [
+      {
+       "const": "settled",
+       "type": "string"
+      },
+      {
+       "const": "send_again",
+       "type": "string"
+      },
+      {
+       "const": "dismissed",
+       "type": "string"
+      }
+     ]
+    },
+    "ReturnAddress": {
+     "properties": {
+      "conversation": {
+       "type": "string"
+      },
+      "message": {
+       "type": [
+        "string",
+        "null"
+       ]
+      },
+      "surface": {
+       "$ref": "#/$defs/Surface"
+      }
+     },
+     "required": [
+      "surface",
+      "conversation"
+     ],
+     "type": "object"
+    },
+    "Surface": {
+     "oneOf": [
+      {
+       "const": "telegram",
+       "type": "string"
+      },
+      {
+       "const": "web",
+       "type": "string"
+      },
+      {
+       "const": "matrix",
+       "type": "string"
+      },
+      {
+       "const": "internal",
+       "type": "string"
+      }
+     ]
+    },
+    "Timestamp": {
+     "minimum": 0,
+     "type": "integer"
+    },
+    "TurnFile": {
+     "properties": {
+      "audience": {
+       "anyOf": [
+        {
+         "$ref": "#/$defs/Audience"
+        },
+        {
+         "type": "null"
+        }
+       ]
+      },
+      "bytes": {
+       "minimum": 0,
+       "type": "integer"
+      },
+      "digest": {
+       "type": "string"
+      },
+      "media_type": {
+       "type": "string"
+      },
+      "name": {
+       "type": "string"
+      },
+      "path": {
+       "type": "string"
+      }
+     },
+     "required": [
+      "path",
+      "name",
+      "media_type",
+      "bytes",
+      "digest"
+     ],
+     "type": "object"
+    },
+    "TurnId": {
+     "type": "string"
+    }
+   },
+   "properties": {
+    "audience": {
+     "$ref": "#/$defs/Audience"
+    },
+    "conversation": {
+     "anyOf": [
+      {
+       "$ref": "#/$defs/ConversationId"
+      },
+      {
+       "type": "null"
+      }
+     ]
+    },
+    "covers": {
+     "items": {
+      "$ref": "#/$defs/OriginalId"
+     },
+     "type": "array"
+    },
+    "created_at": {
+     "$ref": "#/$defs/Timestamp"
+    },
+    "destination": {
+     "$ref": "#/$defs/ReturnAddress"
+    },
+    "file": {
+     "anyOf": [
+      {
+       "$ref": "#/$defs/TurnFile"
+      },
+      {
+       "type": "null"
+      }
+     ]
+    },
+    "id": {
+     "$ref": "#/$defs/DeliveryId"
+    },
+    "kind": {
+     "$ref": "#/$defs/DeliveryKind"
+    },
+    "late": {
+     "type": [
+      "string",
+      "null"
+     ]
+    },
+    "part": {
+     "minimum": 0,
+     "type": "integer"
+    },
+    "parts": {
+     "minimum": 0,
+     "type": "integer"
+    },
+    "said": {
+     "minimum": 0,
+     "type": [
+      "integer",
+      "null"
+     ]
+    },
+    "state": {
+     "$ref": "#/$defs/DeliveryState"
+    },
+    "text": {
+     "type": "string"
+    },
+    "turn": {
+     "anyOf": [
+      {
+       "$ref": "#/$defs/TurnId"
+      },
+      {
+       "type": "null"
+      }
+     ]
+    }
+   },
+   "required": [
+    "id",
+    "covers",
+    "destination",
+    "audience",
+    "part",
+    "parts",
+    "kind",
+    "text",
+    "state",
+    "created_at"
+   ],
+   "type": "object"
+  },
+  "goal": {
+   "$defs": {
+    "Author": {
+     "oneOf": [
+      {
+       "properties": {
+        "id": {
+         "$ref": "#/$defs/HumanId"
+        },
+        "kind": {
+         "const": "human",
+         "type": "string"
+        }
+       },
+       "required": [
+        "kind",
+        "id"
+       ],
+       "type": "object"
+      },
+      {
+       "properties": {
+        "kind": {
+         "const": "module",
+         "type": "string"
+        },
+        "name": {
+         "type": "string"
+        }
+       },
+       "required": [
+        "kind",
+        "name"
+       ],
+       "type": "object"
+      },
+      {
+       "properties": {
+        "id": {
+         "$ref": "#/$defs/ConversationId"
+        },
+        "kind": {
+         "const": "conversation",
+         "type": "string"
+        }
+       },
+       "required": [
+        "kind",
+        "id"
+       ],
+       "type": "object"
+      },
+      {
+       "properties": {
+        "arbiter": {
+         "type": "boolean"
+        },
+        "depth": {
+         "minimum": 0,
+         "type": "integer"
+        },
+        "id": {
+         "type": "string"
+        },
+        "kind": {
+         "const": "session",
+         "type": "string"
+        },
+        "name": {
+         "type": [
+          "string",
+          "null"
+         ]
+        },
+        "parent": {
+         "anyOf": [
+          {
+           "$ref": "#/$defs/HumanParent"
+          },
+          {
+           "type": "null"
+          }
+         ]
+        },
+        "request": {
+         "type": "string"
+        }
+       },
+       "required": [
+        "kind",
+        "id",
+        "request"
+       ],
+       "type": "object"
+      },
+      {
+       "properties": {
+        "kind": {
+         "const": "external_writer",
+         "type": "string"
+        },
+        "label": {
+         "type": "string"
+        }
+       },
+       "required": [
+        "kind",
+        "label"
+       ],
+       "type": "object"
+      },
+      {
+       "properties": {
+        "kind": {
+         "const": "core",
+         "type": "string"
+        }
+       },
+       "required": [
+        "kind"
+       ],
+       "type": "object"
+      }
+     ]
+    },
+    "Brake": {
+     "properties": {
+      "at": {
+       "$ref": "#/$defs/Timestamp"
+      },
+      "reason": {
+       "type": "string"
+      },
+      "revision": {
+       "minimum": 0,
+       "type": "integer"
+      }
+     },
+     "required": [
+      "revision",
+      "reason",
+      "at"
+     ],
+     "type": "object"
+    },
+    "ConversationId": {
+     "type": "string"
+    },
+    "GoalStatus": {
+     "oneOf": [
+      {
+       "const": "active",
+       "type": "string"
+      },
+      {
+       "const": "paused",
+       "type": "string"
+      },
+      {
+       "const": "complete",
+       "type": "string"
+      }
+     ]
+    },
+    "HumanId": {
+     "type": "string"
+    },
+    "HumanParent": {
+     "additionalProperties": false,
+     "properties": {
+      "channel": {
+       "type": "string"
+      },
+      "human": {
+       "$ref": "#/$defs/HumanId"
+      },
+      "instruction": {
+       "type": "string"
+      }
+     },
+     "required": [
+      "instruction",
+      "human",
+      "channel"
+     ],
+     "type": "object"
+    },
+    "SessionId": {
+     "type": "string"
+    },
+    "Spend": {
+     "properties": {
+      "seconds": {
+       "minimum": 0,
+       "type": "integer"
+      },
+      "tokens": {
+       "minimum": 0,
+       "type": "integer"
+      }
+     },
+     "required": [
+      "tokens",
+      "seconds"
+     ],
+     "type": "object"
+    },
+    "Timestamp": {
+     "minimum": 0,
+     "type": "integer"
+    }
+   },
+   "properties": {
+    "accounting": {
+     "$ref": "#/$defs/Spend"
+    },
+    "braked": {
+     "anyOf": [
+      {
+       "$ref": "#/$defs/Brake"
+      },
+      {
+       "type": "null"
+      }
+     ]
+    },
+    "budget": {
+     "anyOf": [
+      {
+       "$ref": "#/$defs/Spend"
+      },
+      {
+       "type": "null"
+      }
+     ]
+    },
+    "conversation": {
+     "$ref": "#/$defs/ConversationId"
+    },
+    "native_goal_ref": {
+     "type": [
+      "string",
+      "null"
+     ]
+    },
+    "objective": {
+     "type": "string"
+    },
+    "paused_by": {
+     "anyOf": [
+      {
+       "$ref": "#/$defs/Author"
+      },
+      {
+       "type": "null"
+      }
+     ]
+    },
+    "revision": {
+     "minimum": 0,
+     "type": "integer"
+    },
+    "session": {
+     "$ref": "#/$defs/SessionId"
+    },
+    "status": {
+     "$ref": "#/$defs/GoalStatus"
+    },
+    "updated_at": {
+     "$ref": "#/$defs/Timestamp"
+    },
+    "updated_by": {
+     "$ref": "#/$defs/Author"
+    }
+   },
+   "required": [
+    "conversation",
+    "session",
+    "objective",
+    "revision",
+    "status",
+    "accounting",
+    "updated_by",
+    "updated_at"
+   ],
+   "type": "object"
+  },
+  "hold": {
+   "$defs": {
+    "ConversationId": {
+     "type": "string"
+    },
+    "HoldId": {
+     "type": "string"
+    },
+    "HoldScope": {
+     "oneOf": [
+      {
+       "properties": {
+        "id": {
+         "$ref": "#/$defs/ConversationId"
+        },
+        "kind": {
+         "const": "conversation",
+         "type": "string"
+        }
+       },
+       "required": [
+        "kind",
+        "id"
+       ],
+       "type": "object"
+      },
+      {
+       "properties": {
+        "id": {
+         "$ref": "#/$defs/SessionId"
+        },
+        "kind": {
+         "const": "session",
+         "type": "string"
+        }
+       },
+       "required": [
+        "kind",
+        "id"
+       ],
+       "type": "object"
+      }
+     ]
+    },
+    "SessionId": {
+     "type": "string"
+    },
+    "Timestamp": {
+     "minimum": 0,
+     "type": "integer"
+    }
+   },
+   "properties": {
+    "expires_at": {
+     "$ref": "#/$defs/Timestamp"
+    },
+    "id": {
+     "$ref": "#/$defs/HoldId"
+    },
+    "owner": {
+     "type": "string"
+    },
+    "reason": {
+     "type": "string"
+    },
+    "scope": {
+     "$ref": "#/$defs/HoldScope"
+    }
+   },
+   "required": [
+    "id",
+    "scope",
+    "owner",
+    "reason",
+    "expires_at"
+   ],
+   "type": "object"
+  },
+  "original": {
+   "$defs": {
+    "Attachment": {
+     "properties": {
+      "bytes": {
+       "minimum": 0,
+       "type": "integer"
+      },
+      "digest": {
+       "type": "string"
+      },
+      "media_type": {
+       "type": "string"
+      },
+      "name": {
+       "type": "string"
+      }
+     },
+     "required": [
+      "name",
+      "media_type",
+      "bytes",
+      "digest"
+     ],
+     "type": "object"
+    },
+    "AttemptId": {
+     "type": "string"
+    },
+    "Audience": {
+     "oneOf": [
+      {
+       "properties": {
+        "kind": {
+         "const": "everyone",
+         "type": "string"
+        }
+       },
+       "required": [
+        "kind"
+       ],
+       "type": "object"
+      },
+      {
+       "properties": {
+        "id": {
+         "$ref": "#/$defs/HumanId"
+        },
+        "kind": {
+         "const": "human",
+         "type": "string"
+        }
+       },
+       "required": [
+        "kind",
+        "id"
+       ],
+       "type": "object"
+      },
+      {
+       "properties": {
+        "id": {
+         "$ref": "#/$defs/ConversationId"
+        },
+        "kind": {
+         "const": "conversation",
+         "type": "string"
+        }
+       },
+       "required": [
+        "kind",
+        "id"
+       ],
+       "type": "object"
+      }
+     ]
+    },
+    "Author": {
+     "oneOf": [
+      {
+       "properties": {
+        "id": {
+         "$ref": "#/$defs/HumanId"
+        },
+        "kind": {
+         "const": "human",
+         "type": "string"
+        }
+       },
+       "required": [
+        "kind",
+        "id"
+       ],
+       "type": "object"
+      },
+      {
+       "properties": {
+        "kind": {
+         "const": "module",
+         "type": "string"
+        },
+        "name": {
+         "type": "string"
+        }
+       },
+       "required": [
+        "kind",
+        "name"
+       ],
+       "type": "object"
+      },
+      {
+       "properties": {
+        "id": {
+         "$ref": "#/$defs/ConversationId"
+        },
+        "kind": {
+         "const": "conversation",
+         "type": "string"
+        }
+       },
+       "required": [
+        "kind",
+        "id"
+       ],
+       "type": "object"
+      },
+      {
+       "properties": {
+        "arbiter": {
+         "type": "boolean"
+        },
+        "depth": {
+         "minimum": 0,
+         "type": "integer"
+        },
+        "id": {
+         "type": "string"
+        },
+        "kind": {
+         "const": "session",
+         "type": "string"
+        },
+        "name": {
+         "type": [
+          "string",
+          "null"
+         ]
+        },
+        "parent": {
+         "anyOf": [
+          {
+           "$ref": "#/$defs/HumanParent"
+          },
+          {
+           "type": "null"
+          }
+         ]
+        },
+        "request": {
+         "type": "string"
+        }
+       },
+       "required": [
+        "kind",
+        "id",
+        "request"
+       ],
+       "type": "object"
+      },
+      {
+       "properties": {
+        "kind": {
+         "const": "external_writer",
+         "type": "string"
+        },
+        "label": {
+         "type": "string"
+        }
+       },
+       "required": [
+        "kind",
+        "label"
+       ],
+       "type": "object"
+      },
+      {
+       "properties": {
+        "kind": {
+         "const": "core",
+         "type": "string"
+        }
+       },
+       "required": [
+        "kind"
+       ],
+       "type": "object"
+      }
+     ]
+    },
+    "ConsultationId": {
+     "type": "string"
+    },
+    "ConversationId": {
+     "type": "string"
+    },
+    "HumanId": {
+     "type": "string"
+    },
+    "HumanParent": {
+     "additionalProperties": false,
+     "properties": {
+      "channel": {
+       "type": "string"
+      },
+      "human": {
+       "$ref": "#/$defs/HumanId"
+      },
+      "instruction": {
+       "type": "string"
+      }
+     },
+     "required": [
+      "instruction",
+      "human",
+      "channel"
+     ],
+     "type": "object"
+    },
+    "InputKind": {
+     "oneOf": [
+      {
+       "properties": {
+        "kind": {
+         "const": "text",
+         "type": "string"
+        }
+       },
+       "required": [
+        "kind"
+       ],
+       "type": "object"
+      },
+      {
+       "properties": {
+        "kind": {
+         "const": "quoted_reply",
+         "type": "string"
+        },
+        "quoted": {
+         "type": "string"
+        }
+       },
+       "required": [
+        "kind",
+        "quoted"
+       ],
+       "type": "object"
+      },
+      {
+       "properties": {
+        "kind": {
+         "const": "voice_transcript",
+         "type": "string"
+        }
+       },
+       "required": [
+        "kind"
+       ],
+       "type": "object"
+      },
+      {
+       "properties": {
+        "kind": {
+         "const": "file",
+         "type": "string"
+        }
+       },
+       "required": [
+        "kind"
+       ],
+       "type": "object"
+      }
+     ]
+    },
+    "InterruptCause": {
+     "oneOf": [
+      {
+       "properties": {
+        "cause": {
+         "const": "requested",
+         "type": "string"
+        }
+       },
+       "required": [
+        "cause"
+       ],
+       "type": "object"
+      },
+      {
+       "properties": {
+        "cause": {
+         "const": "hold",
+         "type": "string"
+        }
+       },
+       "required": [
+        "cause"
+       ],
+       "type": "object"
+      },
+      {
+       "properties": {
+        "cause": {
+         "const": "worker_ended",
+         "type": "string"
+        }
+       },
+       "required": [
+        "cause"
+       ],
+       "type": "object"
+      },
+      {
+       "properties": {
+        "cause": {
+         "const": "quota_after_work",
+         "type": "string"
+        },
+        "observed_spend": {
+         "minimum": 0,
+         "type": "integer"
+        }
+       },
+       "required": [
+        "cause",
+        "observed_spend"
+       ],
+       "type": "object"
+      }
+     ]
+    },
+    "Obligation": {
+     "properties": {
+      "owner": {
+       "$ref": "#/$defs/ConversationId"
+      },
+      "state": {
+       "$ref": "#/$defs/ObligationState"
+      }
+     },
+     "required": [
+      "owner",
+      "state"
+     ],
+     "type": "object"
+    },
+    "ObligationState": {
+     "oneOf": [
+      {
+       "properties": {
+        "state": {
+         "const": "open",
+         "type": "string"
+        }
+       },
+       "required": [
+        "state"
+       ],
+       "type": "object"
+      },
+      {
+       "properties": {
+        "consultation": {
+         "$ref": "#/$defs/ConsultationId"
+        },
+        "state": {
+         "const": "awaiting_consultation",
+         "type": "string"
+        }
+       },
+       "required": [
+        "state",
+        "consultation"
+       ],
+       "type": "object"
+      },
+      {
+       "properties": {
+        "state": {
+         "const": "answered",
+         "type": "string"
+        },
+        "turn": {
+         "$ref": "#/$defs/TurnId"
+        }
+       },
+       "required": [
+        "state",
+        "turn"
+       ],
+       "type": "object"
+      },
+      {
+       "properties": {
+        "state": {
+         "const": "released",
+         "type": "string"
+        }
+       },
+       "required": [
+        "state"
+       ],
+       "type": "object"
+      }
+     ]
+    },
+    "OriginalId": {
+     "type": "string"
+    },
+    "Phase": {
+     "oneOf": [
+      {
+       "properties": {
+        "phase": {
+         "const": "queued",
+         "type": "string"
+        }
+       },
+       "required": [
+        "phase"
+       ],
+       "type": "object"
+      },
+      {
+       "properties": {
+        "phase": {
+         "const": "submitting",
+         "type": "string"
+        }
+       },
+       "required": [
+        "phase"
+       ],
+       "type": "object"
+      },
+      {
+       "properties": {
+        "phase": {
+         "const": "accepted",
+         "type": "string"
+        }
+       },
+       "required": [
+        "phase"
+       ],
+       "type": "object"
+      },
+      {
+       "properties": {
+        "phase": {
+         "const": "answered",
+         "type": "string"
+        }
+       },
+       "required": [
+        "phase"
+       ],
+       "type": "object"
+      },
+      {
+       "properties": {
+        "phase": {
+         "const": "retained_unsent",
+         "type": "string"
+        },
+        "reason": {
+         "$ref": "#/$defs/RefusalReason"
+        },
+        "retry_at": {
+         "$ref": "#/$defs/Timestamp"
+        }
+       },
+       "required": [
+        "phase",
+        "retry_at",
+        "reason"
+       ],
+       "type": "object"
+      },
+      {
+       "properties": {
+        "phase": {
+         "const": "uncertain",
+         "type": "string"
+        },
+        "since": {
+         "$ref": "#/$defs/Timestamp"
+        },
+        "told": {
+         "type": "boolean"
+        }
+       },
+       "required": [
+        "phase",
+        "since"
+       ],
+       "type": "object"
+      },
+      {
+       "properties": {
+        "cause": {
+         "$ref": "#/$defs/InterruptCause"
+        },
+        "phase": {
+         "const": "reconciliation",
+         "type": "string"
+        }
+       },
+       "required": [
+        "phase",
+        "cause"
+       ],
+       "type": "object"
+      },
+      {
+       "properties": {
+        "phase": {
+         "const": "interrupted",
+         "type": "string"
+        }
+       },
+       "required": [
+        "phase"
+       ],
+       "type": "object"
+      },
+      {
+       "properties": {
+        "phase": {
+         "const": "unanswered",
+         "type": "string"
+        },
+        "turn": {
+         "$ref": "#/$defs/TurnId"
+        }
+       },
+       "required": [
+        "phase",
+        "turn"
+       ],
+       "type": "object"
+      },
+      {
+       "properties": {
+        "action": {
+         "$ref": "#/$defs/ResolveAction"
+        },
+        "phase": {
+         "const": "resolved",
+         "type": "string"
+        }
+       },
+       "required": [
+        "phase",
+        "action"
+       ],
+       "type": "object"
+      }
+     ]
+    },
+    "Receipts": {
+     "properties": {
+      "incorporation": {
+       "anyOf": [
+        {
+         "$ref": "#/$defs/Timestamp"
+        },
+        {
+         "type": "null"
+        }
+       ]
+      },
+      "publication": {
+       "anyOf": [
+        {
+         "$ref": "#/$defs/Timestamp"
+        },
+        {
+         "type": "null"
+        }
+       ]
+      },
+      "reception": {
+       "$ref": "#/$defs/Timestamp"
+      }
+     },
+     "required": [
+      "reception"
+     ],
+     "type": "object"
+    },
+    "RefusalReason": {
+     "oneOf": [
+      {
+       "const": "quota",
+       "type": "string"
+      },
+      {
+       "const": "busy",
+       "type": "string"
+      },
+      {
+       "const": "unavailable",
+       "type": "string"
+      }
+     ]
+    },
+    "ResolveAction": {
+     "oneOf": [
+      {
+       "const": "settled",
+       "type": "string"
+      },
+      {
+       "const": "send_again",
+       "type": "string"
+      },
+      {
+       "const": "dismissed",
+       "type": "string"
+      }
+     ]
+    },
+    "ReturnAddress": {
+     "properties": {
+      "conversation": {
+       "type": "string"
+      },
+      "message": {
+       "type": [
+        "string",
+        "null"
+       ]
+      },
+      "surface": {
+       "$ref": "#/$defs/Surface"
+      }
+     },
+     "required": [
+      "surface",
+      "conversation"
+     ],
+     "type": "object"
+    },
+    "Surface": {
+     "oneOf": [
+      {
+       "const": "telegram",
+       "type": "string"
+      },
+      {
+       "const": "web",
+       "type": "string"
+      },
+      {
+       "const": "matrix",
+       "type": "string"
+      },
+      {
+       "const": "internal",
+       "type": "string"
+      }
+     ]
+    },
+    "SurfaceEnvelope": {
+     "properties": {
+      "chat_type": {
+       "type": [
+        "string",
+        "null"
+       ]
+      },
+      "files": {
+       "items": true,
+       "type": "array"
+      },
+      "forum_topic": {
+       "type": "boolean"
+      },
+      "raw": {}
+     },
+     "required": [
+      "raw"
+     ],
+     "type": "object"
+    },
+    "Timestamp": {
+     "minimum": 0,
+     "type": "integer"
+    },
+    "TurnId": {
+     "type": "string"
+    }
+   },
+   "properties": {
+    "attachments": {
+     "items": {
+      "$ref": "#/$defs/Attachment"
+     },
+     "type": "array"
+    },
+    "attempts": {
+     "items": {
+      "$ref": "#/$defs/AttemptId"
+     },
+     "type": "array"
+    },
+    "audience": {
+     "$ref": "#/$defs/Audience"
+    },
+    "author": {
+     "$ref": "#/$defs/Author"
+    },
+    "consultation": {
+     "anyOf": [
+      {
+       "$ref": "#/$defs/ConsultationId"
+      },
+      {
+       "type": "null"
+      }
+     ]
+    },
+    "conversation": {
+     "$ref": "#/$defs/ConversationId"
+    },
+    "declined_by": {
+     "items": {
+      "$ref": "#/$defs/TurnId"
+     },
+     "type": "array"
+    },
+    "dedup": {
+     "type": [
+      "string",
+      "null"
+     ]
+    },
+    "envelope": {
+     "anyOf": [
+      {
+       "$ref": "#/$defs/SurfaceEnvelope"
+      },
+      {
+       "type": "null"
+      }
+     ]
+    },
+    "id": {
+     "$ref": "#/$defs/OriginalId"
+    },
+    "kind": {
+     "$ref": "#/$defs/InputKind"
+    },
+    "obligation": {
+     "anyOf": [
+      {
+       "$ref": "#/$defs/Obligation"
+      },
+      {
+       "type": "null"
+      }
+     ]
+    },
+    "phase": {
+     "$ref": "#/$defs/Phase"
+    },
+    "receipts": {
+     "$ref": "#/$defs/Receipts"
+    },
+    "refers_to": {
+     "anyOf": [
+      {
+       "$ref": "#/$defs/OriginalId"
+      },
+      {
+       "type": "null"
+      }
+     ]
+    },
+    "return_address": {
+     "$ref": "#/$defs/ReturnAddress"
+    },
+    "surface": {
+     "$ref": "#/$defs/Surface"
+    },
+    "text": {
+     "type": "string"
+    }
+   },
+   "required": [
+    "id",
+    "conversation",
+    "author",
+    "surface",
+    "kind",
+    "text",
+    "attachments",
+    "return_address",
+    "audience",
+    "receipts",
+    "phase",
+    "attempts"
+   ],
+   "type": "object"
+  },
+  "session": {
+   "$defs": {
+    "ConversationId": {
+     "type": "string"
+    },
+    "FenceReason": {
+     "oneOf": [
+      {
+       "properties": {
+        "fence": {
+         "const": "uncertain",
+         "type": "string"
+        },
+        "original": {
+         "$ref": "#/$defs/OriginalId"
+        }
+       },
+       "required": [
+        "fence",
+        "original"
+       ],
+       "type": "object"
+      },
+      {
+       "properties": {
+        "fence": {
+         "const": "identity_refused",
+         "type": "string"
+        }
+       },
+       "required": [
+        "fence"
+       ],
+       "type": "object"
+      },
+      {
+       "properties": {
+        "fence": {
+         "const": "needs_probe",
+         "type": "string"
+        }
+       },
+       "required": [
+        "fence"
+       ],
+       "type": "object"
+      },
+      {
+       "properties": {
+        "fence": {
+         "const": "incompatible_contract",
+         "type": "string"
+        }
+       },
+       "required": [
+        "fence"
+       ],
+       "type": "object"
+      },
+      {
+       "properties": {
+        "fence": {
+         "const": "needs_conformance",
+         "type": "string"
+        }
+       },
+       "required": [
+        "fence"
+       ],
+       "type": "object"
+      },
+      {
+       "properties": {
+        "fence": {
+         "const": "identity_mismatch",
+         "type": "string"
+        },
+        "reported": {
+         "type": "string"
+        }
+       },
+       "required": [
+        "fence",
+        "reported"
+       ],
+       "type": "object"
+      },
+      {
+       "properties": {
+        "declared": {
+         "type": "string"
+        },
+        "fence": {
+         "const": "harness_mismatch",
+         "type": "string"
+        }
+       },
+       "required": [
+        "fence",
+        "declared"
+       ],
+       "type": "object"
+      },
+      {
+       "properties": {
+        "fence": {
+         "const": "open_failed",
+         "type": "string"
+        },
+        "reason": {
+         "type": "string"
+        }
+       },
+       "required": [
+        "fence",
+        "reason"
+       ],
+       "type": "object"
+      }
+     ]
+    },
+    "HarnessName": {
+     "type": "string"
+    },
+    "OriginalId": {
+     "type": "string"
+    },
+    "SessionId": {
+     "type": "string"
+    },
+    "SessionState": {
+     "oneOf": [
+      {
+       "properties": {
+        "state": {
+         "const": "opening",
+         "type": "string"
+        }
+       },
+       "required": [
+        "state"
+       ],
+       "type": "object"
+      },
+      {
+       "properties": {
+        "state": {
+         "const": "open",
+         "type": "string"
+        }
+       },
+       "required": [
+        "state"
+       ],
+       "type": "object"
+      },
+      {
+       "properties": {
+        "reason": {
+         "$ref": "#/$defs/FenceReason"
+        },
+        "state": {
+         "const": "fenced",
+         "type": "string"
+        }
+       },
+       "required": [
+        "state",
+        "reason"
+       ],
+       "type": "object"
+      },
+      {
+       "properties": {
+        "state": {
+         "const": "archived",
+         "type": "string"
+        }
+       },
+       "required": [
+        "state"
+       ],
+       "type": "object"
+      }
+     ]
+    }
+   },
+   "properties": {
+    "conversation": {
+     "$ref": "#/$defs/ConversationId"
+    },
+    "external_writes": {
+     "type": "boolean"
+    },
+    "harness": {
+     "$ref": "#/$defs/HarnessName"
+    },
+    "harness_version": {
+     "type": [
+      "string",
+      "null"
+     ]
+    },
+    "id": {
+     "$ref": "#/$defs/SessionId"
+    },
+    "identity": {
+     "type": [
+      "string",
+      "null"
+     ]
+    },
+    "native_session": {
+     "type": [
+      "string",
+      "null"
+     ]
+    },
+    "relocating_to": {
+     "type": [
+      "string",
+      "null"
+     ]
+    },
+    "revision": {
+     "minimum": 0,
+     "type": "integer"
+    },
+    "seed": {
+     "type": [
+      "string",
+      "null"
+     ]
+    },
+    "state": {
+     "$ref": "#/$defs/SessionState"
+    }
+   },
+   "required": [
+    "id",
+    "conversation",
+    "harness",
+    "revision",
+    "state",
+    "external_writes"
+   ],
+   "type": "object"
+  },
+  "topic": {
+   "$defs": {
+    "ConversationId": {
+     "type": "string"
+    },
+    "Surface": {
+     "oneOf": [
+      {
+       "const": "telegram",
+       "type": "string"
+      },
+      {
+       "const": "web",
+       "type": "string"
+      },
+      {
+       "const": "matrix",
+       "type": "string"
+      },
+      {
+       "const": "internal",
+       "type": "string"
+      }
+     ]
+    },
+    "Timestamp": {
+     "minimum": 0,
+     "type": "integer"
+    },
+    "TopicCreationId": {
+     "type": "string"
+    },
+    "TopicCreationState": {
+     "oneOf": [
+      {
+       "properties": {
+        "state": {
+         "const": "requested",
+         "type": "string"
+        }
+       },
+       "required": [
+        "state"
+       ],
+       "type": "object"
+      },
+      {
+       "properties": {
+        "since": {
+         "$ref": "#/$defs/Timestamp"
+        },
+        "state": {
+         "const": "creating",
+         "type": "string"
+        }
+       },
+       "required": [
+        "state",
+        "since"
+       ],
+       "type": "object"
+      },
+      {
+       "properties": {
+        "assign_error": {
+         "type": [
+          "string",
+          "null"
+         ]
+        },
+        "at": {
+         "$ref": "#/$defs/Timestamp"
+        },
+        "state": {
+         "const": "posted",
+         "type": "string"
+        },
+        "thread": {
+         "type": "string"
+        }
+       },
+       "required": [
+        "state",
+        "thread",
+        "at"
+       ],
+       "type": "object"
+      },
+      {
+       "properties": {
+        "at": {
+         "$ref": "#/$defs/Timestamp"
+        },
+        "state": {
+         "const": "created",
+         "type": "string"
+        },
+        "thread": {
+         "type": "string"
+        }
+       },
+       "required": [
+        "state",
+        "thread",
+        "at"
+       ],
+       "type": "object"
+      },
+      {
+       "properties": {
+        "reason": {
+         "type": "string"
+        },
+        "state": {
+         "const": "failed",
+         "type": "string"
+        }
+       },
+       "required": [
+        "state",
+        "reason"
+       ],
+       "type": "object"
+      },
+      {
+       "properties": {
+        "since": {
+         "$ref": "#/$defs/Timestamp"
+        },
+        "state": {
+         "const": "uncertain",
+         "type": "string"
+        }
+       },
+       "required": [
+        "state",
+        "since"
+       ],
+       "type": "object"
+      }
+     ]
+    },
+    "TurnId": {
+     "type": "string"
+    }
+   },
+   "properties": {
+    "call": {
+     "type": "string"
+    },
+    "conversation": {
+     "$ref": "#/$defs/ConversationId"
+    },
+    "created_at": {
+     "$ref": "#/$defs/Timestamp"
+    },
+    "id": {
+     "$ref": "#/$defs/TopicCreationId"
+    },
+    "name": {
+     "type": "string"
+    },
+    "state": {
+     "$ref": "#/$defs/TopicCreationState"
+    },
+    "stopped_while_posting": {
+     "type": "boolean"
+    },
+    "surface": {
+     "$ref": "#/$defs/Surface"
+    },
+    "told": {
+     "type": "boolean"
+    },
+    "told_unowned": {
+     "type": "boolean"
+    },
+    "turn": {
+     "anyOf": [
+      {
+       "$ref": "#/$defs/TurnId"
+      },
+      {
+       "type": "null"
+      }
+     ]
+    }
+   },
+   "required": [
+    "id",
+    "conversation",
+    "surface",
+    "name",
+    "call",
+    "state",
+    "created_at"
+   ],
+   "type": "object"
+  },
+  "turn": {
+   "$defs": {
+    "Audience": {
+     "oneOf": [
+      {
+       "properties": {
+        "kind": {
+         "const": "everyone",
+         "type": "string"
+        }
+       },
+       "required": [
+        "kind"
+       ],
+       "type": "object"
+      },
+      {
+       "properties": {
+        "id": {
+         "$ref": "#/$defs/HumanId"
+        },
+        "kind": {
+         "const": "human",
+         "type": "string"
+        }
+       },
+       "required": [
+        "kind",
+        "id"
+       ],
+       "type": "object"
+      },
+      {
+       "properties": {
+        "id": {
+         "$ref": "#/$defs/ConversationId"
+        },
+        "kind": {
+         "const": "conversation",
+         "type": "string"
+        }
+       },
+       "required": [
+        "kind",
+        "id"
+       ],
+       "type": "object"
+      }
+     ]
+    },
+    "ConsultationId": {
+     "type": "string"
+    },
+    "ConversationId": {
+     "type": "string"
+    },
+    "EarlyStop": {
+     "properties": {
+      "can_continue": {
+       "type": "boolean"
+      },
+      "deadline": {
+       "type": "boolean"
+      },
+      "reason": {
+       "type": "string"
+      }
+     },
+     "required": [
+      "reason"
+     ],
+     "type": "object"
+    },
+    "HumanId": {
+     "type": "string"
+    },
+    "InterruptCause": {
+     "oneOf": [
+      {
+       "properties": {
+        "cause": {
+         "const": "requested",
+         "type": "string"
+        }
+       },
+       "required": [
+        "cause"
+       ],
+       "type": "object"
+      },
+      {
+       "properties": {
+        "cause": {
+         "const": "hold",
+         "type": "string"
+        }
+       },
+       "required": [
+        "cause"
+       ],
+       "type": "object"
+      },
+      {
+       "properties": {
+        "cause": {
+         "const": "worker_ended",
+         "type": "string"
+        }
+       },
+       "required": [
+        "cause"
+       ],
+       "type": "object"
+      },
+      {
+       "properties": {
+        "cause": {
+         "const": "quota_after_work",
+         "type": "string"
+        },
+        "observed_spend": {
+         "minimum": 0,
+         "type": "integer"
+        }
+       },
+       "required": [
+        "cause",
+        "observed_spend"
+       ],
+       "type": "object"
+      }
+     ]
+    },
+    "InterruptReason": {
+     "oneOf": [
+      {
+       "const": "human",
+       "type": "string"
+      },
+      {
+       "const": "hold",
+       "type": "string"
+      },
+      {
+       "const": "deadline",
+       "type": "string"
+      }
+     ]
+    },
+    "OriginalId": {
+     "type": "string"
+    },
+    "RefusalReason": {
+     "oneOf": [
+      {
+       "const": "quota",
+       "type": "string"
+      },
+      {
+       "const": "busy",
+       "type": "string"
+      },
+      {
+       "const": "unavailable",
+       "type": "string"
+      }
+     ]
+    },
+    "ResultPart": {
+     "properties": {
+      "audience": {
+       "anyOf": [
+        {
+         "$ref": "#/$defs/Audience"
+        },
+        {
+         "type": "null"
+        }
+       ]
+      },
+      "text": {
+       "type": "string"
+      }
+     },
+     "required": [
+      "text"
+     ],
+     "type": "object"
+    },
+    "SessionId": {
+     "type": "string"
+    },
+    "Timestamp": {
+     "minimum": 0,
+     "type": "integer"
+    },
+    "TurnFile": {
+     "properties": {
+      "audience": {
+       "anyOf": [
+        {
+         "$ref": "#/$defs/Audience"
+        },
+        {
+         "type": "null"
+        }
+       ]
+      },
+      "bytes": {
+       "minimum": 0,
+       "type": "integer"
+      },
+      "digest": {
+       "type": "string"
+      },
+      "media_type": {
+       "type": "string"
+      },
+      "name": {
+       "type": "string"
+      },
+      "path": {
+       "type": "string"
+      }
+     },
+     "required": [
+      "path",
+      "name",
+      "media_type",
+      "bytes",
+      "digest"
+     ],
+     "type": "object"
+    },
+    "TurnId": {
+     "type": "string"
+    },
+    "TurnKind": {
+     "oneOf": [
+      {
+       "properties": {
+        "kind": {
+         "const": "originals",
+         "type": "string"
+        }
+       },
+       "required": [
+        "kind"
+       ],
+       "type": "object"
+      },
+      {
+       "properties": {
+        "goal_revision": {
+         "minimum": 0,
+         "type": "integer"
+        },
+        "kind": {
+         "const": "continuation",
+         "type": "string"
+        }
+       },
+       "required": [
+        "kind",
+        "goal_revision"
+       ],
+       "type": "object"
+      }
+     ]
+    },
+    "TurnResult": {
+     "oneOf": [
+      {
+       "properties": {
+        "files": {
+         "items": {
+          "$ref": "#/$defs/TurnFile"
+         },
+         "type": "array"
+        },
+        "parts": {
+         "items": {
+          "$ref": "#/$defs/ResultPart"
+         },
+         "type": "array"
+        },
+        "result": {
+         "const": "completed",
+         "type": "string"
+        }
+       },
+       "required": [
+        "result",
+        "parts"
+       ],
+       "type": "object"
+      },
+      {
+       "properties": {
+        "reason": {
+         "$ref": "#/$defs/RefusalReason"
+        },
+        "reset": {
+         "anyOf": [
+          {
+           "$ref": "#/$defs/Timestamp"
+          },
+          {
+           "type": "null"
+          }
+         ]
+        },
+        "result": {
+         "const": "refused_before_work",
+         "type": "string"
+        }
+       },
+       "required": [
+        "result",
+        "reason"
+       ],
+       "type": "object"
+      },
+      {
+       "properties": {
+        "cause": {
+         "$ref": "#/$defs/InterruptCause"
+        },
+        "parts": {
+         "items": {
+          "$ref": "#/$defs/ResultPart"
+         },
+         "type": "array"
+        },
+        "result": {
+         "const": "interrupted",
+         "type": "string"
+        }
+       },
+       "required": [
+        "result",
+        "cause"
+       ],
+       "type": "object"
+      },
+      {
+       "properties": {
+        "result": {
+         "const": "uncertain",
+         "type": "string"
+        }
+       },
+       "required": [
+        "result"
+       ],
+       "type": "object"
+      }
+     ]
+    },
+    "TurnState": {
+     "oneOf": [
+      {
+       "properties": {
+        "state": {
+         "const": "preparing",
+         "type": "string"
+        }
+       },
+       "required": [
+        "state"
+       ],
+       "type": "object"
+      },
+      {
+       "properties": {
+        "state": {
+         "const": "running",
+         "type": "string"
+        }
+       },
+       "required": [
+        "state"
+       ],
+       "type": "object"
+      },
+      {
+       "properties": {
+        "state": {
+         "const": "recovering",
+         "type": "string"
+        }
+       },
+       "required": [
+        "state"
+       ],
+       "type": "object"
+      },
+      {
+       "properties": {
+        "state": {
+         "const": "withdrawn",
+         "type": "string"
+        }
+       },
+       "required": [
+        "state"
+       ],
+       "type": "object"
+      },
+      {
+       "properties": {
+        "at": {
+         "$ref": "#/$defs/Timestamp"
+        },
+        "result": {
+         "$ref": "#/$defs/TurnResult"
+        },
+        "state": {
+         "const": "finished",
+         "type": "string"
+        }
+       },
+       "required": [
+        "state",
+        "result",
+        "at"
+       ],
+       "type": "object"
+      }
+     ]
+    }
+   },
+   "properties": {
+    "consultations": {
+     "items": {
+      "$ref": "#/$defs/ConsultationId"
+     },
+     "type": "array"
+    },
+    "conversation": {
+     "$ref": "#/$defs/ConversationId"
+    },
+    "deadline": {
+     "$ref": "#/$defs/Timestamp"
+    },
+    "heard": {
+     "items": {
+      "maxItems": 2,
+      "minItems": 2,
+      "prefixItems": [
+       {
+        "$ref": "#/$defs/OriginalId"
+       },
+       {
+        "minimum": 0,
+        "type": "integer"
+       }
+      ],
+      "type": "array"
+     },
+     "type": "array"
+    },
+    "id": {
+     "$ref": "#/$defs/TurnId"
+    },
+    "interrupt_requested": {
+     "maxItems": 2,
+     "minItems": 2,
+     "prefixItems": [
+      {
+       "$ref": "#/$defs/Timestamp"
+      },
+      {
+       "$ref": "#/$defs/InterruptReason"
+      }
+     ],
+     "type": [
+      "array",
+      "null"
+     ]
+    },
+    "kind": {
+     "$ref": "#/$defs/TurnKind"
+    },
+    "messages": {
+     "minimum": 0,
+     "type": "integer"
+    },
+    "originals": {
+     "items": {
+      "$ref": "#/$defs/OriginalId"
+     },
+     "type": "array"
+    },
+    "progress": {
+     "items": {
+      "type": "string"
+     },
+     "type": "array"
+    },
+    "read": {
+     "items": {
+      "$ref": "#/$defs/OriginalId"
+     },
+     "type": "array"
+    },
+    "refused": {
+     "items": {
+      "type": [
+       "string",
+       "null"
+      ]
+     },
+     "type": "array"
+    },
+    "rest_requested": {
+     "anyOf": [
+      {
+       "$ref": "#/$defs/Timestamp"
+      },
+      {
+       "type": "null"
+      }
+     ]
+    },
+    "session": {
+     "$ref": "#/$defs/SessionId"
+    },
+    "started_at": {
+     "$ref": "#/$defs/Timestamp"
+    },
+    "state": {
+     "$ref": "#/$defs/TurnState"
+    },
+    "stopped_early": {
+     "anyOf": [
+      {
+       "$ref": "#/$defs/EarlyStop"
+      },
+      {
+       "type": "null"
+      }
+     ]
+    },
+    "unread": {
+     "items": {
+      "$ref": "#/$defs/OriginalId"
+     },
+     "type": "array"
+    }
+   },
+   "required": [
+    "id",
+    "session",
+    "conversation",
+    "kind",
+    "originals",
+    "state",
+    "started_at",
+    "deadline",
+    "progress",
+    "consultations"
+   ],
+   "type": "object"
+  }
+ },
+ "events": [
+  "original_received",
+  "phase_changed",
+  "turn_started",
+  "turn_finished",
+  "delivery",
+  "goal_changed",
+  "continuation_decided",
+  "consultation_opened",
+  "consultation_closed",
+  "stop_changed",
+  "harness_selected",
+  "session_renewed",
+  "session_state",
+  "relocated",
+  "topic",
+  "rest_requested",
+  "hold"
+ ],
+ "release": "613a0115 (origin/master before #1810 and #1822)"
+}

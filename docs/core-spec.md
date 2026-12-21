@@ -932,7 +932,9 @@ or the adapter's configuration, never from the harness's ambient environment
 `late_text(id, turn?, text)` (1.6), `message(turn, number, text)` and
 `silent(turn)` (1.7, optional), `steer_read(attempt)` and the `unread` flag
 of a steer's answer (1.12, optional, *Words before work* above),
-`compacted(turn?)` (1.13, optional). A
+`compacted(turn?)` (1.13, optional),
+`health {context_tokens?, context_window?, resume_bytes?, thread_refused?}`
+(1.14, optional, *Session renewal* below). A
 completed `outcome` may carry `files` (1.9, *Files* above). `outcome` is the only terminal
 event; a missing outcome after exposure is `uncertain`. Quota is an `outcome` of
 kind `refused_before_work` or a `probe` field; the adapter never chooses another
@@ -977,6 +979,151 @@ lost:
 - A goal continuation carries the objective in full on the first one of a
   worker, when the revision changes and after a compaction; otherwise a short
   reference to the revision and `goal_get`.
+
+#### Session renewal (1.14, #1822)
+
+A native session can outgrow what its harness handles well: compactions lose
+context, a resume payload grows past comfort, the context stays at its window,
+or the provider refuses the whole thread. The renewal is the core's, the same
+for every harness.
+
+- **Measure.** An adapter sends what its harness tells, and never guesses:
+  each compaction is its `compacted` event (1.13, #1802), counted once per
+  event; `health` carries `context_tokens`/`context_window` at most once per
+  turn, `resume_bytes` where the harness tells what it reads to resume,
+  `replay_bytes` where the adapter only sees a replay near a resume
+  (advisory: shown, never a trigger), `refused_content` for the running turn
+  refused before any work for its content, and `thread_refused` only where
+  the provider states it for the thread. The core keeps the latest of each on
+  the session (`observe`: `conversations[].health`). The controller's
+  `renew {later?}` lets the conversation ask for its renewal, or postpone a
+  coming one once.
+
+  | Harness | Reports | Cannot report |
+  |---|---|---|
+  | Claude (`sdk`, `agent-sdk`) | context of the turn's last model call (input, cache and output tokens of its usage) and the window (`modelUsage[].contextWindow` of the result); each `compact_boundary` | resume bytes (it resumes from its local transcript, no relay limit); a refusal of the thread (its refusals are per turn) |
+  | Codex (`app-server`) | `last.totalTokens` and `modelContextWindow` of the turn's last `thread/tokenUsage/updated`; each compaction once (its `contextCompaction` item, and `thread/compacted` alone where no item came); `refused_content` for the running turn refused as flagged content with no step, word or started tool before (outcome `refused_before_work`; a typed quota stays a quota, a refusal after work or after a tool started stays uncertain). Only the running turn's end and error count: a `turn/completed` that comes before the running turn has its native id waits for it and is dropped if it is an earlier turn's; an error counts only for the turn it names, a later one of another turn replaces nothing, and one that names no turn counts for none (the end stays uncertain) | resume bytes (the app-server does not tell them); a refusal of the thread as such |
+  | Antigravity (ACP) | the last `usage_update` (`used`/`size`) of a prompt; `replay_bytes`: the bytes of a successful `session/load` replay, a different stream from the relay's own payload (#1820), so advisory | compactions (ACP tells none); a refusal of the thread (its refusals are not typed) |
+
+- **A refused thread** is the core's to tell, from `refused_content`: two
+  turns in a row refused that way, each carrying messages no earlier turn of
+  the streak carried (`CONTENT_THREAD`). A retry of the same message proves
+  nothing; anything else in between (a busy harness, a completed turn, any
+  other refusal) ends the streak, and a word for no running turn counts for
+  nothing. Each such refusal keeps its messages for a retry; a message
+  refused `CONTENT_REFUSALS` (3) times in a session, the last time for its
+  content too, is *held*: kept for the human, told once, and not sent again
+  by itself. Only a content refusal of the attempt at hand makes it held: a
+  quota or a busy harness later keeps its own reset or backoff, whatever the
+  count. Its count is its own: a completed turn settles only the messages it
+  carried, so other messages' successes in between neither reset it nor end
+  it (they end the thread's streak). It is stored `unanswered` (its last
+  turn had nothing for it) with the mark `held` (`observe`:
+  `originals[].held`), so a release without the mark neither sends it nor
+  waits for it and lets its human resolve it; it is no part of the core's
+  record. A held message keeps a goal from continuing until the human
+  decides, and the notice names the ways out: `/renew` (the human's renewal
+  sends again the messages held *when they asked*, and says so; one held
+  later waits for their next decision), `/dismiss` (settles every held
+  message unsent, says so, and the goal goes on), or `resolve` of the one
+  message (`dismissed` or `send_again`); sending it again in other words is
+  a new message. No automatic renewal sends a held message. Messages of one
+  turn are told by address: the held ones in one notice, those that wait
+  for a retry in another, with their times. Neither the human's notice nor the next prompt carries the
+  provider's words.
+- **Policy.** Thresholds per harness name (`*` for all) in the entry's
+  `core.renewal`; defaults: 3 compactions, 48 MiB of `resume_bytes`, 900‰ of
+  the window for 3 reports in a row, a refusal of the thread at once. The
+  renewal is marked due (`conversations[].renewal_due`).
+- **No loop.** A session serves `min_turns` (3) completed turns before the
+  policy renews it (one for a refused thread), and at most `max_automatic`
+  (3) automatic renewals of a conversation happen within `window_hours`
+  (24). Past either limit after a renewal, the policy stops for that
+  conversation, the human is told once (`renewal_stalled` in `observe`), and
+  `/renew` still renews. Served turns are derived from the stored turns at
+  every open, so a store of an earlier release counts what it served.
+- **Warning.** Once per approach (a signal within `warn_turns` projected
+  turns, 3, or past `warn_permille` of its threshold, 800‰; one compaction
+  before the last), the human is told ("Session renewal coming …") and the
+  conversation reads a short notice in its next turn (originals or the core's
+  goal resume) to finish or park its work, save lessons to DMK and coordinate.
+  The notice stays until a turn that carries it is committed: a turn refused
+  or withdrawn before gives it to the next one. The human's `/renew later`
+  or the conversation's `renew {later: true}` postpones it once, by
+  `postpone_turns` (3) completed turns; after that nothing advises postponing
+  again.
+- **At rest only.** A due renewal waits for the conversation to be at rest:
+  no turn, nothing in flight, no stop and no hold. A stop or a hold keeps
+  everything as it is, a handover already written too, until it is
+  released; a continuation request is refused (`held`) meanwhile. Then the
+  core runs one turn of its own (a turn of no originals marked `handover`):
+  the conversation writes its continuity handover (work state, open threads,
+  decisions, where files live; lessons go to DMK). A compaction's record
+  goes with it as with any prompt. Nothing is steered into it, a queued
+  human message is told why it waits, and its answer is delivered to nobody;
+  it is bounded (16 KiB) and stopped after `handover_max_ms` (15 min).
+- **Renewal.** The new session (next revision, same harness) is seeded with
+  the core's continuity seed, the handover, and the core's record of the
+  conversation with the human (#1810's block, 12 KiB, under
+  `[Gateway record of this conversation]`; what waits to be sent is left out,
+  it comes as messages); where the handover turn fails (refused, cut,
+  uncertain, empty, too slow), with the seed, the record and why. The old
+  session is archived read-only, `session_renewed {by, reason, handover}` is
+  journaled and the human is told. After a refused thread, the messages
+  the old session retains for a refusal of their content (their latest
+  attempt's, not an earlier one) are sent again at once; every other retry keeps its time (a quota's reset, a busy
+  harness's backoff), and a held message stays held unless the renewal is
+  the human's. A goal that was running (its last step a completed
+  continuation, or a resume armed) is resumed; one whose step waits for a
+  human, a reconciliation or a quota reset keeps waiting, handover turns
+  aside. A session that does not open (fenced) is renewed from the seed
+  directly, also only once no stop or hold keeps it. The human's `/renew`
+  takes the same path from every surface; the operator's `renew_session`
+  renews at once (#1818).
+- **Rollback.** What renewal stores reads in the releases before it, and
+  they do nothing with the handover: the handover turn is stored under a
+  document kind of its own (`handover_turn`) that those releases do not
+  load, so after a crash they neither recover a running handover nor
+  publish the outcome a kit journaled for it, and no goal history of theirs
+  meets one (an earlier goal step's wait holds). Every other mark is a
+  field they ignore, and no event of a kind they do not know is journaled.
+  `crates/daimon-core/tests/rollback.rs` checks every step against the
+  schemas of 613a0115 and c9ec6138 (`tests/fixtures/release-<rev>-store.json`),
+  and `scripts/rollback_previous_release.sh REV [PARENT]` runs release REV's
+  own core on the stores it leaves: a running handover with its journaled
+  outcome (nothing delivered, the next message served), the three goal waits
+  after a finished handover (no step run, the quota's at its reset), and a
+  held message (not sent by itself; dismissed or sent again by its human).
+  The script works in a directory of its own under PARENT and removes only
+  that, and the worktree it added (`scripts/rollback_previous_release_test.sh`).
+  One thing an earlier release cannot do right is a held message: it sees an
+  ordinary unanswered one and, after a compaction, quotes it in its
+  continuity record (twice, at dfd9ecc4) without the human's say. So no
+  entry with a held message is moved to such a release: `daimon-entry
+  store-features` names what a release's stores may hold (`held-originals`),
+  `scripts/core_rollback_guard.py STORE RELEASE_DIR` reads that line from the
+  release's binary and refuses (exit 3; exit 4, also a refusal, when the store
+  cannot be read), and the deploy script leaves the entry on the release it
+  runs for the human to decide: pinned there (and reloaded) before `current`
+  moves, checked again once the entry is confirmed stopped, and moved later
+  by `deploy-core.sh --resume`, which touches only the entries left. A unit
+  that cannot be inspected, a stop, reload or recovery that fails is a
+  failure (exit 5), never a switch. Off a release with the wake class (#1840)
+  onto one without it, the deploy also needs that entry's `/v1/health` to say
+  `rollback.safe == true` at rest, right before its stop, and, once its writer
+  and relay are stopped, the source release's `daimon-entry rollback-safe` to
+  say the same of the quiescent store (`Core::inspect` over `Store::read_only`,
+  no recovery run, nothing written); anything else starts it again where it
+  ran, a failure (`docs/runbooks/core-rewrite-switch-on.md` 6a). An automatic
+  rollback goes to exactly the release the failed deploy replaced, or fails. The previous-release script
+  checks both: the earlier core quoting the held text after a compaction,
+  and the guard refusing that store for it and allowing it for this one.
+  A store-level marker that earlier cores refuse to open was not chosen: those
+  releases cannot be changed, and a store they cannot open is a fenced session
+  and a failed deploy, which rolls every entry back.
+  A conversation bundle (engine handover) carries a handover turn under
+  `handover_turn` too, which an earlier core refuses to import; imports
+  between versions are not part of this claim.
 
 ### A.4 Minimal reference harness and conformance suite
 

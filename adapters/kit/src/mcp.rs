@@ -39,6 +39,8 @@ fn tools() -> Value {
               "visibility": { "type": "string", "enum": ["private", "shared"] } }), &["to", "question"]) },
         { "name": "create_topic", "description": "Create a topic on this conversation's surface (a Telegram forum topic in its chat), owned by the new core from its first moment. No human message is needed. The reply names the creation; how it ended (the new topic's thread, a refusal, or an unknown outcome) comes back to this conversation as a message of the core. Provisioning its entry is a separate host step.", "annotations": writes,
           "inputSchema": obj(json!({ "name": { "type": "string", "maxLength": 128 } }), &["name"]) },
+        { "name": "renew", "description": "Renew this conversation's native session at its next rest: you first write a continuity handover, which the new session starts from. With later=true, postpone a coming automatic renewal once instead.", "annotations": writes,
+          "inputSchema": obj(json!({ "later": { "type": "boolean" } }), &[]) },
         { "name": "status", "description": "Check that this session's adapter is reachable.", "annotations": reads,
           "inputSchema": obj(json!({}), &[]) },
     ])

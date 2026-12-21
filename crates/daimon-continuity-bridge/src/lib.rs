@@ -330,6 +330,7 @@ pub fn old_to_core(m1: &Value, target: &Target) -> Result<ConversationBundle, Br
             external_writes: false,
             relocating_to: None,
             compacted: None,
+            health: daimon_core::model::SessionHealth::default(),
         },
     )?;
     put(
@@ -349,6 +350,7 @@ pub fn old_to_core(m1: &Value, target: &Target) -> Result<ConversationBundle, Br
             external_writes: false,
             relocating_to: None,
             compacted: None,
+            health: daimon_core::model::SessionHealth::default(),
         },
     )?;
     let workspace = session_row
@@ -378,6 +380,9 @@ pub fn old_to_core(m1: &Value, target: &Target) -> Result<ConversationBundle, Br
             arbiter: false,
             // The entry sets it at every start (#1779 review).
             home_surface: None,
+            renewal: None,
+            renewals: Vec::new(),
+            renewal_stalled: None,
         },
     )?;
     // The topic's durable stop decides whether it is stopped (crosscheck 7a
@@ -502,6 +507,7 @@ pub fn old_to_core(m1: &Value, target: &Target) -> Result<ConversationBundle, Br
                 phase,
                 attempts: Vec::new(),
                 declined_by: Vec::new(),
+                held: false,
                 wake: daimon_core::model::WakeClass::Evidence,
                 dedup: Some(format!("tg:{update}")),
                 envelope: Some(SurfaceEnvelope::telegram(&payload)),
@@ -1238,6 +1244,7 @@ fn original(
         phase,
         attempts: Vec::new(),
         declined_by: Vec::new(),
+        held: false,
         wake: daimon_core::model::WakeClass::Evidence,
         dedup: Some(dedup),
         envelope: None,

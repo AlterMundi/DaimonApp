@@ -54,8 +54,8 @@ use std::time::{Duration, Instant};
 
 use daimon_core::contract::{
     AdapterConfig, AdapterEvent, CONTRACT_VERSION, ContinuationDecision, ControllerOp,
-    ControllerReply, Descriptor, GoalView, IdentityCheck, ProbeResult, RecoveredTurn, Request,
-    SteerAck, TurnInput,
+    ControllerReply, Descriptor, GoalView, HealthReport, IdentityCheck, ProbeResult, RecoveredTurn,
+    Request, SteerAck, TurnInput,
 };
 use daimon_core::ids::{AttemptId, ConversationId, HumanId, RequestId, SessionId, TurnId};
 use daimon_core::model::{
@@ -102,6 +102,14 @@ struct Directives {
     steer_ack_late: bool,
     draft: Option<String>,
     file: Option<String>,
+    /// #1822: the harness compacts this many times, reports this resume
+    /// size, or refuses every prompt of the thread from now on for its
+    /// content (one with a history).
+    compactions: Option<u32>,
+    resume_mib: Option<u64>,
+    refuse_thread: bool,
+    /// The session's own renewal call: `renew=now` or `renew=later`.
+    renew: Option<bool>,
 }
 
 fn parse(text: &str) -> Directives {
@@ -149,6 +157,10 @@ fn parse(text: &str) -> Directives {
                 "steer_ack_late" => d.steer_ack_late = true,
                 "draft" => d.draft = Some(value),
                 "file" => d.file = Some(value),
+                "compactions" => d.compactions = value.parse().ok(),
+                "resume_mib" => d.resume_mib = value.parse().ok(),
+                "refuse_thread" => d.refuse_thread = true,
+                "renew" => d.renew = Some(value == "later"),
                 _ => {}
             }
         }
@@ -217,6 +229,9 @@ struct NativeRecord {
     tool_steps: bool,
     #[serde(default)]
     finish_after: Option<u32>,
+    /// The provider refuses this native thread as a whole (#1822).
+    #[serde(default)]
+    refuses: bool,
 }
 
 struct Current {
@@ -636,6 +651,45 @@ impl Fixture {
             });
             return;
         }
+        for _ in 0..directives.compactions.unwrap_or(0) {
+            Self::emit(&AdapterEvent::Compacted {
+                turn: Some(turn.clone()),
+            });
+        }
+        if let Some(mib) = directives.resume_mib {
+            Self::emit(&AdapterEvent::Health {
+                health: HealthReport {
+                    resume_bytes: Some(mib * 1024 * 1024),
+                    ..HealthReport::default()
+                },
+            });
+        }
+        // Only a thread with a history is refused as a whole: the message
+        // that carried the directive is taken in a new one.
+        if directives.refuse_thread && !self.record.refuses && !self.record.history.is_empty() {
+            self.record.refuses = true;
+            self.persist();
+        }
+        if self.record.refuses {
+            // Each turn is refused for its content; whether that is the
+            // thread's is the core's to tell (two different messages).
+            Self::emit(&AdapterEvent::Health {
+                health: HealthReport {
+                    refused_content: Some(true),
+                    ..HealthReport::default()
+                },
+            });
+            Self::emit(&AdapterEvent::Outcome {
+                turn,
+                result: TurnResult::RefusedBeforeWork {
+                    reason: RefusalReason::Unavailable,
+                    reset: None,
+                },
+                ran_tool: Some(false),
+                stopped_early: None,
+            });
+            return;
+        }
         if directives.busy_once && self.once("busy", &first) {
             Self::emit(&AdapterEvent::Outcome {
                 turn,
@@ -807,6 +861,16 @@ impl Fixture {
                 call,
                 turn: Some(turn.clone()),
                 op: ControllerOp::GoalClear,
+            });
+        }
+        if let Some(later) = c.directives.renew {
+            let call = RequestId::new(self.next("call"));
+            self.calls.insert(call.clone(), turn.clone());
+            c.waiting += 1;
+            Self::emit(&AdapterEvent::ControllerCall {
+                call,
+                turn: Some(turn.clone()),
+                op: ControllerOp::Renew { later },
             });
         }
         if let Some(name) = c.directives.create_topic.clone() {

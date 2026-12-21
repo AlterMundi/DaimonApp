@@ -12,8 +12,8 @@ use crate::events::EventKind;
 use crate::ids::{ConversationId, OriginalId, SessionId, Timestamp, TurnId};
 use crate::model::{
     Attempt, Author, Consultation, Delivery, DeliveryKind, DeliveryState, EarlyStop, Goal, Hold,
-    InputKind, KeptText, LoopPause, Obligation, Phase, Receipts, SessionState, Shown, Surface,
-    TurnKind, TurnResult, TurnState,
+    InputKind, KeptText, LoopPause, Obligation, Phase, Receipts, Renewal, SessionHealth,
+    SessionState, Shown, Surface, TurnKind, TurnResult, TurnState,
 };
 
 /// Everything observable about the core's state.
@@ -79,6 +79,15 @@ pub struct ConversationView {
     /// The harness compacted its context at this time, and the continuity
     /// block that repairs it has not reached it yet (#1802).
     pub compacted: Option<crate::ids::Timestamp>,
+    /// The current session's size and health signals and the renewal
+    /// policy's marks on them (#1822).
+    pub health: SessionHealth,
+    /// A renewal of the session that is due (`renewal_due`), with its
+    /// handover turn once that started (#1822).
+    pub renewal_due: Option<Renewal>,
+    /// Automatic renewal stopped for this conversation: why, as its human
+    /// was told (the policy's limit on renewals in a row).
+    pub renewal_stalled: Option<String>,
 }
 
 /// One original.
@@ -112,6 +121,9 @@ pub struct OriginalView {
     pub receipts: Receipts,
     /// Surface dedup key.
     pub dedup: Option<String>,
+    /// Held for its human after the provider refused it for its content
+    /// too often (#1822): its outcome is `unanswered`.
+    pub held: bool,
 }
 
 /// One turn's answer to one original, as authored: its parts in order, all
@@ -259,6 +271,8 @@ fn surface_receipt(o: &crate::model::Original) -> Option<SurfaceReceipt> {
         Phase::Answered if o.receipts.publication.is_some() => ReceiptStage::Answered,
         Phase::Answered => ReceiptStage::Incorporated,
         Phase::RetainedUnsent { .. } => ReceiptStage::Held,
+        // Held for its human after the provider's refusals (#1822).
+        Phase::Unanswered { .. } if o.held => ReceiptStage::Held,
         Phase::Uncertain { .. } | Phase::Reconciliation { .. } | Phase::Unanswered { .. } => {
             ReceiptStage::Failed
         }
@@ -295,6 +309,8 @@ pub struct TurnView {
     pub session: SessionId,
     /// Continuation or originals.
     pub continuation: bool,
+    /// The core's handover turn before a session renewal (#1822).
+    pub handover: bool,
     /// State name.
     pub state: String,
     /// Result, once written.
@@ -608,6 +624,9 @@ impl Core {
                         .and_then(|g| g.waiting.as_ref())
                         .map(crate::model::GoalWait::describe),
                     kept_texts: c.kept_texts.clone(),
+                    health: session.map(|s| s.health.clone()).unwrap_or_default(),
+                    renewal_due: c.renewal.clone(),
+                    renewal_stalled: c.renewal_stalled.clone(),
                 }
             })
             .collect();
@@ -655,6 +674,7 @@ impl Core {
                     answers: answers.len(),
                     receipts: o.receipts.clone(),
                     dedup: o.dedup.clone(),
+                    held: o.held,
                 }
             })
             .collect();
@@ -666,6 +686,7 @@ impl Core {
                 conversation: t.conversation.clone(),
                 session: t.session.clone(),
                 continuation: matches!(t.kind, TurnKind::Continuation { .. }),
+                handover: t.handover,
                 state: match &t.state {
                     TurnState::Preparing => "preparing",
                     TurnState::Running => "running",

@@ -9,8 +9,8 @@ use std::time::{Duration, Instant};
 
 use daimon_core::contract::{
     AdapterConfig, AdapterEvent, CONTRACT_VERSION, Capabilities, ContinuationDecision,
-    ControllerOp, ControllerReply, Descriptor, GoalView, IdentityCheck, ProbeResult, RecoveredTurn,
-    Request, SteerAck, TurnInput, WaitCondition,
+    ControllerOp, ControllerReply, Descriptor, GoalView, HealthReport, IdentityCheck, ProbeResult,
+    RecoveredTurn, Request, SteerAck, TurnInput, WaitCondition,
 };
 use daimon_core::files::Root;
 use daimon_core::ids::{AttemptId, ConversationId, RequestId, SessionId, TurnId};
@@ -199,6 +199,11 @@ pub enum Native {
     /// The harness compacted its context by itself (1.13, #1802): earlier
     /// messages are now its own summary.
     Compacted,
+    /// Size and health signals of the native session (contract 1.14,
+    /// #1822): sent to the core as they are. A backend sends what its harness
+    /// told, at most once per turn for the context (the policy counts reports
+    /// near the window), and never guesses.
+    Health(HealthReport),
     /// The harness changed its own goal (a model tool): the session's
     /// controller call for it.
     Controller(ControllerOp),
@@ -652,6 +657,10 @@ pub(crate) struct Active {
     granted: Option<u64>,
     draft: String,
     worked: bool,
+    /// A tool started in it (ended or not): it may have had effects, so a
+    /// refusal after that is no refusal before work (#1822, review r2 of
+    /// #1838).
+    tool_started: bool,
     spend: Spend,
     progress_at: Option<Instant>,
     progress_pending: bool,
@@ -680,6 +689,7 @@ impl Active {
             granted: None,
             draft: String::new(),
             worked: false,
+            tool_started: false,
             spend: Spend {
                 tokens: 0,
                 seconds: 0,
@@ -1873,6 +1883,9 @@ impl<B: Backend> Driver<B> {
             Native::ToolStart(id) => {
                 self.tools.insert(id.clone());
                 let turn = if self.in_turn() {
+                    if let Some(a) = self.turn.as_mut() {
+                        a.tool_started = true;
+                    }
                     self.turn.as_ref().map(|a| a.id.clone())
                 } else {
                     self.outside = true;
@@ -1978,6 +1991,7 @@ impl<B: Backend> Driver<B> {
                 }
             }
             Native::Refused(end) => self.refused(end),
+            Native::Health(health) => Kit::emit(&AdapterEvent::Health { health }),
             Native::StopHook(token) => self.stop_hook(token),
             Native::Gone => {
                 if self.turn.as_ref().is_some_and(|a| a.due.is_some()) {
@@ -2227,7 +2241,7 @@ impl<B: Backend> Driver<B> {
             a.ended = true;
             return;
         }
-        let worked = a.worked || !a.parts.is_empty() || !a.draft.is_empty();
+        let worked = a.worked || a.tool_started || !a.parts.is_empty() || !a.draft.is_empty();
         let spend = a.spend.tokens;
         let result = match end {
             End::Completed => {
@@ -2477,6 +2491,9 @@ impl<B: Backend> Driver<B> {
                 }
             },
             "create_topic" => ControllerOp::CreateTopic { name: s("name") },
+            "renew" => ControllerOp::Renew {
+                later: args["later"].as_bool().unwrap_or(false),
+            },
             "consult" => ControllerOp::Consult {
                 to: ConversationId::new(s("to")),
                 question: s("question"),

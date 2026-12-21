@@ -839,6 +839,105 @@ def j20_codex_read():
         e.close()
 
 
+# ---- R1822: controlled session renewal on every production route ------------
+RENEWAL_CORE = {'turn_deadline_ms': 15000, 'interrupt_grace_ms': 1000, 'retry_backoff_ms': 400,
+                'renewal': {'*': {'max_compactions': 1, 'context_reports': 1, 'min_turns': 1}}}
+
+
+def topic_of(obs):
+    return next(c for c in obs['conversations'] if c['id'] == 'topic')
+
+
+def renewal_signal(route):
+    """What the route's harness reports that reaches a threshold (#1822):
+    Claude and Codex a compaction, Antigravity its context near the window."""
+    return 'usage=95/100' if route.startswith('acp-') else 'compact=1'
+
+
+def renewal_threshold(route):
+    """Threshold → (never during the turn) → handover → renew → the work
+    continues in the new native session, seeded with the handover."""
+    e = entry(route, core=RENEWAL_CORE)
+    try:
+        u1, _ = e.bot.send(*TOPIC, 'Before the renewal')
+        obs = tg_settled(e, u1)
+        old = topic_of(obs)['session']
+        u2, _ = e.bot.send(*TOPIC, f'Long work [fixture:{renewal_signal(route)},slow=2500]')
+        if route.startswith('acp-'):
+            # ACP tells the context with the prompt's end: due at rest.
+            e.wait('running', lambda o: any(t['state'] == 'running' and t['conversation'] == 'topic'
+                                            for t in o['turns']), timeout=20)
+            assert topic_of(e.observe())['renewal_due'] is None
+        else:
+            e.wait('due while the turn runs', lambda o: topic_of(o)['renewal_due'] is not None
+                   and any(t['state'] == 'running' and t['conversation'] == 'topic' for t in o['turns']), timeout=20)
+        obs = e.observe()
+        assert topic_of(obs)['session'] == old and not any(t['handover'] for t in obs['turns']), 'renewed mid-turn'
+        tg_settled(e, u2)
+        obs = e.wait('renewed', lambda o: topic_of(o)['revision'] == 2 and topic_of(o)['session_state'] == 'open', timeout=40)
+        handover = [t for t in obs['turns'] if t['handover']]
+        assert len(handover) == 1 and handover[0]['result']['result'] == 'completed', handover
+        assert shown(e, TOPIC, 'It starts from a handover the conversation wrote.', timeout=20), 'the human was not told'
+        u3, _ = e.bot.send(*TOPIC, 'After the renewal')
+        obs = tg_settled(e, u3)
+        new = [r for r in records(e) if any('After the renewal' in h['text'] for h in r['history'])]
+        # The old messages are not given again as messages: only quoted by
+        # the core's record in the seed.
+        assert len(new) == 1 and not any(h['text'].startswith('human:100 (from Telegram): Before the renewal')
+                                         for h in new[0]['history']), new
+        seeded = (new[0].get('seed') or '') + ''.join(h['text'] for h in new[0]['history'])
+        assert '[Handover you wrote before the renewal]' in seeded, 'the new session lacks the handover'
+        assert '[Gateway record of this conversation]' in seeded, 'the new session lacks the record'
+        if route == 'acp-antigravity':
+            # A resume reads the session again: its size is reported.
+            e.restart()
+            u4, _ = e.bot.send(*TOPIC, 'After the restart')
+            tg_settled(e, u4)
+            # The replay, advisory: shown, never a trigger.
+            obs = e.wait('replay size', lambda o: (topic_of(o)['health'].get('replay_bytes') or 0) > 0, timeout=20)
+            assert not topic_of(obs)['health'].get('resume_bytes'), topic_of(obs)['health']
+        check_j1_invariants(e, obs)
+    finally:
+        e.close()
+
+
+def renewal_refused(route):
+    """The provider refuses the handover turn: the core's seed stands in, and
+    the human is told why. Codex classifies a whole-thread refusal itself."""
+    e = entry(route, core=RENEWAL_CORE)
+    try:
+        u1, _ = e.bot.send(*TOPIC, 'First')
+        tg_settled(e, u1)
+        if route == 'codex':
+            # Codex refuses every prompt of the thread before any work as
+            # flagged content: one message, retried, is that message's; a
+            # second, different one refused too is the thread's (the core
+            # tells, from the adapter's refusals of turns).
+            u3, _ = e.bot.send(*TOPIC, 'Flagged [fixture:flagged]')
+            e.wait('kept', lambda o: (e.telegram_original(o, u3) or {}).get('outcome') == 'retained_unsent',
+                   timeout=20)
+            assert topic_of(e.observe())['revision'] == 1, 'one refused message renewed the thread'
+            u5, _ = e.bot.send(*TOPIC, 'Another message')
+        else:
+            u3, _ = e.bot.send(*TOPIC, f'Last [fixture:{renewal_signal(route)},refuse_next]')
+        obs = e.wait('renewed', lambda o: topic_of(o)['revision'] == 2, timeout=40)
+        handover = [t for t in obs['turns'] if t['handover']]
+        assert handover and handover[0]['result']['result'] != 'completed', handover
+        assert shown(e, TOPIC, 'No handover could be written', timeout=20), 'the human was not told why'
+        obs = tg_settled(e, u3) if route == 'codex' else e.observe()
+        if route == 'codex':
+            obs = tg_settled(e, u5)
+            assert shown(e, TOPIC, 'refuses this native thread'), 'not the thread refusal'
+            assert not shown(e, TOPIC, 'cybersecurity', timeout=1), 'the provider words reached the human'
+        u4, _ = e.bot.send(*TOPIC, 'In the new session')
+        obs = tg_settled(e, u4)
+        new = [r for r in records(e) if any('In the new session' in h['text'] for h in r['history'])]
+        assert len(new) == 1 and 'No handover could be written' in (new[0].get('seed') or '') + new[0]['history'][0]['text'], new
+        check_j1_invariants(e, obs)
+    finally:
+        e.close()
+
+
 def main():
     cases = []
     for r in ('claude-sdk', 'claude-agent-sdk', 'codex'):
@@ -875,6 +974,10 @@ def main():
                   (f'J13 {r}', lambda r=r: j13(r)), (f'J14 {r}', lambda r=r: j14(r)),
                   (f'J15 {r}', lambda r=r: j15(r)), (f'J16 {r}', lambda r=r: j16(r)),
                   (f'J18 {r}', lambda r=r: j18(r))]
+    for r in ('claude-sdk', 'claude-agent-sdk', 'codex', 'acp-antigravity'):
+        if r in SELECTED:
+            cases.append((f'R1822 {r}: threshold, handover, renewal, the work goes on', lambda r=r: renewal_threshold(r)))
+            cases.append((f'R1822 {r}: a refused handover falls back to the core seed', lambda r=r: renewal_refused(r)))
     only = os.environ.get('CORE_JOURNEY_CASE')
     cases = [c for c in cases if not only or only in c[0]]
     failed = []

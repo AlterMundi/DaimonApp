@@ -10,6 +10,7 @@ use base64::engine::general_purpose::STANDARD;
 use daimon_adapter_kit::{
     End, Kit, Msg, Native, OpenReq, Picture, Proc, SteerAnswer, Waited, bridge,
 };
+use daimon_core::contract::HealthReport;
 use daimon_core::ids::{AttemptId, ConversationId};
 use daimon_core::model::Spend;
 use serde_json::{Value, json};
@@ -133,6 +134,9 @@ pub struct Sdk {
     working: bool,
     /// The pictures of this turn's messages, by the text they go with.
     pictures: HashMap<String, Vec<Value>>,
+    /// Tokens in the context at the latest model call of the session's own
+    /// (not a subagent's), told with the turn's result (#1822).
+    context: Option<u64>,
 }
 
 /// The most picture bytes one message carries, as in the old engine. Claude
@@ -758,6 +762,16 @@ impl Sdk {
                 } else {
                     self.works();
                     self.message = v["message"]["id"].as_str().unwrap_or_default().into();
+                    let u = &v["message"]["usage"];
+                    if u.is_object() {
+                        let n = |k: &str| u[k].as_u64().unwrap_or(0);
+                        self.context = Some(
+                            n("input_tokens")
+                                + n("cache_read_input_tokens")
+                                + n("cache_creation_input_tokens")
+                                + n("output_tokens"),
+                        );
+                    }
                     let content = &v["message"]["content"];
                     let tools = transcript::tools(content, "tool_use", "id");
                     let ran = !tools.is_empty();
@@ -847,11 +861,28 @@ impl Sdk {
                     out.extend(self.said(&v["result"]));
                 }
                 self.last.clear();
+                out.extend(self.health(v));
                 out.push(Native::Ended(end));
             }
             _ => {}
         }
         out
+    }
+
+    /// The context of the turn's last model call and the model's window, as
+    /// its result tells them (#1822), once per turn.
+    fn health(&mut self, result: &Value) -> Option<Native> {
+        let window = result["modelUsage"]
+            .as_object()
+            .and_then(|m| m.values().filter_map(|u| u["contextWindow"].as_u64()).max());
+        let context = self.context.take();
+        (context.is_some() || window.is_some()).then(|| {
+            Native::Health(HealthReport {
+                context_tokens: context,
+                context_window: window,
+                ..HealthReport::default()
+            })
+        })
     }
 
     /// The turn's final text as its end gives it: part of the answer unless
