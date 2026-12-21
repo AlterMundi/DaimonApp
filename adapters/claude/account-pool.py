@@ -548,12 +548,45 @@ def copy_private(source, target):
         raise
 
 
-def export_session(source_root, target_root, workspace, native):
+# A copy of a history written to within this time may still have its writer.
+WRITER_QUIET_SECONDS = 10 * 60
+
+
+def open_elsewhere(path):
+    """Whether a process of this user holds this file open."""
+    wanted = os.path.realpath(path)
+    for fd in Path("/proc").glob("[0-9]*/fd/*"):
+        try:
+            if os.readlink(fd) == wanted:
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def set_aside(path, now):
+    """Move a file or directory aside under a free `.diverged-` name; never delete it."""
+    stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime(now))
+    for n in range(1000):
+        aside = path.with_name(f"{path.name}.diverged-{stamp}" + (f"-{n}" if n else ""))
+        if not (aside.exists() or aside.is_symlink()):
+            path.rename(aside)
+            return aside
+    raise HistoryConflict("No free name to set a diverged native transcript aside")
+
+
+def export_session(source_root, target_root, workspace, native, *, unpinned_target=False, now=None):
     """Copy one native session's local history into another slot on this host.
 
-    The source stays intact. A target copy is replaced only when it is an
-    earlier prefix of the same transcript, as after a previous handoff.
+    The source stays intact. A target copy is replaced when it is an earlier
+    prefix of the same transcript, as after a previous handoff. One that
+    diverges (a copy left by a process that was cut mid-line) is set aside
+    under a `.diverged-` name and the history copied, only where the caller
+    proved the session is not pinned to the target (`unpinned_target`) and no
+    writer could still be active on it: nobody holds it open and nothing
+    wrote it for WRITER_QUIET_SECONDS. Otherwise it is refused.
     """
+    now = int(time.time()) if now is None else now
     _, source, source_dir = transcript_paths(source_root, workspace, native)
     _, target, target_dir = transcript_paths(target_root, workspace, native)
     if source.resolve(strict=True) != source or not owned_regular(source):
@@ -563,7 +596,12 @@ def export_session(source_root, target_root, workspace, native):
             raise HistoryConflict("Unexpected native transcript in the target slot")
         size = target.stat().st_size
         if size > source.stat().st_size or digest(target) != digest(source, size):
-            raise HistoryConflict("The target slot holds a diverged native transcript")
+            if (not unpinned_target or now - target.stat().st_mtime < WRITER_QUIET_SECONDS
+                    or open_elsewhere(target)):
+                raise HistoryConflict("The target slot holds a diverged native transcript")
+            set_aside(target, now)
+            if target_dir.is_dir() and not target_dir.is_symlink():
+                set_aside(target_dir, now)
     copy_private(source, target)
     if source_dir.is_dir() and not source_dir.is_symlink():
         for path in sorted(source_dir.rglob("*")):
@@ -1769,7 +1807,9 @@ def hand_off(pool, *, home, workspace, native, origin, target, reason="quota", n
         try:
             source_root = config_root(pin[1], home)
             target_root = config_root(account["configurationDirectory"], home)
-            export_session(source_root, target_root, workspace, native)
+            # The pin is on the origin (checked above, in this transaction):
+            # a diverged copy on the target has no writer of this session.
+            export_session(source_root, target_root, workspace, native, unpinned_target=True, now=now)
         except (OSError, ValueError, HistoryConflict):
             return refused({"reason": "claude_continuation_history_unverified"})
         db.execute("UPDATE pins SET email=?, config=?, binary=? WHERE native=?",

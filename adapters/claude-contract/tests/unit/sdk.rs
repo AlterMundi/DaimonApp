@@ -1,0 +1,193 @@
+use serde_json::json;
+
+use super::{Sdk, Task, background_tasks, echoes, keep_cut, notification, woken_by};
+use crate::pool::Cut;
+use daimon_adapter_kit::Native;
+
+fn cut(why: &str) -> Cut {
+    Cut {
+        why: why.into(),
+        from: "s1".into(),
+        to: "s2".into(),
+    }
+}
+
+fn file(name: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("seat-cut-{}-{name}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("seat-cut.json");
+    let _ = std::fs::remove_file(&file);
+    file
+}
+
+#[test]
+fn a_move_that_cut_nothing_keeps_nothing() {
+    let f = file("nothing");
+    keep_cut(&f, &cut("quota"), &[], false).unwrap();
+    assert!(!f.exists());
+}
+
+/// Each task is told by its own ids, so that what Claude says of it goes
+/// where that work belonged; a second cut adds to the first.
+#[test]
+fn what_a_move_cut_is_kept_and_told_by_its_own_ids() {
+    let tasks = background_tasks(&json!([
+        { "task_id": "t1", "task_type": "local_agent", "description": " Review the PR ", "tool_use_id": "toolu_1" },
+        { "task_id": "t2", "task_type": "local_bash" },
+    ]));
+    assert_eq!(
+        tasks[0],
+        Task {
+            id: "t1".into(),
+            tool: Some("toolu_1".into()),
+            described: "Review the PR (local_agent)".into()
+        }
+    );
+    let f = file("told");
+    keep_cut(&f, &cut("quota"), &tasks[..1], false).unwrap();
+    keep_cut(&f, &cut("quota"), &tasks, true).unwrap();
+    let kept: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&f).unwrap()).unwrap();
+    assert_eq!(kept["tasks"].as_array().unwrap().len(), 2, "{kept}");
+    let text = notification(&kept);
+    assert!(
+        text.contains("ran out of quota") && text.contains("Review the PR (local_agent)"),
+        "{text}"
+    );
+    assert!(text.contains("the reply you were writing"), "{text}");
+    let woke: Vec<Native> = woken_by(&text).collect();
+    assert!(
+        matches!(&woke[..], [Native::Woken(Some(t)), Native::Woken(None), Native::Woken(None)] if t == "toolu_1"),
+        "{woke:?}"
+    );
+}
+
+fn background(n: &[Native]) -> Vec<Vec<String>> {
+    n.iter()
+        .filter_map(|n| match n {
+            Native::Background(t) => Some(t.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Claude Code lists its background tasks: the core is told of each list,
+/// and a task's notification ends that task even before the next list.
+#[test]
+fn background_tasks_are_reported_and_a_notification_ends_its_task() {
+    let mut sdk = Sdk::default();
+    let listed = sdk.background_frame(&json!({
+        "type": "system", "subtype": "background_tasks_changed",
+        "tasks": [
+            { "task_id": "t1", "task_type": "local_agent", "description": "Review the PR" },
+            { "task_id": "t2", "task_type": "local_bash" },
+        ],
+    }));
+    assert_eq!(
+        background(&listed),
+        vec![vec![
+            "Review the PR (local_agent)".to_string(),
+            "local_bash t2".to_string()
+        ]]
+    );
+    let woke = sdk.background_frame(&json!({
+        "type": "system", "subtype": "task_notification",
+        "task_id": "t1", "tool_use_id": "toolu_1", "status": "completed",
+    }));
+    assert!(matches!(woke.first(), Some(Native::Woken(Some(t))) if t == "toolu_1"));
+    assert_eq!(background(&woke), vec![vec!["local_bash t2".to_string()]]);
+    // A notification of a task not listed changes nothing.
+    let other = sdk.background_frame(&json!({
+        "type": "system", "subtype": "task_notification", "task_id": "t9",
+    }));
+    assert!(background(&other).is_empty());
+    let none = sdk.background_frame(&json!({
+        "type": "system", "subtype": "background_tasks_changed", "tasks": [],
+    }));
+    assert_eq!(background(&none), vec![Vec::<String>::new()]);
+}
+
+/// Claude's process dies while the adapter lives: its background tasks
+/// died with it, and the core is told before the process is gone.
+#[test]
+fn a_dead_process_leaves_no_background_work() {
+    let mut sdk = Sdk::default();
+    sdk.background_frame(&json!({
+        "type": "system", "subtype": "background_tasks_changed",
+        "tasks": [{ "task_id": "t1", "description": "agent" }],
+    }));
+    let out = sdk.process_ended();
+    assert_eq!(background(&out), vec![Vec::<String>::new()]);
+    assert!(matches!(out.last(), Some(Native::Gone)));
+    assert!(sdk.idle());
+    // Nothing was pending: only the end.
+    assert_eq!(sdk.process_ended().len(), 1);
+}
+
+/// The list a move keeps is the one the core is told of (#1798): a task that
+/// ended (its notification) is not told as cut, and a cut keeps the tool ids.
+#[test]
+fn a_move_keeps_the_background_list_the_core_was_told() {
+    let mut sdk = Sdk::default();
+    sdk.background_frame(&json!({
+        "type": "system", "subtype": "background_tasks_changed",
+        "tasks": [
+            { "task_id": "t1", "task_type": "local_agent", "description": "Review", "tool_use_id": "toolu_1" },
+            { "task_id": "t2", "task_type": "local_bash", "tool_use_id": "toolu_2" },
+        ],
+    }));
+    sdk.background_frame(&json!({
+        "type": "system", "subtype": "task_notification", "task_id": "t2", "tool_use_id": "toolu_2",
+    }));
+    let f = file("list");
+    keep_cut(&f, &cut("quota"), &sdk.background, false).unwrap();
+    let kept: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&f).unwrap()).unwrap();
+    let text = notification(&kept);
+    assert!(
+        text.contains("<tool-use-id>toolu_1</tool-use-id>"),
+        "{text}"
+    );
+    assert!(!text.contains("toolu_2"), "{text}");
+}
+
+/// The end of the Claude a move cut tells the core its background work is
+/// over, once, unless a newer Claude listed work of its own.
+#[test]
+fn the_end_of_a_cut_claude_ends_its_background_work() {
+    let mut sdk = Sdk {
+        cut_generation: Some(7),
+        ..Sdk::default()
+    };
+    assert_eq!(background(&sdk.exited(7)), vec![Vec::<String>::new()]);
+    assert!(sdk.exited(7).is_empty());
+    sdk.cut_generation = Some(8);
+    sdk.background_frame(&json!({
+        "type": "system", "subtype": "background_tasks_changed",
+        "tasks": [{ "task_id": "n1", "description": "new" }],
+    }));
+    assert!(sdk.exited(8).is_empty());
+}
+
+fn echo(blocks: &[&str], text: &str) -> bool {
+    let blocks: Vec<String> = blocks.iter().map(|b| (*b).to_string()).collect();
+    echoes(&blocks, text)
+}
+
+#[test]
+fn the_same_text_is_an_echo_however_its_blocks_are_joined() {
+    assert!(echo(&["Done."], "Done."));
+    assert!(echo(&["\n  Done.\n"], "Done."));
+    assert!(echo(&["One", "Two"], "OneTwo"));
+    assert!(echo(&["One", "Two"], "One\nTwo"));
+    assert!(echo(&["One", "Two"], "One\n\nTwo"));
+    assert!(echo(&["Same", "Same"], "Same\n\nSame"));
+}
+
+#[test]
+fn spaces_that_mean_something_make_another_text() {
+    assert!(!echo(&["print(\"a b\")"], "print(\"ab\")"));
+    assert!(!echo(&["if x:\n    y()\nz()"], "if x:\n    y()\n    z()"));
+    assert!(!echo(&["x()"], "    x()"));
+    assert!(!echo(&["Same", "Same"], "Same"));
+}

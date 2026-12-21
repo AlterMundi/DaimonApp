@@ -57,8 +57,25 @@ def unblock(broker, pool, native):
         broker.clear_move_block(db, native, "served", int(time.time()))
 
 
-def take(broker, pool, *, native, home, workspace, started, idle, human):
-    """The session's own seat while it has quota, or else the one it moved to."""
+def stay(broker, pool, native, current):
+    """The session keeps the seat it is on, which has quota: an early move
+    waits for the next turn boundary, or did not commit."""
+    with broker.Transaction(pool) as db:
+        broker.touch(db, native, current["email"], int(time.time()))
+    return current
+
+
+def take(broker, pool, *, native, home, workspace, started, idle, human, busy=False):
+    """The session's own seat while it has quota, or else the one it moved to.
+
+    `idle`: Claude runs nothing that its end would cut. `busy`: Claude has
+    subagents or commands in the background, or is inside a native turn of
+    its own. An early move waits while Claude is busy: its seat still has
+    quota, so nothing is cut for it. A move that is due while Claude is not
+    idle is otherwise answered with `cut` and the seats: the adapter ends
+    Claude, records what ran, and asks again (#1794). That is a seat that is
+    out, whose work cannot go on anyway, or an early move at the end of a
+    native turn (its Stop hook), which cuts nothing."""
     def history(account):
         return broker.transcript_paths(account["configurationDirectory"], workspace, native)[1]
 
@@ -70,15 +87,24 @@ def take(broker, pool, *, native, home, workspace, started, idle, human):
     # holds its history.
     original = max(held, key=lambda a: history(a).stat().st_size, default=None)
     session = {"home": home, "workspace": workspace, "native": native}
+    # Early moves (the pool's `proactiveMoves`): past the broker's threshold
+    # (80 % used, more with a fast burn) toward a seat with 15 points more
+    # headroom. The broker keeps every rule of it.
     chosen = broker.select_account(
         pool, **session, resumed=bool(held), sdk=True, humanOriginal=human,
         original=original and {**original, "binary": pool["binary"]},
-        allowHandoff=True, allowProactive=False)
+        allowHandoff=True, allowProactive=True)
     offer = chosen.get("handoff")
-    if offer and not idle:
-        # Its own work keeps it on a seat that is out. The broker counts for
-        # how long, and alerts past its bound (#1666).
-        tell(lambda: broker.move_blocked(pool, native, "session_not_idle"))
+    early = bool(offer) and offer.get("reason") == "headroom"
+    if offer and not idle and early and busy:
+        chosen, offer = stay(broker, pool, native, offer["from"]), None
+    elif offer and not idle:
+        return {"cut": "headroom" if early else "quota", "from": offer["from"].get("slot"),
+                "to": offer["to"]["slot"]}
+    elif early:
+        moved = broker.hand_off(pool, **session, origin=offer["from"]["email"], target=offer["to"]["email"],
+                                reason="headroom")
+        chosen = stay(broker, pool, native, offer["from"]) if "reason" in moved else moved
     elif offer:
         transfer = broker.begin_transfer(
             pool, native=native, decision=offer["decision"], origin=offer["from"]["slot"], target=offer["to"]["slot"])
@@ -86,10 +112,8 @@ def take(broker, pool, *, native, home, workspace, started, idle, human):
             pool, **session, origin=offer["from"]["email"], target=offer["to"]["email"],
             decision=offer["decision"], transfer=transfer)
     if "reason" in chosen:
-        # Work in the background keeps the session where it is, and may end
-        # long before the seat's reset: no time is given then.
         resets = (chosen.get("decision") or {}).get("resetsAt") or chosen.get("resetsAt")
-        return {"refused": chosen["reason"], "resetsAt": resets if idle else None}
+        return {"refused": chosen["reason"], "resetsAt": resets}
     tell(lambda: unblock(broker, pool, native))
     path = history(chosen)
     account = next(a for a in pool["accounts"] if a["slot"] == chosen["slot"])

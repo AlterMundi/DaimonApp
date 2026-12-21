@@ -119,9 +119,13 @@ for example `ai003`.
   `projects/<workspace>/<session>.jsonl` and the session directory
   (subagents) into the target slot, verifies the copy, moves the pin and
   records a transition. The same native session resumes with `--resume` on
-  the new slot. The original copy stays in place. A diverged target copy, a
-  missing transcript or a raced pin leave everything unchanged and retain
-  the input as `not_submitted`.
+  the new slot. The original copy stays in place. A diverged target copy
+  that cannot have a writer (the pin is on the origin, nobody holds it open,
+  nothing wrote it for 10 minutes: a copy left by a process cut mid-line) is
+  set aside as `<session>.jsonl.diverged-<UTC stamp>`, never deleted, and the
+  move goes on. A diverged copy that may still have a writer, a missing
+  transcript or a raced pin leave everything unchanged and retain the input
+  as `not_submitted`.
 - **Console restart after a pool move.** The broker records Gateway's previous
   scope in the transaction that advances the session pin after verifying the
   transcript copy. The receipt follows consecutive moves and matches only

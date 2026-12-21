@@ -41,6 +41,10 @@ pub struct Session<'a> {
     pub started: bool,
     /// Claude does nothing that its end would cut: it may move.
     pub idle: bool,
+    /// Claude has subagents or commands in the background, or is inside a
+    /// native turn of its own (one its background work woke): an early move
+    /// waits until it is not.
+    pub busy: bool,
     /// A person wrote what it is about to answer (the pool's breaker).
     pub human: bool,
 }
@@ -52,6 +56,25 @@ pub struct Session<'a> {
 struct Out {
     account: String,
     until: u64,
+}
+
+/// A move that is due while Claude works (#1794): its work is cut, the
+/// session moves, and the work is taken up again on the new seat.
+pub struct Cut {
+    /// `headroom` (an early move, past the pool's threshold) or `quota` (the
+    /// seat is out).
+    pub why: String,
+    /// The slots, as the pool names them (never the account).
+    pub from: String,
+    pub to: String,
+}
+
+/// The seat a turn takes.
+pub struct Taken {
+    /// Claude must start again: another seat, or its work was cut.
+    pub moved: bool,
+    /// The history the seat holds.
+    pub transcript: Option<String>,
 }
 
 /// Where Claude runs.
@@ -247,12 +270,20 @@ impl Pool {
 
     /// Takes the session's seat for a turn and puts it in the harness's
     /// environment, once what the provider said of it is recorded. Returns
-    /// whether the seat is another one than before, and the history it holds.
+    /// whether Claude must start again, and the history the seat holds.
+    ///
+    /// Called at a turn boundary only. Where a move is due while Claude works,
+    /// `cut` ends Claude with its background work first (#1794), once what
+    /// ran is kept: where it cannot be, nothing is cut and the turn is
+    /// refused before work. The seat is
+    /// then asked for again, for a Claude that runs nothing, and the history
+    /// is copied only once no process writes it.
     pub fn take(
         &mut self,
         args: &mut Args,
         session: &Session<'_>,
-    ) -> Result<(bool, Option<String>), Refusal> {
+        cut: impl FnOnce(&Cut) -> Result<(), String>,
+    ) -> Result<Taken, Refusal> {
         // Claude files a history under the directory it really runs in.
         let workspace = std::fs::canonicalize(session.workspace)
             .unwrap_or_else(|_| session.workspace.to_path_buf());
@@ -262,23 +293,46 @@ impl Pool {
         let human = (!self.held_up || session.idle || !session.human).then_some(session.human);
         self.held_up = false;
         let take = json!({ "native": session.native, "home": self.home, "workspace": workspace, "started": session.started,
-                           "idle": session.idle, "human": human });
-        let answer = match self.recall() {
-            Ok(()) => self
-                .tell(&take)
-                .unwrap_or_else(|| json!({ "refused": "the account pool does not answer" })),
-            Err(e) => {
-                eprintln!("which seats are out: {}: {e}", self.kept.display());
-                json!({ "refused": "what is known of the seats cannot be read" })
+                           "idle": session.idle, "busy": session.busy, "human": human });
+        let mut answer = self.answer(&take);
+        let mut was_cut = false;
+        if let (Some(why), Some(to)) = (answer["cut"].as_str(), answer["to"].as_str()) {
+            let from = answer["from"].as_str().unwrap_or("its seat");
+            let c = Cut {
+                why: why.into(),
+                from: from.into(),
+                to: to.into(),
+            };
+            eprintln!(
+                "rotating seat: {} on {} -> {}; its work is cut and resumed",
+                if c.why == "quota" {
+                    "quota exhausted"
+                } else {
+                    "quota nearly used"
+                },
+                c.from,
+                c.to
+            );
+            if let Err(e) = cut(&c) {
+                // What runs could not be kept: nothing is ended for the move,
+                // and the turn gets no seat until it can be.
+                eprintln!("no Claude seat: the work a move would cut cannot be kept: {e}");
+                self.held_up = !session.idle;
+                return Err((RefusalReason::Unavailable, None));
             }
-        };
+            was_cut = true;
+            // The breaker counted this turn already: the second ask leaves it out.
+            let again = json!({ "native": session.native, "home": self.home, "workspace": workspace,
+                                "started": session.started, "idle": true, "busy": false, "human": null });
+            answer = self.answer(&again);
+        }
         let text = |field: &str| answer[field].as_str().map(String::from);
         let (Some(slot), Some(directory), Some(account)) =
             (text("slot"), text("directory"), text("account"))
         else {
             let why = answer["refused"].as_str().unwrap_or("no directory");
             eprintln!("no Claude seat: {why}");
-            self.held_up = !session.idle;
+            self.held_up = !session.idle && !was_cut;
             let reset = answer["resetsAt"].as_u64().map(|s| s * 1000);
             return Err(if reset.is_some() || !session.idle {
                 (RefusalReason::Quota, reset)
@@ -308,6 +362,22 @@ impl Pool {
             args.env.push((CONFIG_DIR.into(), seat.directory.clone()));
             self.seat = Some(seat);
         }
-        Ok((moved, answer["transcript"].as_str().map(String::from)))
+        Ok(Taken {
+            moved: moved || was_cut,
+            transcript: answer["transcript"].as_str().map(String::from),
+        })
+    }
+
+    /// The broker's answer for a seat, or why there is none.
+    fn answer(&mut self, take: &Value) -> Value {
+        match self.recall() {
+            Ok(()) => self
+                .tell(take)
+                .unwrap_or_else(|| json!({ "refused": "the account pool does not answer" })),
+            Err(e) => {
+                eprintln!("which seats are out: {}: {e}", self.kept.display());
+                json!({ "refused": "what is known of the seats cannot be read" })
+            }
+        }
     }
 }

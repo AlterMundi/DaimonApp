@@ -516,9 +516,64 @@ class BrokerTest(unittest.TestCase):
             private_write(second, b"a\nb\n")  # The session continued on the second slot.
             self.assertEqual(move(emails[1], emails[0])["slot"], "ai001")
             self.assertEqual(first.read_bytes(), b"a\nb\n")
-            private_write(second, b"x\n")  # Diverged: never overwrite it.
+            private_write(second, b"x\n")  # Diverged and just written: a writer may be on it.
             self.assertEqual(move(emails[0], emails[1]), {"reason": "claude_continuation_history_unverified"})
             self.assertEqual(slots.select(native, resumed=True)["slot"], "ai001")
+
+    def test_a_stale_diverged_copy_on_an_unpinned_target_is_set_aside_and_the_move_commits(self):
+        """A process cut mid-line left a copy on the target hours ago (incident
+        2026-12-20, transfers 76-80): it is kept under a suffix, never deleted,
+        and the current history moves there."""
+        with tempfile.TemporaryDirectory() as directory:
+            slots = FakeSlots(directory, count=2)
+            native = str(uuid4())
+            slots.select(native)
+            _, first, _ = slots.transcript(0, native)
+            _, second, second_dir = slots.transcript(1, native)
+            private_write(first, b'{"turn":1}\n{"turn":2}\n{"turn":3}\n')
+            private_write(second, b'{"tXrn":1}\n{"tu')
+            private_write(second_dir / "subagents" / "agent-a.jsonl", b"old\n")
+            hours_ago = time.time() - 3 * 3600
+            os.utime(second, (hours_ago, hours_ago))
+            emails = [a["email"] for a in slots.pool["accounts"]]
+            moved = pooler.hand_off(slots.pool, home=slots.home, workspace=slots.workspace, native=native,
+                                    origin=emails[0], target=emails[1], authenticate=slots.authenticate)
+            self.assertEqual((moved["slot"], moved["handedOff"]), ("ai002", True))
+            self.assertEqual(second.read_bytes(), first.read_bytes())
+            aside, = second.parent.glob(f"{native}.jsonl.diverged-*")
+            self.assertEqual(aside.read_bytes(), b'{"tXrn":1}\n{"tu')
+            kept, = second.parent.glob(f"{native}.diverged-*")
+            self.assertEqual((kept / "subagents" / "agent-a.jsonl").read_bytes(), b"old\n")
+            self.assertEqual(slots.select(native, resumed=True)["slot"], "ai002")
+
+    def test_a_diverged_copy_that_may_have_a_writer_is_still_refused(self):
+        """Pinned there, held open, or written within the quiet time: refused,
+        and the copy is untouched."""
+        with tempfile.TemporaryDirectory() as directory:
+            slots = FakeSlots(directory, count=2)
+            native = str(uuid4())
+            slots.select(native)
+            _, first, _ = slots.transcript(0, native)
+            _, second, _ = slots.transcript(1, native)
+            private_write(first, b"a\nb\n")
+            private_write(second, b"x\n")
+            hours_ago = time.time() - 3 * 3600
+            os.utime(second, (hours_ago, hours_ago))
+            roots = [Path(a["configurationDirectory"]) for a in slots.pool["accounts"]]
+            # Not proven unpinned (the console's own path, a body adoption).
+            with self.assertRaises(pooler.HistoryConflict):
+                pooler.export_session(roots[0], roots[1], slots.workspace, native)
+            # A process holds it open.
+            with open(second, "rb"):
+                with self.assertRaises(pooler.HistoryConflict):
+                    pooler.export_session(roots[0], roots[1], slots.workspace, native, unpinned_target=True)
+            # The session is pinned to the target: hand_off refuses before any copy.
+            emails = [a["email"] for a in slots.pool["accounts"]]
+            self.assertEqual(pooler.hand_off(slots.pool, home=slots.home, workspace=slots.workspace, native=native,
+                                             origin=emails[1], target=emails[0], authenticate=slots.authenticate),
+                             {"reason": "claude_pinned_subscription_unavailable"})
+            self.assertEqual(second.read_bytes(), b"x\n")
+            self.assertEqual(list(second.parent.glob("*.diverged-*")), [])
 
     def test_console_scope_survives_consecutive_moves_before_gateway_accepts(self):
         with tempfile.TemporaryDirectory() as directory:

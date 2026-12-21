@@ -48,7 +48,7 @@ exec(compile(open(__file__).read(), __file__, 'exec'))
 
 
 class Pool:
-    def __init__(self, target, route, seats=('s1', 's2', 's3')):
+    def __init__(self, target, route, seats=('s1', 's2', 's3'), proactive=False):
         self.target, self.route = target, route
         self.root = pathlib.Path(tempfile.mkdtemp(prefix='pool-checks-')).resolve()
         self.workers = []
@@ -63,6 +63,7 @@ class Pool:
         self.file = self.root / 'pool' / 'pool.json'
         self.file.write_text(json.dumps({
             'binary': str(binary), 'stateDirectory': str(self.root / 'pool' / 'state'), 'failover': True,
+            'proactiveMoves': proactive,
             'accounts': [{'slot': s, 'email': self.email(s), 'configurationDirectory': str(self.seat(s))} for s in seats]}))
         self.file.chmod(0o600)
         (self.root / 'broker.py').write_text(HELD)
@@ -105,6 +106,12 @@ class Pool:
         r = subprocess.run([sys.executable, '-B', BROKER, operation, str(self.file)], input=json.dumps(request or {}),
                            capture_output=True, text=True, check=True)
         return json.loads(r.stdout) if r.stdout.strip() else None
+
+    def used(self, slot, utilization):
+        """The provider told one engine how much of the seat's five hours is used."""
+        self.old_engine('observe', {'configurationDirectory': str(self.seat(slot)), 'observations': [
+            {'window': 'five_hour', 'status': 'allowed', 'utilization': utilization,
+             'resetsAt': int(time.time()) + 3600}]})
 
     def old_engine_saw(self, slot, resets):
         self.old_engine('observe', {'configurationDirectory': str(self.seat(slot)), 'observations': [
@@ -368,89 +375,369 @@ def goal_moves(p):
     assert p.pin(native) != origin
 
 
-def background_stays(p):
-    """Work in the background would end with Claude: the session waits for
-    it, with no time given, and then moves."""
+NOTE = 'Stopped when this session moved to another Claude account'
+
+
+def noted(w):
+    """What told the model that a move cut its work: messages of their own,
+    never part of anyone's prompt."""
+    told = [h for h in w.history() if NOTE in h]
+    assert all(h.lstrip().startswith('<task-notification>') for h in told), told
+    return told
+
+
+def told_late(w, turn):
+    """What Claude said of the cut work went where that work belonged."""
+    def said():
+        return [e for e in seen(w, 'late_text') if NOTE in e['text']]
+    def heard():
+        w.wait('late_text', 0.2)
+        return said()
+    until('nothing was said of the cut work', lambda: said() or heard(), 20)
+    assert [e.get('turn') for e in said()] == [turn], said()
+
+
+def out_with_work(p):
+    """A session with a subagent in the background, whose seat runs out."""
     w = p.worker()
     native = w.opened()
-    texts(w.run('t1', 'Start it [fixture:background=8000]'))
+    texts(w.run('t1', 'Start it [fixture:background=9000,task_type=local_agent]'))
     origin = p.pin(native)
-    p.limit(origin, 600)
-    for t in ('t2', 't3'):
-        result = w.run(t, 'Second')
-        assert result == {'result': 'refused_before_work', 'reason': 'quota', 'reset': None}, (t, result)
-    assert p.pin(native) == origin, 'it moved'
-    assert w.wait('late_text', 20), 'the background work was lost'
-    time.sleep(0.5)  # the end of that turn
-    texts(w.run('t4', 'Second'))
-    assert p.pin(native) != origin
+    pid = int((w.state / 'claude.pid').read_text())
+    p.old_engine_saw(origin, p.limit(origin, 600))
+    return w, native, origin, pid
 
 
-def blocked(p, background, seconds):
-    """A session that must leave its seat while its background work runs."""
+def background_moves(p):
+    """A seat that is out serves no background work either: at the next turn
+    boundary it is cut, the session moves at once, and the model is told what
+    to take up again, by the work's own ids (#1794). Nothing is held up,
+    nothing alerts."""
+    w, native, origin, pid = out_with_work(p)
+    texts(w.run('t2', 'Second'))
+    assert p.pin(native) != origin, 'it stayed'
+    assert not runs(pid), 'the Claude that held the work lives on'
+    note, = noted(w)
+    assert 'work (local_agent)' in note and 'quota' in note and 'Second' not in note, note
+    assert times(w, 'Second') == 1, w.history()
+    told_late(w, 't1')
+    assert not p.rows('SELECT 1 FROM move_blocks') and not p.rows("SELECT 1 FROM breaker_alerts WHERE tier='blocked'")
+    texts(w.run('t3', 'Third'))
+    assert len(noted(w)) == 1, 'told twice'
+    assert not list(w.state.glob('seat-cut-*.json')), 'kept after Claude read it'
+
+
+def finished_work_is_not_cut(p):
+    """The cut uses the list of background tasks the core is told of (#1798):
+    a task that finished (its notification) before the seat ran out is not
+    told as cut; the one still running is, by its own task and tool ids. When
+    the cut Claude ends, the core hears that no background work is left."""
     w = p.worker()
     native = w.opened()
-    texts(w.run('t1', f'Start it [fixture:background={background}]'))
+    texts(w.run('t1', 'Long [fixture:background=9000,task_type=local_agent]'))
+    texts(w.run('t1b', 'Short [fixture:background=300]'))
+    lists = lambda: [e['tasks'] for e in seen(w, 'background')]  # noqa: E731
+    def short_done():
+        w.wait('background', 0.2)
+        return lists() and lists()[-1] == ['work (local_agent)']
+    until('the short task did not end', short_done, 20)
+    # Its notification woke a native turn of its own, which reports and ends.
+    def reported():
+        w.wait('late_text', 0.2)
+        return [e for e in seen(w, 'late_text') if 'Background report' in e['text']]
+    until('the short task did not report', reported, 20)
+    assert ['work (local_agent)', 'work (local_bash)'] in lists(), lists()
     origin = p.pin(native)
-    resets = int(time.time()) + seconds
-    p.old_engine_saw(origin, resets)
-
-    def refused(tid):
-        result = w.run(tid, 'Second')
-        assert result == {'result': 'refused_before_work', 'reason': 'quota', 'reset': None}, (tid, result)
-
-    def alerts():
-        return p.rows("SELECT state, reason FROM breaker_alerts WHERE key=? AND tier='blocked' ORDER BY id", native)
-    return w, native, origin, resets, refused, alerts
-
-
-def past_the_bound(p):
-    """The broker's 15 minutes pass."""
-    db = sqlite3.connect(p.root / 'pool' / 'state' / 'rotation.sqlite3', timeout=10)
-    with db:
-        assert db.execute('UPDATE move_blocks SET since=since-900').rowcount == 1, 'the wait is not counted'
-    db.close()
+    pid = int((w.state / 'claude.pid').read_text())
+    p.old_engine_saw(origin, p.limit(origin, 600))
+    texts(w.run('t2', 'Second'))
+    assert p.pin(native) != origin and not runs(pid)
+    note, = noted(w)
+    assert note.count('<task-notification>') == 1, note
+    assert 'work (local_agent)' in note and 'local_bash' not in note, note
+    assert '<task-id>task-bg-' in note and '<tool-use-id>bg-' in note, note
+    assert lists()[-1] == [], lists()
+    told_late(w, 't1')
 
 
-def blocked_move_alerts(p):
-    """A move that background work holds up is told once, by the broker's own
-    alert after its 15 minutes, and is over when the session moves (#1666)."""
-    w, native, origin, _, refused, alerts = blocked(p, 8000, 600)
-    refused('t2')
-    assert alerts() == [], 'told at once'
-    past_the_bound(p)
-    refused('t3')
-    refused('t4')
-    assert alerts() == [('open', 'move_session_not_idle')], alerts()
-    assert p.pin(native) == origin and w.wait('late_text', 20), 'the background work was cut'
-    time.sleep(0.5)
-    texts(w.run('t5', 'Second'))
+def stopped_before_commit(p):
+    """The move cuts the work as a turn is prepared, and that turn is stopped
+    before it is committed: the work is still taken up again, as the work of
+    its own turn, and the next request, which has nothing to do with it, does
+    not carry it."""
+    w, native, origin, pid = out_with_work(p)
+    prepare, _ = turn('t2', 'Second')
+    w.send(prepare)
+    assert w.wait('prepared', 20, turn='t2'), w.seen[-5:]
+    # The core never committed it: a Stop settles nothing, and nothing
+    # starts until the next request is given.
+    w.send({'op': 'interrupt', 'turn': 't2'})
+    assert p.pin(native) != origin and not runs(pid)
+    quiet(w)
+    texts(w.run('t3', 'Unrelated'))
+    told_late(w, 't1')
+    prompt, = [h for h in w.history() if 'Unrelated' in h]
+    assert NOTE not in prompt, prompt
+    assert len(noted(w)) == 1 and not times(w, 'Second'), w.history()
+
+
+def quiet(w, seconds=1.5):
+    """Nothing starts in Claude meanwhile: no message, no late text."""
+    before = len(w.history())
+    time.sleep(seconds)
+    w.wait('late_text', 0.1)
+    assert len(w.history()) == before and not [e for e in seen(w, 'late_text') if NOTE in e['text']], w.history()
+
+
+def restarted_before_commit(p):
+    """The worker dies after the move cut the work and before Claude heard of
+    it: the next worker of the session opens without starting anything, and
+    tells it with the first prompt it is given, before that prompt."""
+    w, native, origin, pid = out_with_work(p)
+    for s in {'s1', 's2', 's3'} - {origin}:
+        (p.seat(s) / 'slow-start').write_text('3')
+    prepare, _ = turn('t2', 'Second')
+    w.send(prepare)
+    until('the work was not cut', lambda: not runs(pid), 20)
+    assert list(w.state.glob('seat-cut-*.json')), 'what was cut is not kept'
+    w.p.kill()
+    w.p.wait()
+    for s in ('s1', 's2', 's3'):
+        (p.seat(s) / 'slow-start').unlink(missing_ok=True)
+    w = p.worker(native)
+    w.opened()
+    quiet(w)
+    assert not noted(w), w.history()
+    texts(w.run('t3', 'Unrelated'))
+    told_late(w, None)
+    note, = noted(w)
+    assert 'work (local_agent)' in note, note
+    prompt, = [h for h in w.history() if 'Unrelated' in h]
+    assert NOTE not in prompt and len(noted(w)) == 1, w.history()
+    assert p.pin(native) != origin and not list(w.state.glob('seat-cut-*.json'))
+
+
+def notice_refused(p):
+    """The new seat answers the notice of the cut work with 529 while the
+    turn's prompt waits for it: that ends no turn of the core. The prompt
+    then runs once, as its own turn. The notice is told again with the next
+    prompt only, never on the adapter's own."""
+    w, native, origin, pid = out_with_work(p)
+    for s in {'s1', 's2', 's3'} - {origin}:
+        (p.seat(s) / 'busy-notice').write_text('1')
+    out = w.run('t2', 'Second', 30)
+    assert out['result'] == 'completed' and any('Second' in t for t in texts(out)), out
+    assert times(w, 'Second') == 1 and p.pin(native) != origin, w.history()
+    assert not [e for e in seen(w, 'late_text') if 'Second' in e['text']], 'its answer went to no turn'
+    quiet(w)
+    assert len(noted(w)) == 1 and list(w.state.glob('seat-cut-*.json')), w.history()
+    texts(w.run('t3', 'Third', 30))
+    told_late(w, 't1')
+    assert len(noted(w)) == 2, w.history()  # refused once, then heard
+    # Its record goes with the result of the turn that heard it.
+    until('kept after Claude heard it', lambda: not list(w.state.glob('seat-cut-*.json')), 10)
+
+
+def stopped_after_refused_notice(p):
+    """The notice is refused (529), the turn runs and the person stops it:
+    nothing starts after the Stop. The next request authorizes work again,
+    and the notice is told then, exactly once."""
+    w, native, origin, pid = out_with_work(p)
+    for s in {'s1', 's2', 's3'} - {origin}:
+        (p.seat(s) / 'busy-notice').write_text('0')
+    w.send(*turn('t2', 'Second [fixture:slow=3000]'))
+    until('the prompt did not arrive', lambda: times(w, 'Second'), 20)
+    w.send({'op': 'interrupt', 'turn': 't2'})
+    out = w.wait('outcome', 15, turn='t2')
+    assert out and out['result']['result'] == 'interrupted', out
+    quiet(w, 2)
+    assert len(noted(w)) == 1, w.history()  # the refused one only
+    texts(w.run('t3', 'Resume', 30))
+    told_late(w, 't1')
+    assert len(noted(w)) == 2, w.history()
+    prompt, = [h for h in w.history() if 'Resume' in h]
+    assert NOTE not in prompt, prompt
+    until('kept after Claude heard it', lambda: not list(w.state.glob('seat-cut-*.json')), 10)
+    texts(w.run('t4', 'Fourth'))
+    assert len(noted(w)) == 2, 'told twice'
+
+
+def unkept_cut(p):
+    """What the move would cut cannot be kept: nothing is cut, the session
+    does not move, the turn is refused before work and reaches nobody. Once
+    it can be kept, the next turn moves and tells it."""
+    w, native, origin, pid = out_with_work(p)
+    blocked = w.state / f'seat-cut-{native}.tmp'
+    blocked.mkdir()
+    out = w.run('t2', 'Second', 30)
+    assert out == {'result': 'refused_before_work', 'reason': 'unavailable', 'reset': None}, out
+    assert runs(pid) and p.pin(native) == origin and not times(w, 'Second'), w.history()
+    blocked.rmdir()
+    texts(w.run('t3', 'Third', 30))
+    assert p.pin(native) != origin and not runs(pid)
+    note, = noted(w)
+    assert 'work (local_agent)' in note, note
+
+
+def own_turn_cut(p):
+    """A turn that background work woke on a seat that is out is cut with it."""
+    w = p.worker()
+    native = w.opened()
+    texts(w.run('t1', 'Start it [fixture:background=300,wake_slow=3000]'))
+    origin = p.pin(native)
+    time.sleep(1)
+    p.old_engine_saw(origin, p.limit(origin, 600))
+    texts(w.run('t2', 'Second'))
     assert p.pin(native) != origin
-    # By the move, or by the person's message that comes with it.
-    assert [state for state, _ in alerts()] == ['open', 'resolved'] and not p.rows('SELECT 1 FROM move_blocks'), alerts()
-
-
-def blocked_move_not_needed(p):
-    """Its own seat has quota again before the work ends: the alert is over,
-    and the next wait starts from zero."""
-    w, native, origin, resets, refused, alerts = blocked(p, 20000, 8)
-    refused('t2')
-    past_the_bound(p)
-    refused('t3')
-    time.sleep(max(0, resets - time.time()) + 0.1)
-    texts(w.run('t4', 'Second'))
-    assert p.pin(native) == origin
-    assert alerts() == [('open', 'move_session_not_idle'), ('resolved', 'served')], alerts()
-    assert not p.rows('SELECT 1 FROM move_blocks')
+    note, = noted(w)
+    assert 'the reply you were writing' in note, note
 
 
 def nowhere_to_move(p):
-    """With every seat out it is the quota that the session waits for."""
-    *_, refused, alerts = blocked(p, 8000, 600)
-    for s in ('s1', 's2', 's3'):
-        p.old_engine_saw(s, int(time.time()) + 600)
-    refused('t2')
-    assert not p.rows('SELECT 1 FROM move_blocks') and alerts() == []
+    """With every seat out it is the quota that the session waits for, until
+    the earliest reset, also while its work runs: nothing is cut for nothing."""
+    w = p.worker()
+    native = w.opened()
+    texts(w.run('t1', 'Start it [fixture:background=8000]'))
+    resets = {s: int(time.time()) + 600 + n for n, s in enumerate(('s1', 's2', 's3'))}
+    for s, at in resets.items():
+        p.old_engine_saw(s, at)
+    result = w.run('t2', 'Second')
+    assert result == {'result': 'refused_before_work', 'reason': 'quota', 'reset': min(resets.values()) * 1000}, result
+    assert not p.rows('SELECT 1 FROM move_blocks') and not noted(w)
+
+
+def early(p):
+    """A session whose seat is past 80 % used, with another seat 15 points
+    freer: true when the pool may move it early."""
+    w = p.worker()
+    native = w.opened()
+    texts(w.run('t1', 'First'))
+    origin = p.pin(native)
+    return w, native, origin
+
+
+def early_move(p):
+    """At 81 % used, with another seat at 30 %, the session moves at its next
+    turn boundary, in the same native session with its history."""
+    w, native, origin = early(p)
+    p.used(origin, 0.81)
+    for s in {'s1', 's2', 's3'} - {origin}:
+        p.used(s, 0.30)
+    answer = texts(w.run('t2', 'Second'))
+    target = p.pin(native)
+    assert target != origin, 'it stayed'
+    assert 'remember 1 earlier' in answer[0], answer
+    assert p.rows('SELECT origin, target, reason FROM transitions') == [(origin, target, 'headroom')]
+    assert any('First' in x for x in p.prompts(target, native)), 'the history did not move'
+    assert not [x for x in p.prompts(origin, native) if 'Second' in x], 'the seat it left got the turn'
+    assert times(w, 'Second') == 1 and not noted(w), w.history()
+    # Within the broker's interval it does not move early again.
+    p.used(target, 0.85)
+    texts(w.run('t3', 'Third'))
+    assert p.pin(native) == target
+
+
+def early_waits_for_work(p):
+    """At 83 % used with a subagent and a command in the background, an early
+    move cuts nothing: the seat still has quota, so the session keeps it
+    until that work ends, also when a prepared turn is stopped or the worker
+    restarts. Then it moves at the next turn boundary."""
+    w, native, origin = early(p)
+    texts(w.run('t2', 'Agent [fixture:background=4000,task_type=local_agent]'))
+    texts(w.run('t3', 'Command [fixture:background=4000]'))
+    pid = int((w.state / 'claude.pid').read_text())
+    p.used(origin, 0.83)
+    for s in {'s1', 's2', 's3'} - {origin}:
+        p.used(s, 0.30)
+    prepare, _ = turn('t4', 'Stopped')
+    w.send(prepare)
+    assert w.wait('prepared', 20, turn='t4'), w.seen[-5:]
+    # The core never committed it: a Stop settles nothing, and the next
+    # request takes the session.
+    w.send({'op': 'interrupt', 'turn': 't4'})
+    texts(w.run('t5', 'Fifth'))
+    assert p.pin(native) == origin and runs(pid), 'it cut the work'
+    assert not noted(w) and not list(w.state.glob('seat-cut-*.json'))
+    def ended():
+        w.wait('late_text', 0.2)
+        return len([e for e in seen(w, 'late_text') if 'Background report' in e['text']]) == 2
+    until('the work did not end', ended, 20)
+    time.sleep(0.5)
+    texts(w.run('t6', 'Sixth'))
+    assert p.pin(native) != origin and not noted(w)
+
+
+def early_waits_over_a_restart(p):
+    """The worker restarts while the work runs: it is not cut for an early
+    move, and nothing is told of a cut."""
+    w, native, origin = early(p)
+    texts(w.run('t2', 'Agent [fixture:background=9000,task_type=local_agent]'))
+    pid = int((w.state / 'claude.pid').read_text())
+    p.used(origin, 0.83)
+    for s in {'s1', 's2', 's3'} - {origin}:
+        p.used(s, 0.30)
+    prepare, _ = turn('t3', 'Prepared')
+    w.send(prepare)
+    assert w.wait('prepared', 20, turn='t3'), w.seen[-5:]
+    assert runs(pid) and p.pin(native) == origin, 'it cut the work'
+    assert not list(w.state.glob('seat-cut-*.json'))
+    w.p.kill()
+    w.p.wait()
+    w = p.worker(native)
+    w.opened()
+    texts(w.run('t4', 'Fourth'))
+    assert not noted(w) and not list(w.state.glob('seat-cut-*.json')), w.history()
+
+
+def early_stays(p):
+    """No seat is 15 points freer: it stays, at 81 % as at 97 %."""
+    w, native, origin = early(p)
+    for used in (0.81, 0.97):
+        p.used(origin, used)
+        for s in {'s1', 's2', 's3'} - {origin}:
+            p.used(s, used - 0.14)
+        texts(w.run(f't-{used}', 'Again'))
+        assert p.pin(native) == origin, used
+    assert not p.rows('SELECT 1 FROM transitions')
+
+
+def early_waits_for_its_own_turn(p):
+    """Claude answers what its background work brought: an early move does
+    not cut that native turn, and comes at the next boundary."""
+    w, native, origin = early(p)
+    texts(w.run('t2', 'Start it [fixture:background=300,wake_slow=3000]'))
+    time.sleep(1)
+    p.used(origin, 0.81)
+    for s in {'s1', 's2', 's3'} - {origin}:
+        p.used(s, 0.30)
+    texts(w.run('t3', 'Third', 30))
+    assert p.pin(native) == origin, 'it cut the native turn'
+    assert seen(w, 'late_text') or w.wait('late_text', 10), 'the report was lost'
+    time.sleep(0.5)
+    texts(w.run('t4', 'Fourth'))
+    assert p.pin(native) != origin and not noted(w)
+
+
+def early_goal(p):
+    """A goal's continuation is a turn boundary: it moves there."""
+    w, native, origin, go = asked_to_continue(p)
+    p.used(origin, 0.81)
+    for s in {'s1', 's2', 's3'} - {origin}:
+        p.used(s, 0.30)
+    result = go()
+    assert result['result'] == 'completed', result
+    assert p.pin(native) != origin and times(w, 'Write the report') == 1, w.history()
+
+
+def without_early_moves(p):
+    """The owner did not turn early moves on: it stays."""
+    w, native, origin = early(p)
+    p.used(origin, 0.81)
+    for s in {'s1', 's2', 's3'} - {origin}:
+        p.used(s, 0.30)
+    texts(w.run('t2', 'Second'))
+    assert p.pin(native) == origin
 
 
 def pool_gone(p):
@@ -497,22 +784,6 @@ def unnamed_window(p):
     assert p.pin(native) == origin and not p.rows('SELECT 1 FROM limits')
     p.limit(origin, 600, rateLimitType='seven_day_overage_included')
     texts(w.run('t3', 'Third'))
-    assert p.pin(native) != origin
-
-
-def own_turn_stays(p):
-    """A turn that background work woke is not cut either."""
-    w = p.worker()
-    native = w.opened()
-    texts(w.run('t1', 'Start it [fixture:background=300,wake_slow=3000]'))
-    origin = p.pin(native)
-    time.sleep(1)
-    p.old_engine_saw(origin, p.limit(origin, 600))
-    result = w.run('t2', 'Second')
-    assert result == {'result': 'refused_before_work', 'reason': 'quota', 'reset': None}, result
-    assert w.wait('late_text', 10), 'the report was lost'
-    time.sleep(0.5)
-    texts(w.run('t3', 'Second'))
     assert p.pin(native) != origin
 
 
@@ -920,11 +1191,22 @@ CHECKS = [
     ('a session from before the pool keeps its seat', from_before),
     ('no other way to pay reaches Claude', no_other_payment),
     ('a goal goes on on another seat', goal_moves),
-    ('background work is not cut', background_stays),
-    ('a turn that background work woke is not cut', own_turn_stays),
-    ('a move held up past the bound is told once', blocked_move_alerts),
-    ('a move that is no longer needed ends its alert', blocked_move_not_needed),
-    ('no seat to move to is no held-up move', nowhere_to_move),
+    ('background work on a seat that is out is cut, and the session moves (#1794)', background_moves),
+    ('a finished task is not cut; the running one is told by its ids', finished_work_is_not_cut),
+    ('a turn that background work woke on a seat that is out is cut', own_turn_cut),
+    ('no seat to move to: the earliest reset, nothing cut', nowhere_to_move),
+    ('at 81 % used, with a seat at 30 %, it moves at the next turn', early_move),
+    ('an early move waits while subagents and background work run, also over a stop before commit', early_waits_for_work),
+    ('an early move cuts nothing over a worker restart', early_waits_over_a_restart),
+    ('a seat that is out: a stop before commit still resumes the cut work, apart from the next request', stopped_before_commit),
+    ('a seat that is out: a worker restart before commit still resumes the cut work', restarted_before_commit),
+    ('a 529 on the notice of cut work ends no turn of the core', notice_refused),
+    ('after a Stop nothing starts; the notice waits for the next request, once', stopped_after_refused_notice),
+    ('work that cannot be kept is not cut', unkept_cut),
+    ('no seat 15 points freer: it stays', early_stays),
+    ('an early move waits for a native turn of its own to end', early_waits_for_its_own_turn),
+    ('a goal moves early at its continuation', early_goal),
+    ('without the owner\'s early moves it stays', without_early_moves),
     ('a refusal counts by its own reset only', unnamed_window),
     ('a seat on paid use is out', paid_use),
     ('a seat on paid use is out, whatever window it names', paid_use_of_its_own),
@@ -948,13 +1230,16 @@ CHECKS = [
     ('the person hears once and the message waits', through_the_core),
 ]
 
+# With the pool's early moves on, as the owner's pool has them (Refactor).
+EARLY = (early_move, early_waits_for_work, early_waits_over_a_restart, early_stays, early_waits_for_its_own_turn, early_goal)
+
 
 def main():
     target, routes = sys.argv[1], sys.argv[2:] or BOTH
     failed = 0
     for route in routes:
         for name, fn in CHECKS:
-            p = Pool(target, route)
+            p = Pool(target, route, proactive=fn in EARLY)
             try:
                 fn(p)
                 print('PASS', route, name, flush=True)

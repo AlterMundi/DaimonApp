@@ -186,6 +186,15 @@ class Harness:
         if d.get('busy_once') and self.native.once('busy', text):
             self.accepted(text)
             return self.refused('busy', False)
+        # The seat is busy (529) for the adapter's notice of cut work, once,
+        # after `busy-notice` seconds (a file in the seat).
+        notice = pathlib.Path(self.seat or '/nonexistent') / 'busy-notice'
+        if text.lstrip().startswith('<task-notification>') and notice.exists():
+            wait = float(notice.read_text() or 0)
+            notice.unlink()
+            self.accepted(text)
+            time.sleep(wait)
+            return self.refused('busy', False)
         self.accepted(text)
         if self.started(d):
             return self.interrupted()
@@ -620,7 +629,8 @@ class Sdk(Harness):
     def tasks(self):
         """What runs in the background now, as Claude Code lists it."""
         self.emit({'type': 'system', 'subtype': 'background_tasks_changed', 'session_id': self.session,
-                   'tasks': [{'task_id': 'task-' + w[1], 'task_type': 'local_bash', 'description': 'work'} for w in self.wakes]})
+                   'tasks': [{'task_id': 'task-' + w[1], 'task_type': w[2].get('task_type') or 'local_bash',
+                              'description': 'work', 'tool_use_id': w[1]} for w in self.wakes]})
 
     def notified(self, tool, d):
         named = {} if d.get('wake_anon') else {'tool_use_id': tool}

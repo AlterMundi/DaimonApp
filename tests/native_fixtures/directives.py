@@ -29,6 +29,8 @@ KEYS = {'step_words', 'steer_late', 'steer_order', 'start_reply_late', 'reply', 
         # run a command, and approval.json keeps the answer.
         'deaf', 'approval',
         'long_tool', 'background', 'wake_slow', 'end_first', 'wake', 'wake_anon', 'wake_text',
+        # task_type: how Claude lists that work (local_agent for a subagent).
+        'task_type',
         # #1687: how the model starts to work (see `first_work`), in a turn
         # or after the steer that carries it.
         # work_after is how long it thinks before that.

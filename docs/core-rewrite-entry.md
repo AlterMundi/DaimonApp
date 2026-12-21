@@ -822,11 +822,54 @@ adapter (`adapters/claude-contract/src/pool.rs`, `seat.py`) runs the serving
 release's own broker. The core knows nothing of seats: it sees a served turn,
 or today's quota refusal with its reset.
 
-- **Before each turn** the adapter asks for the session's seat. It is the
-  session's pin in the pool, so it is the same after a restart. While that seat
-  has quota the session stays, whatever the others have. If it is limited,
+- **At each turn boundary** (before each turn, and at a goal's
+  continuation) the adapter asks for the session's seat. It is the session's
+  pin in the pool, so it is the same after a restart. If it is limited,
   expired or logged out, the broker moves the session: it copies the history,
   checks it, moves the pin, and Claude resumes the same native session there.
+- **Early moves.** With `"proactiveMoves": true` in the pool file, a session
+  also moves once its seat passes the broker's threshold (80 % used, or more
+  with a fast burn, at most 90 %) and another verified seat has at least 15
+  points more headroom; not again within 15 minutes. Without it, or with no
+  such seat, the session stays while its seat has quota.
+- **An early move waits for live work.** While Claude has subagents or
+  commands in the background, or a native turn of its own, the session keeps
+  its seat for an early move: that seat still has quota, so nothing is cut.
+  It moves at the first boundary after that work ends. At a goal's
+  continuation, the end of the native turn, an early move restarts Claude
+  there, with nothing to cut.
+- **A seat that is out cuts live work (#1794).** Its work cannot go on there
+  anyway. The adapter keeps what ran on the disk (`seat-cut-NATIVE.json` in
+  its state directory), ends Claude with that work (the bridge's whole tree),
+  then the broker copies the history and moves the pin. What ran is the same
+  list of background tasks the core is told of (#1798): a task whose
+  notification came is over and is not cut, and each task keeps its task id
+  and the tool call that started it. As the cut Claude ends, the core hears
+  that no background work is left, so no goal waits for it. The new Claude, in
+  the same native session, is told what was cut as Claude Code tells of
+  background work that ended: one `<task-notification>` for each task, by its
+  own ids, as a message of its own. It is written only when a committed
+  prompt is given, which authorizes work again, just before that prompt,
+  which waits for that native turn to end: the adapter never starts it on its
+  own, also not after a Stop or as a worker opens. What it says goes to the
+  turn that started that work, never into another request's prompt. A
+  prepared turn that is never committed changes nothing of this, and a
+  worker that dies first leaves the file for the next one, which tells
+  Claude with its first prompt. The end of that native turn ends no turn of
+  the core: if it fails (a 529, a refusal), the held prompt still goes, as
+  its own turn, and the notice waits for the next prompt;
+  only a Stop that ended it ends the held turn, as interrupted, its prompt
+  never sent. The record goes only once a turn that read the notice ended
+  well. If the record cannot be written, nothing is cut: the session stays
+  and the turn is refused before work (`unavailable`). A native turn of
+  Claude's own is cut the same way. The goal is the core's and is not touched. The
+  adapter's log says `rotating seat: ... on SLOT -> SLOT`.
+- **A stale copy on the destination seat** (left by a process cut mid-line)
+  no longer blocks a move. When it diverges from the current history, the
+  session is pinned elsewhere, nobody holds it open and nothing wrote it for
+  10 minutes, the broker sets it aside as `NATIVE.jsonl.diverged-STAMP` (and
+  its directory likewise), never deleting it, and copies the history. A copy
+  that may still have a writer is refused as before.
 - **A seat that refuses the turn before any work** (no model output, no tool):
   the refusal is recorded, the session moves and the prompt runs there. The
   core sees one turn. If that seat refuses too, the next one is taken. Each
@@ -840,13 +883,10 @@ or today's quota refusal with its reset.
 - **After work** nothing runs again (`quota_after_work`). The next turn moves.
 - **No seat left:** the turn is refused with the earliest reset the pool knows.
   The person gets one notice with that time and the message waits.
-- **Not moved in the turn:** one that took a correction, and one refused while
-  Claude has work in the background or a turn of its own, which would end with
-  its process. The core offers these again after its ordinary wait, with no
-  reset: that notice names the next try, not a reset. A move that Claude's own
-  work holds up this way is counted by the broker (`move_blocked`): after its 15
-  minutes the next try opens one `blocked` alert through the old engine's
-  alerts, which ends when the session moves or its seat serves it again (#1666).
+- **Not moved in the turn:** one that took a correction. The core offers it
+  again after its ordinary wait, with no reset: that notice names the next
+  try, not a reset. Claude's own work no longer holds a move up (above), so
+  the new core never reports `move_blocked` (#1666 stays for the old engine).
 - **A refusal with no reset** proves nothing about the seat: the session stays
   and the core waits, as without a pool.
 - **A session from before the pool** has no pin. It starts on the seat that
