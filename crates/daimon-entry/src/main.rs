@@ -651,9 +651,10 @@ fn run(config: Config) -> Result<(), String> {
     let attention_config = config
         .attention
         .as_ref()
-        .map(|a| {
-            a.module(&config.conversation.id)
-                .map(|m| (m, a.transfer.clone()))
+        .map(|a| -> Result<_, String> {
+            let module = a.module(&config.conversation.id)?;
+            a.instructions(&module, &config.attachments())?;
+            Ok((module, a.clone()))
         })
         .transpose()?;
     let key = ConversationKey::new(&config.conversation.id);
@@ -807,17 +808,18 @@ fn run(config: Config) -> Result<(), String> {
         });
         std::thread::spawn(move || publication::serve(&listener, &socket));
     }
-    let attention = attention_config.map(|(module, transfer)| {
+    let attention = attention_config.map(|(module, entry)| {
         Arc::new(attention::Attention::new(
             module,
-            transfer,
+            &entry,
             flag.clone(),
             handle.clone(),
+            attention::pinner(&config),
         ))
     });
     if let Some(att) = attention.clone() {
-        let (handle, config) = (handle.clone(), config.clone());
-        std::thread::spawn(move || attention::run(&att, &handle, &config));
+        let handle = handle.clone();
+        std::thread::spawn(move || attention::run(&att, &handle));
     }
     if let Some(path) = &config.door {
         let listener = door::open(path)?;

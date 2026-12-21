@@ -69,6 +69,11 @@ pub struct Body {
     /// it was verified.
     #[serde(default)]
     pub transfer: Option<Transfer>,
+    /// Wake charges the other engine spent in the current window, carried
+    /// by the transfer (milliseconds): counted with the core's own, so a
+    /// move never doubles the hour's budget.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub imported_charges: Vec<u64>,
 }
 
 /// An imported inventory's receipt.
@@ -89,6 +94,40 @@ pub struct Transfer {
     /// When `verify` found the record holding exactly the inventory.
     #[serde(default)]
     pub verified_at: Option<u64>,
+    /// The configured sources it was imported for
+    /// ([`crate::config::AttentionConfig::sources_digest`]): bound in the
+    /// same commit as the import, so a receipt never authorizes another
+    /// feed (review #1857 §1).
+    #[serde(default)]
+    pub sources_digest: String,
+    /// The transfer was given back (a reverse move began): the receipt is
+    /// retired and never authorizes again; the work it holds stays until a
+    /// forward import retires it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub given_back: Option<GivenBack>,
+}
+
+impl Transfer {
+    /// Whether this receipt authorizes attention for these sources now:
+    /// verified, not given back, imported for exactly them.
+    pub fn active(&self, sources_digest: &str) -> bool {
+        self.verified_at.is_some()
+            && self.given_back.is_none()
+            && self.sources_digest == sources_digest
+    }
+}
+
+/// A transfer given back (review #1857 §3, §4).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GivenBack {
+    /// When.
+    pub at: u64,
+    /// The `sha256:` digest of the reverse inventory exported from it, once
+    /// exported. A forward import that names this digest as the one it
+    /// retires (the other engine imported and verified it, then handed the
+    /// work forward again) replaces the work held here; nothing else does.
+    #[serde(default)]
+    pub exported: Option<String>,
 }
 
 impl Body {
@@ -170,8 +209,9 @@ pub struct ItemState {
     pub scope: String,
     /// Its id.
     pub id: String,
-    /// The revision last seen (empty: imported, adopted silently at the
-    /// first observation that agrees with its state).
+    /// The revision last seen (an imported item carries the revision the
+    /// other engine last offered, so a change between the export and the
+    /// first read is a transition, review #1857 §2).
     pub revision: String,
     /// Open now.
     pub open: bool,

@@ -205,32 +205,50 @@ Journey `tests/core_journeys/j_emulated_steer.py`.
 With `attention` in its config, the entry runs the shared driver of
 `modules/attention` for its conversation. This is the same loop as the test
 entry. Attention is **off until a machine-checked transfer proof exists**,
-and the entry checks that proof itself. The proof has three parts:
+and the entry checks that proof itself. The proof has four parts:
 
 1. The flag names this core the owner, at owner revision *r*.
-2. The conversation's attention record holds a *verified* import receipt for
-   the configured `transfer`: held producer `old`, hold `generation` and
-   source `binding`, imported under owner revision *r*.
-3. The flag store's producer hold is *taken* for this core at *r*
+2. The conversation's attention record holds a *verified*, not given back,
+   import receipt for the configured `transfer` (held producer `old`, hold
+   `generation` and source `binding`), imported under owner revision *r*
+   and bound to the digest of the configured sources. A receipt verified
+   for another feed authorizes nothing.
+3. The configured `authority.original_ref` names a human original of this
+   conversation that the core retains (its id or its surface dedup key):
+   attention is never self-authorized.
+4. The flag store's producer hold is *taken* for this core at *r*
    (`FlagStore::take_hold`). This checks in one transaction that the hold is
    published and not released, at that generation and binding, with no
    handover in progress, and that the old producer has no admission in
-   flight: it is held *and drained*.
+   flight: it is held *and drained*. From its publication until its release
+   the held producer gets no new bridge reservation.
 
 While the proof is missing, stale or unreadable, attention stays off. The
 reason shows in `/v1/health` under `attention`, and the proof is checked
-again every two seconds.
+again every two seconds. Health is computed at read time: an owner that
+moved, or a receipt that no longer authorizes, reads `off` at once.
 
 While attention is active:
 
 - The old producer's hold cannot be released: the flag refuses.
-- Each step runs under a direct admission whose owner revision must still be
-  *r*. If the conversation moves, attention turns off.
+- Activation, each step, each control and the hand-back take one exclusive
+  right in the entry, and each step runs under a direct admission whose
+  owner revision must still be *r*. If the conversation moves, attention
+  turns off.
+- Every step and control checks inside its commit that the record it writes
+  still holds the active receipt for exactly the configured sources.
+- Each source's instructions file is kept, exact, in the content store, and
+  every batch of the source attaches it.
 
 Giving the transfer back is the `give_back` control. It needs attention
-paused with nothing pending. It clears the receipt's verification and gives
-back the take, so the old producer may be released. Attention starts again
-only after a new import and verify.
+paused with nothing pending. It *retires* the receipt in the same commit
+(it never verifies or authorizes again) and keeps the work in the record;
+then it gives back the take of the hold. If that second write fails, or the
+entry stops between the two, the entry completes it at its next check
+without needing an admission. Then `export` writes the work as a reverse
+inventory and records its digest. The record accepts a new forward import
+only when that inventory names this digest in `retires` (the other engine
+imported and verified it, then handed the work forward again).
 
 ```json
 "attention": {
@@ -246,35 +264,55 @@ only after a new import and verify.
 
 - **Configuration.** `answer` is `internal`, the only value. `authority` is
   carried in every batch as its provenance. Each `instructions_file` is read
-  at start and pinned by its digest. A configuration the entry cannot honour
-  refuses the start.
+  at start, pinned by its digest and kept in the content store. A
+  configuration the entry cannot honour refuses the start.
+- **Inventory** (`daimon.attention-inventory/v2`,
+  `modules/attention/src/transfer.rs`). It names every configured source
+  (an empty baseline is explicit). Each item carries the significant
+  revision last offered, its severity, episode, transition, opening instant
+  and reminders, so an unchanged baseline stays silent, a change between the
+  export and the first read is offered, and no reminder comes early. Offers
+  and unreconciled batches travel whole (pins and kept payloads included),
+  with each source's unsignalled gap and collection fields, the pause, the
+  control generation and the wake charges of the current window. Every file
+  the work names is listed by digest and size; its bytes travel beside the
+  inventory in `FILE.files/<hex>`. The whole inventory is checked before
+  anything is written: no repeated identity, every bound of the
+  configuration (offers within their share and backlog), every file present
+  and verified. A refused import changes nothing.
 - **Offline commands**, run while the entry is stopped; they take the writer
   lock:
-  - `daimon-entry attention <config> import FILE` imports an inventory
-    (`daimon.attention-inventory/v1`, `modules/attention/src/transfer.rs`)
-    into the record. The conversation must already be in the store: start
-    the entry once (attention stays off), stop it, then import.
+  - `daimon-entry attention <config> import FILE` imports an inventory into
+    the record. The conversation must already be in the store: start the
+    entry once (attention stays off), stop it, then import.
   - `verify FILE` marks the receipt verified only when the record holds
-    exactly that document, for this binding, at the current owner revision.
-  - `export --generation N --binding B` writes the record as an inventory for
-    a reverse transfer.
+    exactly that document, field by field, for this binding and sources, at
+    the current owner revision, with every file kept.
+  - `export --generation N --binding B --out FILE` writes the given-back
+    record as a reverse inventory, with its files in `FILE.files/`. It
+    refuses by name what it cannot carry.
 - **Controls of the running entry**, which need the operator's secret:
   - `POST /v1/attention` with `{op: status | pause | resume | reconcile |
-    give_back, generation?, batch?, again?}`.
+    give_back, generation?, batch?, again?}`. A `source` is refused: pause
+    and resume act on the whole conversation.
   - The same through `daimon-entry attention <config> status | pause |
     resume --generation N | reconcile --batch ID [--again] --generation N |
     give-back --generation N`.
   - `GET /v1/attention` is the health.
 
-**Journey.** `tests/core_journeys/j_attention_entry.py`:
+**Journey.** `tests/core_journeys/j_attention_entry.py`, on `daimon-entry`:
 
-- It stays off at each missing piece of the proof, and says which.
-- What the inventory says was reviewed is not offered again.
-- A change is offered once and reviewed.
-- The old producer cannot be released while attention is active.
-- Pause and resume follow the control generation.
-- An inventory other than the one imported is never verified.
-- Giving the transfer back frees the old producer and needs a new import.
+- A1: it stays off at each missing piece of the proof, and says which.
+- A2: the baseline and a reword stay silent; a change is offered once; the
+  old producer cannot be released while attention is active.
+- A3: pause and resume follow the control generation, a source scope is
+  refused, and an inventory other than the one imported is never verified.
+- A4: giving back retires the receipt, completes after a stop between its
+  two writes, and exports.
+- A5–A10: a human message goes first, Stop holds attention, changes
+  coalesce behind a pending batch, a restart with live work neither replays
+  nor loses, a schedule offers its slots, and ownership loss turns attention
+  off at once.
 
 ## One writer
 

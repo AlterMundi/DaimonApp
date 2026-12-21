@@ -43,6 +43,10 @@ fn a_take_checks_every_condition_of_the_proof() {
         .expect("store")
     };
     assert_eq!(take(&mut s, 1, BINDING, rev), Err(TakeRefusal::NotHeld));
+    let a = s
+        .bridge_reserve(&k, Engine::Old, rev, 1)
+        .expect("store")
+        .expect("granted");
     s.publish_hold(&k, Engine::Old, 1, BINDING, 2)
         .expect("publish");
     assert_eq!(
@@ -59,11 +63,8 @@ fn a_take_checks_every_condition_of_the_proof() {
         take(&mut s, 1, BINDING, rev + 1),
         Err(TakeRefusal::NotOwner)
     );
-    // Held, but not drained: an admission of the old producer is in flight.
-    let a = s
-        .bridge_reserve(&k, Engine::Old, rev, 3)
-        .expect("store")
-        .expect("granted");
+    // Held, but not drained: an admission of the old producer reserved
+    // before the hold was published is still in flight.
     assert_eq!(
         take(&mut s, 1, BINDING, rev),
         Err(TakeRefusal::Draining { admissions: 1 })
@@ -148,5 +149,45 @@ fn generations_only_grow() {
             .expect("publish")
             .generation,
         4
+    );
+}
+
+/// Review #1857 §4: the take proves a drain at one instant; from the hold's
+/// publication through its release the held producer gets no new bridge
+/// reservation, so nothing of it starts after that drain (before the take,
+/// while taken, or after it was given back and before the release).
+#[test]
+fn a_held_producer_reserves_nothing_until_released() {
+    let (mut s, k, rev) = store();
+    // Not held: the old producer may reserve (and release) as before.
+    let r = s
+        .bridge_reserve(&k, Engine::Old, rev, 1)
+        .expect("store")
+        .expect("reserved");
+    s.release_direct(r).expect("released");
+    s.publish_hold(&k, Engine::Old, 1, BINDING, 2)
+        .expect("publish");
+    assert_eq!(
+        s.bridge_reserve(&k, Engine::Old, rev, 3).expect("store"),
+        None
+    );
+    s.take_hold(&k, Engine::Old, (1, BINDING), (Engine::New, rev), 4)
+        .expect("store")
+        .expect("taken");
+    assert_eq!(
+        s.bridge_reserve(&k, Engine::Old, rev, 5).expect("store"),
+        None
+    );
+    s.give_back_hold(&k, Engine::Old, (Engine::New, rev))
+        .expect("given back");
+    assert_eq!(
+        s.bridge_reserve(&k, Engine::Old, rev, 6).expect("store"),
+        None
+    );
+    s.release_hold(&k, Engine::Old, 1, 7).expect("released");
+    assert!(
+        s.bridge_reserve(&k, Engine::Old, rev, 8)
+            .expect("store")
+            .is_some()
     );
 }

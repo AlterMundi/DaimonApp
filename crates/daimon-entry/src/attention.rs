@@ -5,35 +5,52 @@
 //! The proof, checked by the entry and never asserted by an operator:
 //!
 //! 1. the flag names this core the owner, at owner revision *r*;
-//! 2. the module record holds a *verified* import receipt for the
-//!    configured held producer, hold generation and source binding, made
-//!    under owner revision *r* (`daimon-entry attention import`, then
-//!    `verify`, offline under the writer lock);
-//! 3. the flag store's producer hold is taken for this core at *r*
+//! 2. the configured `authority.original_ref` names a retained human
+//!    original of this conversation (its id or its surface dedup key) in
+//!    this core (design §5.6);
+//! 3. the module record holds an *active* import receipt: verified, not
+//!    given back, for the configured held producer, hold generation and
+//!    source binding, made under owner revision *r* and for exactly the
+//!    configured sources (`daimon-entry attention import`, then `verify`,
+//!    offline under the writer lock);
+//! 4. the flag store's producer hold is taken for this core at *r*
 //!    ([`daimon_engine_flag::FlagStore::take_hold`]): published and not
 //!    released, at that generation and binding, no handover in progress, and
 //!    the held producer has no admission in flight (held *and drained*), all
-//!    in one transaction.
+//!    in one transaction. From its publication through its release the held
+//!    producer gets no new bridge reservation.
 //!
 //! A missing, stale or unreadable proof keeps attention off, with the reason
-//! in health; it is checked again every few seconds. While attention is
-//! active the held producer cannot be released (the flag refuses), and each
-//! step runs under a direct admission whose owner revision must still be
-//! *r*; a moved conversation turns attention off. Giving the transfer back
-//! (`give_back`, paused and settled) clears the receipt's verification and
-//! the take, so the other producer may be released.
+//! in health; it is checked again every few seconds. Activation, every step,
+//! every control and the hand-back take one exclusive right in this entry,
+//! and every commit checks the active receipt again on the record it writes
+//! (the module's inner check): a receipt given back or changed since is
+//! never written past. Each step runs under a direct admission whose owner
+//! revision must still be *r*; a moved conversation turns attention off,
+//! and health reads the actual state at read time.
+//!
+//! Giving the transfer back (`give_back`, paused and settled) retires the
+//! receipt in the core, then gives the hold back; when the second write
+//! fails (or the entry stops between them) the next check completes it,
+//! needing no receipt. The work stays in the record until a forward import
+//! retires its export (`export`).
+//!
+//! Each source's instructions file is pinned by digest and its exact bytes
+//! kept in the content store: every batch of the source attaches them.
+//! Controls act on the whole conversation; a `source` scope is refused.
 //!
 //! Status: `GET /v1/attention` (and `/v1/health` → `attention`). Controls
 //! with the operator's secret: `POST /v1/attention` `{op: status | pause |
 //! resume | reconcile | give_back, generation?, batch?, again?}`. CLI:
 //! `daimon-entry attention <config.json> status | pause | resume
 //! --generation N | reconcile --batch ID [--again] --generation N |
-//! give-back --generation N` (to the running entry) and `import FILE |
-//! verify FILE | export --generation N --binding B` (offline, while the
-//! entry is stopped).
+//! give-back --generation N` (to the running entry), `import FILE | verify
+//! FILE | export --generation N --binding B --out FILE` (offline, while the
+//! entry is stopped; the files an inventory names travel in `FILE.files/`)
+//! and `baseline` (what the sources show now, as an inventory's sources).
 
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use daimon_attention::AttentionConfig;
@@ -161,10 +178,15 @@ impl EntryAttention {
                         "instructions_version".into(),
                         json!(daimon_attention::config::instructions_version(&bytes)),
                     );
+                    // The exact bytes are attached to every batch of the
+                    // source (kept in the content store by `instructions`).
+                    obj.insert("instructions_bytes".into(), json!(bytes.len()));
                 }
             }
         }
         m.insert("conversation".into(), json!(conversation));
+        // Every commit checks the record's active transfer receipt.
+        m.insert("transfer_required".into(), json!(true));
         let note = a
             .note
             .as_deref()
@@ -179,6 +201,62 @@ impl EntryAttention {
         config.validate().map_err(|e| format!("attention: {e}"))?;
         Ok(config)
     }
+
+    /// Keeps the exact bytes of every instructions file in the content
+    /// store `store` under its digest (review #1857 §5): each batch of its
+    /// source attaches them. A file that changed since the configuration
+    /// was read refuses (its version is pinned).
+    pub fn instructions(&self, config: &AttentionConfig, store: &Path) -> Result<(), String> {
+        let Some(Value::Array(sources)) = self.module.get("sources") else {
+            return Ok(());
+        };
+        for s in sources {
+            let (Some(id), Some(file)) = (
+                s.get("id").and_then(Value::as_str),
+                s.get("instructions_file").and_then(Value::as_str),
+            ) else {
+                continue;
+            };
+            let bytes = std::fs::read(file).map_err(|e| format!("instructions {file}: {e}"))?;
+            let version = daimon_attention::config::instructions_version(&bytes);
+            if config
+                .source(id)
+                .and_then(|c| c.instructions_version.as_deref())
+                != Some(version.as_str())
+            {
+                return Err(format!(
+                    "instructions {file} changed since the configuration was read"
+                ));
+            }
+            let hex = version.trim_start_matches("sha256:");
+            keep(store, hex, &bytes)?;
+        }
+        Ok(())
+    }
+}
+
+/// Writes `bytes` as `<store>/<hex>` (owner-only) unless it is there,
+/// verified either way.
+fn keep(store: &Path, hex: &str, bytes: &[u8]) -> Result<(), String> {
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let path = store.join(hex);
+    let digest_of = |b: &[u8]| daimon_attention::config::instructions_version(b);
+    if std::fs::read(&path).is_ok_and(|b| digest_of(&b) == format!("sha256:{hex}")) {
+        return Ok(());
+    }
+    std::fs::create_dir_all(store).map_err(|e| e.to_string())?;
+    let tmp = store.join(format!(".{hex}.tmp"));
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&tmp)
+        .map_err(|e| e.to_string())?;
+    f.write_all(bytes).map_err(|e| e.to_string())?;
+    f.sync_all().map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp, &path).map_err(|e| e.to_string())
 }
 
 enum State {
@@ -186,15 +264,49 @@ enum State {
     Active { epoch: u64, hold: ProducerHold },
 }
 
+/// One writer of attention's record at a time in this entry (review #1857
+/// §4): activation, every step, every control and the hand-back take it, so
+/// a give-back cannot interleave with a step or a control admitted before
+/// it. Its guard can be held across threads (it is part of an admission).
+#[derive(Default)]
+struct Exclusive(Arc<(Mutex<bool>, Condvar)>);
+
+struct Held(Arc<(Mutex<bool>, Condvar)>);
+
+impl Exclusive {
+    fn take(&self) -> Option<Held> {
+        let (lock, cv) = &*self.0;
+        let mut busy = lock.lock().ok()?;
+        while *busy {
+            busy = cv.wait(busy).ok()?;
+        }
+        *busy = true;
+        Some(Held(self.0.clone()))
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        let (lock, cv) = &*self.0;
+        if let Ok(mut busy) = lock.lock() {
+            *busy = false;
+        }
+        cv.notify_one();
+    }
+}
+
 /// Attention for the served conversation: its activation by proof, and the
 /// right to write its record.
 pub(crate) struct Attention {
     pub config: AttentionConfig,
     transfer: Transfer,
+    authority: String,
     key: ConversationKey,
     flag: Arc<Flag>,
     handle: HostHandle,
     state: Mutex<State>,
+    exclusive: Exclusive,
+    pinner: driver::DirPinner,
 }
 
 fn producer(t: &Transfer) -> Engine {
@@ -212,37 +324,100 @@ impl Drop for Release {
 impl Attention {
     pub fn new(
         config: AttentionConfig,
-        transfer: Transfer,
+        entry: &EntryAttention,
         flag: Arc<Flag>,
         handle: HostHandle,
+        pinner: driver::DirPinner,
     ) -> Self {
         Self {
             key: ConversationKey::new(&config.conversation),
             config,
-            transfer,
+            transfer: entry.transfer.clone(),
+            authority: entry.authority.original_ref.clone(),
             flag,
             handle,
             state: Mutex::new(State::Off {
                 reason: "not checked yet".into(),
                 checked_at: 0,
             }),
+            exclusive: Exclusive::default(),
+            pinner,
+        }
+    }
+
+    fn owner(&self) -> Result<daimon_engine_flag::Owner, String> {
+        self.flag
+            .with(|s| s.owner(&self.key))
+            .ok_or("the flag store cannot be read")?
+            .map_err(|e| e.to_string())
+    }
+
+    /// Completes a hand-back whose core commit is made (idempotent, review
+    /// #1857 §4): the hold of that generation taken by this core is given
+    /// back; nothing to do when it is not taken by it. Needs no verified
+    /// receipt, so a failure between the two writes (or a restart there)
+    /// is completed by the next check.
+    fn complete_give_back(&self, generation: u64) -> Result<(), String> {
+        let t = &self.transfer;
+        let hold = self
+            .flag
+            .with(|s| s.hold(&self.key, producer(t)))
+            .ok_or("the flag store cannot be read")?
+            .map_err(|e| e.to_string())?;
+        match hold {
+            Some(h) if h.generation == generation => match h.taken {
+                Some((Engine::New, revision)) => self
+                    .flag
+                    .with(|s| s.give_back_hold(&self.key, producer(t), (Engine::New, revision)))
+                    .ok_or("the flag store cannot be read")?
+                    .map(|_| ())
+                    .map_err(|e| e.to_string()),
+                _ => Ok(()),
+            },
+            _ => Ok(()),
         }
     }
 
     /// Checks the proof and takes the hold: the owner revision and the hold.
+    /// Called holding the exclusive right.
     fn activate(&self) -> Result<(u64, ProducerHold), String> {
-        let owner = self
-            .flag
-            .with(|s| s.owner(&self.key))
-            .ok_or("the flag store cannot be read")?
-            .map_err(|e| e.to_string())?;
+        let owner = self.owner()?;
         if owner.engine != Engine::New {
             return Err(format!("the flag names {} the owner", owner.engine));
         }
-        let c = self.config.clone();
-        let receipt = call(&self.handle, move |core, _| transfer::receipt(core, &c))
-            .ok_or("the core is stopping")?
+        let (c, reference) = (self.config.clone(), self.authority.clone());
+        let (receipt, authority) = call(&self.handle, move |core, _| {
+            let conv = daimon_core::ids::ConversationId::new(&c.conversation);
+            (
+                transfer::receipt(core, &c),
+                core.human_original(&conv, &reference),
+            )
+        })
+        .ok_or("the core is stopping")?;
+        let receipt = receipt
             .ok_or("no inventory was imported (daimon-entry attention import, then verify)")?;
+        if let Some(g) = &receipt.given_back {
+            let done = self.complete_give_back(receipt.generation);
+            return Err(match (done, &g.exported) {
+                (Err(e), _) => format!(
+                    "given back; the hold is not given back yet ({e}), tried again at the next check"
+                ),
+                (Ok(()), None) => {
+                    "given back: export the work, then a new transfer is needed to start".into()
+                }
+                (Ok(()), Some(d)) => format!(
+                    "given back and exported ({d}): a new transfer that retires it is needed to start"
+                ),
+            });
+        }
+        // The standing authority resolves to the retained human original
+        // that granted it (design §5.6, review #1857 §5).
+        if authority.is_none() {
+            return Err(format!(
+                "the authority {} is not a retained human original of this conversation",
+                self.authority
+            ));
+        }
         let t = &self.transfer;
         if (
             receipt.producer.as_str(),
@@ -257,6 +432,11 @@ impl Attention {
         }
         if receipt.verified_at.is_none() {
             return Err("the imported inventory is not verified".into());
+        }
+        if receipt.sources_digest != self.config.sources_digest() {
+            return Err(
+                "the receipt was verified for other sources than the configured ones".into(),
+            );
         }
         if receipt.owner_revision != owner.revision {
             return Err(format!(
@@ -293,15 +473,16 @@ impl Attention {
     }
 
     /// The epoch while active (checking the proof again when it is due).
+    /// Called holding the exclusive right.
     fn epoch(&self) -> Option<u64> {
-        let mut s = self.state.lock().ok()?;
+        let s = self.state.lock().ok()?;
         match &*s {
             State::Active { epoch, .. } => Some(*epoch),
             State::Off { checked_at, .. } if now().saturating_sub(*checked_at) < RECHECK_MS => None,
             State::Off { .. } => {
                 drop(s);
                 let got = self.activate();
-                s = self.state.lock().ok()?;
+                let mut s = self.state.lock().ok()?;
                 match got {
                     Ok((epoch, hold)) => {
                         eprintln!(
@@ -323,15 +504,10 @@ impl Attention {
         }
     }
 
-    /// `/v1/health` → `attention`, and `GET /v1/attention`.
+    /// `/v1/health` → `attention`, and `GET /v1/attention`: the actual
+    /// state at read time (review #1857 §4): an active state whose owner
+    /// moved, or whose receipt no longer authorizes, reads off.
     pub fn health(&self) -> Value {
-        let (active, mut out) = match self.state.lock().as_deref() {
-            Ok(State::Active { epoch, hold }) => {
-                (true, json!({"owner_revision": epoch, "hold": hold}))
-            }
-            Ok(State::Off { reason, .. }) => (false, json!({"state": "off", "reason": reason})),
-            Err(_) => (false, json!({"state": "off", "reason": "poisoned"})),
-        };
         let c = self.config.clone();
         let module = call(&self.handle, move |core, now| {
             (
@@ -339,8 +515,38 @@ impl Attention {
                 transfer::receipt(core, &c),
             )
         });
+        let sources = self.config.sources_digest();
+        let owner = self.owner();
+        let snapshot = match self.state.lock().as_deref() {
+            Ok(State::Active { epoch, hold }) => Ok((*epoch, hold.clone())),
+            Ok(State::Off { reason, .. }) => Err(reason.clone()),
+            Err(_) => Err("poisoned".into()),
+        };
+        let state = snapshot.and_then(|(epoch, hold)| {
+            match &owner {
+                Ok(o) if o.engine == Engine::New && o.revision == epoch => {}
+                Ok(o) => {
+                    return Err(format!(
+                        "the conversation moved (owner {} at revision {}); attention stopped",
+                        o.engine, o.revision
+                    ));
+                }
+                Err(e) => return Err(format!("the owner cannot be read: {e}")),
+            }
+            match module.as_ref().map(|(_, r)| r) {
+                Some(Some(r)) if r.active(&sources) => Ok((epoch, hold)),
+                Some(_) => Err("the receipt no longer authorizes attention".into()),
+                None => Err("the entry is stopping".into()),
+            }
+        });
+        let mut out = match &state {
+            Ok((epoch, hold)) => json!({"owner_revision": epoch, "hold": hold}),
+            Err(reason) => json!({"state": "off", "reason": reason}),
+        };
         if let Some((module, receipt)) = module {
-            if active && let (Value::Object(o), Value::Object(m)) = (&mut out, module) {
+            if state.is_ok()
+                && let (Value::Object(o), Value::Object(m)) = (&mut out, module)
+            {
                 o.extend(m);
             }
             out["receipt"] = json!(receipt);
@@ -359,8 +565,15 @@ impl Attention {
         if op == "status" {
             return (200, self.health().to_string());
         }
+        if body.get("source").is_some_and(|s| !s.is_null()) {
+            return answer(
+                400,
+                "source-scoped controls are not supported: pause and resume act on the whole conversation",
+            );
+        }
         let generation = body["generation"].as_u64();
-        // Controls write the record under the same right as a step.
+        // Controls write the record under the same exclusive right as a
+        // step (and the give-back completes under it).
         let Some(admitted) = self.admit(&self.config.conversation) else {
             return answer(409, &format!("attention is off: {}", self.reason()));
         };
@@ -368,6 +581,7 @@ impl Attention {
         let batch = body["batch"].as_str().map(str::to_string);
         let again = body["again"].as_bool().unwrap_or(false);
         let op2 = op.clone();
+        let pinner = self.pinner.clone();
         let got = call(&self.handle, move |core, now| -> Result<u64, StepError> {
             match op2.as_str() {
                 "pause" => driver::control(core, now, &c, epoch, true, generation),
@@ -380,6 +594,7 @@ impl Attention {
                     batch.as_deref().unwrap_or_default(),
                     again,
                     generation.unwrap_or(u64::MAX),
+                    Some(&pinner),
                 ),
                 "give_back" => {
                     transfer::give_back(core, now, &c, epoch, generation.unwrap_or(u64::MAX))
@@ -393,15 +608,16 @@ impl Attention {
             Some(Ok(g)) => g,
         };
         if op == "give_back" {
-            let gave = self.flag.with(|s| {
-                s.give_back_hold(&self.key, producer(&self.transfer), (Engine::New, epoch))
-            });
+            // The receipt is retired: nothing writes under it from now on.
+            self.off("given back: a new transfer is needed to start".into());
+            let done = self.complete_give_back(self.transfer.generation);
             drop(admitted);
-            self.off("given back: import and verify again to start".into());
-            if !matches!(gave, Some(Ok(_))) {
+            if let Err(e) = done {
                 return answer(
                     500,
-                    "the receipt was cleared but the hold was not given back; retry give_back",
+                    &format!(
+                        "given back; the hold is not given back yet ({e}): the entry completes it at its next check"
+                    ),
                 );
             }
         }
@@ -419,24 +635,40 @@ impl Attention {
 
 impl Ownership for Attention {
     fn admit(&self, _conversation: &str) -> Option<Admitted> {
+        let exclusive = self.exclusive.take()?;
         let epoch = self.epoch()?;
-        let id = self
+        let moved = |owner: Option<daimon_engine_flag::Owner>| {
+            let why = owner.map_or_else(
+                || "the owner cannot be read".to_string(),
+                |o| format!("owner {} at revision {}", o.engine, o.revision),
+            );
+            self.off(format!("the conversation moved ({why}); attention stopped"));
+        };
+        let Some(Ok(Some(id))) = self
             .flag
-            .with(|s| s.try_direct(&self.key, Engine::New, now()))?
-            .ok()??;
+            .with(|s| s.try_direct(&self.key, Engine::New, now()))
+        else {
+            // Refused: the owner may have moved, said so at once rather
+            // than staying active in health (review #1857 §4).
+            match self.owner() {
+                Ok(o) if o.engine == Engine::New && o.revision == epoch => {}
+                other => moved(other.ok()),
+            }
+            return None;
+        };
         let guard = Release(self.flag.clone(), id);
-        let owner = self.flag.with(|s| s.owner(&self.key))?.ok()?;
-        if owner.engine != Engine::New || owner.revision != epoch {
+        let owner = self.owner().ok();
+        if !owner
+            .as_ref()
+            .is_some_and(|o| o.engine == Engine::New && o.revision == epoch)
+        {
             drop(guard);
-            self.off(format!(
-                "the conversation moved (owner {} at revision {}); attention stopped",
-                owner.engine, owner.revision
-            ));
+            moved(owner);
             return None;
         }
         Some(Admitted {
             epoch,
-            guard: Box::new(guard),
+            guard: Box::new((guard, exclusive)),
         })
     }
 }
@@ -455,18 +687,23 @@ impl CoreCall for HostCall {
     }
 }
 
-/// Runs attention until the host is gone.
-pub(crate) fn run(attention: &Arc<Attention>, handle: &HostHandle, config: &Config) {
-    let pinner = driver::DirPinner {
+/// Where this entry stages attention's evidence, and the content store the
+/// harness reads.
+pub(crate) fn pinner(config: &Config) -> driver::DirPinner {
+    driver::DirPinner {
         staging: config.dir.join("attention").join("staging"),
         store: config.attachments(),
-    };
+    }
+}
+
+/// Runs attention until the host is gone.
+pub(crate) fn run(attention: &Arc<Attention>, handle: &HostHandle) {
     let configs = [attention.config.clone()];
     driver::run(
         &HostCall(handle.clone()),
         &configs,
         attention.as_ref(),
-        Some(&pinner),
+        Some(&attention.pinner),
         Duration::from_millis(250),
     );
 }
@@ -525,7 +762,7 @@ pub(crate) fn cli(args: &[String]) -> i32 {
     }
 }
 
-const USAGE: &str = "usage: daimon-entry attention <config.json> status | pause | resume --generation N | reconcile --batch ID [--again] --generation N | give-back --generation N | import FILE | verify FILE | export --generation N --binding B";
+const USAGE: &str = "usage: daimon-entry attention <config.json> status | pause | resume --generation N | reconcile --batch ID [--again] --generation N | give-back --generation N | import FILE | verify FILE | export --generation N --binding B --out FILE | baseline";
 
 fn flag_value<'a>(rest: &'a [String], name: &str) -> Option<&'a str> {
     rest.iter()
@@ -551,6 +788,12 @@ fn cli_inner(args: &[String]) -> Result<String, (i32, String)> {
         .map(str::parse::<u64>)
         .transpose()
         .map_err(|_| usage())?;
+    if rest.iter().any(|a| a == "--source") {
+        return Err((
+            2,
+            "source-scoped controls are not supported: pause and resume act on the whole conversation".into(),
+        ));
+    }
     match verb.as_str() {
         "status" | "pause" | "resume" | "reconcile" | "give-back" => {
             let mut body = json!({"op": verb.replace('-', "_")});
@@ -566,6 +809,9 @@ fn cli_inner(args: &[String]) -> Result<String, (i32, String)> {
         "import" | "verify" => {
             let file = rest.first().ok_or_else(usage)?;
             let bytes = std::fs::read(file).map_err(|e| (1, format!("inventory {file}: {e}")))?;
+            // The files the inventory names travel beside it, by hex digest.
+            let files_dir = std::path::PathBuf::from(format!("{file}.files"));
+            let pinner = pinner(&config);
             offline(&config, |core, store, now| {
                 let key = ConversationKey::new(&config.conversation.id);
                 let owner = store.owner(&key).map_err(|e| e.to_string())?;
@@ -582,9 +828,17 @@ fn cli_inner(args: &[String]) -> Result<String, (i32, String)> {
                     owner_revision: owner.revision,
                 };
                 let out = if verb == "import" {
-                    json!(transfer::import(core, now, &module, &bytes, &b).map_err(unprepared)?)
+                    let read = |d: &str| {
+                        let hex = d.strip_prefix("sha256:").ok_or("not a sha256 digest")?;
+                        std::fs::read(files_dir.join(hex)).map_err(|e| e.to_string())
+                    };
+                    json!(
+                        transfer::import(core, now, &module, &bytes, &b, &read, &pinner)
+                            .map_err(unprepared)?
+                    )
                 } else {
-                    let v = transfer::verify(core, now, &module, &bytes, &b).map_err(unprepared)?;
+                    let v = transfer::verify(core, now, &module, &bytes, &b, &pinner)
+                        .map_err(unprepared)?;
                     if !v.clean {
                         return Err(format!("not clean: {}", json!(v)));
                     }
@@ -593,17 +847,74 @@ fn cli_inner(args: &[String]) -> Result<String, (i32, String)> {
                 Ok(out.to_string())
             })
         }
+        "baseline" => baseline(&module).map_err(|e| (1, e)),
         "export" => {
             let generation = generation.ok_or_else(usage)?;
             let binding = flag_value(rest, "--binding").ok_or_else(usage)?.to_string();
-            offline(&config, |core, _, _| {
-                let inv = transfer::export(core, &module, "new", generation, &binding)
-                    .map_err(unprepared)?;
-                serde_json::to_string_pretty(&inv).map_err(|e| e.to_string())
+            let out = flag_value(rest, "--out").ok_or_else(usage)?.to_string();
+            let pinner = pinner(&config);
+            offline(&config, |core, store, now| {
+                let key = ConversationKey::new(&config.conversation.id);
+                let owner = store.owner(&key).map_err(|e| e.to_string())?;
+                let ex = transfer::export(
+                    core,
+                    now,
+                    &module,
+                    owner.revision,
+                    "new",
+                    generation,
+                    &binding,
+                    &pinner,
+                )
+                .map_err(unprepared)?;
+                let dir = std::path::PathBuf::from(format!("{out}.files"));
+                std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+                for (d, b) in &ex.files {
+                    let hex = d.trim_start_matches("sha256:");
+                    std::fs::write(dir.join(hex), b).map_err(|e| e.to_string())?;
+                }
+                std::fs::write(&out, &ex.bytes).map_err(|e| e.to_string())?;
+                Ok(
+                    json!({"inventory": out, "digest": ex.digest, "files": ex.files.len()})
+                        .to_string(),
+                )
             })
         }
         _ => Err(usage()),
     }
+}
+
+/// What the configured sources show now, as an inventory's `sources`
+/// (every configured source named, schedules empty): each item with the
+/// significant revision the module compares, open ones in their first
+/// episode, opened now. A seed for an exporter that has no baseline of its
+/// own; an exporter that has one carries what it last offered instead.
+fn baseline(module: &AttentionConfig) -> Result<String, String> {
+    let at = now();
+    let mut sources = serde_json::Map::new();
+    for c in &module.sources {
+        sources.insert(c.id.clone(), json!({"items": []}));
+    }
+    for mut reader in driver::sources(module) {
+        let o = reader.poll(at);
+        let daimon_attention::source::Read::Items { items, partial } = o.read else {
+            return Err(format!("source {} cannot be read now", o.source));
+        };
+        if let Some(p) = partial {
+            return Err(format!("source {} reads partially now: {p}", o.source));
+        }
+        let items: Vec<Value> = items
+            .iter()
+            .map(|i| {
+                let first = u32::from(i.open);
+                json!({"scope": i.scope, "id": i.id, "revision": i.revision(), "open": i.open,
+                       "severity": i.severity, "episode": first, "transition": first,
+                       "opened_at": at, "reminders": 0})
+            })
+            .collect();
+        sources.insert(o.source.clone(), json!({ "items": items }));
+    }
+    Ok(json!({ "sources": sources }).to_string())
 }
 
 fn unprepared(e: StepError) -> String {

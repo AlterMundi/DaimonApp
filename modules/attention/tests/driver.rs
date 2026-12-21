@@ -38,6 +38,7 @@ fn report(id: &str, path: &std::path::Path) -> SourceConfig {
         remind_after_ms: None,
         every_crossing: false,
         instructions_version: Some("sha256:abc".into()),
+        instructions_bytes: None,
     }
 }
 
@@ -53,6 +54,7 @@ fn rig(sources: &[&str]) -> Rig {
         batch: BatchLimits::default(),
         backlog: BacklogLimits::default(),
         provenance: None,
+        transfer_required: false,
         sources: sources
             .iter()
             .map(|id| report(id, &dir.path().join(format!("{id}.json"))))
@@ -432,6 +434,7 @@ fn a_schedule_never_bursts_after_downtime() {
         remind_after_ms: None,
         every_crossing: false,
         instructions_version: None,
+        instructions_bytes: None,
     });
     r.prepare(0);
     r.step().admitted.expect("the first slot at once");
@@ -824,6 +827,7 @@ fn parts_and_slots_are_unambiguous() {
         remind_after_ms: None,
         every_crossing: false,
         instructions_version: None,
+        instructions_bytes: None,
     });
     r.prepare(0);
     r.s.now = 10_000;

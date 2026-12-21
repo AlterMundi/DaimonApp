@@ -95,6 +95,13 @@ pub struct SourceConfig {
     /// The version of its instructions (a digest), pinned in every batch.
     #[serde(default)]
     pub instructions_version: Option<String>,
+    /// The size of its instructions file when the host keeps its exact
+    /// bytes in the content store under `instructions_version` (a
+    /// `sha256:` digest): every batch of the source then attaches them, so
+    /// the receiving turn reads the instructions themselves, not only their
+    /// version (review #1857 §5).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instructions_bytes: Option<u64>,
 }
 
 /// Bounds of one batch (design §9.1).
@@ -230,6 +237,14 @@ pub struct AttentionConfig {
     /// its provenance (design §5.6: attention is never self-authorized).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provenance: Option<String>,
+    /// Every commit needs the record's active transfer receipt (#1823 P3,
+    /// review #1857 §4): verified, not given back, for exactly these
+    /// sources. Checked inside each step and control against the record it
+    /// commits on, so a receipt cleared or changed since is never written
+    /// past. The production entry sets it; a host without a transfer does
+    /// not.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub transfer_required: bool,
 }
 
 impl AttentionConfig {
@@ -293,6 +308,17 @@ impl AttentionConfig {
             {
                 return Err(format!(
                     "source {}: instructions_version must be a digest-like token of at most {VERSION_MAX} bytes",
+                    s.id
+                ));
+            }
+            if s.instructions_bytes.is_some()
+                && !s.instructions_version.as_deref().is_some_and(|v| {
+                    v.strip_prefix("sha256:")
+                        .is_some_and(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+                })
+            {
+                return Err(format!(
+                    "source {}: attached instructions need a sha256 instructions_version",
                     s.id
                 ));
             }
@@ -386,6 +412,13 @@ impl AttentionConfig {
             }
         }
         Ok(())
+    }
+
+    /// The digest of the sources a transfer receipt is bound to (review
+    /// #1857 §1): a receipt verified for other sources authorizes nothing.
+    pub fn sources_digest(&self) -> String {
+        let canonical = serde_json::to_vec(&self.sources).unwrap_or_default();
+        format!("sha256:{:x}", Sha256::digest(canonical))
     }
 
     /// The digest every commit binds (a changed configuration refuses a

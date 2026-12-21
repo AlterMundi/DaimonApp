@@ -60,3 +60,53 @@ fn what_the_entry_cannot_honour_refuses_the_start() {
     typo["interval"] = json!(5);
     assert!(parse(&typo).is_err(), "an unknown setting accepted");
 }
+
+/// Review #1857 §4, §5: every commit checks the active receipt (the entry
+/// asks the module to), and the exact instruction bytes are kept in the
+/// content store under their pinned digest, attached to each batch.
+#[test]
+fn the_entry_requires_the_receipt_and_keeps_the_instructions_themselves() {
+    let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+    let file = dir.path().join("s.md");
+    std::fs::write(&file, "look at the incidents").unwrap_or_else(|e| panic!("{e}"));
+    let mut v = base(dir.path());
+    v["sources"][0]["instructions_file"] = json!(file);
+    let a: EntryAttention = serde_json::from_value(v).unwrap_or_else(|e| panic!("{e}"));
+    let c = a.module("100:8").unwrap_or_else(|e| panic!("{e}"));
+    assert!(c.transfer_required);
+    assert_eq!(c.sources[0].instructions_bytes, Some(21));
+    let store = dir.path().join("attachments");
+    a.instructions(&c, &store).unwrap_or_else(|e| panic!("{e}"));
+    let version = c.sources[0]
+        .instructions_version
+        .clone()
+        .unwrap_or_default();
+    let kept = std::fs::read(store.join(version.trim_start_matches("sha256:")))
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(kept, b"look at the incidents");
+    // A file changed since the configuration was read refuses.
+    std::fs::write(&file, "something else").unwrap_or_else(|e| panic!("{e}"));
+    assert!(a.instructions(&c, &store).is_err());
+}
+
+/// Review #1857 §4: one writer of attention's record at a time; the right
+/// is held across threads and released when its guard is dropped.
+#[test]
+fn the_exclusive_right_serializes_its_holders() {
+    let x = Exclusive::default();
+    let held = x.take().unwrap_or_else(|| panic!("taken"));
+    let shared = Exclusive(x.0.clone());
+    let (tx, rx) = std::sync::mpsc::channel();
+    let waiter = std::thread::spawn(move || {
+        let _second = shared.take();
+        let _ = tx.send(());
+    });
+    assert!(
+        rx.recv_timeout(std::time::Duration::from_millis(200))
+            .is_err(),
+        "a second holder while the first holds it"
+    );
+    drop(held);
+    assert!(rx.recv_timeout(std::time::Duration::from_secs(5)).is_ok());
+    let _ = waiter.join();
+}

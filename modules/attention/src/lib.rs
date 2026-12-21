@@ -119,6 +119,7 @@ impl Config {
                 batch: config::BatchLimits::default(),
                 backlog: config::BacklogLimits::default(),
                 provenance: None,
+                transfer_required: false,
                 sources: vec![SourceConfig {
                     id: "heartbeat".into(),
                     kind: SourceKind::Schedule {
@@ -130,6 +131,7 @@ impl Config {
                     remind_after_ms: None,
                     every_crossing: false,
                     instructions_version: None,
+                    instructions_bytes: None,
                 }],
             })
             .collect()

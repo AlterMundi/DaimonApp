@@ -603,7 +603,8 @@ impl FlagStore {
     /// the owner, to place work for the owner (the old engine's heartbeat
     /// journaling batches for a conversation the new core owns). Granted
     /// only while another engine owns the conversation at exactly
-    /// `owner_revision` and no handover of it is in progress. It is a
+    /// `owner_revision`, no handover of it is in progress and no hold of
+    /// `producer` there is published and unreleased (#1823 P3). It is a
     /// direct admission row: it holds the conversation's rest until
     /// released ([`FlagStore::release_direct`]) or `producer` restarts.
     pub fn bridge_reserve(
@@ -616,9 +617,11 @@ impl FlagStore {
         let tx = self.tx()?;
         expire_in(&tx, now)?;
         let owner = owner_in(&tx, key)?;
+        // A held producer (published, not released) starts nothing new.
         let granted = if owner.engine != producer
             && owner.revision == owner_revision
             && handover_of(&tx, key)?.is_none()
+            && !crate::hold::held_in(&tx, key, producer)?
         {
             Some(grant_direct(&tx, key, producer, now)?)
         } else {

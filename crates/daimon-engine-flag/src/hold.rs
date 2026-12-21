@@ -167,6 +167,18 @@ fn read(
     }))
 }
 
+/// Whether the producer's hold on the conversation is published and not
+/// released: from its publication through its release the held producer
+/// gets no new bridge reservation there (review #1857 §4), so nothing of it
+/// starts after the drain the take proved.
+pub(crate) fn held_in(
+    conn: &rusqlite::Connection,
+    key: &ConversationKey,
+    producer: Engine,
+) -> Result<bool, FlagError> {
+    Ok(read(conn, key, producer)?.is_some_and(|h| h.held()))
+}
+
 /// Whether a taken hold still binds: its taker owns the conversation at
 /// the revision it took it at.
 fn binds(conn: &rusqlite::Connection, hold: &ProducerHold) -> Result<bool, FlagError> {

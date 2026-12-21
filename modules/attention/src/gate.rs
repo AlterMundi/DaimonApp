@@ -78,7 +78,7 @@ fn shown(s: &str) -> String {
 
 /// An item's tracked identity: its scope and id, each encoded, so two
 /// different pairs never join alike (review #1855 r2 §2).
-fn identity(scope: &str, id: &str) -> String {
+pub fn identity(scope: &str, id: &str) -> String {
     use crate::source::component;
     format!("{}\n{}", component(scope), component(id))
 }
@@ -244,13 +244,6 @@ fn transition(
     }
     let item = state.items.get_mut(id)?;
     item.seen_at = at;
-    // An imported item (no revision yet) seen in the state the inventory
-    // gave it is adopted: nothing the old producer offered is offered again.
-    if item.revision.is_empty() && item.open == seen.open {
-        item.revision = revision;
-        item.severity = seen.severity;
-        return None;
-    }
     // The same revision in the same state is nothing new; a closed item
     // seen open again (identical or not) is a new episode (review
     // #1855 §3: an incident that left the report and returns).

@@ -27,6 +27,7 @@
 //! daimon-engine-flag STORE hold KEY old|new
 //! daimon-engine-flag STORE publish-hold KEY old|new GENERATION BINDING
 //! daimon-engine-flag STORE release-hold KEY old|new GENERATION
+//! daimon-engine-flag STORE take-hold KEY old|new GENERATION BINDING old|new OWNER_REVISION
 //! daimon-engine-flag STORE bridge-reserve KEY old|new OWNER_REVISION
 //! daimon-engine-flag STORE release-direct ADMISSION
 //! ```
@@ -129,6 +130,18 @@ fn command(store: &mut FlagStore, args: &[String]) -> Result<Value, String> {
             value(store.publish_hold(&key()?, engine(args, 2)?, num(args, 3)?, arg(args, 4)?, t))
         }
         "release-hold" => value(store.release_hold(&key()?, engine(args, 2)?, num(args, 3)?, t)),
+        "take-hold" => match store.take_hold(
+            &key()?,
+            engine(args, 2)?,
+            (num(args, 3)?, arg(args, 4)?),
+            (engine(args, 5)?, num(args, 6)?),
+            t,
+        ) {
+            Ok(taken) => taken
+                .map_err(|refusal| refusal.to_string())
+                .and_then(|h| serde_json::to_value(h).map_err(|e| e.to_string())),
+            Err(e) => Err(e.to_string()),
+        },
         "bridge-reserve" => {
             value(store.bridge_reserve(&key()?, engine(args, 2)?, num(args, 3)?, t))
         }

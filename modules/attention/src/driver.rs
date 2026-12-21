@@ -83,6 +83,11 @@ pub trait Pinner {
     fn fetch(&self, owner: &str, digest: &str) -> Result<Vec<u8>, String>;
     /// Removes every file staged for `owner` that no digest of `keep` names.
     fn reclaim(&self, owner: &str, keep: &BTreeSet<String>);
+    /// Reads `digest` wherever it is kept for `owner` (staged, or already
+    /// in the content store), verified: what a reverse transfer carries.
+    fn content(&self, owner: &str, digest: &str) -> Result<Vec<u8>, String> {
+        self.fetch(owner, digest)
+    }
 }
 
 /// A [`Pinner`] staging `<staging>/<owner>/<hex>` and promoting into
@@ -174,6 +179,18 @@ impl Pinner for DirPinner {
         Ok(body)
     }
 
+    fn content(&self, owner: &str, digest: &str) -> Result<Vec<u8>, String> {
+        self.fetch(owner, digest).or_else(|staged| {
+            let hex = hex_of(digest).ok_or("not a sha256 digest")?;
+            let body = std::fs::read(self.store.join(hex))
+                .map_err(|e| format!("neither staged ({staged}) nor in the content store ({e})"))?;
+            if format!("{:x}", Sha256::digest(&body)) != hex {
+                return Err("the content store's copy changed".into());
+            }
+            Ok(body)
+        })
+    }
+
     fn reclaim(&self, owner: &str, keep: &BTreeSet<String>) {
         let Ok(entries) = std::fs::read_dir(self.dir(owner)) else {
             return;
@@ -243,7 +260,7 @@ fn refused(e: &CoreError) -> Option<&ModuleRefusal> {
     }
 }
 
-fn read(record: &ModuleRecord) -> Result<Body, StepError> {
+pub(crate) fn read(record: &ModuleRecord) -> Result<Body, StepError> {
     let body: Body =
         serde_json::from_value(record.body.clone()).map_err(|e| StepError::Body(e.to_string()))?;
     if body.schema != SCHEMA {
@@ -252,7 +269,31 @@ fn read(record: &ModuleRecord) -> Result<Body, StepError> {
     Ok(body)
 }
 
-fn set(record_gen: u64, digest: &str, body: &Body) -> Result<ModuleSet, StepError> {
+/// The inner check of a host that needs a transfer (review #1857 §4): the
+/// record it commits on holds an active receipt for exactly the configured
+/// sources. Checked against the body read at the record revision the
+/// commit expects, so a receipt given back or replaced since is never
+/// written past.
+fn authorized(config: &AttentionConfig, body: &Body) -> Result<(), StepError> {
+    if !config.transfer_required {
+        return Ok(());
+    }
+    match &body.transfer {
+        Some(t) if t.active(&config.sources_digest()) => Ok(()),
+        Some(t) if t.given_back.is_some() => Err(StepError::Refused(
+            "the transfer was given back: attention writes nothing until a new transfer".into(),
+        )),
+        Some(t) if t.verified_at.is_none() => Err(StepError::Refused(
+            "the imported inventory is not verified".into(),
+        )),
+        Some(_) => Err(StepError::Refused(
+            "the transfer receipt is for other sources than the configured ones".into(),
+        )),
+        None => Err(StepError::Refused("no transfer was imported".into())),
+    }
+}
+
+pub(crate) fn set(record_gen: u64, digest: &str, body: &Body) -> Result<ModuleSet, StepError> {
     Ok(ModuleSet {
         config_digest: digest.to_string(),
         control_generation: record_gen,
@@ -261,7 +302,7 @@ fn set(record_gen: u64, digest: &str, body: &Body) -> Result<ModuleSet, StepErro
     })
 }
 
-fn expect(record: Option<&ModuleRecord>, epoch: u64) -> ModuleExpect {
+pub(crate) fn expect(record: Option<&ModuleRecord>, epoch: u64) -> ModuleExpect {
     ModuleExpect {
         record_revision: record.map_or(0, |r| r.revision),
         ownership_epoch: epoch,
@@ -272,7 +313,7 @@ fn expect(record: Option<&ModuleRecord>, epoch: u64) -> ModuleExpect {
 }
 
 /// The record of this configuration, or [`StepError::Unprepared`].
-fn prepared(core: &Core, config: &AttentionConfig) -> Result<ModuleRecord, StepError> {
+pub(crate) fn prepared(core: &Core, config: &AttentionConfig) -> Result<ModuleRecord, StepError> {
     core.module_record(&conversation(config), MODULE)
         .filter(|r| r.config_digest == config.digest())
         .ok_or(StepError::Unprepared)
@@ -523,10 +564,21 @@ fn batch_original(config: &AttentionConfig, batch: &Batch) -> Incoming {
     for (i, m) in batch.members.iter().enumerate() {
         let _ = write!(text, "\n{}. {}", i + 1, m.text);
     }
-    let attachments = batch
-        .members
+    // The exact instructions of each source whose host keeps them in the
+    // content store (review #1857 §5), then each member's evidence.
+    let attachments = sources
         .iter()
-        .filter_map(|m| {
+        .filter_map(|s| {
+            let c = config.source(s)?;
+            Some(Attachment {
+                name: format!("{s}-instructions.md"),
+                media_type: "text/markdown".into(),
+                bytes: c.instructions_bytes?,
+                digest: c.instructions_version.clone()?,
+                kept_at: None,
+            })
+        })
+        .chain(batch.members.iter().filter_map(|m| {
             m.pinned.as_ref().map(|(digest, bytes)| Attachment {
                 name: format!("{}-evidence.json", m.source),
                 media_type: "application/json".into(),
@@ -534,7 +586,7 @@ fn batch_original(config: &AttentionConfig, batch: &Batch) -> Incoming {
                 digest: digest.clone(),
                 kept_at: None,
             })
-        })
+        }))
         .collect();
     Incoming {
         conversation: conversation(config),
@@ -575,7 +627,7 @@ fn batch_of(members: Vec<Occurrence>, now: u64) -> Batch {
 }
 
 /// The staged evidence a body still names.
-fn references(body: &Body) -> BTreeSet<String> {
+pub(crate) fn references(body: &Body) -> BTreeSet<String> {
     body.backlog
         .iter()
         .chain(body.pending.iter().flat_map(|b| &b.members))
@@ -597,6 +649,7 @@ fn references(body: &Body) -> BTreeSet<String> {
 /// and its source is held, said so in health and tried again each step.
 fn ready(
     body: &mut Body,
+    config: &AttentionConfig,
     members: Vec<Occurrence>,
     owner: &str,
     pinner: Option<&dyn Pinner>,
@@ -604,7 +657,28 @@ fn ready(
     let mut out = Vec::new();
     let mut held = Vec::new();
     let mut handed = BTreeSet::new();
+    // A source whose attached instructions are not in the content store
+    // waits: its batch never names instructions the harness cannot read.
+    let mut unreadable = BTreeSet::new();
+    for m in &members {
+        let Some(c) = config.source(&m.source) else {
+            continue;
+        };
+        if let (Some(v), Some(_)) = (&c.instructions_version, c.instructions_bytes) {
+            let ok = pinner.is_some_and(|p| p.promote(owner, v).is_ok());
+            if !ok
+                && unreadable.insert(m.source.clone())
+                && let Some(st) = body.sources.get_mut(&m.source)
+            {
+                st.health.held = Some(format!("its instructions {v} are not in the content store"));
+            }
+        }
+    }
     for mut m in members {
+        if unreadable.contains(&m.source) {
+            held.push(m);
+            continue;
+        }
         let Some((digest, bytes)) = m.pinned.clone() else {
             out.push(m);
             continue;
@@ -678,7 +752,7 @@ fn fit(body: &mut Body, config: &AttentionConfig, mut members: Vec<Occurrence>) 
 }
 
 /// Bytes of a value as the record stores it.
-fn size_of<T: serde::Serialize>(v: &T) -> usize {
+pub(crate) fn size_of<T: serde::Serialize>(v: &T) -> usize {
     serde_json::to_vec(v).map_or(usize::MAX, |b| b.len())
 }
 
@@ -831,6 +905,7 @@ pub fn step(
         pending_batch: record.pending_batch.clone(),
     };
     let before = read(&record)?;
+    authorized(config, &before)?;
     let mut base = before.clone();
     let mut out = Stepped {
         settled: settle(core, &conv, &mut base, now.0, pinner),
@@ -848,9 +923,18 @@ pub fn step(
             }
         }
     }
-    let budget_free = body
-        .throttled_since
-        .is_none_or(|_| charges_in_window(&record, now.0) < config.max_wakes_per_hour as usize);
+    body.imported_charges
+        .retain(|t| t.saturating_add(WAKE_WINDOW_MS) > now.0);
+    let carried = body.imported_charges.len();
+    let used = charges_in_window(&record, now.0);
+    let max = config.max_wakes_per_hour as usize;
+    // Charges carried from the other engine count with the core's own (the
+    // core's charge is the ceiling of its own; the sum is checked here).
+    let budget_free = if carried > 0 {
+        carried + used < max
+    } else {
+        body.throttled_since.is_none_or(|_| used < max)
+    };
     if budget_free {
         body.throttled_since = None;
     }
@@ -866,7 +950,7 @@ pub fn step(
     if admissible {
         let mut offered = body.clone();
         let members = gate::drain(&mut offered, config);
-        let members = ready(&mut offered, members, owner, pinner);
+        let members = ready(&mut offered, config, members, owner, pinner);
         let members = fit(&mut offered, config, members);
         if members.is_empty() {
             // Everything drained waits (evidence not handed over yet, or too
@@ -949,7 +1033,7 @@ pub fn step(
     Ok(out)
 }
 
-fn charges_in_window(record: &ModuleRecord, now: u64) -> usize {
+pub(crate) fn charges_in_window(record: &ModuleRecord, now: u64) -> usize {
     record
         .charges
         .iter()
@@ -978,6 +1062,7 @@ pub(crate) fn operate(
         )));
     }
     let mut body = read(&record)?;
+    authorized(config, &body)?;
     change(&mut body)?;
     let next = record.control_generation + 1;
     core.commit_module(

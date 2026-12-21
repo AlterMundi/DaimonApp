@@ -370,6 +370,34 @@ impl Core {
         Some((o.id.clone(), o.phase.clone(), o.receipts.reception))
     }
 
+    /// The human who wrote the original `reference` names in `conversation`
+    /// (its id, or its surface dedup key) while this core retains it: how a
+    /// module's standing authority is resolved against the human message
+    /// that granted it (#1823 P3, design §5.6). None when no retained
+    /// original of that conversation matches, or its author is not a human.
+    pub fn human_original(
+        &self,
+        conversation: &ConversationId,
+        reference: &str,
+    ) -> Option<(OriginalId, crate::ids::HumanId)> {
+        let o = self
+            .state
+            .originals
+            .get(&OriginalId::new(reference))
+            .filter(|o| &o.conversation == conversation)
+            .or_else(|| {
+                let id = self
+                    .state
+                    .dedup
+                    .get(&(conversation.clone(), reference.to_string()))?;
+                self.state.originals.get(id)
+            })?;
+        match &o.author {
+            crate::model::Author::Human { id } => Some((o.id.clone(), id.clone())),
+            _ => None,
+        }
+    }
+
     /// The originals whose surface dedup key starts with `prefix` and that no
     /// automatic step changes any more (terminal, or covered by a result that
     /// had nothing for them): their conversation, dedup key and phase. For an
