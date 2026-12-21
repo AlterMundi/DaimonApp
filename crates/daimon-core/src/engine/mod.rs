@@ -17,6 +17,7 @@ mod control;
 mod deadline;
 mod files;
 mod handover;
+mod module;
 mod queue;
 mod topics;
 mod turns;
@@ -38,7 +39,7 @@ use crate::ids::{
 };
 use crate::model::{
     Attempt, BindingState, Consultation, Conversation, Delivery, DeliveryState, Goal, Hold,
-    Original, Phase, Session, TopicCreation, Turn,
+    ModuleRecord, Original, Phase, Session, TopicCreation, Turn,
 };
 use crate::store::{DocWrite, Store};
 use crate::wake::Wake;
@@ -47,6 +48,10 @@ pub use control::{ControllerToken, NewConversation};
 pub use handover::{
     BUNDLE_FORMAT, ConversationBundle, DORMANT_HOLD, HANDOVER_HOLD, OutboundReturn, Rest,
     WriterYield,
+};
+pub use module::{
+    BudgetCharge, MODULE_RECORD_MAX_BYTES, ModuleCommit, ModuleCommitted, ModuleExpect,
+    ModuleRefusal, ModuleSet,
 };
 pub use queue::{Incoming, Received};
 pub use wait::{Watch, look};
@@ -240,6 +245,8 @@ pub(crate) struct State {
     pub topics: BTreeMap<TopicCreationId, TopicCreation>,
     pub bindings: BTreeMap<String, BindingState>,
     pub conformance: BTreeMap<String, ConformanceRecord>,
+    /// Module records (#1823), by `module@conversation`.
+    pub modules: BTreeMap<String, ModuleRecord>,
     pub counter: u64,
     /// (conversation, surface dedup key) → original; rebuilt at load.
     pub dedup: HashMap<(ConversationId, String), OriginalId>,
@@ -515,6 +522,11 @@ impl State {
         for r in decode::<Keyed<ConformanceRecord>>(store, "conformance")? {
             state.conformance.insert(r.key, r.value);
         }
+        for m in decode::<ModuleRecord>(store, "module")? {
+            state
+                .modules
+                .insert(module::record_id(&m.conversation, &m.module), m);
+        }
         state.counter = store
             .meta("counter")?
             .and_then(|v| v.parse().ok())
@@ -537,6 +549,7 @@ impl State {
             "goal" => enc(self.goals.get(&ConversationId::new(id))),
             "hold" => enc(self.holds.get(&HoldId::new(id))),
             "topic" => enc(self.topics.get(&TopicCreationId::new(id))),
+            "module" => enc(self.modules.get(id)),
             "binding" => enc(self
                 .bindings
                 .get(id)
@@ -862,6 +875,10 @@ impl Core {
     pub(crate) fn put_topic(&mut self, v: TopicCreation) {
         self.dirty.insert(("topic", v.id.0.clone()));
         self.state.topics.insert(v.id.clone(), v);
+    }
+    pub(crate) fn put_module(&mut self, id: String, v: ModuleRecord) {
+        self.dirty.insert(("module", id.clone()));
+        self.state.modules.insert(id, v);
     }
     pub(crate) fn drop_hold(&mut self, id: &HoldId) {
         self.dirty.insert(("hold", id.0.clone()));

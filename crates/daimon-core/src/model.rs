@@ -1534,3 +1534,31 @@ pub enum BindingState {
         at: Timestamp,
     },
 }
+
+/// A module's record of a conversation (#1823, heartbeat design §9.2): its
+/// cursors, backlog, controls and health, bounded and versioned, changed
+/// only by [`crate::Core::commit_module`]. A conversation document: it moves
+/// with the conversation in a handover.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModuleRecord {
+    /// The conversation.
+    pub conversation: ConversationId,
+    /// The module.
+    pub module: String,
+    /// Increments on every commit.
+    pub revision: u64,
+    /// The ownership epoch of the last commit.
+    pub ownership_epoch: u64,
+    /// The configuration digest of the last commit.
+    pub config_digest: String,
+    /// The control generation of the last commit.
+    pub control_generation: u64,
+    /// The batch pending, if any.
+    pub pending_batch: Option<String>,
+    /// New originals charged in the rolling window, oldest first.
+    pub charges: Vec<Timestamp>,
+    /// The module's own state.
+    pub body: serde_json::Value,
+    /// When it was last committed.
+    pub updated_at: Timestamp,
+}
