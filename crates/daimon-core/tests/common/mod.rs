@@ -31,7 +31,7 @@ pub struct Sim {
     pub caps: BTreeMap<SessionId, Capabilities>,
     pub default_caps: Capabilities,
     pub version: String,
-    seq: u32,
+    pub seq: u32,
     /// Conditions of waiting goals handed to the host, for the test to answer.
     pub watches: Vec<(ConversationId, u64, daimon_core::engine::Watch)>,
     /// Checks the core cancelled.
@@ -269,6 +269,43 @@ impl Sim {
         author: Author,
         audience: Audience,
     ) -> OriginalId {
+        self.say_woken(
+            conv,
+            text,
+            surface,
+            kind,
+            author,
+            audience,
+            daimon_core::model::WakeClass::Evidence,
+        )
+    }
+
+    /// A module's routine attention (#1823): a heartbeat, a report digest.
+    pub fn routine(&mut self, conv: &str, text: &str) -> OriginalId {
+        self.say_woken(
+            conv,
+            text,
+            Surface::Internal,
+            InputKind::Text,
+            Author::Module {
+                name: "attention".into(),
+            },
+            Audience::Everyone,
+            daimon_core::model::WakeClass::Routine,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn say_woken(
+        &mut self,
+        conv: &str,
+        text: &str,
+        surface: Surface,
+        kind: InputKind,
+        author: Author,
+        audience: Audience,
+        wake: daimon_core::model::WakeClass,
+    ) -> OriginalId {
         self.seq += 1;
         let t = self.t();
         let r = self
@@ -290,6 +327,7 @@ impl Sim {
                     audience,
                     dedup: Some(format!("u{}", self.seq)),
                     envelope: None,
+                    wake,
                 },
             )
             .unwrap();
@@ -328,6 +366,7 @@ impl Sim {
                 audience: Audience::Everyone,
                 dedup: Some(format!("instruction:{dedup}")),
                 envelope: None,
+                wake: daimon_core::model::WakeClass::Evidence,
             },
         );
         self.drain();

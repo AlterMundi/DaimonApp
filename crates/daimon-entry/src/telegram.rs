@@ -1167,6 +1167,7 @@ pub(crate) mod writer_tests {
                 audience: Audience::Everyone,
                 dedup: Some("u5".into()),
                 envelope: None,
+                wake: daimon_core::model::WakeClass::Evidence,
             },
         )
         .unwrap_or_else(|e| panic!("{e}"));

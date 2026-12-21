@@ -395,6 +395,12 @@ pub struct Original {
     pub return_address: ReturnAddress,
     /// Who may see its answer.
     pub audience: Audience,
+    /// Its wake class (#1823): whether it is the outside evidence a waiting
+    /// or braked goal waits for. Written only when routine, so an evidence
+    /// original stays byte-identical to one written before the class
+    /// existed, and one read from before it is evidence, as it was.
+    #[serde(default, skip_serializing_if = "WakeClass::is_evidence")]
+    pub wake: WakeClass,
     /// Receipts.
     pub receipts: Receipts,
     /// Its answer obligation; `None` for internal returns, which carry a
@@ -418,6 +424,34 @@ pub struct Original {
     /// The surface's envelope, from ingress (crosscheck 7f).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub envelope: Option<SurfaceEnvelope>,
+}
+
+/// The wake class of an original (#1823, heartbeat design §9.3, §10.1).
+///
+/// - `Evidence`: the outside fact a waiting or braked goal waits for (a
+///   human's message, a CI result a goal asked for). It starts the loop
+///   brake's count again, lifts a goal's brake and ends a goal's wait, as
+///   every outside input did before the class existed.
+/// - `Routine`: attention the core is told about on a schedule (a heartbeat,
+///   a report digest, a journaled alert or mailbox return). It runs as its
+///   own outside-asked turn, and never resets the count, lifts a brake or
+///   ends a wait: a goal that waited before it still waits after it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum WakeClass {
+    /// Outside evidence (the default, and every original stored before).
+    #[default]
+    Evidence,
+    /// Routine attention.
+    Routine,
+}
+
+impl WakeClass {
+    /// Whether it is evidence (serde's skip test).
+    #[allow(clippy::trivially_copy_pass_by_ref)]
+    pub fn is_evidence(&self) -> bool {
+        *self == WakeClass::Evidence
+    }
 }
 
 /// How an attempt reached the harness.

@@ -541,3 +541,419 @@ fn a_quota_reset_survives_a_restart_and_a_new_worker() {
     s.advance(wait);
     assert!(resumed(&mut s, &sid).is_some(), "tried again at the reset");
 }
+
+// ---- routine attention preserves the goal's wait (#1823, design §10.1) ----
+
+/// The three ways a goal waits after a resume.
+#[derive(Clone, Copy, Debug)]
+enum Wait {
+    /// Its step ended uncertain: it waits for the human.
+    Uncertain,
+    /// The quota cut it after work: kept for reconciliation.
+    QuotaAfterWork,
+    /// The provider refused it before work, with a reset an hour away.
+    Reset,
+}
+
+const WAITS: [Wait; 3] = [Wait::Uncertain, Wait::QuotaAfterWork, Wait::Reset];
+
+/// A goal resumed after a restart whose resume ended in `wait`.
+fn waiting(path: &Path, wait: Wait) -> (Sim, SessionId) {
+    let (s, sid) = with_goal(path);
+    let mut s = restart(s, path, &sid);
+    let (turn, _) = resumed(&mut s, &sid).unwrap();
+    match wait {
+        Wait::Uncertain => {
+            commit(&mut s, &sid, &turn);
+            s.outcome(&sid, &turn, TurnResult::Uncertain);
+        }
+        Wait::QuotaAfterWork => {
+            commit(&mut s, &sid, &turn);
+            s.outcome(
+                &sid,
+                &turn,
+                TurnResult::Interrupted {
+                    cause: InterruptCause::QuotaAfterWork { observed_spend: 5 },
+                    parts: Vec::new(),
+                },
+            );
+        }
+        Wait::Reset => {
+            let reset = Timestamp(s.now + 3_600_000);
+            s.outcome(
+                &sid,
+                &turn,
+                TurnResult::RefusedBeforeWork {
+                    reason: RefusalReason::Quota,
+                    reset: Some(reset),
+                },
+            );
+        }
+    }
+    if !matches!(wait, Wait::Reset) {
+        // The worker that left a step uncertain is replaced (as in
+        // `an_uncertain_resume_waits_for_a_human`).
+        s.exit(&sid);
+        s.boot(&sid);
+    }
+    (s, sid)
+}
+
+/// Routine attention arrives and is served as its own turn (not the goal's).
+fn routine_turn(s: &mut Sim, sid: &SessionId) {
+    s.routine("c1", "[attention] incidents changed");
+    let (turn, inputs) = s.start(sid);
+    assert!(!continuation(s, &turn), "the attention is its own turn");
+    assert_eq!(inputs.len(), 1);
+    assert!(inputs[0].text.contains("incidents changed"));
+    s.complete(sid, &turn, "noted");
+}
+
+/// Routine attention, then a restart: the goal still waits, for every kind
+/// of wait (review r2: a completed routine turn hid the wait).
+#[test]
+fn a_routine_turn_then_a_restart_never_resumes_a_waiting_goal() {
+    for wait in WAITS {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("core.db");
+        let (mut s, sid) = waiting(&path, wait);
+        let before = resumes(&s);
+        routine_turn(&mut s, &sid);
+        s.advance(5_000);
+        assert!(resumed(&mut s, &sid).is_none(), "{wait:?}: after the turn");
+        let mut s = restart(s, &path, &sid);
+        s.advance(60_000);
+        assert!(resumed(&mut s, &sid).is_none(), "{wait:?}: after a restart");
+        assert_eq!(resumes(&s), before, "{wait:?}: no goal turn");
+    }
+}
+
+/// Routine attention, then the native stop hook: refused as waiting, for
+/// every kind of wait; nothing runs.
+#[test]
+fn a_routine_turn_then_a_hook_is_refused_as_waiting() {
+    for wait in WAITS {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("core.db");
+        let (mut s, sid) = waiting(&path, wait);
+        routine_turn(&mut s, &sid);
+        assert_eq!(
+            ask(&mut s, &sid),
+            Err(ContinuationRefusal::Waiting),
+            "{wait:?}"
+        );
+        let mut s = restart(s, &path, &sid);
+        assert_eq!(
+            ask(&mut s, &sid),
+            Err(ContinuationRefusal::Waiting),
+            "{wait:?}: after a restart"
+        );
+    }
+}
+
+/// The wait binds the hook with no routine turn in between too: a human or
+/// reconciliation wait, and an explicit future reset.
+#[test]
+fn a_binding_wait_refuses_the_hook() {
+    for wait in WAITS {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("core.db");
+        let (mut s, sid) = waiting(&path, wait);
+        assert_eq!(
+            ask(&mut s, &sid),
+            Err(ContinuationRefusal::Waiting),
+            "{wait:?}"
+        );
+    }
+}
+
+/// A human message still ends every wait, after routine attention too.
+#[test]
+fn a_human_message_ends_the_wait_after_routine_attention() {
+    for wait in WAITS {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("core.db");
+        let (mut s, sid) = waiting(&path, wait);
+        routine_turn(&mut s, &sid);
+        s.say("c1", "go on");
+        let (turn, inputs) = s.start(&sid);
+        assert_eq!(inputs[0].text, "go on", "{wait:?}");
+        s.complete(&sid, &turn, "going");
+        assert!(ask(&mut s, &sid).is_ok(), "{wait:?}: the goal goes on");
+    }
+}
+
+/// Evidence behaves as before the class existed: it ends the wait.
+#[test]
+fn evidence_ends_the_wait_as_before() {
+    for wait in WAITS {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("core.db");
+        let (mut s, sid) = waiting(&path, wait);
+        s.module("c1", "CI finished: green");
+        let (turn, _) = s.start(&sid);
+        s.complete(&sid, &turn, "seen");
+        assert!(ask(&mut s, &sid).is_ok(), "{wait:?}");
+    }
+}
+
+/// The counterpart of the Busy takeover above: two refusals without a
+/// reset, then routine attention. The hook does not take over before the
+/// backoff (routine work never authorizes an early retry); the core's own
+/// retry runs when it is due.
+#[test]
+fn routine_attention_never_brings_an_automatic_retry_forward() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("core.db");
+    let (s, sid) = with_goal(&path);
+    let refuse = |s: &mut Sim, turn: &TurnId| {
+        s.outcome(
+            &sid,
+            turn,
+            TurnResult::RefusedBeforeWork {
+                reason: RefusalReason::Busy,
+                reset: None,
+            },
+        );
+    };
+    let mut s = restart(s, &path, &sid);
+    let (turn, _) = resumed(&mut s, &sid).unwrap();
+    refuse(&mut s, &turn);
+    s.advance(600);
+    let (turn, _) = resumed(&mut s, &sid).expect("tried again after the backoff");
+    refuse(&mut s, &turn);
+    routine_turn(&mut s, &sid);
+    s.advance(10);
+    assert_eq!(ask(&mut s, &sid), Err(ContinuationRefusal::Waiting));
+    assert!(resumed(&mut s, &sid).is_none(), "not before the backoff");
+    s.advance(5_000);
+    assert!(
+        resumed(&mut s, &sid).is_some(),
+        "the core's retry runs when it is due"
+    );
+}
+
+/// A reset wait resumes when the reset comes, with routine attention in
+/// between and a restart.
+#[test]
+fn a_reset_wait_resumes_when_due_after_routine_attention() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("core.db");
+    let (mut s, sid) = waiting(&path, Wait::Reset);
+    routine_turn(&mut s, &sid);
+    let mut s = restart(s, &path, &sid);
+    s.advance(60_000);
+    assert!(resumed(&mut s, &sid).is_none(), "not before the reset");
+    s.advance(3_600_000);
+    assert!(resumed(&mut s, &sid).is_some(), "resumed at the reset");
+}
+
+/// A provider's reset moves with the conversation to an engine that is
+/// already running (no recovery there): the hook is refused until the
+/// reset, and the retry is scheduled on the new engine, running at the
+/// reset with no restart and no hook (#1823 review).
+#[test]
+fn a_reset_wait_moves_to_a_running_engine_and_resumes_there_when_due() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("core.db");
+    let (mut a, sid) = waiting(&path, Wait::Reset);
+    routine_turn(&mut a, &sid);
+    let t = a.t();
+    a.core
+        .hold_for_handover(t, &daimon_core::ids::ConversationId::new("c1"), "test")
+        .unwrap();
+    let bundle = a.core.export_conversation(&c("c1")).unwrap();
+
+    let mut b = Sim::with(
+        CoreConfig {
+            id_space: "b".into(),
+            ..limited()
+        },
+        Store::memory().unwrap(),
+        caps(),
+    );
+    b.now = a.now;
+    let t = b.t();
+    b.core.import_conversation(t, &bundle).unwrap();
+    assert!(b.core.verify_conversation(&bundle).unwrap().is_empty());
+    let t = a.t();
+    a.core.retire_conversation(t, &c("c1"), "moved").unwrap();
+    let t = b.t();
+    b.core.activate_conversation(t, &c("c1"), "test").unwrap();
+    b.drain();
+    b.boot(&sid);
+    assert_eq!(ask(&mut b, &sid), Err(ContinuationRefusal::Waiting));
+    b.advance(60_000);
+    assert!(resumed(&mut b, &sid).is_none(), "not before the reset");
+    b.advance(3_600_000);
+    let (turn, _) = resumed(&mut b, &sid).expect("resumed on the new engine at the reset");
+    assert!(continuation(&b, &turn));
+}
+
+/// The rollback gate (#1823 review): a binary without the wake class stops
+/// at a routine turn and would resume these goals at once, so they are
+/// named until the wait no longer sits behind routine attention.
+#[test]
+fn goals_whose_wait_sits_behind_routine_attention_are_named_for_a_rollback() {
+    for wait in WAITS {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("core.db");
+        let (mut s, sid) = waiting(&path, wait);
+        assert!(
+            s.core.goals_waiting_behind_routine().is_empty(),
+            "{wait:?}: an old binary reads this history the same way"
+        );
+        routine_turn(&mut s, &sid);
+        assert_eq!(
+            s.core.goals_waiting_behind_routine(),
+            vec![c("c1")],
+            "{wait:?}"
+        );
+        s.say("c1", "go on");
+        let (turn, _) = s.start(&sid);
+        s.complete(&sid, &turn, "going");
+        assert!(
+            s.core.goals_waiting_behind_routine().is_empty(),
+            "{wait:?}: a human's message ended the wait"
+        );
+    }
+}
+
+/// Review r2 of #1840: routine attention inside a refusal streak. The
+/// parent binary stops its scan at the routine turn and counts one refusal
+/// (a shorter backoff) where this one counts two: it would resume earlier,
+/// so the goal is named, and no longer once this binary's retry is due (the
+/// due-time control). With `ROLLBACK_SNAPSHOTS=DIR` the store at the
+/// checked instant is copied to `DIR/routine-in-streak.db` (with its
+/// simulated time in `.json`) for a run of the previous release's own core.
+#[test]
+fn a_routine_turn_inside_a_refusal_streak_is_named_for_a_rollback() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("core.db");
+    let (s, sid) = with_goal(&path);
+    let refuse = |s: &mut Sim, turn: &TurnId| {
+        s.outcome(
+            &sid,
+            turn,
+            TurnResult::RefusedBeforeWork {
+                reason: RefusalReason::Busy,
+                reset: None,
+            },
+        );
+    };
+    let mut s = restart(s, &path, &sid);
+    let (turn, _) = resumed(&mut s, &sid).unwrap();
+    refuse(&mut s, &turn);
+    routine_turn(&mut s, &sid);
+    s.advance(600);
+    let (turn, _) = resumed(&mut s, &sid).expect("tried again after the backoff");
+    refuse(&mut s, &turn);
+    s.advance(600);
+    assert!(
+        resumed(&mut s, &sid).is_none(),
+        "this binary's backoff runs"
+    );
+    assert_eq!(
+        s.core.goals_waiting_behind_routine(),
+        vec![c("c1")],
+        "the parent's backoff (one refusal) has already run out"
+    );
+    // A complete snapshot: the store is closed (its WAL checkpointed)
+    // before it is copied, then reopened at the same instant (review r3).
+    let now = s.now;
+    drop(s);
+    let snapshot = dir.path().join("snapshot.db");
+    std::fs::copy(&path, &snapshot).unwrap();
+    {
+        // Its contents: the human's turn, both refusals and the routine turn.
+        let check = dir.path().join("check.db");
+        std::fs::copy(&snapshot, &check).unwrap();
+        let s = Sim::reopen(&check, limited(), caps(), now);
+        let obs = s.obs();
+        assert_eq!(obs.turns.len(), 4, "{:?}", obs.turns);
+        assert_eq!(obs.originals.len(), 2);
+        assert_eq!(s.core.goals_waiting_behind_routine(), vec![c("c1")]);
+    }
+    if let Some(out) = std::env::var_os("ROLLBACK_SNAPSHOTS") {
+        let out = Path::new(&out);
+        std::fs::create_dir_all(out).unwrap();
+        std::fs::copy(&snapshot, out.join("routine-in-streak.db")).unwrap();
+        std::fs::write(
+            out.join("routine-in-streak.json"),
+            format!(r#"{{"now":{now},"session":"{}"}}"#, sid.as_str()),
+        )
+        .unwrap();
+    }
+    let mut s = Sim::reopen(&path, limited(), caps(), now);
+    s.boot(&sid);
+    assert!(
+        resumed(&mut s, &sid).is_none(),
+        "still within this binary's backoff"
+    );
+    // The due-time control: once this binary's retry is due, both binaries
+    // resume, and the gate names nothing.
+    s.advance(1_000);
+    assert!(s.core.goals_waiting_behind_routine().is_empty());
+    assert!(resumed(&mut s, &sid).is_some(), "resumed when due");
+}
+
+/// The gate does not name a goal whose wait both binaries read alike: two
+/// refusals in a row with no routine turn between them.
+#[test]
+fn a_refusal_streak_without_routine_attention_is_not_named() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("core.db");
+    let (s, sid) = with_goal(&path);
+    let refuse = |s: &mut Sim, turn: &TurnId| {
+        s.outcome(
+            &sid,
+            turn,
+            TurnResult::RefusedBeforeWork {
+                reason: RefusalReason::Busy,
+                reset: None,
+            },
+        );
+    };
+    let mut s = restart(s, &path, &sid);
+    let (turn, _) = resumed(&mut s, &sid).unwrap();
+    refuse(&mut s, &turn);
+    s.advance(600);
+    let (turn, _) = resumed(&mut s, &sid).unwrap();
+    refuse(&mut s, &turn);
+    s.advance(10);
+    assert!(s.core.goals_waiting_behind_routine().is_empty());
+}
+
+/// Review r3 of #1840: a routine original still queued when the
+/// conversation is at rest moves with the store; the parent would take its
+/// turn for an ordinary one and end the provider wait it hides. The gate
+/// names a goal with a binding wait and routine work not yet run, and
+/// nothing once the queue is empty or the wait is due.
+#[test]
+fn a_queued_routine_original_at_rest_is_named_for_a_rollback() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("core.db");
+    let (mut s, sid) = waiting(&path, Wait::Reset);
+    assert!(
+        s.core.goals_waiting_behind_routine().is_empty(),
+        "empty queue"
+    );
+    let t = s.t();
+    s.core.hold_for_handover(t, &c("c1"), "test").unwrap();
+    s.routine("c1", "an incident");
+    s.drain();
+    let rest = s.core.rest(&c("c1")).unwrap();
+    assert!(!rest.running_turn && !rest.in_flight, "{rest:?}");
+    assert!(
+        s.obs()
+            .originals
+            .iter()
+            .any(|o| o.outcome == "queued" || o.outcome == "held"),
+        "the routine original waits in the queue"
+    );
+    assert_eq!(s.core.goals_waiting_behind_routine(), vec![c("c1")]);
+    // The deadline control: once the reset is due, nothing is named.
+    s.advance(3_700_000);
+    assert!(s.core.goals_waiting_behind_routine().is_empty());
+    let _ = sid;
+}

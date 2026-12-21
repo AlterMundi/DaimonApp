@@ -21,8 +21,29 @@ use crate::model::{
     DeliveryKind, DeliveryState, Embodiment, Goal, GoalStatus, Hold, HoldScope, InputKind,
     InterruptCause, InterruptReason, Obligation, ObligationState, Original, Phase, Receipts,
     ResolveAction, Session, SessionState, Spend, StopRecord, Surface, Turn, TurnKind, TurnResult,
-    TurnState,
+    TurnState, WakeClass,
 };
+
+/// What a goal waits for, from its stored turns (#1823, design §10.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HistoryWait {
+    /// Its last step is uncertain or kept for reconciliation: the human's
+    /// next message (or evidence) ends the wait.
+    Human,
+    /// Its last steps were refused before work: retried at `due`.
+    Retry {
+        /// When the retry is due.
+        due: Timestamp,
+        /// Refusals before work in a row.
+        refused: u32,
+        /// The provider gave the reset (otherwise it is the core's backoff).
+        explicit: bool,
+        /// A routine-only turn ran after the refusal.
+        routine: bool,
+    },
+    /// Nothing holds it.
+    Free,
+}
 
 /// How a resume turn ended (`Core::resume_ended`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -645,6 +666,24 @@ impl Core {
         if self.live_turn(sid).is_some() {
             return Err(ContinuationRefusal::Busy);
         }
+        // The goal's wait binds a stop hook as it binds the core's own resume
+        // (#1823, design §10.1 as corrected by SabioAstra r3): a human or
+        // reconciliation wait, and an explicit future provider reset. The
+        // core's own backoff after a refusal without a reset is not the
+        // hook's wait (it may take over), unless routine attention ran since
+        // the refusal: routine work never authorizes an early retry.
+        match self.history_wait(&conv.id) {
+            HistoryWait::Human => return Err(ContinuationRefusal::Waiting),
+            HistoryWait::Retry {
+                due,
+                explicit,
+                routine,
+                ..
+            } if due > self.now && (explicit || routine) => {
+                return Err(ContinuationRefusal::Waiting);
+            }
+            _ => {}
+        }
         if goal
             .braked
             .as_ref()
@@ -771,6 +810,96 @@ impl Core {
     /// due and how many continuations were refused before work in a row: a
     /// refusal's reset, or its backoff, holds across restarts.
     fn resume_record(&self, conversation: &ConversationId) -> Option<(Timestamp, u32)> {
+        match self.history_wait(conversation) {
+            HistoryWait::Human => None,
+            HistoryWait::Retry { due, refused, .. } => Some((due, refused)),
+            HistoryWait::Free => Some((self.now, 0)),
+        }
+    }
+
+    /// The active goals a binary without the wake class would resume
+    /// earlier than this one (#1823 review, the rollback gate): that binary
+    /// reads the same stored turns but takes a routine-only turn for an
+    /// ordinary one, so it stops its scan there. Its wait is compared with
+    /// this one's, effective deadline against effective deadline: a goal is
+    /// named when this binary waits for a human and the parent would not,
+    /// or when its retry is not yet due and the parent's is earlier (or
+    /// none), including a routine turn inside a refusal streak, which
+    /// shortens the parent's backoff (review r2). A goal with a binding
+    /// wait and routine work not yet run is named too (review r3). Empty: a
+    /// downgrade is safe now. Otherwise hold or pause these goals first.
+    pub fn goals_waiting_behind_routine(&self) -> Vec<ConversationId> {
+        let mut out = Vec::new();
+        for (conversation, goal) in &self.state.goals {
+            if goal.status != GoalStatus::Active {
+                continue;
+            }
+            let earlier = match (
+                self.history_wait(conversation),
+                self.wait_scan(conversation, false),
+            ) {
+                (HistoryWait::Human, parent) => parent != HistoryWait::Human,
+                (HistoryWait::Retry { due, .. }, HistoryWait::Free) => due > self.now,
+                (HistoryWait::Retry { due, .. }, HistoryWait::Retry { due: parent, .. }) => {
+                    due > self.now && parent < due
+                }
+                (HistoryWait::Retry { .. }, HistoryWait::Human) | (HistoryWait::Free, _) => false,
+            };
+            // A routine original not yet covered by a turn moves with the
+            // store (rest permits a queued one): the parent would take its
+            // turn for an ordinary one and end a binding wait it hides
+            // (review r3). Conservative: any binding wait with routine work
+            // still to run is named.
+            let binding = match self.history_wait(conversation) {
+                HistoryWait::Human => true,
+                HistoryWait::Retry { due, .. } => due > self.now,
+                HistoryWait::Free => false,
+            };
+            if earlier || (binding && self.routine_pending(conversation)) {
+                out.push(conversation.clone());
+            }
+        }
+        out
+    }
+
+    /// Whether a routine original of the conversation may still run (no
+    /// automatic step has settled it).
+    fn routine_pending(&self, conversation: &ConversationId) -> bool {
+        self.state.originals.values().any(|o| {
+            &o.conversation == conversation
+                && o.wake == WakeClass::Routine
+                && !o.phase.is_terminal()
+                && !matches!(o.phase, Phase::Unanswered { .. })
+        })
+    }
+
+    /// Whether a turn carried only routine attention (#1823): at least one
+    /// original, and every one of them `Routine`. A continuation carries no
+    /// original and is never one.
+    fn routine_only(&self, t: &Turn) -> bool {
+        !t.originals.is_empty()
+            && t.originals.iter().all(|o| {
+                self.state
+                    .originals
+                    .get(o)
+                    .is_some_and(|o| o.wake == WakeClass::Routine)
+            })
+    }
+
+    /// The goal's wait, from the stored turns, newest first (#1823, design
+    /// §10.1). A turn that carried only routine attention is looked
+    /// through, as a withdrawn one is: the wait before it, and its retry
+    /// deadline, survive it (and its settlement, a restart, a renewal or a
+    /// handover, since turns and originals are stored). Any other turn that
+    /// is not a continuation (a human's message, evidence) ends the wait.
+    pub(crate) fn history_wait(&self, conversation: &ConversationId) -> HistoryWait {
+        self.wait_scan(conversation, true)
+    }
+
+    /// [`Self::history_wait`], or with `look_through_routine` false the
+    /// reading of a binary without the wake class (a routine-only turn ends
+    /// the scan as any other non-continuation turn does).
+    fn wait_scan(&self, conversation: &ConversationId, look_through_routine: bool) -> HistoryWait {
         let mut turns: Vec<&Turn> = self
             .state
             .turns
@@ -780,7 +909,12 @@ impl Core {
         turns.sort_by(|a, b| (b.started_at, &b.id).cmp(&(a.started_at, &a.id)));
         let mut refused = 0u32;
         let mut latest: Option<(Option<Timestamp>, Timestamp)> = None;
+        let mut routine = false;
         for t in turns {
+            if look_through_routine && self.routine_only(t) {
+                routine |= latest.is_none();
+                continue;
+            }
             let continuation = matches!(t.kind, TurnKind::Continuation { .. });
             match &t.state {
                 TurnState::Finished {
@@ -798,16 +932,25 @@ impl Core {
                             ..
                         },
                     ..
-                } if continuation => return None,
+                } if continuation => return HistoryWait::Human,
                 _ => break,
             }
         }
-        let due = match latest {
-            Some((Some(reset), _)) => reset,
-            Some((None, at)) => at.plus(self.backoff(refused)),
-            None => self.now,
-        };
-        Some((due, refused))
+        match latest {
+            Some((Some(reset), _)) => HistoryWait::Retry {
+                due: reset,
+                refused,
+                explicit: true,
+                routine,
+            },
+            Some((None, at)) => HistoryWait::Retry {
+                due: at.plus(self.backoff(refused)),
+                refused,
+                explicit: false,
+                routine,
+            },
+            None => HistoryWait::Free,
+        }
     }
 
     /// The core resumes an active goal by itself, once per idle period: after
@@ -849,8 +992,13 @@ impl Core {
         };
         match self.continuation_check(sid, goal.revision) {
             Ok(()) => {}
-            // Opening, held or fenced: it waits, and the check runs again.
-            Err(ContinuationRefusal::Held | ContinuationRefusal::Busy) => return,
+            // Opening, held or fenced, or its wait not over: it waits, and the
+            // check runs again.
+            Err(
+                ContinuationRefusal::Held
+                | ContinuationRefusal::Busy
+                | ContinuationRefusal::Waiting,
+            ) => return,
             Err(reason) => {
                 // Paused, cleared, braked or a human first: what comes next
                 // is theirs, and the stop hook's after it.
@@ -1341,6 +1489,7 @@ impl Core {
             phase: Phase::Queued,
             attempts: Vec::new(),
             declined_by: Vec::new(),
+            wake: crate::model::WakeClass::Evidence,
             dedup: None,
             envelope: None,
         };
@@ -1923,6 +2072,7 @@ impl Core {
             phase: Phase::Answered,
             attempts: Vec::new(),
             declined_by: Vec::new(),
+            wake: crate::model::WakeClass::Evidence,
             dedup,
             envelope: None,
         });

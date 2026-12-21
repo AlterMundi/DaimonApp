@@ -746,7 +746,21 @@ fn status(
     req: &http::Request,
 ) -> (u16, String) {
     match (req.method.as_str(), req.path.as_str()) {
-        ("GET", "/v1/health") => (200, health(state, reports, standing, role).to_string()),
+        ("GET", "/v1/health") => {
+            let mut h = health(state, reports, standing, role);
+            // The rollback gate (#1823): a binary without the wake class would
+            // resume these goals earlier; hold or pause them before a
+            // downgrade. Only an explicit `safe: true` clears one: a core
+            // that cannot answer says so (SabioAstra r2).
+            h["rollback"] = match call(handle, |core, _| core.goals_waiting_behind_routine()) {
+                Some(goals) => json!({
+                    "safe": goals.is_empty(),
+                    "goals_waiting_behind_routine": goals,
+                }),
+                None => json!({ "safe": false, "error": "the core did not answer" }),
+            };
+            (200, h.to_string())
+        }
         ("GET", "/v1/observe") => {
             match call(handle, |core, _| serde_json::to_value(core.observe())) {
                 Some(Ok(v)) => (200, v.to_string()),

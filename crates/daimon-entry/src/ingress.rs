@@ -15,7 +15,7 @@ use daimon_core::CoreError;
 use daimon_core::engine::Incoming;
 use daimon_core::host::HostHandle;
 use daimon_core::ids::{ConversationId, HumanId};
-use daimon_core::model::{Audience, Author, InputKind, ReturnAddress, Surface};
+use daimon_core::model::{Audience, Author, InputKind, ReturnAddress, Surface, WakeClass};
 use daimon_engine_flag::{
     ConversationKey, Engine, EntryPoint, FlagError, FlagStore, IngressKind, JournalEntry,
 };
@@ -374,7 +374,7 @@ pub(crate) fn item(config: &Config, e: &JournalEntry) -> Item {
             "a human item from {} this entry does not read",
             other.as_str()
         )),
-        (_, IngressKind::Return) => returned(config, p),
+        (entry, IngressKind::Return) => returned(config, entry, p),
     }
 }
 
@@ -524,12 +524,13 @@ fn tribe(config: &Config, p: &Value) -> Item {
 
 /// A heartbeat batch the Gateway journaled (#1785): attributed to the
 /// heartbeat, never to the human; what the conversation says about it is
-/// shown in its topic (the old `telegram_entry_projection` echo).
+/// shown in its topic (the old `telegram_entry_projection` echo). Routine
+/// attention (#1823): it never lifts a goal's brake or ends a goal's wait.
 fn heartbeat(config: &Config, p: &Value, text: &str) -> Item {
     let Some(dedup) = p["dedup"].as_str().filter(|d| !d.is_empty()) else {
         return Item::Refused("a heartbeat batch without its key".into());
     };
-    Item::Original(Box::new(incoming(
+    let mut batch = incoming(
         config,
         Author::Module {
             name: "heartbeat".into(),
@@ -538,11 +539,13 @@ fn heartbeat(config: &Config, p: &Value, text: &str) -> Item {
         text,
         home(config, None),
         dedup.into(),
-    )))
+    );
+    batch.wake = WakeClass::Routine;
+    Item::Original(Box::new(batch))
 }
 
 /// A return or routed instruction for the conversation.
-fn returned(config: &Config, p: &Value) -> Item {
+fn returned(config: &Config, entry: EntryPoint, p: &Value) -> Item {
     let text = p["text"].as_str().unwrap_or_default();
     if text.trim().is_empty() {
         return Item::Refused("a return with no text".into());
@@ -556,14 +559,18 @@ fn returned(config: &Config, p: &Value) -> Item {
         let author = Author::Module {
             name: "return".into(),
         };
-        return Item::Original(Box::new(original(
-            config,
-            author,
-            Surface::Internal,
-            text,
-            None,
-            dedup,
-        )));
+        // A journaled alert, mailbox or heartbeat return is routine
+        // attention (#1823, design §9.3): it runs as its own turn, and never
+        // lifts a goal's brake or ends a goal's wait. Another conversation's
+        // or agent's return stays evidence a goal may wait for.
+        let mut incoming = original(config, author, Surface::Internal, text, None, dedup);
+        if matches!(
+            entry,
+            EntryPoint::Alert | EntryPoint::Mailbox | EntryPoint::Heartbeat
+        ) {
+            incoming.wake = WakeClass::Routine;
+        }
+        return Item::Original(Box::new(incoming));
     };
     let dedup = format!("instruction:{instruction}");
     match (p["obligation"].as_str(), p["from"].as_str()) {
@@ -700,6 +707,7 @@ fn incoming(
         audience: Audience::Everyone,
         dedup: Some(dedup),
         envelope: None,
+        wake: WakeClass::Evidence,
     }
 }
 
@@ -735,6 +743,7 @@ fn original(
         audience: Audience::Everyone,
         dedup: Some(dedup),
         envelope: None,
+        wake: daimon_core::model::WakeClass::Evidence,
     }
 }
 

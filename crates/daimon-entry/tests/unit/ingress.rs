@@ -432,6 +432,8 @@ fn a_heartbeat_batch_is_the_heartbeats_and_shown_in_the_topic() {
         }
     );
     assert_eq!(o.dedup.as_deref(), Some("heartbeat:heartbeat:1:2:x:r"));
+    // Routine attention (#1823): a batch never ends a goal's wait.
+    assert_eq!(o.wake, WakeClass::Routine);
     assert_eq!(o.return_address.surface, Surface::Telegram);
     assert_eq!(o.return_address.conversation, "100:8");
     let p = json!({"heartbeat": {}, "text": "batch"});
@@ -552,4 +554,52 @@ fn no_answer_from_the_host_leaves_the_item_pending() {
     assert!(!settled(1, None));
     assert!(settled(1, Some(Ok(()))));
     assert!(settled(1, Some(Err(CoreError::Rejected("no".into())))));
+}
+
+/// A journaled alert, mailbox or heartbeat return is routine attention
+/// (#1823): it never lifts a goal's brake or ends a goal's wait. A
+/// human's message stays evidence.
+#[test]
+fn attention_returns_are_routine_and_answers_and_humans_evidence() {
+    for (entry_point, payload) in [
+        (
+            EntryPoint::Alert,
+            json!({"kind": "k", "source": "s", "text": "an alert", "dedup": "alert:k:s"}),
+        ),
+        (
+            EntryPoint::Mailbox,
+            json!({"return": "heartbeat_attention", "id": "h1", "text": "a batch", "dedup": "return:h:1"}),
+        ),
+        (
+            EntryPoint::Heartbeat,
+            json!({"text": "a heartbeat", "dedup": "heartbeat:1"}),
+        ),
+    ] {
+        let Item::Original(o) = item(&config(), &entry(entry_point, IngressKind::Return, payload))
+        else {
+            panic!("not an original")
+        };
+        assert_eq!(o.wake, WakeClass::Routine, "{entry_point:?}");
+        assert_eq!(o.return_address.surface, Surface::Internal);
+    }
+    for entry_point in [EntryPoint::SessionRequest, EntryPoint::A2a] {
+        let Item::Original(o) = item(
+            &config(),
+            &entry(
+                entry_point,
+                IngressKind::Return,
+                json!({"text": "an answer", "dedup": "return:s:1"}),
+            ),
+        ) else {
+            panic!("not an original")
+        };
+        assert_eq!(o.wake, WakeClass::Evidence, "{entry_point:?}");
+    }
+    let Item::Original(o) = item(
+        &config(),
+        &entry(EntryPoint::Telegram, IngressKind::Human, update("hola")),
+    ) else {
+        panic!("not an original")
+    };
+    assert_eq!(o.wake, WakeClass::Evidence);
 }

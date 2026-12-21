@@ -742,7 +742,19 @@ return waits in the queue (served or steered only once the pause is lifted),
 the goal keeps its status and nothing is dropped. With no human message yet
 there is no home: the notice is kept and told at the first one. A
 human message, a human's decision on the goal or a module's event starts the
-count again and lifts the pause; a consultation's return does so for
+count again and lifts the pause, when the original is `evidence` (#1823). An
+original declares its wake class: `evidence` (the default, and every original
+stored before the class existed) or `routine` (a heartbeat, a report digest,
+a journaled alert or mailbox return). A routine original runs as its own
+outside-asked turn, while the goal is braked too, and never resets the count,
+lifts the pause or ends a goal's wait: the history that decides a goal's
+resume looks through a turn that carried only routine originals, so an
+uncertain step, a quota after work, a provider's reset or the core's backoff
+before it still holds after it, a restart, a renewal or a handover. A stop
+hook is refused `waiting` (as for a goal's own wait, ADR 0010) while a human or reconciliation wait or an explicit future reset
+holds; the core's own backoff after a refusal without a reset is not the
+hook's wait unless routine attention ran since the refusal. A handover's import restores originals as history, never as arrivals, so an imported wait stays as it was; activation schedules a timed retry the history holds. Before a downgrade to a binary without the class, `/v1/health.rollback` names the goals whose wait sits behind routine attention: hold or pause them first. A Stop holds
+routine originals as any other; a consultation's return does so for
 continuations unless it repeats the previous return, and never for the rounds.
 A round is charged to the turn that runs, once, whatever turn the call names;
 a consultation opened while none runs is a round of its own, refused

@@ -823,7 +823,10 @@ impl Core {
         match kind {
             "conversation" => self.put_conversation(serde_json::from_value(v)?),
             "session" => self.put_session(serde_json::from_value(v)?),
-            "original" => self.put_original(serde_json::from_value(v)?),
+            // History, not an arrival: an imported goal's wait stays as it
+            // was (a genuinely new return is queued by
+            // `consultation_return` below, which does wake it).
+            "original" => self.store_original(serde_json::from_value(v)?),
             "attempt" => self.put_attempt(serde_json::from_value(v)?),
             "turn" => self.put_turn(serde_json::from_value(v)?),
             "delivery" => self.put_delivery(serde_json::from_value(v)?),
@@ -954,6 +957,16 @@ impl Core {
                     hold: id,
                     change: "released".into(),
                 });
+            }
+            // A timed retry the history holds (a provider's reset, the
+            // core's backoff) is scheduled here too: the hook it binds is
+            // refused until then, so nothing else would take the goal up
+            // (#1823 review). Other goals behave as before the change.
+            if matches!(
+                core.history_wait(conversation),
+                super::control::HistoryWait::Retry { .. }
+            ) {
+                core.arm_resume(conversation);
             }
             if let Some(sid) = session {
                 if let Some(s) = core.state.sessions.get(&sid).cloned() {

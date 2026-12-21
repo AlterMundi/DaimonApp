@@ -365,6 +365,7 @@ mod tests {
                     audience: Audience::Everyone,
                     dedup: Some(format!("tg:{n}")),
                     envelope: None,
+                    wake: daimon_core::model::WakeClass::Evidence,
                 },
             ));
         }

@@ -326,6 +326,7 @@ impl Ctx {
                     audience,
                     dedup: Some(format!("u{seq}")),
                     envelope: None,
+                    wake: daimon_core::model::WakeClass::Evidence,
                 },
             )
             .map_err(|e| e.to_string())?;
