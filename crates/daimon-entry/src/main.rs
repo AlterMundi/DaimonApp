@@ -38,6 +38,7 @@
 
 #![forbid(unsafe_code)]
 
+mod alerts;
 mod door;
 mod gateway;
 mod handover;
@@ -140,6 +141,10 @@ pub(crate) struct Config {
     /// port (only the entry's user can read it). None: no control is served.
     #[serde(default)]
     pub control_secret: Option<PathBuf>,
+    /// The core's Alerts client (#1824): an incident per failure episode,
+    /// and its stages told to the general. None: no alert is published.
+    #[serde(default)]
+    pub alerts: Option<alerts::AlertsConfig>,
     /// The conversation's role in the daimon (#1785): `{"name": "general"}`
     /// gives it the general's duties (role.rs). None: a topic like any other.
     #[serde(default)]
@@ -249,6 +254,10 @@ pub(crate) struct Tunables {
     consultation_deadline_ms: Option<u64>,
     /// The first re-check after a goal continuation that ran no tool (0: none).
     wait_backoff_ms: Option<u64>,
+    /// The loop brake's bounds (#1636): turns nobody outside asked for, and
+    /// continuations of a person's goal.
+    automatic_limit: Option<u32>,
+    human_goal_limit: Option<u32>,
 }
 
 struct EntryLauncher {
@@ -457,6 +466,8 @@ fn core_config(config: &Config) -> CoreConfig {
         interrupt_grace_ms: t.interrupt_grace_ms.unwrap_or(d.interrupt_grace_ms),
         retry_backoff_ms: t.retry_backoff_ms.unwrap_or(d.retry_backoff_ms),
         wait_backoff_ms: t.wait_backoff_ms.unwrap_or(d.wait_backoff_ms),
+        automatic_limit: t.automatic_limit.unwrap_or(d.automatic_limit),
+        human_goal_limit: t.human_goal_limit.unwrap_or(d.human_goal_limit),
         consultation_deadline_ms: t
             .consultation_deadline_ms
             .unwrap_or(d.consultation_deadline_ms),
@@ -685,6 +696,18 @@ fn run(config: Config) -> Result<(), String> {
     {
         let (handle, config, flag) = (handle.clone(), config.clone(), flag.clone());
         std::thread::spawn(move || gateway::run(&handle, &config, &flag));
+    }
+    if let Some(a) = config.alerts.clone() {
+        let state = alerts::load(&config)?;
+        let (handle, config, flag, identity) = (
+            handle.clone(),
+            config.clone(),
+            flag.clone(),
+            standing.clone(),
+        );
+        std::thread::spawn(move || {
+            alerts::run(&handle, &config, &a, &flag, identity.as_ref(), state);
+        });
     }
     if let Some(identity) = standing.clone() {
         let (handle, config) = (handle.clone(), config.clone());

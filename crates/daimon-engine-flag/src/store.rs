@@ -554,6 +554,27 @@ impl FlagStore {
         Ok(admission)
     }
 
+    /// An item one conversation's entry hands to another conversation (an
+    /// alert for the daimon's general, #1824): always journaled for whichever
+    /// engine owns it, never a direct admission, since the caller does not
+    /// serve that conversation. The same `dedup` is journaled once.
+    pub fn journal_for_owner(
+        &mut self,
+        key: &ConversationKey,
+        entry: EntryPoint,
+        kind: IngressKind,
+        dedup: &str,
+        payload: &Value,
+        now: u64,
+    ) -> Result<Admission, FlagError> {
+        let tx = self.tx()?;
+        expire_in(&tx, now)?;
+        let receiving = owner_in(&tx, key)?.engine.other();
+        let admission = admit_in(&tx, key, receiving, entry, kind, dedup, payload, now)?;
+        tx.commit()?;
+        Ok(admission)
+    }
+
     /// A direct admission for an operation that is answered synchronously
     /// and cannot wait in the journal (a controller call of the session):
     /// granted only when `receiving` owns the conversation, no handover is

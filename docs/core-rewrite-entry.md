@@ -340,6 +340,46 @@ the standing identity at every native start, and `/v1/health` shows `role`.
 The Gateway's duties are tools: the `gateway` server of the owner's list with
 custody `gateway_controller` (below).
 
+## Alerts (#1824, `src/alerts.rs`)
+
+`alerts` in the entry's configuration turns on the core's Alerts client:
+
+```json
+"alerts": {"command": ["python3", "scripts/goal_recovery_alerts.py", "--config", "/private/alerts.json"],
+           "producer_id": "...", "receiving_scope": "...", "resource_ref": "...",
+           "general": "CHAT:THREAD", "goal_after_seconds": 600}
+```
+
+The client looks at the conversation every 5 s. It opens one Daimon Alerts
+incident per failure episode and resolves it when the episode ends. The
+episodes are:
+
+- `topic_turns`: three or more failed turns in a row (refused before work,
+  uncertain, or out of quota after work).
+- `identity`: an identity refused, or a standing identity file that is not
+  valid.
+- `loop_brake`: the loop brake paused the conversation or its active goal.
+- `goal_recovery`: an active goal whose last continuation failed, still so
+  after `goal_after_seconds`.
+
+The contract is the old engine's `[goal_recovery.alerts]`:
+
+- The same operator command receives one `daimon-alerts/v1` projection on
+  stdin and answers with the service's receipt within 8 s.
+- Revision 1 opens the incident; revision 2 resolves it with the same
+  provenance.
+- A projection is kept exactly in `alerts.json` and offered again until its
+  receipt matches. A resolution never goes before its open is accepted.
+
+Each stage is also given once to the daimon's general conversation
+(`general`, unless it is this conversation). It goes as an `alert` return
+journaled for whichever engine owns the general
+(`FlagStore::journal_for_owner`, never a direct admission), with
+`module: "alerts"`. The general's new-core entry takes it as the alerts
+module's message; the old engine retains it as an attention return. Nothing is
+sent to the human, and nothing is started, retried or replayed. Journey:
+`tests/core_journeys/j_entry_alerts.py`.
+
 ## MCP servers of the owner (#1630)
 
 `adapter.mcp_servers` in the entry's configuration names one list of MCP
