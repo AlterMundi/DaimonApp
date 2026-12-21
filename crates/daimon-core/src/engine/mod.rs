@@ -369,6 +369,10 @@ pub(crate) struct Link {
     /// Ended as soon as the conversation is at rest, before anything else
     /// starts on it ([`Core::restart_worker_at_rest`]).
     pub restart_at_rest: bool,
+    /// A turn of this worker ended uncertain while the harness's native or
+    /// background work held it (#1846 r4): the worker is ended once that
+    /// hold is released, and serves nothing meanwhile.
+    pub end_after_hold: bool,
     /// Its harness's background list became empty then, before the harness
     /// began to bring back what that work found: until it begins (`outside`),
     /// a turn that started since completes, or the grace
@@ -379,11 +383,6 @@ pub(crate) struct Link {
     /// (`AdapterEvent::Background::outside`): until it says that ended, the
     /// worker is not replaced (#1846).
     pub outside: bool,
-    /// Since when `outside` holds. A turn of the session that started after
-    /// it and ran (not refused before work) took that work over: its end
-    /// ends the hold (#1846 r3), so a continuation granted meanwhile never
-    /// leaves it held for good.
-    pub outside_since: Option<Timestamp>,
 }
 
 impl Link {

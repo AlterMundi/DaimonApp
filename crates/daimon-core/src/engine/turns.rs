@@ -673,26 +673,10 @@ impl Core {
         {
             link.report_due = None;
         }
-        // A turn that started while the native session worked outside any
-        // turn, and ran, took that work over (the native session takes one
-        // turn at a time): its end, whatever it is, ends the hold. One
-        // refused before work (busy) took nothing (#1846 r3).
-        let ran = !matches!(
-            turn.state,
-            TurnState::Finished {
-                result: TurnResult::RefusedBeforeWork { .. },
-                ..
-            }
-        );
-        if let Some(link) = self.links.get_mut(&turn.session)
-            && ran
-            && link
-                .outside_since
-                .is_some_and(|since| turn.started_at >= since)
-        {
-            link.outside = false;
-            link.outside_since = None;
-        }
+        // The end of a core turn proves nothing about native work outside
+        // any turn: only the adapter's own report ends that hold (its
+        // takeover on a read prompt or a continuation, or the native result;
+        // #1846 r4).
         let TurnState::Finished { result, .. } = &turn.state else {
             return;
         };
@@ -845,8 +829,18 @@ impl Core {
         }
         if *result == TurnResult::Uncertain {
             // A native turn may still run in the worker that lost it: it is
-            // ended, and nothing else is served until a new one opened.
-            self.end_worker(&turn.session);
+            // ended, and nothing else is served until a new one opened. Its
+            // native work outside any turn, or the report of its background
+            // work, is not cut for that (#1846 r4): the end waits for it, as a
+            // restart at rest does, and no later turn goes before it.
+            if self.background_due(&turn.session).is_some() {
+                self.links
+                    .entry(turn.session.clone())
+                    .or_default()
+                    .end_after_hold = true;
+            } else {
+                self.end_worker(&turn.session);
+            }
         } else if self.has_open(tid) {
             // The answer to a steer may cross the end of its turn.
             let due = self.now.plus(self.config.interrupt_grace_ms);

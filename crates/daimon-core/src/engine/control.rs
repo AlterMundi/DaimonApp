@@ -422,6 +422,13 @@ impl Core {
         self.run(now, |core| {
             let mut conv = core.conversation(conversation)?;
             core.still_stopping(&conv)?;
+            if conv.stop.is_some() && core.native_unsettled(conversation) {
+                return Err(CoreError::StillStopping(
+                    conversation.clone(),
+                    "the harness worked after the stop and its worker has not been seen to end"
+                        .into(),
+                ));
+            }
             if conv.stop.take().is_some() {
                 conv.automatic = crate::model::Automatic::default();
                 core.put_conversation(conv);

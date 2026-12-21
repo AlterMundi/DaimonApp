@@ -247,26 +247,56 @@ impl Core {
             .conversations
             .get(id)
             .and_then(|c| c.session.as_ref());
-        sid.and_then(|s| self.links.get(s))
-            .is_some_and(|l| l.opened && l.outside && l.ending.is_none())
+        sid.and_then(|s| self.links.get(s)).is_some_and(|l| {
+            l.opened
+                && l.ending.is_none()
+                && (l.outside || l.background.as_ref().is_some_and(|t| !t.is_empty()))
+        })
     }
 
-    /// A Stop not confirmed yet, beside native work outside any turn: there
-    /// is no turn to interrupt, so its worker is ended (#1846 r3).
+    /// A Stop, for as long as it lasts, beside native work outside any turn
+    /// (the session working, or tasks of the harness listed): there is no
+    /// turn to interrupt, so its worker is ended, once (#1846 r3, r4). Work
+    /// reported after the Stop was confirmed is told, and a Resume waits for
+    /// that worker's end.
     pub(crate) fn stop_native_work(&mut self, sid: &SessionId) {
         let Some(conv) = self.state.sessions.get(sid).map(|s| s.conversation.clone()) else {
             return;
         };
-        let unconfirmed = self
+        let Some(stop) = self
             .state
             .conversations
             .get(&conv)
             .filter(|c| c.session.as_ref() == Some(sid))
-            .and_then(|c| c.stop.as_ref())
-            .is_some_and(|s| s.confirmed_at.is_none());
-        if unconfirmed && self.live_turn_of(&conv).is_none() && self.native_runs(&conv) {
-            self.end_worker(sid);
+            .and_then(|c| c.stop.clone())
+        else {
+            return;
+        };
+        if self.live_turn_of(&conv).is_some() || !self.native_runs(&conv) {
+            return;
         }
+        self.end_worker(sid);
+        if stop.confirmed_at.is_some() {
+            self.notice_home(
+                &conv,
+                Vec::new(),
+                "The harness worked again after the stop (its own background work); its worker has been asked to end. Resume waits until it has.".into(),
+            );
+        }
+    }
+
+    /// A stopped conversation whose worker was asked to end for native work
+    /// and has not been seen to end, or that still works (#1846 r4).
+    pub(crate) fn native_unsettled(&self, id: &ConversationId) -> bool {
+        let sid = self
+            .state
+            .conversations
+            .get(id)
+            .and_then(|c| c.session.as_ref());
+        self.native_runs(id)
+            || sid
+                .and_then(|s| self.links.get(s))
+                .is_some_and(|l| l.leaving().is_some())
     }
 
     /// What [`Core::may_run`] waits for, in words for a person.
@@ -353,6 +383,19 @@ impl Core {
         // A worker that is being ended takes nothing more: what it ran may go
         // on until it is gone, also where nobody asked for a stop (a deadline).
         // So may a steer that has no answer yet.
+        if self
+            .links
+            .get(&sid)
+            .is_some_and(|l| l.end_after_hold && l.leaving().is_none())
+        {
+            if self.background_due(&sid).is_none() {
+                if let Some(l) = self.links.get_mut(&sid) {
+                    l.end_after_hold = false;
+                }
+                self.end_worker(&sid);
+            }
+            return;
+        }
         let link = self.link(&sid);
         let busy = link.leaving().is_some() || link.steers_due.is_some();
         if session.state != SessionState::Open || !link.opened || busy {

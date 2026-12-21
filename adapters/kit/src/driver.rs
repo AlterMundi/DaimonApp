@@ -1889,12 +1889,16 @@ impl<B: Backend> Driver<B> {
     /// A turn takes responsibility for the native session (its prompt was
     /// read, or a continuation goes on in the same native turn): what the
     /// session did outside any turn until now is over for the core, its
-    /// pending text kept as late text with its attribution, and the turn
-    /// holds the worker from here (#1846 r3).
+    /// pending text kept as late text with its attribution, the wakes
+    /// behind it retired, and the turn holds the worker from here (#1846 r3,
+    /// r4).
     fn take_over_outside(&mut self) {
         if self.outside {
             self.outside_over();
         }
+        // The wakes behind it are consumed: their text went to its origin,
+        // and a later report is the turn's of its own later wake (#1846 r4).
+        self.woken.clear();
     }
 
     /// What the native session did outside any turn is over.
@@ -2705,6 +2709,55 @@ mod tests {
             d.outside = true;
             d.native(Native::Ended(end.clone()));
             assert!(!d.outside, "{end:?}: the hold outlived the continuation");
+        }
+    }
+
+    /// The review's attribution probe (#1846 r4), through both takeover
+    /// paths: tool 1 of T1 wakes the session, which writes part of its
+    /// report; T2 takes over, starts tool 2 and completes; tool 2 wakes the
+    /// session, which writes its own report. Each report goes to its own
+    /// turn: the first wake is retired with the text it explained.
+    #[test]
+    fn each_background_report_keeps_its_own_turn_after_a_takeover() {
+        for hook in [true, false] {
+            let mut d = idle();
+            d.started_by.insert("tool1".into(), TurnId::new("t1"));
+            d.native(Native::Woken(Some("tool1".into())));
+            d.native(Native::Text("the first report so far".into()));
+            if hook {
+                let mut a = Active::new(TurnId::new("t2"), true);
+                a.echoed = false;
+                a.due = Some(Due::Hook("token".into(), true));
+                d.turn = Some(a);
+                d.give();
+            } else {
+                let mut a = Active::new(TurnId::new("t2"), false);
+                a.committed = true;
+                d.turn = Some(a);
+                d.native(Native::Echoed);
+            }
+            d.native(Native::ToolStart("tool2".into()));
+            d.native(Native::Ended(End::Completed));
+            d.native(Native::Woken(Some("tool2".into())));
+            d.native(Native::Text("the second report".into()));
+            d.native(Native::Ended(End::Completed));
+            let lates: Vec<_> = d
+                .journal
+                .late
+                .iter()
+                .map(|l| (l.turn.as_ref().map(|t| t.0.clone()), l.text.clone()))
+                .collect();
+            assert_eq!(
+                lates,
+                [
+                    (
+                        Some("t1".to_string()),
+                        "the first report so far".to_string()
+                    ),
+                    (Some("t2".to_string()), "the second report".to_string())
+                ],
+                "hook {hook}"
+            );
         }
     }
 

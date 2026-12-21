@@ -447,11 +447,13 @@ impl Core {
                 // Ended, and the harness has not begun to bring it back.
                 link.report_due = Some((self.now, grace));
             }
-            if outside != link.outside {
-                link.outside_since = outside.then_some(self.now);
-            }
             link.outside = outside;
             link.background = Some(tasks.clone());
+        }
+        // Native work reported while the conversation is stopped (before or
+        // after its confirmation): its worker is ended (#1846 r4).
+        if outside || !tasks.is_empty() {
+            self.stop_native_work(sid);
         }
         let Some(conversation) = self.state.sessions.get(sid).map(|s| s.conversation.clone())
         else {

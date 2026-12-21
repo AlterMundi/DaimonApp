@@ -23,6 +23,9 @@ use daimon_core::{Core, CoreConfig, Effect, Store};
 pub struct Sim {
     pub core: Core,
     pub now: u64,
+    /// The clock stands still: every event in the same millisecond, as the
+    /// real clock's resolution allows (#1846 r4).
+    pub frozen: bool,
     pub sent: Vec<(SessionId, Request)>,
     pub ended: Vec<SessionId>,
     pub started: Vec<(SessionId, HarnessName)>,
@@ -85,6 +88,7 @@ impl Sim {
         let mut sim = Self {
             core,
             now: 1_000,
+            frozen: false,
             sent: Vec::new(),
             ended: Vec::new(),
             started: Vec::new(),
@@ -105,6 +109,7 @@ impl Sim {
         let mut sim = Self {
             core,
             now,
+            frozen: false,
             sent: Vec::new(),
             ended: Vec::new(),
             started: Vec::new(),
@@ -122,7 +127,9 @@ impl Sim {
     }
 
     pub fn t(&mut self) -> Timestamp {
-        self.now += 10;
+        if !self.frozen {
+            self.now += 10;
+        }
         Timestamp(self.now)
     }
 

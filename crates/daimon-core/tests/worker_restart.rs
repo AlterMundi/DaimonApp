@@ -400,12 +400,13 @@ fn a_lost_worker_with_an_unanswered_steer_can_switch_harness() {
 
 // ---- round 3 ------------------------------------------------------------
 
-/// The review's goal-hook probe (#1846 r3): a goal parked on a background
-/// task, the restart arranged, the list emptied and the native session
-/// working outside any turn; the core grants a continuation, which takes
-/// that work over. Its end (completed, or an error with no second hook)
-/// ends the hold: the deferred restart runs, once, without the adapter
-/// ever saying `outside` false.
+/// The review's goal-hook probe (#1846 r3, r4): a goal parked on a
+/// background task, the restart arranged, the list emptied and the native
+/// session working outside any turn; the core grants a continuation. The
+/// end of that core turn proves nothing about the native work (r4): the
+/// hold stays, whatever its result, until the adapter reports its takeover
+/// (`outside` false, as the kit does on a read prompt or a continuation in
+/// the same native turn); then the deferred restart runs, once.
 #[test]
 fn a_continuation_takes_over_the_outside_hold() {
     for errs in [false, true] {
@@ -415,7 +416,6 @@ fn a_continuation_takes_over_the_outside_hold() {
         assert!(restart(&mut s).is_some());
         background(&mut s, &sid, &[]);
         outside(&mut s, &sid, true);
-        assert!(!ended(&s, &sid));
         let turn = ask(&mut s, &sid).expect("the woken turn goes on");
         if errs {
             s.outcome(&sid, &turn, TurnResult::Uncertain);
@@ -423,12 +423,135 @@ fn a_continuation_takes_over_the_outside_hold() {
             s.complete(&sid, &turn, "reviewed");
         }
         s.advance(121_000);
+        assert!(
+            !ended(&s, &sid),
+            "error {errs}: a core turn's end released the hold"
+        );
+        outside(&mut s, &sid, false);
+        s.advance(1_000);
         let ends = s.ended.iter().filter(|e| **e == sid).count();
         assert_eq!(
             ends, 1,
             "error {errs}: the deferred restart ran {ends} times"
         );
     }
+}
+
+/// The review's submission probe (#1846 r4): native work outside any turn,
+/// a turn prepared and committed with no acceptance, the restart arranged,
+/// and that turn uncertain. Nothing took the work over: no End.
+#[test]
+fn an_uncertain_submission_does_not_take_over_the_outside_hold() {
+    let mut s = Sim::with(cfg(), Store::memory().unwrap(), common::caps());
+    let sid = s.conversation("c1", "alpha");
+    s.say("c1", "start");
+    s.serve(&sid, "started");
+    outside(&mut s, &sid, true);
+    s.say("c1", "next");
+    let (turn, _) = s.start(&sid);
+    assert!(restart(&mut s).is_some());
+    s.outcome(&sid, &turn, TurnResult::Uncertain);
+    s.advance(121_000);
+    assert!(
+        !ended(&s, &sid),
+        "an uncertain submission released the hold"
+    );
+}
+
+/// The review's tied-clock probe (#1846 r4): a turn starts, Stop, native
+/// work outside it reported in the same millisecond, the interrupted turn
+/// ends. Equal timestamps decide nothing: the stop waits for the worker's
+/// end, which is requested.
+#[test]
+fn a_tied_clock_does_not_confirm_a_stop_beside_native_work() {
+    let mut s = Sim::with(cfg(), Store::memory().unwrap(), common::caps());
+    let sid = s.conversation("c1", "alpha");
+    s.frozen = true;
+    s.say("c1", "start");
+    let (turn, _) = s.start(&sid);
+    let t = s.t();
+    s.core.stop(t, &c("c1"), &human()).unwrap();
+    outside(&mut s, &sid, true);
+    s.frozen = false;
+    s.outcome(
+        &sid,
+        &turn,
+        TurnResult::interrupted(InterruptCause::Requested),
+    );
+    assert!(!stopped_told(&s), "Stopped beside native work");
+    assert!(ended(&s, &sid));
+    s.exit(&sid);
+    assert!(stopped_told(&s));
+}
+
+/// The review's Stop probe (#1846 r4): a turn completed with a task still
+/// listed, then Stop. A listed task is native work: the worker is ended and
+/// "Stopped" waits for that end.
+#[test]
+fn a_stop_with_a_listed_task_waits_for_its_worker() {
+    let mut s = Sim::with(cfg(), Store::memory().unwrap(), common::caps());
+    let sid = s.conversation("c1", "alpha");
+    s.say("c1", "start");
+    let (turn, _) = s.start(&sid);
+    background(&mut s, &sid, &["Review the PR (local_agent)"]);
+    s.complete(&sid, &turn, "started it");
+    let t = s.t();
+    s.core.stop(t, &c("c1"), &human()).unwrap();
+    s.drain();
+    assert!(ended(&s, &sid), "the worker of a listed task was not ended");
+    assert!(!stopped_told(&s), "Stopped while a task is listed");
+    s.exit(&sid);
+    assert!(stopped_told(&s));
+}
+
+/// Enforcement lasts as long as the Stop (#1846 r4): an idle worker is
+/// stopped at once (the idle case is kept); native work reported after
+/// that (a task, then the session thinking) ends its worker once and is
+/// told; a repeated Stop requests no second end; Resume is refused until
+/// the end is observed, and works after it.
+#[test]
+fn native_work_after_a_confirmed_stop_ends_its_worker_and_holds_resume() {
+    let mut s = Sim::with(cfg(), Store::memory().unwrap(), common::caps());
+    let sid = s.conversation("c1", "alpha");
+    s.say("c1", "start");
+    s.serve(&sid, "started");
+    s.ended.clear();
+    let t = s.t();
+    s.core.stop(t, &c("c1"), &human()).unwrap();
+    s.drain();
+    assert!(stopped_told(&s), "an idle worker is stopped at once");
+    assert!(!ended(&s, &sid));
+    background(&mut s, &sid, &["build"]);
+    background(&mut s, &sid, &[]);
+    outside(&mut s, &sid, true);
+    assert_eq!(
+        s.ended.iter().filter(|e| **e == sid).count(),
+        1,
+        "the worker is ended once"
+    );
+    assert!(
+        s.obs()
+            .deliveries
+            .iter()
+            .any(|d| d.text.contains("worked again after the stop")),
+        "not told"
+    );
+    let t = s.t();
+    s.core.stop(t, &c("c1"), &human()).unwrap();
+    s.drain();
+    assert_eq!(s.ended.iter().filter(|e| **e == sid).count(), 1);
+    let t = s.t();
+    let resumed = s.core.resume(t, &c("c1"));
+    assert!(
+        matches!(resumed, Err(CoreError::StillStopping(..))),
+        "{resumed:?}"
+    );
+    s.advance(121_000);
+    let t = s.t();
+    assert!(s.core.resume(t, &c("c1")).is_err(), "an unproven exit");
+    s.exit(&sid);
+    let t = s.t();
+    assert!(s.core.resume(t, &c("c1")).is_ok());
 }
 
 /// A turn refused before work (busy) took nothing over: the hold stays.
