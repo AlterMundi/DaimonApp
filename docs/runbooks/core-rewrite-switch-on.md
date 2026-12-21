@@ -331,7 +331,16 @@ prefers. Tests: `scripts/core_rollback_guard_test.py`.
 The deploy script lives outside the repository; the guard is the patch
 `docs/runbooks/deploy-core-held.patch` (`patch deploy-core.sh <
 docs/runbooks/deploy-core-held.patch`; `scripts/deploy_core_held_test.sh
-[DEPLOY_CORE_SH]` runs a copy through the cases below in a sandbox). With it:
+[DEPLOY_CORE_SH]` runs a copy through the cases below in a sandbox;
+`scripts/sabioastra-1838-r7-probes.sh DEPLOY_CORE_SH`, from the repository
+root, runs SabioAstra's r7 reproductions on the same fixtures). With it:
+
+- One `deploy-core.sh` runs at a time (`releases/daimon-core/.deploy.lock`);
+  a second is refused with exit 5 and changes nothing.
+- `current` is published only as a link naming exactly the checked release:
+  if the link cannot be replaced, the deploy aborts (exit 5) before any
+  stop, unpin or start, with `previous` and `held-pending` as they were.
+  Before an entry's target is started, `current` must still name it.
 
 - Before `current` moves, every entry that will restart is pinned to the
   release it runs (its `entry.json` and units name that directory, checked),
@@ -351,6 +360,16 @@ docs/runbooks/deploy-core-held.patch`; `scripts/deploy_core_held_test.sh
   or a recovery that does not come back open, keeps the entry on the release
   it ran and is a **FAILURE** in the log (`FAILURE N: …`, `RECOVERY FAILED`
   for the recovery), exit 5: a person looks before anything else runs.
+  Restoring the source's pins is itself checked; when it fails the entry is
+  left stopped rather than started through the wrong link.
+- Every start is checked: the start command, each unit (the entry and, where
+  it has one, its relay) active, and the session open. An entry that is open
+  with a failed relay is a FAILURE (exit 5), kept pending.
+- The idle wait is bounded (`DEPLOY_IDLE_MAX`, 7200 s). A writer the service
+  manager shows stopped (inactive or failed) is not waited for: nothing runs
+  to interrupt, and the stopped-store guard still decides. A writer that runs
+  and never comes to rest is not interrupted: it is kept on its release as a
+  FAILURE (exit 5), pending.
 - A held or unreadable entry stays pinned there; the log and
   `~/.local/state/daimon-N/rollback-held.txt` say why. Exit codes: 0 done,
   1 a session did not come back open, 3 held, 4 unreadable store, 5 a service
@@ -365,8 +384,11 @@ Then:
    failed service operation (the log's `FAILURE` and `ABORTED` lines).
 2. `deploy-core.sh --resume` touches only the entries `held-pending` names:
    the others, and their staged `entry.json.next` or hooks, are left alone.
-   An entry already on the target leaves the list only once its session is
-   open; one that fails stays in it. Running the same target again
+   It never moves `current`: a pending target that is not the published
+   release is stale and refused (exit 5); name a release for a full deploy.
+   An entry already on the target leaves the list only once its units run
+   and its session is open; one that fails stays in it. If `held-pending`
+   cannot be written the run says so (exit 5). Running the same target again
    (`deploy-core.sh B`) is a new deploy of every entry, which also keeps a
    still held entry where it is (exit 3 again) and keeps a listed entry
    whose session is not open.

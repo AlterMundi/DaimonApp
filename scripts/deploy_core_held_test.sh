@@ -1,6 +1,6 @@
 #!/bin/bash
 # deploy_core_held_test.sh [DEPLOY_CORE_SH]
-# Sandbox check of deploy-core.sh's held-message guard (reviews r4 and r5 of #1838). DEPLOY_CORE_SH (default: the
+# Sandbox check of deploy-core.sh's held-message guard (reviews r4 to r7 of #1838). DEPLOY_CORE_SH (default: the
 # live /srv/development/debian/releases/daimon-core/deploy-core.sh) is only READ: copies run against throwaway
 # releases dirs and HOMEs under mktemp, with systemctl and curl stubbed. Nothing live is touched.
 # Releases: A knows held messages (marker + scripts/core_rollback_guard.py), B does not. Entries: x (port 1) and
@@ -13,6 +13,12 @@
 #    current while current is B.
 #  4 a forward deploy B -> A fails for y; on the automatic rollback x becomes held during its wait: it stays on A.
 #  5 x's store is exclusively locked: not moved (fail closed), reported as unreadable (exit 4), not as a hold.
+#  6-8 (r6) a unit lookup that fails (also on --resume) and a failed reload abort before current moves (exit 5);
+#    a retry reloads the pins. 9-10 a failed stop, and a failed recovery of a late hold, are failures (exit 5),
+#    never a switch (13: also on an automatic rollback). 11-12 --resume touches only the pending entries and
+#    keeps a failed one until it is open.
+#  14 (r7) a writer that never comes to rest is not interrupted: a bounded wait, exit 5. 15 one deploy at a time.
+#  SabioAstra's r7 probes, kept verbatim: scripts/sabioastra-1838-r7-probes.sh DEPLOY_CORE_SH (from the repo root).
 set -u
 SRC=${1:-/srv/development/debian/releases/daimon-core/deploy-core.sh}
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -65,8 +71,9 @@ case "\$*" in
 esac
 y=open; [ -e $T/ctl/fence-y-on-\$cur ] && y=fenced
 x=open; [ -e $T/ctl/fence-x-on-\$cur ] && x=fenced
+turns=; case "\$*" in *:1/v1/observe*) [ -e $T/ctl/busy-x ] && turns='{"state":"running"}';; esac
 case "\$*" in
-  *observe*) echo "{\"turns\":[],\"deliveries\":[],\"conversations\":[{\"id\":\"cx\",\"session_state\":\"\$x\"},{\"id\":\"cy\",\"session_state\":\"\$y\"}]}";;
+  *observe*) echo "{\"turns\":[\$turns],\"deliveries\":[],\"conversations\":[{\"id\":\"cx\",\"session_state\":\"\$x\"},{\"id\":\"cy\",\"session_state\":\"\$y\"}]}";;
   *) echo ok;;
 esac
 S
@@ -242,6 +249,22 @@ touch $T/ctl/fence-y-on-A $T/ctl/fail-stop-daimon-x-on-B
 deploy A
 ok "rolled back automatically; exit 5 for x's stop" 'grep -q "auto-rollback to B" $T/run.log && [ $rc = 5 ] && grep -q "FAILURE x: could not be stopped" $T/run.log'
 ok "x kept on A, never started on B; pending B x" 'pinned x A && ! grep -q "start daimon-x-relay daimon-x | current=B x-names-current=[1-9]" $T/systemctl.log && [ "$(cat $R/held-pending | tr "\n" " ")" = "B x " ]'
+
+echo "== 14 (r7 #4): x never comes to rest while its writer runs"
+sandbox s14 A B clear
+touch $T/ctl/busy-x
+DEPLOY_IDLE_MAX=9 deploy --rollback
+ok "bounded: exit 5, kept on A, not stopped" '[ $rc = 5 ] && grep -q "FAILURE x: no idle moment within 9 s" $T/run.log && pinned x A && ! grep -q "stop daimon-x" $T/systemctl.log'
+ok "x pending; y moved" '[ "$(cat $R/held-pending | tr "\n" " ")" = "B x " ] && oncurrent y'
+
+echo "== 15 (r7 #1): one deploy at a time"
+sandbox s15 A B held
+flock $R/.deploy.lock sleep 20 &
+LOCKER=$!
+sleep 0.5
+deploy --rollback
+ok "a second deploy is refused (exit 5), nothing changed" '[ $rc = 5 ] && grep -q "another deploy-core.sh is running" $T/out.txt && [ "$(readlink $R/current)" = A ] && [ ! -s $T/systemctl.log ]'
+kill $LOCKER 2>/dev/null; wait $LOCKER 2>/dev/null
 
 [ $fail = 0 ] || { echo "deploy held guard: FAILED"; exit 1; }
 echo "deploy held guard: ok"
