@@ -9,6 +9,7 @@
 //! a transient failure the conversation's later items wait: two human
 //! decisions are never inverted by a retry.
 
+use std::fmt::Write as _;
 use std::time::Duration;
 
 use daimon_core::CoreError;
@@ -36,6 +37,10 @@ pub(crate) enum Item {
     Read(Box<Option<Incoming>>, Option<String>),
     /// A request of an old-engine conversation (`receive_request`).
     Request(Box<SessionRequest>),
+    /// The human's original routed here from another conversation (#1826):
+    /// received as the human's, with the post that shows it in this
+    /// conversation's topic (`None` when it is answered in the app).
+    Routed(Box<Incoming>, Option<String>),
     /// A conversation control (`stop`, `resume`), applied once.
     Control(String),
     /// The person's interruption of the turn that ran when they asked (at
@@ -135,6 +140,7 @@ pub(crate) fn run(handle: &HostHandle, config: &Config, flag: &Flag, gate: &Star
             gate.open();
         }
         ledger::pass(handle, config, flag, &mut read);
+        crate::route::pass(handle, config);
         std::thread::sleep(Duration::from_millis(100));
     }
 }
@@ -228,6 +234,20 @@ fn apply(handle: &HostHandle, config: &Config, e: &JournalEntry, what: Item) -> 
         }
         Item::Media(..) => return false,
         Item::Request(request) => receive_request(handle, config, &request).map(|r| r.map(|_| ())),
+        Item::Routed(incoming, post) => {
+            let home = home(config, None);
+            let key = format!("routed:{}", incoming.dedup.clone().unwrap_or_default());
+            call(handle, move |core, now| {
+                core.apply_once(now, &key, |core, now| {
+                    let fresh = !core.receive(now, (*incoming).clone())?.duplicate;
+                    if let Some(post) = post.filter(|_| fresh) {
+                        core.notify(now, home, post)?;
+                    }
+                    Ok(())
+                })
+                .map(|_| ())
+            })
+        }
         Item::Original(incoming) => call(handle, move |core, now| {
             core.receive(now, *incoming).map(|_| ())
         }),
@@ -594,6 +614,10 @@ fn returned(config: &Config, entry: EntryPoint, p: &Value, dedup: &str) -> Item 
             Ok(request) => Item::Request(Box::new(request)),
             Err(e) => Item::Refused(format!("a session request this entry cannot read: {e}")),
         },
+        // The human's message routed to this topic by another conversation
+        // (#1826): answered here as the human's, or in the app when it came
+        // from there.
+        _ if p["route"].is_object() => routed(config, p, text, dedup),
         // The human's message routed to this topic from DaimonApp (#1785):
         // answered in the app, through the Gateway, at the origin it names.
         _ if p["return"]["surface"] == "web" => match web_return(config, p, None) {
@@ -607,15 +631,176 @@ fn returned(config: &Config, entry: EntryPoint, p: &Value, dedup: &str) -> Item 
             ))),
             None => Item::Refused(format!("a routed instruction {dedup} with no return")),
         },
-        // The human's message routed to this topic from another Telegram
-        // topic: this entry has no path to publish its answer at that origin,
-        // and answering elsewhere would be the wrong destination. The old
-        // engine cancels such routes before they reach here
-        // (`routing::dispatch`); one that does is refused and logged.
+        // A routed instruction that says neither where it came from nor where
+        // it is answered: answering it anywhere could be the wrong
+        // destination. Refused and logged.
         _ => Item::Refused(format!(
             "a routed instruction {dedup}: no answer path to its origin"
         )),
     }
+}
+
+/// The most of a routed message shown in this conversation's topic.
+const ROUTED_SHOWN: usize = 3_000;
+
+/// Without control characters, at most `n` characters.
+fn plain(s: &str, n: usize) -> String {
+    s.chars().filter(|c| !c.is_control()).take(n).collect()
+}
+
+/// The human's original routed here by another conversation (#1826): the
+/// item names the routing conversation, the surface and origin of the
+/// message, and the human. It is received as that human's original, with
+/// their authority (the router is the general, which routes for the human),
+/// framed so the turn knows where it came from; the routing conversation's
+/// note stays apart from the human's words. It is answered in this
+/// conversation's topic, where a post first shows what was routed; or in the
+/// app, at its origin, when the message came from the app.
+fn routed(config: &Config, p: &Value, text: &str, dedup: String) -> Item {
+    let r = &p["route"];
+    let Some(from) = r["from"].as_str().filter(|f| !f.is_empty()) else {
+        return Item::Refused(format!("a routed instruction {dedup} without its router"));
+    };
+    if from == config.conversation.id {
+        return Item::Refused(format!(
+            "a routed instruction {dedup} from this conversation"
+        ));
+    }
+    // The human who wrote it, named by the item: never assumed to be the
+    // paired human when the item does not say (#1851 review).
+    let author = match &p["author"] {
+        Value::Number(n) if n.as_i64().is_some_and(|n| n > 0) => n.to_string(),
+        Value::String(s)
+            if s.chars().all(|c| c.is_ascii_digit()) && s.parse::<u64>().is_ok_and(|n| n > 0) =>
+        {
+            s.clone()
+        }
+        _ => {
+            return Item::Refused(format!(
+                "a routed instruction {dedup} that names no human who wrote it"
+            ));
+        }
+    };
+    let author = Author::Human {
+        id: HumanId::new(author),
+    };
+    let name = r["from_name"]
+        .as_str()
+        .map_or_else(|| from.to_string(), |n| plain(n, 80));
+    let surface = match r["surface"].as_str() {
+        Some("web") => Surface::Web,
+        Some("matrix") => Surface::Matrix,
+        Some("telegram") => Surface::Telegram,
+        other => {
+            return Item::Refused(format!(
+                "a routed instruction {dedup} from a surface this entry does not answer ({other:?})"
+            ));
+        }
+    };
+    // Where it is answered follows from where it was written, and the item
+    // must say the same thing three ways (#1851 review r2): a message of the
+    // app comes from the app (a conversation and an input) and returns to
+    // exactly that address; a Telegram message, or a Tribu message the
+    // router answered at its Telegram home, comes from the router's own
+    // Telegram home and has no app return. Anything else reaches no surface.
+    let Some(address) = route_address(surface, from, &r["origin"], &p["return"]) else {
+        return Item::Refused(format!(
+            "a routed instruction {dedup} whose surface, origin and return disagree"
+        ));
+    };
+    let (address, post) = if let Answered::App(address) = address {
+        (address, None)
+    } else {
+        let mut shown = plain(text, ROUTED_SHOWN);
+        if shown.chars().count() < text.chars().count() {
+            shown.push_str(" [...]");
+        }
+        (
+            home(config, None),
+            Some(format!("→ Routed from #{name}\n\n{shown}")),
+        )
+    };
+    let at = match surface {
+        Surface::Web => "in the app",
+        Surface::Matrix => "in Tribu",
+        _ => "on Telegram",
+    };
+    let answer = if post.is_some() {
+        "Answer it here, in this topic"
+    } else {
+        "Your answer is shown to the human in the app, where they wrote"
+    };
+    let mut framed = format!(
+        "[Routed here by #{name} ({from}): the human's own message, as they wrote it {at} in that \
+         conversation. {answer}; #{name} does not receive your answer.]\n\n{text}"
+    );
+    match r["files_omitted"].as_u64().unwrap_or(0) {
+        0 => {}
+        1 => framed.push_str("\n\n[The message brought 1 file, which the route did not carry.]"),
+        n => {
+            let _ = write!(
+                framed,
+                "\n\n[The message brought {n} files, which the route did not carry.]"
+            );
+        }
+    }
+    if let Some(note) = r["note"].as_str().filter(|n| !n.trim().is_empty()) {
+        let _ = write!(
+            framed,
+            "\n\n[Note from #{name}, not the human's words: {}]",
+            plain(note, 4_000)
+        );
+    }
+    let mut incoming = incoming(config, author, surface, &framed, address, dedup);
+    if r["origin"].is_object() {
+        incoming.envelope = Some(daimon_core::model::SurfaceEnvelope {
+            raw: json_route(r),
+            ..Default::default()
+        });
+    }
+    Item::Routed(Box::new(incoming), post)
+}
+
+/// Where a routed message is answered.
+enum Answered {
+    /// In the app, at this address.
+    App(ReturnAddress),
+    /// In this conversation's topic.
+    Topic,
+}
+
+/// Where a routed message is answered, when its surface, origin and return
+/// agree; `None` when they disagree.
+fn route_address(surface: Surface, from: &str, origin: &Value, ret: &Value) -> Option<Answered> {
+    let text = |v: &Value| {
+        v.as_str()
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_string)
+    };
+    let conversation = text(&origin["conversation"])?;
+    match (surface, origin["surface"].as_str()?) {
+        (Surface::Web, "web") => {
+            let message = text(&origin["message"])?;
+            let same = ret["surface"] == "web"
+                && text(&ret["conversation"]).as_deref() == Some(conversation.as_str())
+                && text(&ret["message"]).as_deref() == Some(message.as_str());
+            same.then_some(Answered::App(ReturnAddress {
+                surface: Surface::Web,
+                conversation,
+                message: Some(message),
+            }))
+        }
+        (Surface::Telegram | Surface::Matrix, "telegram") => {
+            (ret.is_null() && conversation == from).then_some(Answered::Topic)
+        }
+        _ => None,
+    }
+}
+
+/// What the envelope keeps of a route: where the message came from.
+fn json_route(r: &Value) -> Value {
+    serde_json::json!({"routed_from": r["from"], "from_name": r["from_name"],
+        "surface": r["surface"], "origin": r["origin"], "source": r["source"]})
 }
 
 /// Whether an update is a person's picture or sound of an album.

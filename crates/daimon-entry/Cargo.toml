@@ -30,5 +30,8 @@ serde_json = "1.0.157"
 rusqlite = { version = "0.44.0", features = ["backup", "bundled"] }
 
 [dev-dependencies]
+# A write scheduled between two reads of the flag store (#1851 review r5).
+daimon-engine-flag = { path = "../daimon-engine-flag", features = ["test-hooks"] }
+rusqlite = { version = "0.44.0", features = ["backup", "bundled", "hooks"] }
 tempfile = "3.23.0"
 uuid = { version = "1.18.1", features = ["v5"] }

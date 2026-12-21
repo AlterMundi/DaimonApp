@@ -35,6 +35,8 @@ pub struct Observation {
     pub holds: Vec<Hold>,
     /// Topics conversations asked to create (#1778).
     pub topics: Vec<crate::model::TopicCreation>,
+    /// Human originals conversations routed (#1826).
+    pub routes: Vec<crate::model::Route>,
     /// Attachment bytes still reserved.
     pub reserved_attachment_bytes: u64,
 }
@@ -702,6 +704,7 @@ impl Core {
             goals: s.goals.values().cloned().collect(),
             holds: s.holds.values().cloned().collect(),
             topics: s.topics.values().cloned().collect(),
+            routes: s.routes.values().cloned().collect(),
             reserved_attachment_bytes: self.reserved_attachment_bytes(),
         }
     }

@@ -13,8 +13,9 @@ loopback relay.
 
 Rows with cross-engine coordination off (the isolated start):
 I1-I2. the Integradora's session request to #Rewrite is refused by the old
-   engine before admission (the refusal is the tool's answer); a human route
-   into #Rewrite from another surface is cancelled before it is journaled.
+   engine before admission (the refusal is the tool's answer); the human's
+   Telegram message routed into #Rewrite from another topic is journaled
+   once and answered in #Rewrite as the human's (#1826).
 I3. #Rewrite's consultation of the Integradora is refused before it opens
    (without `gateway` the entry asks no other conversation), with coordination off and on,
    in a new store and in one an earlier entry let ask.
@@ -483,22 +484,34 @@ def isolated_start(x):
     ok, result = j.tool(7, 'session_request', {'parent_instruction': parent, 'request_id': f'r{time.time_ns()}',
                                                'selector': '/self#Beta', 'text': 'Integradora asks Rewrite. [fixture:reply=x]'})
     assert ok and result['kind'] == 'session_request_rejected' and result['admitted'] is False, result
-    # I2. A human routes a message to #Rewrite from another surface: cancelled
-    # before it is journaled; nothing reaches the new core or Telegram.
+    # I2. The human's Telegram message routed to #Rewrite from another topic
+    # (#1826, the old engine's real dispatch): journaled once with where it
+    # came from and its old row settled; #Rewrite answers it once in its own
+    # topic as the human's, after the post that shows what was routed. A
+    # human route is the human's own message, not a request across engines:
+    # it is journaled with coordination off, as an app route is (#1785).
     routed = f'routed to rewrite {time.time_ns()}'
     j.admit(f'/self#Beta {routed}', topic=1)
-    wait('the routed instruction is cancelled', lambda: any(r[1] == 'cancelled' and routed in r[2] for r in j.instructions(8)))
+    wait('the routed instruction is settled', lambda: any(r[1] == 'cancelled' and routed in r[2] for r in j.instructions(8)))
+    wait('#Rewrite answered it', lambda: len(x.posts(routed)) >= 2, 30)
     time.sleep(2)
     journal = cli(x.store, 'journal', x.rewrite)
+    [o] = x.originals(lambda o: (o.get('dedup') or '').startswith('instruction:'))
+    [item] = [e for e in journal if e['entry'] == 'session_request']
     counts_i = {'request_rejected_before_admission': True,
-                'journal_items_from_requests': sum(e['entry'] == 'session_request' for e in journal),
-                'rewrite_originals_from_routes': len(x.originals(lambda o: (o.get('dedup') or '').startswith('instruction:'))),
+                'journal_items_from_routes': 1,
+                'route_from': item['payload']['route']['from'],
+                'route_origin_surface': item['payload']['route']['origin']['surface'],
+                'rewrite_original_author': o['author']['kind'], 'rewrite_original_surface': o['surface'],
                 'routed_instruction_phase': next(r[1] for r in j.instructions(8) if routed in r[2]),
+                'routed_post': len(x.posts('→ Routed from #')),
                 'telegram_posts_of_routed': len(x.posts(routed))}
-    assert counts_i == {'request_rejected_before_admission': True, 'journal_items_from_requests': 0,
-                        'rewrite_originals_from_routes': 0, 'routed_instruction_phase': 'cancelled',
-                        'telegram_posts_of_routed': 0}, counts_i
-    report('I1-I2 requests and routes into #Rewrite refused before admission', counts_i)
+    assert counts_i == {'request_rejected_before_admission': True, 'journal_items_from_routes': 1,
+                        'route_from': f'{x.chat}:1', 'route_origin_surface': 'telegram',
+                        'rewrite_original_author': 'human', 'rewrite_original_surface': 'telegram',
+                        'routed_instruction_phase': 'cancelled', 'routed_post': 1,
+                        'telegram_posts_of_routed': 2}, counts_i
+    report('I1-I2 requests refused before admission; a human route answered in #Rewrite', counts_i)
 
     # 2. /status and other commands, including /stop with a subcommand and a
     # leading space, are answered as unavailable; never a stop. /STOP stops.

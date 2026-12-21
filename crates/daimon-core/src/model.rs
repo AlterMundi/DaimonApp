@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::ids::{
     AttemptId, ConsultationId, ConversationId, DeliveryId, HarnessName, HoldId, HumanId,
-    OriginalId, SessionId, Timestamp, TopicCreationId, TurnId,
+    OriginalId, RouteId, SessionId, Timestamp, TopicCreationId, TurnId,
 };
 
 /// Where an original came from and where its answer goes.
@@ -994,6 +994,114 @@ pub struct TopicCreation {
     /// included). A confirmed or uncertain post keeps its own outcome.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub stopped_while_posting: bool,
+}
+
+/// Where a route stands (#1826).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum RouteState {
+    /// Recorded; the entry has still to hand it on.
+    Requested,
+    /// The entry chose its destination and is handing it on there, under
+    /// this key (#1851 review): committed before the item is written, so a
+    /// retry, a Stop or a restart recovers the actual admission by the key,
+    /// at the same destination, never choosing another one.
+    Handing {
+        /// The destination chosen (a conversation key of the new engine).
+        target: String,
+        /// The key of the item in the destination's journal.
+        key: String,
+    },
+    /// In the asked conversation's ingress (a conversation of the new
+    /// engine): it answers the original there, as the human's.
+    Admitted {
+        /// The receipt of the admission (the journal item).
+        receipt: String,
+        /// When.
+        at: Timestamp,
+    },
+    /// Handed to the old engine as a visible request standing on the
+    /// original (an outside consultation): its answer returns here.
+    Consulting {
+        /// The consultation that carries it.
+        consultation: ConsultationId,
+    },
+    /// Not routed.
+    Refused {
+        /// Why.
+        reason: String,
+    },
+}
+
+impl RouteState {
+    /// True once nothing more happens to it.
+    pub fn is_terminal(&self) -> bool {
+        !matches!(self, Self::Requested | Self::Handing { .. })
+    }
+}
+
+/// A human original a conversation routed to another conversation (#1826):
+/// the general hands the human's message to a topic, which answers it as
+/// the human's, in its own topic (or at the original's origin when that is
+/// the app). The record carries the original's author, surface and origin as
+/// this core received them; the routing conversation is told how it ended.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Route {
+    /// Identifier.
+    pub id: RouteId,
+    /// The routing conversation.
+    pub conversation: ConversationId,
+    /// The human original routed.
+    pub original: OriginalId,
+    /// The conversation it is routed to, as the call named it.
+    pub to: ConversationId,
+    /// The original's author (a human).
+    pub author: Author,
+    /// The surface the original arrived on.
+    pub surface: Surface,
+    /// Where the original asked to be answered.
+    pub origin: ReturnAddress,
+    /// The original's words, as received.
+    pub text: String,
+    /// The original's dedup key on its surface (Telegram `tg:UPDATE`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    /// What the routing conversation adds for the target, kept apart from
+    /// the human's words.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    /// The call that asked, within its turn: the same call asked again is
+    /// the same route.
+    pub call: String,
+    /// The turn that asked.
+    pub turn: Option<TurnId>,
+    /// State.
+    pub state: RouteState,
+    /// When it was asked.
+    pub created_at: Timestamp,
+    /// The routing conversation was told how it ended.
+    #[serde(default)]
+    pub told: bool,
+    /// Files the original brought, which a route does not carry: said to the
+    /// target and in the receipt.
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub files: usize,
+    /// A Stop came while it was being handed on (#1851 review r2): it may
+    /// still be found in its destination's journal, but nothing is written
+    /// there any more, even after a Resume.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub withdrawn: bool,
+    /// The conversation the route's selector named when the entry first
+    /// resolved it (its canonical key, #1851 review r3): from then on the
+    /// route goes there or nowhere, whatever is renamed or moves; the name
+    /// is never resolved again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pinned: Option<String>,
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_zero_usize(n: &usize) -> bool {
+    *n == 0
 }
 
 /// The consulted side's scope.

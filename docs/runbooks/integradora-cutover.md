@@ -17,6 +17,8 @@ exactly as before.
 | `admit_tribu` (Matrix) | Interaction turn | journal item `tribu:{source_id}`; the answer goes to the topic |
 | DaimonApp text (`input submit`) and voice | old engine turn | journal item `web:{id}` with a `web` return address; the answer is handed back through `gateway_answers` and shown and spoken as `integrator_answer`, receipt `native:{row}` |
 | Web instruction routed to a new-core topic | cancelled | journal item with a `web` return; the answer comes back to the app with a `#Title:` prefix. The old row is settled (`cancelled` with `new_core_journal`), so queue recovery never admits it again |
+| Telegram message the old general routes to a new-core topic (#1826) | cancelled | journal item with `route` (the routing topic, its title, the message); the topic answers it as the human's in its own topic, after a `→ Routed from #Title` post. The old row is settled the same way |
+| The new-core general routes a human message (#1826) | (old `dispatch`) | the core's `route` tool: to a new-core topic, a journal item of that topic (as above); to an old-engine topic, a visible request standing on the human's message through the ledger (needs `ask_outside`); the general is told how it ended |
 | The general's Gateway duties (`interaction_controller`) | dynamic tool of the live turn | the `gateway` MCP server (`daimon-gateway --new-core-mcp`), through the owner socket, for the Gateway's general while the flag names `new` |
 
 Placeholders: `CHAT=160773344`, `THREAD=352477`, `KEY=$CHAT:$THREAD`,
@@ -251,6 +253,16 @@ is replaced by a later import. Resume the heartbeat (step 4) with the
 generation read after the pause. A restarted entry refuses to start while the
 flag names `old` and no handover is open.
 
+**Routed messages (#1826).** A topic that holds an unapplied item only the
+new engine reads (`daimon_engine_flag::NEW_ONLY`: a core route item, the old
+Gateway's Telegram route item or its app instruction) cannot begin a move to
+the old engine (`RoutesPending`): let the new core apply it, or reconcile it
+by hand, first. To roll the routing feature back: turn route creation off
+while the capable general still settles its routes, reconcile `requested`
+and `handing` routes (`/v1/observe` `routes`), both Gateway formats, the core
+journal items and the consultations, then replace the producers (general
+entries, Gateway) and downgrade the target readers last.
+
 **After the flip** there is no move back: the migration is one-way
 (Nicolás, 2026-12-13) and the entry offers no R3. Recovery is a forward fix
 on the new core: stop the conversation (`/stop` in the topic) if it must not
@@ -270,9 +282,10 @@ is back.
   requests, workflows, attention returns, `goal_inspect`, coordination graph,
   status/inspect of private projection and alerts repair). The core's own
   tools stand for `session_request` (`consult`), `create` (`create_topic`)
-  and this conversation's goal. Operations that need a human original of the
-  old engine (`dispatch`, `workflow_declare`, `goal_prepare/decide/execute`,
-  questions, routes, human tasks) and a private projection or alerts repair
+  and this conversation's goal, and `route` (#1826) for `dispatch`.
+  Operations that need a human original of the
+  old engine (`workflow_declare`, `goal_prepare/decide/execute`,
+  questions, pending routes, human tasks) and a private projection or alerts repair
   `run` (it needs an execution of the old engine) are refused with that
   reason (#1778).
 - A heartbeat original the core never takes (a refused journal item) leaves

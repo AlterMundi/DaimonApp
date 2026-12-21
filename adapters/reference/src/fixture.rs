@@ -22,6 +22,7 @@
 //! | `goal_consult=CONV` | with `goal=`: the goal's first continuation consults CONV (#1778) |
 //! | `goal_clear` | clear it |
 //! | `create_topic=NAME` | ask the core to create a topic named NAME (#1778) |
+//! | `route=CONV` | route the human original being answered to CONV (#1826) |
 //! | `hook_delay=MS` | the stop hook asks to continue only after MS |
 //! | `external=TEXT` | after the turn, someone types TEXT into the console |
 //! | `env_probe` | run a helper process with a stripped environment (F16) |
@@ -43,7 +44,7 @@
 //! received and how each turn ended; it survives the worker and is the
 //! evidence reported when the core reopens the session.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::fs::File;
 use std::io::Write;
@@ -86,6 +87,7 @@ struct Directives {
     goal: Option<String>,
     goal_clear: bool,
     create_topic: Option<String>,
+    route: Option<String>,
     hook_delay_ms: Option<u64>,
     external: Option<String>,
     env_probe: bool,
@@ -133,6 +135,7 @@ fn parse(text: &str) -> Directives {
                 "goal_consult" => d.goal_consult = Some(value),
                 "goal_clear" => d.goal_clear = true,
                 "create_topic" => d.create_topic = Some(value),
+                "route" => d.route = Some(value),
                 "hook_delay" => d.hook_delay_ms = value.parse().ok(),
                 "external" => d.external = Some(value),
                 "env_probe" => d.env_probe = true,
@@ -257,6 +260,8 @@ pub struct Fixture {
     /// What the goal's next continuation consults (`goal_consult`, #1778).
     goal_consult: Option<String>,
     calls: HashMap<RequestId, TurnId>,
+    /// The calls that route; a refused route is no consultation.
+    route_calls: HashSet<RequestId>,
     seq: u64,
 }
 
@@ -283,6 +288,7 @@ impl Fixture {
                 waiting: None,
             },
             calls: HashMap::new(),
+            route_calls: HashSet::new(),
             seq: 0,
         }
     }
@@ -501,6 +507,7 @@ impl Fixture {
                 let Some(turn) = self.calls.remove(&call) else {
                     return;
                 };
+                let routed = self.route_calls.remove(&call);
                 if let Some(c) = self.current.as_mut().filter(|c| c.turn == turn) {
                     c.waiting = c.waiting.saturating_sub(1);
                     if let ControllerReply::Ok {
@@ -510,7 +517,9 @@ impl Fixture {
                     {
                         c.consulted = Some(id.0.clone());
                     }
-                    if let ControllerReply::Refused { reason } = &reply {
+                    if let ControllerReply::Refused { reason } = &reply
+                        && !routed
+                    {
                         c.consulted = Some(format!("refused:{reason:?}"));
                     }
                 }
@@ -817,6 +826,22 @@ impl Fixture {
                 call,
                 turn: Some(turn.clone()),
                 op: ControllerOp::CreateTopic { name },
+            });
+        }
+        // A message routed here asks again too: the core refuses the second
+        // hop (#1851 review), whatever the words say.
+        if let Some(to) = c.directives.route.clone() {
+            let call = RequestId::new(self.next("call"));
+            self.calls.insert(call.clone(), turn.clone());
+            self.route_calls.insert(call.clone());
+            c.waiting += 1;
+            Self::emit(&AdapterEvent::ControllerCall {
+                call,
+                turn: Some(turn.clone()),
+                op: ControllerOp::Route {
+                    to: ConversationId::new(to),
+                    note: Some("Routed by the fixture".into()),
+                },
             });
         }
         if c.directives.env_probe {

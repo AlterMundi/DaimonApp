@@ -280,6 +280,7 @@ fn observed(deliveries: Vec<daimon_core::model::Delivery>) -> Observation {
         goals: Vec::new(),
         holds: Vec::new(),
         topics: Vec::new(),
+        routes: Vec::new(),
         reserved_attachment_bytes: 0,
     }
 }

@@ -128,6 +128,13 @@ pub enum EventKind {
         /// State name.
         state: String,
     },
+    /// A route was asked or changed (#1826).
+    Route {
+        /// The route.
+        route: crate::ids::RouteId,
+        /// State name.
+        state: String,
+    },
     /// A person's message came while a turn ran, on a harness that cannot
     /// take it into that turn: the core asked the turn to end at rest, so the
     /// message runs next (contract 1.11, emulated steer).

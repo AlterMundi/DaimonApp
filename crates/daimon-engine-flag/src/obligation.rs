@@ -80,6 +80,18 @@ pub struct ObligationEvent {
     pub delivered_by: Option<Engine>,
 }
 
+/// What [`FlagStore::request_direct_owned`] did with a routed request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DirectRoute {
+    /// Written now, or already: what the ledger holds for its key.
+    Held(Vec<Request>),
+    /// Nothing written: the executor is not the new engine's now, or is
+    /// being moved. Asked again on a later pass.
+    Waits,
+    /// Never taken directly, and why (the general is told).
+    Refused(String),
+}
+
 /// What the requester's receiver may do with an event before its effect
 /// (cross-check item 5). The first admission of an event's effect and the
 /// requester's withdrawal are ordered in the ledger, each decided and
@@ -188,6 +200,27 @@ fn bind_in(
 }
 
 /// [`FlagStore::register_obligation`] inside a transaction.
+fn claim_route_in(
+    tx: &rusqlite::Transaction<'_>,
+    requester: &str,
+    original: &str,
+    target: &str,
+    holder: &str,
+    now: u64,
+) -> Result<Option<String>, FlagError> {
+    tx.execute(
+        "INSERT INTO route_claims(requester, original, target, holder, at)
+         VALUES(?1, ?2, ?3, ?4, ?5) ON CONFLICT DO NOTHING",
+        params![requester, original, target, holder, i(now)],
+    )?;
+    let held: String = tx.query_row(
+        "SELECT holder FROM route_claims WHERE requester = ?1 AND original = ?2 AND target = ?3",
+        params![requester, original, target],
+        |r| r.get(0),
+    )?;
+    Ok((held != holder).then_some(held))
+}
+
 fn register_in(tx: &rusqlite::Transaction<'_>, o: &Obligation, now: u64) -> Result<(), FlagError> {
     let known: Option<(String, String, String)> = tx
         .query_row(
@@ -518,6 +551,116 @@ impl FlagStore {
         self.requests(None, Some((&r.requester, &r.consultation)))
     }
 
+    /// [`FlagStore::request_direct`] for a request that carries a human's
+    /// routed message (#1826, #1851 reviews r4, r5), decided in one
+    /// transaction with everything it depends on:
+    ///
+    /// - the request names where it lands (`route`: the requester's chat and
+    ///   the conversation it was pinned to) and the executor is exactly that
+    ///   conversation, of that chat: a route not pinned there, or pinned to
+    ///   another conversation, is refused, never taken;
+    /// - the new engine owns the executor with no handover in progress;
+    ///   otherwise nothing is written ([`DirectRoute::Waits`]);
+    /// - the route's claim on its human original and executor
+    ///   ([`FlagStore::claim_route`]) is this route's: another route of the
+    ///   same original already bound to the executor refuses it.
+    pub fn request_direct_owned(
+        &mut self,
+        r: &Request,
+        o: &Obligation,
+        content: &Value,
+        now: u64,
+    ) -> Result<DirectRoute, FlagError> {
+        let scope = &r.body["route"];
+        let executor = crate::canonical_key(o.executor.as_str());
+        let chat = |k: &str| crate::explicit_key(k).map(|(c, _)| c);
+        let pinned = scope["target"].as_str().and_then(crate::canonical_key);
+        let (Some(executor), Some(pinned), Some(holder), Some(original)) = (
+            executor,
+            pinned,
+            scope["id"].as_str(),
+            scope["original"].as_str(),
+        ) else {
+            return Ok(DirectRoute::Refused(
+                "a routed message is taken directly only by the conversation it is pinned to"
+                    .into(),
+            ));
+        };
+        if pinned != executor
+            || scope["chat"].as_i64() != chat(&executor)
+            || chat(r.requester.as_str()) != chat(&executor)
+        {
+            return Ok(DirectRoute::Refused(format!(
+                "a routed message pinned to {pinned} in chat {} is not taken by {executor}",
+                scope["chat"]
+            )));
+        }
+        {
+            let tx = self.tx()?;
+            let owned = owner_in(&tx, &o.executor)?.engine == Engine::New
+                && handover_of(&tx, &o.executor)?.is_none();
+            if !owned {
+                return Ok(DirectRoute::Waits);
+            }
+            if let Some(other) =
+                claim_route_in(&tx, r.requester.as_str(), original, &executor, holder, now)?
+            {
+                return Ok(DirectRoute::Refused(format!(
+                    "the message is already routed to {executor} (route {other})"
+                )));
+            }
+            let (who, body) = (r.requester.as_str(), r.body.to_string());
+            tx.execute(
+                "INSERT INTO requests(requester, consultation, body, state, obligation, at)
+                 VALUES(?1, ?2, ?3, 'taken', ?4, ?5) ON CONFLICT DO NOTHING",
+                params![who, r.consultation, body, o.id, i(now)],
+            )?;
+            let held: Option<(String, Option<String>)> = tx
+                .query_row(
+                    "SELECT body, obligation FROM requests WHERE requester = ?1 AND consultation = ?2",
+                    params![who, r.consultation],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+            let ours = held.is_some_and(|(b, obligation)| {
+                serde_json::from_str::<Value>(&b).ok().as_ref() == Some(&r.body)
+                    && obligation.as_deref() == Some(o.id.as_str())
+            });
+            if ours {
+                register_in(&tx, o, now)?;
+                bind_in(&tx, &o.id, content)?;
+            }
+            tx.commit()?;
+        }
+        self.requests(None, Some((&r.requester, &r.consultation)))
+            .map(DirectRoute::Held)
+    }
+
+    /// The one route a human original keeps per destination (#1851 review
+    /// r5), decided where its destination is first known, on any path: the
+    /// entry before it journals a route item or takes a routed request
+    /// directly, the old Gateway once it has selected the topic of a routed
+    /// request. `requester` is the routing conversation, `original` the
+    /// human's message as the ledger names it (`tg:UPDATE`), `target` the
+    /// destination's canonical key, `holder` the route. `None`: the claim is
+    /// this holder's (made now, or already); `Some(other)`: another route of
+    /// the same original holds that destination. A refused routed request
+    /// releases its route's claims ([`FlagStore::settle_request`]).
+    pub fn claim_route(
+        &mut self,
+        requester: &str,
+        original: &str,
+        target: &str,
+        holder: &str,
+        now: u64,
+    ) -> Result<Option<String>, FlagError> {
+        let target = crate::canonical_key(target).unwrap_or_else(|| target.to_string());
+        let tx = self.tx()?;
+        let other = claim_route_in(&tx, requester, original, &target, holder, now)?;
+        tx.commit()?;
+        Ok(other)
+    }
+
     /// The requests in one state, or the one a key holds, oldest first.
     pub fn requests(
         &self,
@@ -545,12 +688,29 @@ impl FlagStore {
         note: &str,
     ) -> Result<bool, FlagError> {
         let (from, to) = [("refused", "closed"), ("pending", "refused")][usize::from(refused)];
-        let n = self.conn.execute(
+        let tx = self.tx()?;
+        let n = tx.execute(
             "UPDATE requests SET state = ?4, reason = CASE WHEN ?4 = 'refused' THEN ?5 ELSE reason END,
                 receipt = CASE WHEN ?4 = 'closed' THEN ?5 END
              WHERE requester = ?1 AND consultation = ?2 AND state = ?3",
             params![r.requester.as_str(), r.consultation, from, to, note],
         )?;
+        // A routed request refused gives up its route's claims (#1851 review
+        // r5), the entry's and the old Gateway's, in the same write: the
+        // destination is free again for that original, never held by a
+        // request that was not delivered.
+        let route = &r.body["route"];
+        if refused
+            && n == 1
+            && let (Some(holder), Some(original)) =
+                (route["id"].as_str(), route["original"].as_str())
+        {
+            tx.execute(
+                "DELETE FROM route_claims WHERE requester = ?1 AND original = ?2 AND holder = ?3",
+                params![r.requester.as_str(), original, holder],
+            )?;
+        }
+        tx.commit()?;
         Ok(n == 1)
     }
 

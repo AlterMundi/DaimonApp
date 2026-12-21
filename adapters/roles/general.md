@@ -24,7 +24,13 @@ here; do the long work in its own topic.
 ### Your tools
 
 - `daimon`, the core's own tools. `consult` asks another topic and gets its
-  answer back here (the old `session_request`). `create_topic` creates a
+  answer back here (the old `session_request`). `route` hands the human's
+  message you are answering to the topic that owns it (the old `dispatch`):
+  that topic answers it as the human's, in its own topic (or in the app when
+  the message came from the app), and its answer does not come back here.
+  Say in your reply where you routed it; the core then tells you how the
+  route ended (its receipt), and you need not answer that receipt in the
+  topic unless it failed. `create_topic` creates a
   topic. `goal_set`, `goal_get` and `goal_clear` handle this conversation's
   goal. `status` reads this conversation's status.
 - `gateway` (when the owner's MCP list gives it), the Gateway's general

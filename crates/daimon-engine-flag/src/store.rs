@@ -15,7 +15,7 @@ use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, 
 use serde_json::{Value, json};
 
 use crate::handover::{Handover, Step, StopOutcome, WriterEvidence};
-use crate::journal::{Admission, EntryPoint, IngressKind, JournalEntry};
+use crate::journal::{Admission, EntryPoint, IngressKind, JournalEntry, OwnedAdmission};
 use crate::{ConversationKey, Engine, FlagError, Owner};
 
 /// 2: `obligations.epoch` and `obligations.withdrawn_at` (review r10)
@@ -53,11 +53,24 @@ const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS owners(conversation TEXT PRIMAR
      CREATE TABLE IF NOT EXISTS requests(requester TEXT NOT NULL, consultation TEXT NOT NULL, body TEXT NOT NULL,
         state TEXT NOT NULL, obligation TEXT, reason TEXT, receipt TEXT, at INTEGER NOT NULL,
         PRIMARY KEY(requester, consultation));
-     CREATE TABLE IF NOT EXISTS conversations(id TEXT PRIMARY KEY, name TEXT NOT NULL, at INTEGER NOT NULL);";
+     CREATE TABLE IF NOT EXISTS conversations(id TEXT PRIMARY KEY, name TEXT NOT NULL, at INTEGER NOT NULL);
+     CREATE TABLE IF NOT EXISTS route_claims(requester TEXT NOT NULL, original TEXT NOT NULL, target TEXT NOT NULL,
+        holder TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY(requester, original, target));";
 
 /// The flag store.
 pub struct FlagStore {
     pub(crate) conn: Connection,
+}
+
+#[cfg(feature = "test-hooks")]
+impl FlagStore {
+    /// The store's own connection, for tests of another crate that schedule
+    /// a write between two of its reads (an authorizer hook). Never in a
+    /// release build: only with the `test-hooks` feature.
+    #[doc(hidden)]
+    pub fn connection_for_tests(&mut self) -> &mut Connection {
+        &mut self.conn
+    }
 }
 
 pub(crate) fn u(v: i64) -> u64 {
@@ -378,6 +391,47 @@ impl FlagStore {
         Ok(())
     }
 
+    /// What a selector names in the catalog, whoever owns it and whether it
+    /// is moving (#1851 review r3): an explicit key names that conversation
+    /// (registered or not); a title names the registered conversations of
+    /// that title, one or several, or none.
+    pub fn resolve_conversation(&self, selector: &str) -> Result<Resolution, FlagError> {
+        let wanted = selector.trim().trim_start_matches('#').to_lowercase();
+        if wanted.is_empty() {
+            return Ok(Resolution::Unknown);
+        }
+        let keys: Vec<String> = if let Some(explicit) = canonical_key(&wanted) {
+            vec![explicit]
+        } else {
+            let mut q = self
+                .conn
+                .prepare("SELECT id, name FROM conversations ORDER BY id")?;
+            let rows = q
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+                .collect::<Result<Vec<_>, _>>()?;
+            let mut keys: Vec<String> = rows
+                .into_iter()
+                .filter(|(_, name)| name.trim_start_matches('#').to_lowercase() == wanted)
+                .map(|(id, _)| canonical_key(&id).unwrap_or(id))
+                .collect();
+            keys.sort();
+            keys.dedup();
+            keys
+        };
+        Ok(match keys.as_slice() {
+            [] => Resolution::Unknown,
+            [one] => {
+                let key = ConversationKey::new(one);
+                Resolution::One {
+                    owner: owner_in(&self.conn, &key)?.engine,
+                    moving: handover_of(&self.conn, &key)?.is_some(),
+                    key,
+                }
+            }
+            many => Resolution::Ambiguous(many.len()),
+        })
+    }
+
     /// The conversation of the new engine a selector names: its key
     /// (`CHAT:THREAD`) or its name, case-insensitive, with or without a
     /// leading `#`. A selector in the form of a key is only a key, never
@@ -575,6 +629,57 @@ impl FlagStore {
         Ok(admission)
     }
 
+    /// An item only `owner` reads (a human message routed to a conversation
+    /// of the new engine, #1826), in one transaction with the check that
+    /// `owner` owns the conversation and no handover of it is in progress.
+    /// An item already there under `dedup` is found whoever owns it now;
+    /// otherwise nothing is written unless the check holds.
+    #[allow(clippy::too_many_arguments)]
+    pub fn admit_owned(
+        &mut self,
+        key: &ConversationKey,
+        owner: Engine,
+        entry: EntryPoint,
+        kind: IngressKind,
+        dedup: &str,
+        payload: &Value,
+        now: u64,
+    ) -> Result<OwnedAdmission, FlagError> {
+        let tx = self.tx()?;
+        expire_in(&tx, now)?;
+        let existing: Option<i64> = tx
+            .query_row(
+                "SELECT seq FROM journal WHERE conversation = ?1 AND dedup = ?2",
+                params![key.as_str(), dedup],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let outcome = if let Some(seq) = existing {
+            OwnedAdmission::Journaled {
+                seq: u(seq),
+                duplicate: true,
+            }
+        } else if handover_of(&tx, key)?.is_some() {
+            OwnedAdmission::Handover
+        } else {
+            let current = owner_in(&tx, key)?.engine;
+            if current == owner {
+                tx.execute(
+                    "INSERT INTO journal(conversation, entry, kind, dedup, payload, at) VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
+                    params![key.as_str(), entry.as_str(), kind.as_str(), dedup, payload.to_string(), i(now)],
+                )?;
+                OwnedAdmission::Journaled {
+                    seq: u(tx.last_insert_rowid()),
+                    duplicate: false,
+                }
+            } else {
+                OwnedAdmission::Owner(current)
+            }
+        };
+        tx.commit()?;
+        Ok(outcome)
+    }
+
     /// A direct admission for an operation that is answered synchronously
     /// and cannot wait in the journal (a controller call of the session):
     /// granted only when `receiving` owns the conversation, no handover is
@@ -689,6 +794,40 @@ impl FlagStore {
         tx.commit()?;
         Ok((outcome, admission))
     }
+}
+
+/// The journal items only the new engine reads (#1826, #1785), as one SQL
+/// condition on a `journal` row: a human message routed to a conversation
+/// of the new core, in the core's format (`instruction:route-*`), the old
+/// Gateway's Telegram format (a `route` object) or its app format (a
+/// session request whose answer returns to the app), and the receipt
+/// compaction leaves of one. The old engine has no reader for them: a
+/// conversation moves to it only once they are applied, and compaction
+/// keeps them (#1851 review r3).
+pub const NEW_ONLY: &str = "(dedup LIKE 'instruction:route-%' \
+    OR json_extract(payload, '$.route') IS NOT NULL \
+    OR (entry = 'session_request' AND json_extract(payload, '$.return.surface') IS 'web') \
+    OR json_extract(payload, '$.new_only') IS 1)";
+
+/// What compaction leaves of an item only the new engine reads.
+const RECEIPT: &str = r#"{"new_only":1,"compacted":true}"#;
+
+/// What a selector names ([`FlagStore::resolve_conversation`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Resolution {
+    /// No conversation of the catalog has that title.
+    Unknown,
+    /// Several conversations have that title: it names none of them.
+    Ambiguous(usize),
+    /// One conversation.
+    One {
+        /// Its key, canonical.
+        key: ConversationKey,
+        /// Who owns it now.
+        owner: Engine,
+        /// A handover of it is in progress.
+        moving: bool,
+    },
 }
 
 /// The chat and thread a selector names when it is an explicit conversation
@@ -966,14 +1105,28 @@ impl FlagStore {
     /// claimed and applied, outside any handover. Returns how many. A
     /// claimed item not yet applied stays: its engine applies it again
     /// after a crash or a failed pass (cross-check item 3).
+    ///
+    /// An item only the new engine reads ([`NEW_ONLY`]: a routed human
+    /// message, in the core's format or either Gateway format) is the
+    /// evidence its producer settles by, after any failed settlement: it is
+    /// never deleted. Its words go; its key and place stay, as a bounded
+    /// receipt (#1851 review r3).
     pub fn compact(&mut self, now: u64, keep_ms: u64) -> Result<u64, FlagError> {
         let tx = self.tx()?;
-        let n = tx.execute(
-            "DELETE FROM journal WHERE at < ?1 AND applied = 1
+        let old = "at < ?1 AND applied = 1
                AND NOT EXISTS(SELECT 1 FROM handovers h WHERE h.conversation = journal.conversation)
                AND seq <= COALESCE((SELECT position FROM cursors c WHERE c.conversation = journal.conversation
-                   AND c.engine = COALESCE((SELECT engine FROM owners o WHERE o.conversation = journal.conversation), 'old')), 0)",
-            params![i(now.saturating_sub(keep_ms))],
+                   AND c.engine = COALESCE((SELECT engine FROM owners o WHERE o.conversation = journal.conversation), 'old')), 0)";
+        let cut = i(now.saturating_sub(keep_ms));
+        tx.execute(
+            &format!(
+                "UPDATE journal SET payload = '{RECEIPT}' WHERE {old} AND {NEW_ONLY} AND payload <> '{RECEIPT}'"
+            ),
+            params![cut],
+        )?;
+        let n = tx.execute(
+            &format!("DELETE FROM journal WHERE {old} AND NOT {NEW_ONLY}"),
+            params![cut],
         )?;
         tx.commit()?;
         Ok(n as u64)
@@ -1004,6 +1157,18 @@ impl FlagStore {
         // Crosscheck review: the owner settles an open stop before it lets go.
         if crate::intent::stop_open(&tx, key)? {
             return Err(FlagError::StopSettling(key.clone()));
+        }
+        // #1826: a routed human message only the new engine reads is applied
+        // there before the conversation moves to the old engine.
+        if to == Engine::Old {
+            let routed: i64 = tx.query_row(
+                &format!("SELECT COUNT(*) FROM journal WHERE conversation = ?1 AND applied = 0 AND {NEW_ONLY}"),
+                params![key.as_str()],
+                |r| r.get(0),
+            )?;
+            if routed > 0 {
+                return Err(FlagError::RoutesPending(key.clone(), u(routed)));
+            }
         }
         let n: i64 = tx.query_row("SELECT COUNT(*) FROM history", [], |r| r.get(0))?;
         let h = Handover {

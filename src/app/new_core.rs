@@ -168,6 +168,77 @@ pub(super) fn web_return(entry: SessionKey, input: &str) -> Value {
     json!({"surface": "web", "conversation": format!("{}:{}", entry.chat_id, entry.thread_id), "message": input})
 }
 
+/// The message of a human original that came from a Telegram topic, when
+/// it did (#1826): the origin a route to a topic of the new core carries.
+pub(super) fn routed_from_telegram(source: &crate::interaction::SourceInput) -> Option<i64> {
+    let telegram = source.channel == "telegram" || source.channel.starts_with("telegram:");
+    source.origin.message_id.filter(|_| telegram)
+}
+
+/// The journal item of the human's Telegram message routed to a topic of the
+/// new core (#1826): the human's words as received, the human, and where they
+/// came from (the routing topic, its title and the message). The new core
+/// answers it in its own topic, with the human's authority, and shows there
+/// what was routed. `return` names the topic's own Telegram home: an answer
+/// at the routing topic would need a writer there that the target has not.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn telegram_route(
+    app: &App,
+    instruction: &str,
+    dedup: &str,
+    text: &str,
+    human: i64,
+    from: SessionKey,
+    message: i64,
+    files: usize,
+) -> Value {
+    let from_name = app
+        .shared
+        .store
+        .get_session(from)
+        .ok()
+        .flatten()
+        .and_then(|s| s.session_title);
+    route_item(
+        instruction,
+        dedup,
+        text,
+        human,
+        from,
+        from_name,
+        message,
+        files,
+    )
+}
+
+/// The item itself (see [`telegram_route`]).
+#[allow(clippy::too_many_arguments)]
+fn route_item(
+    instruction: &str,
+    dedup: &str,
+    text: &str,
+    human: i64,
+    from: SessionKey,
+    from_name: Option<String>,
+    message: i64,
+    files: usize,
+) -> Value {
+    let from_key = format!("{}:{}", from.chat_id, from.thread_id);
+    let mut item = json!({
+        "instruction": instruction, "dedup": dedup, "text": text, "author": human,
+        "route": {
+            "from": from_key, "from_name": from_name, "surface": "telegram",
+            "origin": {"surface": "telegram", "conversation": from_key, "message": message.to_string()},
+        },
+    });
+    // The files it brought, which the route does not carry: said to the
+    // topic that answers it (#1851 review r2).
+    if files > 0 {
+        item["route"]["files_omitted"] = json!(files);
+    }
+    item
+}
+
 /// The files and the selected picture an app original brings, staged beside
 /// the flag store as the journal item's own files: the new core takes the
 /// bytes, never a reference into this Gateway's store (SabioAstra r4
@@ -464,4 +535,63 @@ fn retain_file(
         &expires,
     )?;
     Ok(())
+}
+
+#[cfg(test)]
+mod route_tests {
+    use super::*;
+
+    fn source(channel: &str, message: Option<i64>) -> crate::interaction::SourceInput {
+        serde_json::from_value(json!({
+            "channel": channel, "event_id": "e1", "update_id": 12, "human_id": 100,
+            "target_sessions": [], "text": "abrí la sala",
+            "origin": {"chat_id": -100, "thread_id": 7, "message_id": message},
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn a_telegram_original_routed_to_the_new_core_names_its_origin() {
+        assert_eq!(
+            routed_from_telegram(&source("telegram:42", Some(55))),
+            Some(55)
+        );
+        assert_eq!(
+            routed_from_telegram(&source("telegram", Some(55))),
+            Some(55)
+        );
+        // The app's and any other channel's are not Telegram routes.
+        assert_eq!(routed_from_telegram(&source("conversation", None)), None);
+        assert_eq!(routed_from_telegram(&source("tribu", Some(55))), None);
+        assert_eq!(routed_from_telegram(&source("telegram:42", None)), None);
+        let item = route_item(
+            "i1",
+            "instruction:i1",
+            "abrí la sala",
+            100,
+            SessionKey::new(-100, Some(7)),
+            Some("Integradora".into()),
+            55,
+            0,
+        );
+        assert_eq!(
+            item,
+            json!({"instruction": "i1", "dedup": "instruction:i1", "text": "abrí la sala", "author": 100,
+                   "route": {"from": "-100:7", "from_name": "Integradora", "surface": "telegram",
+                             "origin": {"surface": "telegram", "conversation": "-100:7", "message": "55"}}})
+        );
+        // SabioAstra r2 (#1851): the files it brought are said, never dropped
+        // silently.
+        let item = route_item(
+            "i2",
+            "instruction:i2",
+            "mirá esto",
+            100,
+            SessionKey::new(-100, Some(7)),
+            None,
+            56,
+            3,
+        );
+        assert_eq!(item["route"]["files_omitted"], 3);
+    }
 }

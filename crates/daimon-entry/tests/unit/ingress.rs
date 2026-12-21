@@ -608,3 +608,233 @@ fn attention_returns_are_routine_and_answers_and_humans_evidence() {
     };
     assert_eq!(o.wake, WakeClass::Evidence);
 }
+
+#[test]
+fn a_message_routed_from_another_topic_is_the_humans_answered_here() {
+    let p = json!({"instruction": "i4", "dedup": "instruction:i4", "text": "abrí la sala", "author": 100,
+                   "route": {"from": "100:7", "from_name": "Integradora", "surface": "telegram",
+                             "origin": {"surface": "telegram", "conversation": "100:7", "message": "55"},
+                             "note": "es para la sala"}});
+    let Item::Routed(o, Some(post)) = item(
+        &config(),
+        &entry(EntryPoint::SessionRequest, IngressKind::Return, p),
+    ) else {
+        panic!("not routed here")
+    };
+    assert_eq!(o.dedup.as_deref(), Some("instruction:i4"));
+    assert_eq!(
+        o.author,
+        Author::Human {
+            id: HumanId::new("100")
+        }
+    );
+    assert_eq!(o.surface, Surface::Telegram);
+    // Answered in its own topic, not at the router.
+    assert_eq!(o.return_address, home(&config(), None));
+    assert!(
+        o.text.contains("[Routed here by #Integradora (100:7)"),
+        "{}",
+        o.text
+    );
+    assert!(o.text.contains("\n\nabrí la sala"), "{}", o.text);
+    assert!(
+        o.text
+            .contains("[Note from #Integradora, not the human's words: es para la sala]")
+    );
+    assert_eq!(post, "→ Routed from #Integradora\n\nabrí la sala");
+    let env = o
+        .envelope
+        .as_ref()
+        .map(|e| e.raw.clone())
+        .unwrap_or_default();
+    assert_eq!(env["origin"]["message"], "55");
+}
+
+#[test]
+fn a_message_of_the_app_routed_by_the_general_is_answered_in_the_app() {
+    let p = json!({"instruction": "i5", "dedup": "instruction:i5", "text": "dale", "author": "100",
+                   "route": {"from": "100:7", "from_name": "Integradora", "surface": "web",
+                             "origin": {"surface": "web", "conversation": "100:7", "message": "in-5"}},
+                   "return": {"surface": "web", "conversation": "100:7", "message": "in-5"}});
+    let Item::Routed(o, None) = item(
+        &config(),
+        &entry(EntryPoint::SessionRequest, IngressKind::Return, p),
+    ) else {
+        panic!("not routed to the app")
+    };
+    assert_eq!(o.surface, Surface::Web);
+    assert_eq!(
+        o.return_address,
+        ReturnAddress {
+            surface: Surface::Web,
+            conversation: "100:7".into(),
+            message: Some("in-5".into())
+        }
+    );
+}
+
+#[test]
+fn a_route_from_itself_or_of_no_named_human_is_refused() {
+    let tg = json!({"surface": "telegram", "conversation": "100:7", "message": "55"});
+    let routed = |from: &str, author: Value| {
+        json!({"instruction": "i6", "text": "x", "author": author,
+               "route": {"from": from, "surface": "telegram", "origin": tg}})
+    };
+    let mut no_author = routed("100:7", json!(100));
+    no_author.as_object_mut().map(|o| o.remove("author"));
+    for p in [
+        routed("100:8", json!(100)),
+        routed("", json!(100)),
+        // SabioAstra 2967: a missing author is never the paired human.
+        no_author,
+        routed("100:7", Value::Null),
+        routed("100:7", json!("")),
+        routed("100:7", json!("someone")),
+        routed("100:7", json!(-3)),
+        json!({"instruction": "i6", "text": "x", "author": 100,
+               "route": {"from": "100:7", "surface": "internal", "origin": tg}}),
+    ] {
+        assert!(
+            matches!(
+                item(
+                    &config(),
+                    &entry(EntryPoint::SessionRequest, IngressKind::Return, p.clone())
+                ),
+                Item::Refused(_)
+            ),
+            "{p}"
+        );
+    }
+}
+
+/// `SabioAstra` 2967: surface, origin and return say the same thing, or the
+/// item reaches no surface (a Web route with no return was posted on
+/// Telegram).
+#[test]
+fn a_route_whose_surface_origin_and_return_disagree_reaches_no_surface() {
+    let web = json!({"surface": "web", "conversation": "100:7", "message": "in-5"});
+    let tg = json!({"surface": "telegram", "conversation": "100:7", "message": "55"});
+    let route = |surface: &str, origin: &Value, ret: Option<&Value>| {
+        let mut p = json!({"instruction": "i7", "text": "x", "author": 100,
+                           "route": {"from": "100:7", "surface": surface, "origin": origin}});
+        if let Some(r) = ret {
+            p["return"] = r.clone();
+        }
+        p
+    };
+    for p in [
+        route("web", &web, None),
+        route("web", &tg, Some(&web)),
+        route("telegram", &tg, Some(&web)),
+        route("telegram", &web, None),
+        route("telegram", &Value::Null, None),
+        json!({"instruction": "i7", "text": "x", "author": 100, "route": {"from": "100:7", "origin": tg}}),
+    ] {
+        assert!(
+            matches!(
+                item(
+                    &config(),
+                    &entry(EntryPoint::SessionRequest, IngressKind::Return, p.clone())
+                ),
+                Item::Refused(_)
+            ),
+            "{p}"
+        );
+    }
+}
+
+/// `SabioAstra` r2 (#1851): her receiving probes. A Web origin answered at
+/// another app address, a return of only the surface, the author `"0"`, a
+/// Telegram route with an empty origin or a Matrix origin, or one whose
+/// origin is not its router: none reaches a surface. A Tribu message the
+/// router answered at its Telegram home is still taken.
+#[test]
+fn a_route_is_answered_only_where_it_came_from() {
+    let tg = json!({"surface": "telegram", "conversation": "100:7", "message": "55"});
+    let web = json!({"surface": "web", "conversation": "100:7", "message": "in-5"});
+    let routed = |surface: &str, author: Value, origin: Value, ret: Option<Value>| {
+        let mut p = json!({"instruction": "i9", "text": "x", "author": author,
+                           "route": {"from": "100:7", "surface": surface, "origin": origin}});
+        if let Some(r) = ret {
+            p["return"] = r;
+        }
+        p
+    };
+    for p in [
+        routed(
+            "web",
+            json!(100),
+            web.clone(),
+            Some(json!({"surface": "web", "conversation": "100:9", "message": "in-88"})),
+        ),
+        routed(
+            "web",
+            json!(100),
+            web.clone(),
+            Some(json!({"surface": "web"})),
+        ),
+        routed(
+            "web",
+            json!(100),
+            json!({"surface": "web", "conversation": "100:7"}),
+            Some(json!({"surface": "web", "conversation": "100:7"})),
+        ),
+        routed("telegram", json!("0"), tg.clone(), None),
+        routed("telegram", json!(0), tg.clone(), None),
+        routed("telegram", json!(100), json!({}), None),
+        routed(
+            "telegram",
+            json!(100),
+            json!({"surface": "matrix", "conversation": "100:7", "message": "$e"}),
+            None,
+        ),
+        routed(
+            "telegram",
+            json!(100),
+            json!({"surface": "telegram", "conversation": "100:9", "message": "55"}),
+            None,
+        ),
+    ] {
+        assert!(
+            matches!(
+                item(
+                    &config(),
+                    &entry(EntryPoint::SessionRequest, IngressKind::Return, p.clone())
+                ),
+                Item::Refused(_)
+            ),
+            "{p}"
+        );
+    }
+    let Item::Routed(o, Some(_)) = item(
+        &config(),
+        &entry(
+            EntryPoint::SessionRequest,
+            IngressKind::Return,
+            routed("matrix", json!("100"), tg, None),
+        ),
+    ) else {
+        panic!("a Tribu message answered at its router's Telegram home is taken")
+    };
+    assert_eq!(o.surface, Surface::Matrix);
+}
+
+#[test]
+fn omitted_files_are_said_to_the_target() {
+    let p = json!({"instruction": "i8", "text": "mirá esto", "author": 100,
+                   "route": {"from": "100:7", "from_name": "Integradora", "surface": "telegram",
+                             "origin": {"surface": "telegram", "conversation": "100:7", "message": "9"},
+                             "files_omitted": 2}});
+    let Item::Routed(o, _) = item(
+        &config(),
+        &entry(EntryPoint::SessionRequest, IngressKind::Return, p),
+    ) else {
+        panic!("not routed")
+    };
+    assert!(
+        o.text
+            .contains("[The message brought 2 files, which the route did not carry.]"),
+        "{}",
+        o.text
+    );
+}

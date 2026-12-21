@@ -25,7 +25,7 @@ use std::time::Instant;
 use anyhow::{Context, Result};
 use daimon_engine_flag::{
     Admission, ConversationKey, EffectAdmission, Engine, EventKind, FlagStore, GatewayDelivery,
-    JournalEntry, Obligation, ObligationEvent,
+    JournalEntry, Obligation, ObligationEvent, OwnedAdmission,
 };
 pub(crate) use daimon_engine_flag::{EntryPoint, IngressKind};
 use serde::Deserialize;
@@ -348,6 +348,38 @@ impl EngineFlag {
         })
     }
 
+    /// A human's message routed to a conversation of the new core (#1785,
+    /// #1826), which only the new core reads: written in one transaction
+    /// with the check that the new core owns the conversation and no
+    /// handover of it is in progress (#1851 review r2). `Some(true)`: it is
+    /// in the journal; `Some(false)`: a handover is in progress, nothing was
+    /// written, ask again later; `None`: not the new core's (or the flag is
+    /// not engaged), nothing was written.
+    pub(crate) fn admit_to_new(
+        &self,
+        k: SessionKey,
+        entry: EntryPoint,
+        kind: IngressKind,
+        dedup: &str,
+        payload: impl FnOnce() -> Value,
+    ) -> Result<Option<bool>> {
+        if !self.engaged(k)? {
+            return Ok(None);
+        }
+        let payload = payload();
+        let admission = self
+            .with(|s| s.admit_owned(&key(k), Engine::New, entry, kind, dedup, &payload, now()))?;
+        Ok(match admission {
+            Some(OwnedAdmission::Journaled { seq, duplicate }) => {
+                tracing::info!(conversation = %key(k), seq, duplicate, entry = entry.as_str(),
+                    "Routed message journaled for the new core");
+                Some(true)
+            }
+            Some(OwnedAdmission::Handover) => Some(false),
+            Some(OwnedAdmission::Owner(_)) | None => None,
+        })
+    }
+
     /// A human stop: in one flag transaction a handover that has not
     /// flipped is aborted and the stop is admitted. `Here(id)` when this
     /// engine must stop it now: the admission holds any new handover's rest
@@ -554,6 +586,20 @@ impl EngineFlag {
         let mut open = self.with(|s| s.obligations_in("open"))?.unwrap_or_default();
         open.retain(|o| o.requester == key(requester));
         Ok(open)
+    }
+
+    /// The one claim a routed human original keeps on a topic (#1851 review
+    /// r5): `Some(other)` when another route holds it.
+    pub(crate) fn claim_route(
+        &self,
+        requester: &str,
+        original: &str,
+        topic: &str,
+        holder: &str,
+    ) -> Result<Option<String>> {
+        Ok(self
+            .with(|s| s.claim_route(requester, original, topic, holder, now()))?
+            .flatten())
     }
 
     pub(crate) fn refuse(&self, r: &daimon_engine_flag::Request, reason: &str) -> Result<()> {

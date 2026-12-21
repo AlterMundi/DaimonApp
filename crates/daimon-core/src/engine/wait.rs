@@ -775,6 +775,7 @@ impl Core {
             )),
             consultation: None,
             topic: None,
+            route: None,
         }
     }
 
