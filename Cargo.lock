@@ -387,6 +387,7 @@ name = "daimon-entry"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "daimon-attention",
  "daimon-continuity-bridge",
  "daimon-core",
  "daimon-engine-flag",

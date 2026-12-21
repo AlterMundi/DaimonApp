@@ -39,6 +39,7 @@
 #![forbid(unsafe_code)]
 
 mod alerts;
+mod attention;
 mod door;
 mod gateway;
 mod handover;
@@ -183,6 +184,10 @@ pub(crate) struct Config {
     /// None: the app does not show this conversation's turns.
     #[serde(default)]
     pub app_stream: Option<stream::AppStream>,
+    /// Attention for this conversation (#1823 P3, attention.rs): off until
+    /// the machine-checked transfer proof exists. None: no attention.
+    #[serde(default)]
+    pub attention: Option<attention::EntryAttention>,
 }
 
 impl Config {
@@ -470,9 +475,12 @@ fn main() {
     if args.first().map(String::as_str) == Some("publication-hold") {
         std::process::exit(publication::hold_cli(&args[1..]));
     }
+    if args.first().map(String::as_str) == Some("attention") {
+        std::process::exit(attention::cli(&args[1..]));
+    }
     let path = args.first().cloned().unwrap_or_else(|| {
         eprintln!(
-            "usage: daimon-entry <config.json> | renew <config.json> --reason TEXT | rollback-check <config.json> | publication-hold <config.json> ..."
+            "usage: daimon-entry <config.json> | renew <config.json> --reason TEXT | rollback-check <config.json> | publication-hold <config.json> ... | attention <config.json> ..."
         );
         std::process::exit(2);
     });
@@ -639,6 +647,15 @@ fn run(config: Config) -> Result<(), String> {
     if let Some(role) = &config.role {
         role.duties()?;
     }
+    // An attention configuration that cannot be honoured refuses the start.
+    let attention_config = config
+        .attention
+        .as_ref()
+        .map(|a| {
+            a.module(&config.conversation.id)
+                .map(|m| (m, a.transfer.clone()))
+        })
+        .transpose()?;
     let key = ConversationKey::new(&config.conversation.id);
     // Opening makes the store when there is none, so it has a path to lock.
     let mut store = FlagStore::open(&config.flag_store).map_err(|e| e.to_string())?;
@@ -790,6 +807,18 @@ fn run(config: Config) -> Result<(), String> {
         });
         std::thread::spawn(move || publication::serve(&listener, &socket));
     }
+    let attention = attention_config.map(|(module, transfer)| {
+        Arc::new(attention::Attention::new(
+            module,
+            transfer,
+            flag.clone(),
+            handle.clone(),
+        ))
+    });
+    if let Some(att) = attention.clone() {
+        let (handle, config) = (handle.clone(), config.clone());
+        std::thread::spawn(move || attention::run(&att, &handle, &config));
+    }
     if let Some(path) = &config.door {
         let listener = door::open(path)?;
         let (handle, config, flag) = (handle.clone(), config.clone(), flag.clone());
@@ -803,15 +832,28 @@ fn run(config: Config) -> Result<(), String> {
         let role = config.role.clone();
         std::thread::spawn(move || {
             http::serve(&listener, move |req| {
+                if let Some(answered) =
+                    attention::serve(attention.as_deref(), control.as_deref(), req)
+                {
+                    return answered;
+                }
                 operator::serve(&handle, &home, control.as_deref(), req).unwrap_or_else(|| {
-                    status(
+                    let mut answered = status(
                         &handle,
                         &state,
                         &reports,
                         standing.as_deref(),
                         role.as_ref(),
                         req,
-                    )
+                    );
+                    if let Some(a) = attention.as_deref()
+                        && req.path == "/v1/health"
+                        && let Ok(mut h) = serde_json::from_str::<serde_json::Value>(&answered.1)
+                    {
+                        h["attention"] = a.health();
+                        answered.1 = h.to_string();
+                    }
+                    answered
                 })
             });
         });
