@@ -30,6 +30,7 @@
 mod bot;
 mod gateway;
 mod handover;
+mod hold;
 mod intent;
 mod journal;
 mod obligation;
@@ -49,6 +50,7 @@ pub use gateway::{
     stage_gateway_file,
 };
 pub use handover::{Handover, Step, StopOutcome, WriterEvidence};
+pub use hold::{ProducerHold, TakeRefusal};
 pub use intent::WithdrawalIntent;
 pub use journal::{Admission, EntryPoint, IngressKind, JournalEntry};
 pub use obligation::{EffectAdmission, Obligation, ObligationEvent, Request, request_content};
