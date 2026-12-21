@@ -345,16 +345,32 @@ Every harness gets one standing text, composed in the kit
    doctrine file), each validated as the identity is (16 KiB, last valid
    revision served, an invalid one at start refuses the start), then a role's
    duties;
-2. `# This body`: the display name (`display_name`), the engine, harness,
-   version and model, the conversation and workspace, the configured pairing
-   (`human`, named as `human_name` only where the owner sets one; described as
-   configuration, never as evidence of who wrote a message), the routed/peer-data and holds lines, a `daimon_status` hint only where
+2. `# This body`: the display name (`display_name`), the embodiment label
+   (`embodiment_label`, `<being>.<harness>@<host>` as daimon-matrix
+   `embodiment-labels.md` writes it, also named as `source_instance` for DMK
+   writes), the engine, harness, version and model, the conversation and
+   workspace, who the paired human is (below), the routed/peer-data and holds lines, a `daimon_status` hint only where
    the owner's servers give it, the skills line where there are plugin
    directories, the Telegram style for harnesses other than Claude, where
    earlier sessions are (no history tool yet), the DMK writer (`dmk_writer`);
 3. the workspace's `CONTINUITY.md` (8 KiB, a regular file, framed as a
    possibly stale project checkpoint);
 4. the file rule and a profile's own rule.
+
+The paired human is one person, whom each client knows by an identifier of
+its own. `human_identity` names an owner-held JSON file (a regular file only its
+owner can write; an invalid one refuses the start), `{"name": "...",
+"identifiers": [{"client": "telegram", "id": "..."}, {"client": "web", "id":
+"..."}]}`, clients being the surfaces' names (`telegram`, `web`, `matrix`).
+Without it the entry's `human` is the paired identifier on every client, unnamed,
+as before. The core resolves each person's original by its surface and
+identifier (`TurnInput.speaker`: client, identifier, `paired`, name) and the kit
+writes one frame for all: `Ana (your paired human, through Telegram,
+authenticated by the gateway)`, or `human:ID (through Telegram; not your paired
+human: who wrote it is not known)`. A routed original keeps its attribution.
+Each input also names its place (where its answer goes and who reads it), and
+each turn begins, after the standing identity, with `[Now: TIME. This body:
+LABEL.]` (the display name without a label).
 
 Without the entry's base context (a raw open request) only 1 and 4 are given.
 With it, a turn that ended at a quota boundary after work, was stopped or has

@@ -23,7 +23,27 @@ pub fn input(i: &TurnInput) -> String {
         InputKind::VoiceTranscript => " (voice transcript)".into(),
         InputKind::File => " (file)".into(),
     };
-    let mut s = format!("{}{from}{how}: {}", i.author, i.text);
+    // Who wrote it, where the core resolved the person: by the client's
+    // identifier the gateway authenticated, never guessed.
+    let who = match &i.speaker {
+        Some(speaker) if speaker.paired => format!(
+            "{} (your paired human, through {}, authenticated by the gateway)",
+            speaker.name.as_deref().unwrap_or(&i.author),
+            client(&speaker.client)
+        ),
+        Some(speaker) => format!(
+            "{} (through {}; not your paired human: who wrote it is not known)",
+            i.author,
+            client(&speaker.client)
+        ),
+        None => format!("{}{from}", i.author),
+    };
+    // Where its answer goes and who reads it.
+    let place = i
+        .place
+        .as_ref()
+        .map_or_else(String::new, |p| format!(" [{}]", p.replace('\n', " ")));
+    let mut s = format!("{who}{how}{place}: {}", i.text);
     for a in &i.attachments {
         let _ = write!(s, "\n[attachment: {a:?}]");
     }
@@ -34,6 +54,16 @@ pub fn input(i: &TurnInput) -> String {
             "\n",
         )
         .replace('\n', "\n    ")
+}
+
+/// How a client is named to the harness.
+pub fn client(name: &str) -> &str {
+    match name {
+        "telegram" => "Telegram",
+        "web" => "DaimonApp web",
+        "matrix" => "Matrix",
+        other => other,
+    }
 }
 
 /// Goes first where an original has more than one line.
@@ -71,13 +101,14 @@ pub fn steer(i: &TurnInput) -> String {
     inputs(std::slice::from_ref(i)).concat()
 }
 
-/// A submitted turn: the continuity seed of a new native session, the standing identity where the harness has no instruction channel, what
+/// A submitted turn: the continuity seed of a new native session, the standing identity where the harness has no instruction channel, when and in which body it is (the entry's base context), what
 /// the harness lost when it compacted (1.13, #1802), and the inputs.
 pub fn prompt(
     turn: &[TurnInput],
     seed: Option<&str>,
     identity: Option<&str>,
     continuity: Option<&str>,
+    situation: Option<&str>,
 ) -> String {
     let mut out = String::new();
     if let Some(identity) = identity {
@@ -91,6 +122,10 @@ pub fn prompt(
             out,
             "[Continuity seed of this conversation]\n{seed}\n[end of continuity seed]\n\n"
         );
+    }
+    // When and where this turn is, after the identity and before the inputs.
+    if let Some(situation) = situation {
+        let _ = write!(out, "{situation}\n\n");
     }
     if let Some(block) = continuity {
         out.push_str(&compacted(block));

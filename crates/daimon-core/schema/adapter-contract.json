@@ -780,23 +780,27 @@
             "null"
           ]
         },
+        "embodiment_label": {
+          "description": "This body's embodiment label, `<being>.<harness>@<host>`\n(daimon-matrix `embodiment-labels.md`): presentation and authorship\n(DMK `source_instance`), never identity or authority.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "engine": {
           "description": "The engine that serves the conversation, as the harness is told it.",
           "type": "string"
         },
-        "human_name": {
-          "description": "How that human is named to the harness, where the owner chose a\nname; else only \"your paired human\".",
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "paired_human": {
-          "description": "The author label of the human paired with this daimon, as prompts\nname it (`human:ID`), whom the entry authenticated.",
-          "type": [
-            "string",
-            "null"
-          ]
+        "human": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PairedHuman"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Who the human paired with this daimon is: one person, whom each\nclient of the gateway knows by an identifier of its own (the owner's\nfile, else the entry's own paired identifier). Absent: nobody is\ntold apart as the paired human."
         }
       },
       "required": [
@@ -889,6 +893,25 @@
         "identity_readback",
         "quota_probe",
         "controller_tools"
+      ],
+      "type": "object"
+    },
+    "ClientIdentifier": {
+      "additionalProperties": false,
+      "description": "One client's identifier of a person.",
+      "properties": {
+        "client": {
+          "description": "The client (`telegram`, `web`, `matrix`, ...: a surface's name).",
+          "type": "string"
+        },
+        "id": {
+          "description": "Its identifier of the person.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "client",
+        "id"
       ],
       "type": "object"
     },
@@ -1628,6 +1651,30 @@
       "description": "An immutable input: a human message, a module return, a consultation.",
       "type": "string"
     },
+    "PairedHuman": {
+      "additionalProperties": false,
+      "description": "The human paired with a daimon, as its owner describes them: a name and\nthe identifier each client knows them by.",
+      "properties": {
+        "identifiers": {
+          "description": "Each client's identifier of them.",
+          "items": {
+            "$ref": "#/$defs/ClientIdentifier"
+          },
+          "type": "array"
+        },
+        "name": {
+          "description": "How the harness names them. Absent: the owner named nobody, and\nthey are only \"your paired human\".",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "identifiers"
+      ],
+      "type": "object"
+    },
     "ProbeResult": {
       "description": "Result of `probe`.",
       "properties": {
@@ -2098,6 +2145,36 @@
       "description": "One native session of a conversation at one revision.",
       "type": "string"
     },
+    "Speaker": {
+      "description": "Who wrote a person's original, resolved by the core against the\ndescription of the paired human: the client it came through, that\nclient's identifier, whether that identifier is the paired human's, and\ntheir name where it is and the owner named them (never guessed).",
+      "properties": {
+        "client": {
+          "description": "The client (surface) it came through.",
+          "type": "string"
+        },
+        "identifier": {
+          "description": "That client's identifier of the writer, as the gateway authenticated it.",
+          "type": "string"
+        },
+        "name": {
+          "description": "The paired human's name; absent where the identifier is not theirs\nor the owner named nobody.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "paired": {
+          "description": "The identifier is one of the paired human's.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "client",
+        "identifier",
+        "paired"
+      ],
+      "type": "object"
+    },
     "Spend": {
       "description": "Budget and accounting of a goal.",
       "properties": {
@@ -2252,6 +2329,17 @@
             "string",
             "null"
           ]
+        },
+        "speaker": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Speaker"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Who that person is, where the owner described the paired human\n([`BaseContext::human`]). Absent: not described, or no person wrote it."
         },
         "surface": {
           "anyOf": [

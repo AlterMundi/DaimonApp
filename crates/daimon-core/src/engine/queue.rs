@@ -495,6 +495,17 @@ impl Core {
             .collect()
     }
 
+    /// Who wrote a person's original, where the owner described the paired
+    /// human: the client, its identifier, and the name only where that
+    /// identifier is the paired human's.
+    pub(crate) fn speaker(&self, o: &Original) -> Option<Box<crate::contract::Speaker>> {
+        let Author::Human { id } = &o.author else {
+            return None;
+        };
+        let human = self.config.adapter.base_context.as_ref()?.human.as_ref()?;
+        Some(human.resolve(o.surface.client(), id.as_str()))
+    }
+
     pub(crate) fn input_for(o: &Original, attempt: &AttemptId) -> TurnInput {
         let author = match &o.author {
             Author::Human { id } => format!("human:{id}"),
@@ -523,10 +534,17 @@ impl Core {
             attempt: attempt.clone(),
             author,
             place: Some(format!(
-                "{:?} {} {:?}",
-                o.return_address.surface, o.return_address.conversation, o.audience
+                "{} conversation {}, read by {}",
+                o.return_address.surface.client(),
+                o.return_address.conversation,
+                match &o.audience {
+                    Audience::Everyone => "everyone there".to_string(),
+                    Audience::Human { id } => format!("human:{id} only"),
+                    Audience::Conversation { id } => format!("conversation {id} only"),
+                }
             )),
             surface: matches!(o.author, Author::Human { .. }).then_some(o.surface),
+            speaker: None,
             kind: o.kind.clone(),
             text: o.text.clone(),
             // One the surface kept for the session to open by its path, which
@@ -570,6 +588,7 @@ impl Core {
                 evidence: Vec::new(),
             });
             let mut input = Self::input_for(&o, &aid);
+            input.speaker = self.speaker(&o);
             let at = o.receipts.reception;
             if o.author.is_human() && rested.iter().any(|(from, to)| *from <= at && at <= *to) {
                 input.text = during_turn(&input.text);
@@ -742,7 +761,8 @@ impl Core {
                     kind: EvidenceKind::Exposed,
                 }],
             });
-            let input = Self::input_for(&o, &aid);
+            let mut input = Self::input_for(&o, &aid);
+            input.speaker = self.speaker(&o);
             o.attempts.push(aid);
             let oid = o.id.clone();
             self.put_original(o);

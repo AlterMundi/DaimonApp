@@ -1037,6 +1037,7 @@ impl Core {
             author: "core".into(),
             place,
             surface: None,
+            speaker: None,
             kind: InputKind::Text,
             text: wake
                 .clone()

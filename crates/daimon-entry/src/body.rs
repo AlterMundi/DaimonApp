@@ -8,7 +8,8 @@
 //! identity (per entry: `body_orientation`, for `CompAII` its `EMBODIMENT.md`),
 //! the being's doctrine after it (`doctrine`), and the facts only it knows
 //! ([`BaseContext`]: the engine, the conversation's title, the DMK writer,
-//! the paired human and how it is named, the display name): the adapter kit
+//! the paired human and, from the owner's `human_identity` file, who they
+//! are by each client's identifier, the display name): the adapter kit
 //! composes from them and its own facts (harness, model, workspace, the
 //! workspace's `CONTINUITY.md`) one short block for every harness alike.
 //!
@@ -21,7 +22,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use daimon_core::contract::BaseContext;
+use daimon_core::contract::{BaseContext, ClientIdentifier, PairedHuman};
 
 use crate::Config;
 
@@ -53,7 +54,95 @@ pub(crate) fn check(config: &Config) -> Result<(), String> {
     if let Some(writer) = &config.dmk_writer {
         writer_valid(writer)?;
     }
+    if let Some(label) = &config.embodiment_label {
+        label_valid(label)?;
+    }
+    if let Some(file) = &config.human_identity {
+        let human = human(file)?;
+        let telegram = human
+            .identifiers
+            .iter()
+            .any(|c| c.client == "telegram" && c.id == config.human);
+        if !telegram {
+            eprintln!(
+                "daimon-entry: the human identity {} does not give the paired human's telegram identifier {}: their Telegram messages are said to be from someone not known",
+                file.display(),
+                config.human
+            );
+        }
+    }
     Ok(())
+}
+
+/// An embodiment label as daimon-matrix `embodiment-labels.md` writes one:
+/// `<being>.<harness>@<host>`, the being's registry name first, at most 128
+/// bytes and no whitespace.
+fn label_valid(label: &str) -> Result<(), String> {
+    let being_ok = |b: &str| {
+        let mut chars = b.chars();
+        chars
+            .next()
+            .is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+            && b.len() <= 31
+            && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+    };
+    let valid = label.len() <= 128
+        && !label.chars().any(char::is_whitespace)
+        && label.split_once('@').is_some_and(|(body, host)| {
+            !host.is_empty()
+                && !host.contains('@')
+                && body
+                    .split_once('.')
+                    .is_some_and(|(being, harness)| being_ok(being) && !harness.is_empty())
+        });
+    if valid {
+        Ok(())
+    } else {
+        Err(format!(
+            "the embodiment label {label:?} is not <being>.<harness>@<host>"
+        ))
+    }
+}
+
+/// Who the paired human is: the owner's description, else the entry's own
+/// paired identifier on every client it takes a person's message from (as
+/// the entry authenticated them before), unnamed.
+fn paired(config: &Config) -> Option<Box<PairedHuman>> {
+    let Some(file) = &config.human_identity else {
+        let identifiers = ["telegram", "web", "matrix"]
+            .into_iter()
+            .map(|client| ClientIdentifier {
+                client: client.into(),
+                id: config.human.clone(),
+            })
+            .collect();
+        return Some(Box::new(PairedHuman {
+            name: None,
+            identifiers,
+        }));
+    };
+    // Read at start, after check refused an invalid one.
+    human(file)
+        .inspect_err(|e| eprintln!("daimon-entry: {e}; nobody is told apart as the paired human"))
+        .ok()
+        .map(Box::new)
+}
+
+/// The owner's description of the paired human: a regular file only its
+/// owner can write, naming them and each client's identifier of them.
+fn human(file: &Path) -> Result<PairedHuman, String> {
+    let invalid = |e: String| format!("the human identity {} is not valid: {e}", file.display());
+    let text = crate::identity::owned_file(file).map_err(invalid)?;
+    let human: PairedHuman = serde_json::from_str(&text).map_err(|e| invalid(e.to_string()))?;
+    let blank = human.name.as_deref().is_none_or(|n| n.trim().is_empty())
+        || human
+            .identifiers
+            .iter()
+            .any(|c| c.client.trim().is_empty() || c.id.trim().is_empty());
+    if blank {
+        return Err(invalid("a name, client or identifier is empty".into()));
+    }
+    Ok(human)
 }
 
 fn keep(file: &Path, text: String) {
@@ -130,9 +219,9 @@ pub(crate) fn base_context(config: &Config) -> BaseContext {
         engine: ENGINE.into(),
         conversation_name: Some(config.conversation.name.clone()),
         dmk_writer: config.dmk_writer.as_ref().map(|w| w.display().to_string()),
-        paired_human: Some(format!("human:{}", config.human)),
-        human_name: config.human_name.clone(),
+        human: paired(config),
         display_name: config.display_name.clone(),
+        embodiment_label: config.embodiment_label.clone(),
     }
 }
 

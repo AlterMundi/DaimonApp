@@ -160,7 +160,7 @@ fn an_invalid_orientation_or_writer_refuses_the_start() {
 }
 
 /// The doctrine follows the orientation, by the same rules; the paired human
-/// is the entry's `human`, named only where the owner chose a name.
+/// is the entry's `human`, named only where the owner described them.
 #[test]
 fn the_doctrine_and_the_paired_human_are_configured_per_entry() {
     let d = dir("doctrine");
@@ -180,11 +180,93 @@ fn the_doctrine_and_the_paired_human_are_configured_per_entry() {
     assert!(check(&missing).unwrap_err().contains("doctrine"));
 
     let base = base_context(&c);
-    assert_eq!(base.paired_human.as_deref(), Some("human:100"));
-    assert_eq!(base.human_name, None);
+    // Without the owner's file: the entry's paired identifier on every
+    // client, unnamed, as the entry authenticated them before.
+    let human = base.human.unwrap();
+    assert_eq!(human.name, None);
+    for client in ["telegram", "web", "matrix"] {
+        assert!(human.resolve(client, "100").paired, "{client}");
+    }
+    assert!(!human.resolve("telegram", "200").paired);
+    assert_eq!(base.embodiment_label, None);
     assert_eq!(base.display_name, None);
-    let named = config(&json!({"human_name": "Nicolás", "display_name": "CompAII · body@host"}));
+    let named = config(&json!({"display_name": "CompAII · body@host"}));
     let base = base_context(&named);
-    assert_eq!(base.human_name.as_deref(), Some("Nicolás"));
     assert_eq!(base.display_name.as_deref(), Some("CompAII · body@host"));
+}
+
+/// Who the paired human is comes from the owner's file: one person, with
+/// each client's identifier of them. A file that is not valid refuses the
+/// start; a name is never told without it.
+#[test]
+fn the_paired_human_is_described_by_the_owners_file() {
+    let d = dir("human");
+    let file = d.0.join("human.json");
+    put(
+        &file,
+        r#"{"name": "Ana", "identifiers": [{"client": "telegram", "id": "100"}, {"client": "web", "id": "ana@example.org"}]}"#,
+        0o600,
+    );
+    let c = config(&json!({"human_identity": file}));
+    check(&c).unwrap();
+    let human = base_context(&c).human.unwrap();
+    assert_eq!(human.name.as_deref(), Some("Ana"));
+    assert_eq!(
+        human.resolve("telegram", "100").name.as_deref(),
+        Some("Ana")
+    );
+    assert_eq!(
+        human.resolve("web", "ana@example.org").name.as_deref(),
+        Some("Ana")
+    );
+    assert_eq!(human.resolve("telegram", "200").name, None);
+    assert!(!human.resolve("web", "100").paired);
+
+    let open = d.0.join("open.json");
+    put(&open, r#"{"name": "Ana", "identifiers": []}"#, 0o666);
+    let err = check(&config(&json!({"human_identity": open}))).unwrap_err();
+    assert!(err.contains("human identity"), "{err}");
+    for (name, text) in [
+        (
+            "unknown.json",
+            r#"{"name": "Ana", "identifiers": [], "role": "x"}"#,
+        ),
+        ("blank.json", r#"{"name": "", "identifiers": []}"#),
+        ("nameless.json", r#"{"identifiers": []}"#),
+        (
+            "noid.json",
+            r#"{"name": "Ana", "identifiers": [{"client": "web", "id": " "}]}"#,
+        ),
+        ("text.json", "Ana"),
+    ] {
+        let f = d.0.join(name);
+        put(&f, text, 0o600);
+        let c = config(&json!({"human_identity": f}));
+        assert!(check(&c).unwrap_err().contains("human identity"), "{name}");
+        assert_eq!(base_context(&c).human, None, "{name}");
+    }
+}
+
+/// The embodiment label is written as embodiment-labels.md derives it; any
+/// other text refuses the start.
+#[test]
+fn the_embodiment_label_is_being_harness_at_host() {
+    let c = config(&json!({"embodiment_label": "kit.h@host"}));
+    check(&c).unwrap();
+    assert_eq!(
+        base_context(&c).embodiment_label.as_deref(),
+        Some("kit.h@host")
+    );
+    for bad in [
+        "Kit.h@host",
+        "kit@host",
+        "kit.h@",
+        "kit.h@a@b",
+        "kit .h@host",
+        ".h@host",
+        "kit",
+    ] {
+        let c = config(&json!({"embodiment_label": bad}));
+        assert!(check(&c).unwrap_err().contains("embodiment label"), "{bad}");
+    }
 }

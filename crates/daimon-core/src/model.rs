@@ -28,6 +28,19 @@ pub enum Surface {
     Internal,
 }
 
+impl Surface {
+    /// The client's name, as an owner's description of a person names it
+    /// (`telegram`, `web`, `matrix`, `internal`).
+    pub fn client(self) -> &'static str {
+        match self {
+            Surface::Telegram => "telegram",
+            Surface::Web => "web",
+            Surface::Matrix => "matrix",
+            Surface::Internal => "internal",
+        }
+    }
+}
+
 /// The return address of an original: the place its answer is promised to.
 #[derive(
     Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
