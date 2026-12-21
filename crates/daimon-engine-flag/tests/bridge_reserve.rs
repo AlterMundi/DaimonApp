@@ -12,7 +12,10 @@ fn a_bridge_reservation_holds_rest_and_needs_the_expected_owner() {
     s.assign(&k, Engine::New, 1).expect("assign");
     let revision = s.owner(&k).expect("owner").revision;
     // The owner itself is not bridged; a stale revision is refused.
-    assert_eq!(s.bridge_reserve(&k, Engine::New, revision, 2).unwrap(), None);
+    assert_eq!(
+        s.bridge_reserve(&k, Engine::New, revision, 2).unwrap(),
+        None
+    );
     assert_eq!(
         s.bridge_reserve(&k, Engine::Old, revision + 1, 2).unwrap(),
         None
@@ -23,9 +26,15 @@ fn a_bridge_reservation_holds_rest_and_needs_the_expected_owner() {
         .expect("granted");
     assert_eq!(s.admissions_of(&k, Engine::Old).unwrap(), 1);
     let h = s.begin(&k, Engine::Old, 3, 60_000).expect("begin");
-    assert!(s.at_rest(&h.id, 3).is_err(), "rest waits for the reservation");
+    assert!(
+        s.at_rest(&h.id, 3).is_err(),
+        "rest waits for the reservation"
+    );
     // No new reservation while a handover is in progress.
-    assert_eq!(s.bridge_reserve(&k, Engine::Old, revision, 3).unwrap(), None);
+    assert_eq!(
+        s.bridge_reserve(&k, Engine::Old, revision, 3).unwrap(),
+        None
+    );
     s.release_direct(id).unwrap();
     assert_eq!(s.admissions_of(&k, Engine::Old).unwrap(), 0);
     s.at_rest(&h.id, 4).expect("at rest once released");
