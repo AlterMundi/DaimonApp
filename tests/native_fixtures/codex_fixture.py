@@ -330,6 +330,49 @@ class AppServer:
             return True
         return False
 
+    def subagent(self, turn):
+        """A subagent of this turn, as codex-cli 0.177.4 tells its client:
+        the parent's spawn and followup are its own tool items; the
+        subagent's status, turns, drafts, commentary and answers come in its
+        own thread, named by each notification's threadId."""
+        sub = str(uuid.uuid4())
+        parent = self.thread['id']
+
+        def of_sub(method, params):
+            self.emit({'method': method, 'params': {'threadId': sub, **params}})
+
+        def call(tool):
+            item = {'type': 'collabAgentToolCall', 'id': str(uuid.uuid4()), 'tool': tool,
+                    'senderThreadId': parent, 'receiverThreadIds': [sub], 'status': 'completed'}
+            self.note('item/started', {'turnId': turn['id'], 'item': {**item, 'status': 'inProgress'}})
+            self.item(turn, item)
+
+        def activity(kind):
+            self.item(turn, {'type': 'subAgentActivity', 'id': str(uuid.uuid4()), 'kind': kind,
+                             'agentThreadId': sub, 'agentPath': '/root/reviewer'})
+
+        def works(n, commentary, answer):
+            tid = str(uuid.uuid4())
+            of_sub('thread/status/changed', {'status': {'type': 'active', 'activeFlags': []}})
+            of_sub('turn/started', {'turn': {'id': tid, 'status': 'inProgress', 'items': []}})
+            of_sub('item/agentMessage/delta', {'turnId': tid, 'itemId': f'c{n}', 'delta': commentary})
+            of_sub('item/completed', {'turnId': tid, 'item': {'type': 'agentMessage', 'id': f'c{n}', 'text': commentary, 'phase': 'commentary'}})
+            of_sub('item/started', {'turnId': tid, 'item': {'type': 'commandExecution', 'id': f'x{n}'}})
+            of_sub('item/completed', {'turnId': tid, 'item': {'type': 'commandExecution', 'id': f'x{n}', 'status': 'completed'}})
+            of_sub('item/agentMessage/delta', {'turnId': tid, 'itemId': f'a{n}', 'delta': answer})
+            of_sub('item/completed', {'turnId': tid, 'item': {'type': 'agentMessage', 'id': f'a{n}', 'text': answer, 'phase': 'final_answer'}})
+            of_sub('thread/status/changed', {'status': {'type': 'idle'}})
+            of_sub('turn/completed', {'turn': {'id': tid, 'status': 'completed', 'items': []}})
+            activity('completed')
+
+        call('spawnAgent')
+        activity('started')
+        of_sub('thread/started', {'thread': {'id': sub}})
+        works(1, 'Subagent progress: checking the curves', 'Subagent verdict one')
+        call('sendInput')
+        activity('interacted')
+        works(2, 'Subagent progress: recomputing', 'Subagent verdict two')
+
     def item(self, turn, item):
         turn['items'].append(item)
         self.save()
@@ -486,6 +529,8 @@ class AppServer:
         if d.get('aside'):
             self.item(turn, {'type': 'agentMessage', 'id': str(uuid.uuid4()), 'text': aside(d), 'phase': 'commentary'})
         self.first_work(turn, d, text)
+        if d.get('subagent'):
+            self.subagent(turn)
         command = {'type': 'commandExecution', 'id': 'long', 'command': 'sleep', 'status': 'inProgress'}
         if d.get('long_tool'):
             self.note('item/started', {'turnId': tid, 'item': command})
