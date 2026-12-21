@@ -447,6 +447,9 @@ impl Core {
                 // Ended, and the harness has not begun to bring it back.
                 link.report_due = Some((self.now, grace));
             }
+            if outside != link.outside {
+                link.outside_since = outside.then_some(self.now);
+            }
             link.outside = outside;
             link.background = Some(tasks.clone());
         }

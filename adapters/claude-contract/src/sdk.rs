@@ -737,6 +737,10 @@ impl Sdk {
                 let e = &v["event"];
                 if e["type"] != "ping" {
                     self.works();
+                    // The session's own model works (a message starts,
+                    // thinks or writes): before any text or tool, that is
+                    // already native work the core must not cut (#1846 r3).
+                    out.push(Native::Working);
                 }
                 if e["type"] == "message_start" {
                     self.draft.clear();
@@ -757,6 +761,7 @@ impl Sdk {
                     }
                 } else {
                     self.works();
+                    out.push(Native::Working);
                     self.message = v["message"]["id"].as_str().unwrap_or_default().into();
                     let content = &v["message"]["content"];
                     let tools = transcript::tools(content, "tool_use", "id");

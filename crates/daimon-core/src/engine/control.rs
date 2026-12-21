@@ -135,6 +135,7 @@ impl Core {
                 }
             }
             core.at_rest(&conv)?;
+            core.steer_owed(&conv)?;
             let sid = core.open_session(conv, harness, seed);
             core.emit(EventKind::HarnessSelected {
                 conversation: conversation.clone(),
@@ -207,10 +208,10 @@ impl Core {
         Ok(())
     }
 
-    /// Refuses a renewal while the worker owes the answer to a steer
-    /// (#1846 r2): renewed meanwhile, the original would turn uncertain.
-    /// A worker that is gone owes nothing: the next one says what became of
-    /// it. A harness switch tells such a steer unanswered instead (files.rs).
+    /// Refuses a renewal (#1846 r2) or a harness switch (r3) while the
+    /// worker owes the answer to a steer: replaced meanwhile, the original
+    /// would turn uncertain. A worker that is gone owes nothing: the next
+    /// one says what became of it.
     fn steer_owed(&self, conv: &Conversation) -> Result<(), CoreError> {
         if let Some(sid) = &conv.session
             && self.links.get(sid).is_some_and(|l| {
@@ -368,8 +369,18 @@ impl Core {
             core.withdraw_topics(conversation);
             // A check out for its goal's wait is part of what may still run.
             core.cancel_checks(conversation);
+            let native = core.native_runs(conversation);
             if let Some(t) = core.live_turn_of(conversation) {
                 core.request_interrupt(&t, InterruptReason::Human);
+            } else if let Some(sid) = core
+                .state
+                .conversations
+                .get(conversation)
+                .and_then(|c| c.session.clone())
+            {
+                // No turn to interrupt: native work outside one ends with
+                // its worker (#1846 r3).
+                core.stop_native_work(&sid);
             }
             // "Stopped" is said only once the stop is confirmed (pump).
             let unconfirmed = core
@@ -379,11 +390,12 @@ impl Core {
                 .and_then(|c| c.stop.as_ref())
                 .is_some_and(|s| s.confirmed_at.is_none());
             if unconfirmed && core.may_run(conversation) {
-                core.notice_home(
-                    conversation,
-                    Vec::new(),
-                    "Stopping: the current turn has been asked to stop.".into(),
-                );
+                let what = if native && core.live_turn_of(conversation).is_none() {
+                    "Stopping: the harness was still working outside any turn (bringing back its background work); its worker has been asked to end."
+                } else {
+                    "Stopping: the current turn has been asked to stop."
+                };
+                core.notice_home(conversation, Vec::new(), what.into());
             }
             Ok(())
         })

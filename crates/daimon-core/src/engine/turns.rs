@@ -673,6 +673,26 @@ impl Core {
         {
             link.report_due = None;
         }
+        // A turn that started while the native session worked outside any
+        // turn, and ran, took that work over (the native session takes one
+        // turn at a time): its end, whatever it is, ends the hold. One
+        // refused before work (busy) took nothing (#1846 r3).
+        let ran = !matches!(
+            turn.state,
+            TurnState::Finished {
+                result: TurnResult::RefusedBeforeWork { .. },
+                ..
+            }
+        );
+        if let Some(link) = self.links.get_mut(&turn.session)
+            && ran
+            && link
+                .outside_since
+                .is_some_and(|since| turn.started_at >= since)
+        {
+            link.outside = false;
+            link.outside_since = None;
+        }
         let TurnState::Finished { result, .. } = &turn.state else {
             return;
         };

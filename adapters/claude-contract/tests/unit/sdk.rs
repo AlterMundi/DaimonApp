@@ -384,3 +384,44 @@ fn spaces_that_mean_something_make_another_text() {
     assert!(!echo(&["x()"], "    x()"));
     assert!(!echo(&["Same", "Same"], "Same"));
 }
+
+fn working(n: &[Native]) -> bool {
+    n.iter().any(|n| matches!(n, Native::Working))
+}
+
+/// The review's parser probe (#1846 r3): one task listed and completed by
+/// its notification, then the session's own top-level `message_start` and
+/// `thinking_delta`, before any text. Each is native work (`Working`), not
+/// only `Busy`; a keep-alive ping and a subagent's frame are not.
+#[test]
+fn top_level_native_work_is_told_before_its_first_text() {
+    let mut sdk = Sdk::default();
+    sdk.background_frame(&json!({
+        "type": "system", "subtype": "background_tasks_changed",
+        "tasks": [{ "task_id": "t1", "task_type": "local_agent", "description": "Review" }],
+    }));
+    sdk.background_frame(&json!({
+        "type": "system", "subtype": "task_notification",
+        "task_id": "t1", "tool_use_id": "toolu_1", "status": "completed",
+    }));
+    let start = sdk.frame(&json!({
+        "type": "stream_event", "parent_tool_use_id": null,
+        "event": { "type": "message_start", "message": { "id": "m1" } },
+    }));
+    assert!(working(&start), "{start:?}");
+    let thinking = sdk.frame(&json!({
+        "type": "stream_event", "parent_tool_use_id": null,
+        "event": { "type": "content_block_delta", "delta": { "type": "thinking_delta", "thinking": "hm" } },
+    }));
+    assert!(working(&thinking), "{thinking:?}");
+    assert!(!thinking.iter().any(|n| matches!(n, Native::Text(_))));
+    let ping = sdk.frame(&json!({
+        "type": "stream_event", "parent_tool_use_id": null, "event": { "type": "ping" },
+    }));
+    assert!(!working(&ping), "{ping:?}");
+    let subagent = sdk.frame(&json!({
+        "type": "stream_event", "parent_tool_use_id": "toolu_9",
+        "event": { "type": "message_start", "message": { "id": "m2" } },
+    }));
+    assert!(!working(&subagent), "{subagent:?}");
+}

@@ -11,8 +11,8 @@ use daimon_core::CoreError;
 use daimon_core::contract::{
     AdapterEvent, ContinuationDecision, ContinuationRefusal, Request, SteerAck,
 };
-use daimon_core::ids::{RequestId, SessionId, TurnId};
-use daimon_core::model::{RefusalReason, TurnResult};
+use daimon_core::ids::{HarnessName, RequestId, SessionId, TurnId};
+use daimon_core::model::{InterruptCause, RefusalReason, TurnResult};
 use daimon_core::{CoreConfig, Store};
 
 fn cfg() -> CoreConfig {
@@ -309,43 +309,54 @@ fn a_refused_unrelated_turn_does_not_take_the_report() {
 /// it goes on.
 #[test]
 fn a_renewal_waits_for_an_undecided_steer() {
-    for ack in [SteerAck::Incorporated, SteerAck::Declined] {
-        let mut s = Sim::with(cfg(), Store::memory().unwrap(), common::caps());
-        let sid = s.conversation("c1", "alpha");
-        s.say("c1", "first");
-        let (turn, _) = s.start(&sid);
-        let follow = s.say("c1", "follow-up");
-        let Some(Request::Steer { input, .. }) =
-            s.take_request(&sid, |r| matches!(r, Request::Steer { .. }))
-        else {
-            panic!("no steer");
-        };
-        s.complete(&sid, &turn, "done");
-        let t = s.t();
-        let renewed = s
-            .core
-            .renew_session(t, &c("c1"), human(), "the person asked".into(), None);
-        assert!(matches!(renewed, Err(CoreError::Busy(_))), "{renewed:?}");
-        s.drain();
-        assert!(!ended(&s, &sid));
-        assert_ne!(s.outcome_of(&follow), "uncertain");
-        s.event(
-            &sid,
-            AdapterEvent::Steered {
-                attempt: input.attempt,
-                ack,
-                unread: false,
-            },
-        );
-        if ack == SteerAck::Declined {
-            s.serve(&sid, "answered the follow-up");
+    for switch in [false, true] {
+        for ack in [SteerAck::Incorporated, SteerAck::Declined] {
+            let mut s = Sim::with(cfg(), Store::memory().unwrap(), common::caps());
+            let sid = s.conversation("c1", "alpha");
+            s.say("c1", "first");
+            let (turn, _) = s.start(&sid);
+            let follow = s.say("c1", "follow-up");
+            let Some(Request::Steer { input, .. }) =
+                s.take_request(&sid, |r| matches!(r, Request::Steer { .. }))
+            else {
+                panic!("no steer");
+            };
+            s.complete(&sid, &turn, "done");
+            let replaced = replace(&mut s, switch);
+            assert!(
+                matches!(replaced, Err(CoreError::Busy(_))),
+                "switch {switch}: {replaced:?}"
+            );
+            s.drain();
+            assert!(!ended(&s, &sid));
+            assert_ne!(s.outcome_of(&follow), "uncertain");
+            s.event(
+                &sid,
+                AdapterEvent::Steered {
+                    attempt: input.attempt,
+                    ack,
+                    unread: false,
+                },
+            );
+            if ack == SteerAck::Declined {
+                s.serve(&sid, "answered the follow-up");
+            }
+            assert_ne!(s.outcome_of(&follow), "uncertain");
+            let replaced = replace(&mut s, switch);
+            assert!(replaced.is_ok(), "switch {switch}, {ack:?}: {replaced:?}");
         }
-        assert_ne!(s.outcome_of(&follow), "uncertain");
-        let t = s.t();
-        let renewed = s
-            .core
-            .renew_session(t, &c("c1"), human(), "the person asked".into(), None);
-        assert!(renewed.is_ok(), "{ack:?}: {renewed:?}");
+    }
+}
+
+/// A renewal of the session, or (`switch`) a change of its harness.
+fn replace(s: &mut Sim, switch: bool) -> Result<SessionId, CoreError> {
+    let t = s.t();
+    if switch {
+        s.core
+            .select_harness(t, &c("c1"), HarnessName::new("beta"), human(), None)
+    } else {
+        s.core
+            .renew_session(t, &c("c1"), human(), "the person asked".into(), None)
     }
 }
 
@@ -368,4 +379,141 @@ fn a_lost_worker_with_an_unanswered_steer_can_be_renewed() {
         .core
         .renew_session(t, &c("c1"), human(), "the worker is lost".into(), None);
     assert!(renewed.is_ok(), "{renewed:?}");
+}
+
+/// The same for a harness switch (#1846 r3).
+#[test]
+fn a_lost_worker_with_an_unanswered_steer_can_switch_harness() {
+    let mut s = Sim::with(cfg(), Store::memory().unwrap(), common::caps());
+    let sid = s.conversation("c1", "alpha");
+    s.say("c1", "first");
+    let (turn, _) = s.start(&sid);
+    s.say("c1", "follow-up");
+    assert!(
+        s.take_request(&sid, |r| matches!(r, Request::Steer { .. }))
+            .is_some()
+    );
+    s.complete(&sid, &turn, "done");
+    s.exit(&sid);
+    assert!(replace(&mut s, true).is_ok());
+}
+
+// ---- round 3 ------------------------------------------------------------
+
+/// The review's goal-hook probe (#1846 r3): a goal parked on a background
+/// task, the restart arranged, the list emptied and the native session
+/// working outside any turn; the core grants a continuation, which takes
+/// that work over. Its end (completed, or an error with no second hook)
+/// ends the hold: the deferred restart runs, once, without the adapter
+/// ever saying `outside` false.
+#[test]
+fn a_continuation_takes_over_the_outside_hold() {
+    for errs in [false, true] {
+        let (mut s, sid) = with_goal();
+        background(&mut s, &sid, &["Review the PR (local_agent)"]);
+        assert_eq!(ask(&mut s, &sid), Err(ContinuationRefusal::Waiting));
+        assert!(restart(&mut s).is_some());
+        background(&mut s, &sid, &[]);
+        outside(&mut s, &sid, true);
+        assert!(!ended(&s, &sid));
+        let turn = ask(&mut s, &sid).expect("the woken turn goes on");
+        if errs {
+            s.outcome(&sid, &turn, TurnResult::Uncertain);
+        } else {
+            s.complete(&sid, &turn, "reviewed");
+        }
+        s.advance(121_000);
+        let ends = s.ended.iter().filter(|e| **e == sid).count();
+        assert_eq!(
+            ends, 1,
+            "error {errs}: the deferred restart ran {ends} times"
+        );
+    }
+}
+
+/// A turn refused before work (busy) took nothing over: the hold stays.
+#[test]
+fn a_refused_turn_does_not_take_over_the_outside_hold() {
+    let mut s = Sim::with(cfg(), Store::memory().unwrap(), common::caps());
+    let sid = s.conversation("c1", "alpha");
+    s.say("c1", "start");
+    s.serve(&sid, "started");
+    outside(&mut s, &sid, true);
+    s.say("c1", "next");
+    let (turn, _) = s.start(&sid);
+    assert!(restart(&mut s).is_some());
+    s.outcome(
+        &sid,
+        &turn,
+        TurnResult::RefusedBeforeWork {
+            reason: RefusalReason::Busy,
+            reset: None,
+        },
+    );
+    s.advance(121_000);
+    assert!(!ended(&s, &sid), "a refused turn ended the outside hold");
+}
+
+fn stopped_told(s: &Sim) -> bool {
+    s.obs()
+        .deliveries
+        .iter()
+        .any(|d| d.text.starts_with("Stopped."))
+}
+
+/// The review's Stop probe (#1846 r3): a turn completed, the native
+/// session works outside any turn, Stop. There is no turn to interrupt:
+/// its worker is ended, and "Stopped" is said only once that end is
+/// observed.
+#[test]
+fn a_stop_beside_native_work_is_confirmed_once_its_worker_ended() {
+    let mut s = Sim::with(cfg(), Store::memory().unwrap(), common::caps());
+    let sid = s.conversation("c1", "alpha");
+    s.say("c1", "start");
+    s.serve(&sid, "started");
+    outside(&mut s, &sid, true);
+    let t = s.t();
+    s.core.stop(t, &c("c1"), &human()).unwrap();
+    s.drain();
+    assert!(
+        ended(&s, &sid),
+        "the worker of the native work was not ended"
+    );
+    assert!(!stopped_told(&s), "Stopped while native work runs");
+    assert!(
+        s.obs()
+            .deliveries
+            .iter()
+            .any(|d| d.text.contains("still working outside any turn")),
+        "the person is not told what still runs"
+    );
+    s.exit(&sid);
+    assert!(stopped_told(&s), "not confirmed once the worker is gone");
+}
+
+/// The same when the native work began under the turn the Stop
+/// interrupted: the turn ends, the native session still works, and the
+/// stop waits for its worker's end.
+#[test]
+fn a_stop_waits_for_native_work_that_outlived_the_interrupted_turn() {
+    let mut s = Sim::with(cfg(), Store::memory().unwrap(), common::caps());
+    let sid = s.conversation("c1", "alpha");
+    s.say("c1", "start");
+    let (turn, _) = s.start(&sid);
+    let t = s.t();
+    s.core.stop(t, &c("c1"), &human()).unwrap();
+    s.drain();
+    outside(&mut s, &sid, true);
+    s.outcome(
+        &sid,
+        &turn,
+        TurnResult::interrupted(InterruptCause::Requested),
+    );
+    assert!(!stopped_told(&s), "Stopped while native work runs");
+    assert!(
+        ended(&s, &sid),
+        "the worker of the native work was not ended"
+    );
+    s.exit(&sid);
+    assert!(stopped_told(&s));
 }

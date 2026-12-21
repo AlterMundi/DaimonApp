@@ -379,6 +379,11 @@ pub(crate) struct Link {
     /// (`AdapterEvent::Background::outside`): until it says that ended, the
     /// worker is not replaced (#1846).
     pub outside: bool,
+    /// Since when `outside` holds. A turn of the session that started after
+    /// it and ran (not refused before work) took that work over: its end
+    /// ends the hold (#1846 r3), so a continuation granted meanwhile never
+    /// leaves it held for good.
+    pub outside_since: Option<Timestamp>,
 }
 
 impl Link {

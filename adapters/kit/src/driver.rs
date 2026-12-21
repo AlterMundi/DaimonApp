@@ -178,6 +178,11 @@ pub enum Native {
     ToolEnd(String),
     /// The model or a tool is at work, with nothing to show for it yet.
     Busy,
+    /// The native session's own top-level work began or goes on (a model
+    /// message starts, thinks or writes): unlike [`Native::Busy`], never a
+    /// keep-alive or a subagent's frame. Outside any turn it is native work
+    /// the core must not cut, before any text or tool shows it (#1846 r3).
+    Working,
     /// Background work woke the native session: the tool that started it,
     /// where the harness names it.
     Woken(Option<String>),
@@ -904,7 +909,13 @@ fn run<B: Backend>(b: B, args: Args) -> i32 {
         }
         let _ = tx.send(Msg::Closed);
     });
-    let mut d = Driver {
+    let mut d = driver(b, kit, caps);
+    d.run()
+}
+
+/// A driver in its first state, before any request.
+fn driver<B: Backend>(b: B, kit: Kit, caps: Capabilities) -> Driver<B> {
+    Driver {
         b,
         kit,
         caps,
@@ -951,8 +962,7 @@ fn run<B: Backend>(b: B, args: Args) -> i32 {
         woken: Vec::new(),
         result_due: false,
         background: Vec::new(),
-    };
-    d.run()
+    }
 }
 
 /// The `goal_wait` tool's arguments as a controller call: one condition at
@@ -1876,6 +1886,17 @@ impl<B: Backend> Driver<B> {
         }
     }
 
+    /// A turn takes responsibility for the native session (its prompt was
+    /// read, or a continuation goes on in the same native turn): what the
+    /// session did outside any turn until now is over for the core, its
+    /// pending text kept as late text with its attribution, and the turn
+    /// holds the worker from here (#1846 r3).
+    fn take_over_outside(&mut self) {
+        if self.outside {
+            self.outside_over();
+        }
+    }
+
     /// What the native session did outside any turn is over.
     fn outside_over(&mut self) {
         let draft = std::mem::take(&mut self.outside_draft);
@@ -1937,6 +1958,13 @@ impl<B: Backend> Driver<B> {
                 self.busy = true;
             }
             Native::Busy => self.busy = true,
+            Native::Working => {
+                self.busy = true;
+                if !self.in_turn() && !self.outside {
+                    self.outside = true;
+                    self.report_background();
+                }
+            }
             Native::Background(tasks) => {
                 self.background = tasks;
                 self.report_background();
@@ -1949,6 +1977,7 @@ impl<B: Backend> Driver<B> {
             Native::Echoed => {
                 if let Some(a) = self.turn.as_mut().filter(|a| a.committed) {
                     a.echoed = true;
+                    self.take_over_outside();
                 }
             }
             Native::NeverRan => {
@@ -2130,6 +2159,7 @@ impl<B: Backend> Driver<B> {
         let end = match due {
             Due::Hook(token, here) if current && here => {
                 a.echoed = true; // the answer is all that it needs
+                self.take_over_outside();
                 return self.b.answer_stop(&mut self.kit, &token, Some(&prompt));
             }
             Due::Hook(token, _) => {
@@ -2257,7 +2287,10 @@ impl<B: Backend> Driver<B> {
             return self.ended(&End::Completed);
         }
         self.tools.clear();
-        if !self.in_turn() {
+        // A terminal outcome ends what the native session did outside any
+        // turn too, also one with no second Stop hook (an error) after a
+        // turn took that work over (#1846 r3).
+        if !self.in_turn() || self.outside {
             self.outside_over();
         }
         let Some(a) = self.turn.as_mut() else { return };
@@ -2569,6 +2602,125 @@ mod tests {
     use serde_json::json;
 
     use super::goal_wait;
+    use super::{Active, Backend, Driver, Due, End, Kit, Native, OpenReq, driver};
+    use daimon_core::contract::Capabilities;
+    use daimon_core::ids::TurnId;
+    use serde_json::Value;
+    use std::collections::VecDeque;
+    use std::sync::mpsc;
+
+    /// A harness that does nothing: the driver's own decisions are tested.
+    struct Stub;
+
+    impl Backend for Stub {
+        fn harness(&self) -> &'static str {
+            "stub"
+        }
+        fn capabilities(&self, _profile: &str) -> Option<Capabilities> {
+            Some(Capabilities::default())
+        }
+        fn open(&mut self, _kit: &mut Kit, _req: &OpenReq) -> Result<String, String> {
+            Ok(String::new())
+        }
+        fn revive(&mut self, _kit: &mut Kit) -> Result<(), String> {
+            Ok(())
+        }
+        fn submit(&mut self, _kit: &mut Kit, _text: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn interrupt(&mut self, _kit: &mut Kit) {}
+        fn translate(&mut self, _kit: &mut Kit, _generation: u64, _value: Value) -> Vec<Native> {
+            Vec::new()
+        }
+        fn exited(&mut self, _kit: &mut Kit, _generation: u64) -> Vec<Native> {
+            Vec::new()
+        }
+        fn relocate(&mut self, _kit: &mut Kit, _workspace: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn shutdown(&mut self, _kit: &mut Kit) {}
+        fn kill(&mut self, _kit: &mut Kit) {}
+    }
+
+    fn idle() -> Driver<Stub> {
+        let (tx, rx) = mpsc::channel();
+        let kit = Kit {
+            args: super::Args::default(),
+            tx,
+            rx,
+            backlog: VecDeque::new(),
+            started: Vec::new(),
+            generation: 0,
+            seq: 0,
+            version: String::new(),
+            from_person: false,
+            native_home: None,
+            wanted_model: None,
+        };
+        driver(Stub, kit, Capabilities::default())
+    }
+
+    fn told_outside(d: &Driver<Stub>) -> Option<bool> {
+        d.reported_background.as_ref().map(|(_, outside)| *outside)
+    }
+
+    /// The review's parser probe, at the driver (#1846 r3): the native
+    /// session starts a message and thinks, outside any turn, before any
+    /// text or tool. That is native work, told to the core at once; a
+    /// keep-alive alone is not.
+    #[test]
+    fn native_work_before_its_first_text_is_told_outside() {
+        let mut d = idle();
+        d.native(Native::Busy);
+        assert_eq!(
+            told_outside(&d),
+            Some(false),
+            "a keep-alive is not native work"
+        );
+        d.native(Native::Working);
+        assert_eq!(told_outside(&d), Some(true));
+        d.native(Native::Ended(End::Completed));
+        assert_eq!(told_outside(&d), Some(false));
+    }
+
+    /// The review's goal-hook finding (#1846 r3): the native session works
+    /// outside any turn, then a continuation goes on in that same native
+    /// turn. It takes the hold over at once, its pending text kept; a native
+    /// result with no second hook (an error too) leaves nothing held.
+    #[test]
+    fn a_continuation_takes_over_the_outside_hold() {
+        for end in [End::Completed, End::Failed("boom".into())] {
+            let mut d = idle();
+            d.native(Native::Working);
+            d.native(Native::Text("checking the output".into()));
+            assert_eq!(told_outside(&d), Some(true));
+            let mut a = Active::new(TurnId::new("t2"), true);
+            a.echoed = false;
+            a.due = Some(Due::Hook("token".into(), true));
+            d.turn = Some(a);
+            d.give();
+            assert_eq!(told_outside(&d), Some(false), "not taken over");
+            assert!(d.outside_draft.is_empty(), "its pending text was not kept");
+            // Something outside slipped in after all; the result ends it.
+            d.outside = true;
+            d.native(Native::Ended(end.clone()));
+            assert!(!d.outside, "{end:?}: the hold outlived the continuation");
+        }
+    }
+
+    /// A person's turn whose prompt the native session read takes the hold
+    /// over the same way.
+    #[test]
+    fn a_read_prompt_takes_over_the_outside_hold() {
+        let mut d = idle();
+        d.native(Native::Text("still writing".into()));
+        assert_eq!(told_outside(&d), Some(true));
+        let mut a = Active::new(TurnId::new("t3"), false);
+        a.committed = true;
+        d.turn = Some(a);
+        d.native(Native::Echoed);
+        assert_eq!(told_outside(&d), Some(false));
+    }
 
     #[test]
     fn goal_wait_takes_one_condition_and_no_command() {

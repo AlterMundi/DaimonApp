@@ -6,7 +6,6 @@ mod common;
 mod place;
 
 use common::{Sim, c, caps, config, human};
-use daimon_core::Store;
 use daimon_core::contract::{AdapterEvent, Capabilities, Request, SteerAck};
 use daimon_core::events::EventKind;
 use daimon_core::files::{MAX_FILE_BYTES, digest};
@@ -15,6 +14,7 @@ use daimon_core::model::{
     Audience, Delivery, DeliveryKind, DeliveryState, InputKind, ObligationState, RefusalReason,
     ResolveAction, Surface, TurnFile, TurnResult,
 };
+use daimon_core::{CoreError, Store};
 use place::{Place, done, file_at, place, place_with, private, settings};
 
 #[test]
@@ -756,7 +756,10 @@ fn a_steer_sent_again_waits_for_the_file_of_its_last_turn() {
     }
 }
 
-/// No turn comes after the last one of a session that was replaced.
+/// No turn comes after the last one of a session that was replaced. A
+/// live worker that still owes the steer's answer is not replaced (#1846
+/// r3): the switch waits; once that worker is gone the session is replaced
+/// and its steer keeps no file.
 #[test]
 fn a_steer_of_a_replaced_session_keeps_no_file() {
     let mut p = place();
@@ -767,6 +770,12 @@ fn a_steer_of_a_replaced_session_keeps_no_file() {
     let (steer, _) = p.steer();
     p.s.outcome(&sid, &turn, done("", vec![f.clone()]));
     p.publish(&p.one());
+    let t = p.s.t();
+    let busy =
+        p.s.core
+            .select_harness(t, &c("a"), HarnessName::new("other"), human(), None);
+    assert!(matches!(busy, Err(CoreError::Busy(_))), "{busy:?}");
+    p.s.exit(&sid);
     let t = p.s.t();
     p.s.core
         .select_harness(t, &c("a"), HarnessName::new("other"), human(), None)
