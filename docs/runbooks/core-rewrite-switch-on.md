@@ -401,21 +401,54 @@ root, run SabioAstra's r7 and r8 reproductions on the same fixtures). With it:
 - A failed deploy rolls back automatically to exactly the release it
   replaced (captured at its start, passed as `--rollback-to REL`; never
   re-read from `previous`, which another writer may have changed). It keeps
-  `held-pending`, which the rollback then accounts for (each listed entry
-  moved, unchanged, held or failed), and removes it only when every entry is
-  done. A failure in publishing the links is not rolled back automatically:
-  exit 5 for a person.
-- Media files (#1844): moving an entry off a release with #1844's media
-  format (its `bin/daimon-entry` carries `daimon-entry rollback-check`) onto
-  one without it, the stopped entry is asked by the source release's own
+  `held-pending`, which the rollback then accounts for, and removes it only
+  when every entry is done. The rollback undoes the moves of that run and
+  nothing else: each entry the run switched to its target is recorded at the
+  switch (`~/.local/state/daimon-N/.deploy-moved`: source, target, and
+  whether a staged config was installed; a record that cannot be written
+  undoes the switch). Only a recorded entry returns, and one that moved with
+  a staged config returns with the source's own `entry.json.before-TARGET`
+  (installed and verified like a staged file, under every check below; if it
+  is gone the entry stays where it runs, pending). The rollback never
+  installs a staged `entry.json.next` nor runs a hook (a file staged for it
+  is kept and named in the log). An entry the run did not move is never
+  restarted by it: a FAILURE of that run stays pending as one (exit 5), an
+  entry whose files differ is pinned where it runs and stays pending, an
+  unchanged one is accounted for where it runs (a listed one: units, open
+  session, guard). A failure in publishing the links is not rolled back
+  automatically: exit 5 for a person.
+- An entry left stopped because its own configuration could not be verified
+  back (a failed restore before or after a switch, or after a failed start)
+  is marked `~/.local/state/daimon-N/.deploy-unrecovered`. While any entry is
+  marked there is no automatic rollback (it would start that entry on
+  another release's configuration), and every later run (`--resume`, a named
+  deploy) leaves it untouched, its `entry.json.before-*` too, as a FAILURE
+  (exit 5, pending). A person puts its own `entry.json` back (from
+  `entry.json.before-RELEASE`), checks it, removes the marker, then runs
+  `--resume`. An older `entry.json.before-RELEASE` that differs from the one
+  about to be written is kept aside as `entry.json.before-RELEASE.kept-TIME`,
+  never overwritten.
+- Media files and publication holds (#1844, #1862): on every downgrade (a
+  `--rollback`, the automatic rollback, a deploy naming the recorded
+  `previous`, or a `--resume` of one of them: `held-pending.downgrade`), and
+  moving an entry off a release with #1844's media format (its
+  `bin/daimon-entry` carries `daimon-entry rollback-check`) onto one without
+  it, or off one with #1862's publication hold (`daimon-entry
+  publication-hold`) onto one without it, the stopped entry is asked by the
+  source release's own
   `daimon-entry rollback-check` (above: it reads a private copy and writes
   nothing), on the `entry.json` that is active once a staged
   `entry.json.next` is installed and its hook has run (the configuration the
   target starts with, which must leave out `max_file_bytes` and
   `incoming_max_bytes`). Anything but exit 0 with `{"ok":true}` puts the
   source's `entry.json` back (the staged file is kept), starts the entry
-  again on its source (checked) and is a FAILURE, exit 5, pending. A move onto a release with the format is not
-  asked, nor is a source without it (it holds no such receipts). The relay
+  again on its source (checked) and is a FAILURE, exit 5, pending. Its
+  publication-hold blocker keeps a held journal on a release that knows the
+  hold, also on the automatic rollback to a media-aware predecessor. An
+  upgrade onto a release with the format (and the hold, when the source has
+  it) is not asked, nor is a source with neither (it holds no such receipts
+  or holds). On a downgrade between two media-aware releases the check is
+  conservative (a kept file not yet settled also blocks). The relay
   unit's `--download-api`, `--max-download` and `--getfile-timeout` are not
   rewritten by the deploy: remove them first (step 5 above); an earlier
   relay that refuses them does not start, which the start check reports.
@@ -450,10 +483,20 @@ root, run SabioAstra's r7 and r8 reproductions on the same fixtures). With it:
   the target), and put back on its own if the switch then fails.
 - Every check reads the entry's canonical store, `~/.local/state/daimon-N/core`
   (the guard, `rollback-safe` and `rollback-check` alike), so the
-  configuration the target starts with must open it: an active or staged
-  `entry.json` whose `dir` is another directory (or a hook that points it
-  elsewhere) is refused (kept on the source, pending): moving a store is a
-  separate migration, not a deploy.
+  configuration the target starts with must open it, named by an absolute
+  `dir` outside the releases tree (no `/daimon-core/` in it: the switch and
+  the pins rewrite release references, which then never touch the store):
+  an active or staged `entry.json` whose `dir` is another directory, or a
+  path through a release (`releases/daimon-core/A/data`), or a hook that
+  points it elsewhere, is refused (kept on the source, pending): moving a
+  store is a separate migration, not a deploy. Early refusals stay (before
+  the stop, and the guard once stopped); the final checks run with the
+  writer stopped after every install and hook, on exactly the configuration
+  the target starts with: its store directory, the held-message guard (a
+  hold a hook set is a hold, exit 3: the source's config back, the staged
+  file kept, the entry started again on its source), `rollback-safe` and
+  `rollback-check`; the directory is checked once more after the switch's
+  rewrite. Every live entry uses `~/.local/state/daimon-N/core`.
 - Before any start on the source after its files changed (a failed switch,
   or a refusal after the staged file was installed), the source's own
   `entry.json` is put back from `entry.json.before-RELEASE` and its pins

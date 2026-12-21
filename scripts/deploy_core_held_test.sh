@@ -1,6 +1,6 @@
 #!/bin/bash
 # deploy_core_held_test.sh [DEPLOY_CORE_SH]
-# Sandbox check of deploy-core.sh's held-message guard (reviews r4 to r10 of #1838). DEPLOY_CORE_SH (default: the
+# Sandbox check of deploy-core.sh's held-message guard (reviews r4 to r13 of #1838). DEPLOY_CORE_SH (default: the
 # live /srv/development/debian/releases/daimon-core/deploy-core.sh) is only READ: copies run against throwaway
 # releases dirs and HOMEs under mktemp, with systemctl and curl stubbed. Nothing live is touched.
 # Releases: A knows held messages (marker + scripts/core_rollback_guard.py), B does not. Entries: x (port 1) and
@@ -41,6 +41,13 @@
 #    restores and verifies the source's own entry.json before any start on it (else left stopped) and puts the
 #    staged file back on its own; a failed start whose source config cannot be restored is not rolled back
 #    automatically; any pin written is reloaded before current moves, also with no guard.
+#  43-48 (r13) y fails on B and the automatic rollback undoes only what the run moved: x held on A, or recovered there
+#    after a failed set-aside, is never restarted with its staged file (nor its hook run); x left stopped (its config
+#    not verified back) blocks the rollback and every later run leaves it and its backup untouched; x that moved with
+#    a staged config returns with its own entry.json.before-B; a staged store path through a release alias, and a hook
+#    that sets a hold, are refused (the final checks run after every install and hook); #1862: the source's
+#    rollback-check on every downgrade (also between media-aware releases, a --resume of one and the automatic
+#    rollback) and onto a release without the publication hold.
 #  SabioAstra's r7 and r8 probes, kept verbatim: scripts/sabioastra-1838-r7-probes.sh and -r8-probes.sh
 #  DEPLOY_CORE_SH (from the repository root).
 set -u
@@ -555,11 +562,11 @@ cp $ST/daimon-x/entry.json $ST/daimon-x/entry.json.next
 deploy --rollback
 ok "exit 0, x and y on B, each checked on its active entry.json (x's the installed staged one)" '[ $rc = 0 ] && oncurrent x && oncurrent y && [ "$(grep -c "rollback-check passes on its stopped store (A, the active entry.json)" $T/run.log)" = 2 ] && [ "$(cat $T/ctl/rbcheck-asked-1)" = $ST/daimon-x/entry.json ] && [ "$(cat $T/ctl/rbcheck-asked-2)" = $ST/daimon-y/entry.json ] && [ ! -e $ST/daimon-x/entry.json.next ] && [ -e $ST/daimon-x/entry.json.next.installed-B ]'
 
-echo "== 35 (#1844): not asked onto a release that has the media format, nor from a source without it"
-sandbox s35 A B clear
+echo "== 35 (#1844): not asked on an upgrade onto a release that has the media format, nor from a source without it"
+sandbox s35 A none clear
 media_aware A B
-deploy --rollback
-ok "target with #1844: exit 0, x and y on B, never asked" '[ $rc = 0 ] && oncurrent x && oncurrent y && ! ls $T/ctl/rbcheck-asked-* >/dev/null 2>&1 && ! grep -q "rollback-check" $T/run.log'
+deploy B
+ok "upgrade to a target with #1844: exit 0, x and y on B, never asked" '[ $rc = 0 ] && oncurrent x && oncurrent y && ! ls $T/ctl/rbcheck-asked-* >/dev/null 2>&1 && ! grep -q "rollback-check" $T/run.log'
 sandbox s35b A B clear
 # Neither release carries the marker (A's binary would still answer if it were asked).
 deploy --rollback
@@ -699,6 +706,136 @@ printf 'B\nx\n' > $R/held-pending
 touch $T/ctl/fail-daemon-reload-once
 deploy B
 ok "A -> B with A's guard unavailable: aborted at the reload, current A" '[ $rc = 5 ] && grep -q "ABORTED: the service manager did not reload the pins" $T/run.log && [ "$(readlink $R/current)" = A ]'
+
+# r13 helpers. r13_sib NAME: A -> B by name (automatic rollback on), A media-aware, the guard beside the script; x has a
+# staged copy of its config while its active one carries a source setting; y is fenced on B (the run rolls back).
+# srcset FILE: FILE carries x's source setting.
+r13_sib() {
+  sandbox $1 A B clear
+  cp $R/A/scripts/core_rollback_guard.py $R/
+  media_aware A; rbcheck 1 '{"ok":true,"blockers":[]}'; rbcheck 2 '{"ok":true,"blockers":[]}'
+  cp $ST/daimon-x/entry.json $ST/daimon-x/entry.json.next
+  python3 -I -c "import json,sys;p=sys.argv[1];c=json.load(open(p));c['source_setting']=123456;open(p,'w').write(json.dumps(c))" $ST/daimon-x/entry.json
+  touch $T/ctl/fence-y-on-B
+}
+srcset() { grep -q '"source_setting": 123456' "$1"; }
+xstops() { grep -c "stop daimon-x daimon-x-relay" $T/systemctl.log; }
+
+echo "== 43-held (r13 #1): y fails on B, x held on A all along: the rollback leaves x, its staged file and hook untouched"
+r13_sib s43-held
+python3 -I $T/hold.py $ST/daimon-x/core/core.sqlite 1
+printf '#!/bin/sh\ntouch %s/ctl/hook-ran\n' $T > $ST/daimon-x/entry.json.next.hook; chmod +x $ST/daimon-x/entry.json.next.hook
+deploy B
+ok "rolled back to A; x never stopped or started, its own config, staged file and hook untouched; y back on A" 'grep -q "auto-rollback to A" $T/run.log && [ "$(readlink $R/current)" = A ] && [ "$(xstops)" = 0 ] && [ "$(xstarts)" = 0 ] && srcset $ST/daimon-x/entry.json && [ -e $ST/daimon-x/entry.json.next ] && [ -x $ST/daimon-x/entry.json.next.hook ] && [ ! -e $T/ctl/hook-ran ] && ! ls $ST/daimon-x/entry.json.next.installed-* >/dev/null 2>&1 && oncurrent y'
+ok "x accounted for where it runs (unchanged on A, the guard of A), exit 0, nothing pending" '[ $rc = 0 ] && grep -q "x: unchanged between B and A" $T/run.log && [ ! -e $R/held-pending ]'
+
+echo "== 43-stopped (r13 #1): y fails on B, x's set-aside and its config's restore fail: left stopped, no rollback starts it"
+r13_sib s43-stopped
+touch $T/ctl/fail-mv-aside $T/ctl/fail-cp-restore
+deploy B
+ok "exit 5, NO auto-rollback, x never started, its source config in entry.json.before-B, pending" '[ $rc = 5 ] && grep -q "FAILURE x: the staged entry.json.next could not be set aside after its checks; the source.s entry.json could NOT be put back" $T/run.log && grep -q "NO auto-rollback: left stopped" $T/run.log && ! grep -q "auto-rollback to A" $T/run.log && [ "$(xstarts)" = 0 ] && srcset $ST/daimon-x/entry.json.before-B && [ -e $ST/daimon-x/.deploy-unrecovered ] && grep -qx x $R/held-pending'
+
+echo "== 43-aside (r13 #1): y fails on B, x's set-aside fails, its config restored: recovered once, never restarted with the stage"
+r13_sib s43-aside
+touch $T/ctl/fail-mv-aside
+deploy B
+ok "rolled back to A; x started once (its recovery), its own config, staged file kept, still a FAILURE (exit 5, pending A x)" 'grep -q "auto-rollback to A" $T/run.log && [ "$(xstarts)" = 1 ] && srcset $ST/daimon-x/entry.json && [ -e $ST/daimon-x/entry.json.next ] && ! ls $ST/daimon-x/entry.json.next.installed-A >/dev/null 2>&1 && [ $rc = 5 ] && grep -q "FAILURE x: not moved by the deploy this rollback undoes, and a FAILURE of the deploy this rollback undoes" $T/run.log && [ "$(cat $R/held-pending | tr "\n" " ")" = "A x " ] && oncurrent y'
+
+echo "== 43-moved (r13 #1): y fails on B, x moved with its staged config: it returns to A with its own config"
+r13_sib s43-moved
+deploy B
+ok "rolled back to A; x moved (staged config) and returned with entry.json.before-B, never a B stage on A" 'grep -q "auto-rollback to A" $T/run.log && [ "$(xstarts)" = 2 ] && grep -q "entry.json.before-B installed" $T/run.log && srcset $ST/daimon-x/entry.json && oncurrent x && [ -e $ST/daimon-x/entry.json.next.installed-B ] && ! srcset $ST/daimon-x/entry.json.next.installed-B && ! ls $ST/daimon-x/entry.json.next.installed-A >/dev/null 2>&1 && [ "$(readlink $R/current)" = A ] && oncurrent y && [ $rc = 0 ] && [ ! -e $R/held-pending ]'
+
+echo "== 44 (r13 #1): the retry of an entry left stopped never overwrites its source config's backup nor starts it"
+sandbox s44 A B clear
+only_x; staged_x
+python3 -I -c "import json,sys;p=sys.argv[1];c=json.load(open(p));c['source_setting']=123456;open(p,'w').write(json.dumps(c))" $ST/daimon-x/entry.json
+touch $T/ctl/fail-mv-aside $T/ctl/fail-cp-restore
+deploy --rollback
+ok "run 1: exit 5, left stopped, the source config in entry.json.before-B" '[ $rc = 5 ] && grep -q "left stopped" $T/run.log && [ "$(xstarts)" = 0 ] && srcset $ST/daimon-x/entry.json.before-B'
+rm -f $T/ctl/fail-mv-aside $T/ctl/fail-cp-restore
+deploy --resume
+ok "--resume: exit 5, x untouched (never stopped, started or installed), entry.json.before-B still its source config" '[ $rc = 5 ] && grep -q "FAILURE x: left stopped by an earlier run, its configuration not verified back" $T/run.log && [ "$(xstarts)" = 0 ] && [ "$(xstops)" = 0 ] && srcset $ST/daimon-x/entry.json.before-B && grep -qx x $R/held-pending'
+deploy B
+ok "a named deploy: the same" '[ $rc = 5 ] && grep -q "FAILURE x: left stopped by an earlier run" $T/run.log && [ "$(xstarts)" = 0 ] && srcset $ST/daimon-x/entry.json.before-B'
+
+echo "== 45 (r13 #2): a staged dir through a release alias (A/data: the store; B/data: another, held) is refused before the stop"
+sandbox s45 A B clear
+only_x; cp $R/A/scripts/core_rollback_guard.py $R/
+held_store $ST/daimon-x/restored
+ln -s $ST/daimon-x/core $R/A/data; ln -s $ST/daimon-x/restored $R/B/data
+staged_x; setdir $ST/daimon-x/entry.json.next $R/A/data
+deploy --rollback
+ok "exit 5, x never stopped nor started, not an absolute path outside the releases, pending" '[ $rc = 5 ] && grep -q "FAILURE x: not moved to B: entry.json.next names its store .*not an absolute path outside the releases" $T/run.log && [ "$(xstops)" = 0 ] && [ "$(xstarts)" = 0 ] && pinned x A && grep -qx x $R/held-pending'
+
+echo "== 46 (r13 #2): a hook sets a hold in the store after the stopped-store guard: the final guard keeps x on A"
+sandbox s46 A B clear
+only_x; cp $R/A/scripts/core_rollback_guard.py $R/
+staged_x
+printf '#!/bin/sh\npython3 -I %s/hold.py "$1/core/core.sqlite" 1\n' $T > $ST/daimon-x/entry.json.next.hook; chmod +x $ST/daimon-x/entry.json.next.hook
+deploy --rollback
+ok "exit 3 (held), the source config back, staged kept, back on A, never on B, pending" '[ $rc = 3 ] && grep -q "x: HELD for a human decision, not moved to B (stays on A): held: .*after its configuration was installed" $T/run.log && cmp -s $ST/daimon-x/entry.json $ST/daimon-x/entry.json.before-B && [ -e $ST/daimon-x/entry.json.next ] && grep -q "back on A: session=open" $T/run.log && nob && pinned x A && grep -qx x $R/held-pending'
+
+# #1862: pub_aware REL...: those releases' entries have the durable publication hold (`daimon-entry publication-hold`).
+pub_aware() { local r; for r; do printf '# usage: daimon-entry publication-hold <config.json> status\n' >> $R/$r/bin/daimon-entry; done; }
+PUBHOLD='{"ok":false,"blockers":["publication hold c1 (drain) holds this conversation'"'"'s journal"]}'
+echo "== 47-rollback (#1862): both media-aware, a rollback: the source's rollback-check is asked, a publication hold keeps x"
+sandbox s47-rollback A B clear
+media_aware A B; pub_aware A
+rbcheck 1 "$PUBHOLD"; rbcheck 2 '{"ok":true,"blockers":[]}'
+deploy --rollback
+ok "exit 5, x back on A (publication hold), y checked and moved, pending" '[ $rc = 5 ] && grep -q "FAILURE x: rollback-check does not pass on its stopped store (source A said, exit 1: .*publication hold c1" $T/run.log && grep -q "back on A: session=open" $T/run.log && nob && pinned x A && oncurrent y && [ -e $T/ctl/rbcheck-asked-2 ] && grep -qx x $R/held-pending'
+deploy --resume
+ok "--resume of that rollback asks again: exit 5, still pending" '[ $rc = 5 ] && grep -q "FAILURE x: rollback-check does not pass .*publication hold c1" $T/run.log && pinned x A && grep -qx x $R/held-pending'
+
+echo "== 47-forward (#1862): onto a media-aware release without the publication hold: asked; onto one with it: not"
+sandbox s47-forward A none clear
+media_aware A B; pub_aware A
+rbcheck 1 "$PUBHOLD"; rbcheck 2 '{"ok":true,"blockers":[]}'
+deploy B
+ok "B without the hold: exit 5, x kept on A, y moved" '[ $rc = 5 ] && grep -q "FAILURE x: rollback-check does not pass .*publication hold c1" $T/run.log && pinned x A && oncurrent y'
+sandbox s47-upgrade A none clear
+media_aware A B; pub_aware A B
+rbcheck 1 "$PUBHOLD"; rbcheck 2 "$PUBHOLD"
+deploy B
+ok "B with the hold (an upgrade): exit 0, never asked" '[ $rc = 0 ] && oncurrent x && oncurrent y && ! ls $T/ctl/rbcheck-asked-* >/dev/null 2>&1'
+
+echo "== 47-auto (#1862): the automatic rollback to a media-aware predecessor asks the release it leaves; a hold keeps x there"
+sandbox s47-auto A none clear
+cp $R/A/scripts/core_rollback_guard.py $R/
+mkdir -p $R/C/bin; cp $R/A/bin/daimon-entry $R/C/bin/; media_aware A C; pub_aware C
+rbcheck 1 "$PUBHOLD"; rbcheck 2 '{"ok":true,"blockers":[]}'
+staged_x; touch $T/ctl/fence-y-on-C
+deploy C
+ok "x moved to C (an upgrade, not asked) with its staged config; y failed: rolled back to A" 'grep -q "current: A -> C" $T/run.log && grep -q "auto-rollback to A" $T/run.log && [ "$(readlink $R/current)" = A ]'
+ok "x's return refused by C's rollback-check: back on C with the config it ran there, exit 5, pending A x; y back on A" '[ $rc = 5 ] && grep -q "FAILURE x: rollback-check does not pass on its stopped store (source C said, exit 1: .*publication hold c1" $T/run.log && pinned x C && cmp -s $ST/daimon-x/entry.json $ST/daimon-x/entry.json.before-A && grep -q "\"staged\": 1" $ST/daimon-x/entry.json && oncurrent y && [ "$(cat $R/held-pending | tr "\n" " ")" = "A x " ]'
+
+echo "== 48-gone (r13, own pass): the source config a moved entry returns with is gone: it stays where it runs, pending"
+r13_sib s48-gone
+# At x's health check on B (after its start there), its entry.json.before-B disappears.
+printf 'rm -f %s/entry.json.before-B\n' $ST/daimon-x > $T/ctl/on-health-1-B
+deploy B
+ok "rolled back; x pinned to B, never started on A with B's config, exit 5, pending A x; y back on A" 'grep -q "auto-rollback to A" $T/run.log && grep -q "FAILURE x: moved off A with a staged config, and the source.s own config it would return with (entry.json.before-B) is gone" $T/run.log && pinned x B && [ "$(xstarts)" = 1 ] && ! srcset $ST/daimon-x/entry.json && [ $rc = 5 ] && [ "$(cat $R/held-pending | tr "\n" " ")" = "A x " ] && oncurrent y'
+
+echo "== 48-restaged (r13, own pass): a file staged for the rollback while x ran on B is never installed by it"
+sandbox s48-restaged A B clear
+touch $T/ctl/fence-y-on-B
+# At x's health check on B, something stages a config (and a hook) for x.
+printf 'cp %s/entry.json %s/entry.json.next; printf "{}" > %s/entry.json.next.marker; printf "#!/bin/sh\\ntouch %s/ctl/hook-ran\\n" > %s/entry.json.next.hook; chmod +x %s/entry.json.next.hook\n' $ST/daimon-x $ST/daimon-x $ST/daimon-x $T $ST/daimon-x $ST/daimon-x > $T/ctl/on-health-1-B
+deploy B
+ok "rolled back; x returned to A, the staged file and its hook kept and never run, exit 0" 'grep -q "auto-rollback to A" $T/run.log && oncurrent x && [ "$(readlink $R/current)" = A ] && grep -q "entry.json.next is kept, not installed" $T/run.log && [ -e $ST/daimon-x/entry.json.next ] && [ ! -e $T/ctl/hook-ran ] && ! ls $ST/daimon-x/entry.json.next.installed-* >/dev/null 2>&1 && [ $rc = 0 ]'
+
+echo "== 48-marker (r13, own pass): the record of a move cannot be written: the switch is undone, x back on A"
+sandbox s48-marker A B clear
+only_x; mkdir $ST/daimon-x/.deploy-moved
+deploy --rollback
+ok "exit 5, x's entry.json and pins back to A, recovered there, never started on B" '[ $rc = 5 ] && grep -q "FAILURE x: the switch to B, its reload or current failed; its entry.json and pins to A are restored" $T/run.log && grep -q "back on A: session=open" $T/run.log && nob && pinned x A && grep -qx x $R/held-pending'
+
+echo "== 48-returnfail (r13, own pass): a moved entry's return start fails: it keeps the source's own config for A"
+r13_sib s48-returnfail
+touch $T/ctl/fence-x-on-A
+deploy B
+ok "rolled back; x not open on A, its entry.json the source's own (never B's), exit 1, pending A x" 'grep -q "auto-rollback to A" $T/run.log && grep -q "FAIL x: session=fenced after restart into A" $T/run.log && srcset $ST/daimon-x/entry.json && ! grep -q "restored entry.json from entry.json.before-A" $T/run.log && [ $rc = 1 ] && grep -qx x $R/held-pending'
 
 [ $fail = 0 ] || { echo "deploy held guard: FAILED"; exit 1; }
 echo "deploy held guard: ok"
