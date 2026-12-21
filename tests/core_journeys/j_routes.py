@@ -181,20 +181,26 @@ def old_to_new():
 
 def refused():
     with pair() as (alpha, beta, flag, bot):
-        alpha.say('To myself [fixture:route=Alpha]')
-        wait('told', lambda: told(alpha, 'it names this conversation itself'), 30)
-        alpha.say('Elsewhere [fixture:route=-5:3]')
-        wait('told', lambda: told(alpha, 'is a conversation of another chat'), 30)
+        def refusal(text, needle, n):
+            """Says `text`, waits for the n-th refusal that reads `needle` and
+            for the general's answer to it: a message said while that turn
+            runs would steer it, and a steered message routes nothing."""
+            alpha.say(text)
+            wait(f'told: {text}', lambda: len(told(alpha, needle)) >= n, 30)
+            receipts = len(told(alpha, 'Route '))
+            wait(f'the general answered: {text}',
+                 lambda: len(sent(bot, 8, '[core] Route ')) >= receipts, 30)
+
+        refusal('To myself [fixture:route=Alpha]', 'it names this conversation itself', 1)
+        refusal('Elsewhere [fixture:route=-5:3]', 'is a conversation of another chat', 1)
         # A registered topic of another chat that the new engine owns, by its
         # title and by its key (SabioAstra r2): refused all the same.
         with contextlib.closing(sqlite3.connect(flag, timeout=10)) as db, db:
             db.execute("INSERT INTO conversations(id, name, at) VALUES('-5:4', 'Faraway', 0)")
             db.execute("INSERT INTO owners(conversation, engine, revision, position, changed_at) "
                        "VALUES('-5:4', 'new', 0, 0, 0)")
-        alpha.say('Far by title [fixture:route=Faraway]')
-        wait('told by title', lambda: len(told(alpha, 'is a conversation of another chat')) == 2, 30)
-        alpha.say('Far by key [fixture:route=-5:4]')
-        wait('told by key', lambda: len(told(alpha, 'is a conversation of another chat')) == 3, 30)
+        refusal('Far by title [fixture:route=Faraway]', 'is a conversation of another chat', 2)
+        refusal('Far by key [fixture:route=-5:4]', 'is a conversation of another chat', 3)
         assert [r['state']['state'] for r in routes(alpha)] == ['refused'] * 4
         assert not rows(flag, "SELECT 1 FROM journal WHERE dedup LIKE 'instruction:route-%'")
         assert not routed_at(beta)
