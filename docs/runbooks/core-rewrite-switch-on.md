@@ -365,6 +365,15 @@ root, runs SabioAstra's r7 reproductions on the same fixtures). With it:
 - Every start is checked: the start command, each unit (the entry and, where
   it has one, its relay) active, and the session open. An entry that is open
   with a failed relay is a FAILURE (exit 5), kept pending.
+- Goals waiting behind routine turns (#1840): moving an entry off a release
+  with the wake class (its `bin/daimon-entry` carries
+  `goals_waiting_behind_routine`) onto one without it needs its
+  `/v1/health` to report `rollback.safe == true`, asked at rest (no running
+  turn, no pending delivery) immediately before its stop. `false` (with the
+  goals named), a missing field, an error, or no answer keeps the entry on
+  its release, not stopped: a FAILURE, exit 5, pending. Pause or settle those
+  goals, then `--resume`. A source release before the field is not asked
+  (the held-message guard decides); nor is a move onto a release with it.
 - The idle wait is bounded (`DEPLOY_IDLE_MAX`, 7200 s). A writer the service
   manager shows stopped (inactive or failed) is not waited for: nothing runs
   to interrupt, and the stopped-store guard still decides. A writer that runs

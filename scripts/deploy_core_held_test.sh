@@ -18,6 +18,9 @@
 #    never a switch (13: also on an automatic rollback). 11-12 --resume touches only the pending entries and
 #    keeps a failed one until it is open.
 #  14 (r7) a writer that never comes to rest is not interrupted: a bounded wait, exit 5. 15 one deploy at a time.
+#  16-20 (#1840) off a wake-class release onto one without it: rollback.safe true at rest proceeds; false,
+#    missing, an error, no JSON or no answer keeps the entry on its release (exit 5, pending); a source before the
+#    field, or a target with it, is not asked.
 #  SabioAstra's r7 probes, kept verbatim: scripts/sabioastra-1838-r7-probes.sh DEPLOY_CORE_SH (from the repo root).
 set -u
 SRC=${1:-/srv/development/debian/releases/daimon-core/deploy-core.sh}
@@ -74,6 +77,10 @@ x=open; [ -e $T/ctl/fence-x-on-\$cur ] && x=fenced
 turns=; case "\$*" in *:1/v1/observe*) [ -e $T/ctl/busy-x ] && turns='{"state":"running"}';; esac
 case "\$*" in
   *observe*) echo "{\"turns\":[\$turns],\"deliveries\":[],\"conversations\":[{\"id\":\"cx\",\"session_state\":\"\$x\"},{\"id\":\"cy\",\"session_state\":\"\$y\"}]}";;
+  *v1/health*) port=\$(echo "\$*" | sed -E 's#.*127[.]0[.]0[.]1:([0-9]+)/.*#\\1#')
+    if [ -e $T/ctl/health-\$port ]; then cat $T/ctl/health-\$port
+    elif [ -e $T/ctl/health-down-\$port ]; then exit 7
+    else echo ok; fi;;
   *) echo ok;;
 esac
 S
@@ -109,6 +116,10 @@ deploy() {
   HOME=$T/home PATH=$T/stub:$PATH VERIFY_TRIES=1 timeout 120 $T/deploy-core.sh "$@" > $T/out.txt 2>&1; rc=$?
   tail -n +$((before+1)) $R/deploy-log.txt > $T/run.log 2>/dev/null
 }
+# wake_aware: release A's entry has the wake class (#1840) and answers rollback.safe; B does not.
+wake_aware() { printf '# goals_waiting_behind_routine\n' >> $R/A/bin/daimon-entry; }
+# health PORT JSON: what that entry's /v1/health answers.
+health() { printf '%s\n' "$2" > $T/ctl/health-$1; }
 pinned() { grep -q "$R/$2/bin/daimon-entry" $ST/daimon-$1/entry.json && grep -q "$R/$2/bin" $U/daimon-$1.service && grep -q "$R/$2/bin" $U/daimon-$1-relay.service; }
 oncurrent() { grep -q "$R/current/bin" $ST/daimon-$1/entry.json && grep -q "$R/current/bin" $U/daimon-$1.service; }
 
@@ -265,6 +276,46 @@ sleep 0.5
 deploy --rollback
 ok "a second deploy is refused (exit 5), nothing changed" '[ $rc = 5 ] && grep -q "another deploy-core.sh is running" $T/out.txt && [ "$(readlink $R/current)" = A ] && [ ! -s $T/systemctl.log ]'
 kill $LOCKER 2>/dev/null; wait $LOCKER 2>/dev/null
+
+echo "== 16 (#1840 gate): rollback.safe true at rest: the downgrade proceeds"
+sandbox s16 A B clear
+wake_aware; health 1 '{"rollback":{"safe":true,"goals_waiting_behind_routine":[]}}'; health 2 '{"rollback":{"safe":true,"goals_waiting_behind_routine":[]}}'
+deploy --rollback
+ok "exit 0, x and y on current (B)" '[ $rc = 0 ] && oncurrent x && oncurrent y && grep -q "x: rollback.safe is true at rest on A" $T/run.log'
+ok "asked before the stop" 'awk "/x: rollback.safe is true/{a=NR} /x: restart into current=B/{b=NR} END{exit !(a && b && a<b)}" $T/run.log'
+
+echo "== 17 (#1840 gate): rollback.safe false: x stays on A"
+sandbox s17 A B clear
+wake_aware; health 1 '{"rollback":{"safe":false,"goals_waiting_behind_routine":["g1"]}}'; health 2 '{"rollback":{"safe":true,"goals_waiting_behind_routine":[]}}'
+deploy --rollback
+ok "exit 5, a FAILURE naming the goals" '[ $rc = 5 ] && grep -q "FAILURE x: rollback.safe is false {\"goals_waiting_behind_routine\": \[\"g1\"\]} at rest on A" $T/run.log'
+ok "x pinned to A, not stopped; pending B x; y moved" 'pinned x A && ! grep -q "stop daimon-x" $T/systemctl.log && [ "$(cat $R/held-pending | tr "\n" " ")" = "B x " ] && oncurrent y'
+
+echo "== 18 (#1840 gate): the field missing, an error, or no answer: refused"
+for kind in missing error nojson unreachable; do
+  sandbox s18-$kind A B clear
+  wake_aware; health 2 '{"rollback":{"safe":true}}'
+  case $kind in
+    missing) health 1 '{"status":"ok"}';;
+    error) health 1 '{"rollback":{"safe":false,"error":"the core did not answer"}}';;
+    nojson) health 1 'ok';;
+    unreachable) touch $T/ctl/health-down-1;;
+  esac
+  deploy --rollback
+  ok "$kind: exit 5, x kept on A and not stopped, pending" '[ $rc = 5 ] && grep -q "FAILURE x: rollback.safe is" $T/run.log && pinned x A && ! grep -q "stop daimon-x" $T/systemctl.log && grep -qx x $R/held-pending'
+done
+
+echo "== 19 (#1840 gate): a source release before the field is not asked"
+sandbox s19 A B clear
+touch $T/ctl/health-down-1 $T/ctl/health-down-2
+deploy --rollback
+ok "exit 0 with health unreachable; x moved" '[ $rc = 0 ] && oncurrent x && ! grep -q "rollback.safe" $T/run.log'
+
+echo "== 20 (#1840 gate): onto a release with the wake class: not asked"
+sandbox s20 B none clear
+wake_aware; touch $T/ctl/health-down-1 $T/ctl/health-down-2
+deploy A
+ok "exit 0, x and y on A" '[ $rc = 0 ] && oncurrent x && oncurrent y && ! grep -q "rollback.safe" $T/run.log'
 
 [ $fail = 0 ] || { echo "deploy held guard: FAILED"; exit 1; }
 echo "deploy held guard: ok"
