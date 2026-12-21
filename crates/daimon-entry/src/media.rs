@@ -70,6 +70,10 @@ exec 3<&- >/dev/null
 wait $command"#;
 /// How much of a transcript the person is shown.
 const SHOWN: usize = 1_800;
+/// How long a download may be silent: a local Bot API answers `getFile`
+/// only once it has the whole file from Telegram, which for a file of a GB
+/// takes minutes; the relay waits up to 15 minutes for it (`--getfile-timeout`).
+const DOWNLOAD_WAIT: Duration = Duration::from_secs(16 * 60);
 /// Where a kept file goes, in the conversation's workspace.
 const INCOMING: &str = "incoming";
 
@@ -552,6 +556,8 @@ impl Reader {
             Ok(Some(Step::AskedWith(file))) => {
                 // Not asked again, and its bytes are the session's all the same.
                 let got = match self.here(&file) {
+                    // A harness that takes sound gets it as it is.
+                    Some(_) if self.sound(&file).is_ok() => Ok(Got::File(file)),
                     Some(path) => self.for_session(b, file, &path, None, NOT_TWICE),
                     None => Err(NOT_TWICE.into()),
                 };
@@ -686,8 +692,10 @@ impl Reader {
 
     /// Keeps the file in the workspace's `incoming/` for the session to open
     /// with its own tools: a copy of its own, for this user only, named by its
-    /// content. Where that cannot be done, the session is given where this
-    /// entry keeps it.
+    /// content; where that cannot be done, in the `incoming/` of the entry's
+    /// own workspace, and only when neither can, the session is given where
+    /// this entry keeps it (until a day after its message settles). A Stop
+    /// does not wait for the copy: it ends it.
     fn for_session(
         &self,
         b: &Brought,
@@ -699,16 +707,19 @@ impl Reader {
         let conversation = ConversationId::new(&self.config.conversation.id);
         let workspace = call(&self.handle, move |core, _| core.workspace(&conversation));
         let workspace = workspace.flatten().map(PathBuf::from);
-        let workspace = workspace.unwrap_or_else(|| self.config.dir.join("workspace"));
-        let at = workspace.join(INCOMING).join(b.kept_name(&file.digest));
-        let copied = self.stopped.unless(|| copy(path, &at)).ok_or(STOPPED)?;
-        let at = match copied {
-            Ok(()) => at,
-            Err(e) => {
-                eprintln!("daimon-entry: {}: {e}", at.display());
-                path.to_path_buf()
+        let own = self.config.dir.join("workspace");
+        let mut at = path.to_path_buf();
+        for dir in [workspace.unwrap_or_else(|| own.clone()), own] {
+            let to = dir.join(INCOMING).join(b.kept_name(&file.digest));
+            match copy(path, &to, &self.stopped) {
+                Ok(()) => {
+                    at = to;
+                    break;
+                }
+                Err(_) if self.stopped.is() => return Err(STOPPED.into()),
+                Err(e) => eprintln!("daimon-entry: {}: {e}", to.display()),
             }
-        };
+        }
         let kept_at = Some(at.display().to_string());
         Ok(Got::Kept {
             file: Attachment { kept_at, ..file },
@@ -775,7 +786,7 @@ impl Reader {
             let mut options = std::fs::OpenOptions::new();
             options.write(true).create(true).truncate(true).mode(0o600);
             let mut out = options.open(&part).map_err(unkept)?;
-            let wait_for = Duration::from_secs(60);
+            let wait_for = DOWNLOAD_WAIT;
             let saved = http::post_into(
                 &url,
                 &headers,
@@ -873,21 +884,40 @@ impl Reader {
     }
 }
 
-/// A private copy of a file, whole or none, for this user only.
-fn copy(from: &Path, to: &Path) -> std::io::Result<()> {
+/// A private copy of a file, whole or none, for this user only. A Stop ends
+/// it between pieces, and no copy is named after it.
+fn copy(from: &Path, to: &Path, stopped: &Stopped) -> std::io::Result<()> {
     if let Some(dir) = to.parent() {
         let mut new = std::fs::DirBuilder::new();
         new.recursive(true).mode(0o700).create(dir)?;
     }
     let name = to.file_name().unwrap_or_default().to_string_lossy();
     let part = to.with_file_name(format!(".{name}.part"));
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true).mode(0o600);
-    let mut out = options.open(&part)?;
-    std::io::copy(&mut std::fs::File::open(from)?, &mut out)?;
-    out.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-    out.sync_all()?;
-    std::fs::rename(&part, to)?;
+    let copied = (|| {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true).mode(0o600);
+        let mut out = options.open(&part)?;
+        let mut source = std::fs::File::open(from)?;
+        let mut piece = vec![0; 256 * 1024];
+        loop {
+            if stopped.is() {
+                return Err(std::io::Error::other(STOPPED));
+            }
+            match source.read(&mut piece)? {
+                0 => break,
+                n => out.write_all(&piece[..n])?,
+            }
+        }
+        out.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        out.sync_all()?;
+        stopped
+            .unless(|| std::fs::rename(&part, to))
+            .unwrap_or_else(|| Err(std::io::Error::other(STOPPED)))
+    })();
+    if copied.is_err() {
+        let _ = std::fs::remove_file(&part);
+    }
+    copied?;
     to.parent()
         .map_or(Ok(()), |dir| std::fs::File::open(dir)?.sync_all())
 }

@@ -162,6 +162,8 @@ def main():
     p.add_argument('--download-api', default=None,
                    help='the Bot API files are downloaded from (default: --api); a local one (--local) answers '
                         'getFile with an absolute path on this host, which is copied')
+    p.add_argument('--getfile-timeout', type=float, default=900,
+                   help='seconds a getFile may take: a local Bot API answers once it has the whole file (default 900)')
     p.add_argument('--max-download', type=int, default=MAX_DOWNLOAD,
                    help='the largest file given to the entry, in bytes (default 2 GiB)')
     a = p.parse_args()
@@ -230,7 +232,7 @@ def main():
                     return self.reply(403, {'ok': False, 'description': 'relay: of no message that waits here'})
                 asked = urllib.request.Request(f'{downloads}/bot{token}/getFile', data=json.dumps({'file_id': file_id}).encode(),
                                                headers={'Content-Type': 'application/json'}, method='POST')
-                with urllib.request.urlopen(asked, timeout=20) as r:
+                with urllib.request.urlopen(asked, timeout=a.getfile_timeout) as r:
                     path = json.load(r)['result']['file_path']
                 with contextlib.ExitStack() as stack:
                     source, length = opened(stack, path)
@@ -242,12 +244,16 @@ def main():
                     self.send_header('Content-Length', str(length))
                     self.end_headers()
                     left = length
-                    while left:
-                        piece = source.read(min(PIECE, left))
-                        if not piece:
-                            break
-                        self.wfile.write(piece)
-                        left -= len(piece)
+                    try:
+                        while left:
+                            piece = source.read(min(PIECE, left))
+                            if not piece:
+                                break
+                            self.wfile.write(piece)
+                            left -= len(piece)
+                    except (OSError, http.client.HTTPException):
+                        # The head is sent: no other answer may follow it.
+                        pass
                     if left:
                         # The entry reads less than announced: it is not whole.
                         self.close_connection = True

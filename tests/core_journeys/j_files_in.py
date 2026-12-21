@@ -248,16 +248,20 @@ def stopped_meanwhile():
         x.send('v1', b'pay it|60')
         wait('the transcriber', x.asked)
         x.restart()
-        # Not asked again, and the clip is the session's all the same (#1844).
-        wait('the kept clip', lambda: x.texts('📎 voice.ogg'))
+        # Not asked again, and the clip is the session's all the same (#1844):
+        # this harness takes sound, so it gets it as it is.
+        wait('the clip', lambda: x.originals())
         x.say('Hello')
         wait('the next answer', lambda: x.texts('Hello'))
         x.command('/stop')
         wait('the stop', lambda: x.texts('Stopped'))
         wait('the end of the transcriber and its child', lambda: not x.alive('asr'), 1)
-        kept, _ = x.originals()
-        assert 'not asked twice' in kept['text'] and kept_bytes(kept) == b'pay it|60', kept
-        assert x.asked() == ['pay it'] and len(x.texts('📎 voice.ogg')) == 1
+        clip, _ = x.originals()
+        [file] = clip['attachments']
+        assert clip['kind'] == {'kind': 'file'} and 'kept_at' not in file, clip
+        digest = file['digest'].split(':')[1]
+        assert (x.root / 'entry' / 'attachments' / digest).read_bytes() == b'pay it|60'
+        assert x.asked() == ['pay it'] and not x.texts('Transcripción automática'), x.bot.sent
 
 
 def stop():

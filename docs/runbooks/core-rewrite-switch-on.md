@@ -147,7 +147,9 @@ Files over 20 MB (#1844, #1830): the cloud Bot API's getFile refuses them ("file
 too big"), so the relay downloads from the host's local Bot API server
 (`--download-api http://127.0.0.1:8081`, same bot), whose getFile answers an
 absolute path that the relay copies, streamed, up to `--max-download` bytes
-(default 2 GiB). The entry's `max_file_bytes` (default 2 GiB) bounds it too. A
+(default 2 GiB); a local server answers getFile only once it has the whole file,
+so the relay waits up to `--getfile-timeout` (900 s). The entry's `max_file_bytes`
+(default 2 GiB) bounds it too. A
 file the harness is not given as is (a sound Codex does not take, any file over
 50 MB, a document or video) is kept in the workspace's `incoming/` (0600, named
 `<first 16 hex of its sha256>-<name>`), stays with its original in the core, and
