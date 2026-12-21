@@ -817,6 +817,39 @@ impl Core {
         }
     }
 
+    /// The active goals a binary without the wake class would resume too
+    /// early (#1823 review, the rollback gate): their wait (an uncertain
+    /// step, a quota after work, a reset or backoff not yet due) sits behind
+    /// a routine-only turn, which that binary takes for an ordinary one.
+    /// Empty: a downgrade is safe. Otherwise hold or pause these goals
+    /// first.
+    pub fn goals_waiting_behind_routine(&self) -> Vec<ConversationId> {
+        let mut out = Vec::new();
+        for (conversation, goal) in &self.state.goals {
+            if goal.status != GoalStatus::Active {
+                continue;
+            }
+            let newest = self
+                .state
+                .turns
+                .values()
+                .filter(|t| &t.conversation == conversation && t.state != TurnState::Withdrawn)
+                .max_by(|a, b| (a.started_at, &a.id).cmp(&(b.started_at, &b.id)));
+            if !newest.is_some_and(|t| self.routine_only(t)) {
+                continue;
+            }
+            let binding = match self.history_wait(conversation) {
+                HistoryWait::Human => true,
+                HistoryWait::Retry { due, .. } => due > self.now,
+                HistoryWait::Free => false,
+            };
+            if binding {
+                out.push(conversation.clone());
+            }
+        }
+        out
+    }
+
     /// Whether a turn carried only routine attention (#1823): at least one
     /// original, and every one of them `Routine`. A continuation carries no
     /// original and is never one.

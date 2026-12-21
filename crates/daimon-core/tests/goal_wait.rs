@@ -1050,3 +1050,78 @@ fn a_continuation_that_sets_its_goal_can_park_it() {
     assert!(matches!(reply, ControllerReply::Ok { .. }), "{reply:?}");
     assert!(waiting(&s).is_some());
 }
+
+// ---- a handover keeps a goal's wait (#1823 review) --------------------------
+
+fn spaced(space: &str) -> CoreConfig {
+    CoreConfig {
+        id_space: space.into(),
+        ..cfg()
+    }
+}
+
+/// A goal parked on a future time, after a settled human message and a
+/// routine original, moves to an empty core: the import restores history
+/// and wakes nothing (a clean verify, the same wait, no wake); fresh
+/// evidence on the new core wakes it once.
+#[test]
+fn an_import_keeps_a_goal_wait_and_fresh_evidence_wakes_it_once() {
+    let mut a = Sim::with(spaced("a"), Store::memory().unwrap(), caps());
+    let sid = a.conversation("c1", "alpha");
+    a.say("c1", "start");
+    a.serve(&sid, "started");
+    let t = a.t();
+    a.core
+        .set_goal(t, &c("c1"), "ship it".into(), human())
+        .unwrap();
+    a.drain();
+    wait(
+        &mut a,
+        WaitCondition::Time {
+            after_ms: 3_600_000,
+        },
+        None,
+    );
+    a.routine("c1", "[attention] incidents changed");
+    let (turn, _) = a.start(&sid);
+    a.complete(&sid, &turn, "noted");
+    let parked = a.obs().goals[0].waiting.clone();
+    assert!(parked.is_some(), "routine attention left the wait");
+    let t = a.t();
+    a.core.hold_for_handover(t, &c("c1"), "test").unwrap();
+    let bundle = a.core.export_conversation(&c("c1")).unwrap();
+
+    let mut b = Sim::with(spaced("b"), Store::memory().unwrap(), caps());
+    let t = b.t();
+    b.core.import_conversation(t, &bundle).unwrap();
+    b.drain();
+    assert!(
+        b.core.verify_conversation(&bundle).unwrap().is_empty(),
+        "the import changed nothing (the goal's wait included)"
+    );
+    let goal = b.obs().goals[0].clone();
+    assert_eq!(goal.waiting, parked, "the wait is the same");
+    assert!(goal.woken.is_none(), "no false wake");
+
+    let t = a.t();
+    a.core.retire_conversation(t, &c("c1"), "moved").unwrap();
+    let t = b.t();
+    b.core.activate_conversation(t, &c("c1"), "test").unwrap();
+    b.drain();
+    b.boot(&sid);
+    b.advance(60_000);
+    assert!(
+        b.take_prepare(&sid).is_none(),
+        "nothing runs: it still waits"
+    );
+    assert_eq!(b.obs().goals[0].waiting, parked);
+    // Fresh evidence on the new core (past the imported dedup keys): the
+    // one real wake.
+    b.seq = 1_000;
+    b.say("c1", "CI is green");
+    assert!(b.obs().goals[0].waiting.is_none(), "evidence ends the wait");
+    let (turn, inputs) = b.start(&sid);
+    assert_eq!(inputs.len(), 1);
+    assert_eq!(inputs[0].text, "CI is green");
+    b.complete(&sid, &turn, "merging");
+}

@@ -823,6 +823,11 @@ impl Core {
             // attention (#1823): its own turn runs, and the goal still waits.
             self.inbound_arrived(&v.conversation);
         }
+        self.store_original(v);
+    }
+    /// Stores an original without treating it as an arrival: a handover's
+    /// import restores history, which wakes no goal (#1823 review).
+    pub(crate) fn store_original(&mut self, v: Original) {
         self.dirty.insert(("original", v.id.0.clone()));
         if let Some(key) = &v.dedup {
             self.state

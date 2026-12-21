@@ -31,7 +31,7 @@ pub struct Sim {
     pub caps: BTreeMap<SessionId, Capabilities>,
     pub default_caps: Capabilities,
     pub version: String,
-    seq: u32,
+    pub seq: u32,
     /// Conditions of waiting goals handed to the host, for the test to answer.
     pub watches: Vec<(ConversationId, u64, daimon_core::engine::Watch)>,
     /// Checks the core cancelled.

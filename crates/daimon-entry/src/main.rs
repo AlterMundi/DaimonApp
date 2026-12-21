@@ -746,7 +746,19 @@ fn status(
     req: &http::Request,
 ) -> (u16, String) {
     match (req.method.as_str(), req.path.as_str()) {
-        ("GET", "/v1/health") => (200, health(state, reports, standing, role).to_string()),
+        ("GET", "/v1/health") => {
+            let mut h = health(state, reports, standing, role);
+            // The rollback gate (#1823): a binary without the wake class would
+            // resume these goals too early; hold or pause them before a
+            // downgrade.
+            if let Some(goals) = call(handle, |core, _| core.goals_waiting_behind_routine()) {
+                h["rollback"] = json!({
+                    "safe": goals.is_empty(),
+                    "goals_waiting_behind_routine": goals,
+                });
+            }
+            (200, h.to_string())
+        }
         ("GET", "/v1/observe") => {
             match call(handle, |core, _| serde_json::to_value(core.observe())) {
                 Some(Ok(v)) => (200, v.to_string()),

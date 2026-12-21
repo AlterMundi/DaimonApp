@@ -747,3 +747,74 @@ fn a_reset_wait_resumes_when_due_after_routine_attention() {
     s.advance(3_600_000);
     assert!(resumed(&mut s, &sid).is_some(), "resumed at the reset");
 }
+
+/// A provider's reset moves with the conversation to an engine that is
+/// already running (no recovery there): the hook is refused until the
+/// reset, and the retry is scheduled on the new engine, running at the
+/// reset with no restart and no hook (#1823 review).
+#[test]
+fn a_reset_wait_moves_to_a_running_engine_and_resumes_there_when_due() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("core.db");
+    let (mut a, sid) = waiting(&path, Wait::Reset);
+    routine_turn(&mut a, &sid);
+    let t = a.t();
+    a.core
+        .hold_for_handover(t, &daimon_core::ids::ConversationId::new("c1"), "test")
+        .unwrap();
+    let bundle = a.core.export_conversation(&c("c1")).unwrap();
+
+    let mut b = Sim::with(
+        CoreConfig {
+            id_space: "b".into(),
+            ..limited()
+        },
+        Store::memory().unwrap(),
+        caps(),
+    );
+    b.now = a.now;
+    let t = b.t();
+    b.core.import_conversation(t, &bundle).unwrap();
+    assert!(b.core.verify_conversation(&bundle).unwrap().is_empty());
+    let t = a.t();
+    a.core.retire_conversation(t, &c("c1"), "moved").unwrap();
+    let t = b.t();
+    b.core.activate_conversation(t, &c("c1"), "test").unwrap();
+    b.drain();
+    b.boot(&sid);
+    assert_eq!(ask(&mut b, &sid), Err(ContinuationRefusal::Waiting));
+    b.advance(60_000);
+    assert!(resumed(&mut b, &sid).is_none(), "not before the reset");
+    b.advance(3_600_000);
+    let (turn, _) = resumed(&mut b, &sid).expect("resumed on the new engine at the reset");
+    assert!(continuation(&b, &turn));
+}
+
+/// The rollback gate (#1823 review): a binary without the wake class stops
+/// at a routine turn and would resume these goals at once, so they are
+/// named until the wait no longer sits behind routine attention.
+#[test]
+fn goals_whose_wait_sits_behind_routine_attention_are_named_for_a_rollback() {
+    for wait in WAITS {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("core.db");
+        let (mut s, sid) = waiting(&path, wait);
+        assert!(
+            s.core.goals_waiting_behind_routine().is_empty(),
+            "{wait:?}: an old binary reads this history the same way"
+        );
+        routine_turn(&mut s, &sid);
+        assert_eq!(
+            s.core.goals_waiting_behind_routine(),
+            vec![c("c1")],
+            "{wait:?}"
+        );
+        s.say("c1", "go on");
+        let (turn, _) = s.start(&sid);
+        s.complete(&sid, &turn, "going");
+        assert!(
+            s.core.goals_waiting_behind_routine().is_empty(),
+            "{wait:?}: a human's message ended the wait"
+        );
+    }
+}
