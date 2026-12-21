@@ -27,6 +27,11 @@ N10. the files anyone sends in this conversation are read (2026-12-19).
 N11. the relay gives only the file of a message of this conversation that waits.
 N12. a file goes a day after the last message that needs it, without another
     one arriving.
+N13. a recording over 20 MB, which the cloud Bot API does not give, comes
+    through a local Bot API server, streamed; one over what a harness is given
+    is kept in the workspace's incoming/ and named to the session (#1844).
+What is downloaded and not given as is goes to the session by its path in N3,
+N5 and N13 (#1844).
 What a harness that takes pictures only gets, and one that opens files by their
 path: K63 to K66 of core_routes/kit_checks.py.
 
@@ -36,6 +41,7 @@ import contextlib
 import hashlib
 import json
 import os
+import pathlib
 import sqlite3
 import stat
 import sys
@@ -43,7 +49,7 @@ import time
 import urllib.error
 import urllib.request
 
-from harness import run
+from harness import FakeBot, run
 from j_files import KEY, Rig, wait
 
 PNG = b'\x89PNG\r\n\x1a\n picture'
@@ -126,6 +132,68 @@ class In(Rig):
         return sorted(found, key=lambda o: int(o['return_address']['message'] or 0))
 
 
+def kept_bytes(o):
+    """The bytes of the one file of an original that the entry kept in the
+    workspace for the session, checked: private, named in the text, the same
+    as the original in the core (#1844)."""
+    [file] = o['attachments']
+    path = pathlib.Path(file['kept_at'])
+    assert path.parent.name == 'incoming' and stat.S_IMODE(path.stat().st_mode) == 0o600, path
+    assert str(path) in o['text'] and file['digest'] in o['text'], o['text']
+    body = path.read_bytes()
+    assert 'sha256:' + hashlib.sha256(body).hexdigest() == file['digest'] and len(body) == file['bytes'], file
+    return body
+
+
+class Local(In):
+    """The relay downloads from a local Bot API server (#1844): its getFile
+    answers an absolute path on this host. The cloud one, where messages go,
+    gives no file over 20 MB."""
+
+    def relay_args(self):
+        self.local = FakeBot()
+        self.local.files = self.bot.files
+        self.local.local_dir = str(self.root / 'bot-api-files')
+        self.bot.too_big = 20 << 20
+        return ['--download-api', self.local.api.rsplit('/bot', 1)[0], '--max-download', str(80 << 20)]
+
+    def __exit__(self, *exc):
+        super().__exit__(*exc)
+        self.local.close()
+
+
+# A recording over Telegram's 20 MB, and one over what a harness is given.
+BIG = b'\0\0\0\x20ftypM4A ' + bytes(range(256)) * ((25 << 20) // 256)
+HUGE = b'\0\0\0\x20ftypM4A ' + bytes(range(256)) * ((60 << 20) // 256)
+
+
+def big_files():
+    with In() as x:
+        x.bot.too_big = 20 << 20
+        x.send('cloud', BIG, 'audio', file={'file_name': 'BrainStorm.m4a', 'mime_type': 'audio/mp4'})
+        wait('the notice', lambda: x.texts('The audio was not read: Telegram does not give it'))
+    with Local() as x:
+        audio = {'file_name': 'BrainStorm.m4a', 'mime_type': 'audio/mp4', 'duration': 3600}
+        x.send('big', BIG, 'audio', file=audio, caption='the meeting')
+        wait('the answer', lambda: x.texts('the meeting'))
+        [o] = x.originals()
+        [file] = o['attachments']
+        assert file['bytes'] == len(BIG) and 'kept_at' not in file, file
+        digest = hashlib.sha256(BIG).hexdigest()
+        assert (x.root / 'entry' / 'attachments' / digest).read_bytes() == BIG
+        x.send('huge', HUGE, 'audio', file={**audio, 'file_name': 'Long talk.m4a'})
+        [answer] = wait('the answer', lambda: [t for t in x.texts('Long talk') if t.startswith('Reply')])
+        o = x.originals()[1]
+        assert kept_bytes(o) == HUGE and 'over 50.0 MB' in o['text'], o
+        assert o['kind'] == {'kind': 'file'} and str(o['attachments'][0]['kept_at']) in answer, (o, answer)
+        name = pathlib.Path(o['attachments'][0]['kept_at']).name
+        assert name == hashlib.sha256(HUGE).hexdigest()[:16] + '-Long_talk.m4a', name
+        assert x.texts(f'📎 Long talk.m4a · {len(HUGE) // 1_000_000}.{len(HUGE) % 1_000_000 // 100_000} MB → incoming/{name}')
+        assert x.local.downloads == ['big', 'huge'] and x.bot.looked_up == [], (x.local.downloads, x.bot.looked_up)
+        log = x.relay_log.read_text()
+        assert f'"bytes": {len(HUGE)}' in log and 'TEST' not in log, log
+
+
 def picture():
     with In() as x:
         asked = x.send('p1', JPEG, 'photo', caption='What is this?')
@@ -155,7 +223,7 @@ def voice():
         x.say('and a text after it')
         wait('both answers', lambda: x.texts('and a text after it'))
         shown = x.bot.sent[0]
-        assert shown['text'] == 'Automatic voice transcript:\ngood morning' and shown['reply_parameters']['message_id'] == 1, shown
+        assert shown['text'] == 'Transcripción automática · Automatic voice transcript:\ngood morning' and shown['reply_parameters']['message_id'] == 1, shown
         first, second = x.originals()
         assert (first['text'], first['kind']) == ('good morning', {'kind': 'voice_transcript'}), first
         assert (first['receipts']['reception'], second['text']) < (second['receipts']['reception'], 'b'), (first, second)
@@ -180,13 +248,16 @@ def stopped_meanwhile():
         x.send('v1', b'pay it|60')
         wait('the transcriber', x.asked)
         x.restart()
-        wait('the notice', lambda: x.texts('not asked twice'))
+        # Not asked again, and the clip is the session's all the same (#1844).
+        wait('the kept clip', lambda: x.texts('📎 voice.ogg'))
         x.say('Hello')
         wait('the next answer', lambda: x.texts('Hello'))
         x.command('/stop')
         wait('the stop', lambda: x.texts('Stopped'))
         wait('the end of the transcriber and its child', lambda: not x.alive('asr'), 1)
-        assert x.asked() == ['pay it'] and len(x.originals()) == 1 and len(x.texts('not asked twice')) == 1
+        kept, _ = x.originals()
+        assert 'not asked twice' in kept['text'] and kept_bytes(kept) == b'pay it|60', kept
+        assert x.asked() == ['pay it'] and len(x.texts('📎 voice.ogg')) == 1
 
 
 def stop():
@@ -205,21 +276,28 @@ def stop():
 
 def unread():
     with In() as x:
+        # What is downloaded and not given as is goes to the session by its
+        # path, with why (#1844): nothing that came is dropped.
         for file_id, body, kind, extra, why in (
                 ('a', b'silence', 'voice', {}, 'nothing is heard'),
                 ('b', b'broken', 'voice', {}, 'cannot be decoded'),
                 ('c', b'', 'voice', {}, 'could not be written down'),
                 ('d', b'x', 'video', {}, 'only pictures'),
-                ('e', b'x', 'document', {'file': {'mime_type': 'application/pdf'}}, 'only pictures'),
-                ('f', b'x', 'document', {'file': {'mime_type': 'image/png', 'file_size': 21 << 20}}, 'over 20 MB')):
-            x.send(file_id, body, kind, **extra)
-            wait(why, lambda: x.texts(f'The {kind} was not read: ') and x.texts(why))
-        assert not x.originals(), x.originals()
+                ('e', b'x', 'document', {'file': {'mime_type': 'application/pdf'}}, 'only pictures')):
+            sent = str(x.send(file_id, body, kind, **extra))
+            [o] = wait(why, lambda: [o for o in x.originals() if o['return_address']['message'] == sent])
+            assert why in o['text'] and kept_bytes(o) == body, o
+        assert len(x.texts('📎 ')) == 5 and not x.texts('was not read'), x.bot.sent
+        # What is not downloaded is told, in both languages.
+        x.send('f', b'x', 'document', file={'mime_type': 'image/png', 'file_size': 3 << 30})
+        wait('over 2048 MB', lambda: x.texts('The document was not read: it is over 2048 MB')
+             and x.texts('No se pudo leer el archivo: it is over 2048 MB'))
+        assert len(x.originals()) == 5, x.originals()
         x.send('g', b'x', 'photo', caption='Look here')
         del x.bot.files['g']
         wait('the notice', lambda: x.texts('Only its caption'))
         wait('the answer', lambda: [t for t in x.texts('Look here') if t.startswith('Reply')])
-        [o] = x.originals()
+        o = x.originals()[-1]
         assert o['text'].startswith('[A Telegram photo came with this message and was not read') and not o['attachments'], o
 
 
@@ -391,4 +469,5 @@ if __name__ == '__main__':
          ('N9 the members of an album arrive', album),
          ('N10 the files anyone sends in this conversation are read', another_sender),
          ('N11 the relay gives only the file of a message that waits', relay_files),
-         ('N12 a file goes a day after it was last needed', kept_a_day)])
+         ('N12 a file goes a day after it was last needed', kept_a_day),
+         ('N13 a file over 20 MB comes through a local Bot API, and is kept when not given as is', big_files)])

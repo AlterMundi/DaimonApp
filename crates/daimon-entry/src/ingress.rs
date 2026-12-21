@@ -442,6 +442,7 @@ fn web_files(config: &Config, p: &Value) -> (Vec<daimon_core::model::Attachment>
                         .to_owned(),
                     bytes: body.len() as u64,
                     digest: daimon_core::files::digest(&body),
+                    kept_at: None,
                 })
             });
         match taken {

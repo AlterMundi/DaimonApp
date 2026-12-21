@@ -130,7 +130,8 @@ EOF
 export XDG_RUNTIME_DIR=/run/user/$(id -u)
 (umask 077; head -c 32 /dev/urandom | base64 > $ST/relay.secret)systemd-run --user --unit=daimon-rewrite-relay --collect /usr/bin/python3 -I $PKG/scripts/telegram_relay.py \
   --token-file "$TOKEN_FILE" --listen 127.0.0.1:18797 --chat $CHAT --thread $THREAD \
-  --journal $FLAG --human $CHAT --secret-file $ST/relay.secret --log $ST/relay.log
+  --journal $FLAG --human $CHAT --secret-file $ST/relay.secret --log $ST/relay.log \
+  --download-api http://127.0.0.1:8081
 systemd-run --user --unit=daimon-rewrite --collect -p Restart=on-failure -p KillMode=process $PKG/bin/daimon-entry $ST/entry.json
 curl -s http://127.0.0.1:18798/v1/health                  # {"ok":true}
 ```
@@ -141,6 +142,16 @@ start the entry with a `PATH` that has `ffmpeg`. Pictures need nothing, but the
 relay must be of the same release as the entry (`downloadFile`, uploads) and have
 `--journal`, `--human` and `--secret-file`: it gives the entry, and nobody else, the
 files of the paired human's messages that wait there.
+
+Files over 20 MB (#1844, #1830): the cloud Bot API's getFile refuses them ("file is
+too big"), so the relay downloads from the host's local Bot API server
+(`--download-api http://127.0.0.1:8081`, same bot), whose getFile answers an
+absolute path that the relay copies, streamed, up to `--max-download` bytes
+(default 2 GiB). The entry's `max_file_bytes` (default 2 GiB) bounds it too. A
+file the harness is not given as is (a sound Codex does not take, any file over
+50 MB, a document or video) is kept in the workspace's `incoming/` (0600, named
+`<first 16 hex of its sha256>-<name>`), stays with its original in the core, and
+its message tells the session where it is and what it is; nothing is dropped.
 
 `core` also takes `turn_deadline_ms` (how long a turn may stay silent, 30
 minutes by default) and `turn_max_ms` (how long it may run in all, 12 hours).

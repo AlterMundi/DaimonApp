@@ -418,6 +418,7 @@ fn an_image_is_read_by_its_digest_and_checked() {
         media_type: media_type.into(),
         bytes: 1,
         digest: format!("sha256:{hex}"),
+        kept_at: None,
     };
     let picture = attachment("image/png", &put(b"pixels"));
     let voice = attachment("audio/ogg", "0");

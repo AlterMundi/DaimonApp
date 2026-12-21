@@ -101,6 +101,8 @@ class FakeBot:
         self.files = {}           # what a human attached, by file id
         self.looked_up = []       # every getFile, by file id
         self.downloads = []
+        self.too_big = None       # getFile refuses a larger file, as the cloud Bot API over 20 MB
+        self.local_dir = None     # a local Bot API (--local): getFile answers an absolute path there
         self.give = threading.Event()  # cleared: a download waits for it
         self.give.set()
         bot = self
@@ -179,6 +181,16 @@ class FakeBot:
                     bot.looked_up.append(body['file_id'])
                     if body['file_id'] not in bot.files:
                         return self.reply({'ok': False, 'description': 'Bad Request: wrong file_id'}, 400)
+                    data = bot.files[body['file_id']]
+                    if bot.too_big is not None and len(data) > bot.too_big:
+                        return self.reply({'ok': False, 'error_code': 400, 'description': 'Bad Request: file is too big'}, 400)
+                    if bot.local_dir is not None:
+                        with bot.lock:
+                            bot.downloads.append(body['file_id'])
+                        path = pathlib.Path(bot.local_dir) / 'documents' / body['file_id']
+                        path.parent.mkdir(parents=True, exist_ok=True)
+                        path.write_bytes(data)
+                        return self.reply({'ok': True, 'result': {'file_path': str(path)}})
                     return self.reply({'ok': True, 'result': {'file_path': f'photos/{body["file_id"]}'}})
                 if method == 'sendMessageDraft':
                     with bot.lock:

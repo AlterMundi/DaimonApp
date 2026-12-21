@@ -92,6 +92,12 @@ pub(crate) struct Config {
     /// read it). None: no file of a message is read.
     #[serde(default)]
     pub relay_secret: Option<PathBuf>,
+    /// The largest file of a message that is downloaded and kept (#1844):
+    /// one the harness is not given as is goes to the workspace's
+    /// `incoming/`. Default 2 GiB; the relay has its own bound
+    /// (`--max-download`), and the cloud Bot API gives no file over 20 MB.
+    #[serde(default = "max_file_bytes")]
+    pub max_file_bytes: u64,
     /// How often what the workers left running is looked at.
     #[serde(default = "lease_check")]
     pub lease_check_ms: u64,
@@ -178,6 +184,10 @@ impl Config {
     pub fn attachments(&self) -> PathBuf {
         self.dir.join("attachments")
     }
+}
+
+fn max_file_bytes() -> u64 {
+    2 * 1024 * 1024 * 1024
 }
 
 fn lease_check() -> u64 {

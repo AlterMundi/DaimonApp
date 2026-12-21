@@ -49,6 +49,14 @@ impl Core {
         }))
     }
 
+    /// The workspace of a conversation now: where a file a person sends is
+    /// kept for its session to open (#1844).
+    #[must_use]
+    pub fn workspace(&self, conversation: &ConversationId) -> Option<String> {
+        let found = self.state.conversations.get(conversation);
+        found.map(|c| c.workspace.clone())
+    }
+
     /// Whether the human stopped this conversation and did not resume it.
     #[must_use]
     pub fn stopped(&self, conversation: &ConversationId) -> bool {

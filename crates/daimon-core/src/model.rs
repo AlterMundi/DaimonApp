@@ -164,6 +164,12 @@ pub struct Attachment {
     pub bytes: u64,
     /// Content digest.
     pub digest: String,
+    /// Where the surface kept it for the session to open with its own tools,
+    /// when its harness is not given it as is (#1844): a type it does not
+    /// take, or larger than it is given. The original's text names it there;
+    /// the turn does not carry it. Absent: given with the original.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kept_at: Option<String>,
 }
 
 /// What a surface gave with an original beyond its text and files (review
@@ -451,6 +457,14 @@ impl WakeClass {
     #[allow(clippy::trivially_copy_pass_by_ref)]
     pub fn is_evidence(&self) -> bool {
         *self == WakeClass::Evidence
+    }
+}
+
+impl Original {
+    /// The files its turn carries: all but those the surface kept for the
+    /// session to open by their path (#1844).
+    pub fn given(&self) -> impl Iterator<Item = &Attachment> {
+        self.attachments.iter().filter(|a| a.kept_at.is_none())
     }
 }
 

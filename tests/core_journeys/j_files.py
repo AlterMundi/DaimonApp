@@ -67,7 +67,8 @@ class Rig:
         self.procs.append(child(
             [sys.executable, '-B', str(RELAY), '--token-file', str(self.root / 'token'), '--chat', str(CHAT),
              '--thread', str(self.thread), '--journal', str(self.root / 'flag.sqlite'), '--human', '100',
-             '--secret-file', str(self.root / 'secret'), '--log', str(self.relay_log), '--api', self.bot.api.rsplit('/bot', 1)[0]]))
+             '--secret-file', str(self.root / 'secret'), '--log', str(self.relay_log), '--api', self.bot.api.rsplit('/bot', 1)[0],
+             *self.relay_args()]))
         wait('the relay', lambda: self.relay_log.exists() and 'listen' in self.relay_log.read_text())
         self.relay = 'http://' + json.loads(self.relay_log.read_text().splitlines()[0])['listen'] + '/bot'
         self.flag('assign', self.key, 'new')
@@ -82,6 +83,10 @@ class Rig:
             **{k: v(self.root) if callable(v) else v for k, v in self.config.items()}}))
         self.start()
         return self
+
+    def relay_args(self):
+        """More of the relay's command line."""
+        return []
 
     def __exit__(self, *_):
         for p in self.procs:

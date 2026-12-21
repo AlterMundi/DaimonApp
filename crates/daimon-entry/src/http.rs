@@ -3,7 +3,7 @@
 //! operator controls.
 //! Taken from the test entry's; the two binaries share no library.
 
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{TcpListener, TcpStream, ToSocketAddrs};
 use std::time::Duration;
 
@@ -31,15 +31,100 @@ fn split_url(url: &str) -> Option<(String, String)> {
 
 /// POSTs a body with these headers.
 pub fn post(url: &str, headers: &[(&str, &str)], body: &[u8], timeout: Duration) -> Sent {
-    let Some((host, path)) = split_url(url) else {
-        return Sent::Refused;
+    let (status, length, mut reader) = match exchange(url, headers, body, timeout) {
+        Ok(answer) => answer,
+        Err(sent) => return sent,
     };
-    let Some(addr) = host.to_socket_addrs().ok().and_then(|mut a| a.next()) else {
-        return Sent::Refused;
+    let mut body = Vec::new();
+    let read = match length {
+        Some(n) => usize::try_from(n).map_or(Err(ErrorKind::OutOfMemory.into()), |n| {
+            body.resize(n, 0);
+            reader.read_exact(&mut body)
+        }),
+        None => reader.read_to_end(&mut body).map(|_| ()),
     };
-    let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_secs(2)) else {
-        return Sent::Refused;
+    if read.is_err() {
+        return Sent::Unacknowledged;
+    }
+    Sent::Answered { status, body }
+}
+
+/// How a download into a file ended.
+#[derive(Debug)]
+pub enum Saved {
+    /// The whole body of a `200` is in the file.
+    Whole,
+    /// The server answered another status; nothing was written.
+    Status(u16),
+    /// The answer announced more than the bound, or no length: nothing was
+    /// written.
+    TooLarge,
+    /// `goes_on` said to stop while it came.
+    Stopped,
+    /// The file could not be written.
+    Unwritten(std::io::Error),
+    /// The connection could not be made: nothing was sent.
+    Refused,
+    /// The request was written and no complete answer came back.
+    Unacknowledged,
+}
+
+/// POSTs a body and writes the answer of a `200`, which must announce its
+/// length and be no more than `most` bytes, into `out` as it comes: a file of
+/// any size never sits in memory (#1844). `goes_on` is asked between pieces.
+pub fn post_into(
+    url: &str,
+    headers: &[(&str, &str)],
+    body: &[u8],
+    timeout: Duration,
+    most: u64,
+    out: &mut dyn Write,
+    goes_on: &dyn Fn() -> bool,
+) -> Saved {
+    let (status, length, mut reader) = match exchange(url, headers, body, timeout) {
+        Ok(answer) => answer,
+        Err(Sent::Refused) => return Saved::Refused,
+        Err(_) => return Saved::Unacknowledged,
     };
+    if status != 200 {
+        return Saved::Status(status);
+    }
+    let Some(length) = length.filter(|n| *n <= most) else {
+        return Saved::TooLarge;
+    };
+    let mut left = length;
+    let mut piece = vec![0; 256 * 1024];
+    while left > 0 {
+        if !goes_on() {
+            return Saved::Stopped;
+        }
+        let want = usize::try_from(left.min(piece.len() as u64)).unwrap_or(piece.len());
+        match reader.read(&mut piece[..want]) {
+            Ok(0) | Err(_) => return Saved::Unacknowledged,
+            Ok(n) => {
+                if let Err(e) = out.write_all(&piece[..n]) {
+                    return Saved::Unwritten(e);
+                }
+                left -= n as u64;
+            }
+        }
+    }
+    Saved::Whole
+}
+
+/// Sends a request and reads the head of its answer: the status, the length
+/// it announces and the rest to read.
+fn exchange(
+    url: &str,
+    headers: &[(&str, &str)],
+    body: &[u8],
+    timeout: Duration,
+) -> Result<(u16, Option<u64>, BufReader<TcpStream>), Sent> {
+    let (host, path) = split_url(url).ok_or(Sent::Refused)?;
+    let addr = host.to_socket_addrs().ok().and_then(|mut a| a.next());
+    let addr = addr.ok_or(Sent::Refused)?;
+    let mut stream =
+        TcpStream::connect_timeout(&addr, Duration::from_secs(2)).map_err(|_| Sent::Refused)?;
     let _ = stream.set_read_timeout(Some(timeout));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
     let mut head = format!(
@@ -55,12 +140,12 @@ pub fn post(url: &str, headers: &[(&str, &str)], body: &[u8], timeout: Duration)
         .and_then(|()| stream.write_all(body))
         .is_err()
     {
-        return Sent::Unacknowledged;
+        return Err(Sent::Unacknowledged);
     }
     let mut reader = BufReader::new(stream);
     let mut status_line = String::new();
     match reader.read_line(&mut status_line) {
-        Ok(0) | Err(_) => return Sent::Unacknowledged,
+        Ok(0) | Err(_) => return Err(Sent::Unacknowledged),
         Ok(_) => {}
     }
     let status = status_line
@@ -72,7 +157,7 @@ pub fn post(url: &str, headers: &[(&str, &str)], body: &[u8], timeout: Duration)
     loop {
         let mut line = String::new();
         if reader.read_line(&mut line).unwrap_or(0) == 0 {
-            return Sent::Unacknowledged;
+            return Err(Sent::Unacknowledged);
         }
         let line = line.trim_end();
         if line.is_empty() {
@@ -81,21 +166,10 @@ pub fn post(url: &str, headers: &[(&str, &str)], body: &[u8], timeout: Duration)
         if let Some((k, v)) = line.split_once(':')
             && k.eq_ignore_ascii_case("content-length")
         {
-            length = v.trim().parse::<usize>().ok();
+            length = v.trim().parse::<u64>().ok();
         }
     }
-    let mut body = Vec::new();
-    let read = match length {
-        Some(n) => {
-            body.resize(n, 0);
-            reader.read_exact(&mut body).map(|()| n)
-        }
-        None => reader.read_to_end(&mut body),
-    };
-    if read.is_err() {
-        return Sent::Unacknowledged;
-    }
-    Sent::Answered { status, body }
+    Ok((status, length, reader))
 }
 
 /// One server request.

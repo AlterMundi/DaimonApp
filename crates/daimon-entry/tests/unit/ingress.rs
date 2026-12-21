@@ -495,7 +495,10 @@ fn what_was_said_is_the_message_and_is_shown() {
         (message.text.as_str(), &message.kind),
         ("hola", &InputKind::VoiceTranscript)
     );
-    assert_eq!(told.as_deref(), Some("Automatic voice transcript:\nhola"));
+    assert_eq!(
+        told.as_deref(),
+        Some("Transcripción automática · Automatic voice transcript:\nhola")
+    );
     let (message, _) = read("look", said());
     assert_eq!(message.map(|m| m.text).as_deref(), Some("look\nhola"));
 }
@@ -507,7 +510,9 @@ fn a_file_that_is_not_read_is_told_and_its_caption_kept() {
     assert_eq!(message, None);
     assert_eq!(
         told.as_deref(),
-        Some("[The voice was not read: no one hears.]")
+        Some(
+            "[No se pudo leer la nota de voz: no one hears.]\n[The voice was not read: no one hears.]"
+        )
     );
     let (message, told) = read("look", nothing());
     let text = message.map(|m| m.text).unwrap_or_default();
