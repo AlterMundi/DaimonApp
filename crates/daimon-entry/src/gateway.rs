@@ -115,7 +115,7 @@ fn hand(handle: &HostHandle, config: &Config, flag: &Flag, d: &Delivery) -> Hand
 }
 
 /// What the writer knows of one delivery and the core has not recorded yet
-/// (SabioAstra r6 #1797-3): held in [`PendingReports`] from the moment it is
+/// (`SabioAstra` r6 #1797-3): held in [`PendingReports`] from the moment it is
 /// known until the core's record of it commits, so a failed record is
 /// retried alone, never the hand-over, and a delivery the Gateway has is
 /// never left `sending`.
@@ -175,7 +175,7 @@ const WAITED: &str = "heartbeat:";
 /// any more. Only an answer is a review. An interrupted turn (a Stop, a
 /// hold) dropped the work: it is offered again. Anything else may have had
 /// effects and proves no review: kept unreviewed, never repeated
-/// (SabioAstra r4 #1797-5).
+/// (`SabioAstra` r4 #1797-5).
 pub(crate) fn outcome(phase: &Phase) -> JournalOutcome {
     match phase {
         Phase::Answered => JournalOutcome::Reviewed,
@@ -220,7 +220,7 @@ fn left_over(handle: &HostHandle) -> Vec<Delivery> {
 }
 
 /// One pass: the outcomes the Gateway waits on, what a crash left (a
-/// transient failure keeps it for the next pass, SabioAstra r3 #1797-4),
+/// transient failure keeps it for the next pass, `SabioAstra` r3 #1797-4),
 /// then the pending deliveries. True when something waits to be retried.
 /// None when the host is gone.
 fn pass(

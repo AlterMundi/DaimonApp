@@ -49,7 +49,7 @@ fn backoff(tries: u32) -> u64 {
         .min(300_000)
 }
 
-/// The file a delivery sends (#1785, SabioAstra r3 #1797-4): its bytes are
+/// The file a delivery sends (#1785, `SabioAstra` r3 #1797-4): its bytes are
 /// staged beside the flag store ([`stage_gateway_file`]) before the delivery
 /// is handed over, so handing it over transfers the file, not its name.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -172,7 +172,7 @@ pub enum JournalOutcome {
     /// (reconciliation), covered by a result with nothing for it
     /// (unanswered), or settled by a human resolve action. Possible effects
     /// are never repeated automatically, and no review is certified
-    /// (SabioAstra r4 #1797-5).
+    /// (`SabioAstra` r4 #1797-5).
     Unreviewed,
     /// Its turn was interrupted (a human Stop or a hold) before any result
     /// covered it: the work was dropped, and its producer offers it again.
@@ -327,7 +327,7 @@ impl FlagStore {
     /// Deliveries due to be shown at `now`: pending, and not waiting after a
     /// failed attempt. One that keeps failing goes behind the others, so it
     /// never holds back answers of this or any other conversation
-    /// (SabioAstra r4 #1797-4).
+    /// (`SabioAstra` r4 #1797-4).
     pub fn gateway_due(&self, limit: usize, now: u64) -> Result<Vec<GatewayDelivery>, FlagError> {
         let mut q = self.conn.prepare(&format!(
             "SELECT {COLUMNS} FROM gateway_answers WHERE receipt IS NULL AND retry_at <= ?2
@@ -484,7 +484,7 @@ mod tests {
         }
     }
 
-    /// SabioAstra r3 #1797-4: a file is transferred with its delivery: its
+    /// `SabioAstra` r3 #1797-4: a file is transferred with its delivery: its
     /// bytes are staged privately, read back whole and checked by digest.
     #[test]
     fn a_file_is_staged_whole_and_read_back_by_its_digest() -> Result<(), FlagError> {
@@ -520,7 +520,7 @@ mod tests {
         Ok(())
     }
 
-    /// SabioAstra r4 #1797-4: deliveries that keep failing never hold back
+    /// `SabioAstra` r4 #1797-4: deliveries that keep failing never hold back
     /// the others, of this or another conversation: each failure sends one
     /// behind the due ones until its wait is over.
     #[test]
@@ -576,7 +576,7 @@ mod tests {
         Ok(())
     }
 
-    /// SabioAstra r3 #1797-1: two entries number their deliveries alike; the
+    /// `SabioAstra` r3 #1797-1: two entries number their deliveries alike; the
     /// same id from 100:8 and 100:9 are two deliveries, each shown and
     /// acknowledged on its own. Other content under the same conversation
     /// and id is a conflict, not a silent acknowledgement.

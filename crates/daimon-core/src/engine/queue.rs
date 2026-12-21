@@ -64,7 +64,7 @@ fn first_class(o: &Original) -> bool {
 /// Where an original's answer goes: its surface and conversation. One per
 /// turn, as one audience is: a turn's answer is one text, and an answer
 /// meant for the app is never also posted to Telegram, nor the reverse
-/// (SabioAstra r3 #1797-3).
+/// (`SabioAstra` r3 #1797-3).
 fn destination(o: &Original) -> (Surface, &str) {
     (
         o.return_address.surface,

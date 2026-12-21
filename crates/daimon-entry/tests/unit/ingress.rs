@@ -301,7 +301,7 @@ fn a_web_submission_is_answered_in_the_app_through_the_gateway() {
     ));
 }
 
-/// SabioAstra r4 #1797-3: an app original's files reach the core as
+/// `SabioAstra` r4 #1797-3: an app original's files reach the core as
 /// attachments, with or without text; one that cannot be read is said.
 #[test]
 fn a_web_submission_brings_its_files() {
@@ -348,7 +348,7 @@ fn a_web_submission_brings_its_files() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
-/// SabioAstra r4 #1797-1: a typed `/resume` or `/stop` from the app is the
+/// `SabioAstra` r4 #1797-1: a typed `/resume` or `/stop` from the app is the
 /// conversation's control, never a message held behind the pause.
 #[test]
 fn a_typed_app_control_is_a_control() {
