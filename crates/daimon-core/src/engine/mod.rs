@@ -601,10 +601,28 @@ impl Core {
     /// uncertain, attempts never exposed are proven not sent, and running
     /// turns wait for their adapter's recovered evidence.
     pub fn open(store: Store, config: CoreConfig, now: Timestamp) -> Result<Self, CoreError> {
+        let mut core = Self::loaded(store, config, now)?;
+        core.run(now, |core| {
+            core.recover();
+            Ok(())
+        })?;
+        Ok(core)
+    }
+
+    /// The core of a store as it is, without the recovery [`Self::open`]
+    /// runs: for read-only questions on a stopped entry's store (with
+    /// [`Store::read_only`], any write fails), such as
+    /// [`Self::goals_waiting_behind_routine`] before a downgrade (#1840,
+    /// review r8 of #1838). It is not a running core: run no operation on it.
+    pub fn inspect(store: Store, config: CoreConfig, now: Timestamp) -> Result<Self, CoreError> {
+        Self::loaded(store, config, now)
+    }
+
+    fn loaded(store: Store, config: CoreConfig, now: Timestamp) -> Result<Self, CoreError> {
         let state = State::load(&store)?;
         let outputs = config.adapter.outputs.as_ref();
         let output_root = outputs.and_then(|dir| Root::made(dir.as_ref()).ok());
-        let mut core = Self {
+        let core = Self {
             state,
             store,
             config,
@@ -629,10 +647,6 @@ impl Core {
             volatile: false,
             wake: std::sync::Arc::default(),
         };
-        core.run(now, |core| {
-            core.recover();
-            Ok(())
-        })?;
         Ok(core)
     }
 

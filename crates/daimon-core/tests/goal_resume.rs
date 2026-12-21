@@ -957,3 +957,38 @@ fn a_queued_routine_original_at_rest_is_named_for_a_rollback() {
     assert!(s.core.goals_waiting_behind_routine().is_empty());
     let _ = sid;
 }
+
+/// The same question asked of the store read-only, as the deploy asks it of
+/// a stopped entry (`daimon-entry rollback-safe`, review r8 of #1838): the
+/// same answer, and nothing written.
+#[test]
+fn a_stopped_store_is_asked_read_only_with_the_same_answer() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("core.db");
+    let (mut s, _sid) = waiting(&path, Wait::Reset);
+    let t = s.t();
+    s.core.hold_for_handover(t, &c("c1"), "test").unwrap();
+    s.routine("c1", "an incident");
+    s.drain();
+    assert_eq!(s.core.goals_waiting_behind_routine(), vec![c("c1")]);
+    let now = Timestamp(s.now);
+    let docs = || {
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.query_row("SELECT count(*), sum(length(body)) FROM docs", [], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
+        })
+        .unwrap()
+    };
+    let before = docs();
+    let inspected = |at: Timestamp| {
+        let store = Store::read_only(&path).unwrap();
+        daimon_core::Core::inspect(store, config(), at)
+            .unwrap()
+            .goals_waiting_behind_routine()
+    };
+    assert_eq!(inspected(now), vec![c("c1")]);
+    assert!(inspected(Timestamp(now.0 + 3_700_000)).is_empty());
+    assert_eq!(docs(), before, "nothing written");
+    // No store there: an error, never an empty (safe) answer.
+    assert!(Store::read_only(&dir.path().join("missing.db")).is_err());
+}

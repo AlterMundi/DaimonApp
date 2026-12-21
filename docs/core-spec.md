@@ -1110,8 +1110,12 @@ for every harness.
   that cannot be inspected, a stop, reload or recovery that fails is a
   failure (exit 5), never a switch. Off a release with the wake class (#1840)
   onto one without it, the deploy also needs that entry's `/v1/health` to say
-  `rollback.safe == true` at rest, right before its stop; anything else keeps
-  it where it runs (`docs/runbooks/core-rewrite-switch-on.md` 6a). The previous-release script
+  `rollback.safe == true` at rest, right before its stop, and, once its writer
+  and relay are stopped, the source release's `daimon-entry rollback-safe` to
+  say the same of the quiescent store (`Core::inspect` over `Store::read_only`,
+  no recovery run, nothing written); anything else starts it again where it
+  ran, a failure (`docs/runbooks/core-rewrite-switch-on.md` 6a). An automatic
+  rollback goes to exactly the release the failed deploy replaced, or fails. The previous-release script
   checks both: the earlier core quoting the held text after a compaction,
   and the guard refusing that store for it and allowing it for this one.
   A store-level marker that earlier cores refuse to open was not chosen: those

@@ -33,6 +33,13 @@
 //! `daimon-entry store-features` prints what its stores may hold that an
 //! earlier release does not read as meant (`daimon_core::STORE_FEATURES`).
 //!
+//! `daimon-entry rollback-safe <config.json>` answers, for the entry's store
+//! opened read-only (the entry stopped), whether a downgrade to a binary
+//! without the wake class is safe (#1840): `{"safe": bool,
+//! "goals_waiting_behind_routine": [...]}`, exit 0 safe, 3 not, 4 when the
+//! store cannot be read. The deploy asks it of the source release's own
+//! binary once the entry is stopped, after its health said the same at rest.
+//!
 //! `daimon-entry <config.json>`; see [`Config`]. When ready it writes
 //! `{"status": "127.0.0.1:PORT", "pid": N}` to `ready_file`.
 //! Status (loopback): `GET /v1/health`, `GET /v1/observe`; with a
@@ -471,6 +478,9 @@ fn main() {
     if args.first().map(String::as_str) == Some("renew") {
         std::process::exit(operator::cli(&args[1..]));
     }
+    if args.first().map(String::as_str) == Some("rollback-safe") {
+        std::process::exit(rollback_safe(args.get(1).map(String::as_str)));
+    }
     if args.first().map(String::as_str) == Some("store-features") {
         // What its stores may hold (scripts/core_rollback_guard.py).
         println!("{}", daimon_core::STORE_FEATURES);
@@ -501,6 +511,42 @@ fn main() {
     if let Err(e) = run(config) {
         eprintln!("daimon-entry failed: {e}");
         std::process::exit(1);
+    }
+}
+
+/// `daimon-entry rollback-safe <config.json>`: the downgrade question of
+/// #1840 asked of a stopped entry's store, read-only, by this binary's own
+/// wait logic. Prints the answer; 0 safe, 3 not, 4 unreadable, 2 usage.
+fn rollback_safe(path: Option<&str>) -> i32 {
+    let Some(path) = path else {
+        eprintln!("usage: daimon-entry rollback-safe <config.json>");
+        return 2;
+    };
+    let answer = std::fs::read(path)
+        .map_err(|e| e.to_string())
+        .and_then(|b| serde_json::from_slice::<Config>(&b).map_err(|e| e.to_string()))
+        .and_then(|config| {
+            let store =
+                Store::read_only(&config.dir.join("core.sqlite")).map_err(|e| e.to_string())?;
+            let mut core_config = core_config(&config);
+            // Read-only: no output directory is made.
+            core_config.adapter.outputs = None;
+            let core = daimon_core::engine::Core::inspect(store, core_config, Timestamp::now())
+                .map_err(|e| e.to_string())?;
+            Ok(core.goals_waiting_behind_routine())
+        });
+    match answer {
+        Ok(goals) => {
+            println!(
+                "{}",
+                json!({ "safe": goals.is_empty(), "goals_waiting_behind_routine": goals })
+            );
+            if goals.is_empty() { 0 } else { 3 }
+        }
+        Err(e) => {
+            println!("{}", json!({ "safe": false, "error": e }));
+            4
+        }
     }
 }
 
@@ -901,14 +947,42 @@ mod tests {
     use super::*;
     use daimon_core::Effect;
 
-    fn config() -> Config {
-        serde_json::from_value(json!({
+    /// `daimon-entry rollback-safe`: the stopped entry's store, read-only;
+    /// 0 when nothing waits behind routine work, 4 (never 0) when there is no
+    /// config or store to read, 2 without a config.
+    #[test]
+    fn rollback_safe_answers_from_the_store_or_refuses() {
+        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let mut c = config_json();
+        c["dir"] = json!(dir.path());
+        let path = dir.path().join("entry.json");
+        std::fs::write(&path, c.to_string()).unwrap_or_else(|e| panic!("{e}"));
+        let p = path.display().to_string();
+        assert_eq!(rollback_safe(Some(&p)), 4, "no store yet");
+        assert!(!dir.path().join("core.sqlite").exists(), "nothing created");
+        let config: Config = serde_json::from_value(c).unwrap_or_else(|e| panic!("{e}"));
+        let store = Store::open(&dir.path().join("core.sqlite")).unwrap_or_else(|e| panic!("{e}"));
+        let mut core =
+            daimon_core::engine::Core::open(store, core_config(&config), Timestamp::now())
+                .unwrap_or_else(|e| panic!("{e}"));
+        prepare(&mut core, &config, None).unwrap_or_else(|e| panic!("{e}"));
+        drop(core);
+        assert_eq!(rollback_safe(Some(&p)), 0);
+        assert_eq!(rollback_safe(Some("/nonexistent/entry.json")), 4);
+        assert_eq!(rollback_safe(None), 2);
+    }
+
+    fn config_json() -> serde_json::Value {
+        json!({
             "dir": "/tmp/x", "adapter": {"program": "a", "profile": "p"},
             "conversation": {"id": "100:8", "name": "Rewrite", "harness": "h"},
             "flag_store": "/tmp/f", "telegram": "http://127.0.0.1:1/bot", "status": "127.0.0.1:0",
             "ready_file": "/tmp/r", "human": "100", "being": "b", "embodiment": "e"
-        }))
-        .unwrap_or_else(|e| panic!("{e}"))
+        })
+    }
+
+    fn config() -> Config {
+        serde_json::from_value(config_json()).unwrap_or_else(|e| panic!("{e}"))
     }
 
     fn new_home(config: &Config) -> NewConversation {
