@@ -427,6 +427,23 @@ def background_moves(p):
     assert not list(w.state.glob('seat-cut-*.json')), 'kept after Claude read it'
 
 
+def init_keeps_running_work(p):
+    """Claude says init with every prompt: a second ordinary request on the
+    same process does not tell the core that its running task ended
+    (SabioAstra, #1801 r2, point 2). It stays listed until it really ends."""
+    w = p.worker()
+    w.opened()
+    texts(w.run('t1', 'Long [fixture:background=9000,task_type=local_agent]'))
+    pid = int((w.state / 'claude.pid').read_text())
+    texts(w.run('t2', 'Second'))
+    texts(w.run('t3', 'Third'))
+    w.wait('background', 0.5)
+    assert int((w.state / 'claude.pid').read_text()) == pid, 'another Claude'
+    lists = [e['tasks'] for e in seen(w, 'background')]
+    first = lists.index(['work (local_agent)'])
+    assert all(t == ['work (local_agent)'] for t in lists[first:]), lists
+
+
 def finished_work_is_not_cut(p):
     """The cut uses the list of background tasks the core is told of (#1798):
     a task that finished (its notification) before the seat ran out is not
@@ -1192,6 +1209,7 @@ CHECKS = [
     ('no other way to pay reaches Claude', no_other_payment),
     ('a goal goes on on another seat', goal_moves),
     ('background work on a seat that is out is cut, and the session moves (#1794)', background_moves),
+    ('a repeated init leaves the running task listed', init_keeps_running_work),
     ('a finished task is not cut; the running one is told by its ids', finished_work_is_not_cut),
     ('a turn that background work woke on a seat that is out is cut', own_turn_cut),
     ('no seat to move to: the earliest reset, nothing cut', nowhere_to_move),

@@ -169,6 +169,25 @@ fn the_end_of_a_cut_claude_ends_its_background_work() {
     assert!(sdk.exited(8).is_empty());
 }
 
+/// Claude says `system/init` with every prompt on the same process: it does
+/// not end the tasks that still run (#1801 review r2, point 2). A new
+/// process starts with none.
+#[test]
+fn a_repeated_init_keeps_the_running_tasks() {
+    let mut sdk = Sdk::default();
+    sdk.background_frame(&json!({
+        "type": "system", "subtype": "background_tasks_changed",
+        "tasks": [{ "task_id": "t1", "task_type": "local_agent", "description": "Review" }],
+    }));
+    let init = json!({ "type": "system", "subtype": "init", "capabilities": [] });
+    assert_eq!(
+        background(&sdk.frame(&init)),
+        vec![vec!["Review (local_agent)".to_string()]]
+    );
+    sdk.background.clear(); // as `start` leaves it for a new process
+    assert_eq!(background(&sdk.frame(&init)), vec![Vec::<String>::new()]);
+}
+
 fn echo(blocks: &[&str], text: &str) -> bool {
     let blocks: Vec<String> = blocks.iter().map(|b| (*b).to_string()).collect();
     echoes(&blocks, text)
