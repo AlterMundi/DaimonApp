@@ -1089,6 +1089,29 @@
             "name"
           ],
           "type": "object"
+        },
+        {
+          "description": "Tell the conversation's human something, on its home surface (1.14,\n#1823 P10): only from a turn that carries attention originals, the\ninternal reaction to what attention found. The same `key` in the same\nconversation is the same notice, told once: asked again, the reply\nnames the first. Bounded in size, per turn and per hour.",
+          "properties": {
+            "key": {
+              "description": "The notice's identity within the conversation (for example the\nattention member it is about).",
+              "type": "string"
+            },
+            "op": {
+              "const": "tell_human",
+              "type": "string"
+            },
+            "text": {
+              "description": "What the human reads.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "op",
+            "text",
+            "key"
+          ],
+          "type": "object"
         }
       ]
     },
@@ -1149,6 +1172,11 @@
           "const": "goal_changed",
           "description": "The call comes from a continuation of a goal revision that is no\nlonger current: the goal was replaced or cleared while the turn ran.\nNothing was changed (review of #1798, round 4).",
           "type": "string"
+        },
+        {
+          "const": "too_many",
+          "description": "The call's bound is spent: as many notices as a turn or an hour\nallows were told (1.14, #1823 P10). Nothing was reserved.",
+          "type": "string"
         }
       ]
     },
@@ -1183,6 +1211,17 @@
             "reply": {
               "const": "ok",
               "type": "string"
+            },
+            "told": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/DeliveryId"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The notice a `tell_human` call reserved, or the one its key\nalready named (1.14, #1823 P10)."
             },
             "topic": {
               "anyOf": [
@@ -1223,6 +1262,10 @@
     },
     "ConversationId": {
       "description": "A conversation (today: a topic). Stable across harness changes (C2).",
+      "type": "string"
+    },
+    "DeliveryId": {
+      "description": "One published part to one destination.",
       "type": "string"
     },
     "Descriptor": {

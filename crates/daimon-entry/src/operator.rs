@@ -40,7 +40,7 @@ pub(crate) fn control_secret(config: &Config) -> Result<Option<String>, String> 
 }
 
 /// Whether the header carries the secret (compared in constant time).
-fn authorized(secret: &str, header: Option<&str>) -> bool {
+pub(crate) fn authorized(secret: &str, header: Option<&str>) -> bool {
     let Some(given) = header.and_then(|h| h.strip_prefix("Bearer ")) else {
         return false;
     };
@@ -205,7 +205,7 @@ fn cli_inner(args: &[String]) -> Result<String, (i32, String)> {
 }
 
 /// The status port the running entry wrote to its `ready_file`.
-fn ready_status(ready: &Path) -> Result<String, String> {
+pub(crate) fn ready_status(ready: &Path) -> Result<String, String> {
     let text = std::fs::read(ready).map_err(|e| format!("ready file {}: {e}", ready.display()))?;
     let v: Value = serde_json::from_slice(&text)
         .map_err(|e| format!("ready file {}: {e}", ready.display()))?;

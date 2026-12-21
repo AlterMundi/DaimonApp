@@ -39,6 +39,10 @@ fn tools() -> Value {
               "visibility": { "type": "string", "enum": ["private", "shared"] } }), &["to", "question"]) },
         { "name": "create_topic", "description": "Create a topic on this conversation's surface (a Telegram forum topic in its chat), owned by the new core from its first moment. No human message is needed. The reply names the creation; how it ended (the new topic's thread, a refusal, or an unknown outcome) comes back to this conversation as a message of the core. Provisioning its entry is a separate host step.", "annotations": writes,
           "inputSchema": obj(json!({ "name": { "type": "string", "maxLength": 128 } }), &["name"]) },
+        { "name": "tell_human", "description": "Tell this conversation's human something, on the surface they use (Telegram, or DaimonApp when they last wrote from the app). Only in a turn that reacts to attention (heartbeat, alerts, reports): its answer goes nowhere a human reads, so use this when they must know. The same key is told once: use the attention member's key, or your own stable name for the finding. At most 3 a turn and 12 an hour. The reply names the notice; it is sent once and never repeated, even if its receipt is lost.", "annotations": writes,
+          "inputSchema": obj(json!({
+              "text": { "type": "string", "maxLength": 3500, "description": "What the human reads, in their language." },
+              "key": { "type": "string", "maxLength": 256, "description": "The notice's identity in this conversation." } }), &["text", "key"]) },
         { "name": "status", "description": "Check that this session's adapter is reachable.", "annotations": reads,
           "inputSchema": obj(json!({}), &[]) },
     ])

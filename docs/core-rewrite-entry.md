@@ -24,6 +24,7 @@ core (`crates/daimon-core`) for the conversations the engine flag names
 | Signed conversation publications to the tribe (#1829) | The old engine's `[interaction.matrix_publication]`, with the same code: `crates/daimon-publication`, which the old engine's store (`src/store/matrix/publication.rs`) now also calls. With `matrix_publication` (surface, audience, signing custody, as in the Gateway) and `publication_socket` the entry serves an owner-only Unix socket (0600 in a 0700 directory, peer uid checked) that speaks the Gateway control socket's envelope and its `matrix publication` commands (`status`, `completion-status`, `commit`, `complete`, `inspect`, `confirm`, `retire`, `list`), the ones the Matrix body's `ConversationJournalTransport` sends. The journal is `publications.sqlite` in the entry's directory: the exact request is retained and its receipt body committed before it is signed, a repeat gets the same signed receipt, a conflict is refused, confirmed copies retire a day after their deadline behind a fence that never lets a retired request back, pending ones stay pinned (4,096 parts, 64 MiB). Its binding is the paired human, the conversation and its current core session. A new publication is refused while the human's Stop or a handover holds the conversation, decided in the same step as its commit, never from an earlier read: the entry takes the conversation's direct admission in the flag store (refused while an earlier item such as a Stop admitted while the entry was down waits in the journal, or a handover is in progress; held, it keeps a handover from reaching rest), then reads the core's Stop, holds and current session and commits on the host's thread. Before the start gate opens (every Stop the journal held at start applied) nothing new is committed. A repeat still gets its receipt, and receipts, confirmations and the list are served throughout. A durable publication hold, independent of the flag lease (#1829 rollback): `daimon-entry publication-hold <config.json> status | acquire|drain|close|release CUTOVER_ID` places, switches or lifts the journal's own attributed hold in `publications.sqlite`, with the entry running or not, and prints it as read back. It survives a lapsed handover lease and a restart, leaves the conversation where it is and its ordinary inputs flowing, and is checked inside the commit's transaction: `closed` refuses every new part, `drain` admits only a completion of a pinned group's missing part, and repeats, receipts, confirmations and the list are served throughout. Only the cutover id that placed it changes or lifts it; an absent hold releases as success. Across releases it fails closed: the table exists only in the standalone journal, with a trigger that refuses the insert of any part the hold forbids, so an entry of an earlier release that knows nothing of the hold (147b6866, review of #1862) is refused and adds no row; `daimon-entry rollback-check` names a hold as a blocker, and a hold is never released to let a downgrade through. Unit tests over a real core host and flag store: a Stop, a handover hold and a session renewal between the read and the write, a pending startup Stop, a begun handover, and admission staying closed under the publication hold after a handover lease lapses and the journal reopens. Journey `tests/core_journeys/j_publication.py` (P5: the hold across releases; with `DAIMON_PREVIOUS_ENTRY` the earlier entry is refused by the journal) |
 | The conversation in DaimonApp and the Mini App (#1827) | The paired human's integrator stream, the one the dashboard already reads (`integrator_stream` in the old Gateway's store, `GET /api/gateway/v1/stream`). With `app_stream: {"store": PATH}` the entry writes what the paired human saw in the topic into that table: the people's messages posted there and their phases (one row per attempt's turn, so a retry is not folded into the refused turn), the answers and notices posted there for everyone or for that human, and the running and final status of the turns that serve or answer them, under the session of the conversation's key that the paired human created and may still use (the dashboard's own binding), with its own source names (`core_originals`, `core_deliveries`, `core_turns`). Nothing internal is copied: no session, module or consultation original, no return to a conversation, no part for another human, no turn that serves only those; a topic session without the human's binding gets no row. A reply is written only once Telegram acknowledged it (or the human settled it as seen): a pending, sending, uncertain or dismissed one is not. Each original is answered by its own publication receipt (the last part of its answer acknowledged), in a status of its own (`ID:answered:TURN`); for these sources the workspace completes an original by that status alone, never by a later reply, a shared turn or a notice. A reply carries its turn only when it answers, and nothing that changes after it is written (the originals it covers can grow when a steer is acknowledged late), so a restart replays it without conflict. One sequence keeps the app's cursor, pages and topic filter unchanged; the workspace reads the phases and turn statuses as it reads the Gateway's (`dashboard/web/integrator-stream.js`). Every key is scoped by the human and the conversation (`HUMAN/CHAT:THREAD/LOCAL`), since each core counts its own ids from 1 and the table's unique `(source, key, kind)` spans every topic. A row found as it is, is a replay (a restart writes the history again and adds nothing); a key holding something else is a conflict, logged and not taken as written. Only ids of this core's own id space are written: what a handover translated from the old engine is already there under the old engine's sources. A DaimonApp original and its `web` answers are the Gateway's rows (#1785) and are not written again. No table the Gateway acts on is touched, and the store is never created. Rollback: remove `app_stream` from the entry's configuration; any repair of rows is scoped to the proven affected `HUMAN/CHAT:THREAD/` keys, never by source alone. Until #1787 gives the app a reader of the new core. Journey `tests/core_journeys/j_app_stream.py` |
 | Topics a conversation creates (#1778) | The controller's `create_topic {name}` (an MCP tool), from any turn of the conversation, with no human original: the core records the creation at once (`requested`); the entry, after every reply owed and within the same pacing, bot budget and 429 hold as a reply, marks it `creating`, posts `createForumTopic` in its own chat through the relay, records the new topic's owner as the new engine in the flag store (`assign CHAT:THREAD new`) before the conversation hears of it, and reports `created {thread}`; a refusal is `failed`, a lost answer (or a restart while posting) is `uncertain`, never posted again. A Stop withdraws a creation not posted yet; one being posted keeps its answer, except that an answer proving it was never posted (a 429, no connection) withdraws it then, a Resume in between included. On a start the writer waits until the ingress has drained the journal and applied every Stop in it, so it never posts ahead of a Stop admitted while the entry was down. However it ends, the conversation is told once with a message of the core. The relay lets `createForumTopic` only in its chat, with a name and an optional icon. Provisioning the new topic's entry is a host step (a state directory with `entry.json`, `mcp-servers.json` with DMK for the topic's harness ([below](#dmk-of-a-topic-one-body-per-harness)) and `relay.env`, its two units ([below](#the-entrys-units)) and its door, and the door in the Gateway's `[engine_flag] doors` while the old engine runs). Journey `tests/core_journeys/j_topics.py` |
+| Telling the human from attention (#1823 P10, contract 1.14) | The controller's `tell_human {text, key}` (an MCP tool), only from the turn of an attention original (the internal reaction, `answer: internal`), naming itself: any other turn, a call outside a turn, an ended turn or an arbiter is `out_of_scope`, and a stopped conversation is `paused`. The call's own commit reserves one notice delivery for the conversation's home: where the human last wrote (DaimonApp, through the Gateway, when that was the app), else its own Telegram topic. The same key in the same conversation is the same notice: asked again, in any later turn, the reply names it and nothing is posted. The writer marks it `sending` before it posts; a lost answer is `uncertain`, never posted again, settled by a late receipt under the same delivery id (the Gateway's) or by the human. Bounded: 3500 characters, a 256-byte key, 3 notices a turn and 12 an hour per conversation (`too_many`, nothing reserved). The Matrix reply to a message is the `matrix_inbox` source's own obligation; a notice is never echoed there. Journey `tests/core_journeys/j_attention_entry.py` A11–A13 |
 | Files a turn made (#1555) | Deliveries of the core after the text (A.3, *Files*): a PNG or JPEG up to 10 MB as `sendPhoto`, anything else, or a picture Telegram refuses with a 400, as `sendDocument` (a POST of its own, under the pacing and the bot's budget), through the same relay, which lets an upload only into its own chat and thread. A lost answer leaves the file `uncertain`: told, never sent again by itself. Journey `tests/core_journeys/j_files.py` |
 | A goal that outlives a restart | The core's goal and its pre-continuation check (B4). A goal continues only when the harness's stop hook asks, and no stop hook outlives the process: so when the core opens (an upgrade, a crash, an idle-gated restart), and when a worker that served goes away on its own, every active goal is marked to be resumed by the core itself. Once the session's new worker has opened and the conversation is idle (no turn, nothing queued), the core runs the same check a stop hook's request gets (paused, cleared, stopped, held, fenced, braked or a human message pending: no resume; held or busy: it waits) and starts a turn of kind continuation with the prompt the kit gives a granted continuation, `Continue working on the goal: OBJECTIVE` (now one function, `contract::continuation_prompt`), authored `core`, answered at the conversation's home. Once per idle period: any turn that starts (a queued message, a continuation the stop hook asked for) takes its place, a request beside it is refused as busy, and the loop brake counts it as any continuation, so restarts are no way around the brake. Refused before work it is tried again after the core's retry backoff (or the reset); a Stop drops it. Only harnesses that declare a native goal are resumed. The mark is not stored: the next open derives it again. Tests `crates/daimon-core/tests/goal_resume.rs`; journey `tests/core_journeys/j_goal_resume.py` |
 | Requests across engines | The obligation ledger (ADR 0008, r8-r12) in both directions (below) |
@@ -199,6 +200,120 @@ person can read while you work: what you understood and what you will do." A
 tool call closes the message written before it, which goes out at once as a
 message of the turn (contract 1.7) and reaches Telegram as a progress message.
 Journey `tests/core_journeys/j_emulated_steer.py`.
+
+## Attention (#1823 P3, `src/attention.rs`)
+
+With `attention` in its config, the entry runs the shared driver of
+`modules/attention` for its conversation. This is the same loop as the test
+entry. Attention is **off until a machine-checked transfer proof exists**,
+and the entry checks that proof itself. The proof has four parts:
+
+1. The flag names this core the owner, at owner revision *r*.
+2. The conversation's attention record holds a *verified*, not given back,
+   import receipt for the configured `transfer` (held producer `old`, hold
+   `generation` and source `binding`), imported under owner revision *r*
+   and bound to the digest of the configured sources. A receipt verified
+   for another feed authorizes nothing.
+3. The configured `authority.original_ref` names a human original of this
+   conversation that the core retains (its id or its surface dedup key):
+   attention is never self-authorized.
+4. The flag store's producer hold is *taken* for this core at *r*
+   (`FlagStore::take_hold`). This checks in one transaction that the hold is
+   published and not released, at that generation and binding, with no
+   handover in progress, and that the old producer has no admission in
+   flight: it is held *and drained*. From its publication until its release
+   the held producer gets no new bridge reservation.
+
+While the proof is missing, stale or unreadable, attention stays off. The
+reason shows in `/v1/health` under `attention`, and the proof is checked
+again every two seconds. Health is computed at read time: an owner that
+moved, or a receipt that no longer authorizes, reads `off` at once.
+
+While attention is active:
+
+- The old producer's hold cannot be released: the flag refuses.
+- Activation, each step, each control and the hand-back take one exclusive
+  right in the entry, and each step runs under a direct admission whose
+  owner revision must still be *r*. If the conversation moves, attention
+  turns off.
+- Every step and control checks inside its commit that the record it writes
+  still holds the active receipt for exactly the configured sources.
+- Each source's instructions file is kept, exact, in the content store, and
+  every batch of the source attaches it.
+
+Giving the transfer back is the `give_back` control. It needs attention
+paused with nothing pending. It *retires* the receipt in the same commit
+(it never verifies or authorizes again) and keeps the work in the record;
+then it gives back the take of the hold. If that second write fails, or the
+entry stops between the two, the entry completes it at its next check
+without needing an admission. Then `export` writes the work as a reverse
+inventory and records its digest. The record accepts a new forward import
+only when that inventory names this digest in `retires` (the other engine
+imported and verified it, then handed the work forward again).
+
+```json
+"attention": {
+  "authority": {"by": "…", "original_ref": "…", "note": "…"},
+  "transfer": {"producer": "old", "generation": 1, "binding": "…"},
+  "answer": "internal",
+  "interval_ms": 30000, "max_wakes_per_hour": 12,
+  "sources": [{"id": "incidents", "kind": "report_file", "path": "/abs/report.json",
+               "pointers": ["/incidents"], "projection": "incident_set",
+               "instructions_file": "/abs/incidents.md"}]
+}
+```
+
+- **Configuration.** `answer` is `internal`, the only value. `authority` is
+  carried in every batch as its provenance. Each `instructions_file` is read
+  at start, pinned by its digest and kept in the content store. A
+  configuration the entry cannot honour refuses the start.
+- **Inventory** (`daimon.attention-inventory/v2`,
+  `modules/attention/src/transfer.rs`). It names every configured source
+  (an empty baseline is explicit). Each item carries the significant
+  revision last offered, its severity, episode, transition, opening instant
+  and reminders, so an unchanged baseline stays silent, a change between the
+  export and the first read is offered, and no reminder comes early. Offers
+  and unreconciled batches travel whole (pins and kept payloads included),
+  with each source's unsignalled gap and collection fields, the pause, the
+  control generation and the wake charges of the current window. Every file
+  the work names is listed by digest and size; its bytes travel beside the
+  inventory in `FILE.files/<hex>`. The whole inventory is checked before
+  anything is written: no repeated identity, every bound of the
+  configuration (offers within their share and backlog), every file present
+  and verified. A refused import changes nothing.
+- **Offline commands**, run while the entry is stopped; they take the writer
+  lock:
+  - `daimon-entry attention <config> import FILE` imports an inventory into
+    the record. The conversation must already be in the store: start the
+    entry once (attention stays off), stop it, then import.
+  - `verify FILE` marks the receipt verified only when the record holds
+    exactly that document, field by field, for this binding and sources, at
+    the current owner revision, with every file kept.
+  - `export --generation N --binding B --out FILE` writes the given-back
+    record as a reverse inventory, with its files in `FILE.files/`. It
+    refuses by name what it cannot carry.
+- **Controls of the running entry**, which need the operator's secret:
+  - `POST /v1/attention` with `{op: status | pause | resume | reconcile |
+    give_back, generation?, batch?, again?}`. A `source` is refused: pause
+    and resume act on the whole conversation.
+  - The same through `daimon-entry attention <config> status | pause |
+    resume --generation N | reconcile --batch ID [--again] --generation N |
+    give-back --generation N`.
+  - `GET /v1/attention` is the health.
+
+**Journey.** `tests/core_journeys/j_attention_entry.py`, on `daimon-entry`:
+
+- A1: it stays off at each missing piece of the proof, and says which.
+- A2: the baseline and a reword stay silent; a change is offered once; the
+  old producer cannot be released while attention is active.
+- A3: pause and resume follow the control generation, a source scope is
+  refused, and an inventory other than the one imported is never verified.
+- A4: giving back retires the receipt, completes after a stop between its
+  two writes, and exports.
+- A5–A10: a human message goes first, Stop holds attention, changes
+  coalesce behind a pending batch, a restart with live work neither replays
+  nor loses, a schedule offers its slots, and ownership loss turns attention
+  off at once.
 
 ## One writer
 

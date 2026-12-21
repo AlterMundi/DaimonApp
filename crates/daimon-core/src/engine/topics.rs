@@ -74,6 +74,7 @@ impl Core {
                 goal: None,
                 consultation: None,
                 topic: Some(existing.id.clone()),
+                told: None,
             };
         }
         let id = TopicCreationId::new(self.next_id("tc"));
@@ -104,6 +105,7 @@ impl Core {
             goal: None,
             consultation: None,
             topic: Some(id),
+            told: None,
         }
     }
 

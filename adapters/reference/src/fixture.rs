@@ -22,6 +22,7 @@
 //! | `goal_consult=CONV` | with `goal=`: the goal's first continuation consults CONV (#1778) |
 //! | `goal_clear` | clear it |
 //! | `create_topic=NAME` | ask the core to create a topic named NAME (#1778) |
+//! | `tell_human=TEXT` | tell the conversation's human TEXT (#1823 P10), under `tell_key=KEY` (default `fixture`) |
 //! | `hook_delay=MS` | the stop hook asks to continue only after MS |
 //! | `external=TEXT` | after the turn, someone types TEXT into the console |
 //! | `env_probe` | run a helper process with a stripped environment (F16) |
@@ -86,6 +87,8 @@ struct Directives {
     goal: Option<String>,
     goal_clear: bool,
     create_topic: Option<String>,
+    tell_human: Option<String>,
+    tell_key: Option<String>,
     hook_delay_ms: Option<u64>,
     external: Option<String>,
     env_probe: bool,
@@ -133,6 +136,8 @@ fn parse(text: &str) -> Directives {
                 "goal_consult" => d.goal_consult = Some(value),
                 "goal_clear" => d.goal_clear = true,
                 "create_topic" => d.create_topic = Some(value),
+                "tell_human" => d.tell_human = Some(value),
+                "tell_key" => d.tell_key = Some(value),
                 "hook_delay" => d.hook_delay_ms = value.parse().ok(),
                 "external" => d.external = Some(value),
                 "env_probe" => d.env_probe = true,
@@ -817,6 +822,21 @@ impl Fixture {
                 call,
                 turn: Some(turn.clone()),
                 op: ControllerOp::CreateTopic { name },
+            });
+        }
+        if let Some(text) = c.directives.tell_human.clone() {
+            let key = c
+                .directives
+                .tell_key
+                .clone()
+                .unwrap_or_else(|| "fixture".into());
+            let call = RequestId::new(self.next("call"));
+            self.calls.insert(call.clone(), turn.clone());
+            c.waiting += 1;
+            Self::emit(&AdapterEvent::ControllerCall {
+                call,
+                turn: Some(turn.clone()),
+                op: ControllerOp::TellHuman { text, key },
             });
         }
         if c.directives.env_probe {

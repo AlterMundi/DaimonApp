@@ -2477,6 +2477,10 @@ impl<B: Backend> Driver<B> {
                 }
             },
             "create_topic" => ControllerOp::CreateTopic { name: s("name") },
+            "tell_human" => ControllerOp::TellHuman {
+                text: s("text"),
+                key: s("key"),
+            },
             "consult" => ControllerOp::Consult {
                 to: ConversationId::new(s("to")),
                 question: s("question"),

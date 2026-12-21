@@ -28,7 +28,7 @@ pub struct ContractVersion {
 /// The contract version this core implements.
 pub const CONTRACT_VERSION: ContractVersion = ContractVersion {
     major: 1,
-    minor: 13,
+    minor: 14,
 };
 
 impl ContractVersion {
@@ -289,6 +289,18 @@ pub enum ControllerOp {
         /// The topic's name.
         name: String,
     },
+    /// Tell the conversation's human something, on its home surface (1.14,
+    /// #1823 P10): only from a turn that carries attention originals, the
+    /// internal reaction to what attention found. The same `key` in the same
+    /// conversation is the same notice, told once: asked again, the reply
+    /// names the first. Bounded in size, per turn and per hour.
+    TellHuman {
+        /// What the human reads.
+        text: String,
+        /// The notice's identity within the conversation (for example the
+        /// attention member it is about).
+        key: String,
+    },
 }
 
 /// What wakes a goal parked by `goal_wait`, relative to the call; the core
@@ -332,6 +344,10 @@ pub enum ControllerReply {
         /// A topic creation the call requested (#1778).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         topic: Option<crate::ids::TopicCreationId>,
+        /// The notice a `tell_human` call reserved, or the one its key
+        /// already named (1.14, #1823 P10).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        told: Option<crate::ids::DeliveryId>,
     },
     /// Refused, with a typed reason.
     Refused {
@@ -376,6 +392,9 @@ pub enum ControllerRefusal {
     /// longer current: the goal was replaced or cleared while the turn ran.
     /// Nothing was changed (review of #1798, round 4).
     GoalChanged,
+    /// The call's bound is spent: as many notices as a turn or an hour
+    /// allows were told (1.14, #1823 P10). Nothing was reserved.
+    TooMany,
 }
 
 /// How the harness answered a steer.
