@@ -238,6 +238,26 @@ pub enum ReviewTaskCadence {
 }
 
 impl ReviewTaskCadence {
+    /// The current slot's start and the previous slot's (UTC milliseconds),
+    /// as a `schedule` source of the new core names its slots (#1823 P6b).
+    pub(super) fn slot_starts_ms(self, now: DateTime<Utc>) -> (u64, u64) {
+        let day = now
+            .date_naive()
+            .and_hms_opt(0, 0, 0)
+            .map_or(0, |t| t.and_utc().timestamp_millis());
+        let (start, period) = match self {
+            Self::DailyUtc => (day, 24 * 3_600_000),
+            Self::TwiceDailyUtc => (
+                day + i64::from((now.hour() / 12) * 12) * 3_600_000,
+                12 * 3_600_000,
+            ),
+        };
+        (
+            u64::try_from(start).unwrap_or(0),
+            u64::try_from(start - period).unwrap_or(0),
+        )
+    }
+
     fn occurrence(self, now: DateTime<Utc>) -> String {
         let date = now.date_naive();
         match self {
@@ -247,7 +267,11 @@ impl ReviewTaskCadence {
     }
 }
 
-fn offer_revision(task: &HeartbeatReviewTask, checks: u32, now: DateTime<Utc>) -> Result<String> {
+pub(super) fn offer_revision(
+    task: &HeartbeatReviewTask,
+    checks: u32,
+    now: DateTime<Utc>,
+) -> Result<String> {
     use sha2::{Digest, Sha256};
     let value = if let Some(source) = &task.change_source {
         serde_json::to_vec(&(task, super::reports::snapshot(source)?.1))?

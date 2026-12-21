@@ -1,0 +1,4 @@
+{"receiving_scope": "tribe", "incidents": [
+  {"producer_id": "p", "incident_id": "x", "severity": "warning", "processing_state": "open", "summary": "disk filling"},
+  {"producer_id": "p", "incident_id": "y", "severity": "error", "processing_state": "resolved", "summary": "probe failed"}
+]}

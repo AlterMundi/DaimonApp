@@ -5,6 +5,7 @@ use serde_json::Value;
 
 pub(super) mod fence;
 mod readiness;
+mod transfer;
 
 pub(super) async fn execute(
     app: &App,
@@ -170,6 +171,7 @@ pub(super) async fn execute(
             "migration_hold_draining"
         });
     }
+    value["transfer"] = app.shared.store.heartbeat_transfer_status(human, entry)?;
     readiness::annotate(app, human, entry, &mut value).await;
     Ok(value)
 }
@@ -330,6 +332,16 @@ pub(super) async fn owner(app: &App, human: i64, args: &str) -> Result<Value> {
             cfg.human_id == human,
             "Heartbeat belongs to the configured paired human"
         );
+        // After a transfer the producer resumes only with a verified
+        // reverse inventory (or none needed); the flag hold is released
+        // with it (#1823 P6b, design §9.4 step 6).
+        transfer::release(
+            &app.shared.engine_flag,
+            &app.shared.store,
+            human,
+            cfg.entry(),
+            Utc::now().timestamp_millis(),
+        )?;
         fence::set_hold(
             &app.shared.store,
             human,
@@ -338,6 +350,21 @@ pub(super) async fn owner(app: &App, human: i64, args: &str) -> Result<Value> {
             Utc::now().timestamp_millis(),
         )?;
         return execute(app, human, cfg.entry(), HeartbeatCommand::Status).await;
+    }
+    if let Some(rest) = args.strip_prefix("transfer ") {
+        // The obligation transfer (#1823 P6b): owner only, while held.
+        let cfg = super::routing::profile(&app.shared)?;
+        anyhow::ensure!(
+            cfg.human_id == human,
+            "Heartbeat belongs to the configured paired human"
+        );
+        return transfer::command(
+            &app.shared.engine_flag,
+            &app.shared.store,
+            human,
+            cfg.entry(),
+            rest,
+        );
     }
     if let Some(rest) = args.strip_prefix("rebind-inbox ") {
         // The being's mailbox moved to another body: read the configured owner
@@ -433,7 +460,7 @@ pub(super) async fn owner(app: &App, human: i64, args: &str) -> Result<Value> {
             generation: generation.parse()?,
         },
         _ => bail!(
-            "Expected heartbeat status|pause [GENERATION]|resume GENERATION|migration-hold REASON|migration-release|select-review GENERATION CONTRACT_JSON|renew-window GENERATION PREVIOUS_EXPIRY_MS NEW_EXPIRY_MS|renew-observation GENERATION PREVIOUS_EXPIRY_MS NEW_EXPIRY_MS [MAX_CHECKS]|pause-lane LANE [GLOBAL_GENERATION LANE_GENERATION]|resume-lane LANE [GLOBAL_GENERATION] LANE_GENERATION|configure-resources GENERATION CONTRACT_JSON|configure-producer GENERATION CONTRACT_JSON"
+            "Expected heartbeat status|pause [GENERATION]|resume GENERATION|migration-hold REASON|migration-release|transfer (status|publish-hold|export PATH|import PATH|verify PATH|settle ID)|select-review GENERATION CONTRACT_JSON|renew-window GENERATION PREVIOUS_EXPIRY_MS NEW_EXPIRY_MS|renew-observation GENERATION PREVIOUS_EXPIRY_MS NEW_EXPIRY_MS [MAX_CHECKS]|pause-lane LANE [GLOBAL_GENERATION LANE_GENERATION]|resume-lane LANE [GLOBAL_GENERATION] LANE_GENERATION|configure-resources GENERATION CONTRACT_JSON|configure-producer GENERATION CONTRACT_JSON"
         ),
     };
     execute(

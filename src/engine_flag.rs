@@ -477,6 +477,48 @@ impl EngineFlag {
         )
     }
 
+    /// This engine's producer hold on the conversation (#1823 P6b), if one
+    /// was ever published; `None` too without a flag store.
+    pub(crate) fn producer_hold(
+        &self,
+        k: SessionKey,
+    ) -> Result<Option<daimon_engine_flag::ProducerHold>> {
+        Ok(self.with(|s| s.hold(&key(k), Engine::Old))?.flatten())
+    }
+
+    /// Publishes this engine's producer hold at `generation` over
+    /// `binding`. Publishing the same hold again (same generation and
+    /// binding, not released) is the same publication.
+    pub(crate) fn publish_hold(
+        &self,
+        k: SessionKey,
+        generation: u64,
+        binding: &str,
+        now: u64,
+    ) -> Result<daimon_engine_flag::ProducerHold> {
+        if let Some(h) = self.producer_hold(k)?
+            && h.generation == generation
+            && h.binding == binding
+            && h.held()
+        {
+            return Ok(h);
+        }
+        self.with(|s| s.publish_hold(&key(k), Engine::Old, generation, binding, now))?
+            .context("No engine flag store")
+    }
+
+    /// Releases this engine's producer hold at `generation`: refused while
+    /// the new core holds it taken and still owns the conversation.
+    pub(crate) fn release_hold(
+        &self,
+        k: SessionKey,
+        generation: u64,
+        now: u64,
+    ) -> Result<daimon_engine_flag::ProducerHold> {
+        self.with(|s| s.release_hold(&key(k), Engine::Old, generation, now))?
+            .context("No engine flag store")
+    }
+
     /// Direct admissions and bridge reservations this engine holds on the
     /// conversation now (0 without a flag for it).
     pub(crate) fn admissions_held(&self, k: SessionKey) -> Result<u64> {

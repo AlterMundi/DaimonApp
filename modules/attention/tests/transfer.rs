@@ -650,3 +650,83 @@ fn the_authority_resolves_to_a_retained_human_original() {
     let module = s.module("t", "a module's return");
     assert!(s.core.human_original(&c("t"), module.as_str()).is_none());
 }
+
+/// The old engine's export (#1823 P6b, the shared fixture
+/// `tests/fixtures/attention-transfer`) imports here whole and verifies
+/// clean: the module's own projection of the same report agrees with every
+/// item's revision (nothing the old producer offered is offered again),
+/// the unknown batch is unreconciled whole, and the inbox member's
+/// obligations are this record's (the offered original unreconciled in
+/// that batch, the uncertain reply never sent again, the counts passed).
+#[test]
+fn the_old_engines_export_matches_this_projection() {
+    use daimon_attention::inbox::{Handling, ReplyState};
+    let mut r = rig();
+    let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/attention-transfer");
+    std::fs::copy(fixtures.join("report.json"), r.dir.path().join("r.json")).unwrap();
+    let owner = daimon_attention::config::InboxOwner {
+        being_ref: format!("dm:being:v1:{}", "A".repeat(43)),
+        embodiment_id: "embodiment:source".into(),
+    };
+    r.config.sources.push(SourceConfig {
+        id: "tribe".into(),
+        kind: SourceKind::MatrixInbox {
+            command: vec!["/bin/false".into()],
+            owner,
+            channel_id: "tribe".into(),
+            timeout_ms: 1_000,
+            exclude: Vec::new(),
+        },
+        min_severity: None,
+        remind_after_ms: None,
+        every_crossing: true,
+        instructions_version: None,
+        instructions_bytes: None,
+    });
+    r.config.validate().unwrap();
+    let text = std::fs::read_to_string(fixtures.join("old-export.json"))
+        .unwrap()
+        .replace("CONVERSATION", "t")
+        .replace("BINDING", "b");
+    let mut inv: Value = serde_json::from_str(&text).unwrap();
+    // The old test normalizes the export instant to 0.
+    for item in inv["sources"]["incidents"]["items"].as_array_mut().unwrap() {
+        if item["open"] == json!(true) {
+            item["opened_at"] = json!(r.s.now - 1_000);
+        }
+    }
+    r.import(&inv, 3).unwrap();
+    assert!(r.verify(&inv, 3).clean);
+    let b = r.body();
+    let inbox = b.sources["tribe"].inbox.as_ref().unwrap();
+    assert_eq!((inbox.cursor, inbox.own, inbox.excluded), (6, 1, 1));
+    let handling: Vec<_> = inbox.messages.values().map(|m| m.handling).collect();
+    assert_eq!(
+        handling,
+        vec![
+            Handling::Unreconciled,
+            Handling::Waiting,
+            Handling::Reviewed
+        ]
+    );
+    assert!(inbox.messages.values().any(|m| {
+        m.reply
+            .as_ref()
+            .is_some_and(|r| matches!(r.state, ReplyState::Uncertain { .. }))
+    }));
+    assert_eq!(b.unreconciled.len(), 1);
+    let stepped = r.step().unwrap();
+    let b = r.body();
+    assert!(
+        b.backlog.iter().all(|o| o.source != "incidents")
+            && b.pending
+                .iter()
+                .flat_map(|p| p.members.iter())
+                .all(|o| o.source != "incidents"),
+        "the old engine's baseline was offered again: {:?} {:?}",
+        b.backlog,
+        stepped.admitted
+    );
+    assert_eq!(b.sources["incidents"].items.len(), 2);
+}

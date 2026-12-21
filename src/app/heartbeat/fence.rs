@@ -108,7 +108,7 @@ impl Epoch {
     }
 }
 
-fn writes() -> std::sync::MutexGuard<'static, ()> {
+pub(super) fn writes() -> std::sync::MutexGuard<'static, ()> {
     WRITES
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
