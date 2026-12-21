@@ -375,7 +375,7 @@ def goal_moves(p):
     assert p.pin(native) != origin
 
 
-NOTE = 'Stopped when this session moved to another Claude account'
+NOTE = 'this session moved to another Claude account'
 
 
 def noted(w):
@@ -475,6 +475,43 @@ def finished_work_is_not_cut(p):
     assert '<task-id>task-bg-' in note and '<tool-use-id>bg-' in note, note
     assert lists()[-1] == [], lists()
     told_late(w, 't1')
+
+
+def completed_while_the_broker_is_asked(p, also_long):
+    """A task completes while the broker is asked for a seat, before the cut
+    (#1801 review r2, point 1): its completion wins. It is never told as
+    killed or to be started again; a task still running is, by its ids."""
+    w = p.worker()
+    native = w.opened()
+    if also_long:
+        texts(w.run('t0', 'Long [fixture:background=60000,task_type=local_agent]'))
+    texts(w.run('t1', 'Short [fixture:background=2500,wake=notice]'))
+    origin = p.pin(native)
+    marker = p.seat(origin) / 'notified'
+    pid = int((w.state / 'claude.pid').read_text())
+    p.old_engine_saw(origin, p.limit(origin, 600))
+    with p.held() as asked:
+        w.send(*turn('t2', 'Second'))
+        asked()
+        assert not marker.exists(), 'it completed before the lookup'
+        until('the short task did not complete', marker.exists, 20)
+    out = w.wait('outcome', 30, turn='t2')
+    assert out and out['result']['result'] == 'completed', out
+    assert p.pin(native) != origin and not runs(pid)
+    done, = marker.read_text().split()
+    note, = noted(w)
+    blocks = note.split('<task-notification>')[1:]
+    short = [b for b in blocks if f'<task-id>{done}</task-id>' in b]
+    assert len(short) == 1, note
+    assert '<status>completed</status>' in short[0] and 'Start it again' not in short[0], note
+    assert 'killed' not in short[0] and 'do not start it again' in short[0], note
+    long_ = [b for b in blocks if done not in b]
+    if also_long:
+        assert len(long_) == 1 and '<status>killed</status>' in long_[0], note
+        assert 'work (local_agent)' in long_[0] and '<tool-use-id>bg-' in long_[0], note
+    else:
+        assert not long_ and 'Start it again' not in note, note
+    assert times(w, 'Second') == 1, w.history()
 
 
 def stopped_before_commit(p):
@@ -1210,6 +1247,9 @@ CHECKS = [
     ('a goal goes on on another seat', goal_moves),
     ('background work on a seat that is out is cut, and the session moves (#1794)', background_moves),
     ('a repeated init leaves the running task listed', init_keeps_running_work),
+    ('a task that completes while the broker is asked is not told as killed',
+     functools.partial(completed_while_the_broker_is_asked, also_long=False)),
+    ('... nor beside a running one, which is', functools.partial(completed_while_the_broker_is_asked, also_long=True)),
     ('a finished task is not cut; the running one is told by its ids', finished_work_is_not_cut),
     ('a turn that background work woke on a seat that is out is cut', own_turn_cut),
     ('no seat to move to: the earliest reset, nothing cut', nowhere_to_move),

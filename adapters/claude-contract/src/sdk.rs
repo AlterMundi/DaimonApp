@@ -3,11 +3,13 @@
 use std::collections::{HashMap, VecDeque};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
-use daimon_adapter_kit::{End, Kit, Native, OpenReq, Picture, Proc, SteerAnswer, bridge};
+use daimon_adapter_kit::{
+    End, Kit, Msg, Native, OpenReq, Picture, Proc, SteerAnswer, Waited, bridge,
+};
 use daimon_core::ids::{AttemptId, ConversationId};
 use daimon_core::model::Spend;
 use serde_json::{Value, json};
@@ -379,24 +381,33 @@ impl Sdk {
             self.cut_file.as_deref(),
         );
         let cut_generation = &mut self.cut_generation;
+        let mut outgoing = None;
         let cut = |c: &Cut| {
             // What ran is kept on the disk first, from the list of background
-            // tasks Claude gave (#1798): the new Claude is told of it whenever
-            // it starts, by this worker or the next one. Work that cannot be
-            // kept is not ended.
+            // tasks Claude gave (#1798), each as not settled yet: the new
+            // Claude is told of it whenever it starts, by this worker or the
+            // next one. Work that cannot be kept is not ended.
             let file = file.ok_or("no place to keep it")?;
             keep_cut(file, c, background, turning).map_err(|e| e.to_string())?;
             // Claude ends with its background work (the bridge's tree, or
             // Claude's own children with it) before its history is copied.
             // That work is over: the core hears it as that process ends.
+            let tasks = std::mem::take(background);
             if let Some(mut p) = proc.take() {
                 *cut_generation = Some(p.generation);
                 p.kill();
+                outgoing = Some((p.generation, tasks));
             }
-            background.clear();
             Ok(())
         };
-        match pool.take(&mut kit.args, &session, cut) {
+        let taken = pool.take(&mut kit.args, &session, cut);
+        // What that process said of its tasks before it ended, while the
+        // broker was asked, is read now, before anything tells the new
+        // Claude of the cut (#1801 review r2).
+        if let (Some((generation, tasks)), Some(file)) = (outgoing, self.cut_file.as_deref()) {
+            settle_cut(kit, file, generation, tasks);
+        }
+        match taken {
             Ok(Taken { moved, transcript }) => {
                 if moved {
                     self.proc = None;
@@ -968,42 +979,181 @@ impl Sdk {
 }
 
 /// Keeps what a move cut, added to what an earlier one cut and nobody told
-/// yet. Nothing is kept when nothing was cut.
+/// yet. Nothing is kept when nothing was cut. Each task is kept as not
+/// settled: the process may still tell its end before it is gone.
 fn keep_cut(file: &Path, cut: &Cut, tasks: &[Task], turning: bool) -> std::io::Result<()> {
     if tasks.is_empty() && !turning {
         return Ok(());
     }
-    let mut kept = std::fs::read_to_string(file)
-        .ok()
-        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
-        .unwrap_or_else(|| json!({ "tasks": [] }));
+    let mut kept = read_cut(file).unwrap_or_else(|| json!({ "tasks": [] }));
     kept["why"] = json!(cut.why);
     kept["reply"] = json!(turning || kept["reply"] == true);
-    let list = kept["tasks"]
-        .as_array_mut()
-        .map(std::mem::take)
-        .unwrap_or_default();
-    let mut list: Vec<Value> = list;
+    let mut list = kept_tasks(&mut kept);
     for t in tasks {
         if !list.iter().any(|k| k["task"] == t.id.as_str()) {
-            list.push(json!({ "task": t.id, "tool": t.tool, "described": t.described }));
+            list.push(
+                json!({ "task": t.id, "tool": t.tool, "described": t.described,
+                              "state": UNSETTLED }),
+            );
         }
     }
     kept["tasks"] = json!(list);
+    write_cut(file, &kept)
+}
+
+/// A task the cut process may still have finished: what it is told as until
+/// that process's own frames say otherwise.
+const UNSETTLED: &str = "unsettled";
+
+/// How long the frames of a cut process are read for, up to its end.
+const SETTLE: Duration = Duration::from_secs(5);
+
+fn read_cut(file: &Path) -> Option<Value> {
+    let text = std::fs::read_to_string(file).ok()?;
+    serde_json::from_str::<Value>(&text).ok()
+}
+
+fn kept_tasks(kept: &mut Value) -> Vec<Value> {
+    kept["tasks"]
+        .as_array_mut()
+        .map(std::mem::take)
+        .unwrap_or_default()
+}
+
+fn write_cut(file: &Path, kept: &Value) -> std::io::Result<()> {
     let new = file.with_extension("tmp");
     std::fs::write(&new, kept.to_string())?;
     std::fs::rename(&new, file)
 }
 
+/// A frame of Claude's about its background tasks.
+fn task_frame(v: &Value) -> bool {
+    v["type"] == "system"
+        && (v["subtype"] == "task_notification" || v["subtype"] == "background_tasks_changed")
+}
+
+/// What the cut process said of its tasks, through its end (#1801 review
+/// r2): frames queued while the broker was asked are read before the cut is
+/// told. A completion wins: that task is told as ended, never as killed. A
+/// task still listed when the process ended was killed by the cut. Where the
+/// end does not come in time, the tasks stay unsettled: told as possibly
+/// finished, never as surely failed. The other frames of that process stay
+/// in the stream, its end included.
+fn settle_cut(kit: &mut Kit, file: &Path, generation: u64, mut tasks: Vec<Task>) {
+    let deadline = Instant::now() + SETTLE;
+    // Each task that ended, with its notification where one came.
+    let mut ended: Vec<(String, Value)> = Vec::new();
+    let complete = loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        let got = kit.wait_msg(
+            left,
+            |m| matches!(m, Msg::Native { generation: g, value } if *g == generation && task_frame(value)),
+            |m| matches!(m, Msg::NativeExit { generation: g } if *g == generation),
+        );
+        match got {
+            Waited::Took(Msg::Native { value, .. }) => {
+                settle_frame(&value, &mut tasks, &mut ended);
+            }
+            Waited::Took(_) => {}
+            Waited::Ended => break true,
+            Waited::Timeout => break false,
+        }
+    };
+    if !complete {
+        eprintln!("the cut Claude did not end in time: its tasks are told as possibly finished");
+    }
+    if let Err(e) = settle_kept(file, &tasks, &ended, complete) {
+        // The record stays as kept: unsettled, so nothing is told as failed.
+        eprintln!("what the move cut could not be settled: {e}");
+    }
+}
+
+/// One frame of the cut process about its tasks.
+fn settle_frame(v: &Value, tasks: &mut Vec<Task>, ended: &mut Vec<(String, Value)>) {
+    if v["subtype"] == "background_tasks_changed" {
+        let now = background_tasks(&v["tasks"]);
+        for t in tasks.iter() {
+            if !now.iter().any(|n| n.id == t.id) && !ended.iter().any(|(id, _)| *id == t.id) {
+                ended.push((t.id.clone(), Value::Null));
+            }
+        }
+        for n in now {
+            if !tasks.iter().any(|t| t.id == n.id) {
+                tasks.push(n);
+            }
+        }
+        return;
+    }
+    let Some(id) = v["task_id"].as_str() else {
+        return;
+    };
+    if !tasks.iter().any(|t| t.id == id) {
+        return;
+    }
+    if let Some(at) = ended.iter_mut().find(|(t, _)| t == id) {
+        at.1 = v.clone();
+    } else {
+        ended.push((id.to_string(), v.clone()));
+    }
+}
+
+/// Writes how the cut process's tasks ended. Only the tasks of that process
+/// are settled: an earlier cut's unsettled ones stay as they are.
+fn settle_kept(
+    file: &Path,
+    tasks: &[Task],
+    ended: &[(String, Value)],
+    complete: bool,
+) -> std::io::Result<()> {
+    let Some(mut kept) = read_cut(file) else {
+        return Ok(()); // nothing was kept, so nothing was cut
+    };
+    let mut list = kept_tasks(&mut kept);
+    for t in tasks {
+        if !list.iter().any(|k| k["task"] == t.id.as_str()) {
+            list.push(
+                json!({ "task": t.id, "tool": t.tool, "described": t.described,
+                              "state": UNSETTLED }),
+            );
+        }
+    }
+    for k in &mut list {
+        let Some(id) = k["task"].as_str().map(String::from) else {
+            continue;
+        };
+        if k["state"] != UNSETTLED || !tasks.iter().any(|t| t.id == id) {
+            continue;
+        }
+        if let Some((_, frame)) = ended.iter().find(|(t, _)| *t == id) {
+            k["state"] = json!("ended");
+            for (from, to) in [
+                ("status", "status"),
+                ("summary", "summary"),
+                ("output_file", "output"),
+            ] {
+                if let Some(v) = frame[from].as_str() {
+                    k[to] = json!(v);
+                }
+            }
+        } else if complete {
+            k["state"] = json!("killed");
+        }
+    }
+    kept["tasks"] = json!(list);
+    write_cut(file, &kept)
+}
+
 /// The message that tells Claude what a move cut: one notification for each
 /// task, by its own ids, and one for a reply of its own that it was writing.
+/// A task that ended before the cut is told as ended, never to be started
+/// again; one whose end is not known, as possibly finished.
 fn notification(kept: &Value) -> String {
     let why = if kept["why"] == "quota" {
         "its Claude account ran out of quota"
     } else {
         "its Claude account had used most of its quota window"
     };
-    let summary = |what: &str| {
+    let killed = |what: &str| {
         format!(
             "<status>killed</status><summary>Stopped when this session moved to another Claude \
              account, because {why}; it did not finish: {what}. Start it again if it is still \
@@ -1012,6 +1162,7 @@ fn notification(kept: &Value) -> String {
     };
     let mut text = String::new();
     for t in kept["tasks"].as_array().into_iter().flatten() {
+        let what = t["described"].as_str().unwrap_or("background work");
         text.push_str("<task-notification>");
         if let Some(id) = t["task"].as_str() {
             let _ = write!(text, "<task-id>{id}</task-id>");
@@ -1019,14 +1170,41 @@ fn notification(kept: &Value) -> String {
         if let Some(tool) = t["tool"].as_str() {
             let _ = write!(text, "<tool-use-id>{tool}</tool-use-id>");
         }
-        text.push_str(&summary(
-            t["described"].as_str().unwrap_or("background work"),
-        ));
+        match t["state"].as_str() {
+            Some("killed") => text.push_str(&killed(what)),
+            Some("ended") => {
+                if let Some(output) = t["output"].as_str() {
+                    let _ = write!(text, "<output-file>{output}</output-file>");
+                }
+                let status = t["status"].as_str().unwrap_or("ended");
+                let said = t["summary"]
+                    .as_str()
+                    .map(|s| format!(" It reported: {s}."))
+                    .unwrap_or_default();
+                let _ = write!(
+                    text,
+                    "<status>{status}</status><summary>{what} ended before this session moved \
+                     to another Claude account, because {why}; the move did not stop it.{said} \
+                     Read its output if you have not; do not start it again because of the \
+                     move.</summary>"
+                );
+            }
+            // Unsettled, or kept by a release that did not settle it.
+            _ => {
+                let _ = write!(
+                    text,
+                    "<status>unknown</status><summary>Stopped when this session moved to another \
+                     Claude account, because {why}: {what}. It may have finished before it was \
+                     stopped. Check its output and its effects before starting it again; do not \
+                     repeat work that already took effect.</summary>"
+                );
+            }
+        }
         text.push_str("</task-notification>\n");
     }
     if kept["reply"] == true {
         text.push_str("<task-notification>");
-        text.push_str(&summary(
+        text.push_str(&killed(
             "the reply you were writing when your background work woke you",
         ));
         text.push_str("</task-notification>\n");

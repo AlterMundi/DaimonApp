@@ -1,6 +1,9 @@
 use serde_json::json;
 
-use super::{Sdk, Task, background_tasks, echoes, keep_cut, notification, woken_by};
+use super::{
+    Sdk, Task, background_tasks, echoes, keep_cut, notification, settle_frame, settle_kept,
+    woken_by,
+};
 use crate::pool::Cut;
 use daimon_adapter_kit::Native;
 
@@ -186,6 +189,92 @@ fn a_repeated_init_keeps_the_running_tasks() {
     );
     sdk.background.clear(); // as `start` leaves it for a new process
     assert_eq!(background(&sdk.frame(&init)), vec![Vec::<String>::new()]);
+}
+
+fn kept(f: &std::path::Path) -> serde_json::Value {
+    serde_json::from_str(&std::fs::read_to_string(f).unwrap()).unwrap()
+}
+
+/// A task of the cut process completes while the broker is asked (#1801
+/// review r2, point 1): its completion wins over the cut. The one still
+/// listed at the process's end was killed; the one the process listed late
+/// is kept too.
+#[test]
+fn a_completion_before_the_end_of_a_cut_process_wins() {
+    let mut tasks = background_tasks(&json!([
+        { "task_id": "t1", "task_type": "local_bash", "tool_use_id": "toolu_1" },
+        { "task_id": "t2", "task_type": "local_agent", "description": "Review", "tool_use_id": "toolu_2" },
+    ]));
+    let f = file("settled");
+    keep_cut(&f, &cut("quota"), &tasks, false).unwrap();
+    let told = notification(&kept(&f));
+    assert_eq!(
+        told.matches("<status>unknown</status>").count(),
+        2,
+        "{told}"
+    );
+    assert!(!told.contains("Start it again"), "{told}");
+    let mut ended = Vec::new();
+    for frame in [
+        json!({ "type": "system", "subtype": "background_tasks_changed", "tasks": [
+            { "task_id": "t2", "task_type": "local_agent", "description": "Review", "tool_use_id": "toolu_2" },
+            { "task_id": "t3", "task_type": "local_bash", "tool_use_id": "toolu_3" },
+        ] }),
+        json!({ "type": "system", "subtype": "task_notification", "task_id": "t1",
+                "tool_use_id": "toolu_1", "status": "completed", "summary": "built",
+                "output_file": "/tmp/t1.output" }),
+    ] {
+        settle_frame(&frame, &mut tasks, &mut ended);
+    }
+    settle_kept(&f, &tasks, &ended, true).unwrap();
+    let told = notification(&kept(&f));
+    let block = |id: &str| {
+        told.split("<task-notification>")
+            .find(|b| b.contains(&format!("<task-id>{id}</task-id>")))
+            .unwrap_or_default()
+            .to_string()
+    };
+    let t1 = block("t1");
+    assert!(
+        t1.contains("<status>completed</status>") && t1.contains("built"),
+        "{told}"
+    );
+    assert!(
+        t1.contains("<output-file>/tmp/t1.output</output-file>"),
+        "{told}"
+    );
+    assert!(
+        t1.contains("do not start it again") && !t1.contains("killed"),
+        "{told}"
+    );
+    for id in ["t2", "t3"] {
+        assert!(block(id).contains("<status>killed</status>"), "{told}");
+    }
+}
+
+/// The cut process's end does not come in time: nothing is told as surely
+/// failed. An earlier cut's tasks are not settled by this process's frames.
+#[test]
+fn without_the_end_of_a_cut_process_its_tasks_stay_unsettled() {
+    let earlier = background_tasks(&json!([{ "task_id": "old", "tool_use_id": "toolu_o" }]));
+    let tasks = background_tasks(&json!([{ "task_id": "t1", "tool_use_id": "toolu_1" }]));
+    let f = file("unsettled");
+    keep_cut(&f, &cut("quota"), &earlier, false).unwrap();
+    keep_cut(&f, &cut("quota"), &tasks, false).unwrap();
+    settle_kept(&f, &tasks, &[], false).unwrap();
+    let told = notification(&kept(&f));
+    assert_eq!(
+        told.matches("<status>unknown</status>").count(),
+        2,
+        "{told}"
+    );
+    settle_kept(&f, &tasks, &[], true).unwrap();
+    let told = notification(&kept(&f));
+    assert_eq!(told.matches("<status>killed</status>").count(), 1, "{told}");
+    assert!(
+        told.contains("<task-id>old</task-id><tool-use-id>toolu_o</tool-use-id><status>unknown"),
+        "{told}"
+    );
 }
 
 fn echo(blocks: &[&str], text: &str) -> bool {

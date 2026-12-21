@@ -845,7 +845,15 @@ or today's quota refusal with its reset.
   list of background tasks the core is told of (#1798): a task whose
   notification came is over and is not cut, and each task keeps its task id
   and the tool call that started it. As the cut Claude ends, the core hears
-  that no background work is left, so no goal waits for it. The new Claude, in
+  that no background work is left, so no goal waits for it. Each task is kept
+  as not settled before the cut; once Claude is ended, what that process
+  said through its end (frames queued while the broker was asked) settles
+  it: a task that completed is told as ended, with its status and output,
+  and never to be started again; one still listed at the end as killed. If
+  the end does not come within 5 s, the task is told as possibly finished,
+  to check before starting it again. A `system/init` (Claude says one with
+  every prompt) reports the tasks that still run; only a new process starts
+  with none. The new Claude, in
   the same native session, is told what was cut as Claude Code tells of
   background work that ended: one `<task-notification>` for each task, by its
   own ids, as a message of its own. It is written only when a committed

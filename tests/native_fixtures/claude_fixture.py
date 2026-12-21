@@ -635,7 +635,11 @@ class Sdk(Harness):
     def notified(self, tool, d):
         named = {} if d.get('wake_anon') else {'tool_use_id': tool}
         self.emit({'type': 'system', 'subtype': 'task_notification', 'session_id': self.session,
-                   'task_id': 'task-' + tool, **named, 'status': 'completed'})
+                   'task_id': 'task-' + tool, **named, 'status': 'completed',
+                   'summary': 'done', 'output_file': f'/tmp/fixture-tasks/{tool}.output'})
+        if self.seat:  # what a check reads: this completion was sent (flushed)
+            with open(pathlib.Path(self.seat) / 'notified', 'a') as marker:
+                marker.write('task-' + tool + '\n')
 
     def wake(self, tool, d):
         """Its end wakes the session: a native turn nobody submitted."""
