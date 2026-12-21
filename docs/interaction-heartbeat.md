@@ -961,3 +961,26 @@ owner's cursor at `AFTER` (never rebasing an existing cursor) and excludes
 the listed message ids from automatic offers (already answered by hand).
 Counters, the previous owner's cursor, returns and resources are kept; resume
 is separate. An exact repeat observes the retained `inbox_rebind` receipt.
+
+## Single-writer fence and migration hold (#1823, P6a)
+
+When the new core takes over an entry's attention, this engine stops producing for it. It never writes alongside the core.
+
+- **Activation.** Before a migration, the runbook engages the engine flag for the entry (`[engine_flag] topics`, or an owner record). Until then the fence is inert, and status reports `fence.engaged = false`.
+- **What is fenced.** Each of these passes begins only while this engine owns the entry and no migration hold is set:
+  - the scheduled tick, with its mailbox observation and admission, lane recovery and source check;
+  - delivery recovery and terminal recovery;
+  - `rebind-inbox`.
+  
+  Otherwise the pass does nothing: it consumes no check, moves no cursor and spends nothing.
+- **Checked at commit.** Every write of a pass is checked against the ownership epoch (the engine flag's owner revision) that the pass began under:
+  - The check runs under a direct admission that is held through the write, so no flip can land between the check and the write.
+  - A slow source read that began under one ownership is rejected when it finishes under another, even across old → new → old, because the revision moves on each flip.
+  - The receipt projection of a heartbeat reply is fenced the same way.
+- **Heartbeat returns stay here.** A heartbeat return is never journaled to another engine. When fenced, it stays retained here.
+- **Migration hold.** `heartbeat migration-hold REASON` and `heartbeat migration-release` hold every pass, apart from the owner's global and lane pauses. The hold never reads or writes those pauses, so releasing it restores exactly what the owner had chosen.
+- **Status:**
+  - `producer_engine` (`old` or `new`);
+  - `fence` (`engaged`, `epoch`, `producing`);
+  - `migration_hold`;
+  - `heartbeat_health.state` reads `owned_by_new_core` or `migration_hold` while this engine does not produce.

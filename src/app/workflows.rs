@@ -535,13 +535,24 @@ pub(super) async fn deliver(app: &App, selected: crate::store::ReturnDispatch) -
     // engine. A journaled return stays retained here (its delivery attempt
     // fails as retained_unsent and recovery retries it).
     let dedup = format!("return:{}:{}", selected.name, selected.id);
-    let route = app.shared.engine_flag.admit(
-        selected.entry,
-        crate::engine_flag::EntryPoint::Mailbox,
-        crate::engine_flag::IngressKind::Return,
-        &dedup,
-        || serde_json::json!({ "return": selected.name, "id": selected.id, "text": selected.output, "dedup": dedup }),
-    )?;
+    let route = if selected.attention_generation.is_some() {
+        // A heartbeat return is never handed to another engine (#1823,
+        // single writer): fenced, it stays retained here, and its recovery
+        // is fenced too. The owning engine produces its own attention.
+        let route = app.shared.engine_flag.try_direct(selected.entry)?;
+        if route == crate::engine_flag::Route::Journaled {
+            anyhow::bail!("Heartbeat return fenced: another engine owns the conversation");
+        }
+        route
+    } else {
+        app.shared.engine_flag.admit(
+            selected.entry,
+            crate::engine_flag::EntryPoint::Mailbox,
+            crate::engine_flag::IngressKind::Return,
+            &dedup,
+            || serde_json::json!({ "return": selected.name, "id": selected.id, "text": selected.output, "dedup": dedup }),
+        )?
+    };
     if route == crate::engine_flag::Route::Journaled {
         anyhow::bail!("Return journaled for the conversation's owning engine");
     }

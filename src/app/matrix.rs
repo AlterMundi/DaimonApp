@@ -705,13 +705,19 @@ pub(super) async fn refresh_heartbeat_response_receipt(
     cfg: &crate::interaction::InteractionConfig,
     check: &crate::store::HeartbeatCheck,
     selection: &crate::store::MatrixInboxSelection,
+    epoch: super::heartbeat::fence::Epoch,
 ) -> Result<()> {
+    use super::heartbeat::fence;
     let transport = cfg
         .matrix_transport
         .as_ref()
         .context("Inbox host unavailable")?;
     let store = &app.shared.store;
-    let Some((message, intent)) = store.heartbeat_claim_response_receipt(check, selection)? else {
+    let flag = &app.shared.engine_flag;
+    let Some((message, intent)) = fence::commit(flag, cfg.entry(), epoch, || {
+        store.heartbeat_claim_response_receipt(check, selection)
+    })?
+    else {
         return Ok(());
     };
     let send = intent["send_id"]
@@ -723,7 +729,9 @@ pub(super) async fn refresh_heartbeat_response_receipt(
         result=host_command_mode(transport,&intent,Some("--response-status"))=>result,
     };
     if let Ok(receipt) = result {
-        store.matrix_response_outcome(cfg.human_id, cfg.entry(), &message, send, Some(receipt))?;
+        fence::commit(flag, cfg.entry(), epoch, || {
+            store.matrix_response_outcome(cfg.human_id, cfg.entry(), &message, send, Some(receipt))
+        })?;
     }
     Ok(())
 }

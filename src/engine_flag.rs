@@ -379,6 +379,19 @@ impl EngineFlag {
         })
     }
 
+    /// The conversation's ownership when the flag applies to it: whether
+    /// this engine owns it, and the ownership epoch (the owner record's
+    /// revision, incremented by every committed flip). `None` when the flag
+    /// is inert for it (no store, not opted in, never moved).
+    pub(crate) fn ownership(&self, k: SessionKey) -> Result<Option<(bool, u64)>> {
+        if !self.engaged(k)? {
+            return Ok(None);
+        }
+        Ok(self
+            .with(|s| s.owner(&key(k)))?
+            .map(|o| (o.engine == Engine::Old, o.revision)))
+    }
+
     /// True when this engine owns the conversation (always without a flag).
     /// Only an instant's reading: a route that produces an effect holds
     /// [`EngineFlag::try_direct`] instead (cross-check of 2026-12-13, item 2).
