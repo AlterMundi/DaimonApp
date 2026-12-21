@@ -450,8 +450,8 @@ impl Core {
             link.outside = outside;
             link.background = Some(tasks.clone());
         }
-        // Native work reported while the conversation is stopped (before or
-        // after its confirmation): its worker is ended (#1846 r4).
+        // Native work reported after a Stop was confirmed: its worker is
+        // ended (#1846 r4). Before confirmation the Stop waits for it.
         if outside || !tasks.is_empty() {
             self.stop_native_work(sid);
         }

@@ -460,8 +460,8 @@ fn an_uncertain_submission_does_not_take_over_the_outside_hold() {
 
 /// The review's tied-clock probe (#1846 r4): a turn starts, Stop, native
 /// work outside it reported in the same millisecond, the interrupted turn
-/// ends. Equal timestamps decide nothing: the stop waits for the worker's
-/// end, which is requested.
+/// ends. Equal timestamps decide nothing: the stop is not confirmed while
+/// that work runs, and is once it ended (nothing cut).
 #[test]
 fn a_tied_clock_does_not_confirm_a_stop_beside_native_work() {
     let mut s = Sim::with(cfg(), Store::memory().unwrap(), common::caps());
@@ -479,29 +479,47 @@ fn a_tied_clock_does_not_confirm_a_stop_beside_native_work() {
         TurnResult::interrupted(InterruptCause::Requested),
     );
     assert!(!stopped_told(&s), "Stopped beside native work");
-    assert!(ended(&s, &sid));
-    s.exit(&sid);
+    assert!(!ended(&s, &sid), "the harness's own work was cut");
+    outside(&mut s, &sid, false);
     assert!(stopped_told(&s));
 }
 
 /// The review's Stop probe (#1846 r4): a turn completed with a task still
-/// listed, then Stop. A listed task is native work: the worker is ended and
-/// "Stopped" waits for that end.
+/// listed, then Stop. A listed task is native work: "Stopped" is not said
+/// while it runs, nor while its report may still come (it is not cut: what
+/// it finds is kept for after a Resume); once its report ended, it is.
 #[test]
-fn a_stop_with_a_listed_task_waits_for_its_worker() {
-    let mut s = Sim::with(cfg(), Store::memory().unwrap(), common::caps());
-    let sid = s.conversation("c1", "alpha");
-    s.say("c1", "start");
-    let (turn, _) = s.start(&sid);
-    background(&mut s, &sid, &["Review the PR (local_agent)"]);
-    s.complete(&sid, &turn, "started it");
-    let t = s.t();
-    s.core.stop(t, &c("c1"), &human()).unwrap();
-    s.drain();
-    assert!(ended(&s, &sid), "the worker of a listed task was not ended");
-    assert!(!stopped_told(&s), "Stopped while a task is listed");
-    s.exit(&sid);
-    assert!(stopped_told(&s));
+fn a_stop_with_a_listed_task_waits_for_it() {
+    for report in [true, false] {
+        let mut s = Sim::with(cfg(), Store::memory().unwrap(), common::caps());
+        let sid = s.conversation("c1", "alpha");
+        s.say("c1", "start");
+        let (turn, _) = s.start(&sid);
+        background(&mut s, &sid, &["Review the PR (local_agent)"]);
+        s.complete(&sid, &turn, "started it");
+        let t = s.t();
+        s.core.stop(t, &c("c1"), &human()).unwrap();
+        s.drain();
+        assert!(!stopped_told(&s), "Stopped while a task is listed");
+        assert!(
+            s.obs().deliveries.iter().any(|d| d
+                .text
+                .starts_with("Stopping: background work of the harness runs")),
+            "the person is not told what still runs"
+        );
+        background(&mut s, &sid, &[]);
+        assert!(!stopped_told(&s), "Stopped while its report may still come");
+        if report {
+            outside(&mut s, &sid, true);
+            s.advance(121_000);
+            assert!(!stopped_told(&s), "Stopped while its report is written");
+            outside(&mut s, &sid, false);
+        } else {
+            s.advance(121_000);
+        }
+        assert!(!ended(&s, &sid), "report {report}: its work was cut");
+        assert!(stopped_told(&s), "report {report}: never confirmed");
+    }
 }
 
 /// Enforcement lasts as long as the Stop (#1846 r4): an idle worker is
@@ -585,38 +603,40 @@ fn stopped_told(s: &Sim) -> bool {
 }
 
 /// The review's Stop probe (#1846 r3): a turn completed, the native
-/// session works outside any turn, Stop. There is no turn to interrupt:
-/// its worker is ended, and "Stopped" is said only once that end is
-/// observed.
+/// session works outside any turn, Stop. "Stopped" is said only once that
+/// work ended, or its worker is gone; it is not cut.
 #[test]
-fn a_stop_beside_native_work_is_confirmed_once_its_worker_ended() {
-    let mut s = Sim::with(cfg(), Store::memory().unwrap(), common::caps());
-    let sid = s.conversation("c1", "alpha");
-    s.say("c1", "start");
-    s.serve(&sid, "started");
-    outside(&mut s, &sid, true);
-    let t = s.t();
-    s.core.stop(t, &c("c1"), &human()).unwrap();
-    s.drain();
-    assert!(
-        ended(&s, &sid),
-        "the worker of the native work was not ended"
-    );
-    assert!(!stopped_told(&s), "Stopped while native work runs");
-    assert!(
-        s.obs()
-            .deliveries
-            .iter()
-            .any(|d| d.text.contains("still working outside any turn")),
-        "the person is not told what still runs"
-    );
-    s.exit(&sid);
-    assert!(stopped_told(&s), "not confirmed once the worker is gone");
+fn a_stop_beside_native_work_is_confirmed_once_it_ended() {
+    for gone in [false, true] {
+        let mut s = Sim::with(cfg(), Store::memory().unwrap(), common::caps());
+        let sid = s.conversation("c1", "alpha");
+        s.say("c1", "start");
+        s.serve(&sid, "started");
+        outside(&mut s, &sid, true);
+        let t = s.t();
+        s.core.stop(t, &c("c1"), &human()).unwrap();
+        s.drain();
+        assert!(!ended(&s, &sid), "the harness's own work was cut");
+        assert!(!stopped_told(&s), "Stopped while native work runs");
+        assert!(
+            s.obs()
+                .deliveries
+                .iter()
+                .any(|d| d.text.starts_with("Stopping: the harness is bringing back")),
+            "the person is not told what still runs"
+        );
+        if gone {
+            s.exit(&sid);
+        } else {
+            outside(&mut s, &sid, false);
+        }
+        assert!(stopped_told(&s), "gone {gone}: not confirmed");
+    }
 }
 
 /// The same when the native work began under the turn the Stop
 /// interrupted: the turn ends, the native session still works, and the
-/// stop waits for its worker's end.
+/// stop waits for that work.
 #[test]
 fn a_stop_waits_for_native_work_that_outlived_the_interrupted_turn() {
     let mut s = Sim::with(cfg(), Store::memory().unwrap(), common::caps());
@@ -633,10 +653,7 @@ fn a_stop_waits_for_native_work_that_outlived_the_interrupted_turn() {
         TurnResult::interrupted(InterruptCause::Requested),
     );
     assert!(!stopped_told(&s), "Stopped while native work runs");
-    assert!(
-        ended(&s, &sid),
-        "the worker of the native work was not ended"
-    );
-    s.exit(&sid);
+    assert!(!ended(&s, &sid), "the harness's own work was cut");
+    outside(&mut s, &sid, false);
     assert!(stopped_told(&s));
 }

@@ -254,11 +254,11 @@ impl Core {
         })
     }
 
-    /// A Stop, for as long as it lasts, beside native work outside any turn
-    /// (the session working, or tasks of the harness listed): there is no
-    /// turn to interrupt, so its worker is ended, once (#1846 r3, r4). Work
-    /// reported after the Stop was confirmed is told, and a Resume waits for
-    /// that worker's end.
+    /// A confirmed Stop, for as long as it lasts, beside native work that
+    /// was reported after it (the session working outside any turn, or a
+    /// task listed): there is no turn to interrupt, so its worker is ended,
+    /// once, the person is told, and a Resume waits for that end (#1846 r4).
+    /// Before confirmation such work is waited for instead (`confirm_stop`).
     pub(crate) fn stop_native_work(&mut self, sid: &SessionId) {
         let Some(conv) = self.state.sessions.get(sid).map(|s| s.conversation.clone()) else {
             return;
@@ -272,17 +272,18 @@ impl Core {
         else {
             return;
         };
-        if self.live_turn_of(&conv).is_some() || !self.native_runs(&conv) {
+        if stop.confirmed_at.is_none()
+            || self.live_turn_of(&conv).is_some()
+            || !self.native_runs(&conv)
+        {
             return;
         }
         self.end_worker(sid);
-        if stop.confirmed_at.is_some() {
-            self.notice_home(
-                &conv,
-                Vec::new(),
-                "The harness worked again after the stop (its own background work); its worker has been asked to end. Resume waits until it has.".into(),
-            );
-        }
+        self.notice_home(
+            &conv,
+            Vec::new(),
+            "The harness worked again after the stop (its own background work); its worker has been asked to end. Resume waits until it has.".into(),
+        );
     }
 
     /// A stopped conversation whose worker was asked to end for native work
@@ -337,13 +338,16 @@ impl Core {
         if stop.confirmed_at.is_some() || self.may_run(id) {
             return;
         }
-        // Native work outside any turn still runs: it has no turn to
-        // interrupt, so its worker is ended; the stop is confirmed once that
-        // end is observed, or the worker is gone (#1846 r3).
-        if self.native_runs(id) {
-            if let Some(sid) = conv.session.clone() {
-                self.stop_native_work(&sid);
-            }
+        // The harness's own background work (a listed task, the session
+        // working outside any turn, or the report it may still bring back)
+        // is not cut by a Stop: what it finds is kept and shown after a
+        // Resume. The stop is confirmed once it has ended, or the worker is
+        // gone (#1846 r3, r4).
+        if conv
+            .session
+            .as_ref()
+            .is_some_and(|sid| self.background_due(sid).is_some())
+        {
             return;
         }
         stop.confirmed_at = Some(self.now);

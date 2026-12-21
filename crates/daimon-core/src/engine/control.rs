@@ -369,18 +369,18 @@ impl Core {
             core.withdraw_topics(conversation);
             // A check out for its goal's wait is part of what may still run.
             core.cancel_checks(conversation);
-            let native = core.native_runs(conversation);
-            if let Some(t) = core.live_turn_of(conversation) {
-                core.request_interrupt(&t, InterruptReason::Human);
-            } else if let Some(sid) = core
+            let session = core
                 .state
                 .conversations
                 .get(conversation)
-                .and_then(|c| c.session.clone())
-            {
-                // No turn to interrupt: native work outside one ends with
-                // its worker (#1846 r3).
-                core.stop_native_work(&sid);
+                .and_then(|c| c.session.clone());
+            let background = session.as_ref().and_then(|s| core.background_due(s));
+            if let Some(t) = core.live_turn_of(conversation) {
+                core.request_interrupt(&t, InterruptReason::Human);
+            } else if let Some(sid) = &session {
+                // A repeated Stop, once confirmed: native work reported
+                // after it ends with its worker (#1846 r4).
+                core.stop_native_work(sid);
             }
             // "Stopped" is said only once the stop is confirmed (pump).
             let unconfirmed = core
@@ -390,12 +390,19 @@ impl Core {
                 .and_then(|c| c.stop.as_ref())
                 .is_some_and(|s| s.confirmed_at.is_none());
             if unconfirmed && core.may_run(conversation) {
-                let what = if native && core.live_turn_of(conversation).is_none() {
-                    "Stopping: the harness was still working outside any turn (bringing back its background work); its worker has been asked to end."
-                } else {
-                    "Stopping: the current turn has been asked to stop."
-                };
-                core.notice_home(conversation, Vec::new(), what.into());
+                core.notice_home(
+                    conversation,
+                    Vec::new(),
+                    "Stopping: the current turn has been asked to stop.".into(),
+                );
+            } else if let Some(work) = background.filter(|_| unconfirmed) {
+                core.notice_home(
+                    conversation,
+                    Vec::new(),
+                    format!(
+                        "Stopping: {work}. It is not cut: what it finds is kept and shown after you resume. Stopped is confirmed once it has ended."
+                    ),
+                );
             }
             Ok(())
         })
@@ -422,7 +429,8 @@ impl Core {
         self.run(now, |core| {
             let mut conv = core.conversation(conversation)?;
             core.still_stopping(&conv)?;
-            if conv.stop.is_some() && core.native_unsettled(conversation) {
+            let confirmed = conv.stop.as_ref().is_some_and(|s| s.confirmed_at.is_some());
+            if confirmed && core.native_unsettled(conversation) {
                 return Err(CoreError::StillStopping(
                     conversation.clone(),
                     "the harness worked after the stop and its worker has not been seen to end"

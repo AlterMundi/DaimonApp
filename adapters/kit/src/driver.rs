@@ -1895,10 +1895,11 @@ impl<B: Backend> Driver<B> {
     fn take_over_outside(&mut self) {
         if self.outside {
             self.outside_over();
+            // The wakes behind that text are consumed: it went to their
+            // origin, and a later report is of its own later wake (#1846
+            // r4). A wake with no text yet stays: its report is still owed.
+            self.woken.clear();
         }
-        // The wakes behind it are consumed: their text went to its origin,
-        // and a later report is the turn's of its own later wake (#1846 r4).
-        self.woken.clear();
     }
 
     /// What the native session did outside any turn is over.
@@ -2759,6 +2760,21 @@ mod tests {
                 "hook {hook}"
             );
         }
+    }
+
+    /// A wake whose report has not begun yet is not consumed by a takeover
+    /// (journey J16 `wake=early`): it is still owed, and keeps deciding the
+    /// report's origin.
+    #[test]
+    fn a_takeover_keeps_a_wake_whose_report_has_not_begun() {
+        let mut d = idle();
+        d.started_by.insert("tool1".into(), TurnId::new("t1"));
+        d.native(Native::Woken(Some("tool1".into())));
+        let mut a = Active::new(TurnId::new("t2"), false);
+        a.committed = true;
+        d.turn = Some(a);
+        d.native(Native::Echoed);
+        assert_eq!(d.woken, [Some(TurnId::new("t1"))]);
     }
 
     /// A person's turn whose prompt the native session read takes the hold
