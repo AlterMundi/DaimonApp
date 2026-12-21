@@ -253,6 +253,16 @@ is replaced by a later import. Resume the heartbeat (step 4) with the
 generation read after the pause. A restarted entry refuses to start while the
 flag names `old` and no handover is open.
 
+**Routed messages (#1826).** A topic that holds an unapplied item only the
+new engine reads (`daimon_engine_flag::NEW_ONLY`: a core route item, the old
+Gateway's Telegram route item or its app instruction) cannot begin a move to
+the old engine (`RoutesPending`): let the new core apply it, or reconcile it
+by hand, first. To roll the routing feature back: turn route creation off
+while the capable general still settles its routes, reconcile `requested`
+and `handing` routes (`/v1/observe` `routes`), both Gateway formats, the core
+journal items and the consultations, then replace the producers (general
+entries, Gateway) and downgrade the target readers last.
+
 **After the flip** there is no move back: the migration is one-way
 (Nicolás, 2026-12-13) and the entry offers no R3. Recovery is a forward fix
 on the new core: stop the conversation (`/stop` in the topic) if it must not

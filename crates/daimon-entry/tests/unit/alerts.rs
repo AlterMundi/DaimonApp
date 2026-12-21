@@ -100,6 +100,7 @@ fn obs(session: &str, turns: Vec<TurnView>) -> Observation {
         goals: Vec::new(),
         holds: Vec::new(),
         topics: Vec::new(),
+        routes: Vec::new(),
         reserved_attachment_bytes: 0,
     }
 }

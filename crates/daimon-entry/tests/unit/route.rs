@@ -40,6 +40,7 @@ fn route(id: &str, surface: Surface, to: &str, source: &str) -> Route {
         told: false,
         files: 0,
         withdrawn: false,
+        pinned: None,
     }
 }
 
@@ -222,7 +223,7 @@ fn receipts(core: &Core) -> Vec<String> {
 /// holds the item, and the target holds at most one.
 #[test]
 fn a_failed_commit_then_a_stop_never_tells_a_false_withdrawal() {
-    for failing in 0..3 {
+    for failing in 0..4 {
         let rig = Rig::new();
         let mut core = rig.with_routes(&[route("rt-a", Surface::Telegram, "Rewrite", "tg:12")]);
         core.inject_commit_failures_after(failing, 1);
@@ -261,7 +262,7 @@ fn a_failed_commit_then_a_stop_never_tells_a_false_withdrawal() {
 /// keeps the destination it chose: one item, at the first target.
 #[test]
 fn a_retry_after_a_rename_never_writes_a_second_target() {
-    for failing in 0..3 {
+    for failing in 0..4 {
         let rig = Rig::new();
         let mut core = rig.with_routes(&[route("rt-a", Surface::Telegram, "Rewrite", "tg:12")]);
         core.inject_commit_failures_after(failing, 1);
@@ -287,7 +288,7 @@ fn a_retry_after_a_rename_never_writes_a_second_target() {
 fn a_restart_after_the_admission_finds_the_item() {
     let rig = Rig::new();
     let mut core = rig.with_routes(&[route("rt-a", Surface::Telegram, "Rewrite", "tg:12")]);
-    core.inject_commit_failures_after(1, 1);
+    core.inject_commit_failures_after(2, 1);
     rig.pass(&mut core);
     assert!(matches!(state(&core, "rt-a"), RouteState::Handing { .. }));
     assert_eq!(rig.items("100:8"), 1);
@@ -418,7 +419,7 @@ fn a_stop_then_resume_never_revives_a_route_being_handed_on() {
 fn a_compacted_journal_keeps_the_evidence_of_a_route() {
     let rig = Rig::new();
     let mut core = rig.with_routes(&[route("rt-a", Surface::Telegram, "Rewrite", "tg:12")]);
-    core.inject_commit_failures_after(1, 1);
+    core.inject_commit_failures_after(2, 1);
     rig.pass(&mut core);
     core.inject_commit_failures(0);
     assert!(matches!(state(&core, "rt-a"), RouteState::Handing { .. }));
@@ -547,4 +548,168 @@ fn the_old_engine_is_told_of_the_files_a_route_omits() {
         question("Integradora", &r)
             .contains("[The message brought 3 files, which the route did not carry.]")
     );
+}
+
+impl Rig {
+    /// Begins moving a conversation to the old engine; its handover id.
+    fn begin_move(&self, key: &str) -> String {
+        self.flag
+            .with(|s| s.begin(&ConversationKey::new(key), Engine::Old, 1, u64::MAX / 4))
+            .and_then(Result::ok)
+            .map_or_else(|| panic!("no handover of {key}"), |h| h.id)
+    }
+
+    fn abort(&self, id: &str) {
+        let _ = self.flag.with(|s| s.abort(id, "test", 2));
+    }
+
+    /// The ledger publisher's pass over this core's consultations.
+    fn publish(&self, core: &mut Core) {
+        let view = core.observe();
+        let _ = crate::ledger::publish(core, Timestamp::now(), &view, HOME, &self.flag);
+    }
+
+    /// What the ledger holds: requests for the old engine and direct
+    /// obligations of this engine.
+    fn ledger(&self) -> (usize, usize) {
+        self.flag
+            .with(
+                |s| -> Result<(usize, usize), daimon_engine_flag::FlagError> {
+                    Ok((
+                        s.requests(None, None)?.len(),
+                        s.obligations_in("open")?.len(),
+                    ))
+                },
+            )
+            .and_then(Result::ok)
+            .unwrap_or_default()
+    }
+}
+
+fn pinned(core: &Core, id: &str) -> Option<String> {
+    core.routes()
+        .into_iter()
+        .find(|r| r.id.as_str() == id)
+        .and_then(|r| r.pinned)
+}
+
+/// `SabioAstra` r3 #1: a registered topic of another chat being moved,
+/// named by its title, then the move aborted before the ledger's pass:
+/// nothing is asked of it, by any path.
+#[test]
+fn a_topic_of_another_chat_being_moved_is_never_asked() {
+    let rig = Rig::new();
+    rig.register("-5:3", "Elsewhere", Engine::New);
+    let id = rig.begin_move("-5:3");
+    let mut core = rig.with_routes(&[route("rt-a", Surface::Telegram, "Elsewhere", "tg:12")]);
+    rig.pass(&mut core);
+    rig.abort(&id);
+    rig.publish(&mut core);
+    assert!(
+        matches!(state(&core, "rt-a"), RouteState::Refused { ref reason } if reason.contains("another chat")),
+        "{:?}",
+        state(&core, "rt-a")
+    );
+    assert!(core.observe().consultations.is_empty());
+    assert_eq!(rig.ledger(), (0, 0));
+}
+
+/// `SabioAstra` r3 #1: a title no conversation has is asked of the old
+/// engine as it is; registered in another chat before the ledger publishes
+/// it, it is not asked, and the general is told.
+#[test]
+fn a_title_registered_late_in_another_chat_is_not_published() {
+    let rig = Rig::new();
+    let mut core = rig.with_routes(&[route("rt-a", Surface::Telegram, "Faraway", "tg:12")]);
+    rig.pass(&mut core);
+    assert!(matches!(
+        state(&core, "rt-a"),
+        RouteState::Consulting { .. }
+    ));
+    rig.register("-5:4", "Faraway", Engine::New);
+    rig.publish(&mut core);
+    assert_eq!(rig.ledger(), (0, 0));
+    let told: Vec<String> = core
+        .observe()
+        .originals
+        .into_iter()
+        .map(|o| o.text)
+        .filter(|t| t.contains("another chat"))
+        .collect();
+    assert_eq!(told.len(), 1, "{told:?}");
+}
+
+/// `SabioAstra` r3 #2: a topic already moving when the route is first
+/// resolved: the route is pinned to it and waits (a Telegram message is not
+/// turned into a consultation, an app message is not refused as outside);
+/// once the move ends it is handed on there.
+#[test]
+fn a_target_moving_before_its_first_resolution_waits_pinned() {
+    let rig = Rig::new();
+    let id = rig.begin_move("100:8");
+    let mut web = route("rt-w", Surface::Web, "Rewrite", "web:in-1");
+    web.original = OriginalId::new("o4");
+    let mut core = rig.with_routes(&[route("rt-t", Surface::Telegram, "Rewrite", "tg:12"), web]);
+    rig.pass(&mut core);
+    for id in ["rt-t", "rt-w"] {
+        assert_eq!(state(&core, id), RouteState::Requested, "{id}");
+        assert_eq!(pinned(&core, id).as_deref(), Some("100:8"), "{id}");
+    }
+    assert!(core.observe().consultations.is_empty());
+    rig.abort(&id);
+    rig.pass(&mut core);
+    for id in ["rt-t", "rt-w"] {
+        assert!(
+            matches!(state(&core, id), RouteState::Admitted { .. }),
+            "{id}: {:?}",
+            state(&core, id)
+        );
+    }
+    assert_eq!(rig.items("100:8"), 2);
+}
+
+/// `SabioAstra` r3 #2: a route recovered while being handed on to a topic
+/// whose owner became the old engine, and whose title was then given to
+/// another topic of the new engine: it goes to the conversation it was
+/// pinned to (asked of the old engine by its key), never to the new holder
+/// of the name.
+#[test]
+fn a_recovered_route_keeps_its_conversation_through_an_owner_change_and_a_rename() {
+    let rig = Rig::new();
+    rig.register("100:6", "Former", Engine::Old);
+    rig.rename("100:9", "Sixth");
+    let mut r = handing("rt-a", "100:6");
+    r.to = ConversationId::new("Sixth");
+    let mut core = rig.with_routes(&[r]);
+    rig.pass(&mut core);
+    rig.pass(&mut core);
+    assert_eq!(rig.items("100:9"), 0);
+    assert_eq!(rig.items("100:6"), 0);
+    assert!(
+        matches!(state(&core, "rt-a"), RouteState::Consulting { .. }),
+        "{:?}",
+        state(&core, "rt-a")
+    );
+    let asked: Vec<String> = core
+        .observe()
+        .consultations
+        .into_iter()
+        .map(|c| c.to.0)
+        .collect();
+    assert_eq!(asked, vec!["100:6".to_string()]);
+}
+
+/// `SabioAstra` r3 #2: a title two conversations share names neither.
+#[test]
+fn a_title_two_topics_share_is_refused() {
+    let rig = Rig::new();
+    rig.register("100:11", "Rewrite", Engine::Old);
+    let mut core = rig.with_routes(&[route("rt-a", Surface::Telegram, "Rewrite", "tg:12")]);
+    rig.pass(&mut core);
+    assert!(
+        matches!(state(&core, "rt-a"), RouteState::Refused { ref reason } if reason.contains("names 2 conversations")),
+        "{:?}",
+        state(&core, "rt-a")
+    );
+    assert_eq!(rig.items("100:8"), 0);
 }

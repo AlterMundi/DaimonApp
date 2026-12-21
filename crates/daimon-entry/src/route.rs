@@ -30,7 +30,9 @@ use daimon_core::host::HostHandle;
 use daimon_core::ids::Timestamp;
 use daimon_core::model::{Author, Route, RouteState, Surface};
 use daimon_core::{Core, CoreError};
-use daimon_engine_flag::{ConversationKey, Engine, EntryPoint, IngressKind, OwnedAdmission};
+use daimon_engine_flag::{
+    ConversationKey, Engine, EntryPoint, IngressKind, OwnedAdmission, Resolution,
+};
 use serde_json::{Value, json};
 
 use crate::{Config, Flag, call, ledger};
@@ -95,6 +97,17 @@ pub(crate) fn hand_on(
 }
 
 /// A route not handed on yet: its destination, chosen once.
+///
+/// The selector is resolved once, in the whole catalog whoever owns the
+/// conversation and whether it is moving (#1851 review r3), and the
+/// conversation it names is pinned on the route before anything else: from
+/// then on the route goes to that conversation or nowhere, whatever is
+/// renamed or moves; its name is never resolved again. A title several
+/// conversations share is refused; a conversation of another chat is
+/// refused; one being moved waits; one of this engine is handed the item;
+/// one of the old engine is asked, by its key, through the old Gateway. A
+/// title the catalog does not know is asked of the old Gateway as it is,
+/// and the ledger holds that consultation to this chat when it publishes it.
 fn choose(
     core: &mut Core,
     now: Timestamp,
@@ -103,50 +116,78 @@ fn choose(
     name: &str,
     r: &Route,
 ) -> Result<(), CoreError> {
-    let Some(Ok(named)) = flag.with(|s| s.conversation_named(r.to.as_str())) else {
+    let selector = r.pinned.as_deref().unwrap_or(r.to.as_str());
+    let Some(Ok(resolved)) = flag.with(|s| s.resolve_conversation(selector)) else {
         return Ok(());
     };
-    match named {
-        Some((to, _)) if to.as_str() == home => {
-            core.route_refused(now, &r.id, "it names this conversation itself".into())
+    let (to, owner, moving) = match resolved {
+        Resolution::Ambiguous(n) => {
+            return core.route_refused(
+                now,
+                &r.id,
+                format!("{} names {n} conversations; name one by its key", r.to),
+            );
         }
-        // Only a conversation of this chat, however it was named (#1851
-        // review r2; docs/core-rewrite-entry.md, the same-chat rule).
-        Some((to, _)) if !same_chat(home, to.as_str()) => {
-            core.route_refused(now, &r.id, other_chat(to.as_str()))
+        Resolution::Unknown => {
+            return match refusal_outside(home, r) {
+                Some(why) => core.route_refused(now, &r.id, why),
+                None => core
+                    .route_through_consultation(now, &r.id, r.to.clone(), question(name, r))
+                    .map(|_| ()),
+            };
         }
-        Some((to, _)) => {
-            // The same original already handed to that conversation under
-            // another selector (`Rewrite`, `#rewrite`, `100:8`): its key is
-            // the same, so nothing more is written; this route says so.
-            let key = key(home, r, to.as_str());
-            let written = receipt(&key, to.as_str());
-            if let Some(other) = core.routes().into_iter().find(|o| {
-                o.id != r.id
-                    && o.conversation == r.conversation
-                    && match &o.state {
-                        RouteState::Handing { key: k, .. } => *k == key,
-                        RouteState::Admitted { receipt, .. } => *receipt == written,
-                        _ => false,
-                    }
-            }) {
-                return core.route_refused(
-                    now,
-                    &r.id,
-                    format!("the message is already routed to {to} (route {})", other.id),
-                );
-            }
-            core.route_handing(now, &r.id, to.as_str().to_string(), key.clone())?;
-            let target = to.as_str().to_string();
-            settle(core, now, flag, home, name, r, &target, &key)
-        }
-        None => match refusal_outside(home, r) {
+        Resolution::One { key, owner, moving } => (key.as_str().to_string(), owner, moving),
+    };
+    if to == home {
+        return core.route_refused(now, &r.id, "it names this conversation itself".into());
+    }
+    // Only a conversation of this chat, however it was named (#1851
+    // review r2; docs/core-rewrite-entry.md, the same-chat rule).
+    if !same_chat(home, &to) {
+        return core.route_refused(now, &r.id, other_chat(&to));
+    }
+    if r.pinned.is_none() {
+        core.route_pin(now, &r.id, to.clone())?;
+    }
+    if moving {
+        // Decided once the move ends, for this same conversation.
+        return Ok(());
+    }
+    if owner != Engine::New {
+        return match refusal_outside(home, r) {
             Some(why) => core.route_refused(now, &r.id, why),
             None => core
-                .route_through_consultation(now, &r.id, question(name, r))
+                .route_through_consultation(
+                    now,
+                    &r.id,
+                    daimon_core::ids::ConversationId::new(&to),
+                    question(name, r),
+                )
                 .map(|_| ()),
-        },
+        };
     }
+    // The same original already handed to that conversation under another
+    // selector (`Rewrite`, `#rewrite`, `100:8`): its key is the same, so
+    // nothing more is written; this route says so.
+    let key = key(home, r, &to);
+    let written = receipt(&key, &to);
+    if let Some(other) = core.routes().into_iter().find(|o| {
+        o.id != r.id
+            && o.conversation == r.conversation
+            && match &o.state {
+                RouteState::Handing { key: k, .. } => *k == key,
+                RouteState::Admitted { receipt, .. } => *receipt == written,
+                _ => false,
+            }
+    }) {
+        return core.route_refused(
+            now,
+            &r.id,
+            format!("the message is already routed to {to} (route {})", other.id),
+        );
+    }
+    core.route_handing(now, &r.id, to.clone(), key.clone())?;
+    settle(core, now, flag, home, name, r, &to, &key)
 }
 
 /// A route being handed on to `target` under `key`: admitted once the item
@@ -222,7 +263,7 @@ fn receipt(key: &str, target: &str) -> String {
 
 /// Whether two conversation keys are topics of one chat; a key that names
 /// no chat is not.
-fn same_chat(home: &str, target: &str) -> bool {
+pub(crate) fn same_chat(home: &str, target: &str) -> bool {
     match (
         daimon_engine_flag::explicit_key(home),
         daimon_engine_flag::explicit_key(target),

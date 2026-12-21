@@ -1091,6 +1091,12 @@ pub struct Route {
     /// there any more, even after a Resume.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub withdrawn: bool,
+    /// The conversation the route's selector named when the entry first
+    /// resolved it (its canonical key, #1851 review r3): from then on the
+    /// route goes there or nowhere, whatever is renamed or moves; the name
+    /// is never resolved again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pinned: Option<String>,
 }
 
 #[allow(clippy::trivially_copy_pass_by_ref)]

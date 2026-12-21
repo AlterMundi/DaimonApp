@@ -178,7 +178,7 @@ fn to_the_old_engine_it_is_a_visible_consultation_on_the_original() {
     let t = s.t();
     let cid = s
         .core
-        .route_through_consultation(t, &r, "[Route] for the old topic".into())
+        .route_through_consultation(t, &r, c("Viejo"), "[Route] for the old topic".into())
         .unwrap()
         .expect("a consultation");
     let c1 = s
@@ -215,7 +215,7 @@ fn to_the_old_engine_without_asking_outside_it_is_refused() {
     let t = s.t();
     assert_eq!(
         s.core
-            .route_through_consultation(t, &r, "q".into())
+            .route_through_consultation(t, &r, c("Viejo"), "q".into())
             .unwrap(),
         None
     );

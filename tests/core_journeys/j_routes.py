@@ -14,8 +14,9 @@ R2. the target is down when the route is handed on: the route waits in its
 R3. a message of the app routed by the general is answered in the app, at
     its origin (a Gateway answer for the app conversation), not on Telegram.
 R4. new -> old: a target the old engine owns is asked through the old
-    Gateway as a visible request standing on the human's message (its parent
-    in the ledger is the message's Telegram update); the general is told.
+    Gateway, by the thread its title named when the route was resolved, as a
+    visible request standing on the human's message (its parent in the
+    ledger is the message's Telegram update); the general is told.
 R5. old -> new: the item the old Gateway journals for a human's Telegram
     message routed from its general (`new_core::telegram_route`) is answered
     by the new core in its own topic, as the human's.
@@ -150,7 +151,9 @@ def new_to_old():
         alpha.say('For the old topic [fixture:route=Gamma]')
         [(state, body)] = wait('the request', lambda: rows(flag, 'SELECT state, body FROM requests'), 30)
         body = json.loads(body)
-        assert (state, body['selector'], body['parent'], body['private']) == ('pending', 'Gamma', 'tg:8001', False), body
+        # Asked of the conversation the title named when it was resolved, by
+        # its thread (SabioAstra r3): a later rename never changes it.
+        assert (state, body['selector'], body['parent'], body['private']) == ('pending', 't10', 'tg:8001', False), body
         assert body['text'].startswith('[Route from #Alpha: a message of the human 100'), body
         assert 'For the old topic' in body['text'], body
         [r] = wait('consulting', lambda: [r for r in routes(alpha) if r['state']['state'] == 'consulting'], 30)
@@ -181,7 +184,7 @@ def refused():
         alpha.say('To myself [fixture:route=Alpha]')
         wait('told', lambda: told(alpha, 'it names this conversation itself'), 30)
         alpha.say('Elsewhere [fixture:route=-5:3]')
-        wait('told', lambda: told(alpha, 'names a conversation of another chat'), 30)
+        wait('told', lambda: told(alpha, 'is a conversation of another chat'), 30)
         # A registered topic of another chat that the new engine owns, by its
         # title and by its key (SabioAstra r2): refused all the same.
         with contextlib.closing(sqlite3.connect(flag, timeout=10)) as db, db:
@@ -189,9 +192,9 @@ def refused():
             db.execute("INSERT INTO owners(conversation, engine, revision, position, changed_at) "
                        "VALUES('-5:4', 'new', 0, 0, 0)")
         alpha.say('Far by title [fixture:route=Faraway]')
-        wait('told by title', lambda: told(alpha, 'is a conversation of another chat'), 30)
+        wait('told by title', lambda: len(told(alpha, 'is a conversation of another chat')) == 2, 30)
         alpha.say('Far by key [fixture:route=-5:4]')
-        wait('told by key', lambda: len(told(alpha, 'is a conversation of another chat')) == 2, 30)
+        wait('told by key', lambda: len(told(alpha, 'is a conversation of another chat')) == 3, 30)
         assert [r['state']['state'] for r in routes(alpha)] == ['refused'] * 4
         assert not rows(flag, "SELECT 1 FROM journal WHERE dedup LIKE 'instruction:route-%'")
         assert not routed_at(beta)

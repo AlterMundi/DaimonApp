@@ -29,12 +29,12 @@ use daimon_core::host::HostHandle;
 use daimon_core::ids::{ConsultationId, ConversationId, Timestamp};
 use daimon_core::model::{
     Audience, Author, ConsultScope, Consultation, ConsultationState, InputKind, ReturnAddress,
-    Surface, Visibility,
+    RouteState, Surface, Visibility,
 };
 use daimon_core::observe::{LogicalAnswer, Observation};
 use daimon_core::{Core, CoreError};
 use daimon_engine_flag::{
-    ConversationKey, Engine, EventKind, FlagError, Obligation, ObligationEvent, Request,
+    ConversationKey, Engine, EventKind, FlagError, Obligation, ObligationEvent, Request, Resolution,
 };
 use serde_json::{Value, json};
 
@@ -258,7 +258,13 @@ fn ours(held: &Request, view: &Observation) -> bool {
 /// the journal not applied yet (a Stop whose commit failed, also after a
 /// restart). A key the ledger holds for another request refuses it. False
 /// when one is still to be written.
-fn publish(core: &mut Core, now: Timestamp, view: &Observation, home: &str, flag: &Flag) -> bool {
+pub(crate) fn publish(
+    core: &mut Core,
+    now: Timestamp,
+    view: &Observation,
+    home: &str,
+    flag: &Flag,
+) -> bool {
     let mut all = true;
     for c in &view.consultations {
         let asked = !c.chain_revoked && !matches!(c.state, ConsultationState::Returned { .. });
@@ -281,6 +287,39 @@ fn publish(core: &mut Core, now: Timestamp, view: &Observation, home: &str, flag
             Some(Ok(_)) => {}
             _ => {
                 all = false;
+                continue;
+            }
+        }
+        // A consultation that carries a human's message routed by this
+        // conversation (#1826) stays in this chat through its publication
+        // (#1851 review r3): its target is resolved again here, in the whole
+        // catalog; another chat's, or a title several share, is not asked;
+        // one being moved waits.
+        if view.routes.iter().any(|r| {
+            r.conversation.as_str() == home
+                && matches!(&r.state, RouteState::Consulting { consultation } if *consultation == c.id)
+        }) {
+            let refusal = match flag.with(|s| s.resolve_conversation(c.to.as_str())) {
+                Some(Ok(Resolution::One { moving: true, .. }) | Err(_)) | None => {
+                    all = false;
+                    continue;
+                }
+                Some(Ok(Resolution::One { key, .. })) if !crate::route::same_chat(home, key.as_str()) => {
+                    Some(format!(
+                        "Not asked: {} is a conversation of another chat, and a routed message stays \
+                         in this chat.",
+                        key.as_str()
+                    ))
+                }
+                Some(Ok(Resolution::Ambiguous(n))) => Some(format!(
+                    "Not asked: {} names {n} conversations, and a routed message goes to one.",
+                    c.to
+                )),
+                Some(Ok(_)) => None,
+            };
+            if let Some(text) = refusal {
+                let told = internal(home, "session_request", text, format!("route-scope:{}", c.id));
+                all &= receive(core, now, told, Some(&c.id), None, None).is_ok();
                 continue;
             }
         }

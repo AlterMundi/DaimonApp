@@ -378,6 +378,47 @@ impl FlagStore {
         Ok(())
     }
 
+    /// What a selector names in the catalog, whoever owns it and whether it
+    /// is moving (#1851 review r3): an explicit key names that conversation
+    /// (registered or not); a title names the registered conversations of
+    /// that title, one or several, or none.
+    pub fn resolve_conversation(&self, selector: &str) -> Result<Resolution, FlagError> {
+        let wanted = selector.trim().trim_start_matches('#').to_lowercase();
+        if wanted.is_empty() {
+            return Ok(Resolution::Unknown);
+        }
+        let keys: Vec<String> = if let Some(explicit) = canonical_key(&wanted) {
+            vec![explicit]
+        } else {
+            let mut q = self
+                .conn
+                .prepare("SELECT id, name FROM conversations ORDER BY id")?;
+            let rows = q
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+                .collect::<Result<Vec<_>, _>>()?;
+            let mut keys: Vec<String> = rows
+                .into_iter()
+                .filter(|(_, name)| name.trim_start_matches('#').to_lowercase() == wanted)
+                .map(|(id, _)| canonical_key(&id).unwrap_or(id))
+                .collect();
+            keys.sort();
+            keys.dedup();
+            keys
+        };
+        Ok(match keys.as_slice() {
+            [] => Resolution::Unknown,
+            [one] => {
+                let key = ConversationKey::new(one);
+                Resolution::One {
+                    owner: owner_in(&self.conn, &key)?.engine,
+                    moving: handover_of(&self.conn, &key)?.is_some(),
+                    key,
+                }
+            }
+            many => Resolution::Ambiguous(many.len()),
+        })
+    }
+
     /// The conversation of the new engine a selector names: its key
     /// (`CHAT:THREAD`) or its name, case-insensitive, with or without a
     /// leading `#`. A selector in the form of a key is only a key, never
@@ -742,6 +783,40 @@ impl FlagStore {
     }
 }
 
+/// The journal items only the new engine reads (#1826, #1785), as one SQL
+/// condition on a `journal` row: a human message routed to a conversation
+/// of the new core, in the core's format (`instruction:route-*`), the old
+/// Gateway's Telegram format (a `route` object) or its app format (a
+/// session request whose answer returns to the app), and the receipt
+/// compaction leaves of one. The old engine has no reader for them: a
+/// conversation moves to it only once they are applied, and compaction
+/// keeps them (#1851 review r3).
+pub const NEW_ONLY: &str = "(dedup LIKE 'instruction:route-%' \
+    OR json_extract(payload, '$.route') IS NOT NULL \
+    OR (entry = 'session_request' AND json_extract(payload, '$.return.surface') IS 'web') \
+    OR json_extract(payload, '$.new_only') IS 1)";
+
+/// What compaction leaves of an item only the new engine reads.
+const RECEIPT: &str = r#"{"new_only":1,"compacted":true}"#;
+
+/// What a selector names ([`FlagStore::resolve_conversation`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Resolution {
+    /// No conversation of the catalog has that title.
+    Unknown,
+    /// Several conversations have that title: it names none of them.
+    Ambiguous(usize),
+    /// One conversation.
+    One {
+        /// Its key, canonical.
+        key: ConversationKey,
+        /// Who owns it now.
+        owner: Engine,
+        /// A handover of it is in progress.
+        moving: bool,
+    },
+}
+
 /// The chat and thread a selector names when it is an explicit conversation
 /// key, `CHAT:THREAD` (integers, with or without a leading `#`): such a
 /// selector is only ever a key, never a title that reads like one, on every
@@ -1017,15 +1092,28 @@ impl FlagStore {
     /// claimed and applied, outside any handover. Returns how many. A
     /// claimed item not yet applied stays: its engine applies it again
     /// after a crash or a failed pass (cross-check item 3).
+    ///
+    /// An item only the new engine reads ([`NEW_ONLY`]: a routed human
+    /// message, in the core's format or either Gateway format) is the
+    /// evidence its producer settles by, after any failed settlement: it is
+    /// never deleted. Its words go; its key and place stay, as a bounded
+    /// receipt (#1851 review r3).
     pub fn compact(&mut self, now: u64, keep_ms: u64) -> Result<u64, FlagError> {
         let tx = self.tx()?;
-        let n = tx.execute(
-            "DELETE FROM journal WHERE at < ?1 AND applied = 1
-               AND dedup NOT LIKE 'instruction:route-%'
+        let old = "at < ?1 AND applied = 1
                AND NOT EXISTS(SELECT 1 FROM handovers h WHERE h.conversation = journal.conversation)
                AND seq <= COALESCE((SELECT position FROM cursors c WHERE c.conversation = journal.conversation
-                   AND c.engine = COALESCE((SELECT engine FROM owners o WHERE o.conversation = journal.conversation), 'old')), 0)",
-            params![i(now.saturating_sub(keep_ms))],
+                   AND c.engine = COALESCE((SELECT engine FROM owners o WHERE o.conversation = journal.conversation), 'old')), 0)";
+        let cut = i(now.saturating_sub(keep_ms));
+        tx.execute(
+            &format!(
+                "UPDATE journal SET payload = '{RECEIPT}' WHERE {old} AND {NEW_ONLY} AND payload <> '{RECEIPT}'"
+            ),
+            params![cut],
+        )?;
+        let n = tx.execute(
+            &format!("DELETE FROM journal WHERE {old} AND NOT {NEW_ONLY}"),
+            params![cut],
         )?;
         tx.commit()?;
         Ok(n as u64)
@@ -1061,8 +1149,7 @@ impl FlagStore {
         // there before the conversation moves to the old engine.
         if to == Engine::Old {
             let routed: i64 = tx.query_row(
-                "SELECT COUNT(*) FROM journal WHERE conversation = ?1 AND applied = 0
-                   AND (dedup LIKE 'instruction:route-%' OR json_extract(payload, '$.route') IS NOT NULL)",
+                &format!("SELECT COUNT(*) FROM journal WHERE conversation = ?1 AND applied = 0 AND {NEW_ONLY}"),
                 params![key.as_str()],
                 |r| r.get(0),
             )?;

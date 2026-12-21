@@ -136,6 +136,7 @@ impl Core {
             told: false,
             files: original.attachments.len(),
             withdrawn: false,
+            pinned: None,
         });
         self.emit(EventKind::Route {
             route: id.clone(),
@@ -188,20 +189,55 @@ impl Core {
         target: String,
         key: String,
     ) -> Result<(), CoreError> {
-        self.route_step(now, id, |s| match s {
-            RouteState::Requested => Some(RouteState::Handing { target, key }),
+        if self
+            .state
+            .routes
+            .get(id)
+            .is_some_and(|r| r.pinned.as_ref().is_some_and(|p| *p != target))
+        {
+            return Err(CoreError::RouteTransition(id.clone()));
+        }
+        let pin = target.clone();
+        self.route_step(now, id, |r| match r.state {
+            RouteState::Requested => {
+                r.pinned = Some(pin);
+                Some(RouteState::Handing { target, key })
+            }
+            _ => None,
+        })
+    }
+
+    /// The entry resolved the route's selector to this conversation (its
+    /// canonical key) and pins it there before anything else (#1851 review
+    /// r3): a rename or a move never sends it elsewhere.
+    pub fn route_pin(
+        &mut self,
+        now: Timestamp,
+        id: &RouteId,
+        key: String,
+    ) -> Result<(), CoreError> {
+        self.route_step(now, id, |r| match (&r.state, &r.pinned) {
+            (RouteState::Requested, None) => {
+                r.pinned = Some(key);
+                Some(RouteState::Requested)
+            }
             _ => None,
         })
     }
 
     /// Proven not written at the destination it chose (the old engine owns
     /// it now): the route is open again, to be resolved again.
+    /// The destination stays pinned: the route is decided again for that
+    /// conversation, never for its name.
     pub fn route_unsent(&mut self, now: Timestamp, id: &RouteId) -> Result<(), CoreError> {
         if self.state.routes.get(id).is_some_and(|r| r.withdrawn) {
             return self.route_refused(now, id, WITHDRAWN.into());
         }
-        self.route_step(now, id, |s| match s {
-            RouteState::Handing { .. } => Some(RouteState::Requested),
+        self.route_step(now, id, |r| match &r.state {
+            RouteState::Handing { target, .. } => {
+                r.pinned = Some(target.clone());
+                Some(RouteState::Requested)
+            }
             _ => None,
         })
     }
@@ -211,7 +247,7 @@ impl Core {
         &mut self,
         now: Timestamp,
         id: &RouteId,
-        f: impl FnOnce(&RouteState) -> Option<RouteState>,
+        f: impl FnOnce(&mut Route) -> Option<RouteState>,
     ) -> Result<(), CoreError> {
         self.run(now, |core| {
             let mut r = core
@@ -220,7 +256,7 @@ impl Core {
                 .get(id)
                 .cloned()
                 .ok_or_else(|| CoreError::RouteTransition(id.clone()))?;
-            r.state = f(&r.state).ok_or_else(|| CoreError::RouteTransition(id.clone()))?;
+            r.state = f(&mut r).ok_or_else(|| CoreError::RouteTransition(id.clone()))?;
             core.emit(EventKind::Route {
                 route: id.clone(),
                 state: state_name(&r.state).into(),
@@ -250,10 +286,13 @@ impl Core {
     /// original, which the old engine takes as an outside consultation. Its
     /// answer returns here as the consultation's return. Refused when this
     /// core does not ask outside.
+    /// `target` is the conversation asked: the pinned key when the route's
+    /// selector named a registered conversation, else the selector itself.
     pub fn route_through_consultation(
         &mut self,
         now: Timestamp,
         id: &RouteId,
+        target: ConversationId,
         question: String,
     ) -> Result<Option<ConsultationId>, CoreError> {
         let route = self
@@ -294,7 +333,7 @@ impl Core {
                 None,
                 None,
                 None,
-                route.to.clone(),
+                target,
                 question,
                 ConsultScope::Conversation,
                 Visibility::Shared,
