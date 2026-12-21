@@ -545,15 +545,28 @@ pub(super) async fn deliver_fenced(
     let mut heartbeat_fence = None;
     let mut heartbeat_admission = None;
     let route = if selected.attention_generation.is_some() {
-        // A heartbeat return is never handed to another engine (#1823,
+        // A heartbeat return is admitted only under its pass's fence (#1823,
         // single writer): fenced, it stays retained here, and its recovery
-        // is fenced too. The owning engine produces its own attention.
+        // is fenced too.
         let flag = &app.shared.engine_flag;
         let pass = match pass {
             Some(pass) => pass,
             None => fence::begin(flag, &app.shared.store, selected.human, selected.entry)?,
         };
         let admitted = fence::admit(flag, &app.shared.store, pass)?;
+        // #1785 bridge: the pass began while the new core owns the
+        // conversation, and still does (the fence checked the same epoch):
+        // the batch is journaled for it, self-contained, once, instead of a
+        // native turn here. This engine stays its only producer.
+        if pass.bridge() {
+            anyhow::ensure!(
+                selected.name == "heartbeat_attention",
+                "Only a heartbeat batch is journaled for the new core"
+            );
+            let journaled = super::new_core::journal_heartbeat(app, selected).await;
+            drop(admitted);
+            return journaled;
+        }
         heartbeat_admission = Some(admitted);
         heartbeat_fence = Some(pass);
         crate::engine_flag::Route::Here(None)

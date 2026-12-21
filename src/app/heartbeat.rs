@@ -150,14 +150,19 @@ pub(super) async fn execute(
     // Which engine produces for this entry, its fence and the migration
     // hold (#1823): kept apart from the owner's pauses above.
     let fenced = fence::status(&app.shared.engine_flag, &app.shared.store, human, entry)?;
-    for field in ["producer_engine", "fence", "migration_hold"] {
+    for field in [
+        "producer_engine",
+        "conversation_owner",
+        "fence",
+        "migration_hold",
+    ] {
         value[field] = fenced[field].clone();
     }
     if fenced["fence"]["producing"] != true
         && let Some(health) = value.get_mut("heartbeat_health")
     {
-        health["state"] = serde_json::json!(if fenced["producer_engine"] == "new" {
-            "owned_by_new_core"
+        health["state"] = serde_json::json!(if fenced["migration_hold"].is_null() {
+            "handover_in_progress"
         } else {
             "migration_hold"
         });
