@@ -1,250 +1,25 @@
 //! Owner-local publication in the existing Conversation store, before native egress.
 //! No inference, Matrix transmission, new listener or human-input fabrication.
+//!
+//! The request and completion checks, the signing custody, the retained
+//! journal and its retention are `daimon-publication`, shared with the new
+//! core's entry (#1829). This store names the conversation (its session row
+//! and native binding) and pauses admission while a Stop fences it or a
+//! maintenance writer holds it.
 use super::*;
+#[cfg(test)]
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use ring::signature::{Ed25519KeyPair, KeyPair};
-use std::{io::Read, path::PathBuf};
+#[cfg(test)]
+use daimon_publication::{MAX_BYTES, RETAIN_MS, publication_digest, retire_on, signed};
+use daimon_publication::{Owner, canonical_uuid};
+pub use daimon_publication::{PublicationCompletion, PublicationConfig, PublicationRequest};
+#[cfg(test)]
+use ring::signature::KeyPair;
 
-const MAX_PARTS: i64 = 4096;
-const MAX_BYTES: i64 = 64 * 1024 * 1024;
-const MAX_REQUEST: usize = 65536;
-// Confirmed technical copies remain readable for a day after native expiry.
-// Unknown/pending acknowledgments are never retired by this clock.
-const RETAIN_MS: i64 = 24 * 60 * 60 * 1000;
-const RETIRE_BATCH: i64 = 64;
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct PublicationConfig {
-    pub surface_ref: String,
-    pub audience: Vec<String>,
-    pub signing_key_file: PathBuf,
-}
-impl PublicationConfig {
-    pub(crate) fn validate(&self) -> Result<()> {
-        let bounded = |s: &str| !s.is_empty() && s.chars().count() <= 256;
-        anyhow::ensure!(
-            bounded(&self.surface_ref)
-                && !self.audience.is_empty()
-                && self.audience.len() <= 256
-                && self.audience.iter().all(|s| bounded(s))
-                && self.audience.windows(2).all(|v| v[0] < v[1])
-                && serde_json::to_vec(&self.audience)?.len() <= 32768
-                && self.signing_key_file.is_absolute(),
-            "Invalid selected publication resource"
-        );
-        Ok(())
-    }
-    #[cfg(unix)]
-    fn signer(&self) -> Result<Ed25519KeyPair> {
-        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-        self.validate()?;
-        let mut file = std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(&self.signing_key_file)
-            .context("Publication signing custody unavailable")?;
-        let m = file.metadata()?;
-        anyhow::ensure!(
-            m.is_file()
-                && m.uid() == unsafe { libc::geteuid() }
-                && m.mode() & 0o077 == 0
-                && m.len() == 32,
-            "Unsafe publication signing custody"
-        );
-        let mut seed = [0u8; 32];
-        file.read_exact(&mut seed)?;
-        let key = Ed25519KeyPair::from_seed_unchecked(&seed);
-        seed.fill(0);
-        key.map_err(|_| anyhow::anyhow!("Invalid publication signing custody"))
-    }
-    #[cfg(not(unix))]
-    fn signer(&self) -> Result<Ed25519KeyPair> {
-        bail!("Owner publication requires Unix custody")
-    }
-    pub(crate) fn descriptor(&self) -> Result<Value> {
-        let key = self.signer()?;
-        Ok(
-            json!({"kind":"conversation-journal/v1","surface_ref":self.surface_ref,
-            "audience":self.audience,"receipt_key":URL_SAFE_NO_PAD.encode(key.public_key().as_ref())}),
-        )
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct PublicationRequest {
-    schema: String,
-    publication_id: String,
-    binding_sha256: String,
-    not_after_ms: i64,
-    surface_ref: String,
-    audience: Vec<String>,
-    part_index: u32,
-    part_count: u32,
-    text: String,
-}
-impl PublicationRequest {
-    fn validate(&self, cfg: &PublicationConfig) -> Result<()> {
-        cfg.validate()?;
-        let id = Uuid::parse_str(&self.publication_id)?;
-        let expected = Uuid::new_v5(
-            &Uuid::NAMESPACE_URL,
-            format!(
-                "dm:visibility:{}:{}:{}",
-                self.binding_sha256, self.not_after_ms, self.part_index
-            )
-            .as_bytes(),
-        );
-        anyhow::ensure!(
-            self.schema == "dm.visibility.publication/v1"
-                && canonical_uuid(&self.publication_id)
-                && id == expected
-                && hash(&self.binding_sha256)
-                && (1..(1i64 << 52)).contains(&self.not_after_ms)
-                && self.surface_ref == cfg.surface_ref
-                && self.audience == cfg.audience
-                && (1..=32).contains(&self.part_count)
-                && self.part_index < self.part_count
-                && !self.text.is_empty()
-                && self.text.len() <= 16384
-                && serde_json::to_vec(self)?.len() <= MAX_REQUEST,
-            "Publication differs from selected resource or exact bounded part"
-        );
-        Ok(())
-    }
-}
-/// Explicit owner completion of a pinned, already-started multipart obligation.
-/// The inner original request and its deterministic identity never change.
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct PublicationCompletion {
-    schema: String,
-    recovery_id: String,
-    issued_at_ms: i64,
-    expires_at_ms: i64,
-    request: PublicationRequest,
-}
-impl PublicationCompletion {
-    fn control(&self) -> Result<String> {
-        anyhow::ensure!(
-            self.schema == "dm.visibility.publication-completion/v1"
-                && canonical_uuid(&self.recovery_id)
-                && self.request.not_after_ms <= self.issued_at_ms
-                && self.issued_at_ms < self.expires_at_ms
-                && self.expires_at_ms < (1i64 << 52)
-                && self.expires_at_ms.saturating_sub(self.issued_at_ms) <= 60000,
-            "Invalid finite publication completion"
-        );
-        Ok(canonical(
-            &json!({"schema":self.schema,"recovery_id":self.recovery_id,
-            "issued_at_ms":self.issued_at_ms,"expires_at_ms":self.expires_at_ms}),
-        ))
-    }
-}
-
-// Match Matrix's sorted, compact UTF-8 JSON regardless of serde feature unification.
-fn canonical(value: &Value) -> String {
-    match value {
-        Value::Object(map) => {
-            let mut keys = map.keys().collect::<Vec<_>>();
-            keys.sort();
-            format!(
-                "{{{}}}",
-                keys.into_iter()
-                    .map(|key| format!(
-                        "{}:{}",
-                        serde_json::to_string(key).unwrap(),
-                        canonical(&map[key])
-                    ))
-                    .collect::<Vec<_>>()
-                    .join(",")
-            )
-        }
-        Value::Array(values) => format!(
-            "[{}]",
-            values.iter().map(canonical).collect::<Vec<_>>().join(",")
-        ),
-        _ => value.to_string(),
-    }
-}
-fn publication_digest(value: &Value) -> String {
-    format!("{:x}", Sha256::digest(canonical(value).as_bytes()))
-}
-fn signed(body: &Value, key: &Ed25519KeyPair) -> Result<Value> {
-    let mut receipt = body.clone();
-    receipt["signature"] =
-        json!(URL_SAFE_NO_PAD.encode(key.sign(canonical(body).as_bytes()).as_ref()));
-    Ok(receipt)
-}
 impl Store {
     pub(in crate::store) fn init_matrix_publications(&self) -> Result<()> {
         let mut database = self.conn.lock().expect("store mutex poisoned");
-        let conn = database.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS conversation_matrix_publications(
-             sequence INTEGER PRIMARY KEY AUTOINCREMENT,publication_id TEXT NOT NULL UNIQUE,human_id INTEGER NOT NULL,entry_session INTEGER NOT NULL REFERENCES sessions(id),
-             binding TEXT NOT NULL,resource TEXT NOT NULL,receipt_key TEXT NOT NULL,request TEXT NOT NULL,
-             request_sha256 TEXT NOT NULL,receipt TEXT,committed_at_ms INTEGER NOT NULL,
-             not_after_ms INTEGER NOT NULL,confirmed_at_ms INTEGER);
-             CREATE INDEX IF NOT EXISTS conversation_matrix_publication_owner
-             ON conversation_matrix_publications(human_id,entry_session);
-             CREATE TABLE IF NOT EXISTS conversation_matrix_publication_retention(
-             human_id INTEGER NOT NULL,entry_session INTEGER NOT NULL REFERENCES sessions(id),
-             retired_deadline_ms INTEGER NOT NULL,PRIMARY KEY(human_id,entry_session));")?;
-        let mut migrate_group_ack = false;
-        let mut migrate_completion_floor = false;
-        for (table, column, statement) in [
-            (
-                "conversation_matrix_publications",
-                "completion_json",
-                "ALTER TABLE conversation_matrix_publications ADD COLUMN completion_json TEXT",
-            ),
-            (
-                "conversation_matrix_publications",
-                "group_ack_ms",
-                "ALTER TABLE conversation_matrix_publications ADD COLUMN group_ack_ms INTEGER",
-            ),
-            (
-                "conversation_matrix_publication_retention",
-                "completion_floor_ms",
-                "ALTER TABLE conversation_matrix_publication_retention ADD COLUMN completion_floor_ms INTEGER DEFAULT 0",
-            ),
-        ] {
-            let exists: bool = conn.query_row(&format!(
-                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('{table}') WHERE name='{column}')"), [], |r| r.get(0))?;
-            if !exists {
-                conn.execute_batch(statement)?;
-                migrate_group_ack |= column == "group_ack_ms";
-                migrate_completion_floor |= column == "completion_floor_ms";
-            }
-        }
-        conn.execute_batch("CREATE INDEX IF NOT EXISTS conversation_matrix_publication_group
-            ON conversation_matrix_publications(human_id,entry_session,not_after_ms,json_extract(request,'$.binding_sha256'));")?;
-        if migrate_completion_floor {
-            conn.execute_batch("UPDATE conversation_matrix_publication_retention SET completion_floor_ms=retired_deadline_ms;")?;
-        }
-        if migrate_group_ack {
-            // Before this upgrade, a partial ACK could retire only a prefix.
-            // Keep surviving acknowledgment evidence; the fixed legacy floor
-            // rejects groups whose acknowledged prefix was already deleted.
-            conn.execute_batch("UPDATE conversation_matrix_publications AS p SET group_ack_ms=(
-                SELECT min(a.confirmed_at_ms) FROM conversation_matrix_publications AS a
-                WHERE a.human_id=p.human_id AND a.entry_session=p.entry_session AND a.not_after_ms=p.not_after_ms
-                AND json_extract(a.request,'$.binding_sha256')=json_extract(p.request,'$.binding_sha256')
-                AND a.confirmed_at_ms IS NOT NULL) WHERE p.group_ack_ms IS NULL;")?;
-        }
-        // Keep the fence inside SQLite so a compatible code rollback using the
-        // predecessor's per-part UPDATE cannot bypass the new group invariant.
-        conn.execute_batch("CREATE TRIGGER IF NOT EXISTS conversation_matrix_group_ack
-            AFTER UPDATE OF confirmed_at_ms ON conversation_matrix_publications
-            WHEN NEW.confirmed_at_ms IS NOT NULL BEGIN
-            UPDATE conversation_matrix_publications SET group_ack_ms=COALESCE(group_ack_ms,NEW.confirmed_at_ms)
-            WHERE human_id=NEW.human_id AND entry_session=NEW.entry_session AND not_after_ms=NEW.not_after_ms
-            AND json_extract(request,'$.binding_sha256')=json_extract(NEW.request,'$.binding_sha256');
-            END;")?;
-        conn.commit()?;
-        Ok(())
+        daimon_publication::init(&mut database)
     }
     pub(crate) fn matrix_publication_complete(
         &self,
@@ -309,200 +84,33 @@ impl Store {
         clock: Option<i64>,
         completion: Option<&PublicationCompletion>,
     ) -> Result<Value> {
-        request.validate(cfg)?;
-        let completion_json = completion.map(PublicationCompletion::control).transpose()?;
-        let key = cfg.signer()?;
-        let public = URL_SAFE_NO_PAD.encode(key.public_key().as_ref());
-        let not_after = request.not_after_ms;
-        let request = serde_json::to_value(request)?;
-        let raw = canonical(&request);
-        let sha = publication_digest(&request);
-        let id = request["publication_id"]
-            .as_str()
-            .context("Publication identity missing")?;
         let mut conn = self.conn.lock().expect("store mutex poisoned");
-        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let at = clock.unwrap_or_else(|| Utc::now().timestamp_millis());
-        let (session, _) = super::super::presentation::entry_on(&tx, human, entry)?;
-        let binding = super::super::presentation::entry_binding(&tx, human, entry, session)?;
-        let prior: Option<(i64,i64,String,String,String,Option<String>)> = tx.query_row(
-            "SELECT human_id,entry_session,binding,request,receipt_key,receipt FROM conversation_matrix_publications WHERE publication_id=?1",
-            [id], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?))).optional()?;
-        if let Some((owner, own_session, old_binding, previous, old_key, receipt)) = prior {
-            anyhow::ensure!(
-                owner == human
-                    && own_session == session
-                    && old_binding == binding
-                    && previous == raw
-                    && old_key == public,
-                "Existing publication belongs to another resource, binding, key or content"
-            );
-            let body: Value = serde_json::from_str(
-                &receipt.context("Committed publication receipt unavailable")?,
-            )?;
-            tx.commit()?;
-            return signed(&body, &key);
-        }
-        anyhow::ensure!(
-            !super::super::stopping::fenced_on(&tx, entry)?
-                && !super::super::maintenance_writer_held_on(&tx, entry)?,
-            "Publication admission is paused for this conversation"
-        );
-        if let Some(completion) = completion {
-            anyhow::ensure!(
-                completion.issued_at_ms <= at && at < completion.expires_at_ms,
-                "Publication completion window expired or not yet open"
-            );
-            validate_completion_anchor(
-                &tx,
-                human,
-                session,
-                (&binding, &public),
-                cfg,
-                &completion.request,
-                completion_json.as_deref().unwrap(),
-            )?;
-        } else {
-            anyhow::ensure!(
-                at < not_after,
-                "Fresh publication deadline expired; never republish a retired request"
-            );
-        }
-        let retired: i64=tx.query_row("SELECT COALESCE((SELECT retired_deadline_ms
-            FROM conversation_matrix_publication_retention WHERE human_id=?1 AND entry_session=?2),0)",
-            params![human,session],|r|r.get(0))?;
-        anyhow::ensure!(
-            not_after > retired || completion.is_some(),
-            "Publication belongs to a retired deadline; never re-create it after clock rollback"
-        );
-        retire_on(&tx, human, session, at)?;
-        let (count,bytes):(i64,i64) = tx.query_row(
-            "SELECT count(*),COALESCE(sum(length(CAST(request AS BLOB))+COALESCE(length(CAST(receipt AS BLOB)),0)+COALESCE(length(CAST(completion_json AS BLOB)),0)),0)
-             FROM conversation_matrix_publications WHERE human_id=?1 AND entry_session=?2",
-            params![human,session],|r| Ok((r.get(0)?,r.get(1)?)))?;
-        anyhow::ensure!(
-            count < MAX_PARTS
-                && bytes
-                    + raw.len() as i64
-                    + completion_json.as_ref().map_or(0, |s| s.len() as i64)
-                    + 16384
-                    <= MAX_BYTES,
-            "Conversation publication storage capacity reached"
-        );
-        anyhow::ensure!(
-            (0..(1i64 << 52)).contains(&at),
-            "Publication commit time out of range"
-        );
-        tx.execute("INSERT INTO conversation_matrix_publications(publication_id,human_id,entry_session,binding,resource,receipt_key,request,request_sha256,committed_at_ms,not_after_ms,completion_json)
-            VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",params![id,human,session,binding,cfg.surface_ref,public,raw,sha,at,not_after,completion_json])?;
-        let sequence = tx.last_insert_rowid();
-        anyhow::ensure!(
-            (1..(1i64 << 52)).contains(&sequence),
-            "Publication sequence exhausted"
-        );
-        let body = json!({"schema":"dm.visibility.publication-receipt/v1","request_sha256":sha,
-            "publication_id":id,"surface_ref":cfg.surface_ref,"audience":cfg.audience,
-            "text_sha256":format!("{:x}",Sha256::digest(request["text"].as_str().unwrap().as_bytes())),
-            "committed_at_ms":at,"sequence":sequence,"durable":true});
-        tx.execute(
-            "UPDATE conversation_matrix_publications SET receipt=?1 WHERE publication_id=?2",
-            params![body.to_string(), id],
-        )?;
-        // Signing happens after the same immutable content/audience/receipt body commits.
-        tx.commit()?;
-        signed(&body, &key)
-    }
-}
-
-fn validate_completion_anchor(
-    conn: &Connection,
-    human: i64,
-    session: i64,
-    selected: (&str, &str),
-    cfg: &PublicationConfig,
-    request: &PublicationRequest,
-    completion: &str,
-) -> Result<()> {
-    anyhow::ensure!(
-        request.part_count > 1,
-        "Multipart completion requires a retained anchor"
-    );
-    let mut query = conn.prepare(
-        "SELECT request,binding,receipt_key,confirmed_at_ms,completion_json,group_ack_ms
-        FROM conversation_matrix_publications WHERE human_id=?1 AND entry_session=?2
-        AND json_extract(request,'$.binding_sha256')=?3 AND not_after_ms=?4 LIMIT 33",
-    )?;
-    let anchors = query
-        .query_map(
-            params![human, session, request.binding_sha256, request.not_after_ms],
-            |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, Option<i64>>(3)?,
-                    r.get::<_, Option<String>>(4)?,
-                    r.get::<_, Option<i64>>(5)?,
-                ))
+        daimon_publication::commit(
+            &mut conn,
+            cfg,
+            request,
+            clock,
+            completion,
+            |tx| {
+                let (session, _) = super::super::presentation::entry_on(tx, human, entry)?;
+                let binding = super::super::presentation::entry_binding(tx, human, entry, session)?;
+                Ok(Owner {
+                    human,
+                    session,
+                    binding,
+                })
             },
-        )?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    anyhow::ensure!(
-        !anchors.is_empty() && anchors.len() < request.part_count as usize,
-        "No incomplete pinned publication group"
-    );
-    let legacy_floor: i64 = conn.query_row(
-        "SELECT COALESCE((SELECT completion_floor_ms
-        FROM conversation_matrix_publication_retention WHERE human_id=?1 AND entry_session=?2),0)",
-        params![human, session],
-        |r| r.get(0),
-    )?;
-    anyhow::ensure!(
-        request.not_after_ms > legacy_floor,
-        "Publication may precede legacy partial retirement"
-    );
-    for (raw, old_binding, old_key, confirmed, prior_completion, group_ack) in anchors {
-        let anchor: PublicationRequest = serde_json::from_str(&raw)?;
-        anchor.validate(cfg)?;
-        anyhow::ensure!(
-            old_binding == selected.0
-                && old_key == selected.1
-                && anchor.part_count == request.part_count
-                && anchor.part_index != request.part_index
-                && confirmed.is_none()
-                && group_ack.is_none()
-                && prior_completion.as_deref().is_none_or(|p| p == completion),
-            "Publication group changed, completed or belongs to another recovery"
-        );
+            |tx| {
+                anyhow::ensure!(
+                    !super::super::stopping::fenced_on(tx, entry)?
+                        && !super::super::maintenance_writer_held_on(tx, entry)?,
+                    "Publication admission is paused for this conversation"
+                );
+                Ok(())
+            },
+        )
     }
-    // A group with ANY acknowledged part was fully native-confirmed before
-    // acknowledgment. Refuse missing rows there: they may already be retired.
-    // The remaining unacknowledged group is pinned, even if another group's
-    // later deadline advanced the conversation-wide retirement fence.
-    Ok(())
-}
 
-fn retire_on(conn: &Connection, human: i64, session: i64, at: i64) -> Result<usize> {
-    // Constant-size deadline fence replaces per-message tombstones. Keep it in
-    // the same caller transaction as deletion, including on clock regression.
-    conn.execute("INSERT INTO conversation_matrix_publication_retention(human_id,entry_session,retired_deadline_ms,completion_floor_ms)
-        SELECT ?1,?2,COALESCE(max(not_after_ms),0),0 FROM (
-        SELECT not_after_ms FROM conversation_matrix_publications
-        WHERE human_id=?1 AND entry_session=?2 AND confirmed_at_ms IS NOT NULL
-        AND not_after_ms<=?3 AND confirmed_at_ms<=?3 ORDER BY sequence LIMIT ?4) WHERE true
-        ON CONFLICT(human_id,entry_session) DO UPDATE SET retired_deadline_ms=max(retired_deadline_ms,excluded.retired_deadline_ms)",
-        params![human,session,at.saturating_sub(RETAIN_MS),RETIRE_BATCH])?;
-    Ok(conn.execute(
-        "DELETE FROM conversation_matrix_publications WHERE sequence IN (
-        SELECT sequence FROM conversation_matrix_publications
-        WHERE human_id=?1 AND entry_session=?2 AND confirmed_at_ms IS NOT NULL
-        AND not_after_ms <= ?3 AND confirmed_at_ms <= ?3
-        ORDER BY sequence LIMIT ?4)",
-        params![human, session, at.saturating_sub(RETAIN_MS), RETIRE_BATCH],
-    )?)
-}
-
-impl Store {
     /// Trusted host only, after native journal confirmation has itself committed.
     /// This acknowledges visibility proof retention, never recipient delivery.
     pub(crate) fn matrix_publication_confirm(
@@ -514,37 +122,20 @@ impl Store {
         sha: &str,
     ) -> Result<Value> {
         anyhow::ensure!(
-            canonical_uuid(id) && hash(sha),
+            canonical_uuid(id) && daimon_publication::hash(sha),
             "Exact publication identity/hash required"
-        );
-        // Revalidate the selected owner/resource/key against its retained proof.
-        let proof = self.matrix_publication_receipt(human, entry, cfg, id)?;
-        anyhow::ensure!(
-            proof["request_sha256"] == sha,
-            "Publication acknowledgment differs"
         );
         let conn = self.conn.lock().expect("store mutex poisoned");
         let (session, _) = super::super::presentation::entry_on(&conn, human, entry)?;
-        let n = conn.execute(
-            "UPDATE conversation_matrix_publications
-            SET confirmed_at_ms=COALESCE(confirmed_at_ms,?1)
-            WHERE publication_id=?2 AND human_id=?3 AND entry_session=?4 AND request_sha256=?5",
-            params![Utc::now().timestamp_millis(), id, human, session, sha],
-        )?;
-        anyhow::ensure!(n == 1, "Publication acknowledgment lost its exact record");
-        Ok(
-            json!({"publication_id":id,"publication_acknowledged":true,"receiving_delivery":"not-established"}),
-        )
+        daimon_publication::confirm(&conn, human, session, cfg, id, sha)
     }
     pub(crate) fn matrix_publication_retire(&self, human: i64, entry: SessionKey) -> Result<Value> {
         let mut conn = self.conn.lock().expect("store mutex poisoned");
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let (session, _) = super::super::presentation::entry_on(&tx, human, entry)?;
-        let n = retire_on(&tx, human, session, Utc::now().timestamp_millis())?;
+        let retired = daimon_publication::retire(&tx, human, session, None)?;
         tx.commit()?;
-        Ok(
-            json!({"retired":n,"batch_limit":RETIRE_BATCH,"retention_ms":RETAIN_MS,"pending":"preserved"}),
-        )
+        Ok(retired)
     }
     pub(crate) fn matrix_publication_receipt(
         &self,
@@ -556,23 +147,7 @@ impl Store {
         anyhow::ensure!(canonical_uuid(id), "Canonical publication UUID required");
         let conn = self.conn.lock().expect("store mutex poisoned");
         let (session, _) = super::super::presentation::entry_on(&conn, human, entry)?;
-        let row: Option<(String, String, String)> = conn
-            .query_row(
-                "SELECT request,receipt,receipt_key FROM conversation_matrix_publications
-             WHERE publication_id=?1 AND human_id=?2 AND entry_session=?3",
-                params![id, human, session],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )
-            .optional()?;
-        let (raw, body, public) = row.context("Committed publication unavailable")?;
-        let request: PublicationRequest = serde_json::from_str(&raw)?;
-        request.validate(cfg)?;
-        let key = cfg.signer()?;
-        anyhow::ensure!(
-            URL_SAFE_NO_PAD.encode(key.public_key().as_ref()) == public,
-            "Retained publication signer changed; preserve its original custody"
-        );
-        signed(&serde_json::from_str(&body)?, &key)
+        daimon_publication::receipt(&conn, human, session, cfg, id)
     }
     pub(crate) fn matrix_publications(
         &self,
@@ -583,35 +158,9 @@ impl Store {
         anyhow::ensure!(after >= 0, "Nonnegative publication cursor required");
         let conn = self.conn.lock().expect("store mutex poisoned");
         let (session, _) = super::super::presentation::entry_on(&conn, human, entry)?;
-        let mut q = conn.prepare(
-            "SELECT rowid,publication_id FROM conversation_matrix_publications
-            WHERE human_id=?1 AND entry_session=?2 AND rowid>?3 ORDER BY rowid LIMIT 9",
-        )?;
-        let rows = q
-            .query_map(params![human, session, after], |r| {
-                Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        let mut items = Vec::new();
-        for (sequence, id) in rows.iter().take(8) {
-            if let Some(mut source) = super::super::presentation::source_on(
-                &conn,
-                human,
-                entry,
-                &format!("matrix-publication:{id}"),
-            )? {
-                let text = source["text"].as_str().unwrap_or("");
-                let preview: String = text.chars().take(512).collect();
-                source.as_object_mut().unwrap().remove("text");
-                source["preview"] = json!(preview);
-                source["sequence"] = json!(sequence);
-                items.push(source);
-            }
-        }
-        Ok(
-            json!({"schema":"dm.visibility.publication-page/v1","items":items,
-            "next_after":rows.iter().take(8).next_back().map(|v|v.0).unwrap_or(after),"more":rows.len()>8}),
-        )
+        daimon_publication::page(&conn, human, session, after, |id| {
+            super::super::presentation::source_on(&conn, human, entry, id)
+        })
     }
 }
 pub(in crate::store) fn source_on(
@@ -622,23 +171,8 @@ pub(in crate::store) fn source_on(
 ) -> Result<Option<Value>> {
     anyhow::ensure!(canonical_uuid(id), "Canonical publication UUID required");
     let (session, _) = super::super::presentation::entry_on(conn, human, entry)?;
-    let row:Option<(String,String,String,i64)>=conn.query_row("SELECT request,request_sha256,binding,committed_at_ms
-        FROM conversation_matrix_publications WHERE publication_id=?1 AND human_id=?2 AND entry_session=?3",
-        params![id,human,session],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional()?;
-    let Some((raw, sha, binding, at)) = row else {
-        return Ok(None);
-    };
-    let r: PublicationRequest = serde_json::from_str(&raw)?;
-    let current =
-        super::super::presentation::entry_binding(conn, human, entry, session)? == binding;
-    Ok(Some(
-        json!({"id":format!("matrix-publication:{id}"),"kind":"matrix_visibility",
-        "text":r.text,"label":"Communication record","current":current,"native_binding_current":current,"completed":Value::Null,
-        "publication_id":id,"publication_resource":r.surface_ref,"publication_request_sha256":sha,
-        "part_index":r.part_index,"part_count":r.part_count,"observed_at_ms":at,
-        "observed_at":chrono::DateTime::from_timestamp_millis(at).map(|t|t.to_rfc3339()),
-        "verification":"Committed owner-local visibility publication; neither human speech, model execution authority nor receiving delivery proof."}),
-    ))
+    let binding = super::super::presentation::entry_binding(conn, human, entry, session)?;
+    daimon_publication::source(conn, human, session, &binding, id)
 }
 
 #[cfg(all(test, unix))]
@@ -660,7 +194,7 @@ mod tests {
         );
         let mut body = v["receipt"].clone();
         body.as_object_mut().unwrap().remove("signature");
-        assert_eq!(signed(&body, &cfg.signer().unwrap()).unwrap(), v["receipt"]);
+        assert_eq!(signed(&body, &cfg.signer().unwrap()), v["receipt"]);
         assert_eq!(cfg.descriptor().unwrap(), v["policy"]["publication"]);
     }
     fn setup() -> (
