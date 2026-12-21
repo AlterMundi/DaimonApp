@@ -86,6 +86,22 @@ def author(a):
     return f"{kind}:{a.get('name') or a.get('id') or ''}"
 
 
+def drop_section(text, title, source):
+    """The text without its `## TITLE...` section (up to the next `## `), with
+    a line saying where it is."""
+    lines = text.split('\n')
+    out, skipping = [], False
+    for line in lines:
+        if line.startswith('## '):
+            skipping = line[3:].startswith(title)
+            if skipping:
+                out.append(f'## {line[3:]}\n\n[Left out here for size: it is in `{source}`.]\n')
+                continue
+        if not skipping:
+            out.append(line)
+    return '\n'.join(out)
+
+
 def transcript(path):
     """The steps of a native transcript (Antigravity SDK or Codex rollout)."""
     sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
@@ -127,6 +143,19 @@ def build(args):
     w('> workspace), because the conversation itself could not write its handoff. It is attributed')
     w('> context, not a message from the human. Quotes of the human are marked as such. Records are')
     w('> copied as they stood at that time: check them live before you act on them.\n')
+    if args.present:
+        w('## Your body now\n')
+        w(f'You run on **{args.to}** now. This holds wherever older text below says otherwise:\n')
+        for line in args.present:
+            w(f'- {line}')
+        w('')
+    if args.lacks:
+        w('## What this body does not have\n')
+        w(f'Tools of the previous body ({conv.get("harness")}) that are not here. Do not plan on them;')
+        w('say so when a task needs one:\n')
+        for line in args.lacks:
+            w(f'- {line}')
+        w('')
     w('## Why you are reading this\n')
     w(f'This conversation moved from harness **{conv.get("harness")}** to **{args.to}**: a new native')
     w(f'session, with the same workspace, MCP servers and standing identity. Reason: {args.reason}')
@@ -140,10 +169,15 @@ def build(args):
 
     seed_file = config['conversation'].get('seed_file')
     if seed_file and pathlib.Path(seed_file).is_file():
-        w('## Who you are (the identity seed of this conversation)\n')
-        w(f'Written for its first native session, on {conv.get("harness")}. Where it names the harness,')
-        w(f'the model or tools of that harness, this handoff wins: you now run on {args.to}.\n')
-        w(clip(pathlib.Path(seed_file).read_text(encoding='utf-8'), args.identity_bytes))
+        w('## HISTORY: the identity seed of this conversation, as first written\n')
+        w(f'> **History, not the present.** Written for the first native session, on {conv.get("harness")}.')
+        w('> Who you are and the work it describes still hold. What it says about your harness, model,')
+        w('> account, tools, or how messages reach you is how it was then. The present is under')
+        w('> "Your body now" above.\n')
+        text = pathlib.Path(seed_file).read_text(encoding='utf-8')
+        for title in args.drop_section:
+            text = drop_section(text, title, seed_file)
+        w(clip(text, args.identity_bytes))
         w('')
 
     w('## The goal\n')
@@ -166,7 +200,8 @@ def build(args):
             last = checkpoints[-1]
             w(f"## The previous harness's own summary (its latest compaction, {last.get('created_at')})\n")
             w('Written by the previous harness for itself. Paths in it under its private state are')
-            w('readable files; tools it names may not exist on this harness.\n')
+            w('readable files; tools it names may not exist on this harness. What it says about its own')
+            w('harness, model or account is about the previous body.\n')
             w('```text')
             w(clip(last.get('content', ''), args.checkpoint_bytes).replace('```', "'''"))
             w('```\n')
@@ -292,6 +327,12 @@ def main(argv=None):
     p.add_argument('--files', type=int, default=40)
     p.add_argument('--verbatim-bytes', type=int, default=100000,
                    help='how many bytes of the newest turns are quoted word for word')
+    p.add_argument('--present', action='append', default=[],
+                   help='a fact of the body it runs on now (stated at the top)')
+    p.add_argument('--lacks', action='append', default=[],
+                   help='a tool of the previous body this one does not have')
+    p.add_argument('--drop-section', action='append', default=[],
+                   help='a section of the identity seed (its ## title, or its start) to leave out for size')
     p.add_argument('--send-again', action='append', default=[],
                    help='an original the switch sends again (named as coming)')
     p.add_argument('--pointer', action='append', default=[], help='another path worth naming')

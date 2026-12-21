@@ -163,6 +163,20 @@ class Tests(unittest.TestCase):
         unknown = text.split('## Of unknown outcome')[1].split('\n## ')[0]
         self.assertIn('o-e0000000006 (uncertain), conversation:Reviewer: Verdict: approved', unknown)
 
+        # The present body first; the old identity seed marked as history; a section dropped.
+        self.x.seed.write_text('# Who you are\nYou are the conversation.\n## Old memory\nlong ago\n## Rules\nkeep\n')
+        core_handoff_seed.main([str(self.x.entry), '--to', 'beta', '--reason', 'quota', '--operator', 'op',
+                                '--present', 'Harness beta, model m', '--lacks', 'the image model',
+                                '--drop-section', 'Old mem', '--out', str(out)])
+        shaped = out.read_text()
+        self.assertLess(shaped.index('## Your body now'), shaped.index('## Why you are reading this'))
+        self.assertIn('- Harness beta, model m', shaped)
+        self.assertIn('## What this body does not have', shaped)
+        self.assertIn('- the image model', shaped)
+        self.assertIn('## HISTORY: the identity seed', shaped)
+        self.assertNotIn('long ago', shaped)
+        self.assertIn('Left out here for size', shaped)
+        self.assertIn('keep', shaped)
         # The verbatim budget keeps the newest turns; one sent again is coming, not unknown.
         core_handoff_seed.main([str(self.x.entry), '--to', 'beta', '--reason', 'quota', '--operator', 'op',
                                 '--verbatim-bytes', '200', '--send-again', 'o-e0000000006', '--out', str(out)])
