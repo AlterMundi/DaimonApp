@@ -111,6 +111,25 @@ fn writer_hold_args(selected: &str) -> Result<(&str, SessionKey, &str)> {
     }
 }
 
+/// `maintenance writer-hold acquire|release CHAT THREAD CUTOVER_ID`, kept
+/// out of `command`'s own frame (its debug stack is already near the limit).
+#[inline(never)]
+fn maintenance_writer_hold(app: &App, human: i64, selected: &str) -> Result<Value> {
+    let cfg = routing::profile(&app.shared)?;
+    anyhow::ensure!(cfg.human_id == human, "Maintenance owner mismatch");
+    let (verb, key, id) = writer_hold_args(selected)?;
+    if verb == "acquire" {
+        app.shared.store.maintenance_writer_hold_acquire(
+            key,
+            id,
+            &format!("owner-socket:human:{human}"),
+            chrono::Utc::now().timestamp_millis(),
+        )
+    } else {
+        app.shared.store.maintenance_writer_hold_release(key, id)
+    }
+}
+
 /// The conversation an owner-socket command names by `CHAT THREAD`.
 fn owner_socket_conversation(args: &str) -> Option<SessionKey> {
     let rest = [
@@ -173,19 +192,7 @@ pub(super) async fn command(
     // fence row, and a cutover must be able to lift it while the
     // conversation's destination is elsewhere. A human Stop is never touched.
     if let Some(selected) = args.strip_prefix("maintenance writer-hold ") {
-        let cfg = routing::profile(&app.shared)?;
-        anyhow::ensure!(cfg.human_id == human, "Maintenance owner mismatch");
-        let (verb, key, id) = writer_hold_args(selected)?;
-        return if verb == "acquire" {
-            app.shared.store.maintenance_writer_hold_acquire(
-                key,
-                id,
-                &format!("owner-socket:human:{human}"),
-                chrono::Utc::now().timestamp_millis(),
-            )
-        } else {
-            app.shared.store.maintenance_writer_hold_release(key, id)
-        };
+        return maintenance_writer_hold(app, human, selected);
     }
     if let Some(selected) = args.strip_prefix("hold ") {
         return super::session_requests::owner_hold(app, human, selected).await;
