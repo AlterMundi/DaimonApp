@@ -232,8 +232,18 @@ readers are not switched yet.
 
 - **One writer.** The `integrator_stream` table is written only by SQLite
   triggers on the source tables (`src/store/integrator_stream.rs`). No Rust
-  code path inserts into it, so no ingress or reply path can bypass it, and
-  each event commits in the same transaction as the row that caused it.
+  code path of the Gateway inserts into it, so no ingress or reply path can
+  bypass it, and each event commits in the same transaction as the row that
+  caused it. A conversation the new core serves has no rows in those source
+  tables: its entry, with `app_stream` set, writes its own originals,
+  replies and statuses into the same table under the sources
+  `core_originals`, `core_deliveries` and `core_turns`, keyed by the paired
+  human and the conversation (`HUMAN/CHAT:THREAD/LOCAL`) so that a row is
+  written once and two cores' local ids never meet (#1827,
+  `crates/daimon-entry/src/stream.rs`). It writes only what the human saw in
+  the topic, under the session the human created and may still use: never
+  an internal request, a return to a conversation or a part for another
+  human. Its web originals and answers stay the Gateway's rows.
 - **Events.** Each row has `seq` (capture order), `human_id`, `session_id`
   (the topic, or the integrating entry session for a Conversation original),
   `kind` (`original`, `reply` or `status`), `source` and `source_key` (the

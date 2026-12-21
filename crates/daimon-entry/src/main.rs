@@ -50,6 +50,7 @@ mod media;
 mod operator;
 mod publication;
 mod role;
+mod stream;
 mod telegram;
 
 use std::io::Write as _;
@@ -164,6 +165,12 @@ pub(crate) struct Config {
     /// the Gateway control socket's `matrix publication` commands.
     #[serde(default)]
     pub publication_socket: Option<PathBuf>,
+    /// The paired human's integrator stream in DaimonApp and the Mini App
+    /// (#1827, stream.rs): the old Gateway's store, where this conversation's
+    /// originals, replies and statuses are recorded beside the other topics'.
+    /// None: the app does not show this conversation's turns.
+    #[serde(default)]
+    pub app_stream: Option<stream::AppStream>,
 }
 
 impl Config {
@@ -721,6 +728,15 @@ fn run(config: Config) -> Result<(), String> {
         std::thread::spawn(move || {
             alerts::run(&handle, &config, &a, &flag, identity.as_ref(), state);
         });
+    }
+    if let Some(app) = &config.app_stream {
+        let writer = stream::Writer::new(&app.store, &config.human, &config.conversation.id)?;
+        let (handle, home, space) = (
+            handle.clone(),
+            config.conversation.id.clone(),
+            core_config(&config).id_space,
+        );
+        std::thread::spawn(move || stream::run(&handle, &home, &space, writer));
     }
     if let Some(identity) = standing.clone() {
         let (handle, config) = (handle.clone(), config.clone());
