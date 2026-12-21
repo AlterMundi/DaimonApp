@@ -161,10 +161,18 @@ def qualify(binary):
         assert refreshed.json()['routes'][0]['results'][0]['current'] is False
         assert refreshed.json()['routes'][0]['results'][0]['correction_pending'] is True
         assert not j.packets
-        # Unknown cancellation scope is distinct from a confirmed absent turn.
-        interrupt,held=submit('#Unknown /interrupt');assert held['phase']=='awaiting_target'
-        interrupted=route(interrupt['id'],'t8')
-        assert interrupted['routing']['phase']=='scope_unavailable',interrupted
+        # A typed control naming no single conversation is refused before
+        # capture: no control is emitted and nothing is journaled. Ordinary
+        # messages to an unknown target still wait for one (above).
+        controls_before=[j.row(f'SELECT count(*) FROM {table}') for table in ('conversation_inputs','incoming_updates','stop_operations','interaction_goal_controls','turns')]
+        interrupt={'id':str(uuid.uuid4()),'binding':binding,'text':'#Unknown /interrupt'}
+        refused=client.post('/api/interaction/inputs',json=interrupt,headers=headers)
+        assert refused.status_code==409,refused.text
+        assert refused.json()['code']=='not_submitted' and not refused.json()['submission_attempted'],refused.text
+        assert 'names no single conversation' in refused.json()['reason'],refused.text
+        assert j.row('SELECT count(*) FROM conversation_inputs WHERE id=?',(interrupt['id'],))==[(0,)]
+        assert [j.row(f'SELECT count(*) FROM {table}') for table in ('conversation_inputs','incoming_updates','stop_operations','interaction_goal_controls','turns')]==controls_before
+        assert len(j.instructions(7))==3 and len(j.instructions(8))==2
         # A quoted hashtag retains normal integrator ingress.
         front,_=submit('The quoted #Alpha label is ordinary discussion.')
         j.wait(lambda:j.row('SELECT phase FROM conversation_inputs WHERE id=?',(front['id'],))==[('accepted',)])
@@ -201,7 +209,7 @@ def qualify(binary):
         assert j.row('SELECT count(*) FROM turns')==before_read
         assert j.row('SELECT count(*) FROM incoming_updates')==journal
         assert not j.messages,'Canonical direct routing fabricated Telegram publication'
-        print('PASS actual HTTP/owner/SQLite/native direct selectors, busy-worker amendments, explicit override, immutable ambiguous choice, reversed results/reply, unavailable cancellation scope and ordinary integrator ingress; zero models.')
+        print('PASS actual HTTP/owner/SQLite/native direct selectors, busy-worker amendments, explicit override, immutable ambiguous choice, reversed results/reply, a refused control naming no single conversation and ordinary integrator ingress; zero models.')
     finally:
         j.release_ack.set()
         if client:client.close()
