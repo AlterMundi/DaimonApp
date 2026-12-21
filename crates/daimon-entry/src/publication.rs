@@ -26,10 +26,20 @@
 //!   binding is the paired human, the conversation and its current core
 //!   session: a retained publication answers to the same session only, as
 //!   the old engine's answers to the same native binding.
-//! - **Paused admission.** A new publication is refused while the human's
-//!   Stop holds the conversation or a handover holds it, as the old
-//!   engine refuses one while a Stop fences it or a maintenance writer
-//!   holds it. A repeat of a committed one still gets its receipt.
+//! - **Paused admission, decided with the commit.** A new publication is
+//!   refused while the human's Stop holds the conversation or a handover
+//!   holds it, as the old engine refuses one while a Stop fences it or a
+//!   maintenance writer holds it. It is decided in the same step as the
+//!   commit, never from an earlier read (review of #1853): the entry takes
+//!   the conversation's direct admission in the flag store first (refused
+//!   while an earlier item, such as a Stop admitted while the entry was
+//!   down, waits in its journal, or a handover is in progress; held, it
+//!   keeps a handover from reaching rest), and then reads the core's Stop,
+//!   holds and current session and commits on the host's own thread, where
+//!   no Stop, hold or renewal can come between. Before the ingress applied
+//!   every Stop the journal held at start (the start gate), nothing new is
+//!   committed. A repeat of a committed one, a receipt, a confirmation and
+//!   the list are served throughout.
 
 use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -37,6 +47,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use daimon_core::Core;
 use daimon_core::engine::{DORMANT_HOLD, HANDOVER_HOLD};
 use daimon_core::host::HostHandle;
 use daimon_core::ids::ConversationId;
@@ -44,7 +55,7 @@ use daimon_publication::{Command, Owner, PublicationConfig};
 use rusqlite::Connection;
 use serde_json::{Value, json};
 
-use crate::call;
+use crate::{Config, Flag, StartGate, call, door};
 
 /// The largest line the socket reads (the Matrix transport's bound).
 const LINE_LIMIT: u64 = 262_144;
@@ -98,13 +109,9 @@ impl Publisher {
     }
 
     /// Answers one command (what follows `matrix publication `). `state`
-    /// is the conversation's current core session and whether its admission
-    /// is paused.
-    pub(crate) fn answer(
-        &self,
-        selected: &str,
-        state: &(Option<String>, Option<&'static str>),
-    ) -> anyhow::Result<Value> {
+    /// is the conversation's current core session and why its admission is
+    /// paused, if it is.
+    pub(crate) fn answer(&self, selected: &str, state: &State) -> anyhow::Result<Value> {
         let (human, session) = (self.human, self.session);
         let binding = self.binding(state.0.as_deref());
         let mut conn = self
@@ -136,13 +143,15 @@ impl Publisher {
                     id.trim_start_matches("matrix-publication:"),
                 )
             }),
-            Command::Commit(request) => self.commit(&mut conn, &request, None, binding, state.1),
+            Command::Commit(request) => {
+                self.commit(&mut conn, &request, None, binding, state.1.as_deref())
+            }
             Command::Complete(completion) => self.commit(
                 &mut conn,
                 &completion.request,
                 Some(&completion),
                 binding,
-                state.1,
+                state.1.as_deref(),
             ),
         }
     }
@@ -153,7 +162,7 @@ impl Publisher {
         request: &daimon_publication::PublicationRequest,
         completion: Option<&daimon_publication::PublicationCompletion>,
         binding: String,
-        paused: Option<&'static str>,
+        paused: Option<&str>,
     ) -> anyhow::Result<Value> {
         let owner = Owner {
             human: self.human,
@@ -177,33 +186,86 @@ impl Publisher {
     }
 }
 
-/// The conversation's current core session and what pauses its admission.
-fn state(handle: &HostHandle, home: &str) -> Option<(Option<String>, Option<&'static str>)> {
-    let id = ConversationId::new(home);
-    call(handle, move |core, _| {
-        let session = core
-            .observe()
-            .conversations
-            .into_iter()
-            .find(|c| c.id == id)
-            .and_then(|c| c.session.map(|s| s.0));
-        let paused = if core.stopped(&id) {
-            Some("the human stopped it")
-        } else if core
-            .holds_of(&id)
-            .iter()
-            .any(|h| h.owner == HANDOVER_HOLD || h.owner == DORMANT_HOLD)
-        {
-            Some("a handover holds it")
+/// The conversation's current core session, and why its admission is
+/// paused (None: it is not).
+pub(crate) type State = (Option<String>, Option<String>);
+
+/// The conversation's current core session and what pauses its admission,
+/// read on the host's thread.
+fn state_of(core: &Core, id: &ConversationId) -> State {
+    let session = core
+        .observe()
+        .conversations
+        .into_iter()
+        .find(|c| &c.id == id)
+        .and_then(|c| c.session.map(|s| s.0));
+    let paused = if core.stopped(id) {
+        Some("the human stopped it".to_string())
+    } else if core
+        .holds_of(id)
+        .iter()
+        .any(|h| h.owner == HANDOVER_HOLD || h.owner == DORMANT_HOLD)
+    {
+        Some("a handover holds it".to_string())
+    } else {
+        None
+    };
+    (session, paused)
+}
+
+/// Whether a command may commit something new (a fresh part or a
+/// completion); a repeat of one already committed is answered by the same
+/// path, before any admission is asked.
+fn commits(command: &str) -> bool {
+    command.starts_with("commit ") || command.starts_with("complete ")
+}
+
+/// The owner socket of this conversation's publications.
+pub(crate) struct Socket {
+    pub handle: HostHandle,
+    pub config: Arc<Config>,
+    pub flag: Arc<Flag>,
+    pub gate: Arc<StartGate>,
+    pub publisher: Arc<Publisher>,
+}
+
+impl Socket {
+    /// Runs one command (what follows `matrix publication `).
+    pub(crate) fn run(&self, command: &str) -> Result<Value, String> {
+        let id = ConversationId::new(&self.config.conversation.id);
+        let gone = || "the conversation is not served now".to_string();
+        if !commits(command) {
+            let (state_id, p) = (id, self.publisher.clone());
+            let now =
+                call(&self.handle, move |core, _| state_of(core, &state_id)).ok_or_else(gone)?;
+            return p.answer(command, &now).map_err(|e| e.to_string());
+        }
+        // Held through the commit: no handover reaches rest, and nothing the
+        // journal holds (a Stop admitted while the entry was down) is passed.
+        let admission = if self.gate.is_open() {
+            door::admission(&self.config, &self.flag)
         } else {
-            None
+            Err("a Stop the journal held at start is applied first".to_string())
         };
-        (session, paused)
-    })
+        let refused = admission.as_ref().err().cloned();
+        #[cfg(test)]
+        tests::between();
+        let (p, selected) = (self.publisher.clone(), command.to_owned());
+        // The core's Stop, holds and session, and the commit, in one step on
+        // the host's thread.
+        let result = call(&self.handle, move |core, _| {
+            let (session, paused) = state_of(core, &id);
+            p.answer(&selected, &(session, refused.or(paused)))
+                .map_err(|e| e.to_string())
+        })
+        .ok_or_else(gone)?;
+        drop(admission);
+        result
+    }
 }
 
 /// One exchange: the envelope in, the answer out.
-fn exchange(stream: &UnixStream, handle: &HostHandle, home: &str, p: &Publisher) -> Value {
+fn exchange(stream: &UnixStream, socket: &Socket) -> Value {
     let me = rustix::process::geteuid().as_raw();
     let peer = rustix::net::sockopt::socket_peercred(stream)
         .ok()
@@ -225,21 +287,18 @@ fn exchange(stream: &UnixStream, handle: &HostHandle, home: &str, p: &Publisher)
     else {
         return json!({"ok": false, "error": "Expected a matrix publication command"});
     };
-    let Some(now) = state(handle, home) else {
-        return json!({"ok": false, "error": "the conversation is not served now"});
-    };
-    match p.answer(command, &now) {
+    match socket.run(command) {
         Ok(result) => json!({"ok": true, "result": result}),
-        Err(e) => json!({"ok": false, "error": e.to_string()}),
+        Err(e) => json!({"ok": false, "error": e}),
     }
 }
 
 /// Serves the socket, one thread per caller.
-pub(crate) fn serve(listener: &UnixListener, handle: &HostHandle, home: &str, p: &Arc<Publisher>) {
+pub(crate) fn serve(listener: &UnixListener, socket: &Arc<Socket>) {
     for stream in listener.incoming().flatten() {
-        let (handle, home, p) = (handle.clone(), home.to_owned(), p.clone());
+        let socket = socket.clone();
         std::thread::spawn(move || {
-            let answer = exchange(&stream, &handle, &home, &p);
+            let answer = exchange(&stream, &socket);
             let _ = writeln!(&stream, "{answer}");
         });
     }

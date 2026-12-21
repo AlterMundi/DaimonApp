@@ -37,7 +37,7 @@ fn uuid_v5(name: &str) -> String {
     uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_URL, name.as_bytes()).to_string()
 }
 
-const RUNNING: (Option<String>, Option<&'static str>) = (None, None);
+const RUNNING: State = (None, None);
 
 #[test]
 fn a_part_is_committed_signed_repeated_confirmed_and_listed() {
@@ -84,7 +84,7 @@ fn a_stop_or_a_handover_pauses_new_publications_not_repeats() {
     let p = publisher(dir.path());
     let raw = request(0, "Before the Stop");
     let receipt = ok(p.answer(&format!("commit {raw}"), &RUNNING));
-    let stopped = (None, Some("the human stopped it"));
+    let stopped = (None, Some("the human stopped it".to_string()));
     assert_eq!(ok(p.answer(&format!("commit {raw}"), &stopped)), receipt);
     let fresh = request(0, "After the Stop, a new one");
     let refused = p.answer(&format!("commit {fresh}"), &stopped);
@@ -107,4 +107,224 @@ fn the_journal_survives_a_restart_and_both_settings_go_together() {
     assert!(configured(Some(&cfg), None).is_err());
     assert!(configured(None, Some(&PathBuf::from("/tmp/x.sock"))).is_err());
     assert!(ok(configured(None, None)).is_none());
+}
+
+// ---- review of #1853: admission decided with the commit -----------------
+
+use daimon_core::Store;
+use daimon_core::host::{Host, Launcher};
+use daimon_core::ids::{HarnessName, SessionId, SystemClock, Timestamp};
+use daimon_core::model::Author;
+use daimon_engine_flag::{ConversationKey, Engine, EntryPoint, FlagStore, IngressKind};
+use std::cell::RefCell;
+
+thread_local! {
+    /// What happens between the socket's admission and its commit.
+    static BETWEEN: RefCell<Option<Box<dyn Fn()>>> = RefCell::new(None);
+}
+
+/// The point between the socket's admission and its commit (`Socket::run`).
+pub(super) fn between() {
+    BETWEEN.with(|b| {
+        if let Some(f) = b.borrow_mut().take() {
+            f();
+        }
+    });
+}
+
+fn meanwhile(f: impl Fn() + 'static) {
+    BETWEEN.with(|b| *b.borrow_mut() = Some(Box::new(f)));
+}
+
+struct NoHarness;
+impl Launcher for NoHarness {
+    fn command(&self, _: &SessionId, _: &HarnessName) -> Option<std::process::Command> {
+        None
+    }
+}
+
+const KEY: &str = "-1001:8";
+
+/// The production socket over a real core host and flag store, the start
+/// gate open as after start.
+fn socket(dir: &Path) -> Socket {
+    let config: Config = ok(serde_json::from_value(json!({
+        "dir": dir, "adapter": {"program": "a", "profile": "p"},
+        "conversation": {"id": KEY, "name": "Integradora", "harness": "h"},
+        "flag_store": dir.join("flag.sqlite"), "telegram": "http://127.0.0.1:1/bot",
+        "status": "127.0.0.1:0", "ready_file": dir.join("ready"),
+        "human": "100", "being": "b", "embodiment": "e"
+    })));
+    let mut store = ok(FlagStore::open(&config.flag_store));
+    ok(store.assign(&ConversationKey::new(KEY), Engine::New, 1));
+    let (tx, rx) = std::sync::mpsc::channel();
+    let host_config = config.clone();
+    std::thread::spawn(move || {
+        let mut core = ok(daimon_core::Core::open(
+            ok(Store::memory()),
+            crate::core_config(&host_config),
+            Timestamp::now(),
+        ));
+        ok(crate::prepare(&mut core, &host_config, None));
+        let mut host = Host::new(core, Box::new(NoHarness), Box::new(SystemClock));
+        let _ = tx.send(host.handle());
+        let _ = host.run(|| false);
+    });
+    let gate = Arc::new(StartGate::default());
+    gate.open();
+    Socket {
+        handle: ok(rx.recv()),
+        config: Arc::new(config),
+        flag: Arc::new(crate::Flag(Mutex::new(store))),
+        gate,
+        publisher: Arc::new(publisher(dir)),
+    }
+}
+
+fn paused(r: Result<Value, String>) -> String {
+    match r {
+        Ok(v) => panic!("committed: {v}"),
+        Err(e) => e,
+    }
+}
+
+fn listed(s: &Socket) -> usize {
+    ok(s.run("list 0"))["items"].as_array().map_or(0, Vec::len)
+}
+
+/// `SabioAstra`'s reproduction: the running state is read, the human's Stop
+/// is applied through the core host, then the fresh request is answered.
+/// It is refused, and nothing durable is left; a repeat and a receipt
+/// read are still served.
+#[test]
+fn a_stop_between_the_read_and_the_write_is_never_passed() {
+    let dir = ok(tempfile::tempdir());
+    let s = socket(dir.path());
+    let before = ok(s.run(&format!("commit {}", request(0, "Before the Stop"))));
+    let handle = s.handle.clone();
+    meanwhile(move || {
+        let id = daimon_core::ids::ConversationId::new(KEY);
+        let by = Author::Human {
+            id: daimon_core::ids::HumanId::new("100"),
+        };
+        ok(ok(
+            call(&handle, move |core, now| core.stop(now, &id, &by)).ok_or("host")
+        ));
+    });
+    let e = paused(s.run(&format!("commit {}", request(0, "After the Stop"))));
+    assert!(e.contains("stopped"), "{e}");
+    assert_eq!(listed(&s), 1, "nothing durable after the Stop");
+    let raw = request(0, "Before the Stop");
+    assert_eq!(ok(s.run(&format!("commit {raw}"))), before);
+    let id = before["publication_id"].as_str().unwrap_or_default();
+    assert_eq!(ok(s.run(&format!("inspect {id}"))), before);
+}
+
+/// A Stop admitted while the entry was down waits in the journal: before
+/// the start gate opens, and while it is not applied, nothing new commits.
+#[test]
+fn a_stop_pending_at_start_comes_first() {
+    let dir = ok(tempfile::tempdir());
+    let mut s = socket(dir.path());
+    let before = ok(s.run(&format!("commit {}", request(0, "Before the restart"))));
+    let stop = json!({"update_id": 9, "x_control": {"command": "/stop", "args": ""}});
+    let admitted = s.flag.with(|f| {
+        f.admit(
+            &ConversationKey::new(KEY),
+            Engine::Old,
+            EntryPoint::Telegram,
+            IngressKind::Control,
+            "tg:9",
+            &stop,
+            crate::now(),
+        )
+    });
+    assert!(matches!(admitted, Some(Ok(_))), "{admitted:?}");
+    s.gate = Arc::new(StartGate::default());
+    let e = paused(s.run(&format!("commit {}", request(0, "Ahead of the Stop"))));
+    assert!(e.contains("Stop"), "{e}");
+    s.gate.open();
+    let e = paused(s.run(&format!("commit {}", request(0, "Still ahead of it"))));
+    assert!(e.contains("earlier items"), "{e}");
+    assert_eq!(listed(&s), 1);
+    let raw = request(0, "Before the restart");
+    assert_eq!(
+        ok(s.run(&format!("commit {raw}"))),
+        before,
+        "a repeat is served"
+    );
+}
+
+/// A handover begun in the flag store before the core holds the
+/// conversation, and the core's handover hold placed between the read and
+/// the write: neither lets a fresh publication through.
+#[test]
+fn a_handover_between_the_read_and_the_write_is_never_passed() {
+    let dir = ok(tempfile::tempdir());
+    let s = socket(dir.path());
+    let handle = s.handle.clone();
+    meanwhile(move || {
+        let id = daimon_core::ids::ConversationId::new(KEY);
+        ok(ok(call(&handle, move |core, now| {
+            core.hold_for_handover(now, &id, "moving")
+        })
+        .ok_or("host")));
+    });
+    let e = paused(s.run(&format!("commit {}", request(0, "During the hold"))));
+    assert!(e.contains("handover"), "{e}");
+    let other = ok(tempfile::tempdir());
+    let s = socket(other.path());
+    let begun = s.flag.with(|f| {
+        f.begin(
+            &ConversationKey::new(KEY),
+            Engine::Old,
+            crate::now(),
+            60_000,
+        )
+    });
+    assert!(matches!(begun, Some(Ok(_))), "{begun:?}");
+    let e = paused(s.run(&format!("commit {}", request(0, "While it is begun"))));
+    assert!(e.contains("earlier items"), "{e}");
+    assert_eq!(listed(&s), 0);
+}
+
+/// A session renewal between the read and the write: the commit is bound
+/// to the session current when it commits, never the one read before.
+#[test]
+fn a_renewal_between_the_read_and_the_write_binds_the_new_session() {
+    let dir = ok(tempfile::tempdir());
+    let s = socket(dir.path());
+    let id = daimon_core::ids::ConversationId::new(KEY);
+    let session = |s: &Socket| {
+        let id = id.clone();
+        ok(call(&s.handle, move |core, _| state_of(core, &id).0).ok_or("host"))
+    };
+    let first = session(&s);
+    assert!(first.is_some(), "the conversation has a session");
+    let handle = s.handle.clone();
+    let renewing = id.clone();
+    meanwhile(move || {
+        let id = renewing.clone();
+        let by = Author::Human {
+            id: daimon_core::ids::HumanId::new("100"),
+        };
+        ok(ok(call(&handle, move |core, now| {
+            core.renew_session(now, &id, by, "between".into(), None)
+        })
+        .ok_or("host")));
+    });
+    let raw = request(0, "Bound to the renewed session");
+    let receipt = ok(s.run(&format!("commit {raw}")));
+    let renewed = session(&s);
+    assert_ne!(renewed, first);
+    let page = ok(s.run("list 0"));
+    assert_eq!(page["items"][0]["current"], true, "{page}");
+    assert_eq!(ok(s.run(&format!("commit {raw}"))), receipt);
+    let conn = ok(Connection::open(dir.path().join("publications.sqlite")));
+    let binding: String = ok(conn.query_row(
+        "SELECT binding FROM conversation_matrix_publications",
+        [],
+        |r| r.get(0),
+    ));
+    assert_eq!(binding, s.publisher.binding(renewed.as_deref()));
 }

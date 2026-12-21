@@ -9,10 +9,10 @@
 use super::*;
 #[cfg(test)]
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-pub use daimon_publication::{PublicationCompletion, PublicationConfig, PublicationRequest};
 #[cfg(test)]
 use daimon_publication::{MAX_BYTES, RETAIN_MS, publication_digest, retire_on, signed};
 use daimon_publication::{Owner, canonical_uuid};
+pub use daimon_publication::{PublicationCompletion, PublicationConfig, PublicationRequest};
 #[cfg(test)]
 use ring::signature::KeyPair;
 

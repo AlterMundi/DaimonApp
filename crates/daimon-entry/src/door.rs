@@ -120,7 +120,7 @@ fn admit_peer(peer: Option<u32>) -> Result<(), String> {
 }
 
 /// The destination's direct admission, given back on every path.
-struct Admission<'a>(&'a Flag, u64);
+pub(crate) struct Admission<'a>(&'a Flag, u64);
 impl Drop for Admission<'_> {
     fn drop(&mut self) {
         let _ = self.0.with(|s| s.release_direct(self.1));
@@ -130,7 +130,7 @@ impl Drop for Admission<'_> {
 /// The fence of everything that enters this conversation beside its journal
 /// (as `ledger::deliver`): refused while an earlier item waits there or the
 /// conversation is being moved. The old engine sends the request again.
-fn admission<'a>(config: &Config, flag: &'a Flag) -> Result<Admission<'a>, String> {
+pub(crate) fn admission<'a>(config: &Config, flag: &'a Flag) -> Result<Admission<'a>, String> {
     let key = ConversationKey::new(&config.conversation.id);
     match flag.with(|s| s.try_direct(&key, Engine::New, now())) {
         Some(Ok(Some(id))) => Ok(Admission(flag, id)),

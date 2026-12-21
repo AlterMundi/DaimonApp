@@ -674,7 +674,8 @@ fn run(config: Config) -> Result<(), String> {
         std::thread::spawn(move || reap(&handle, &config));
     }
     {
-        let (handle, config, flag) = (handle.clone(), config.clone(), flag.clone());
+        let (handle, config, flag, gate) =
+            (handle.clone(), config.clone(), flag.clone(), gate.clone());
         std::thread::spawn(move || {
             // Never ahead of a Stop the journal held at start.
             gate.wait();
@@ -700,8 +701,14 @@ fn run(config: Config) -> Result<(), String> {
             &config.conversation.id,
         )?);
         let listener = door::open(&path)?;
-        let (handle, home) = (handle.clone(), config.conversation.id.clone());
-        std::thread::spawn(move || publication::serve(&listener, &handle, &home, &publisher));
+        let socket = Arc::new(publication::Socket {
+            handle: handle.clone(),
+            config: config.clone(),
+            flag: flag.clone(),
+            gate: gate.clone(),
+            publisher,
+        });
+        std::thread::spawn(move || publication::serve(&listener, &socket));
     }
     if let Some(path) = &config.door {
         let listener = door::open(path)?;
