@@ -200,6 +200,211 @@ tool call closes the message written before it, which goes out at once as a
 message of the turn (contract 1.7) and reaches Telegram as a progress message.
 Journey `tests/core_journeys/j_emulated_steer.py`.
 
+## Attention (#1823 P3, `src/attention.rs`)
+
+With `attention` in its config, the entry runs the shared driver of
+`modules/attention` for its conversation. This is the same loop as the test
+entry. Attention is **off until a machine-checked transfer proof exists**,
+and the entry checks that proof itself. The proof has four parts:
+
+1. The flag names this core the owner, at owner revision *r*.
+2. The conversation's attention record holds a *verified*, not given back,
+   import receipt for the configured `transfer` (held producer `old`, hold
+   `generation` and source `binding`), imported under owner revision *r*
+   and bound to the digest of the configured sources. A receipt verified
+   for another feed authorizes nothing.
+3. The configured `authority.original_ref` names a human original of this
+   conversation that the core retains (its id or its surface dedup key):
+   attention is never self-authorized.
+4. The flag store's producer hold is *taken* for this core at *r*
+   (`FlagStore::take_hold`). This checks in one transaction that the hold is
+   published and not released, at that generation and binding, with no
+   handover in progress, and that the old producer has no admission in
+   flight: it is held *and drained*. From its publication until its release
+   the held producer gets no new bridge reservation.
+
+While the proof is missing, stale or unreadable, attention stays off. The
+reason shows in `/v1/health` under `attention`, and the proof is checked
+again every two seconds. Health is computed at read time: an owner that
+moved, or a receipt that no longer authorizes, reads `off` at once.
+
+While attention is active:
+
+- The old producer's hold cannot be released: the flag refuses.
+- Activation, each step, each control and the hand-back take one exclusive
+  right in the entry, and each step runs under a direct admission whose
+  owner revision must still be *r*. If the conversation moves, attention
+  turns off.
+- Every step and control checks inside its commit that the record it writes
+  still holds the active receipt for exactly the configured sources.
+- Each source's instructions file is kept, exact, in the content store, and
+  every batch of the source attaches it.
+
+Giving the transfer back is the `give_back` control. It needs attention
+paused with nothing pending. It *retires* the receipt in the same commit
+(it never verifies or authorizes again) and keeps the work in the record;
+then it gives back the take of the hold. If that second write fails, or the
+entry stops between the two, the entry completes it at its next check
+without needing an admission. Then `export` writes the work as a reverse
+inventory and records its digest. The record accepts a new forward import
+only when that inventory names this digest in `retires` (the other engine
+imported and verified it, then handed the work forward again).
+
+```json
+"attention": {
+  "authority": {"by": "…", "original_ref": "…", "note": "…"},
+  "transfer": {"producer": "old", "generation": 1, "binding": "…"},
+  "answer": "internal",
+  "interval_ms": 30000, "max_wakes_per_hour": 12,
+  "sources": [{"id": "incidents", "kind": "report_file", "path": "/abs/report.json",
+               "pointers": ["/incidents"], "projection": "incident_set",
+               "instructions_file": "/abs/incidents.md"}]
+}
+```
+
+- **Configuration.** `answer` is `internal`, the only value. `authority` is
+  carried in every batch as its provenance. Each `instructions_file` is read
+  at start, pinned by its digest and kept in the content store. A
+  configuration the entry cannot honour refuses the start.
+- **Inventory** (`daimon.attention-inventory/v2`,
+  `modules/attention/src/transfer.rs`). It names every configured source
+  (an empty baseline is explicit). Each item carries the significant
+  revision last offered, its severity, episode, transition, opening instant
+  and reminders, so an unchanged baseline stays silent, a change between the
+  export and the first read is offered, and no reminder comes early. Offers
+  and unreconciled batches travel whole (pins and kept payloads included),
+  with each source's unsignalled gap and collection fields, the pause, the
+  control generation and the wake charges of the current window. Every file
+  the work names is listed by digest and size; its bytes travel beside the
+  inventory in `FILE.files/<hex>`. The whole inventory is checked before
+  anything is written: no repeated identity, every bound of the
+  configuration (offers within their share and backlog), every file present
+  and verified. A refused import changes nothing.
+- **Offline commands**, run while the entry is stopped; they take the writer
+  lock:
+  - `daimon-entry attention <config> import FILE` imports an inventory into
+    the record. The conversation must already be in the store: start the
+    entry once (attention stays off), stop it, then import.
+  - `verify FILE` marks the receipt verified only when the record holds
+    exactly that document, field by field, for this binding and sources, at
+    the current owner revision, with every file kept.
+  - `export --generation N --binding B --out FILE` writes the given-back
+    record as a reverse inventory, with its files in `FILE.files/`. It
+    refuses by name what it cannot carry.
+- **Controls of the running entry**, which need the operator's secret:
+  - `POST /v1/attention` with `{op: status | pause | resume | reconcile |
+    give_back, generation?, batch?, again?}`. A `source` is refused: pause
+    and resume act on the whole conversation.
+  - The same through `daimon-entry attention <config> status | pause |
+    resume --generation N | reconcile --batch ID [--again] --generation N |
+    give-back --generation N`.
+  - `GET /v1/attention` is the health.
+
+**Journey.** `tests/core_journeys/j_attention_entry.py`, on `daimon-entry`:
+
+- A1: it stays off at each missing piece of the proof, and says which.
+- A2: the baseline and a reword stay silent; a change is offered once; the
+  old producer cannot be released while attention is active.
+- A3: pause and resume follow the control generation, a source scope is
+  refused, and an inventory other than the one imported is never verified.
+- A4: giving back retires the receipt, completes after a stop between its
+  two writes, and exports.
+- A5–A10: a human message goes first, Stop holds attention, changes
+  coalesce behind a pending batch, a restart with live work neither replays
+  nor loses, a schedule offers its slots, and ownership loss turns attention
+  off at once.
+
+### The Matrix inbox (#1823 P4, `modules/attention/src/inbox.rs`)
+
+A `matrix_inbox` source reads the being's inbox through the configured
+`matrix_operator` command. It ports the old engine's `read_inbox` and
+`retain_on`, with each message's obligations kept in the attention record.
+
+```json
+{"id": "tribe", "kind": "matrix_inbox",
+ "command": ["/abs/python3", "/abs/scripts/matrix_operator.py", "--binding", "/abs/binding.json",
+             "--native-connection", "/abs/connection.json"],
+ "owner": {"being_ref": "dm:being:v1:…", "embodiment_id": "…"},
+ "channel_id": "tribe", "timeout_ms": 10000, "exclude": ["<message id>", "…"],
+ "every_crossing": true}
+```
+
+- **Reading.**
+  - Pages (`--inbox`, `daimon.matrix-inbox-page/v1`, three items) are read
+    from the cursor committed in the record, up to four pages a tick.
+  - A page counts only when it starts at that cursor, for the configured
+    owner and channel, with every item valid. Then each original is staged
+    whole by digest and retained, and the cursor advances in the same
+    conditional commit as everything else the step writes.
+  - A failed, stale or invalid read retains nothing and moves nothing.
+- **Offering.**
+  - A retained original is offered as an occurrence keyed by its message id
+    (`attention:<source>:n<seq>:msg:<id>`), with its author and thread. It
+    is labeled an SDK-authenticated peer original, not human speech or
+    execution authority.
+  - Self-authored and excluded originals are counted and passed, never
+    offered.
+  - The inbox is replayable, so it never records a gap. An original waits
+    for room in its backlog share. When 64 are retained and unsettled,
+    reading holds (`inbox_held`) and the cursor waits.
+- **Per-message obligations.** Each message records its handling (waiting,
+  retained, offered, reviewed, unreconciled), the mailbox-job phase this
+  implies (pending, taken, retired), and its reply. An interrupted or
+  uncertain batch leaves its originals unreconciled, never offered again on
+  that inference.
+- **Replies.**
+  - `reply` (`POST /v1/attention` `{op: "reply", source, message, text}`, or
+    `daimon-entry attention <config> reply --source ID --message ID --text
+    TEXT`) works in three steps under one direct admission:
+    1. It reserves the reply in the record: a send identity, the text staged
+       by digest, and a deadline.
+    2. It runs `--respond` once, with the original exactly as retained as its
+       parent.
+    3. It records the receipt (sent) or anything else (uncertain).
+  - An uncertain reply is never sent again. Each tick inspects it
+    (`--response-status`) until its receipt reconciles it.
+  - The operator may reconcile it with `reply_reconcile` (`--sent`, or
+    `--unsent` only after its deadline, when no effect can still land) at
+    the current control generation.
+  - Asking again with the same text returns the reservation.
+- **One answering owner per feed.** Attention is active only while this
+  process holds the answering lock of each configured inbox. The lock is
+  keyed by (being, embodiment, channel), in
+  `<flag store>.answering-<16 hex of sha256(being\nembodiment\nchannel)>.lock`
+  beside the writer lock. Another holder keeps attention off with the reason.
+- **Binding.** A configured owner or channel other than the one recorded with
+  the cursor is never read from that cursor (`inbox_owner_mismatch`). A new
+  binding starts from a transfer, never by rebasing.
+- **Transfer** (`daimon.attention-inventory/v2`, the one shape the old
+  engine's export (P6b) produces). An inbox source's inventory carries an
+  `inbox` member; it is required for an inbox source (an empty baseline is
+  explicit: its binding and cursor) and refused on any other source:
+  - the owner, channel and cursor, and the counts of self-authored and
+    excluded originals passed;
+  - each retained original (`message_id`, `inbox_sequence`, `message_hash`,
+    `author`, `thread_id`, `mailbox`) with its `handling`: `unhandled` (the
+    receiver offers it under its message id), `retained` (its `key` names
+    its offer, carried whole in the inventory's `offers`), `unreconciled`
+    (its `key` is a member of the unreconciled `batch` it names: never
+    offered again on that inference) or `reviewed`;
+  - its `job` phase for mail, which must follow its handling (`pending`,
+    `taken`, `retired`);
+  - its page `item` exactly as read (required unless it is reviewed with no
+    open reply), its reply `attempts` and its `reply` (`reserved` or
+    `uncertain` are imported uncertain: inspected, never sent again; `sent`
+    carries its receipt; open replies carry their text).
+  The whole member is checked with the rest of the inventory before
+  anything is written, verified field by field after the import, staged by
+  digest in the entry's attention store, and its open obligations count as
+  work a given-back record keeps until a forward import retires its export.
+
+**Journey** (same file):
+
+- A peer message is offered once and a self-authored one never.
+- A restart neither replays nor loses.
+- An ambiguous reply is reconciled by its receipt and never sent twice.
+- A second answering owner of the feed is refused.
+
 ## One writer
 
 The entry takes an exclusive lock for its conversation key (a file beside the
