@@ -172,8 +172,9 @@ impl Brought {
     /// The name of its copy in `incoming/`: the beginning of its digest, so
     /// that the same file has the same name after any restart and two files
     /// never one, and its own name with only plain characters, and an ending
-    /// of its type when it has none.
-    fn kept_name(&self, digest: &str) -> String {
+    /// of its type when it has none. The `n`th other name, when a copy of that
+    /// name was changed in the workspace, is kept beside it.
+    fn kept_name(&self, digest: &str, n: usize) -> String {
         let hex = digest.trim_start_matches("sha256:");
         let plain: String = self
             .name
@@ -203,7 +204,12 @@ impl Brought {
         if !name.contains('.') && !ending.is_empty() {
             name = format!("{name}.{ending}");
         }
-        format!("{}-{name}", hex.get(..16).unwrap_or(hex))
+        let hex = hex.get(..16).unwrap_or(hex);
+        if n == 0 {
+            format!("{hex}-{name}")
+        } else {
+            format!("{hex}-{n}-{name}")
+        }
     }
 
     /// How a person who writes Spanish calls it.
@@ -251,6 +257,109 @@ fn mib(bytes: u64) -> String {
     } else {
         size(bytes)
     }
+}
+
+/// A reason in Spanish, for the person's notice: each reason this entry
+/// gives, with its varying part (a size, an error) as it is.
+fn spanish(why: &str) -> String {
+    const WHOLE: &[(&str, &str)] = &[
+        ("the person stopped", "la persona lo detuvo"),
+        (
+            NOT_TWICE,
+            "esta entrada se detuvo mientras se transcribía, y eso no se pide dos veces",
+        ),
+        (
+            "this entry failed while it read it",
+            "esta entrada falló mientras lo leía",
+        ),
+        (
+            "you stopped the conversation before it was",
+            "detuviste la conversación antes de que se leyera",
+        ),
+        (
+            "this entry does not know how far it came with it; send it again",
+            "esta entrada no sabe hasta dónde llegó con él; envialo de nuevo",
+        ),
+        (
+            "the harness of this conversation is given only pictures and sound",
+            "al harness de esta conversación solo se le dan imágenes y sonido",
+        ),
+        (
+            "the harness of this conversation takes no such picture",
+            "el harness de esta conversación no acepta esa imagen",
+        ),
+        (
+            "it is not the picture it says",
+            "no es la imagen que dice ser",
+        ),
+        (
+            "the harness of this conversation takes no sound",
+            "el harness de esta conversación no acepta sonido",
+        ),
+        (
+            "the harness of this conversation does not start",
+            "el harness de esta conversación no arranca",
+        ),
+        (
+            "it could not be downloaded; send it again",
+            "no se pudo descargar; envialo de nuevo",
+        ),
+        ("Telegram does not give it", "Telegram no lo entrega"),
+        (
+            "this entry has nobody to write it down",
+            "esta entrada no tiene quién lo transcriba",
+        ),
+        (
+            "it cannot be decoded, or is longer than two minutes",
+            "no se puede decodificar, o dura más de dos minutos",
+        ),
+        ("nothing is heard in it", "no se oye nada"),
+        (
+            "it could not be written down; send it again or write it",
+            "no se pudo transcribir; envialo de nuevo o escribilo",
+        ),
+    ];
+    const PREFIX: &[(&str, &str)] = &[
+        (
+            "it is longer than two minutes, and ",
+            "dura más de dos minutos, y ",
+        ),
+        ("it is over ", "pesa más de "),
+        ("it arrived incomplete (", "llegó incompleto ("),
+        ("it cannot be read (", "no se puede leer ("),
+        ("it could not be kept (", "no se pudo guardar ("),
+        (
+            "this entry cannot ask for it (",
+            "esta entrada no puede pedirlo (",
+        ),
+        (
+            "this entry cannot write (",
+            "esta entrada no puede escribir (",
+        ),
+    ];
+    if let Some((_, es)) = WHOLE.iter().find(|(en, _)| *en == why) {
+        return (*es).to_string();
+    }
+    for (en, es) in PREFIX {
+        if let Some(rest) = why.strip_prefix(en) {
+            let rest = if en.starts_with("it is longer") {
+                spanish(rest)
+            } else {
+                rest.replace(
+                    ", more than its harness is shown",
+                    ", más de lo que se le muestra a su harness",
+                )
+                .replace(
+                    ", more than a harness is given",
+                    ", más de lo que se le da a un harness",
+                )
+                .replace(" bytes); send it again", " bytes); envialo de nuevo")
+                .replace(" of ", " de ")
+            };
+            return format!("{es}{rest}");
+        }
+    }
+    why.to_string()
 }
 
 /// What the person is shown of a transcript.
@@ -336,16 +445,18 @@ pub(crate) fn finish(
                 message.text
             );
             let told = format!(
-                "[No se pudo leer {}: {why}. Solo su texto llegó a la conversación.]\n\
+                "[No se pudo leer {}: {}. Solo su texto llegó a la conversación.]\n\
                  [The {what} was not read: {why}. Only its caption reached the conversation.]",
-                brought.spanish()
+                brought.spanish(),
+                spanish(&why)
             );
             (Some(message), Some(told))
         }
         Got::Nothing(why) => {
             let told = format!(
-                "[No se pudo leer {}: {why}.]\n[The {what} was not read: {why}.]",
-                brought.spanish()
+                "[No se pudo leer {}: {}.]\n[The {what} was not read: {why}.]",
+                brought.spanish(),
+                spanish(&why)
             );
             (None, Some(told))
         }
@@ -459,6 +570,68 @@ impl Media {
         sweep(&self.config.attachments(), |name| {
             needed.contains(&format!("sha256:{name}"))
         });
+        let conversation = ConversationId::new(&self.config.conversation.id);
+        let workspace = call(&self.handle, move |core, _| core.workspace(&conversation));
+        let own = self.config.dir.join("workspace");
+        let mut dirs = vec![own.join(INCOMING)];
+        if let Some(dir) = workspace.flatten().map(PathBuf::from) {
+            dirs.insert(0, dir.join(INCOMING));
+        }
+        dirs.dedup();
+        sweep_incoming(&dirs, self.config.incoming_max_bytes, &needed);
+    }
+}
+
+/// Bounds what this entry left in the `incoming/` directories: an interrupted
+/// copy goes a day after it stopped; past `most` bytes in all, the oldest
+/// copies go, never one younger than a day, one a message not settled still
+/// needs, nor one whose content is not the one its name gives (a person
+/// changed it, or it is theirs).
+fn sweep_incoming(dirs: &[PathBuf], most: u64, needed: &std::collections::BTreeSet<String>) {
+    let now = SystemTime::now();
+    let old = |t: SystemTime| now.duration_since(t).is_ok_and(|age| age > KEPT);
+    let mut copies = Vec::new();
+    for dir in dirs {
+        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            let Ok(changed) = meta.modified() else {
+                continue;
+            };
+            if !meta.is_file() {
+                continue;
+            }
+            if name.starts_with('.') && path.extension().is_some_and(|e| e == "part") {
+                if old(changed) {
+                    let _ = std::fs::remove_file(&path);
+                }
+                continue;
+            }
+            let hex = name
+                .get(..16)
+                .filter(|h| h.bytes().all(|c| c.is_ascii_hexdigit()));
+            if let Some(hex) = hex.filter(|_| name.as_bytes().get(16) == Some(&b'-')) {
+                copies.push((changed, meta.len(), path, hex.to_string()));
+            }
+        }
+    }
+    let mut total: u64 = copies.iter().map(|c| c.1).sum();
+    copies.sort();
+    for (changed, bytes, path, hex) in copies {
+        if total <= most {
+            break;
+        }
+        let pending = needed
+            .iter()
+            .any(|d| d.trim_start_matches("sha256:").starts_with(&hex));
+        let read = std::fs::File::open(&path).and_then(digest_of);
+        let its_own = read.is_ok_and(|(d, _)| d.trim_start_matches("sha256:").starts_with(&hex));
+        if old(changed) && !pending && its_own && std::fs::remove_file(&path).is_ok() {
+            total -= bytes;
+        }
     }
 }
 
@@ -526,6 +699,17 @@ pub(crate) fn owner_secret(path: &Path, what: &str) -> Result<String, String> {
     plain.ok_or(format!("{what} is not one line of 32 characters or more"))
 }
 
+/// Whether an entry before #1844 reads this receipt as this one does: not
+/// when it names a kept file or one being written down, nor when it cannot be
+/// read at all.
+pub(crate) fn earlier_reads(receipt: &Path) -> bool {
+    match step(receipt) {
+        Ok(Some(Step::AskedWith(_) | Step::Done(Got::Kept { .. }))) | Err(_) => false,
+        Ok(Some(Step::Kept(file) | Step::Done(Got::File(file)))) => file.kept_at.is_none(),
+        Ok(_) => true,
+    }
+}
+
 /// The step an item reached; an error when there is one that cannot be read.
 fn step(receipt: &Path) -> std::io::Result<Option<Step>> {
     match std::fs::read(receipt) {
@@ -551,7 +735,7 @@ impl Reader {
         let before = match step(&self.receipt) {
             Ok(None) => None,
             Ok(Some(Step::Kept(file))) => Some(file),
-            Ok(Some(Step::Done(got))) => return got,
+            Ok(Some(Step::Done(got))) => return self.recovered(b, got),
             Ok(Some(Step::Asked)) => return Got::Nothing(NOT_TWICE.into()),
             Ok(Some(Step::AskedWith(file))) => {
                 // Not asked again, and its bytes are the session's all the same.
@@ -575,6 +759,30 @@ impl Reader {
                 .or_else(|(said, why)| self.for_session(b, file, &path, said, &why))
         });
         self.done(got.unwrap_or_else(Got::Nothing))
+    }
+
+    /// What became of it, as an earlier run wrote it down: a kept copy that is
+    /// gone or was changed in the workspace is made again from the kept
+    /// original, under a name no other file has.
+    fn recovered(&self, b: &Brought, got: Got) -> Got {
+        let Got::Kept { file, said, why } = &got else {
+            return got;
+        };
+        let at = file.kept_at.as_deref().map(Path::new);
+        if at.is_some_and(|at| same(at, &file.digest)) {
+            return got;
+        }
+        let Some(path) = self.here(file) else {
+            return got;
+        };
+        let file = Attachment {
+            kept_at: None,
+            ..file.clone()
+        };
+        match self.for_session(b, file, &path, said.clone(), why) {
+            Ok(again) => self.done(again),
+            Err(_) => got,
+        }
     }
 
     /// Writes down what became of it, and gives it.
@@ -710,14 +918,14 @@ impl Reader {
         let own = self.config.dir.join("workspace");
         let mut at = path.to_path_buf();
         for dir in [workspace.unwrap_or_else(|| own.clone()), own] {
-            let to = dir.join(INCOMING).join(b.kept_name(&file.digest));
-            match copy(path, &to, &self.stopped) {
-                Ok(()) => {
+            let incoming = dir.join(INCOMING);
+            match place(path, &incoming, b, &file.digest, &self.stopped) {
+                Ok(to) => {
                     at = to;
                     break;
                 }
                 Err(_) if self.stopped.is() => return Err(STOPPED.into()),
-                Err(e) => eprintln!("daimon-entry: {}: {e}", to.display()),
+                Err(e) => eprintln!("daimon-entry: {}: {e}", incoming.display()),
             }
         }
         let kept_at = Some(at.display().to_string());
@@ -779,6 +987,7 @@ impl Reader {
             .to_string_lossy();
         let part = dir.join(format!("{stem}.part"));
         let goes_on = || !self.stopped.is();
+        let mut failed = "it could not be downloaded; send it again".to_string();
         for wait in [1, 4, 0] {
             if self.stopped.is() {
                 break;
@@ -796,6 +1005,18 @@ impl Reader {
                 &mut out,
                 &goes_on,
             );
+            // Telegram said how large it is: what came is whole only when it
+            // is all of it (a local Bot API may still be writing it).
+            let got = out.metadata().map_or(0, |m| m.len());
+            if matches!(saved, Saved::Whole) && b.bytes > 0 && got != b.bytes {
+                failed = format!(
+                    "it arrived incomplete ({got} of {} bytes); send it again",
+                    b.bytes
+                );
+                let _ = std::fs::remove_file(&part);
+                std::thread::sleep(Duration::from_secs(wait));
+                continue;
+            }
             let kept = match saved {
                 Saved::Whole => out
                     .sync_all()
@@ -817,7 +1038,7 @@ impl Reader {
             return kept;
         }
         let _ = std::fs::remove_file(&part);
-        Err("it could not be downloaded; send it again".into())
+        Err(failed)
     }
 
     /// The whole download, named by its digest, for this user only.
@@ -884,8 +1105,38 @@ impl Reader {
     }
 }
 
-/// A private copy of a file, whole or none, for this user only. A Stop ends
-/// it between pieces, and no copy is named after it.
+/// Whether the file at `path` is the content of this digest.
+fn same(path: &Path, digest: &str) -> bool {
+    let read = std::fs::File::open(path).and_then(digest_of);
+    read.is_ok_and(|(d, _)| d == digest)
+}
+
+/// Where the copy of a file is in `incoming`: one of its names that already
+/// has this content, or a new copy under the first name that is free. A copy
+/// changed in the workspace stays as it is.
+fn place(
+    from: &Path,
+    incoming: &Path,
+    b: &Brought,
+    digest: &str,
+    stopped: &Stopped,
+) -> std::io::Result<PathBuf> {
+    for n in 0..64 {
+        let to = incoming.join(b.kept_name(digest, n));
+        match std::fs::symlink_metadata(&to) {
+            Err(e) if e.kind() == ErrorKind::NotFound => match copy(from, &to, stopped) {
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
+                copied => return copied.map(|()| to),
+            },
+            Ok(m) if m.is_file() && same(&to, digest) => return Ok(to),
+            _ => {}
+        }
+    }
+    Err(std::io::Error::other("no free name"))
+}
+
+/// A private copy of a file, whole or none, for this user only, under a name
+/// no file has. A Stop ends it between pieces, and no copy is named after it.
 fn copy(from: &Path, to: &Path, stopped: &Stopped) -> std::io::Result<()> {
     if let Some(dir) = to.parent() {
         let mut new = std::fs::DirBuilder::new();
@@ -910,13 +1161,13 @@ fn copy(from: &Path, to: &Path, stopped: &Stopped) -> std::io::Result<()> {
         }
         out.set_permissions(std::fs::Permissions::from_mode(0o600))?;
         out.sync_all()?;
+        // A link, never a rename: a file of that name, which a person may have
+        // changed, is never replaced.
         stopped
-            .unless(|| std::fs::rename(&part, to))
+            .unless(|| std::fs::hard_link(&part, to))
             .unwrap_or_else(|| Err(std::io::Error::other(STOPPED)))
     })();
-    if copied.is_err() {
-        let _ = std::fs::remove_file(&part);
-    }
+    let _ = std::fs::remove_file(&part);
     copied?;
     to.parent()
         .map_or(Ok(()), |dir| std::fs::File::open(dir)?.sync_all())
@@ -1035,10 +1286,10 @@ mod tests {
                                   "file_size": 92_000_000, "duration": 3600}});
         let b = brought(&m).unwrap_or_else(|| panic!("no file"));
         let digest = format!("sha256:{}", "ab".repeat(32));
-        assert_eq!(b.kept_name(&digest), "abababababababab-Reuni_n_1_2.m4a");
+        assert_eq!(b.kept_name(&digest, 0), "abababababababab-Reuni_n_1_2.m4a");
         let dot = brought(&json!({"document": {"file_id": "d", "file_name": "..x.pdf"}}));
         assert_eq!(
-            dot.map(|b| b.kept_name(&digest)).as_deref(),
+            dot.map(|b| b.kept_name(&digest, 0)).as_deref(),
             Some("abababababababab-x.pdf")
         );
         let file = Attachment {
@@ -1085,6 +1336,122 @@ mod tests {
             told.as_deref(),
             Some("📎 Reunión 1/2 · 92.0 MB → incoming/abababababababab-Reuni_n_1_2.m4a")
         );
+    }
+
+    #[test]
+    fn every_reason_is_told_in_spanish_too() {
+        for why in [
+            STOPPED,
+            NOT_TWICE,
+            "this entry failed while it read it",
+            "you stopped the conversation before it was",
+            "this entry does not know how far it came with it; send it again",
+            "the harness of this conversation is given only pictures and sound",
+            "the harness of this conversation takes no such picture",
+            "it is not the picture it says",
+            "the harness of this conversation takes no sound",
+            "the harness of this conversation does not start",
+            "it could not be downloaded; send it again",
+            "Telegram does not give it",
+            "this entry has nobody to write it down",
+            "it cannot be decoded, or is longer than two minutes",
+            "nothing is heard in it",
+            "it could not be written down; send it again or write it",
+        ] {
+            assert_ne!(spanish(why), why, "{why}");
+        }
+        assert_eq!(
+            spanish("it arrived incomplete (100 of 500000 bytes); send it again"),
+            "llegó incompleto (100 de 500000 bytes); envialo de nuevo"
+        );
+        assert_eq!(
+            spanish("it is over 50.0 MB, more than a harness is given"),
+            "pesa más de 50.0 MB, más de lo que se le da a un harness"
+        );
+        assert_eq!(
+            spanish(
+                "it is longer than two minutes, and the harness of this conversation takes no sound"
+            ),
+            "dura más de dos minutos, y el harness de esta conversación no acepta sonido"
+        );
+        assert_eq!(spanish("it is over 2048 MB"), "pesa más de 2048 MB");
+    }
+
+    /// The review of #1850 (Sabio Astra): a copy changed in the workspace was
+    /// replaced by the next copy of the same file.
+    #[test]
+    fn a_copy_changed_in_the_workspace_is_never_replaced() {
+        let dir = std::env::temp_dir().join(format!("daimon-place-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let from = dir.join("original");
+        std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{e}"));
+        std::fs::write(&from, b"the meeting").unwrap_or_else(|e| panic!("{e}"));
+        let digest = daimon_core::files::digest(b"the meeting");
+        let b = brought(&json!({"audio": {"file_id": "a", "file_name": "m.m4a"}}))
+            .unwrap_or_else(|| panic!("no file"));
+        let incoming = dir.join(INCOMING);
+        let place = || {
+            place(&from, &incoming, &b, &digest, &Stopped::default())
+                .unwrap_or_else(|e| panic!("{e}"))
+        };
+        let first = place();
+        assert_eq!(stat_mode(&first), 0o600);
+        assert_eq!(place(), first, "the same copy is used again");
+        std::fs::write(&first, b"my notes").unwrap_or_else(|e| panic!("{e}"));
+        let second = place();
+        assert_ne!(second, first);
+        assert_eq!(
+            std::fs::read(&first).ok().as_deref(),
+            Some(&b"my notes"[..])
+        );
+        assert_eq!(
+            std::fs::read(&second).ok().as_deref(),
+            Some(&b"the meeting"[..])
+        );
+        assert_eq!(place(), second);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn stat_mode(path: &Path) -> u32 {
+        std::fs::metadata(path).map_or(0, |m| m.permissions().mode() & 0o777)
+    }
+
+    /// The review of #1850 (Sabio Astra): what this entry leaves in `incoming/` is
+    /// bounded, without what a waiting message needs or a person changed.
+    #[test]
+    fn the_copies_in_incoming_are_bounded() {
+        let dir = std::env::temp_dir().join(format!("daimon-incoming-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{e}"));
+        let long_ago = SystemTime::now() - 3 * KEPT;
+        let copy = |body: &[u8], name: &str, old: bool| {
+            let hex = daimon_core::files::digest(body);
+            let path = dir.join(format!("{}-{name}", &hex[7..23]));
+            std::fs::write(&path, body).unwrap_or_else(|e| panic!("{e}"));
+            if old {
+                let f = std::fs::File::open(&path).and_then(|f| f.set_modified(long_ago));
+                f.unwrap_or_else(|e| panic!("{e}"));
+            }
+            (path, hex)
+        };
+        let (oldest, _) = copy(b"oldest", "a", true);
+        let (needed, needed_digest) = copy(b"needed", "b", true);
+        let (changed, _) = copy(b"changed", "c", true);
+        std::fs::write(&changed, b"by a person").unwrap_or_else(|e| panic!("{e}"));
+        let f = std::fs::File::open(&changed).and_then(|f| f.set_modified(long_ago));
+        f.unwrap_or_else(|e| panic!("{e}"));
+        let (young, _) = copy(b"young", "d", false);
+        let theirs = dir.join("notes.txt");
+        std::fs::write(&theirs, b"theirs").unwrap_or_else(|e| panic!("{e}"));
+        let partial = dir.join(".x.part");
+        std::fs::write(&partial, b"cut").unwrap_or_else(|e| panic!("{e}"));
+        let f = std::fs::File::open(&partial).and_then(|f| f.set_modified(long_ago));
+        f.unwrap_or_else(|e| panic!("{e}"));
+        let needed_set = [needed_digest].into_iter().collect();
+        sweep_incoming(std::slice::from_ref(&dir), 1, &needed_set);
+        let left = [&oldest, &needed, &changed, &young, &theirs, &partial].map(|p| p.exists());
+        assert_eq!(left, [false, true, true, true, true, false]);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

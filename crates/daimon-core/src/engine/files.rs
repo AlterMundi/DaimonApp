@@ -57,6 +57,18 @@ impl Core {
         found.map(|c| c.workspace.clone())
     }
 
+    /// The originals not settled yet that carry a file the surface kept for the
+    /// session to open by its path (#1844): an engine before it would hand
+    /// such a file to the harness as is, so none may wait when it takes over.
+    #[must_use]
+    pub fn kept_waiting(&self) -> Vec<OriginalId> {
+        let originals = self.state.originals.values();
+        originals
+            .filter(|o| !o.phase.is_terminal() && o.attachments.iter().any(|a| a.kept_at.is_some()))
+            .map(|o| o.id.clone())
+            .collect()
+    }
+
     /// Whether the human stopped this conversation and did not resume it.
     #[must_use]
     pub fn stopped(&self, conversation: &ConversationId) -> bool {

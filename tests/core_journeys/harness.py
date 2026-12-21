@@ -103,6 +103,7 @@ class FakeBot:
         self.downloads = []
         self.too_big = None       # getFile refuses a larger file, as the cloud Bot API over 20 MB
         self.local_dir = None     # a local Bot API (--local): getFile answers an absolute path there
+        self.local_short = {}     # file id -> bytes the local file has yet (still being written)
         self.give = threading.Event()  # cleared: a download waits for it
         self.give.set()
         bot = self
@@ -189,8 +190,8 @@ class FakeBot:
                             bot.downloads.append(body['file_id'])
                         path = pathlib.Path(bot.local_dir) / 'documents' / body['file_id']
                         path.parent.mkdir(parents=True, exist_ok=True)
-                        path.write_bytes(data)
-                        return self.reply({'ok': True, 'result': {'file_path': str(path)}})
+                        path.write_bytes(data[:bot.local_short.get(body['file_id'], len(data))])
+                        return self.reply({'ok': True, 'result': {'file_path': str(path), 'file_size': len(data)}})
                     return self.reply({'ok': True, 'result': {'file_path': f'photos/{body["file_id"]}'}})
                 if method == 'sendMessageDraft':
                     with bot.lock:

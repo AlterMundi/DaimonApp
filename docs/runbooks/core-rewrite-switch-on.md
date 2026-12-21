@@ -154,6 +154,18 @@ file the harness is not given as is (a sound Codex does not take, any file over
 50 MB, a document or video) is kept in the workspace's `incoming/` (0600, named
 `<first 16 hex of its sha256>-<name>`), stays with its original in the core, and
 its message tells the session where it is and what it is; nothing is dropped.
+A copy changed in the workspace is never replaced (the next copy of the same
+file takes a free name). Downloads shorter than the size Telegram gives are asked
+again and never kept. `incoming_max_bytes` (default 50 GiB) bounds the copies: the
+oldest go once over it, never one younger than a day, one a waiting message needs,
+or one a person changed; interrupted copies go after a day.
+
+Before going back to a release earlier than #1844, stop the entry and run
+`daimon-entry rollback-check $ST/entry.json` from this release: it must answer
+`{"ok":true,...}` (no unsettled original carries a kept file, no receipt of this
+release waits, no `max_file_bytes`/`incoming_max_bytes` in entry.json). If not,
+start this release again, let those messages settle, and check again. Remove
+`--download-api`, `--max-download` and `--getfile-timeout` from the relay unit.
 
 `core` also takes `turn_deadline_ms` (how long a turn may stay silent, 30
 minutes by default) and `turn_max_ms` (how long it may run in all, 12 hours).

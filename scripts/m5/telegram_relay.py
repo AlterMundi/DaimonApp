@@ -233,9 +233,16 @@ def main():
                 asked = urllib.request.Request(f'{downloads}/bot{token}/getFile', data=json.dumps({'file_id': file_id}).encode(),
                                                headers={'Content-Type': 'application/json'}, method='POST')
                 with urllib.request.urlopen(asked, timeout=a.getfile_timeout) as r:
-                    path = json.load(r)['result']['file_path']
+                    found = json.load(r)['result']
+                path, declared = found['file_path'], found.get('file_size')
                 with contextlib.ExitStack() as stack:
                     source, length = opened(stack, path)
+                    if isinstance(declared, int) and not isinstance(declared, bool) and declared > 0 \
+                            and length != declared:
+                        # Not the whole file Telegram has (a local Bot API may
+                        # still be writing it): nothing is given, the entry asks again.
+                        note({'refused': 'downloadFile', 'reason': 'incomplete', 'bytes': length, 'declared': declared})
+                        return self.reply(502, {'ok': False, 'description': 'relay: incomplete'})
                     if length > a.max_download:
                         note({'refused': 'downloadFile', 'reason': 'too large', 'bytes': length})
                         return self.reply(413, {'ok': False, 'description': 'relay: too large'})

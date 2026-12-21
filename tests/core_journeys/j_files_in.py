@@ -30,6 +30,10 @@ N12. a file goes a day after the last message that needs it, without another
 N13. a recording over 20 MB, which the cloud Bot API does not give, comes
     through a local Bot API server, streamed; one over what a harness is given
     is kept in the workspace's incoming/ and named to the session (#1844).
+N14-N16. SabioAstra's review of #1850: a download shorter than Telegram says
+    is asked again and never kept; `daimon-entry rollback-check` names what
+    keeps an earlier entry from taking over; a copy changed in the workspace,
+    also one a receipt names, is never replaced.
 What is downloaded and not given as is goes to the session by its path in N3,
 N5 and N13 (#1844).
 What a harness that takes pictures only gets, and one that opens files by their
@@ -44,13 +48,14 @@ import os
 import pathlib
 import sqlite3
 import stat
+import subprocess
 import sys
 import time
 import urllib.error
 import urllib.request
 
 from harness import FakeBot, run
-from j_files import KEY, Rig, wait
+from j_files import BIN, KEY, Rig, wait
 
 PNG = b'\x89PNG\r\n\x1a\n picture'
 JPEG = b'\xff\xd8\xff picture'
@@ -295,7 +300,7 @@ def unread():
         # What is not downloaded is told, in both languages.
         x.send('f', b'x', 'document', file={'mime_type': 'image/png', 'file_size': 3 << 30})
         wait('over 2048 MB', lambda: x.texts('The document was not read: it is over 2048 MB')
-             and x.texts('No se pudo leer el archivo: it is over 2048 MB'))
+             and x.texts('No se pudo leer el archivo: pesa más de 2048 MB'))
         assert len(x.originals()) == 5, x.originals()
         x.send('g', b'x', 'photo', caption='Look here')
         del x.bot.files['g']
@@ -460,6 +465,87 @@ def kept_a_day():
         assert x.bot.downloads == ['p1'] and not x.asked(), x.bot.downloads
 
 
+def truncated():
+    """SabioAstra's review of #1850: Telegram and getFile said 500,000 bytes,
+    100 came, and the entry kept the 100 as the file."""
+    with In() as x:
+        x.send('t', b'x' * 100, 'audio', file={'file_size': 500_000, 'mime_type': 'audio/mpeg'})
+        wait('the notice', lambda: x.texts('The audio was not read: it arrived incomplete (100 of 500000 bytes)')
+             and x.texts('llegó incompleto (100 de 500000 bytes)'), 30)
+        kept = x.root / 'entry' / 'attachments'
+        assert not x.originals() and x.bot.downloads == ['t'] * 3, (x.originals(), x.bot.downloads)
+        assert not [p for p in kept.iterdir() if not p.name.endswith('.part')], list(kept.iterdir())
+    with Local() as x:
+        # The local Bot API still writes it: the relay gives nothing, and the
+        # entry asks again until it is whole.
+        body = bytes(range(256)) * 2000
+        x.local.local_short['l'] = 100
+        x.send('l', body, 'audio', file={'mime_type': 'audio/mpeg'})
+        wait('the refusal', lambda: '"incomplete"' in x.relay_log.read_text())
+        x.local.local_short.clear()
+        [o] = wait('the whole file', x.originals, 30)
+        assert o['attachments'][0]['bytes'] == len(body), o
+        digest = hashlib.sha256(body).hexdigest()
+        assert (x.root / 'entry' / 'attachments' / digest).read_bytes() == body
+
+
+def rollback_check():
+    """SabioAstra's review of #1850: an entry before #1844 would hand a kept
+    file waiting in the queue to the harness as is. The check at rest names
+    what blocks a downgrade."""
+    with In() as x:
+        def check():
+            p = subprocess.run([str(BIN / 'daimon-entry'), 'rollback-check', str(x.root / 'entry.json')],
+                               capture_output=True, text=True, timeout=60)
+            return p.returncode, json.loads(p.stdout)
+        x.say('Work [fixture:slow=6000]')
+        wait('the turn', lambda: any(t['state'] == 'running' for t in x.observe()['turns']))
+        x.send('v1', b'a clip', 'video')
+        [o] = wait('the kept clip waits', lambda: [o for o in x.originals() if o['attachments']])
+        x.entry.kill()
+        x.entry.wait(10)
+        code, got = check()
+        assert code == 1 and any(o['id'] in b for b in got['blockers']), got
+        config = json.loads((x.root / 'entry.json').read_text())
+        (x.root / 'entry.json').write_text(json.dumps({**config, 'max_file_bytes': 1 << 30}))
+        code, got = check()
+        assert code == 1 and any('max_file_bytes' in b for b in got['blockers']), got
+        (x.root / 'entry.json').write_text(json.dumps(config))
+        x.start()
+        wait('its answer', lambda: [t for t in x.texts('Reply') if 'a clip' in t or 'video' in t])
+        wait('settled', lambda: not list((x.root / 'entry' / 'media').iterdir()))
+        time.sleep(1)
+        x.entry.kill()
+        x.entry.wait(10)
+        assert check() == (0, {'ok': True, 'blockers': []}), check()
+
+
+def workspace_edits():
+    """SabioAstra's review of #1850: a copy edited in the workspace was
+    overwritten by the next copy of the same file, and a receipt's copy was
+    trusted without its bytes."""
+    with In() as x:
+        def kept(n):
+            [o] = wait(f'original {n}', lambda: [o for o in x.originals() if o['return_address']['message'] == str(n)])
+            return pathlib.Path(o['attachments'][0]['kept_at']), o
+        first, o = kept(x.send('v1', b'clip one', 'video'))
+        first.write_bytes(b'my notes')
+        second, o = kept(x.send('v2', b'clip one', 'video'))
+        assert second != first and first.read_bytes() == b'my notes' and second.read_bytes() == b'clip one', (first, second)
+        # An earlier run wrote down a copy that was changed since.
+        x.entry.kill()
+        x.entry.wait(10)
+        n = x.send('v3', b'clip one', 'video')
+        second.write_bytes(b'more notes')
+        receipt = {'Done': {'Kept': {'file': o['attachments'][0], 'said': None, 'why': 'it is a video'}}}
+        (x.root / 'entry' / 'media' / f'{n}.json').write_text(json.dumps(receipt))
+        x.start()
+        third, _ = kept(n)
+        assert third not in (first, second) and third.read_bytes() == b'clip one', third
+        assert (first.read_bytes(), second.read_bytes()) == (b'my notes', b'more notes')
+        assert x.bot.downloads == ['v1', 'v2'], x.bot.downloads
+
+
 if __name__ == '__main__':
     run([('N1 a picture is downloaded once and goes with its message', picture),
          ('N2 a voice message is written down once, in its place', voice),
@@ -474,4 +560,7 @@ if __name__ == '__main__':
          ('N10 the files anyone sends in this conversation are read', another_sender),
          ('N11 the relay gives only the file of a message that waits', relay_files),
          ('N12 a file goes a day after it was last needed', kept_a_day),
-         ('N13 a file over 20 MB comes through a local Bot API, and is kept when not given as is', big_files)])
+         ('N13 a file over 20 MB comes through a local Bot API, and is kept when not given as is', big_files),
+         ('N14 a download shorter than Telegram says is never kept', truncated),
+         ('N15 a downgrade is checked at rest: no kept file may wait', rollback_check),
+         ('N16 a copy changed in the workspace is never replaced', workspace_edits)])

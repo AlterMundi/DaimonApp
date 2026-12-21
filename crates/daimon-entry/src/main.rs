@@ -50,6 +50,7 @@ mod media;
 mod operator;
 mod publication;
 mod role;
+mod rollback;
 mod stream;
 mod telegram;
 
@@ -98,6 +99,11 @@ pub(crate) struct Config {
     /// (`--max-download`), and the cloud Bot API gives no file over 20 MB.
     #[serde(default = "max_file_bytes")]
     pub max_file_bytes: u64,
+    /// How many bytes the copies this entry keeps in `incoming/` may take
+    /// together (#1844): past it the oldest go that no waiting message needs
+    /// and nobody changed. Default 50 GiB.
+    #[serde(default = "incoming_max_bytes")]
+    pub incoming_max_bytes: u64,
     /// How often what the workers left running is looked at.
     #[serde(default = "lease_check")]
     pub lease_check_ms: u64,
@@ -184,6 +190,10 @@ impl Config {
     pub fn attachments(&self) -> PathBuf {
         self.dir.join("attachments")
     }
+}
+
+fn incoming_max_bytes() -> u64 {
+    50 * 1024 * 1024 * 1024
 }
 
 fn max_file_bytes() -> u64 {
@@ -454,8 +464,13 @@ fn main() {
     if args.first().map(String::as_str) == Some("renew") {
         std::process::exit(operator::cli(&args[1..]));
     }
+    if args.first().map(String::as_str) == Some("rollback-check") {
+        std::process::exit(rollback::cli(&args[1..]));
+    }
     let path = args.first().cloned().unwrap_or_else(|| {
-        eprintln!("usage: daimon-entry <config.json> | renew <config.json> --reason TEXT");
+        eprintln!(
+            "usage: daimon-entry <config.json> | renew <config.json> --reason TEXT | rollback-check <config.json>"
+        );
         std::process::exit(2);
     });
     let config: Config = match std::fs::read(&path)
@@ -474,7 +489,7 @@ fn main() {
     }
 }
 
-fn core_config(config: &Config) -> CoreConfig {
+pub(crate) fn core_config(config: &Config) -> CoreConfig {
     let d = CoreConfig::default();
     let t = &config.core;
     CoreConfig {
