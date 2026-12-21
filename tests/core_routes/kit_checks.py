@@ -161,8 +161,9 @@ K61 A package that no outcome can carry is told, with its place: one of Muse's
 K62 A message with a picture is not steered into a running turn, where the
     picture would be lost: it is declined and the next turn takes it (#1554).
 K63 A harness gets of a Telegram message only what it declares: Antigravity
-    sees the picture and gets the words of a clip, which is not kept; it is told
-    that a song is not read, and nobody is asked to write it down (#1554).
+    sees the picture and gets the words of a clip; the clip, a song and the
+    pictures it is not shown are kept in the workspace's incoming/ and named in
+    their message, and nobody is asked to write the song down (#1554, #1844).
 K64 Claude gets where a voice message, a longer one and a song are, beside the
     words of the first, also in a running turn. A file that is gone refuses the
     turn before work (#1538, #1554).
@@ -184,6 +185,9 @@ K74 The owner's plugins reach Claude, a catalog of skills as the old engine's
 K75 The production entry reports the owner's plugins in its health.
 K66 Codex is shown them as its own local images, in a turn and in a steer; one
     of another type by its path (#1554).
+K99 A recording over 20 MB comes through a local Bot API to Codex and Claude on
+    the production entry; one the harness is not given as is is kept in the
+    workspace's incoming/ and named in its message (#1844, #1830).
 K67 A package goes to the turn whose tool gave its job, and to no other, whatever
     becomes of the ledger and whoever asks next: two people's jobs at once, one
     fetched in a later turn, a ledger emptied, replaced or put back. Any other is
@@ -3536,7 +3540,7 @@ def k62():
 def k63():
     sys.path.append(str(pathlib.Path(__file__).resolve().parents[1] / 'core_journeys'))
     sys.argv[1:] = [f'{TARGET}/daimon-test-entry', f'{TARGET}/daimon-reference-adapter']
-    from j_files_in import PNG, In, wait
+    from j_files_in import PNG, In, kept_bytes, wait
     route = 'acp-antigravity'
     with In(adapter={'program': program(TARGET, route), 'profile': 'antigravity', 'args': adapter_args(route)}) as x:
         x.send('p1', PNG, 'photo', caption='What is this?')
@@ -3546,15 +3550,22 @@ def k63():
         seen = [image for p in json.loads(record.read_text())['prompts'] for image in p['images']]
         assert seen == [['image/png', hashlib.sha256(PNG).hexdigest()]], seen
         picture, voice = x.originals()
-        assert picture['attachments'][0]['media_type'] == 'image/png' and voice['attachments'] == [], (picture, voice)
-        assert len(list((x.root / 'entry' / 'attachments').iterdir())) == 1, 'the clip was left'
-        x.send('a1', b'a song', 'audio')
-        wait('the notice', lambda: x.texts('The audio was not read: the harness of this conversation takes no sound'))
-        assert x.asked() == ['good morning'] and x.bot.downloads == ['p1', 'v1'], (x.asked(), x.bot.downloads)
-        for file_id, body, kind, size, why in (('w', b'x', 'webp', 1, 'takes no such picture'), ('g', b'GIF89a', 'png', 6, 'not the picture it says'),
-                                               ('l', b'x', 'png', 5 << 20, 'over 4 MB')):
-            x.send(file_id, body, 'document', file={'mime_type': 'image/' + kind, 'file_size': size})
-            wait(why, lambda: x.texts(why))
+        assert picture['attachments'][0]['media_type'] == 'image/png', picture
+        # The clip is the session's all the same, by its path (#1844).
+        assert kept_bytes(voice) == b'good morning' and voice['text'].startswith('good morning\n'), voice
+        sent = str(x.send('a1', b'a song', 'audio'))
+        wait('the kept song', lambda: x.texts('📎 audio · '))
+        [song] = wait('the song', lambda: [o for o in x.originals() if o['return_address']['message'] == sent])
+        assert kept_bytes(song) == b'a song' and not x.texts('was not read'), (song, x.bot.sent)
+        assert x.asked() == ['good morning'] and x.bot.downloads == ['p1', 'v1', 'a1'], (x.asked(), x.bot.downloads)
+        for file_id, body, kind, why in (('w', b'x', 'webp', 'takes no such picture'), ('g', b'GIF89a', 'png', 'not the picture it says'),
+                                         ('l', b'x' * (5 << 20), 'png', 'over 4 MB')):
+            sent = str(x.send(file_id, body, 'document', file={'mime_type': 'image/' + kind}))
+            [o] = wait(why, lambda: [o for o in x.originals() if o['return_address']['message'] == sent])
+            assert why in o['text'] and kept_bytes(o) == body, o
+        [record] = (x.root / 'entry' / 'adapter').glob('native-*.json')
+        seen = [image for p in json.loads(record.read_text())['prompts'] for image in p['images']]
+        assert seen == [['image/png', hashlib.sha256(PNG).hexdigest()]], seen
 
 
 def k64():
@@ -3623,6 +3634,32 @@ def shown(route, pictures):
         pictures(record, [(JPEG, 'image/jpeg', kept(JPEG, '.jpg'))] * 2 + [(gif, 'image/gif', kept(gif, '.gif')),
                           (webp, 'image/webp', kept(webp, '.webp')), (large, 'image/png', kept(large, '.png')),
                           (PNG, 'image/png', kept(PNG, '.png'))])
+
+
+def k99(route):
+    """A recording over 20 MB, which only a local Bot API gives, reaches Codex
+    and Claude through the production entry: one the harness is not given as
+    is (Codex takes no sound; nobody is given one over 50 MB) is kept in the
+    workspace's incoming/ and named in its message, never given as is; one Claude
+    is given goes as before, by its path (#1844, #1830)."""
+    sys.path.append(str(pathlib.Path(__file__).resolve().parents[1] / 'core_journeys'))
+    sys.argv[1:] = [f'{TARGET}/daimon-test-entry', f'{TARGET}/daimon-reference-adapter']
+    from j_files_in import BIG, HUGE, Local, kept_bytes, wait
+    audio = {'mime_type': 'audio/mp4', 'duration': 3600}
+    with Local(adapter={'program': program(TARGET, route), 'profile': ROUTES[route][1], 'args': adapter_args(route)}) as x:
+        sent = [(BIG, 'BrainStorm.m4a')] + ([(HUGE, 'Long talk.m4a')] if route != 'codex' else [])
+        for n, (body, name) in enumerate(sent):
+            x.send(f'a{n}', body, 'audio', file={**audio, 'file_name': name})
+            [answer] = wait(name, lambda: [t for t in x.texts(name) if 'Reply' in t], 120)
+            [file] = x.originals()[n]['attachments']
+            if route != 'codex' and len(body) <= 50_000_000:
+                path = x.root / 'entry' / 'attachments' / hashlib.sha256(body).hexdigest()
+                assert 'kept_at' not in file and path.read_bytes() == body and str(path) in answer, (file, answer)
+            else:
+                assert kept_bytes(x.originals()[n]) == body and file['kept_at'] in answer, (file, answer)
+                assert 'Gateway attached a file' not in answer, answer
+                assert x.texts(f'📎 {name} · '), x.bot.sent
+        assert not x.texts('was not read') and x.bot.looked_up == [], (x.bot.sent, x.bot.looked_up)
 
 
 def k65():
@@ -4104,6 +4141,8 @@ def main():
                      ('K64 Claude gets where the sound of a message is', k64),
                      ('K65 Claude is shown the pictures of a message', k65),
                      ('K66 Codex is shown the pictures of a message', k66),
+                     *((f'K99 {r}: a recording over 20 MB comes and is never dropped', lambda r=r: k99(r))
+                       for r in ('codex', 'claude-sdk')),
                      ('K67 a Muse package goes to the turn whose tool gave it', k67),
                      ('K68 a record that cannot be read gives no session away', k68_unknown),
                      ('K68 a harness that cannot be written down gets no work', k68_unwritten),

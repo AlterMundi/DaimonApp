@@ -13,10 +13,16 @@ download in one; only the bytes come back), only to who sends the secret of
 --secret-file (a file of 0600 that the entry reads too), and only of one that a
 message in this conversation (of anyone) brings while it waits in the engine
 flag's journal for the new engine. Without these three no file is given, and what
-is refused is not looked up:
+is refused is not looked up. Files are downloaded from --download-api (default:
+--api, the cloud Bot API, which gives no file over 20 MB): a local Bot API server
+(`telegram-bot-api --local`, the host's http://127.0.0.1:8081) answers getFile
+with an absolute path on this host, and that file is copied (#1844). A file of
+up to --max-download bytes (default 2 GiB) is streamed to the entry, never held
+in memory:
 
   telegram_relay.py --token-file FILE --listen 127.0.0.1:PORT --chat CHAT --thread THREAD
                     --journal FLAG_STORE --human ID --secret-file FILE
+                    [--download-api http://127.0.0.1:8081] [--max-download BYTES]
 
 The entry's Bot API base is then http://127.0.0.1:PORT/bot (no token).
 getUpdates is refused: the old engine's TeleDaimon stays the only poller.
@@ -31,7 +37,9 @@ import json
 import os
 import pathlib
 import sqlite3
+import stat
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -50,10 +58,17 @@ CREATE_TOPIC = 'createForumTopic'
 CREATE_TOPIC_FIELDS = {'chat_id', 'name', 'icon_color', 'icon_custom_emoji_id'}
 # The methods that upload a file, and the field that carries it.
 UPLOADS = {'sendPhoto': 'photo', 'sendDocument': 'document'}
-# The largest file a bot may download.
-MAX_DOWNLOAD = 20 * 1024 * 1024
+# The largest file the entry is given by default (--max-download): what a local
+# Bot API server gives (2 GB); the cloud one gives no file over 20 MB.
+MAX_DOWNLOAD = 2 * 1024 * 1024 * 1024
+# How much of a file is read and written at once.
+PIECE = 256 * 1024
 # The largest file a bot may send (50 MB), with its form around it.
 MAX_BODY = 51_000_000
+
+
+class TooLarge(Exception):
+    """A file over --max-download."""
 
 
 def form(content_type, body):
@@ -144,7 +159,15 @@ def main():
     p.add_argument('--secret-file', default=None, help='the secret a download must bring, shared with the entry')
     p.add_argument('--log', default=None)
     p.add_argument('--api', default='https://api.telegram.org', help='another Bot API (tests)')
+    p.add_argument('--download-api', default=None,
+                   help='the Bot API files are downloaded from (default: --api); a local one (--local) answers '
+                        'getFile with an absolute path on this host, which is copied')
+    p.add_argument('--getfile-timeout', type=float, default=900,
+                   help='seconds a getFile may take: a local Bot API answers once it has the whole file (default 900)')
+    p.add_argument('--max-download', type=int, default=MAX_DOWNLOAD,
+                   help='the largest file given to the entry, in bytes (default 2 GiB)')
     a = p.parse_args()
+    downloads = (a.download_api or a.api).rstrip('/')
     token = open(a.token_file).read().strip()
     secret = shared(a.secret_file) if a.secret_file else None
     host, port = a.listen.rsplit(':', 1)
@@ -154,6 +177,32 @@ def main():
         # Every line carries its time, so the driver's close can tell that the
         # log covers the whole run (M5 review r2).
         print(json.dumps({'at': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()), **entry}), file=out)
+
+    def opened(stack, path):
+        """The file getFile named, to read, and its length. A local Bot API
+        gives an absolute path on this host: the file itself. Otherwise it is
+        downloaded; one whose length is not announced is first written to a
+        private temporary file, never held in memory."""
+        if os.path.isabs(path):
+            source = stack.enter_context(open(path, 'rb'))
+            facts = os.fstat(source.fileno())
+            if not stat.S_ISREG(facts.st_mode):
+                raise OSError('not a regular file')
+            return source, facts.st_size
+        source = stack.enter_context(urllib.request.urlopen(
+            f'{downloads}/file/bot{token}/{urllib.parse.quote(path)}', timeout=20))
+        announced = source.headers.get('Content-Length')
+        if announced is not None:
+            return source, int(announced)
+        spool = stack.enter_context(tempfile.TemporaryFile())
+        copied = 0
+        while piece := source.read(PIECE):
+            copied += len(piece)
+            if copied > a.max_download:
+                raise TooLarge()
+            spool.write(piece)
+        spool.seek(0)
+        return spool, copied
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *args):
@@ -170,7 +219,8 @@ def main():
             self.wfile.write(data)
 
         def download(self, body):
-            """The bytes of one file. Its path and the token stay here."""
+            """The bytes of one file, as they come: its path and the token stay
+            here, and a file of any size is never held in memory."""
             given = (self.headers.get('X-Relay-Secret') or '').encode()
             if secret is None or not hmac.compare_digest(given, secret):
                 note({'refused': 'downloadFile', 'reason': 'not the entry'})
@@ -180,26 +230,54 @@ def main():
                 if not waits(a.journal, f'{a.chat}:{a.thread}', a.human, file_id):
                     note({'refused': 'downloadFile', 'reason': 'of no message that waits here'})
                     return self.reply(403, {'ok': False, 'description': 'relay: of no message that waits here'})
-                asked = urllib.request.Request(f'{a.api}/bot{token}/getFile', data=json.dumps({'file_id': file_id}).encode(),
+                asked = urllib.request.Request(f'{downloads}/bot{token}/getFile', data=json.dumps({'file_id': file_id}).encode(),
                                                headers={'Content-Type': 'application/json'}, method='POST')
-                with urllib.request.urlopen(asked, timeout=20) as r:
-                    path = json.load(r)['result']['file_path']
-                with urllib.request.urlopen(f'{a.api}/file/bot{token}/{urllib.parse.quote(path)}', timeout=20) as r:
-                    data = r.read(MAX_DOWNLOAD + 1)
-                    whole = len(data) == int(r.headers.get('Content-Length') or len(data))
+                with urllib.request.urlopen(asked, timeout=a.getfile_timeout) as r:
+                    found = json.load(r)['result']
+                path, declared = found['file_path'], found.get('file_size')
+                with contextlib.ExitStack() as stack:
+                    source, length = opened(stack, path)
+                    if isinstance(declared, int) and not isinstance(declared, bool) and declared > 0 \
+                            and length != declared:
+                        # Not the whole file Telegram has (a local Bot API may
+                        # still be writing it): nothing is given, the entry asks again.
+                        note({'refused': 'downloadFile', 'reason': 'incomplete', 'bytes': length, 'declared': declared})
+                        return self.reply(502, {'ok': False, 'description': 'relay: incomplete'})
+                    if length > a.max_download:
+                        note({'refused': 'downloadFile', 'reason': 'too large', 'bytes': length})
+                        return self.reply(413, {'ok': False, 'description': 'relay: too large'})
+                    self.send_response(200)
+                    self.send_header('Content-Type', 'application/octet-stream')
+                    self.send_header('Content-Length', str(length))
+                    self.end_headers()
+                    left = length
+                    try:
+                        while left:
+                            piece = source.read(min(PIECE, left))
+                            if not piece:
+                                break
+                            self.wfile.write(piece)
+                            left -= len(piece)
+                    except (OSError, http.client.HTTPException):
+                        # The head is sent: no other answer may follow it.
+                        pass
+                    if left:
+                        # The entry reads less than announced: it is not whole.
+                        self.close_connection = True
+                        note({'method': 'downloadFile', 'status': 200, 'cut_short': left})
+                        return None
             except urllib.error.HTTPError as e:
                 note({'method': 'downloadFile', 'status': e.code})
                 return self.reply(e.code, {'ok': False, 'description': 'relay: not downloaded'})
+            except TooLarge:
+                note({'refused': 'downloadFile', 'reason': 'too large'})
+                return self.reply(413, {'ok': False, 'description': 'relay: too large'})
             except (OSError, sqlite3.Error) as e:
                 return self.reply(502, {'ok': False, 'description': f'relay: {type(e).__name__}'})
             except (KeyError, TypeError, ValueError, http.client.HTTPException):
                 return self.reply(400, {'ok': False, 'description': 'relay: bad request'})
-            if len(data) > MAX_DOWNLOAD:
-                return self.reply(413, {'ok': False, 'description': 'relay: too large'})
-            if not whole:
-                return self.reply(502, {'ok': False, 'description': 'relay: cut short'})
-            note({'method': 'downloadFile', 'status': 200, 'bytes': len(data)})
-            self.send(200, 'application/octet-stream', data)
+            note({'method': 'downloadFile', 'status': 200, 'bytes': length})
+            return None
 
         def do_GET(self):
             note({'probe': self.path})

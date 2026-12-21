@@ -403,6 +403,7 @@ impl SeqAttachment for Sim {
                         media_type: "image/png".into(),
                         bytes: 32 << 20,
                         digest: format!("d{i}"),
+                        kept_at: None,
                     }],
                     return_address: daimon_core::model::ReturnAddress {
                         surface: Surface::Telegram,

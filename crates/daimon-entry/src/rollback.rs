@@ -1,0 +1,300 @@
+//! `daimon-entry rollback-check <config.json>` (#1844): whether an entry of a
+//! release before #1844 may take this conversation over, checked at rest with
+//! this entry stopped. That entry would hand a kept file to the harness as is
+//! (and fail on one over 50 MB), cannot read the receipts of a file that was
+//! kept or is being written down, gives up a document it finds downloaded
+//! with no receipt yet (only the journal names it then), and refuses the new
+//! settings. Nothing is
+//! written: the core store is read from a private copy, without outputs. What
+//! cannot be inspected is an error, never a pass. Exit 0 when nothing blocks.
+
+use std::io::ErrorKind;
+use std::os::unix::fs::DirBuilderExt;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use daimon_core::ids::Timestamp;
+use daimon_core::{Core, Store};
+use serde_json::{Value, json};
+
+use daimon_engine_flag::{ConversationKey, Engine, FlagStore};
+use rusqlite::backup::{Backup, StepResult};
+use rusqlite::{Connection, OpenFlags};
+
+use crate::ingress::{Item, item};
+use crate::{Config, core_config, media};
+
+/// Settings of this release that an earlier entry refuses.
+const NEW_SETTINGS: [&str; 2] = ["max_file_bytes", "incoming_max_bytes"];
+
+pub(crate) fn cli(args: &[String]) -> i32 {
+    let Some(path) = args.first() else {
+        eprintln!("usage: daimon-entry rollback-check <config.json>");
+        return 2;
+    };
+    match check(Path::new(path)) {
+        Ok(blockers) => {
+            let ok = blockers.is_empty();
+            println!("{}", json!({ "ok": ok, "blockers": blockers }));
+            i32::from(!ok)
+        }
+        Err(e) => {
+            println!("{}", json!({ "ok": false, "error": e }));
+            1
+        }
+    }
+}
+
+/// What keeps an earlier entry from taking over now.
+pub(crate) fn check(path: &Path) -> Result<Vec<String>, String> {
+    let body = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let raw: Value = serde_json::from_slice(&body).map_err(|e| format!("bad config: {e}"))?;
+    let config: Config =
+        serde_json::from_value(raw.clone()).map_err(|e| format!("bad config: {e}"))?;
+    let mut blockers = Vec::new();
+    for key in NEW_SETTINGS.iter().filter(|k| raw.get(**k).is_some()) {
+        blockers.push(format!("remove `{key}` from the configuration"));
+    }
+    // Read in the order an item moves: journal, receipt, core. Before its
+    // first receipt, only the journal ties a file (maybe already downloaded)
+    // to its message: every media item that waits blocks, unless the core
+    // applied it or a receipt the earlier entry reads finished it.
+    let waiting = journal_media(&config)?;
+    for receipt in receipts(&config.dir.join("media"))? {
+        if !media::earlier_reads(&receipt) {
+            blockers.push(format!(
+                "a file still waits in a receipt of this release: {}",
+                receipt.display()
+            ));
+        }
+    }
+    let keys: Vec<String> = waiting.iter().map(|seq| format!("journal:{seq}")).collect();
+    let (kept, applied) = core_view(&config, &keys)?;
+    for (seq, applied) in waiting.iter().zip(applied) {
+        let receipt = config.dir.join("media").join(format!("{seq}.json"));
+        if !applied && !media::earlier_finished(&receipt) {
+            blockers.push(format!(
+                "journal item {seq} carries a file this release has not finished reading"
+            ));
+        }
+    }
+    for id in kept {
+        blockers.push(format!(
+            "original {id} carries a kept file and is not settled"
+        ));
+    }
+    Ok(blockers)
+}
+
+/// The receipts of the files being read. Only a directory that is not there
+/// at all has none: one that cannot be read is an error, never "nothing".
+fn receipts(dir: &Path) -> Result<Vec<PathBuf>, String> {
+    let failed = |e: std::io::Error| format!("{}: {e}", dir.display());
+    match std::fs::symlink_metadata(dir) {
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(failed(e)),
+        Ok(m) if !m.is_dir() => return Err(format!("{}: not a directory", dir.display())),
+        Ok(_) => {}
+    }
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(dir).map_err(failed)? {
+        let path = entry.map_err(failed)?.path();
+        if path.extension().is_some_and(|e| e == "json") {
+            found.push(path);
+        }
+    }
+    Ok(found)
+}
+
+/// Whether a file of the store is there; an error when that cannot be known.
+fn there(path: &Path) -> Result<bool, String> {
+    match std::fs::symlink_metadata(path) {
+        Ok(m) if m.is_file() => Ok(true),
+        Ok(_) => Err(format!("{}: not a file", path.display())),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(format!("{}: {e}", path.display())),
+    }
+}
+
+/// A directory made for this check alone, for this user only: never one that
+/// was there before.
+fn private_dir() -> Result<PathBuf, String> {
+    let base = std::env::temp_dir();
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    for n in 0..64 {
+        let dir = base.join(format!(
+            "daimon-rollback-check-{}-{nanos}-{n}",
+            std::process::id()
+        ));
+        let mut new = std::fs::DirBuilder::new();
+        match new.mode(0o700).create(&dir) {
+            Ok(()) => return Ok(dir),
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(format!("{}: {e}", dir.display())),
+        }
+    }
+    Err(format!("{}: no free name", base.display()))
+}
+
+/// The tables, with the columns, that a store this check reads must have.
+type Schema = &'static [(&'static str, &'static [&'static str])];
+
+const JOURNAL: Schema = &[
+    (
+        "journal",
+        &[
+            "seq",
+            "conversation",
+            "entry",
+            "kind",
+            "dedup",
+            "payload",
+            "at",
+            "taken_by",
+            "applied",
+        ],
+    ),
+    ("cursors", &["conversation", "engine", "position"]),
+];
+
+const CORE: Schema = &[
+    ("docs", &["kind", "id", "body"]),
+    ("meta", &["key", "value"]),
+];
+
+/// A snapshot of a live store, taken in one read transaction through SQLite
+/// (its log included, whatever is checkpointed meanwhile) into a private
+/// directory, which `read` gets after the snapshot is found to have `schema`;
+/// the directory goes after. The live store is opened read-only and never
+/// initialized: an empty, unrelated or incomplete one is an error.
+fn snapshot<R>(
+    live: &Path,
+    schema: Schema,
+    paused: bool,
+    read: impl FnOnce(&Path) -> Result<R, String>,
+) -> Result<R, String> {
+    let failed = |e: rusqlite::Error| format!("{}: {e}", live.display());
+    let dir = private_dir()?;
+    let copy = dir.join(live.file_name().unwrap_or_default());
+    let done = (|| {
+        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let source = Connection::open_with_flags(live, flags).map_err(failed)?;
+        source
+            .busy_timeout(Duration::from_secs(10))
+            .map_err(failed)?;
+        // The read transaction starts here, and every page comes from it.
+        source.execute_batch("BEGIN").map_err(failed)?;
+        let first = "SELECT count(*) FROM sqlite_master";
+        source
+            .query_row(first, [], |r| r.get::<_, i64>(0))
+            .map_err(failed)?;
+        if paused {
+            pause();
+        }
+        let mut target = Connection::open(&copy).map_err(failed)?;
+        {
+            // All of it in one step, from that one transaction.
+            let backup = Backup::new(&source, &mut target).map_err(failed)?;
+            let step = backup.step(-1).map_err(failed)?;
+            if !matches!(step, StepResult::Done) {
+                return Err(format!("{}: not read whole ({step:?})", live.display()));
+            }
+        }
+        source.execute_batch("COMMIT").map_err(failed)?;
+        has(&target, schema).map_err(|e| format!("{}: {e}", live.display()))?;
+        drop(target);
+        read(&copy)
+    })();
+    let _ = std::fs::remove_dir_all(&dir);
+    done
+}
+
+/// Whether a store has these tables with these columns.
+fn has(store: &Connection, schema: Schema) -> Result<(), String> {
+    for (table, columns) in schema {
+        let mut found = store
+            .prepare("SELECT name FROM pragma_table_info(?1)")
+            .map_err(|e| e.to_string())?;
+        let found: Vec<String> = found
+            .query_map([table], |r| r.get(0))
+            .and_then(Iterator::collect)
+            .map_err(|e| e.to_string())?;
+        if found.is_empty() {
+            return Err(format!("not the store expected: no table `{table}`"));
+        }
+        if let Some(column) = columns.iter().find(|c| !found.iter().any(|f| f == *c)) {
+            return Err(format!(
+                "not the store expected: no column `{column}` in `{table}`"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// A test's hold inside the journal's read transaction: with
+/// `DAIMON_ROLLBACK_PAUSE` naming a file, it is written and the check waits
+/// (a minute at most) until it is gone.
+fn pause() {
+    let Some(marker) = std::env::var_os("DAIMON_ROLLBACK_PAUSE") else {
+        return;
+    };
+    let marker = PathBuf::from(marker);
+    if std::fs::write(&marker, b"paused").is_err() {
+        return;
+    }
+    let until = std::time::Instant::now() + Duration::from_secs(60);
+    while marker.exists() && std::time::Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// The media items of this conversation that wait in the journal: claimed and
+/// not confirmed, or not claimed yet. Read from a snapshot: nothing is claimed
+/// or confirmed. A journal that cannot be read is an error.
+fn journal_media(config: &Config) -> Result<Vec<u64>, String> {
+    let store = &config.flag_store;
+    if !there(store)? {
+        return Err(format!("{}: no journal", store.display()));
+    }
+    snapshot(store, JOURNAL, true, |copy| {
+        let flag = FlagStore::open(copy).map_err(|e| e.to_string())?;
+        let key = ConversationKey::new(&config.conversation.id);
+        let waiting = flag
+            .waiting_conversation(Engine::New, &key)
+            .map_err(|e| e.to_string())?;
+        let media = waiting
+            .iter()
+            .filter(|e| matches!(item(config, e), Item::Media(..)));
+        Ok(media.map(|e| e.seq).collect())
+    })
+}
+
+/// The originals not settled that carry a kept file, and whether the core
+/// applied each of these journal items, read from a snapshot of the store. A log
+/// without its store is an error.
+fn core_view(config: &Config, keys: &[String]) -> Result<(Vec<String>, Vec<bool>), String> {
+    let store = config.dir.join("core.sqlite");
+    if !there(&store)? {
+        if there(&config.dir.join("core.sqlite-wal"))? {
+            return Err(format!("{}: a log without its store", store.display()));
+        }
+        return Ok((Vec::new(), vec![false; keys.len()]));
+    }
+    snapshot(&store, CORE, false, |copy| {
+        let store = Store::open(copy).map_err(|e| e.to_string())?;
+        // Nothing of the entry is written: no outputs either.
+        let mut at_rest = core_config(config);
+        at_rest.adapter.outputs = None;
+        let core = Core::open(store, at_rest, Timestamp::now()).map_err(|e| e.to_string())?;
+        let kept = core
+            .kept_waiting()
+            .into_iter()
+            .map(|id| id.as_str().to_string());
+        let applied = keys
+            .iter()
+            .map(|k| core.applied(k).map_err(|e| e.to_string()));
+        Ok((kept.collect(), applied.collect::<Result<_, _>>()?))
+    })
+}

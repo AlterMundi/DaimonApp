@@ -645,6 +645,13 @@
           "description": "Content digest.",
           "type": "string"
         },
+        "kept_at": {
+          "description": "Where the surface kept it for the session to open with its own tools,\nwhen its harness is not given it as is (#1844): a type it does not\ntake, or larger than it is given. The original's text names it there;\nthe turn does not carry it. Absent: given with the original.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "media_type": {
           "description": "Media type.",
           "type": "string"

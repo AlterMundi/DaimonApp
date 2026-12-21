@@ -67,7 +67,8 @@ class Rig:
         self.procs.append(child(
             [sys.executable, '-B', str(RELAY), '--token-file', str(self.root / 'token'), '--chat', str(CHAT),
              '--thread', str(self.thread), '--journal', str(self.root / 'flag.sqlite'), '--human', '100',
-             '--secret-file', str(self.root / 'secret'), '--log', str(self.relay_log), '--api', self.bot.api.rsplit('/bot', 1)[0]]))
+             '--secret-file', str(self.root / 'secret'), '--log', str(self.relay_log), '--api', self.bot.api.rsplit('/bot', 1)[0],
+             *self.relay_args()]))
         wait('the relay', lambda: self.relay_log.exists() and 'listen' in self.relay_log.read_text())
         self.relay = 'http://' + json.loads(self.relay_log.read_text().splitlines()[0])['listen'] + '/bot'
         self.flag('assign', self.key, 'new')
@@ -83,6 +84,10 @@ class Rig:
         self.start()
         return self
 
+    def relay_args(self):
+        """More of the relay's command line."""
+        return []
+
     def __exit__(self, *_):
         for p in self.procs:
             p.kill()
@@ -96,11 +101,12 @@ class Rig:
         assert p.returncode == 0, p.stdout + p.stderr
         return json.loads(p.stdout)
 
-    def start(self):
+    def start(self, program=None):
+        """The entry: this release's, or `program` (an earlier one)."""
         ready = self.root / 'ready.json'
         ready.unlink(missing_ok=True)
         with open(self.root / 'entry.log', 'ab') as log:
-            self.entry = child([str(BIN / 'daimon-entry'), str(self.root / 'entry.json')], stdout=log, stderr=log,
+            self.entry = child([str(program or BIN / 'daimon-entry'), str(self.root / 'entry.json')], stdout=log, stderr=log,
                                env={**os.environ, 'PATH': f'{self.root}/bin:{os.environ["PATH"]}'})
         self.procs.append(self.entry)
         wait('the entry', lambda: ready.exists() and ready.read_text().strip())

@@ -1106,6 +1106,7 @@ fn attachments(m1: &Value, row: &Value) -> Vec<Attachment> {
                     .to_string(),
                 bytes: f["bytes"].as_u64().unwrap_or(0),
                 digest: format!("sha256:{}", f["sha256"].as_str().unwrap_or_default()),
+                kept_at: None,
             }
         })
         .collect()

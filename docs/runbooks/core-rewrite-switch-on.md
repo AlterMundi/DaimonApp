@@ -130,7 +130,8 @@ EOF
 export XDG_RUNTIME_DIR=/run/user/$(id -u)
 (umask 077; head -c 32 /dev/urandom | base64 > $ST/relay.secret)systemd-run --user --unit=daimon-rewrite-relay --collect /usr/bin/python3 -I $PKG/scripts/telegram_relay.py \
   --token-file "$TOKEN_FILE" --listen 127.0.0.1:18797 --chat $CHAT --thread $THREAD \
-  --journal $FLAG --human $CHAT --secret-file $ST/relay.secret --log $ST/relay.log
+  --journal $FLAG --human $CHAT --secret-file $ST/relay.secret --log $ST/relay.log \
+  --download-api http://127.0.0.1:8081
 systemd-run --user --unit=daimon-rewrite --collect -p Restart=on-failure -p KillMode=process $PKG/bin/daimon-entry $ST/entry.json
 curl -s http://127.0.0.1:18798/v1/health                  # {"ok":true}
 ```
@@ -141,6 +142,56 @@ start the entry with a `PATH` that has `ffmpeg`. Pictures need nothing, but the
 relay must be of the same release as the entry (`downloadFile`, uploads) and have
 `--journal`, `--human` and `--secret-file`: it gives the entry, and nobody else, the
 files of the paired human's messages that wait there.
+
+Files over 20 MB (#1844, #1830): the cloud Bot API's getFile refuses them ("file is
+too big"), so the relay downloads from the host's local Bot API server
+(`--download-api http://127.0.0.1:8081`, same bot), whose getFile answers an
+absolute path that the relay copies, streamed, up to `--max-download` bytes
+(default 2 GiB); a local server answers getFile only once it has the whole file,
+so the relay waits up to `--getfile-timeout` (900 s). The entry's `max_file_bytes`
+(default 2 GiB) bounds it too. A
+file the harness is not given as is (a sound Codex does not take, any file over
+50 MB, a document or video) is kept in the workspace's `incoming/` (0600, named
+`<first 16 hex of its sha256>-<name>`), stays with its original in the core, and
+its message tells the session where it is and what it is; nothing is dropped.
+A copy changed in the workspace is never replaced (the next copy of the same
+file takes a free name), and never given as the file: when its original is gone
+too, the entry downloads it again only while its message waits and only if it is
+the same content, or tells the person, in both languages, that it was not kept
+(a transcript already written still arrives, never written down again).
+Downloads shorter than the size Telegram gives are asked again and never kept.
+`incoming_max_bytes` (default 50 GiB) bounds the copies: the oldest go once over
+it, never one younger than a day, one a message that waits needs (one that ended
+uncertain, which the person may send again, included), or one a person changed.
+A file an earlier run downloaded is only ever those bytes: downloaded again,
+other content is told as not read. A copy is never removed while a message
+takes it: choosing a copy until its receipt is written, and the last check
+before a removal, exclude each other. A copy is written first in `incoming/.gateway-staging/`, the entry's own; only
+what it left there goes after a day, never another file of `incoming/`. The
+bound is kept by a thread of its own: a Stop never waits for it.
+
+Going back to a release earlier than #1844 (entry and relay together):
+1. Quiesce ingress and stop the entry.
+2. Remove `max_file_bytes` and `incoming_max_bytes` from entry.json (the earlier
+   entry refuses them), keeping a copy of the file.
+3. Run `daimon-entry rollback-check $ST/entry.json` from this release. It
+   writes nothing (it reads a private copy of the store) and must answer
+   `{"ok":true,...}`: no original that waits (an uncertain one included)
+   carries a kept file, no receipt of this release waits (a file downloaded
+   and not yet decided, being written down, or kept), and no media item of
+   this conversation waits in the journal (claimed or not) unless the core
+   applied it or a receipt the earlier entry reads finished it: before its
+   first receipt only the journal names a downloaded file. Each store (the
+   journal, then the core) is opened read-only and snapshotted through SQLite
+   in one read transaction, its log included, so a checkpoint meanwhile hides
+   nothing; it is never initialized, and nothing is claimed or confirmed. What
+   it cannot inspect (an empty, unrelated or incomplete store, or a core log
+   without its store) is an error, never a pass.
+4. If it blocks: restore the kept entry.json, start this release, let those
+   messages settle (or the person decide an uncertain one), stop it and go
+   back to 2.
+5. Remove `--download-api`, `--max-download` and `--getfile-timeout` from the
+   relay unit, then switch both to the earlier release.
 
 `core` also takes `turn_deadline_ms` (how long a turn may stay silent, 30
 minutes by default) and `turn_max_ms` (how long it may run in all, 12 hours).

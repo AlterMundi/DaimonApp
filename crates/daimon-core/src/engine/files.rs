@@ -49,6 +49,27 @@ impl Core {
         }))
     }
 
+    /// The workspace of a conversation now: where a file a person sends is
+    /// kept for its session to open (#1844).
+    #[must_use]
+    pub fn workspace(&self, conversation: &ConversationId) -> Option<String> {
+        let found = self.state.conversations.get(conversation);
+        found.map(|c| c.workspace.clone())
+    }
+
+    /// The originals not settled yet (a human may still send one that ended
+    /// uncertain again) that carry a file the surface kept for the
+    /// session to open by its path (#1844): an engine before it would hand
+    /// such a file to the harness as is, so none may wait when it takes over.
+    #[must_use]
+    pub fn kept_waiting(&self) -> Vec<OriginalId> {
+        let originals = self.state.originals.values();
+        originals
+            .filter(|o| awaited(&o.phase) && o.attachments.iter().any(|a| a.kept_at.is_some()))
+            .map(|o| o.id.clone())
+            .collect()
+    }
+
     /// Whether the human stopped this conversation and did not resume it.
     #[must_use]
     pub fn stopped(&self, conversation: &ConversationId) -> bool {
@@ -56,12 +77,13 @@ impl Core {
         found.is_some_and(|c| c.stop.is_some())
     }
 
-    /// The digests of the files that originals not settled yet still carry.
+    /// The digests of the files that originals not settled yet still carry,
+    /// those a human may still send again included.
     #[must_use]
     pub fn attached(&self) -> BTreeSet<String> {
         let originals = self.state.originals.values();
         originals
-            .filter(|o| !o.phase.is_terminal())
+            .filter(|o| awaited(&o.phase))
             .flat_map(|o| o.attachments.iter().map(|a| a.digest.clone()))
             .collect()
     }
@@ -471,4 +493,14 @@ fn plain(name: &str) -> String {
     } else {
         name
     }
+}
+
+/// Whether an original may still run: by an automatic step, or by the human's
+/// explicit decision to send one that ended uncertain, in reconciliation or
+/// unanswered again (`Core::resolve`). Its files are needed until then.
+fn awaited(phase: &Phase) -> bool {
+    !matches!(
+        phase,
+        Phase::Answered | Phase::Interrupted | Phase::Resolved { .. }
+    )
 }

@@ -99,12 +99,10 @@ fn files_fit() -> impl FnMut(&Original) -> bool {
     let (mut files, mut bytes) = (0, 0_u64);
     move |o| {
         let first = files == 0;
-        files += o.attachments.len();
-        bytes = o
-            .attachments
-            .iter()
-            .fold(bytes, |n, a| n.saturating_add(a.bytes));
-        first || o.attachments.is_empty() || (files <= FILES && bytes <= BYTES)
+        let given = o.given().count();
+        files += given;
+        bytes = o.given().fold(bytes, |n, a| n.saturating_add(a.bytes));
+        first || given == 0 || (files <= FILES && bytes <= BYTES)
     }
 }
 
@@ -531,7 +529,9 @@ impl Core {
             surface: matches!(o.author, Author::Human { .. }).then_some(o.surface),
             kind: o.kind.clone(),
             text: o.text.clone(),
-            attachments: o.attachments.clone(),
+            // One the surface kept for the session to open by its path, which
+            // the text names, is not given as is (#1844).
+            attachments: o.given().cloned().collect(),
         }
     }
 

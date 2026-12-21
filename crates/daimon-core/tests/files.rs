@@ -292,6 +292,7 @@ fn a_turn_takes_the_files_that_fit() {
         media_type: "image/png".into(),
         bytes,
         digest: format!("sha256:{n}"),
+        kept_at: None,
     };
     let mut sent = Vec::new();
     let sizes = [(5 << 20), 1, 3 << 20, 2 << 20, 1, 1, 1, 1, 1, 1, 1, 1];
@@ -342,6 +343,117 @@ fn a_turn_takes_the_files_that_fit() {
     }
     p.s.complete(&sid, &turn, "ok");
     assert_eq!(turns, [1, 2, 8, 1]);
+    assert!(p.s.core.attached().is_empty());
+}
+
+/// #1844: a file the surface kept for the session to open by its path stays
+/// with its original (its bytes are needed until it settles) and is not given
+/// to the harness, nor counted in what a turn brings together.
+#[test]
+fn a_kept_file_stays_with_its_original_and_is_not_given() {
+    let mut p = place();
+    let sid = p.sid.clone();
+    let file = |n: usize, kept_at: Option<&str>| daimon_core::model::Attachment {
+        name: format!("{n}.m4a"),
+        media_type: "audio/mp4".into(),
+        bytes: 90 << 20,
+        digest: format!("sha256:{n}"),
+        kept_at: kept_at.map(Into::into),
+    };
+    let mut sent = Vec::new();
+    for attachments in [
+        vec![file(1, Some("/w/incoming/1.m4a"))],
+        vec![file(2, Some("/w/incoming/2.m4a"))],
+    ] {
+        let t = p.s.t();
+        let incoming = daimon_core::engine::Incoming {
+            conversation: c("a"),
+            author: human(),
+            surface: Surface::Telegram,
+            kind: InputKind::File,
+            text: "[kept at /w/incoming]".into(),
+            attachments,
+            return_address: daimon_core::model::ReturnAddress {
+                surface: Surface::Telegram,
+                conversation: "a".into(),
+                message: None,
+            },
+            audience: Audience::Everyone,
+            dedup: None,
+            envelope: None,
+            wake: daimon_core::model::WakeClass::Evidence,
+        };
+        sent.push(p.s.core.receive(t, incoming).unwrap().original);
+    }
+    p.s.drain();
+    assert_eq!(p.s.core.attached().len(), 2, "kept until they settle");
+    let (turn, mut inputs) = p.s.start(&sid);
+    while let Some(Request::Steer { input, .. }) =
+        p.s.take_request(&sid, |r| matches!(r, Request::Steer { .. }))
+    {
+        inputs.push(input);
+    }
+    assert!(
+        inputs.iter().all(|i| i.attachments.is_empty()),
+        "{inputs:?}"
+    );
+    let given: Vec<_> = inputs.iter().map(|i| &i.original).collect();
+    assert_eq!(
+        given,
+        sent.iter().collect::<Vec<_>>(),
+        "neither waits for a turn of its own"
+    );
+    p.s.complete(&sid, &turn, "ok");
+}
+
+/// The review of #1850 round 2 (Sabio Astra), finding 1: an original whose
+/// turn ended uncertain (or in reconciliation) still waits for the human,
+/// who may send it again: its kept file is protected from eviction and from
+/// a downgrade until that decision, and no longer after a dismissal.
+#[test]
+fn a_kept_file_of_an_uncertain_original_waits_for_the_human() {
+    let mut p = place();
+    let sid = p.sid.clone();
+    let t = p.s.t();
+    let incoming = daimon_core::engine::Incoming {
+        conversation: c("a"),
+        author: human(),
+        surface: Surface::Telegram,
+        kind: InputKind::File,
+        text: "[kept at /w/incoming]".into(),
+        attachments: vec![daimon_core::model::Attachment {
+            name: "1.m4a".into(),
+            media_type: "audio/mp4".into(),
+            bytes: 90 << 20,
+            digest: "sha256:1".into(),
+            kept_at: Some("/w/incoming/1.m4a".into()),
+        }],
+        return_address: daimon_core::model::ReturnAddress {
+            surface: Surface::Telegram,
+            conversation: "a".into(),
+            message: None,
+        },
+        audience: Audience::Everyone,
+        dedup: None,
+        envelope: None,
+        wake: daimon_core::model::WakeClass::Evidence,
+    };
+    let sent = p.s.core.receive(t, incoming).unwrap().original;
+    p.s.drain();
+    let (turn, _) = p.s.start(&sid);
+    p.s.outcome(&sid, &turn, daimon_core::model::TurnResult::Uncertain);
+    p.s.drain();
+    assert_eq!(
+        p.s.core.kept_waiting(),
+        vec![sent.clone()],
+        "kept for a resend"
+    );
+    assert!(p.s.core.attached().contains("sha256:1"), "not evicted");
+    let t = p.s.t();
+    let dismissed = daimon_core::model::ResolveAction::Dismissed;
+    p.s.core.resolve(t, &sent, dismissed).unwrap();
+    p.s.drain();
+    assert!(p.s.core.kept_waiting().is_empty(), "settled by the human");
     assert!(p.s.core.attached().is_empty());
 }
 
