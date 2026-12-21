@@ -48,8 +48,9 @@ const SETTLE: Duration = Duration::from_secs(2);
 const GOAL_WAIT: Duration = Duration::from_secs(2);
 /// The one model of the Contributor subscription.
 const MODEL: &str = "muse-wonder-1.0-contributor";
-/// The entry's limit for the owner's words, and the kit's line.
-const MAX_IDENTITY_BYTES: usize = 16 * 1024 + 2 + daimon_adapter_kit::files::RULE.len();
+/// The kit's limit for the standing text (the owner's words, the body's
+/// orientation and block, the kit's line).
+const MAX_IDENTITY_BYTES: usize = daimon_adapter_kit::context::MAX_STANDING_BYTES;
 const PAGE: usize = 500;
 const MAX_PAGES: usize = 200;
 

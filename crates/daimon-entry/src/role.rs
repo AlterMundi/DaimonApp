@@ -61,10 +61,12 @@ impl Role {
     }
 }
 
-/// The text a session is given: the standing identity, then the role's
-/// duties. None when there is neither. A duties file that turned invalid
-/// after the start is replaced by the packaged duties of its role, and said.
+/// The text a session is given: the standing identity, the body's
+/// orientation (body.rs), then the role's duties. None when there is none of
+/// them. A duties file that turned invalid after the start is replaced by the
+/// packaged duties of its role, and said.
 pub(crate) fn compose(config: &Config, identity: Option<String>) -> Option<String> {
+    let identity = crate::body::oriented(config, identity);
     let duties = config.role.as_ref().map(|role| {
         role.duties().unwrap_or_else(|e| {
             eprintln!("daimon-entry: {e}; the packaged duties are served");

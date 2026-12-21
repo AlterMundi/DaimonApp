@@ -39,6 +39,7 @@
 #![forbid(unsafe_code)]
 
 mod alerts;
+mod body;
 mod door;
 mod gateway;
 mod handover;
@@ -129,6 +130,16 @@ pub(crate) struct Config {
     /// is told its name only.
     #[serde(default)]
     pub standing_identity: Option<PathBuf>,
+    /// The being's orientation for this body (for `CompAII` its
+    /// `EMBODIMENT.md`), given to the harness right after the standing
+    /// identity (body.rs). A regular file only its owner can write, at most
+    /// 16 KiB. None: no orientation.
+    #[serde(default)]
+    pub body_orientation: Option<PathBuf>,
+    /// The owner's DMK writer (a wrapper of `memoryctl.py`), named to the
+    /// harness for shared DMK writes. None: none is named.
+    #[serde(default)]
+    pub dmk_writer: Option<PathBuf>,
     /// Core tunables.
     #[serde(default)]
     pub core: Tunables,
@@ -509,6 +520,7 @@ pub(crate) fn core_config(config: &Config) -> CoreConfig {
         outside_consult: config.ask_outside,
         adapter: AdapterConfig {
             outputs: Some(config.dir.join("outputs").display().to_string()),
+            base_context: Some(body::base_context(config)),
             ..AdapterConfig::default()
         },
         // Ids never collide with the old engine's or a test entry's.
@@ -639,6 +651,8 @@ fn run(config: Config) -> Result<(), String> {
     if let Some(role) = &config.role {
         role.duties()?;
     }
+    // So does a body orientation or a DMK writer that is not valid.
+    body::check(&config)?;
     let key = ConversationKey::new(&config.conversation.id);
     // Opening makes the store when there is none, so it has a path to lock.
     let mut store = FlagStore::open(&config.flag_store).map_err(|e| e.to_string())?;

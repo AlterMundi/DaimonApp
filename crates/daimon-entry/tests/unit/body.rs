@@ -1,0 +1,135 @@
+use std::os::unix::fs::PermissionsExt as _;
+use std::path::PathBuf;
+
+use serde_json::json;
+
+use super::*;
+
+struct Dir(PathBuf);
+
+impl Drop for Dir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn dir(name: &str) -> Dir {
+    let d = std::env::temp_dir().join(format!("daimon-entry-body-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    Dir(d)
+}
+
+fn put(path: &Path, text: &str, mode: u32) {
+    std::fs::write(path, text).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+}
+
+fn config(extra: &serde_json::Value) -> Config {
+    let mut c = json!({
+        "dir": "/tmp/x", "adapter": {"program": "a", "profile": "p"},
+        "conversation": {"id": "100:8", "name": "BrainStorm", "harness": "h"},
+        "flag_store": "/tmp/f", "telegram": "http://127.0.0.1:1/bot", "status": "127.0.0.1:0",
+        "ready_file": "/tmp/r", "human": "100", "being": "b", "embodiment": "e"
+    });
+    for (k, v) in extra.as_object().unwrap() {
+        c[k] = v.clone();
+    }
+    serde_json::from_value(c).unwrap_or_else(|e| panic!("{e}"))
+}
+
+/// The orientation and the DMK writer are the entry's configuration, per
+/// being: nothing names the being's files in code, and without them an entry
+/// is configured as before.
+#[test]
+fn the_base_context_is_configured_per_entry() {
+    let d = dir("config");
+    let orientation = d.0.join("EMBODIMENT.md");
+    let writer = d.0.join("dmk");
+    put(
+        &orientation,
+        "# Orientation\n\nOne being, several bodies.\n",
+        0o644,
+    );
+    put(&writer, "#!/bin/sh\n", 0o755);
+    let c = config(&json!({
+        "standing_identity": "/x/STANDING-IDENTITY.md",
+        "body_orientation": orientation,
+        "dmk_writer": writer,
+    }));
+    check(&c).unwrap();
+    let base = base_context(&c);
+    assert_eq!(base.engine, ENGINE);
+    assert_eq!(base.conversation_name.as_deref(), Some("BrainStorm"));
+    assert_eq!(base.dmk_writer, Some(writer.display().to_string()));
+    // The core gives it to every adapter it opens.
+    let adapter = crate::core_config(&c).adapter;
+    assert_eq!(adapter.base_context, Some(base));
+
+    // Without them: no orientation and no writer, and the start is not refused.
+    let plain = config(&json!({}));
+    check(&plain).unwrap();
+    assert_eq!(base_context(&plain).dmk_writer, None);
+    assert_eq!(
+        oriented(&plain, Some("I am Kit.".into())).as_deref(),
+        Some("I am Kit.")
+    );
+    assert!(serde_json::from_value::<Config>(json!({"body_orientaton": "/x"})).is_err());
+}
+
+/// The standing identity stays first; the orientation follows it, before a
+/// role's duties.
+#[test]
+fn the_orientation_follows_the_standing_identity() {
+    let d = dir("order");
+    let orientation = d.0.join("EMBODIMENT.md");
+    put(
+        &orientation,
+        "# Orientation\n\nOne being, several bodies.\n",
+        0o600,
+    );
+    let c = config(&json!({"body_orientation": orientation, "role": {"name": "general"}}));
+    let text = crate::role::compose(&c, Some("I am Kit.\n".into())).unwrap();
+    assert!(
+        text.starts_with("I am Kit.\n\n# Orientation\n\nOne being, several bodies."),
+        "{text}"
+    );
+    let duties = text.find("interaction_controller").unwrap();
+    assert!(text.find("several bodies").unwrap() < duties);
+    // Only the orientation where there is no identity.
+    let alone = config(&json!({"body_orientation": d.0.join("EMBODIMENT.md")}));
+    assert_eq!(
+        oriented(&alone, None).as_deref(),
+        Some("# Orientation\n\nOne being, several bodies.\n")
+    );
+}
+
+/// A start with an orientation or a writer that is not valid is refused; one
+/// that turns invalid later keeps the last valid revision.
+#[test]
+fn an_invalid_orientation_or_writer_refuses_the_start() {
+    let d = dir("invalid");
+    let orientation = d.0.join("EMBODIMENT.md");
+    let missing = config(&json!({"body_orientation": d.0.join("none.md")}));
+    assert!(check(&missing).unwrap_err().contains("body orientation"));
+    put(&orientation, "Others may write this.", 0o666);
+    let open = config(&json!({"body_orientation": orientation}));
+    assert!(check(&open).is_err());
+    put(&orientation, &"x".repeat(16 * 1024 + 1), 0o600);
+    assert!(check(&open).unwrap_err().contains("over the limit"));
+
+    let writer = d.0.join("dmk");
+    put(&writer, "#!/bin/sh\n", 0o644);
+    let not_executable = config(&json!({"dmk_writer": writer}));
+    assert!(check(&not_executable).unwrap_err().contains("DMK writer"));
+    let relative = config(&json!({"dmk_writer": "dmk"}));
+    assert!(check(&relative).is_err());
+
+    put(&orientation, "Kept orientation.", 0o600);
+    check(&open).unwrap();
+    put(&orientation, "", 0o600);
+    assert_eq!(
+        oriented(&open, Some("I am Kit.".into())).as_deref(),
+        Some("I am Kit.\n\nKept orientation.")
+    );
+}

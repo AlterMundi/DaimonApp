@@ -36,6 +36,8 @@ def opts(argv):
             o['session'] = next(it)
         elif a == '--append-system-prompt':
             o['identity'] = next(it)
+        elif a == '--system-prompt':  # identity first
+            o['identity'] = next(it)
         elif a == '--mcp-config':
             o['mcp'] = next(it)
         elif a == '--strict-mcp-config':

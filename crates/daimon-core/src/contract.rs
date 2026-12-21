@@ -138,6 +138,28 @@ pub struct AdapterConfig {
     /// this text. Absent: the name is all there is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub standing_identity: Option<String>,
+    /// What the entry knows of the body the session serves, for the base
+    /// context the adapter gives the harness after the standing identity.
+    /// Absent: the adapter gives the standing identity alone, as before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_context: Option<BaseContext>,
+}
+
+/// What the entry tells the adapter of the body a session serves, beside
+/// what the adapter knows itself (its harness, model and workspace and the
+/// conversation it opens). The adapter composes from it a short block after
+/// the standing identity, on open and on resume.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+pub struct BaseContext {
+    /// The engine that serves the conversation, as the harness is told it.
+    pub engine: String,
+    /// The conversation's title, where it has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversation_name: Option<String>,
+    /// The owner's DMK writer (a wrapper of `memoryctl.py`), where one is
+    /// configured: shared DMK writes go through it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dmk_writer: Option<String>,
 }
 
 /// One original as handed to the harness.

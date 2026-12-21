@@ -1,0 +1,265 @@
+use super::*;
+use crate::driver::compose_standing;
+use crate::files::RULE;
+
+const IDENTITY: &str = "I am CompAII.\n\n# Orientation\n\nOne being, several bodies.\n";
+
+fn base(writer: Option<&str>) -> BaseContext {
+    BaseContext {
+        engine: "the new core: daimon-entry".into(),
+        conversation_name: Some("BrainStorm".into()),
+        dmk_writer: writer.map(Into::into),
+    }
+}
+
+fn facts<'a>(
+    harness: &'a str,
+    profile: &'a str,
+    version: &'a str,
+    model: Option<&'a str>,
+) -> Facts<'a> {
+    Facts {
+        harness,
+        profile,
+        version,
+        model,
+        conversation: "160773344:492442",
+        workspace: "/var/lib/daimon-brainstorm/workspace",
+    }
+}
+
+fn args(options: &[(&str, &str)]) -> Args {
+    Args {
+        options: options
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+            .collect(),
+        ..Args::default()
+    }
+}
+
+/// The profiles of every production adapter, as each names its harness, with
+/// what their standing text is: the identity first, then the block of this
+/// body with what the adapter knows, then the kit's rule and the profile's.
+#[test]
+fn every_harness_profile_gets_the_same_base_context() {
+    let short = "Before you start a long process or tool, first write a short message.";
+    for (harness, profile, version, model, rule) in [
+        (
+            "claude",
+            "agent-sdk",
+            "2.1.346 (Claude Code)",
+            Some("claude-opus-5-5"),
+            None,
+        ),
+        ("claude", "sdk", "2.1.331 (Claude Code)", None, None),
+        (
+            "codex",
+            "app-server",
+            "codex-cli 0.177.4",
+            Some("gpt-6.3-astra"),
+            None,
+        ),
+        (
+            "acp",
+            "antigravity",
+            "1.6.1",
+            Some("gemini-4-neon-high"),
+            Some(short),
+        ),
+        (
+            "antigravity",
+            "sdk",
+            "1.6.1",
+            Some("gemini-4-neon-high"),
+            None,
+        ),
+        ("acp", "muse", "1.4.26", None, None),
+    ] {
+        let block = block(
+            &base(Some("/opt/dmk/bin/dmk")),
+            &facts(harness, profile, version, model),
+        );
+        let text = compose_standing(IDENTITY, Some(&block), rule);
+        assert!(
+            text.starts_with(IDENTITY.trim_end()),
+            "{profile}: the identity first"
+        );
+        let at = |words: &str| {
+            text.find(words)
+                .unwrap_or_else(|| panic!("{profile}: {words} in {text}"))
+        };
+        assert!(at("several bodies") < at("# This body"));
+        assert!(at("# This body") < at(RULE));
+        assert!(at("- Engine: the new core: daimon-entry.") > 0);
+        assert!(at(&format!("version {version}")) > 0);
+        assert!(at("\"BrainStorm\" (160773344:492442)") > 0);
+        assert!(at("Workspace: /var/lib/daimon-brainstorm/workspace.") > 0);
+        assert!(at("topic_history has no counterpart here yet") > 0);
+        assert!(at("DMK wrapper at \"/opt/dmk/bin/dmk\"") > 0);
+        assert!(at("tools actually available to you") > 0);
+        match model {
+            Some(m) => assert!(at(&format!("Model: {m}.")) > 0),
+            None => assert!(at("Model: the harness's default.") > 0),
+        }
+        if harness == profile {
+            assert!(at(&format!("Harness: {harness}, version")) > 0);
+        } else {
+            assert!(at(&format!("Harness: {harness} ({profile} profile)")) > 0);
+        }
+        match rule {
+            Some(rule) => assert!(text.ends_with(&format!("{RULE}\n\n{rule}"))),
+            None => assert!(text.ends_with(RULE)),
+        }
+        assert!(text.len() < MAX_STANDING_BYTES);
+    }
+}
+
+/// Without the entry's base context the standing text is what it was; without
+/// a DMK writer none is named.
+#[test]
+fn the_block_is_only_what_is_known() {
+    assert_eq!(
+        compose_standing("I am Kit.\n", None, None),
+        format!("I am Kit.\n\n{RULE}")
+    );
+    let mut b = base(None);
+    b.conversation_name = None;
+    let block = block(&b, &facts("codex", "app-server", "codex-cli 0.177.4", None));
+    assert!(!block.contains("DMK wrapper"));
+    assert!(block.contains("- Conversation: 160773344:492442."));
+    assert!(block.contains("DMK for durable memory"));
+    // A fact cannot run long or break the block's lines.
+    let mut long = base(Some("/x"));
+    long.conversation_name = Some(format!("A\nname {}", "é".repeat(400)));
+    let block = super::block(&long, &facts("codex", "app-server", "1.0.0", None));
+    let line = block
+        .lines()
+        .find(|l| l.starts_with("- Conversation:"))
+        .unwrap();
+    assert!(
+        line.contains("\"A name éé") && line.contains("...\" (160773344:492442)"),
+        "{line}"
+    );
+    assert!(line.len() < 700);
+}
+
+#[test]
+fn a_harness_says_its_version() {
+    assert_eq!(version_of("2.1.346 (Claude Code)"), Some([2, 1, 346]));
+    assert_eq!(version_of("codex-cli 0.177.4"), Some([0, 177, 4]));
+    assert_eq!(version_of("fixture-1"), None);
+    assert_eq!(version_of("unknown"), None);
+    assert_eq!(version_of("v1.2"), None);
+}
+
+/// The old engine's rule: the exact version, else the newest older one, else
+/// the newest; a Codex appendix also belongs to its model.
+#[test]
+fn an_appendix_is_chosen_by_version_and_model() {
+    let name = |r: Result<(&'static Appendix, bool), String>| r.map(|(a, exact)| (a.name, exact));
+    assert_eq!(
+        name(choose("claude", "2.1.331 (Claude Code)", None)),
+        Ok(("claude-code-2.1.331", true))
+    );
+    assert_eq!(
+        name(choose("claude", "2.1.346 (Claude Code)", Some("opus"))),
+        Ok(("claude-code-2.1.331", false))
+    );
+    assert_eq!(
+        name(choose("claude", "2.0.1", None)),
+        Ok(("claude-code-2.1.331", false))
+    );
+    let astra = Some("gpt-6.3-astra");
+    assert_eq!(
+        name(choose("codex", "codex-cli 0.177.4", astra)),
+        Ok(("codex-0.177.4-gpt-6.3-astra", true))
+    );
+    assert_eq!(
+        name(choose("codex", "codex-cli 0.180.0", astra)),
+        Ok(("codex-0.177.4-gpt-6.3-astra", false))
+    );
+    let sol = Some("gpt-6.2-sol");
+    assert_eq!(
+        name(choose("codex", "codex-cli 0.170.0", sol)),
+        Ok(("codex-0.167.0-gpt-6.2-sol", false))
+    );
+    assert_eq!(
+        name(choose("codex", "codex-cli 0.177.4", sol)),
+        Ok(("codex-0.177.4-gpt-6.2-sol", true))
+    );
+    assert_eq!(
+        name(choose("codex", "codex-cli 0.100.0", sol)),
+        Ok(("codex-0.177.4-gpt-6.2-sol", false))
+    );
+    assert!(
+        choose("codex", "codex-cli 0.177.4", Some("gpt-7-other"))
+            .unwrap_err()
+            .contains("gpt-7-other")
+    );
+    assert!(choose("codex", "codex-cli 0.177.4", None).is_err());
+    assert!(
+        choose("claude", "fixture-1", None)
+            .unwrap_err()
+            .contains("not known")
+    );
+    assert!(choose("muse", "1.4.26", None).is_err());
+    // Every appendix is the reviewed text, without the harness's role framing.
+    for a in APPENDICES {
+        assert!(!a.text.trim().is_empty(), "{}", a.name);
+        assert!(
+            !a.text.contains("You are Codex") && !a.text.contains("You are Claude Code"),
+            "{}",
+            a.name
+        );
+    }
+}
+
+/// Identity first replaces the base prompt with the standing text first;
+/// where it cannot, or the owner turned it off, the append placement stays
+/// and the standing text is never left out.
+#[test]
+fn identity_first_puts_the_standing_text_before_the_appendix() {
+    let standing = compose_standing(IDENTITY, Some("# This body\n- Engine: x."), None);
+    let codex = args(&[("model", "gpt-6.3-astra")]);
+    let first = identity_first(&codex, "codex-cli 0.177.4", "codex", &standing)
+        .unwrap()
+        .unwrap();
+    assert!(first.starts_with(&standing));
+    let (appendix, _) = choose("codex", "0.177.4", Some("gpt-6.3-astra")).unwrap();
+    assert_eq!(first, format!("{standing}\n\n{}", appendix.text.trim_end()));
+    assert!(!first.contains(CLAUDE_OPERATING_GUIDANCE));
+
+    let claude = identity_first(&args(&[]), "2.1.346 (Claude Code)", "claude", &standing)
+        .unwrap()
+        .unwrap();
+    assert!(claude.starts_with(&standing));
+    assert!(claude.ends_with(CLAUDE_OPERATING_GUIDANCE));
+
+    let off = args(&[("identity-first", "off"), ("model", "gpt-6.3-astra")]);
+    assert_eq!(
+        identity_first(&off, "codex-cli 0.177.4", "codex", &standing),
+        Ok(None)
+    );
+    assert_eq!(
+        identity_first(&args(&[]), "fixture-1", "claude", &standing),
+        Ok(None)
+    );
+    assert_eq!(
+        identity_first(&args(&[]), "codex-cli 0.177.4", "codex", &standing),
+        Ok(None)
+    );
+    assert!(
+        identity_first(
+            &args(&[("identity-first", "yes")]),
+            "2.1.331",
+            "claude",
+            &standing
+        )
+        .is_err()
+    );
+    assert_eq!(
+        identity_first(&args(&[]), "2.1.331", "claude", ""),
+        Ok(None)
+    );
+}

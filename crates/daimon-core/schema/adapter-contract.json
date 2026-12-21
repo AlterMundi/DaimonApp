@@ -3,6 +3,17 @@
     "AdapterConfig": {
       "description": "Everything the adapter needs to reach its own services, given explicitly\n(never taken from the harness's ambient environment; F16).",
       "properties": {
+        "base_context": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BaseContext"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "What the entry knows of the body the session serves, for the base\ncontext the adapter gives the harness after the standing identity.\nAbsent: the adapter gives the standing identity alone, as before."
+        },
         "outputs": {
           "description": "A directory of this session alone where the adapter keeps a copy of the\nfiles its turns made until the core has them (1.9, #1555). Absent: it\nnames them where they are, in the workspace.",
           "type": [
@@ -726,6 +737,33 @@
           "type": "object"
         }
       ]
+    },
+    "BaseContext": {
+      "description": "What the entry tells the adapter of the body a session serves, beside\nwhat the adapter knows itself (its harness, model and workspace and the\nconversation it opens). The adapter composes from it a short block after\nthe standing identity, on open and on resume.",
+      "properties": {
+        "conversation_name": {
+          "description": "The conversation's title, where it has one.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "dmk_writer": {
+          "description": "The owner's DMK writer (a wrapper of `memoryctl.py`), where one is\nconfigured: shared DMK writes go through it.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "engine": {
+          "description": "The engine that serves the conversation, as the harness is told it.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "engine"
+      ],
+      "type": "object"
     },
     "Capabilities": {
       "description": "Declared capabilities (A.3 Descriptor).",
