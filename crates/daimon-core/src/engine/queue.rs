@@ -325,12 +325,19 @@ impl Core {
             }
             return;
         }
-        // A worker asked to restart at rest goes before the next turn.
-        if self.links.get(&sid).is_some_and(|l| l.restart_at_rest) && !self.may_run(id) {
-            if let Some(l) = self.links.get_mut(&sid) {
-                l.restart_at_rest = false;
+        // A worker asked to restart at rest goes before the next turn, which
+        // waits for the next worker meanwhile: it runs with what the person
+        // chose (#1846). Nothing the harness still runs or owes in the
+        // background is cut for it.
+        if self.links.get(&sid).is_some_and(|l| l.restart_at_rest) {
+            if self.restart_waits(id, &sid).is_none() {
+                if let Some(l) = self.links.get_mut(&sid) {
+                    l.restart_at_rest = false;
+                }
+                self.end_worker(&sid);
+            } else if conv.stop.is_some() {
+                self.resume.remove(id);
             }
-            self.end_worker(&sid);
             return;
         }
         if conv.stop.is_some() {

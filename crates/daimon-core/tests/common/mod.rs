@@ -187,6 +187,14 @@ impl Sim {
 
     /// The worker of a session announces itself and opens.
     pub fn boot(&mut self, sid: &SessionId) {
+        if self.announce(sid) {
+            self.opened(sid);
+        }
+    }
+
+    /// The worker of a session announces itself; true when the core asked
+    /// it to open.
+    pub fn announce(&mut self, sid: &SessionId) -> bool {
         let caps = self
             .caps
             .get(sid)
@@ -211,18 +219,21 @@ impl Sim {
                 },
             },
         );
-        if self.take_open(sid) {
-            self.event(
-                sid,
-                AdapterEvent::Opened {
-                    native_session: format!("native-{sid}"),
-                    identity: IdentityCheck::Attestation {
-                        identity: "b@e".into(),
-                    },
-                    recovered: Vec::new(),
+        self.take_open(sid)
+    }
+
+    /// The worker of a session reports it open.
+    pub fn opened(&mut self, sid: &SessionId) {
+        self.event(
+            sid,
+            AdapterEvent::Opened {
+                native_session: format!("native-{sid}"),
+                identity: IdentityCheck::Attestation {
+                    identity: "b@e".into(),
                 },
-            );
-        }
+                recovered: Vec::new(),
+            },
+        );
     }
 
     pub fn take_open(&mut self, sid: &SessionId) -> bool {

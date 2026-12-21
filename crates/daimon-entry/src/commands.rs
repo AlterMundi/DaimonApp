@@ -11,11 +11,19 @@
 //! - `/status`: harness, model, effort, seat, running state, goal, session.
 //! - `/model [NAME|default]` and `/effort [LEVEL|default]`: shown, or chosen
 //!   for the next turns (settings.rs): the worker restarts at rest with it,
-//!   in the same native session.
+//!   in the same native session. The adapter checks the choice together with
+//!   the configured options first (`--check-config`), and one it would refuse
+//!   is refused, the earlier settings kept; a choice is refused too while
+//!   background work of the harness may still run or report, which a restart
+//!   would cut (#1846). The restart is arranged with the choice, in the same
+//!   call: no later message runs on the worker it replaces.
 //! - `/rename NAME`: the topic is renamed through `editForumTopic`, by the
-//!   Telegram writer (telegram.rs), which tells the person how it went.
+//!   Telegram writer (telegram.rs), which tells the person how it went. One
+//!   rename at a time: another one asked before the first is settled is
+//!   refused as busy (#1846).
 //! - `/new`: the native session is renewed on the same harness (the
-//!   operator's renewal, #1818, decided here by the person), at rest only.
+//!   operator's renewal, #1818, decided here by the person), at rest only:
+//!   never beside a turn or background work of the harness.
 
 use std::sync::Arc;
 
@@ -24,7 +32,7 @@ use daimon_core::model::{Author, GoalStatus, ReturnAddress};
 use daimon_core::{Core, CoreError};
 
 use crate::settings::{Chosen, Rename, Settings};
-use crate::{Config, adapter_state};
+use crate::{Config, adapter_state, check_choice};
 
 /// One command of the person.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -61,8 +69,6 @@ pub(crate) fn parse(name: &str, args: &str) -> Option<Command> {
 const MAX_OBJECTIVE: usize = 4_000;
 /// The longest topic name Telegram takes.
 const MAX_NAME: usize = 128;
-/// The levels of reasoning effort the harnesses take.
-const EFFORTS: [&str; 6] = ["minimal", "low", "medium", "high", "xhigh", "max"];
 /// What resets a choice to the configured one.
 const DEFAULTS: [&str; 2] = ["default", "reset"];
 
@@ -88,11 +94,12 @@ pub(crate) fn apply(
     let told = match command {
         Command::Goal(args) => goal(core, now, &conv, args, cx.author.clone()),
         Command::Status => Ok(status(core, cx.config, &cx.settings.get())),
-        Command::Model(args) => choose(cx, "model", args),
-        Command::Effort(args) => choose(cx, "effort", args),
+        Command::Model(args) => choose(core, now, &conv, cx, "model", args),
+        Command::Effort(args) => choose(core, now, &conv, cx, "effort", args),
         // The writer tells the person how it went.
         Command::Rename(name) => match rename(cx, name) {
-            Ok(()) => return Ok(()),
+            Ok(None) => return Ok(()),
+            Ok(Some(busy)) => Ok(busy),
             Err(e) => Err(e),
         },
         Command::New(why) => {
@@ -108,6 +115,9 @@ pub(crate) fn apply(
                     "No new session was opened: a turn is running. Wait for it, or /stop it, and send /new again."
                         .into(),
                 ),
+                Err(CoreError::BackgroundWork(_, work)) => Ok(format!(
+                    "No new session was opened: {work}. The session is not replaced while that may still run or report; send /new again once it has ended."
+                )),
                 Err(e) => Err(e),
             }
         }
@@ -115,6 +125,9 @@ pub(crate) fn apply(
     let text = match told {
         Ok(text) => text,
         Err(e @ (CoreError::Store(_) | CoreError::Io(_))) => return Err(e),
+        Err(CoreError::BackgroundWork(_, work)) => format!(
+            "Nothing was changed: {work}. Its worker is not replaced while that may still run or report; ask again once it has ended."
+        ),
         Err(e) => format!("Nothing was changed: {e}"),
     };
     core.notify(now, cx.address.clone(), text)
@@ -135,16 +148,48 @@ fn goal(
         "pause" => core
             .pause_goal(now, conv, &by)
             .map(|()| format!("Goal paused. {}", goal_text(core, conv))),
+        "resume" if !has_goal(core, conv) => {
+            Ok("No goal to resume: set one with /goal OBJECTIVE.".into())
+        }
         "resume" => core
             .resume_goal(now, conv, by)
             .map(|()| format!("Goal resumed. {}", goal_text(core, conv))),
         _ if args.chars().count() > MAX_OBJECTIVE => Err(CoreError::Rejected(format!(
             "a goal's objective is at most {MAX_OBJECTIVE} characters"
         ))),
-        _ => core
-            .set_goal(now, conv, args.to_string(), by)
-            .map(|_| format!("Goal set: {args}")),
+        _ => core.set_goal(now, conv, args.to_string(), by).map(|_| {
+            // The new engine starts on a goal with the next turn, not by itself.
+            if idle(core, conv) {
+                format!(
+                    "Goal set: {args}\nWork on it starts with your next message (or /goal resume)."
+                )
+            } else {
+                format!("Goal set: {args}")
+            }
+        }),
     }
+}
+
+/// The conversation has a goal that is not complete.
+fn has_goal(core: &Core, conv: &ConversationId) -> bool {
+    core.observe()
+        .goals
+        .iter()
+        .any(|g| &g.conversation == conv && g.status != GoalStatus::Complete)
+}
+
+/// Nothing of the conversation runs or waits to run.
+fn idle(core: &Core, conv: &ConversationId) -> bool {
+    let obs = core.observe();
+    let live = obs.turns.iter().any(|t| {
+        &t.conversation == conv
+            && matches!(t.state.as_str(), "preparing" | "running" | "recovering")
+    });
+    let queued = obs
+        .originals
+        .iter()
+        .any(|o| &o.conversation == conv && o.phase.name() == "queued");
+    !live && !queued
 }
 
 /// The goal, in a line.
@@ -197,8 +242,9 @@ pub(crate) fn status(core: &Core, config: &Config, chosen: &Chosen) -> String {
             .option(key)
             .map_or_else(|| "the harness's default".to_string(), str::to_string),
     };
+    let name = chosen.name.as_deref().unwrap_or(&config.conversation.name);
     let mut lines = vec![
-        format!("Status of {} (new engine)", config.conversation.name),
+        format!("Status of {name} (new engine)"),
         format!(
             "Harness: {}",
             conv.and_then(|c| c.harness.as_deref())
@@ -214,6 +260,12 @@ pub(crate) fn status(core: &Core, config: &Config, chosen: &Chosen) -> String {
     }
     if chosen.restart {
         lines.push("The next turn starts with the model and effort chosen.".into());
+    }
+    if let Some(r) = &chosen.rename {
+        lines.push(format!("Rename to \"{}\": not settled yet", r.name));
+    }
+    if let Some(work) = core.background_work(&ConversationId::new(id)) {
+        lines.push(format!("Background: {work}"));
     }
     lines.push(goal_text(core, &ConversationId::new(id)));
     if let Some(c) = conv {
@@ -237,8 +289,18 @@ fn seat(config: &Config) -> String {
         .unwrap_or_else(|| "none reported by the adapter".into())
 }
 
-/// Shows, sets or resets the model or the effort.
-fn choose(cx: &Context<'_>, what: &str, args: &str) -> Result<String, CoreError> {
+/// Shows, sets or resets the model or the effort. A new value is checked
+/// by the adapter with the rest of the configuration, and refused while
+/// background work of the harness may still run or report; once kept, the
+/// worker's restart at rest is arranged at once.
+fn choose(
+    core: &mut Core,
+    now: Timestamp,
+    conv: &ConversationId,
+    cx: &Context<'_>,
+    what: &str,
+    args: &str,
+) -> Result<String, CoreError> {
     let chosen = cx.settings.get();
     let current = if what == "model" {
         &chosen.model
@@ -255,41 +317,66 @@ fn choose(cx: &Context<'_>, what: &str, args: &str) -> Result<String, CoreError>
         });
     } else if DEFAULTS.contains(&args.to_lowercase().as_str()) {
         None
-    } else if what == "effort" {
-        let level = args.to_lowercase();
-        if !EFFORTS.contains(&level.as_str()) {
-            return Err(CoreError::Rejected(format!(
-                "the effort is one of {}",
-                EFFORTS.join(", ")
-            )));
-        }
-        Some(level)
     } else {
-        let plain = args.len() <= 80
-            && args
+        let value = if what == "effort" {
+            args.to_lowercase()
+        } else {
+            args.to_string()
+        };
+        let plain = value.len() <= 80
+            && value
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || "._:-[]/".contains(c));
         if !plain {
-            return Err(CoreError::Rejected(
-                "a model name is one word of letters, digits and . _ : - [ ] /".into(),
-            ));
+            return Err(CoreError::Rejected(format!(
+                "the {what} is one word of letters, digits and . _ : - [ ] /"
+            )));
         }
-        Some(args.to_string())
+        Some(value)
     };
-    let changed = *current != value;
-    cx.settings
-        .update(|c| {
-            if what == "model" {
-                c.model.clone_from(&value);
-            } else {
-                c.effort.clone_from(&value);
-            }
-            c.restart |= changed;
-        })
-        .map_err(io)?;
-    Ok(match value {
+    let told = match &value {
         Some(v) => format!("The {what} is now {v}: the next turn runs with it."),
         None => format!("The {what} is the configured one again from the next turn."),
+    };
+    if *current == value {
+        return Ok(told);
+    }
+    if let Some(work) = core.background_work(conv) {
+        return Err(CoreError::BackgroundWork(conv.clone(), work));
+    }
+    let mut next = chosen.clone();
+    if what == "model" {
+        next.model.clone_from(&value);
+    } else {
+        next.effort.clone_from(&value);
+    }
+    // The configured one is always taken back: the way out of a bad choice.
+    if value.is_some() {
+        let harness = core
+            .observe()
+            .conversations
+            .into_iter()
+            .find(|c| &c.id == conv)
+            .and_then(|c| c.harness)
+            .unwrap_or_else(|| cx.config.conversation.harness.clone());
+        check_choice(cx.config, &harness, &next).map_err(CoreError::Rejected)?;
+    }
+    cx.settings
+        .update(|c| {
+            c.model = next.model;
+            c.effort = next.effort;
+            c.restart = true;
+        })
+        .map_err(io)?;
+    // Arranged now, before any later item is applied (#1846).
+    let waits = core.restart_worker_at_rest(now, conv)?;
+    if let Err(e) = cx.settings.update(|c| c.restart = false) {
+        // The ingress arranges it again.
+        eprintln!("daimon-entry: the restart is arranged, and that is not recorded: {e}");
+    }
+    Ok(match waits {
+        Some(w) => format!("{told} Its worker restarts with it once nothing else runs ({w})."),
+        None => told,
     })
 }
 
@@ -298,8 +385,9 @@ fn io(e: String) -> CoreError {
     CoreError::Io(std::io::Error::other(e))
 }
 
-/// Asks the Telegram writer to rename the topic.
-fn rename(cx: &Context<'_>, name: &str) -> Result<(), CoreError> {
+/// Asks the Telegram writer to rename the topic. `Some` answer: another
+/// rename is not settled yet, and this one is refused as busy (#1846).
+fn rename(cx: &Context<'_>, name: &str) -> Result<Option<String>, CoreError> {
     let name: String = name.chars().filter(|c| !c.is_control()).collect();
     let name = name.trim();
     if name.is_empty() || name.chars().count() > MAX_NAME {
@@ -308,21 +396,30 @@ fn rename(cx: &Context<'_>, name: &str) -> Result<(), CoreError> {
         )));
     }
     let key = cx.key.clone();
+    let mut busy = None;
     cx.settings
         .update(|c| {
-            let asked = c.renamed.as_deref() == Some(key.as_str())
-                || c.rename.as_ref().is_some_and(|r| r.key == key);
-            if !asked {
-                c.rename = Some(Rename {
-                    key,
-                    name: name.to_string(),
-                    message: cx.address.message.clone(),
-                    posting: false,
-                });
+            if c.renamed.as_deref() == Some(key.as_str()) {
+                return;
+            }
+            match &c.rename {
+                Some(r) if r.key == key => {}
+                Some(r) => busy = Some(r.name.clone()),
+                None => {
+                    c.rename = Some(Rename::new(
+                        key,
+                        name.to_string(),
+                        cx.address.message.clone(),
+                    ));
+                }
             }
         })
-        .map_err(io)
-        .map(|_| ())
+        .map_err(io)?;
+    Ok(busy.map(|other| {
+        format!(
+            "Nothing was changed: the topic is still being renamed to \"{other}\". Send /rename again once that is answered."
+        )
+    }))
 }
 
 #[cfg(test)]

@@ -216,6 +216,25 @@ class FakeBot:
                 if method == 'editForumTopic':
                     with bot.lock:
                         bot.renames.append(dict(body, t=time.monotonic()))
+                        drop = bool(bot.drop_when and bot.drop_when(body))
+                        hold = bool(bot.hold_when and bot.hold_when(body))
+                        if drop:
+                            bot.drop_when = None
+                        if hold:
+                            bot.hold_when = None
+                        bot.lock.notify_all()
+                    if drop:
+                        self.close_connection = True
+                        self.connection.close()
+                        return
+                    if hold:
+                        bot.release.wait(30)
+                        self.close_connection = True
+                        try:
+                            self.connection.close()
+                        except OSError:
+                            pass
+                        return
                     return self.reply({'ok': True, 'result': True})
                 if method == 'setMessageReaction':
                     with bot.lock:

@@ -32,6 +32,10 @@ pub enum CoreError {
     /// The operation needs the conversation at rest.
     #[error("conversation {0} has a running turn")]
     Busy(ConversationId),
+    /// The harness's own background work may still run, or report, on the
+    /// worker the operation would replace (#1846): what it is.
+    #[error("conversation {0} has background work: {1}")]
+    BackgroundWork(ConversationId, String),
     /// A stop of it is not confirmed: what it waits for.
     #[error("conversation {0} is still stopping: {1}")]
     StillStopping(ConversationId, String),

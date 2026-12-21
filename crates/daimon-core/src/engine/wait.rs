@@ -343,6 +343,54 @@ impl Core {
         }
     }
 
+    /// What of the harness's own background work may still run or report on
+    /// this session's worker, in words for a person: tasks it reported and
+    /// that did not end, a goal that waits for them, or, once they ended, the
+    /// notification of their result that the harness has yet to bring back to
+    /// the native turn (its grace). Ending the worker now would cut it or lose
+    /// what it found (#1846), so neither a restart at rest nor a renewal
+    /// replaces the worker meanwhile, as a harness's own switch waits (#1801).
+    pub(crate) fn background_due(&self, sid: &SessionId) -> Option<String> {
+        let tasks = self.links.get(sid).and_then(|l| l.background.as_ref());
+        if let Some(tasks) = tasks.filter(|t| !t.is_empty()) {
+            return Some(format!(
+                "background work of the harness runs ({})",
+                tasks.join(", ")
+            ));
+        }
+        // A turn started since takes the report: until it ends it runs, which
+        // holds a restart anyway.
+        let taken = |since: Timestamp| self.live_turn(sid).is_some_and(|t| t.started_at >= since);
+        if self
+            .links
+            .get(sid)
+            .and_then(|l| l.report_due)
+            .is_some_and(|(since, until)| self.now < until && !taken(since))
+        {
+            return Some(
+                "the harness has yet to bring back the result of its background work".into(),
+            );
+        }
+        let conversation = &self.state.sessions.get(sid)?.conversation;
+        let g = self
+            .state
+            .goals
+            .get(conversation)
+            .filter(|g| &g.session == sid && g.status == GoalStatus::Active)?;
+        if g.waiting
+            .as_ref()
+            .is_some_and(|w| matches!(w.on, WakeOn::Background { .. }))
+        {
+            return Some("its goal waits for background work of the harness".into());
+        }
+        if binding(g).is_some_and(|w| w.native && w.turn.is_none() && self.now < w.due) {
+            return Some(
+                "the harness has yet to bring back the result of its background work".into(),
+            );
+        }
+        None
+    }
+
     /// At a continuation request that passed every other check: with the
     /// harness's background work pending the goal waits for its end, for
     /// `wait_background_max_ms` at most.
@@ -378,7 +426,18 @@ impl Core {
     /// The harness reported its background work. Its end wakes a goal that
     /// waits for it: that is a new result, as late text is.
     pub(crate) fn on_background(&mut self, sid: &SessionId, tasks: Vec<String>) {
+        let grace = self.now.plus(
+            self.config
+                .background_report_ms
+                .min(self.config.wait_background_grace_ms),
+        );
         if let Some(link) = self.links.get_mut(sid) {
+            let ran = link.background.as_ref().is_some_and(|t| !t.is_empty());
+            if !tasks.is_empty() {
+                link.report_due = None;
+            } else if ran {
+                link.report_due = Some((self.now, grace));
+            }
             link.background = Some(tasks.clone());
         }
         let Some(conversation) = self.state.sessions.get(sid).map(|s| s.conversation.clone())

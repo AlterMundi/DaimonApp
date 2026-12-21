@@ -135,6 +135,12 @@ pub struct CoreConfig {
     /// checked again then, whatever the harness reported (a process that
     /// died without its worker reports nothing more).
     pub wait_background_max_ms: u64,
+    /// How long, after the harness's background list became empty, its
+    /// worker is not replaced (a restart at rest, a renewal) while the
+    /// harness may still bring back what that work found (#1846), unless a
+    /// turn or a text outside any turn brought it first. At most
+    /// `wait_background_grace_ms`.
+    pub background_report_ms: u64,
 }
 
 impl Default for CoreConfig {
@@ -165,6 +171,7 @@ impl Default for CoreConfig {
             wait_backoff_max_ms: 30 * 60 * 1000,
             wait_background_grace_ms: 10 * 60 * 1000,
             wait_background_max_ms: 2 * 60 * 60 * 1000,
+            background_report_ms: 60 * 1000,
         }
     }
 }
@@ -362,6 +369,11 @@ pub(crate) struct Link {
     /// Ended as soon as the conversation is at rest, before anything else
     /// starts on it ([`Core::restart_worker_at_rest`]).
     pub restart_at_rest: bool,
+    /// Its harness's background list became empty then: until a turn that
+    /// started since, or a text outside any turn, brings back what that work
+    /// found, or until the grace (`wait_background_grace_ms`) is over, the
+    /// worker is not replaced (#1846).
+    pub report_due: Option<(Timestamp, Timestamp)>,
 }
 
 impl Link {

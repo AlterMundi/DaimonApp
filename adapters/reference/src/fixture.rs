@@ -37,6 +37,7 @@
 //! | `private_only=HUMAN` | every part of the answer is restricted to HUMAN |
 //! | `steer_ack_late` | acknowledge incorporated steers only after the outcome |
 //! | `draft=TEXT` | send TEXT as a draft (progress) when the turn starts |
+//! | `background=MS` | report a background task of the harness as the turn ends, which ends (and is recorded as ended) MS later |
 //! | `declare=complete` / `declare=defer` / `declare=uncovered` | end the answer's last part with a `<daimon-result>` declaration completing (or deferring) the session request it answers, named in the input's author (`session_request <id> from ...`); `uncovered` completes it without covering it |
 //!
 //! Every native session has a record (`native-<id>.json`) of what the harness
@@ -102,7 +103,12 @@ struct Directives {
     steer_ack_late: bool,
     draft: Option<String>,
     file: Option<String>,
+    /// Work of the harness's own that outlives the turn by that long.
+    background_ms: Option<u64>,
 }
+
+/// The reasoning efforts the fixture takes (`--check-config`).
+pub const EFFORTS: [&str; 5] = ["minimal", "low", "medium", "high", "xhigh"];
 
 fn parse(text: &str) -> Directives {
     let mut d = Directives::default();
@@ -149,6 +155,7 @@ fn parse(text: &str) -> Directives {
                 "steer_ack_late" => d.steer_ack_late = true,
                 "draft" => d.draft = Some(value),
                 "file" => d.file = Some(value),
+                "background" => d.background_ms = value.parse().ok(),
                 _ => {}
             }
         }
@@ -220,6 +227,10 @@ struct NativeRecord {
     tool_steps: bool,
     #[serde(default)]
     finish_after: Option<u32>,
+    /// Background tasks that ran to their end in this native session, and
+    /// reported it (#1846): a worker ended under one never gets here.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    background_ended: Vec<String>,
 }
 
 struct Current {
@@ -241,6 +252,8 @@ enum Timer {
     Hook(u64),
     Prepared(TurnId),
     Interrupted(TurnId),
+    /// A background task of the harness ends.
+    Background(String),
 }
 
 pub struct Fixture {
@@ -383,6 +396,11 @@ impl Fixture {
                         }
                     }
                     Timer::Interrupted(turn) => self.confirm_interrupt(&turn),
+                    Timer::Background(task) => {
+                        self.record.background_ended.push(task);
+                        self.persist();
+                        Self::emit(&AdapterEvent::Background { tasks: Vec::new() });
+                    }
                 }
             }
         }
@@ -1126,6 +1144,18 @@ impl Fixture {
         let external = c.directives.external.clone();
         let hook_delay = c.directives.hook_delay_ms;
         let late_acks = c.late_acks.clone();
+        if let Some(ms) = c.directives.background_ms {
+            // Started by the turn, it goes on after it (#1846): reported as
+            // the turn ends, before its outcome.
+            let task = format!("fixture task of {turn}");
+            Self::emit(&AdapterEvent::Background {
+                tasks: vec![task.clone()],
+            });
+            self.timers.push((
+                Instant::now() + Duration::from_millis(ms),
+                Timer::Background(task),
+            ));
+        }
         self.current = None;
         let ran_tool = continuation && self.record.tool_steps;
         if continuation {

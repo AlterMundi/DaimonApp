@@ -255,6 +255,13 @@ pub trait Backend {
     fn takes_plugins(&self, _profile: &str) -> bool {
         false
     }
+    /// Whether the harness takes the options given (`model`, `effort`):
+    /// checked by `--check-config` before an entry keeps a person's choice
+    /// (#1846), so that one it would refuse at its next start or turn is
+    /// refused at once instead.
+    fn check_options(&self, _args: &Args) -> Result<(), String> {
+        Ok(())
+    }
     /// The standing identity goes into the first prompts (no instruction channel).
     fn identity_in_prompt(&self) -> bool {
         false
@@ -814,13 +821,28 @@ pub fn main_with<B: Backend>(backend: B) -> i32 {
             eprintln!("profile {} takes no plugins", args.profile);
             2
         }
-        Ok(Mode::Adapter(args)) if args.check => 0,
+        Ok(Mode::Adapter(args)) if args.check => match check_options(&backend, &args) {
+            Ok(()) => 0,
+            Err(e) => {
+                eprintln!("{e}");
+                2
+            }
+        },
         Ok(Mode::Adapter(args)) => run(backend, args),
         Err(e) => {
             eprintln!("{e}");
             2
         }
     }
+}
+
+/// The model a worker would resolve (its family must be known) and the
+/// backend's own check of the options.
+fn check_options<B: Backend>(b: &B, args: &Args) -> Result<(), String> {
+    if let Some(model) = args.option("model") {
+        crate::models::resolve(args.option("model-registry"), model)?;
+    }
+    b.check_options(args)
 }
 
 fn run<B: Backend>(b: B, args: Args) -> i32 {

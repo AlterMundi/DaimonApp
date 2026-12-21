@@ -50,9 +50,48 @@ pub(crate) struct Rename {
     /// The command's message, which the answer replies to.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
-    /// The Bot API call was (perhaps) made: never made again by itself.
+    /// The writer claimed it and the Bot API call was (perhaps) made: never
+    /// made again by itself. One claimed and never answered (a restart in
+    /// between) is uncertain, whatever the recorded name says (#1846).
     #[serde(default)]
     pub posting: bool,
+    /// How it went, once known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<Outcome>,
+    /// The person was told how it went.
+    #[serde(default)]
+    pub told: bool,
+    /// The other entries of this engine know the conversation by its new
+    /// name (#1778): tried again until they do, apart from the call.
+    #[serde(default)]
+    pub registered: bool,
+}
+
+impl Rename {
+    /// A rename the person asked, not yet claimed by the writer.
+    pub fn new(key: String, name: String, message: Option<String>) -> Self {
+        Self {
+            key,
+            name,
+            message,
+            posting: false,
+            outcome: None,
+            told: false,
+            registered: false,
+        }
+    }
+}
+
+/// How a rename went.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub(crate) enum Outcome {
+    /// Telegram took it.
+    Renamed,
+    /// Telegram refused it, and why.
+    Refused { why: String },
+    /// It was posted and no answer says whether Telegram took it.
+    Uncertain,
 }
 
 impl Chosen {

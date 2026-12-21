@@ -191,12 +191,17 @@ impl Core {
         })
     }
 
-    /// Refuses a session change beside something that runs: a live turn or
-    /// a stop still settling.
+    /// Refuses a session change beside something that runs: a live turn, a
+    /// stop still settling, or the harness's own background work.
     fn at_rest(&self, conv: &Conversation) -> Result<(), CoreError> {
         self.still_stopping(conv)?;
         if self.live_turn_of(&conv.id).is_some() {
             return Err(CoreError::Busy(conv.id.clone()));
+        }
+        // The worker the change replaces may not take the harness's own
+        // background work with it, nor what it found (#1846).
+        if let Some(work) = conv.session.as_ref().and_then(|s| self.background_due(s)) {
+            return Err(CoreError::BackgroundWork(conv.id.clone(), work));
         }
         Ok(())
     }
@@ -598,38 +603,70 @@ impl Core {
 
     /// Ends the conversation's worker once it is at rest, so the next one
     /// starts with what the launcher gives now (a model or an effort a person
-    /// chose, #1825): now if nothing of the conversation may still run,
-    /// otherwise as soon as nothing does, before any later turn starts. The
-    /// same native session is resumed by the next worker: nothing is replayed
-    /// or lost. True when it is done or arranged, or when no worker runs (the
-    /// next start takes it); false while a worker opens or ends, which the
-    /// caller asks again later. The arrangement is not stored: a worker
-    /// started after a restart of the entry takes what the launcher gives.
+    /// chose, #1825). The same native session is resumed by the next worker:
+    /// nothing is replayed or lost. The restart is arranged at once, on the
+    /// worker as it is, also one that is still opening (#1846): no turn is
+    /// prepared on that worker any more. It is ended as soon as nothing of the
+    /// conversation may still run and no background work of the harness may
+    /// still run or report on it ([`Core::background_work`]): what it waits
+    /// for is returned, `None` when it is ended now or no worker runs (the
+    /// next start takes the launcher's options). The arrangement is not
+    /// stored: a worker started after a restart of the entry takes what the
+    /// launcher gives.
     pub fn restart_worker_at_rest(
         &mut self,
         now: Timestamp,
         conversation: &ConversationId,
-    ) -> Result<bool, CoreError> {
+    ) -> Result<Option<String>, CoreError> {
         self.run(now, |core| {
             let conv = core.conversation(conversation)?;
             let Some(sid) = conv.session else {
-                return Ok(true);
+                return Ok(None);
             };
-            let Some(link) = core.links.get(&sid) else {
-                return Ok(true);
-            };
-            if !link.opened || link.ending.is_some() {
-                return Ok(false);
+            let archived = core
+                .state
+                .sessions
+                .get(&sid)
+                .is_none_or(|s| s.state == SessionState::Archived);
+            if archived {
+                return Ok(None);
             }
-            if core.may_run(conversation) {
+            let link = core.links.entry(sid.clone()).or_default();
+            if link.ending.is_some() {
+                // The next worker starts with the launcher's options.
+                return Ok(None);
+            }
+            link.restart_at_rest = true;
+            let waits = core.restart_waits(conversation, &sid);
+            if waits.is_none() && core.link(&sid).opened {
                 if let Some(l) = core.links.get_mut(&sid) {
-                    l.restart_at_rest = true;
+                    l.restart_at_rest = false;
                 }
-            } else {
                 core.end_worker(&sid);
             }
-            Ok(true)
+            Ok(waits)
         })
+    }
+
+    /// What a worker's restart at rest waits for, in words for a person.
+    pub(crate) fn restart_waits(&self, id: &ConversationId, sid: &SessionId) -> Option<String> {
+        if self.may_run(id) {
+            return Some(self.waits_for(id));
+        }
+        self.background_due(sid)
+    }
+
+    /// The harness's own background work that may still run or report on
+    /// the conversation's worker (#1846), in words for a person: a person's
+    /// choice that would replace the worker is refused while there is.
+    pub fn background_work(&self, conversation: &ConversationId) -> Option<String> {
+        let sid = self
+            .state
+            .conversations
+            .get(conversation)?
+            .session
+            .clone()?;
+        self.background_due(&sid)
     }
 
     fn clear_goal_inner(&mut self, conversation: &ConversationId, by: Author) -> GoalView {

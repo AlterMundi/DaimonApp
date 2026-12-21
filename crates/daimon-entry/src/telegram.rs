@@ -49,7 +49,7 @@ use daimon_engine_flag::{BotBudget, ConversationKey, Engine, FlagStore};
 use serde_json::{Value, json};
 
 use crate::http::{self, Sent};
-use crate::settings::{Rename, Settings};
+use crate::settings::{Outcome, Rename, Settings};
 use crate::{Config, Flag, call, now, record};
 
 const TEXT_WAIT: Duration = Duration::from_secs(10);
@@ -530,9 +530,13 @@ fn create_topic(
 }
 
 /// Renames the topic (`editForumTopic`), tells the person how it went,
-/// once, and settles the rename. It is marked before it is posted: one
-/// posted without an answer is never posted again, and the person is told
-/// it may not have happened. True when it waits for a later pass.
+/// once, and settles the rename (#1825, #1846). The writer claims that exact
+/// rename before it posts, so a rename that another command replaced, or one
+/// already claimed, is never posted; one claimed and never answered (a
+/// restart in between) is told as uncertain, never posted again and never
+/// taken as done because a name matches. The new name is registered with the
+/// flag store apart from the call, again on later passes until it is; the
+/// rename is settled only then. True when it waits for a later pass.
 fn rename(
     handle: &HostHandle,
     config: &Config,
@@ -541,18 +545,26 @@ fn rename(
     r: &Rename,
     account: &mut Account,
 ) -> bool {
-    let done = if r.posting {
-        // Posted before a restart: done if its name was recorded.
-        settings.get().name.as_deref() == Some(r.name.as_str())
+    let r = if r.outcome.is_some() {
+        r.clone()
+    } else if r.posting {
+        match amend(settings, &r.key, |x| x.outcome = Some(Outcome::Uncertain)) {
+            Some(r) => r,
+            None => return true,
+        }
     } else {
-        if settings
-            .update(|c| {
-                if let Some(x) = c.rename.as_mut().filter(|x| x.key == r.key) {
-                    x.posting = true;
-                }
-            })
-            .is_err()
-        {
+        let mut claimed = false;
+        let took = settings.update(|c| {
+            if let Some(x) = c
+                .rename
+                .as_mut()
+                .filter(|x| x.key == r.key && !x.posting && x.outcome.is_none())
+            {
+                x.posting = true;
+                claimed = true;
+            }
+        });
+        if took.is_err() || !claimed {
             return true;
         }
         let (chat, thread) = config.conversation.telegram().unwrap_or((0, 0));
@@ -565,21 +577,11 @@ fn rename(
             TEXT_WAIT,
         );
         limit(account, &sent);
-        match sent {
-            Sent::Answered { status: 200, .. } => {
-                if settings.update(|c| c.name = Some(r.name.clone())).is_err() {
-                    // Told as uncertain on the next pass, never posted again.
-                    return true;
-                }
-                true
-            }
+        let outcome = match sent {
+            Sent::Answered { status: 200, .. } => Outcome::Renamed,
             // Proven not posted: asked again on a later pass.
             Sent::Answered { status: 429, .. } | Sent::Refused => {
-                let _ = settings.update(|c| {
-                    if let Some(x) = c.rename.as_mut().filter(|x| x.key == r.key) {
-                        x.posting = false;
-                    }
-                });
+                let _ = amend(settings, &r.key, |x| x.posting = false);
                 return true;
             }
             Sent::Answered { status, body } if (400..500).contains(&status) => {
@@ -587,57 +589,63 @@ fn rename(
                 let why = v["description"]
                     .as_str()
                     .map_or_else(|| format!("status {status}"), str::to_string);
-                return tell_renamed(
-                    handle,
-                    config,
-                    settings,
-                    r,
-                    format!("The topic was not renamed: {why}."),
-                );
+                Outcome::Refused { why }
             }
-            _ => false,
+            _ => Outcome::Uncertain,
+        };
+        let renamed = outcome == Outcome::Renamed;
+        let name = r.name.clone();
+        let kept = settings.update(|c| {
+            if let Some(x) = c.rename.as_mut().filter(|x| x.key == r.key) {
+                x.outcome = Some(outcome);
+                if renamed {
+                    c.name = Some(name);
+                }
+            }
+        });
+        // Not recorded: told as uncertain on the next pass, never posted again.
+        match kept.ok().and_then(|c| c.rename).filter(|x| x.key == r.key) {
+            Some(r) => r,
+            None => return true,
         }
     };
-    let text = if done {
+    let renamed = r.outcome == Some(Outcome::Renamed);
+    let mut r = r;
+    if renamed && !r.registered {
         // The other entries of this engine ask it by its new name (#1778).
-        if let Some(Err(e)) = flag.with(|s| {
+        match flag.with(|s| {
             s.register_conversation(
                 &ConversationKey::new(&config.conversation.id),
                 &r.name,
                 now(),
             )
         }) {
-            eprintln!("daimon-entry: the new name is not registered: {e}");
+            Some(Ok(())) => match amend(settings, &r.key, |x| x.registered = true) {
+                Some(next) => r = next,
+                None => return true,
+            },
+            Some(Err(e)) => eprintln!("daimon-entry: the new name is not registered yet: {e}"),
+            None => {}
         }
-        format!("Topic renamed to \"{}\".", r.name)
-    } else {
-        format!(
-            "The rename to \"{}\" may or may not have reached Telegram: look at the topic's name; it is not sent again.",
-            r.name
-        )
-    };
-    tell_renamed(handle, config, settings, r, text)
-}
-
-/// Tells the person the rename's outcome once, then settles it.
-fn tell_renamed(
-    handle: &HostHandle,
-    config: &Config,
-    settings: &Settings,
-    r: &Rename,
-    text: String,
-) -> bool {
-    let key = format!("{}:renamed", r.key);
-    let address = daimon_core::model::ReturnAddress {
-        surface: Surface::Telegram,
-        conversation: config.conversation.id.clone(),
-        message: r.message.clone(),
-    };
-    let told = call(handle, move |core, now| {
-        core.apply_once(now, &key, |core, now| core.notify(now, address, text))
-            .map(|_| ())
-    });
-    if !matches!(told, Some(Ok(()))) {
+    }
+    if !r.told {
+        let text = match &r.outcome {
+            Some(Outcome::Renamed) => format!("Topic renamed to \"{}\".", r.name),
+            Some(Outcome::Refused { why }) => format!("The topic was not renamed: {why}."),
+            _ => format!(
+                "The rename to \"{}\" may or may not have reached Telegram: look at the topic's name; it is not sent again.",
+                r.name
+            ),
+        };
+        if !tell_renamed(handle, config, &r, text) {
+            return true;
+        }
+        match amend(settings, &r.key, |x| x.told = true) {
+            Some(next) => r = next,
+            None => return true,
+        }
+    }
+    if renamed && !r.registered {
         return true;
     }
     settings
@@ -648,6 +656,36 @@ fn tell_renamed(
             c.renamed = Some(r.key.clone());
         })
         .is_err()
+}
+
+/// Changes the outstanding rename if it is still this one: what it is
+/// then, `None` when it is not or that could not be written.
+fn amend(settings: &Settings, key: &str, f: impl FnOnce(&mut Rename)) -> Option<Rename> {
+    settings
+        .update(|c| {
+            if let Some(x) = c.rename.as_mut().filter(|x| x.key == key) {
+                f(x);
+            }
+        })
+        .ok()
+        .and_then(|c| c.rename)
+        .filter(|x| x.key == key)
+}
+
+/// Tells the person the rename's outcome, once (under its own key). True
+/// once told.
+fn tell_renamed(handle: &HostHandle, config: &Config, r: &Rename, text: String) -> bool {
+    let key = format!("{}:renamed", r.key);
+    let address = daimon_core::model::ReturnAddress {
+        surface: Surface::Telegram,
+        conversation: config.conversation.id.clone(),
+        message: r.message.clone(),
+    };
+    let told = call(handle, move |core, now| {
+        core.apply_once(now, &key, |core, now| core.notify(now, address, text))
+            .map(|_| ())
+    });
+    matches!(told, Some(Ok(())))
 }
 
 /// Records a created topic as the new engine's before anyone hears of it.

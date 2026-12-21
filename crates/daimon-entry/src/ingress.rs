@@ -136,14 +136,10 @@ pub(crate) fn run(
                 let (message, told) = media::finish(*message, &brought, got);
                 what = Item::Read(Box::new(message), told);
             }
-            // The items after one that waits do too.
-            let chooses = matches!(what, Item::Command(Command::Model(_) | Command::Effort(_)));
+            // The items after one that waits do too. A model or an effort
+            // arranges its restart as it is applied (commands.rs).
             if !apply(handle, config, settings, e, what) {
                 break;
-            }
-            // A later message of this pass already runs with it.
-            if chooses {
-                restart_for_settings(handle, config, settings);
             }
             settle(flag, &media, e.seq);
             stops.retain(|s| *s != e.seq);
@@ -161,13 +157,14 @@ pub(crate) fn run(
 
 /// A model or an effort the person chose reaches the harness: its worker
 /// restarts once the conversation is at rest, and the next one starts with
-/// it (settings.rs).
+/// it (settings.rs). The command arranges that itself; this arranges it
+/// again where that was not recorded (an entry restart in between).
 fn restart_for_settings(handle: &HostHandle, config: &Config, settings: &Settings) {
     if !settings.get().restart {
         return;
     }
     let conv = ConversationId::new(&config.conversation.id);
-    if let Some(Ok(true)) = call(handle, move |core, now| {
+    if let Some(Ok(_)) = call(handle, move |core, now| {
         core.restart_worker_at_rest(now, &conv)
     }) && let Err(e) = settings.update(|c| c.restart = false)
     {

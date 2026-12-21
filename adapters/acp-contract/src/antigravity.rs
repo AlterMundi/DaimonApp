@@ -218,7 +218,7 @@ pub(crate) fn usage(args: &Args) -> Option<Value> {
 }
 
 /// The efforts `agy models` names after a model (agy 1.6.0).
-const LEVELS: [&str; 4] = ["low", "medium", "high", "xhigh"];
+pub(crate) const LEVELS: [&str; 4] = ["low", "medium", "high", "xhigh"];
 
 /// The model and the effort of the configuration. `agy models` names both at
 /// once (`gemini-4-neon-high`), ACP selects them apart: such a name is the

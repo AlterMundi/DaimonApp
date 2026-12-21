@@ -804,6 +804,21 @@ impl Backend for Acp {
         profile == "antigravity"
     }
 
+    /// agy's model and effort, together (#1846): a model name that names
+    /// an effort takes no other one.
+    fn check_options(&self, args: &daimon_adapter_kit::Args) -> Result<(), String> {
+        if args.profile != "antigravity" {
+            return Ok(());
+        }
+        match antigravity::chosen(args)? {
+            (_, Some(e)) if !antigravity::LEVELS.contains(&e.as_str()) => Err(format!(
+                "effort {e} is not one of {}",
+                antigravity::LEVELS.join(", ")
+            )),
+            _ => Ok(()),
+        }
+    }
+
     fn identity_in_prompt(&self) -> bool {
         !self.antigravity
     }

@@ -116,7 +116,10 @@ fn renew(
 
 fn status_of(e: &CoreError) -> u16 {
     match e {
-        CoreError::Busy(_) | CoreError::StillStopping(..) | CoreError::Rejected(_) => 409,
+        CoreError::Busy(_)
+        | CoreError::StillStopping(..)
+        | CoreError::BackgroundWork(..)
+        | CoreError::Rejected(_) => 409,
         CoreError::NoHarness(_) | CoreError::UnknownConversation(_) => 404,
         _ => 500,
     }

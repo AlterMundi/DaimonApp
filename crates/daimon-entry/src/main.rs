@@ -58,7 +58,7 @@ mod telegram;
 
 use std::io::Write as _;
 use std::net::TcpListener;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
@@ -301,6 +301,9 @@ pub(crate) struct Tunables {
     /// continuations of a person's goal.
     automatic_limit: Option<u32>,
     human_goal_limit: Option<u32>,
+    /// How long a worker is not replaced after its harness's background
+    /// work ended, for its report (#1846).
+    background_report_ms: Option<u64>,
 }
 
 struct EntryLauncher {
@@ -313,26 +316,100 @@ struct EntryLauncher {
 
 impl Launcher for EntryLauncher {
     fn command(&self, _session: &SessionId, harness: &HarnessName) -> Option<Command> {
-        let mut cmd = Command::new(&self.adapter.program);
-        cmd.arg("--harness")
-            .arg(harness.as_str())
-            .arg("--profile")
-            .arg(&self.adapter.profile)
-            .arg("--state-dir")
-            .arg(&self.state_dir)
-            .arg("--option")
-            .arg(format!("attachments={}", self.attachments.display()))
-            .args(&self.adapter.args)
-            .args(self.settings.get().options())
-            .env_clear();
-        if let Some(list) = &self.adapter.mcp_servers {
-            cmd.arg("--mcp-servers").arg(list);
-        }
-        for directory in &self.adapter.plugins {
-            cmd.arg("--plugin-dir").arg(directory);
-        }
-        Some(cmd)
+        Some(adapter_command(
+            &self.adapter,
+            &self.state_dir,
+            &self.attachments,
+            harness.as_str(),
+            &self.settings.get(),
+        ))
     }
+}
+
+/// The adapter's command line for a worker of `harness`, with what the
+/// person chose after the configured options.
+fn adapter_command(
+    adapter: &AdapterFile,
+    state_dir: &Path,
+    attachments: &Path,
+    harness: &str,
+    chosen: &settings::Chosen,
+) -> Command {
+    let mut cmd = Command::new(&adapter.program);
+    cmd.arg("--harness")
+        .arg(harness)
+        .arg("--profile")
+        .arg(&adapter.profile)
+        .arg("--state-dir")
+        .arg(state_dir)
+        .arg("--option")
+        .arg(format!("attachments={}", attachments.display()))
+        .args(&adapter.args)
+        .args(chosen.options())
+        .env_clear();
+    if let Some(list) = &adapter.mcp_servers {
+        cmd.arg("--mcp-servers").arg(list);
+    }
+    for directory in &adapter.plugins {
+        cmd.arg("--plugin-dir").arg(directory);
+    }
+    cmd
+}
+
+/// How long the adapter may take to check a person's choice.
+const CHOICE_CHECK: Duration = Duration::from_secs(10);
+
+/// Whether the adapter takes the model and the effort of `chosen` together
+/// with the configured options (#1846): it checks them with
+/// `--check-config`, as its next worker would get them, before the entry
+/// keeps them. An adapter that does not answer in time refuses them.
+pub(crate) fn check_choice(
+    config: &Config,
+    harness: &str,
+    chosen: &settings::Chosen,
+) -> Result<(), String> {
+    let mut cmd = adapter_command(
+        &config.adapter,
+        &adapter_state(config),
+        &config.attachments(),
+        harness,
+        chosen,
+    );
+    let mut child = cmd
+        .arg("--check-config")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("the adapter could not check it: {e}"))?;
+    let until = std::time::Instant::now() + CHOICE_CHECK;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if std::time::Instant::now() < until => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Ok(None) | Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("the adapter did not check it in time".into());
+            }
+        }
+    };
+    if status.success() {
+        return Ok(());
+    }
+    let mut why = String::new();
+    if let Some(mut err) = child.stderr.take() {
+        use std::io::Read as _;
+        let _ = err.by_ref().take(4096).read_to_string(&mut why);
+    }
+    let why = why.trim();
+    Err(if why.is_empty() {
+        format!("the adapter refuses it ({status})")
+    } else {
+        format!("the adapter refuses it: {why}")
+    })
 }
 
 impl EntryLauncher {
@@ -522,6 +599,7 @@ pub(crate) fn core_config(config: &Config) -> CoreConfig {
         wait_backoff_ms: t.wait_backoff_ms.unwrap_or(d.wait_backoff_ms),
         automatic_limit: t.automatic_limit.unwrap_or(d.automatic_limit),
         human_goal_limit: t.human_goal_limit.unwrap_or(d.human_goal_limit),
+        background_report_ms: t.background_report_ms.unwrap_or(d.background_report_ms),
         consultation_deadline_ms: t
             .consultation_deadline_ms
             .unwrap_or(d.consultation_deadline_ms),

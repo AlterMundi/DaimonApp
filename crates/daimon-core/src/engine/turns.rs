@@ -654,6 +654,15 @@ impl Core {
             at: self.now,
         };
         self.put_turn(turn.clone());
+        // A turn that started after the background work ended took what it
+        // found.
+        if let Some(link) = self.links.get_mut(&turn.session)
+            && link
+                .report_due
+                .is_some_and(|(since, _)| turn.started_at >= since)
+        {
+            link.report_due = None;
+        }
         let TurnState::Finished { result, .. } = &turn.state else {
             return;
         };

@@ -672,6 +672,17 @@ impl Backend for Codex {
     fn takes_mcp_servers(&self, _profile: &str) -> bool {
         true
     }
+    /// The app server's reasoning efforts (`turn/start`'s `effort`): no
+    /// `max` (#1846).
+    fn check_options(&self, args: &daimon_adapter_kit::Args) -> Result<(), String> {
+        const EFFORTS: [&str; 6] = ["none", "minimal", "low", "medium", "high", "xhigh"];
+        match args.option("effort") {
+            Some(e) if !EFFORTS.contains(&e) => {
+                Err(format!("effort {e} is not one of {}", EFFORTS.join(", ")))
+            }
+            _ => Ok(()),
+        }
+    }
     fn capabilities(&self, profile: &str) -> Option<Capabilities> {
         (profile == "app-server").then(|| Capabilities {
             resume: true,
@@ -914,6 +925,26 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A person's effort is checked before the entry keeps it (#1846).
+    #[test]
+    fn the_efforts_codex_takes_are_checked() {
+        let with = |effort: &str| daimon_adapter_kit::Args {
+            options: vec![("effort".into(), effort.into())],
+            ..daimon_adapter_kit::Args::default()
+        };
+        let b = Codex::default();
+        for ok in ["minimal", "low", "medium", "high", "xhigh"] {
+            assert!(b.check_options(&with(ok)).is_ok(), "{ok}");
+        }
+        for refused in ["max", "extreme"] {
+            assert!(b.check_options(&with(refused)).is_err(), "{refused}");
+        }
+        assert!(
+            b.check_options(&daimon_adapter_kit::Args::default())
+                .is_ok()
+        );
+    }
 
     /// A steer's user item is matched by the text that was sent, whatever
     /// pictures went with it.

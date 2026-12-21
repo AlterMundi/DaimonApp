@@ -206,6 +206,15 @@ impl Core {
     /// Counts a text written outside any turn. Past the bound the
     /// conversation pauses, and its later ones wait for the next message.
     pub(crate) fn count_late_text(&mut self, conversation: &ConversationId) {
+        // It brought back what the harness's background work found.
+        let sid = self
+            .state
+            .conversations
+            .get(conversation)
+            .and_then(|c| c.session.clone());
+        if let Some(link) = sid.and_then(|s| self.links.get_mut(&s)) {
+            link.report_due = None;
+        }
         self.background_ended(conversation);
         self.pause_spent(conversation);
         if let Some(mut c) = self.state.conversations.get(conversation).cloned() {
