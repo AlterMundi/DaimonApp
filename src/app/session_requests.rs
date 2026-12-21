@@ -906,6 +906,13 @@ fn selected(
 struct RouteScope {
     chat: Option<i64>,
     target: Option<String>,
+    /// The route (#1851 review r5): the holder of the one claim its human
+    /// original keeps on the topic finally selected.
+    #[serde(default)]
+    id: Option<String>,
+    /// The human original the claim is on, as the routing core names it.
+    #[serde(default)]
+    original: Option<String>,
 }
 
 impl RouteScope {
@@ -918,6 +925,12 @@ impl RouteScope {
         if self.chat != Some(caller.chat_id) || target.chat_id != caller.chat_id {
             return Some(
                 "A routed message stays in its chat; the selected topic is in another.".into(),
+            );
+        }
+        if target == caller {
+            return Some(
+                "A routed message goes to another topic; the selector names the routing one."
+                    .into(),
             );
         }
         let selected = format!("{}:{}", target.chat_id, target.thread_id);
@@ -1020,6 +1033,25 @@ async fn take(app: &App, r: &daimon_engine_flag::Request) -> Result<Option<Strin
             "The request stands on no message of the paired human in the asking topic.",
         );
     };
+    // One request per human original and topic, whatever selector reached
+    // it (#1851 review r5): the route claims the topic it finally landed on;
+    // another route of the same original holding it refuses this one. A
+    // refusal of this request, here or below, gives up the route's claims
+    // with it (`FlagStore::settle_request`).
+    if let Some(scope) = &asked.route {
+        let holder = scope.id.clone().unwrap_or_else(|| r.consultation.clone());
+        let original = scope
+            .original
+            .clone()
+            .or_else(|| asked.parent.clone())
+            .unwrap_or_default();
+        let topic = format!("{}:{}", target.chat_id, target.thread_id);
+        if let Some(other) = flag.claim_route(r.requester.as_str(), &original, &topic, &holder)? {
+            return refused(&format!(
+                "The message is already routed to {topic} (route {other})."
+            ));
+        }
+    }
     let across = flag.door(target)?.is_some();
     // The requests of the requester the ledger still holds open: the limit of
     // its original counts those (`session_request_admission`).
@@ -1400,6 +1432,8 @@ mod route_scope_tests {
         let scope = |chat: i64, target: Option<&str>| RouteScope {
             chat: Some(chat),
             target: target.map(str::to_string),
+            id: None,
+            original: None,
         };
         assert!(scope(-5, None).refusal(key(-5, 20), key(100, 7)).is_some());
         assert!(scope(100, None).refusal(key(-5, 20), key(-5, 7)).is_some());
@@ -1422,7 +1456,29 @@ mod route_scope_tests {
         let none = RouteScope {
             chat: None,
             target: None,
+            id: None,
+            original: None,
         };
         assert!(none.refusal(key(-5, 20), key(-5, 7)).is_some());
+    }
+
+    /// `SabioAstra` r5 #3 (#1851): a title only the Gateway knows, or the
+    /// routing topic's own `tN`, selecting the routing topic itself is
+    /// refused, pinned or not.
+    #[test]
+    fn a_routed_request_never_lands_in_the_routing_topic() {
+        let scope = |target: Option<&str>| RouteScope {
+            chat: Some(-5),
+            target: target.map(str::to_string),
+            id: Some("r1".into()),
+            original: Some("tg:12".into()),
+        };
+        assert!(scope(None).refusal(key(-5, 20), key(-5, 20)).is_some());
+        assert!(
+            scope(Some("-5:20"))
+                .refusal(key(-5, 20), key(-5, 20))
+                .is_some()
+        );
+        assert!(scope(None).refusal(key(-5, 20), key(-5, 7)).is_none());
     }
 }

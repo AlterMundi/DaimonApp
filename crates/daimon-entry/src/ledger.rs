@@ -34,7 +34,8 @@ use daimon_core::model::{
 use daimon_core::observe::{LogicalAnswer, Observation};
 use daimon_core::{Core, CoreError};
 use daimon_engine_flag::{
-    ConversationKey, Engine, EventKind, FlagError, Obligation, ObligationEvent, Request, Resolution,
+    ConversationKey, DirectRoute, Engine, EventKind, FlagError, Obligation, ObligationEvent,
+    Request, Resolution,
 };
 use serde_json::{Value, json};
 
@@ -207,7 +208,9 @@ fn request_of(c: &Consultation, view: &Observation) -> Request {
         r.conversation == c.from
             && matches!(&r.state, RouteState::Consulting { consultation } if *consultation == c.id)
     }) {
-        body["route"] = json!({"chat": home_chat(c), "target": route.pinned});
+        body["route"] = json!({"chat": home_chat(c), "target": route.pinned,
+                               "id": route.id.as_str(),
+                               "original": crate::route::claim_original(route)});
     }
     let (requester, consultation) = (ConversationKey::new(c.from.as_str()), c.id.0.clone());
     Request {
@@ -278,7 +281,18 @@ pub(crate) fn publish(
     let mut all = true;
     for c in &view.consultations {
         let asked = !c.chain_revoked && !matches!(c.state, ConsultationState::Returned { .. });
-        if c.from.as_str() != home || !asked || view.conversations.iter().any(|v| v.id == c.to) {
+        if c.from.as_str() != home || !asked {
+            continue;
+        }
+        // A consultation that carries a human's message routed by this
+        // conversation (#1826): decided by `publish_route`, even when it
+        // names a conversation this core serves (itself), which is refused
+        // there, never left open (#1851 review r5).
+        let route = view.routes.iter().find(|r| {
+            r.conversation.as_str() == home
+                && matches!(&r.state, RouteState::Consulting { consultation } if *consultation == c.id)
+        });
+        if route.is_none() && view.conversations.iter().any(|v| v.id == c.to) {
             continue;
         }
         let request = request_of(c, view);
@@ -300,64 +314,9 @@ pub(crate) fn publish(
                 continue;
             }
         }
-        // A consultation that carries a human's message routed by this
-        // conversation (#1826) stays in this chat and goes to one
-        // conversation (#1851 review r3, r4). Its target is resolved once,
-        // in the whole catalog: a title several share, or another chat's
-        // conversation, is not asked; the first unique resolution is pinned
-        // on the route and on the consultation, in one write, before
-        // anything is published, and the request is built from it on the
-        // next pass (never from the title again); a pinned conversation
-        // being moved waits. A title the catalog does not know goes to the
-        // old Gateway as it is, held to this chat by the request itself
-        // (`route` in its body).
-        if let Some(route) = view.routes.iter().find(|r| {
-            r.conversation.as_str() == home
-                && matches!(&r.state, RouteState::Consulting { consultation } if *consultation == c.id)
-        }) {
-            let lookup = route.pinned.as_deref().unwrap_or(c.to.as_str());
-            let Some(Ok(resolved)) = flag.with(|s| s.resolve_conversation(lookup)) else {
-                all = false;
-                continue;
-            };
-            let refusal = match resolved {
-                Resolution::Ambiguous(n) => Some(format!(
-                    "Not asked: {} names {n} conversations, and a routed message goes to one.",
-                    c.to
-                )),
-                Resolution::Unknown => None,
-                Resolution::One { key, moving, .. } => {
-                    let to = key.as_str();
-                    if !crate::route::same_chat(home, to) {
-                        Some(format!(
-                            "Not asked: {to} is a conversation of another chat, and a routed \
-                             message stays in this chat."
-                        ))
-                    } else if route.pinned.is_none() {
-                        if let Some(other) = crate::route::already_routed(core, home, route, to) {
-                            Some(format!(
-                                "Not asked: the message is already routed to {to} (route {other})."
-                            ))
-                        } else {
-                            if let Err(e) = core.route_pin_consulting(now, &route.id, to.into()) {
-                                eprintln!("daimon-entry: route {} not pinned: {e}", route.id);
-                            }
-                            all = false;
-                            continue;
-                        }
-                    } else if moving {
-                        all = false;
-                        continue;
-                    } else {
-                        None
-                    }
-                }
-            };
-            if let Some(text) = refusal {
-                let told = internal(home, "session_request", text, format!("route-scope:{}", c.id));
-                all &= receive(core, now, told, Some(&c.id), None, None).is_ok();
-                continue;
-            }
+        if let Some(route) = route {
+            all &= publish_route(core, now, view, home, flag, c, route, &request);
+            continue;
         }
         // A conversation of this engine is asked directly (#1778); any other
         // through the old engine, which resolves the selector.
@@ -381,21 +340,6 @@ pub(crate) fn publish(
             continue;
         }
         let held = match direct {
-            // A routed message is taken only while the new engine owns its
-            // conversation with no handover in progress, checked where the
-            // obligation is written (#1851 review r4); otherwise it waits.
-            Some((to, _)) if request.body["route"].is_object() => {
-                let (o, content) = direct_obligation(c, &request, &to);
-                match flag.with(|s| s.request_direct_owned(&request, &o, &content, crate::now())) {
-                    Some(Ok(Some(held))) => Some(Ok(held)),
-                    Some(Ok(None)) => {
-                        all = false;
-                        continue;
-                    }
-                    Some(Err(e)) => Some(Err(e)),
-                    None => None,
-                }
-            }
             Some((to, _)) => {
                 let (o, content) = direct_obligation(c, &request, &to);
                 flag.with(|s| s.request_direct(&request, &o, &content, crate::now()))
@@ -408,6 +352,131 @@ pub(crate) fn publish(
         };
     }
     all
+}
+
+/// A consultation carrying a human's message routed by this conversation
+/// (#1826): it stays in this chat, goes to one conversation, never to this
+/// one, and is decided by one resolution of the catalog (#1851 reviews r3,
+/// r4, r5). True when nothing is left to write for it.
+///
+/// - The lookup is the route's pin, or else its selector with every
+///   spelling of a key read as that key (`route::canonical_selector`).
+/// - A title several conversations share, a conversation of another chat,
+///   or this conversation itself is refused, and the general is told: the
+///   consultation is settled, never left open.
+/// - The first unique resolution is pinned on the route and on the
+///   consultation, in one write, before anything is published (also while
+///   the conversation moves), unless another route of the same original is
+///   already bound there; the request is built from the pin on a later pass.
+/// - A pinned conversation being moved waits. One the new engine owns is
+///   taken directly, where the store checks the pin, the chat, ownership and
+///   the original's claim together (`request_direct_owned`); one of the old
+///   engine is claimed for this original, then asked through the old
+///   Gateway by its key.
+/// - A title the catalog does not know is asked through the old Gateway as
+///   it is, held there to this chat by the request (`route` in its body).
+///   It is never taken directly and never looked up again here, so a title
+///   registered meanwhile elsewhere changes nothing.
+#[allow(clippy::too_many_arguments)]
+fn publish_route(
+    core: &mut Core,
+    now: Timestamp,
+    view: &Observation,
+    home: &str,
+    flag: &Flag,
+    c: &Consultation,
+    route: &daimon_core::model::Route,
+    request: &Request,
+) -> bool {
+    let lookup = route
+        .pinned
+        .clone()
+        .unwrap_or_else(|| crate::route::canonical_selector(home, c.to.as_str()));
+    let Some(Ok(resolved)) = flag.with(|s| s.resolve_conversation(&lookup)) else {
+        return false;
+    };
+    let refuse = |core: &mut Core, text: String| {
+        let told = internal(
+            home,
+            "session_request",
+            text,
+            format!("route-scope:{}", c.id),
+        );
+        receive(core, now, told, Some(&c.id), None, None).is_ok()
+    };
+    let gateway = |core: &mut Core| match flag.with(|s| s.request(request, crate::now())) {
+        Some(Ok(held)) => admitted(core, now, view, home, c, &held),
+        _ => false,
+    };
+    let (key, owner, moving) = match resolved {
+        Resolution::Ambiguous(n) => {
+            return refuse(
+                core,
+                format!(
+                    "Not asked: {} names {n} conversations, and a routed message goes to one.",
+                    c.to
+                ),
+            );
+        }
+        Resolution::Unknown => return gateway(core),
+        Resolution::One { key, owner, moving } => (key, owner, moving),
+    };
+    let to = key.as_str();
+    if to == home || view.conversations.iter().any(|v| v.id.as_str() == to) {
+        return refuse(
+            core,
+            format!(
+                "Not asked: {} names this conversation itself, and a routed message goes to \
+                 another.",
+                c.to
+            ),
+        );
+    }
+    if !crate::route::same_chat(home, to) {
+        return refuse(
+            core,
+            format!(
+                "Not asked: {to} is a conversation of another chat, and a routed message stays \
+                 in this chat."
+            ),
+        );
+    }
+    if route.pinned.is_none() {
+        if let Some(other) = crate::route::already_routed(core, home, route, to) {
+            return refuse(
+                core,
+                format!("Not asked: the message is already routed to {to} (route {other})."),
+            );
+        }
+        if let Err(e) = core.route_pin_consulting(now, &route.id, to.into()) {
+            eprintln!("daimon-entry: route {} not pinned: {e}", route.id);
+        }
+        return false;
+    }
+    if moving {
+        return false;
+    }
+    if owner != Engine::New {
+        // The one claim this original keeps on that topic (#1851 review r5),
+        // the same the old Gateway makes when it selects it.
+        let original = crate::route::claim_original(route);
+        let claimed =
+            flag.with(|s| s.claim_route(home, &original, to, route.id.as_str(), crate::now()));
+        return match claimed {
+            Some(Ok(None)) => gateway(core),
+            Some(Ok(Some(other))) => refuse(
+                core,
+                format!("Not asked: the message is already routed to {to} (route {other})."),
+            ),
+            _ => false,
+        };
+    }
+    let (o, content) = direct_obligation(c, request, &key);
+    match flag.with(|s| s.request_direct_owned(request, &o, &content, crate::now())) {
+        Some(Ok(DirectRoute::Held(held))) => admitted(core, now, view, home, c, &held),
+        Some(Ok(DirectRoute::Refused(why))) => refuse(core, format!("Not asked: {why}.")),
+        _ => false,
+    }
 }
 
 /// What the ledger holds for a consultation's key: its own request (it is

@@ -588,6 +588,20 @@ impl EngineFlag {
         Ok(open)
     }
 
+    /// The one claim a routed human original keeps on a topic (#1851 review
+    /// r5): `Some(other)` when another route holds it.
+    pub(crate) fn claim_route(
+        &self,
+        requester: &str,
+        original: &str,
+        topic: &str,
+        holder: &str,
+    ) -> Result<Option<String>> {
+        Ok(self
+            .with(|s| s.claim_route(requester, original, topic, holder, now()))?
+            .flatten())
+    }
+
     pub(crate) fn refuse(&self, r: &daimon_engine_flag::Request, reason: &str) -> Result<()> {
         self.with(|s| s.settle_request(r, true, reason))?;
         Ok(())

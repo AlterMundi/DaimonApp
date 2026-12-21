@@ -14,6 +14,10 @@ workspace = true
 name = "daimon-engine-flag"
 path = "src/main.rs"
 
+[features]
+# Exposes the store's connection to other crates' tests (`connection_for_tests`).
+test-hooks = []
+
 [dependencies]
 # All three are already in the lock file through the old engine and the core.
 rusqlite = { version = "0.44.0", features = ["bundled"] }

@@ -53,11 +53,24 @@ const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS owners(conversation TEXT PRIMAR
      CREATE TABLE IF NOT EXISTS requests(requester TEXT NOT NULL, consultation TEXT NOT NULL, body TEXT NOT NULL,
         state TEXT NOT NULL, obligation TEXT, reason TEXT, receipt TEXT, at INTEGER NOT NULL,
         PRIMARY KEY(requester, consultation));
-     CREATE TABLE IF NOT EXISTS conversations(id TEXT PRIMARY KEY, name TEXT NOT NULL, at INTEGER NOT NULL);";
+     CREATE TABLE IF NOT EXISTS conversations(id TEXT PRIMARY KEY, name TEXT NOT NULL, at INTEGER NOT NULL);
+     CREATE TABLE IF NOT EXISTS route_claims(requester TEXT NOT NULL, original TEXT NOT NULL, target TEXT NOT NULL,
+        holder TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY(requester, original, target));";
 
 /// The flag store.
 pub struct FlagStore {
     pub(crate) conn: Connection,
+}
+
+#[cfg(feature = "test-hooks")]
+impl FlagStore {
+    /// The store's own connection, for tests of another crate that schedule
+    /// a write between two of its reads (an authorizer hook). Never in a
+    /// release build: only with the `test-hooks` feature.
+    #[doc(hidden)]
+    pub fn connection_for_tests(&mut self) -> &mut Connection {
+        &mut self.conn
+    }
 }
 
 pub(crate) fn u(v: i64) -> u64 {

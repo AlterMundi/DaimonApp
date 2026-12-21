@@ -5,8 +5,8 @@
 //! a bounded receipt its producer settles by.
 
 use daimon_engine_flag::{
-    ConversationKey, Engine, EntryPoint, FlagError, FlagStore, IngressKind, Obligation,
-    OwnedAdmission, Request,
+    ConversationKey, DirectRoute, Engine, EntryPoint, FlagError, FlagStore, IngressKind,
+    Obligation, OwnedAdmission, Request,
 };
 use serde_json::{Value, json};
 
@@ -119,8 +119,9 @@ fn a_routed_direct_request_waits_unless_the_new_engine_owns_its_executor() {
     let request = Request {
         requester: ConversationKey::topic(100, 7),
         consultation: "c-1".into(),
-        body: json!({"selector": "t8", "text": "x", "parent": null, "private": false,
-                     "route": {"chat": 100, "target": "100:8"}}),
+        body: json!({"selector": "t8", "text": "x", "parent": "tg:12", "private": false,
+                     "route": {"chat": 100, "target": "100:8", "id": "r1",
+                               "original": "tg:12"}}),
         reason: None,
     };
     let obligation = Obligation {
@@ -139,7 +140,7 @@ fn a_routed_direct_request_waits_unless_the_new_engine_owns_its_executor() {
     assert_eq!(
         s.request_direct_owned(&request, &obligation, &content, 3)
             .unwrap(),
-        None
+        DirectRoute::Waits
     );
     assert!(s.requests(None, None).unwrap().is_empty());
     s.abort(&h.id, "test", 4).unwrap();
@@ -147,7 +148,7 @@ fn a_routed_direct_request_waits_unless_the_new_engine_owns_its_executor() {
     let held = s
         .request_direct_owned(&request, &obligation, &content, 5)
         .unwrap();
-    assert_eq!(held.map(|h| h.len()), Some(1));
+    assert!(matches!(held, DirectRoute::Held(h) if h.len() == 1));
     assert_eq!(s.obligations_in("open").unwrap().len(), 1);
     // The old engine owns it: nothing written.
     let mut old = FlagStore::memory().unwrap();
@@ -155,7 +156,177 @@ fn a_routed_direct_request_waits_unless_the_new_engine_owns_its_executor() {
     assert_eq!(
         old.request_direct_owned(&request, &obligation, &content, 2)
             .unwrap(),
-        None
+        DirectRoute::Waits
     );
     assert!(old.obligations_in("open").unwrap().is_empty());
+}
+
+fn routed(consultation: &str, mut route: Value, parent: &str) -> Request {
+    if route.get("id").is_some() {
+        route["original"] = json!(parent);
+    }
+    Request {
+        requester: ConversationKey::topic(100, 7),
+        consultation: consultation.into(),
+        body: json!({"selector": "t8", "text": "x", "parent": parent, "private": false,
+                     "route": route}),
+        reason: None,
+    }
+}
+
+fn obligation_to(id: &str, executor: ConversationKey) -> Obligation {
+    Obligation {
+        id: id.into(),
+        requester: ConversationKey::topic(100, 7),
+        executor,
+        instruction: format!("in-{id}"),
+        author: json!({"kind": "session_request"}),
+        state: "open".into(),
+        epoch: "e1".into(),
+    }
+}
+
+/// `SabioAstra` r5 #1 (#1851): the store takes a routed request directly
+/// only when its executor is the conversation the route is pinned to, in
+/// the requester's chat. A route with no pin (a title only the Gateway may
+/// resolve), pinned elsewhere, or naming another chat is refused and
+/// nothing is written, whoever owns the executor.
+#[test]
+fn a_routed_direct_request_is_taken_only_at_its_pin_in_its_chat() {
+    let mut s = store();
+    let elsewhere = ConversationKey::topic(-5, 3);
+    s.assign(&elsewhere, Engine::New, 1).unwrap();
+    let content = json!({"text": "x"});
+    for (n, (route, executor)) in [
+        // Her shape: an unknown title, then a New owner in another chat.
+        (
+            json!({"chat": 100, "target": null, "id": "r1"}),
+            elsewhere.clone(),
+        ),
+        // No pin, same chat.
+        (json!({"chat": 100, "target": null, "id": "r1"}), beta()),
+        // Pinned to another conversation.
+        (json!({"chat": 100, "target": "100:9", "id": "r1"}), beta()),
+        // Pinned in another chat, executor there too.
+        (
+            json!({"chat": -5, "target": "-5:3", "id": "r1"}),
+            elsewhere.clone(),
+        ),
+        // The chat in the scope is not the executor's.
+        (json!({"chat": -5, "target": "100:8", "id": "r1"}), beta()),
+        // No route identity (no id, so no original either).
+        (json!({"chat": 100, "target": "100:8"}), beta()),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let request = routed(&format!("c-{n}"), route.clone(), "tg:12");
+        let o = obligation_to(&format!("req-{n}"), executor);
+        let out = s.request_direct_owned(&request, &o, &content, 3).unwrap();
+        assert!(matches!(out, DirectRoute::Refused(_)), "{route}: {out:?}");
+    }
+    assert!(s.requests(None, None).unwrap().is_empty());
+    assert!(s.obligations_in("open").unwrap().is_empty());
+    // Pinned here, in this chat: taken.
+    let request = routed(
+        "c-ok",
+        json!({"chat": 100, "target": "100:008", "id": "r1"}),
+        "tg:12",
+    );
+    let out = s
+        .request_direct_owned(&request, &obligation_to("req-ok", beta()), &content, 4)
+        .unwrap();
+    assert!(
+        matches!(out, DirectRoute::Held(ref h) if h.len() == 1),
+        "{out:?}"
+    );
+}
+
+/// `SabioAstra` r5 #2 (#1851): one route per human original and
+/// destination across both paths. The old Gateway's claim of a topic it
+/// selected for one route refuses a second route of the same original
+/// taken directly there (after the topic moved to the new engine), and the
+/// reverse; the same route claims again freely, another original or
+/// another destination is free, and a refused request frees its claims.
+#[test]
+fn one_claim_per_original_and_destination_on_either_path() {
+    let mut s = store();
+    let requester = "100:7";
+    assert_eq!(
+        s.claim_route(requester, "tg:12", "100:8", "rA", 1).unwrap(),
+        None
+    );
+    assert_eq!(
+        s.claim_route(requester, "tg:12", "100:008", "rA", 2)
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        s.claim_route(requester, "tg:12", "100:8", "rB", 3).unwrap(),
+        Some("rA".into())
+    );
+    assert_eq!(
+        s.claim_route(requester, "tg:12", "100:9", "rB", 3).unwrap(),
+        None
+    );
+    assert_eq!(
+        s.claim_route(requester, "tg:13", "100:8", "rB", 3).unwrap(),
+        None
+    );
+    // Taken directly by another route of the same original: refused.
+    let content = json!({"text": "x"});
+    let request = routed(
+        "c-b",
+        json!({"chat": 100, "target": "100:8", "id": "rB"}),
+        "tg:12",
+    );
+    let out = s
+        .request_direct_owned(&request, &obligation_to("req-b", beta()), &content, 4)
+        .unwrap();
+    assert!(
+        matches!(&out, DirectRoute::Refused(why) if why.contains("route rA")),
+        "{out:?}"
+    );
+    assert!(s.obligations_in("open").unwrap().is_empty());
+    // The holder's own direct request goes through.
+    let request = routed(
+        "c-a",
+        json!({"chat": 100, "target": "100:8", "id": "rA"}),
+        "tg:12",
+    );
+    let out = s
+        .request_direct_owned(&request, &obligation_to("req-a", beta()), &content, 5)
+        .unwrap();
+    assert!(matches!(out, DirectRoute::Held(_)), "{out:?}");
+    // A refused request of another route releases nothing of rB's; rB's
+    // request refused (by the old Gateway, at any step) releases its claims:
+    // the topic is free again for that original.
+    let pending = |id: &str, holder: &str| {
+        routed(
+            id,
+            json!({"chat": 100, "target": null, "id": holder}),
+            "tg:12",
+        )
+    };
+    for (id, holder) in [("c-x", "rX"), ("c-b2", "rB")] {
+        s.request(&pending(id, holder), 6).unwrap();
+    }
+    assert!(s.settle_request(&pending("c-x", "rX"), true, "no").unwrap());
+    assert_eq!(
+        s.claim_route(requester, "tg:12", "100:9", "rC", 7).unwrap(),
+        Some("rB".into())
+    );
+    assert!(
+        s.settle_request(&pending("c-b2", "rB"), true, "no")
+            .unwrap()
+    );
+    assert_eq!(
+        s.claim_route(requester, "tg:12", "100:9", "rC", 8).unwrap(),
+        None
+    );
+    // rA's claim, whose request was taken, stays.
+    assert_eq!(
+        s.claim_route(requester, "tg:12", "100:8", "rC", 9).unwrap(),
+        Some("rA".into())
+    );
 }

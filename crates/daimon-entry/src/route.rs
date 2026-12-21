@@ -108,6 +108,9 @@ pub(crate) fn hand_on(
 /// one of the old engine is asked, by its key, through the old Gateway. A
 /// title the catalog does not know is asked of the old Gateway as it is,
 /// and the ledger holds that consultation to this chat when it publishes it.
+/// Every spelling of a key is read as that key first, including the old
+/// Gateway's stable topic id `tN` of this chat ([`canonical_selector`]), so
+/// a key the catalog has never seen is still pinned (#1851 review r5).
 fn choose(
     core: &mut Core,
     now: Timestamp,
@@ -116,8 +119,11 @@ fn choose(
     name: &str,
     r: &Route,
 ) -> Result<(), CoreError> {
-    let selector = r.pinned.as_deref().unwrap_or(r.to.as_str());
-    let Some(Ok(resolved)) = flag.with(|s| s.resolve_conversation(selector)) else {
+    let selector = r
+        .pinned
+        .clone()
+        .unwrap_or_else(|| canonical_selector(home, r.to.as_str()));
+    let Some(Ok(resolved)) = flag.with(|s| s.resolve_conversation(&selector)) else {
         return Ok(());
     };
     let (to, owner, moving) = match resolved {
@@ -224,6 +230,29 @@ fn settle(
     if !same_chat(home, target) {
         return core.route_refused(now, &r.id, other_chat(target));
     }
+    // The one route this original keeps for this destination, on any path
+    // (#1851 review r5): another route that asked it through the old
+    // Gateway, or took it directly, already holds it.
+    let claimed = flag.with(|s| {
+        s.claim_route(
+            home,
+            &claim_original(r),
+            target,
+            r.id.as_str(),
+            crate::now(),
+        )
+    });
+    match claimed {
+        Some(Ok(None)) => {}
+        Some(Ok(Some(other))) => {
+            return core.route_refused(
+                now,
+                &r.id,
+                format!("the message is already routed to {target} (route {other})"),
+            );
+        }
+        _ => return Ok(()),
+    }
     let instruction = key.strip_prefix("instruction:").unwrap_or(key);
     let body = payload(home, name, r, instruction, key);
     let admitted = flag.with(|s| {
@@ -269,6 +298,35 @@ pub(crate) fn already_routed(core: &Core, home: &str, r: &Route, to: &str) -> Op
                     })
         })
         .map(|o| o.id.as_str().to_string())
+}
+
+/// A route's selector with every spelling of a key read as that key, in
+/// its canonical form (#1851 review r5): `CHAT:THREAD` however written, and
+/// the old Gateway's stable topic id of this chat, `tN` (ASCII digits, with
+/// or without a leading `#`), which the Gateway only ever reads as that
+/// topic. Anything else is a title, as it is.
+pub(crate) fn canonical_selector(home: &str, to: &str) -> String {
+    let bare = to.trim().trim_start_matches('#');
+    if let Some(key) = daimon_engine_flag::canonical_key(bare) {
+        return key;
+    }
+    let thread = bare
+        .strip_prefix('t')
+        .filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|n| n.parse::<i64>().ok());
+    match (daimon_engine_flag::explicit_key(home), thread) {
+        (Some((chat, _)), Some(thread)) => format!("{chat}:{thread}"),
+        _ => to.to_string(),
+    }
+}
+
+/// How a route's claim names its human original: as the ledger does, by
+/// the message's identity (`tg:UPDATE`), so the old Gateway's claim of a
+/// request standing on it is the same claim.
+pub(crate) fn claim_original(r: &Route) -> String {
+    r.source
+        .clone()
+        .unwrap_or_else(|| format!("original:{}", r.original.as_str()))
 }
 
 /// What an admitted route records of its item: its exact identity, compared

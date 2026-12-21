@@ -3,7 +3,7 @@ use std::sync::Mutex;
 
 use daimon_core::Store;
 use daimon_core::ids::{ConversationId, HumanId, OriginalId, RouteId};
-use daimon_core::model::ReturnAddress;
+use daimon_core::model::{ConsultationState, ReturnAddress};
 use daimon_engine_flag::FlagStore;
 
 const HOME: &str = "100:7";
@@ -111,7 +111,9 @@ impl Rig {
             "human": "100", "being": "b", "embodiment": "e", "ask_outside": true,
         }))
         .unwrap_or_else(|e| panic!("{e}"));
-        let mut flag = FlagStore::memory().unwrap_or_else(|e| panic!("{e}"));
+        // A file, so another connection can write between two of its reads.
+        let mut flag =
+            FlagStore::open(&dir.path().join("flag.sqlite")).unwrap_or_else(|e| panic!("{e}"));
         for (key, name) in [
             (HOME, "Integradora"),
             ("100:8", "Rewrite"),
@@ -980,4 +982,284 @@ fn an_unknown_title_is_asked_held_to_this_chat() {
     assert_eq!(requests[0].body["selector"], "Nowhere");
     assert_eq!(requests[0].body["route"]["chat"], 100);
     assert!(requests[0].body["route"]["target"].is_null());
+}
+
+// ---- Round 5 (`SabioAstra` r5 and our own adversarial pass) -------------
+//
+// Added classes: a write between two reads of the catalog (TOCTOU),
+// selector spellings including chat-qualified keys and the Gateway's
+// `tN`, a title only the old Gateway knows, and the routing conversation
+// itself as the destination, late or after a restart.
+
+impl Rig {
+    /// Runs `write` on another connection of the flag store right after the
+    /// ledger's next read of the catalog, before its next statement of any
+    /// kind (an authorizer hook on the store's connection), once.
+    fn after_next_catalog_read(&self, write: impl FnOnce(&mut FlagStore) + Send + 'static) {
+        use rusqlite::hooks::{AuthAction, Authorization};
+        let mut other =
+            FlagStore::open(&self.dir.path().join("flag.sqlite")).unwrap_or_else(|e| panic!("{e}"));
+        let mut write = Some(write);
+        let mut seen = false;
+        let hook = move |ctx: rusqlite::hooks::AuthContext<'_>| {
+            match ctx.action {
+                AuthAction::Read {
+                    table_name: "conversations",
+                    ..
+                } => seen = true,
+                AuthAction::Read { .. } => {}
+                _ if seen => {
+                    if let Some(w) = write.take() {
+                        w(&mut other);
+                    }
+                }
+                _ => {}
+            }
+            Authorization::Allow
+        };
+        let installed = self.flag.with(|s| {
+            s.connection_for_tests()
+                .authorizer(Some(hook))
+                .map_err(daimon_engine_flag::FlagError::from)
+        });
+        assert!(matches!(installed, Some(Ok(()))), "{installed:?}");
+    }
+}
+
+fn told(core: &Core, what: &str) -> usize {
+    core.observe()
+        .originals
+        .into_iter()
+        .filter(|o| o.text.contains(what))
+        .count()
+}
+
+/// r5 #1, her schedule: an unknown title, and right after the ledger's
+/// first read of the catalog another connection gives it to a topic of the
+/// new engine: in another chat (her probe), in this chat, and in this chat
+/// while it is moving. Never taken directly: the one request goes to the
+/// old Gateway, held to this chat, with no pin.
+#[test]
+fn an_unknown_title_named_between_two_reads_is_never_taken_directly() {
+    for (case, key, moving) in [
+        ("another chat", "-5:3", false),
+        ("this chat", "100:11", false),
+        ("this chat, moving", "100:11", true),
+    ] {
+        let rig = Rig::new();
+        let mut core = rig.with_routes(&[of("rt-a", "Faraway", "o3")]);
+        rig.pass(&mut core);
+        rig.after_next_catalog_read(move |s| {
+            let k = ConversationKey::new(key);
+            s.assign(&k, Engine::New, 1)
+                .unwrap_or_else(|e| panic!("{e}"));
+            s.register_conversation(&k, "Faraway", 1)
+                .unwrap_or_else(|e| panic!("{e}"));
+            if moving {
+                s.begin(&k, Engine::Old, 1, u64::MAX / 4)
+                    .unwrap_or_else(|e| panic!("{e}"));
+            }
+        });
+        rig.publish_all(&mut core);
+        assert!(rig.executors().is_empty(), "{case}: {:?}", rig.executors());
+        let requests = rig.requests();
+        assert_eq!(requests.len(), 1, "{case}: {requests:?}");
+        assert_eq!(requests[0].body["selector"], "Faraway", "{case}");
+        assert_eq!(requests[0].body["route"]["chat"], 100, "{case}");
+        assert!(requests[0].body["route"]["target"].is_null(), "{case}");
+        assert_eq!(pinned(&core, "rt-a"), None, "{case}");
+    }
+}
+
+/// r5 #2, her rows: an old topic the catalog does not know, named by the
+/// Gateway's `tN` and by its chat-qualified key, in any order and spelling:
+/// one request, pinned, and the other route told it is already routed.
+#[test]
+fn selectors_that_meet_only_at_the_gateway_make_one_request() {
+    for (a, b) in [
+        ("t10", "100:10"),
+        ("100:10", "t10"),
+        ("#t10", "100:010"),
+        ("t010", "#100:10"),
+    ] {
+        let rig = Rig::new();
+        let mut core = rig.with_routes(&[of("rt-a", a, "o3"), of("rt-b", b, "o3")]);
+        rig.pass(&mut core);
+        rig.publish_all(&mut core);
+        let requests = rig.requests();
+        assert_eq!(requests.len(), 1, "{a} + {b}: {requests:?}");
+        assert_eq!(requests[0].body["selector"], "t10", "{a} + {b}");
+        assert_eq!(requests[0].body["route"]["target"], "100:10", "{a} + {b}");
+        assert!(
+            matches!(state(&core, "rt-b"), RouteState::Refused { ref reason } if reason.contains("already routed")),
+            "{a} + {b}: {:?}",
+            state(&core, "rt-b")
+        );
+    }
+}
+
+/// r5 #2, a title only the old Gateway knows: it selected 100:10 for one
+/// route of the original (its claim). A second route of the same original
+/// by the key is not asked, while the topic is the old engine's, and after
+/// it moved to the new engine (taken directly, or journaled). A route of
+/// another original, or to another topic, still goes.
+#[test]
+fn a_gateway_only_title_and_a_key_are_one_route_across_an_owner_change() {
+    for (case, owner, by) in [
+        ("old engine", Engine::Old, "100:10"),
+        ("moved to the new engine, by key", Engine::New, "100:10"),
+        ("moved to the new engine, by title", Engine::New, "Tenth"),
+    ] {
+        let rig = Rig::new();
+        let mut core = rig.with_routes(&[of("rt-a", "Legacy", "o3")]);
+        rig.pass(&mut core);
+        rig.publish_all(&mut core);
+        assert_eq!(rig.requests().len(), 1, "{case}");
+        // The old Gateway selected 100:10 for it.
+        let claim = rig
+            .flag
+            .with(|s| s.claim_route(HOME, "tg:12", "100:10", "rt-a", 5));
+        assert!(matches!(claim, Some(Ok(None))), "{case}: {claim:?}");
+        if owner == Engine::New {
+            rig.register("100:10", "Tenth", Engine::New);
+        }
+        drop(core);
+        let mut other = of("rt-c", "100:10", "o4");
+        other.source = Some("tg:13".into());
+        let mut core = rig.with_routes(&[of("rt-b", by, "o3"), other]);
+        rig.pass(&mut core);
+        rig.publish_all(&mut core);
+        assert!(
+            matches!(state(&core, "rt-b"), RouteState::Refused { ref reason } if reason.contains("already routed"))
+                || told(&core, "already routed to 100:10 (route rt-a)") == 1,
+            "{case}: {:?}",
+            state(&core, "rt-b")
+        );
+        let to_tenth = rig.items("100:10") + rig.executors().len();
+        let asked = rig.requests().len() - 1;
+        // Only rt-c (another original) reaches 100:10.
+        assert_eq!(to_tenth + asked, 1, "{case}: {to_tenth} + {asked}");
+    }
+}
+
+/// r5 #3, her probe: an unknown title given to this conversation itself
+/// before the ledger's first pass. The consultation is settled with the
+/// reason, nothing is asked, and it stays so after a restart.
+#[test]
+fn a_late_resolution_to_this_conversation_is_refused() {
+    let rig = Rig::new();
+    let mut core = rig.with_routes(&[of("rt-a", "Selfie", "o3")]);
+    rig.pass(&mut core);
+    rig.rename(HOME, "Selfie");
+    rig.publish_all(&mut core);
+    let settled = |core: &Core| {
+        core.observe()
+            .consultations
+            .iter()
+            .all(|c| matches!(c.state, ConsultationState::Returned { .. }))
+    };
+    assert!(settled(&core), "{:?}", core.observe().consultations);
+    assert_eq!(told(&core, "names this conversation itself"), 1);
+    assert_eq!(rig.ledger(), (0, 0));
+    drop(core);
+    let mut core = rig.open();
+    rig.publish_all(&mut core);
+    assert!(settled(&core));
+    assert_eq!(told(&core, "names this conversation itself"), 1);
+    assert_eq!(rig.ledger(), (0, 0));
+}
+
+/// r5 #3, the state an earlier build left: a route consultation already
+/// pinned to this conversation, found after a restart: settled with the
+/// reason, nothing asked.
+#[test]
+fn a_route_pinned_to_this_conversation_is_settled_after_a_restart() {
+    let rig = Rig::new();
+    let mut core = rig.with_routes(&[of("rt-a", "Selfie", "o3")]);
+    rig.pass(&mut core);
+    core.route_pin_consulting(Timestamp::now(), &RouteId::new("rt-a"), HOME.into())
+        .unwrap_or_else(|e| panic!("{e}"));
+    drop(core);
+    let mut core = rig.open();
+    rig.publish_all(&mut core);
+    assert!(
+        core.observe()
+            .consultations
+            .iter()
+            .all(|c| matches!(c.state, ConsultationState::Returned { .. })),
+        "{:?}",
+        core.observe().consultations
+    );
+    assert_eq!(told(&core, "names this conversation itself"), 1);
+    assert_eq!(rig.ledger(), (0, 0));
+}
+
+/// Adversarial: this conversation named by the Gateway's `tN` or a
+/// chat-qualified key in another spelling is refused when chosen; nothing
+/// is asked of the old Gateway (which would select this topic).
+#[test]
+fn every_spelling_of_this_conversation_is_refused() {
+    let rig = Rig::new();
+    let mut core = rig.with_routes(&[
+        of("rt-a", "t7", "o3"),
+        of("rt-b", "#t7", "o4"),
+        of("rt-c", "100:007", "o5"),
+        of("rt-d", "integradora", "o6"),
+    ]);
+    rig.pass(&mut core);
+    rig.publish_all(&mut core);
+    for id in ["rt-a", "rt-b", "rt-c", "rt-d"] {
+        assert!(
+            matches!(state(&core, id), RouteState::Refused { ref reason } if reason.contains("itself")),
+            "{id}: {:?}",
+            state(&core, id)
+        );
+    }
+    assert!(core.observe().consultations.is_empty());
+    assert_eq!(rig.ledger(), (0, 0));
+}
+
+/// Adversarial, control: `tN` is only a topic id when it is ASCII digits; a
+/// title that merely starts with `t` is a title.
+#[test]
+fn only_an_ascii_thread_id_is_read_as_a_key() {
+    assert_eq!(canonical_selector(HOME, "t10"), "100:10");
+    assert_eq!(canonical_selector(HOME, " #t010 "), "100:10");
+    assert_eq!(canonical_selector(HOME, "+100:010"), "100:10");
+    assert_eq!(canonical_selector(HOME, "tea"), "tea");
+    assert_eq!(canonical_selector(HOME, "t"), "t");
+    assert_eq!(canonical_selector(HOME, "t+10"), "t+10");
+    assert_eq!(canonical_selector(HOME, "t١٠"), "t١٠");
+    assert_eq!(canonical_selector("general", "t10"), "t10");
+}
+
+/// Adversarial: the old Gateway selected 100:10 for a title only it knows,
+/// then refused the request (no session there). The claim goes with the
+/// refusal: a later route of the same original by the key is asked, not
+/// told it is already routed.
+#[test]
+fn a_request_the_gateway_refused_frees_its_topic() {
+    let rig = Rig::new();
+    let mut core = rig.with_routes(&[of("rt-a", "Legacy", "o3")]);
+    rig.pass(&mut core);
+    rig.publish_all(&mut core);
+    let first = rig.requests();
+    assert_eq!(first.len(), 1);
+    let refused = rig.flag.with(|s| {
+        s.claim_route(HOME, "tg:12", "100:10", "rt-a", 5)?;
+        s.settle_request(&first[0], true, "No session in that topic.")
+    });
+    assert!(matches!(refused, Some(Ok(true))), "{refused:?}");
+    drop(core);
+    let mut core = rig.with_routes(&[of("rt-b", "100:10", "o3")]);
+    rig.pass(&mut core);
+    rig.publish_all(&mut core);
+    assert_eq!(told(&core, "already routed"), 0);
+    let asked: Vec<_> = rig
+        .requests()
+        .into_iter()
+        .filter(|r| r.body["route"]["id"] == "rt-b")
+        .collect();
+    assert_eq!(asked.len(), 1, "{asked:?}");
+    assert_eq!(asked[0].body["route"]["target"], "100:10");
 }
