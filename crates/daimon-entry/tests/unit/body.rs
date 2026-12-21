@@ -100,7 +100,7 @@ fn the_orientation_follows_the_standing_identity() {
     let alone = config(&json!({"body_orientation": d.0.join("EMBODIMENT.md")}));
     assert_eq!(
         oriented(&alone, None).as_deref(),
-        Some("# Orientation\n\nOne being, several bodies.\n")
+        Some("# Orientation\n\nOne being, several bodies.")
     );
 }
 
@@ -132,4 +132,34 @@ fn an_invalid_orientation_or_writer_refuses_the_start() {
         oriented(&open, Some("I am Kit.".into())).as_deref(),
         Some("I am Kit.\n\nKept orientation.")
     );
+}
+
+/// The doctrine follows the orientation, by the same rules; the paired human
+/// is the entry's `human`, named only where the owner chose a name.
+#[test]
+fn the_doctrine_and_the_paired_human_are_configured_per_entry() {
+    let d = dir("doctrine");
+    let orientation = d.0.join("EMBODIMENT.md");
+    let doctrine = d.0.join("OPERATING-DOCTRINE.md");
+    put(&orientation, "Orientation.", 0o600);
+    put(&doctrine, "Doctrine.", 0o600);
+    let c = config(&json!({"body_orientation": orientation, "doctrine": doctrine}));
+    check(&c).unwrap();
+    assert_eq!(
+        oriented(&c, Some("I am Kit.".into())).as_deref(),
+        Some("I am Kit.\n\nOrientation.\n\nDoctrine.")
+    );
+    let alone = config(&json!({"doctrine": doctrine}));
+    assert_eq!(oriented(&alone, None).as_deref(), Some("Doctrine."));
+    let missing = config(&json!({"doctrine": d.0.join("none.md")}));
+    assert!(check(&missing).unwrap_err().contains("doctrine"));
+
+    let base = base_context(&c);
+    assert_eq!(base.paired_human.as_deref(), Some("human:100"));
+    assert_eq!(base.human_name, None);
+    assert_eq!(base.display_name, None);
+    let named = config(&json!({"human_name": "Nicolás", "display_name": "CompAII · body@host"}));
+    let base = base_context(&named);
+    assert_eq!(base.human_name.as_deref(), Some("Nicolás"));
+    assert_eq!(base.display_name.as_deref(), Some("CompAII · body@host"));
 }

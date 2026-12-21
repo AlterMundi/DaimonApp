@@ -140,6 +140,18 @@ pub(crate) struct Config {
     /// harness for shared DMK writes. None: none is named.
     #[serde(default)]
     pub dmk_writer: Option<PathBuf>,
+    /// The being's operating doctrine, an owner-held file given to every
+    /// harness after the body orientation, by the same rules (body.rs).
+    /// None: no doctrine.
+    #[serde(default)]
+    pub doctrine: Option<PathBuf>,
+    /// How the paired human is named to the harness. None: only "your
+    /// paired human" (the owner decides whether a name is stated).
+    #[serde(default)]
+    pub human_name: Option<String>,
+    /// The owner-configured display name of this body, told to the harness.
+    #[serde(default)]
+    pub display_name: Option<String>,
     /// Core tunables.
     #[serde(default)]
     pub core: Tunables,

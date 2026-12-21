@@ -83,6 +83,22 @@ pub struct NewConversation {
     pub arbiter: bool,
 }
 
+/// The continuity seed of a session that follows `previous`, where none is
+/// given: the archived native session, and where its harness keeps the
+/// transcript, so that its history can be read.
+pub(crate) fn archived_seed(previous: &Session) -> String {
+    let native = previous.native_session.as_deref().unwrap_or("unknown");
+    let harness = previous.harness.as_str();
+    match &previous.transcript {
+        Some(path) => format!(
+            "Continuity seed: this conversation continues from native session {native} of {harness} (archived read-only). Its transcript is kept at {path}; read it when earlier work of this conversation is needed."
+        ),
+        None => format!(
+            "Continuity seed: this conversation continues from native session {native} (archived read-only)."
+        ),
+    }
+}
+
 impl Core {
     /// Creates a conversation. It serves nothing until a harness is
     /// selected: there is no default harness (F9).
@@ -227,14 +243,7 @@ impl Core {
         }
         conv.revision += 1;
         let sid = SessionId::new(format!("{}~{}", conv.id, conv.revision));
-        let seed = seed.or_else(|| {
-            previous.map(|p| {
-                format!(
-                    "Continuity seed: this conversation continues from native session {} (archived read-only).",
-                    p.native_session.unwrap_or_else(|| "unknown".into())
-                )
-            })
-        });
+        let seed = seed.or_else(|| previous.map(|p| archived_seed(&p)));
         self.put_session(Session {
             id: sid.clone(),
             conversation: conv.id.clone(),
@@ -248,6 +257,7 @@ impl Core {
             external_writes: false,
             relocating_to: None,
             compacted: None,
+            transcript: None,
         });
         conv.harness = Some(harness.clone());
         conv.session = Some(sid.clone());

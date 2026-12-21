@@ -6,11 +6,13 @@
 //! sessions could be read and the owner's DMK writer (`sharedDmkWriter`).
 //! Here the entry gives the orientation, as text right after the standing
 //! identity (per entry: `body_orientation`, for `CompAII` its `EMBODIMENT.md`),
-//! and the facts only it knows ([`BaseContext`]): the adapter kit composes
-//! from them and its own facts (harness, model, workspace) one short block
-//! for every harness alike.
+//! the being's doctrine after it (`doctrine`), and the facts only it knows
+//! ([`BaseContext`]: the engine, the conversation's title, the DMK writer,
+//! the paired human and how it is named, the display name): the adapter kit
+//! composes from them and its own facts (harness, model, workspace, the
+//! workspace's `CONTINUITY.md`) one short block for every harness alike.
 //!
-//! The orientation file is read again whenever the standing identity is
+//! The orientation and doctrine files are read again whenever the standing identity is
 //! (identity.rs): a session takes a new revision when its harness next
 //! starts. A revision that is not valid after the start keeps the last valid
 //! one, and says so on the entry's error output.
@@ -29,13 +31,14 @@ pub(crate) const ENGINE: &str = "the new core: daimon-entry, the production entr
 /// The last valid orientation of each file, served while it is not valid.
 static KEPT: Mutex<Option<HashMap<PathBuf, String>>> = Mutex::new(None);
 
-/// A start with an orientation or a DMK writer that is not valid is refused:
+/// A start with an orientation, a doctrine or a DMK writer that is not valid
+/// is refused:
 /// the owner named them, and a session without them would be told less than
 /// the owner meant without anyone seeing it.
 pub(crate) fn check(config: &Config) -> Result<(), String> {
-    if let Some(file) = &config.body_orientation {
+    for (what, file) in owner_files(config) {
         let text = crate::identity::owned_file(file)
-            .map_err(|e| format!("the body orientation {} is not valid: {e}", file.display()))?;
+            .map_err(|e| format!("the {what} {} is not valid: {e}", file.display()))?;
         keep(file, text);
     }
     if let Some(writer) = &config.dmk_writer {
@@ -67,9 +70,18 @@ fn writer_valid(writer: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// The orientation to serve now: the file, or the last valid revision.
-fn orientation(config: &Config) -> Option<String> {
-    let file = config.body_orientation.as_ref()?;
+/// The owner's files given after the standing identity, in their order: the
+/// body's orientation, then the being's doctrine.
+fn owner_files(config: &Config) -> impl Iterator<Item = (&'static str, &PathBuf)> {
+    let orientation = config
+        .body_orientation
+        .iter()
+        .map(|f| ("body orientation", f));
+    orientation.chain(config.doctrine.iter().map(|f| ("doctrine", f)))
+}
+
+/// One of them as it is served now: the file, or its last valid revision.
+fn served(what: &str, file: &Path) -> Option<String> {
     match crate::identity::owned_file(file) {
         Ok(text) => {
             keep(file, text.clone());
@@ -78,7 +90,7 @@ fn orientation(config: &Config) -> Option<String> {
         Err(e) => {
             let kept = kept(file);
             eprintln!(
-                "daimon-entry: the body orientation {} is not valid: {e}; {}",
+                "daimon-entry: the {what} {} is not valid: {e}; {}",
                 file.display(),
                 if kept.is_some() {
                     "the last valid revision is served"
@@ -91,13 +103,15 @@ fn orientation(config: &Config) -> Option<String> {
     }
 }
 
-/// The standing identity followed by the body's orientation: the identity
-/// always first.
+/// The standing identity followed by the body's orientation and the
+/// being's doctrine: the identity always first.
 pub(crate) fn oriented(config: &Config, identity: Option<String>) -> Option<String> {
-    match (identity, orientation(config)) {
-        (Some(identity), Some(o)) => Some(format!("{}\n\n{}", identity.trim_end(), o.trim_end())),
-        (identity, o) => identity.or(o),
-    }
+    let parts: Vec<String> = identity
+        .into_iter()
+        .chain(owner_files(config).filter_map(|(what, file)| served(what, file)))
+        .map(|text| text.trim_end().to_string())
+        .collect();
+    (!parts.is_empty()).then(|| parts.join("\n\n"))
 }
 
 /// What the entry tells every adapter of the body.
@@ -106,6 +120,9 @@ pub(crate) fn base_context(config: &Config) -> BaseContext {
         engine: ENGINE.into(),
         conversation_name: Some(config.conversation.name.clone()),
         dmk_writer: config.dmk_writer.as_ref().map(|w| w.display().to_string()),
+        paired_human: Some(format!("human:{}", config.human)),
+        human_name: config.human_name.clone(),
+        display_name: config.display_name.clone(),
     }
 }
 

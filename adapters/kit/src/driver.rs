@@ -324,6 +324,12 @@ pub trait Backend {
     fn at_rest(&self) -> bool {
         true
     }
+    /// Where the harness keeps this native session's transcript, once known.
+    /// The kit tells the core after the open and after each turn, when it
+    /// changed ([`AdapterEvent::Transcript`]).
+    fn transcript(&self, _kit: &Kit) -> Option<String> {
+        None
+    }
     /// A rule of the standing identity that this profile's harness needs
     /// beside the kit's own, after them.
     fn standing_rule(&self, _profile: &str) -> Option<&'static str> {
@@ -733,6 +739,8 @@ pub(crate) struct Driver<B: Backend> {
     /// The block of this body after the standing identity, made at open
     /// (`context::block`); none without the entry's base context.
     body: Option<String>,
+    /// The transcript path last told to the core.
+    transcript: Option<String>,
     /// The directories of the turn's files, held since the session opened.
     workspace: Option<Root>,
     output_root: Option<Root>,
@@ -892,6 +900,7 @@ fn run<B: Backend>(b: B, args: Args) -> i32 {
         seed: None,
         config: AdapterConfig::default(),
         body: None,
+        transcript: None,
         workspace: None,
         output_root: None,
         goal: GoalView {
@@ -1392,6 +1401,7 @@ impl<B: Backend> Driver<B> {
         // The model first: the body block names the one chosen.
         let model = self.kit.choose_model();
         self.body = self.config.base_context.as_ref().map(|base| {
+            let servers = self.kit.args.servers.as_ref();
             let facts = crate::context::Facts {
                 harness: self.b.harness(),
                 profile: &self.kit.args.profile,
@@ -1399,6 +1409,10 @@ impl<B: Backend> Driver<B> {
                 model: self.kit.args.option("model"),
                 conversation: req.conversation.as_str(),
                 workspace: &req.workspace,
+                daimon_status: servers
+                    .is_some_and(|s| s.gives("matrix_foundation", "daimon_status")),
+                skills: !self.kit.args.plugins.is_empty(),
+                checkpoint: crate::context::checkpoint(Path::new(&req.workspace)),
             };
             crate::context::block(base, &facts)
         });
@@ -1442,6 +1456,19 @@ impl<B: Backend> Driver<B> {
             recovered,
         });
         self.journal.late.iter().for_each(emit_late);
+        self.tell_transcript();
+    }
+
+    /// Tells the core where the harness keeps the transcript, when that is
+    /// known and other than what it was told.
+    fn tell_transcript(&mut self) {
+        let Some(path) = self.b.transcript(&self.kit) else {
+            return;
+        };
+        if self.transcript.as_ref() != Some(&path) {
+            self.transcript = Some(path.clone());
+            Kit::emit(&AdapterEvent::Transcript { path });
+        }
     }
 
     fn open_failed(&self, reason: String) {
@@ -1589,7 +1616,17 @@ impl<B: Backend> Driver<B> {
         let owed = !self.journal.taken();
         let seed = self.seed.as_deref().filter(|_| owed);
         let identity = (owed && self.b.identity_in_prompt()).then(|| self.standing());
-        let prompt = render::prompt(inputs, seed, identity.as_deref(), continuity);
+        let mut prompt = render::prompt(inputs, seed, identity.as_deref(), continuity);
+        // With the entry's base context, a turn that did not end in order is
+        // told to the next one (the old engine's quota-boundary and
+        // interruption context).
+        let previous = self.journal.turns.last().and_then(|t| t.outcome.as_ref());
+        if let Some(note) = previous
+            .filter(|_| self.config.base_context.is_some())
+            .and_then(crate::context::after)
+        {
+            prompt = format!("{note}\n\n{prompt}");
+        }
         self.b.show(&prompt, pictures, false)?;
         Ok(prompt)
     }
@@ -2333,6 +2370,7 @@ impl<B: Backend> Driver<B> {
             });
         }
         told.iter().for_each(emit_late);
+        self.tell_transcript();
     }
 
     /// The stop hook: the native turn is ending. The outcome is written,

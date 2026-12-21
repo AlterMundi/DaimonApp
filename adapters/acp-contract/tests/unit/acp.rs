@@ -65,6 +65,7 @@ fn antigravity_takes_the_whole_base_context_at_system_rank() {
         engine: "the new core: daimon-entry".into(),
         conversation_name: Some("Ratios".into()),
         dmk_writer: None,
+        ..Default::default()
     };
     let facts = daimon_adapter_kit::context::Facts {
         harness: "acp",
@@ -73,6 +74,7 @@ fn antigravity_takes_the_whole_base_context_at_system_rank() {
         model: Some("gemini-4-neon-high"),
         conversation: "160773344:1",
         workspace: "/w",
+        ..Default::default()
     };
     let block = daimon_adapter_kit::context::block(&base, &facts);
     let longest = format!(

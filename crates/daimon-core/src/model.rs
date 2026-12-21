@@ -1431,6 +1431,10 @@ pub struct Session {
     /// carried the continuity block that repairs it (1.13, #1802).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compacted: Option<Timestamp>,
+    /// Where the harness keeps the native session's transcript, as the
+    /// adapter told it: named in the seed of the session that follows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transcript: Option<String>,
 }
 
 /// A conversation stop requested by the human (C8).

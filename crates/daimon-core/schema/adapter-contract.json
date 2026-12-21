@@ -542,6 +542,24 @@
           "type": "object"
         },
         {
+          "description": "Where the harness keeps the native session's transcript, once it is\nknown and whenever it moves: a later session of the conversation names\nit in its continuity seed, so that the archived history can be read.",
+          "properties": {
+            "event": {
+              "const": "transcript",
+              "type": "string"
+            },
+            "path": {
+              "description": "Its path.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "event",
+            "path"
+          ],
+          "type": "object"
+        },
+        {
           "description": "The harness is ready to continue its goal (for example from a stop\nhook); the core decides.",
           "properties": {
             "event": {
@@ -748,6 +766,13 @@
             "null"
           ]
         },
+        "display_name": {
+          "description": "The owner-configured display name of this body.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "dmk_writer": {
           "description": "The owner's DMK writer (a wrapper of `memoryctl.py`), where one is\nconfigured: shared DMK writes go through it.",
           "type": [
@@ -758,6 +783,20 @@
         "engine": {
           "description": "The engine that serves the conversation, as the harness is told it.",
           "type": "string"
+        },
+        "human_name": {
+          "description": "How that human is named to the harness, where the owner chose a\nname; else only \"your paired human\".",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "paired_human": {
+          "description": "The author label of the human paired with this daimon, as prompts\nname it (`human:ID`), whom the entry authenticated.",
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
       "required": [

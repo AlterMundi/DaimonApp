@@ -973,6 +973,11 @@ impl Sdk {
         }
     }
 
+    /// Where Claude Code keeps this session's transcript, once it is there.
+    pub fn transcript(&self) -> Option<String> {
+        self.transcript.clone()
+    }
+
     pub fn shutdown(&mut self) {
         if let Some(mut p) = self.proc.take() {
             p.finish(1_000);

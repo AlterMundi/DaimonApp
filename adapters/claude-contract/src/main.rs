@@ -277,6 +277,9 @@ impl Backend for Claude {
     fn relocate(&mut self, kit: &mut Kit, workspace: &str) -> Result<(), String> {
         self.0.relocate(kit, workspace)
     }
+    fn transcript(&self, _kit: &Kit) -> Option<String> {
+        self.0.transcript()
+    }
     fn shutdown(&mut self, _kit: &mut Kit) {
         self.0.shutdown();
     }
@@ -298,6 +301,7 @@ mod tests {
             engine: "the new core: daimon-entry".into(),
             conversation_name: Some("Rewrite".into()),
             dmk_writer: None,
+            ..Default::default()
         };
         let facts = daimon_adapter_kit::context::Facts {
             harness: "claude",
@@ -306,6 +310,7 @@ mod tests {
             model: Some("claude-opus-5-5"),
             conversation: "160773344:483421",
             workspace: "/w",
+            ..Default::default()
         };
         let block = daimon_adapter_kit::context::block(&base, &facts);
         daimon_adapter_kit::driver::compose_standing(

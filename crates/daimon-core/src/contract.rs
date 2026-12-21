@@ -160,6 +160,17 @@ pub struct BaseContext {
     /// configured: shared DMK writes go through it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dmk_writer: Option<String>,
+    /// The author label of the human paired with this daimon, as prompts
+    /// name it (`human:ID`), whom the entry authenticated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paired_human: Option<String>,
+    /// How that human is named to the harness, where the owner chose a
+    /// name; else only "your paired human".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub human_name: Option<String>,
+    /// The owner-configured display name of this body.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
 }
 
 /// One original as handed to the harness.
@@ -738,6 +749,13 @@ pub enum AdapterEvent {
         /// The evidence that no external writer can write now, if so; a
         /// quiet console is not evidence.
         evidence: Option<String>,
+    },
+    /// Where the harness keeps the native session's transcript, once it is
+    /// known and whenever it moves: a later session of the conversation names
+    /// it in its continuity seed, so that the archived history can be read.
+    Transcript {
+        /// Its path.
+        path: String,
     },
     /// The harness is ready to continue its goal (for example from a stop
     /// hook); the core decides.
