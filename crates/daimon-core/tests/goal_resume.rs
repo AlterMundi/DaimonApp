@@ -858,16 +858,38 @@ fn a_routine_turn_inside_a_refusal_streak_is_named_for_a_rollback() {
         vec![c("c1")],
         "the parent's backoff (one refusal) has already run out"
     );
+    // A complete snapshot: the store is closed (its WAL checkpointed)
+    // before it is copied, then reopened at the same instant (review r3).
+    let now = s.now;
+    drop(s);
+    let snapshot = dir.path().join("snapshot.db");
+    std::fs::copy(&path, &snapshot).unwrap();
+    {
+        // Its contents: the human's turn, both refusals and the routine turn.
+        let check = dir.path().join("check.db");
+        std::fs::copy(&snapshot, &check).unwrap();
+        let s = Sim::reopen(&check, limited(), caps(), now);
+        let obs = s.obs();
+        assert_eq!(obs.turns.len(), 4, "{:?}", obs.turns);
+        assert_eq!(obs.originals.len(), 2);
+        assert_eq!(s.core.goals_waiting_behind_routine(), vec![c("c1")]);
+    }
     if let Some(out) = std::env::var_os("ROLLBACK_SNAPSHOTS") {
         let out = Path::new(&out);
         std::fs::create_dir_all(out).unwrap();
-        std::fs::copy(&path, out.join("routine-in-streak.db")).unwrap();
+        std::fs::copy(&snapshot, out.join("routine-in-streak.db")).unwrap();
         std::fs::write(
             out.join("routine-in-streak.json"),
-            format!(r#"{{"now":{},"session":"{}"}}"#, s.now, sid.as_str()),
+            format!(r#"{{"now":{now},"session":"{}"}}"#, sid.as_str()),
         )
         .unwrap();
     }
+    let mut s = Sim::reopen(&path, limited(), caps(), now);
+    s.boot(&sid);
+    assert!(
+        resumed(&mut s, &sid).is_none(),
+        "still within this binary's backoff"
+    );
     // The due-time control: once this binary's retry is due, both binaries
     // resume, and the gate names nothing.
     s.advance(1_000);
@@ -900,4 +922,38 @@ fn a_refusal_streak_without_routine_attention_is_not_named() {
     refuse(&mut s, &turn);
     s.advance(10);
     assert!(s.core.goals_waiting_behind_routine().is_empty());
+}
+
+/// Review r3 of #1840: a routine original still queued when the
+/// conversation is at rest moves with the store; the parent would take its
+/// turn for an ordinary one and end the provider wait it hides. The gate
+/// names a goal with a binding wait and routine work not yet run, and
+/// nothing once the queue is empty or the wait is due.
+#[test]
+fn a_queued_routine_original_at_rest_is_named_for_a_rollback() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("core.db");
+    let (mut s, sid) = waiting(&path, Wait::Reset);
+    assert!(
+        s.core.goals_waiting_behind_routine().is_empty(),
+        "empty queue"
+    );
+    let t = s.t();
+    s.core.hold_for_handover(t, &c("c1"), "test").unwrap();
+    s.routine("c1", "an incident");
+    s.drain();
+    let rest = s.core.rest(&c("c1")).unwrap();
+    assert!(!rest.running_turn && !rest.in_flight, "{rest:?}");
+    assert!(
+        s.obs()
+            .originals
+            .iter()
+            .any(|o| o.outcome == "queued" || o.outcome == "held"),
+        "the routine original waits in the queue"
+    );
+    assert_eq!(s.core.goals_waiting_behind_routine(), vec![c("c1")]);
+    // The deadline control: once the reset is due, nothing is named.
+    s.advance(3_700_000);
+    assert!(s.core.goals_waiting_behind_routine().is_empty());
+    let _ = sid;
 }

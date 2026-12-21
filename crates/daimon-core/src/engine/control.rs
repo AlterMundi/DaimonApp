@@ -825,8 +825,9 @@ impl Core {
     /// named when this binary waits for a human and the parent would not,
     /// or when its retry is not yet due and the parent's is earlier (or
     /// none), including a routine turn inside a refusal streak, which
-    /// shortens the parent's backoff (review r2). Empty: a downgrade
-    /// is safe now. Otherwise hold or pause these goals first.
+    /// shortens the parent's backoff (review r2). A goal with a binding
+    /// wait and routine work not yet run is named too (review r3). Empty: a
+    /// downgrade is safe now. Otherwise hold or pause these goals first.
     pub fn goals_waiting_behind_routine(&self) -> Vec<ConversationId> {
         let mut out = Vec::new();
         for (conversation, goal) in &self.state.goals {
@@ -844,11 +845,32 @@ impl Core {
                 }
                 (HistoryWait::Retry { .. }, HistoryWait::Human) | (HistoryWait::Free, _) => false,
             };
-            if earlier {
+            // A routine original not yet covered by a turn moves with the
+            // store (rest permits a queued one): the parent would take its
+            // turn for an ordinary one and end a binding wait it hides
+            // (review r3). Conservative: any binding wait with routine work
+            // still to run is named.
+            let binding = match self.history_wait(conversation) {
+                HistoryWait::Human => true,
+                HistoryWait::Retry { due, .. } => due > self.now,
+                HistoryWait::Free => false,
+            };
+            if earlier || (binding && self.routine_pending(conversation)) {
                 out.push(conversation.clone());
             }
         }
         out
+    }
+
+    /// Whether a routine original of the conversation may still run (no
+    /// automatic step has settled it).
+    fn routine_pending(&self, conversation: &ConversationId) -> bool {
+        self.state.originals.values().any(|o| {
+            &o.conversation == conversation
+                && o.wake == WakeClass::Routine
+                && !o.phase.is_terminal()
+                && !matches!(o.phase, Phase::Unanswered { .. })
+        })
     }
 
     /// Whether a turn carried only routine attention (#1823): at least one
