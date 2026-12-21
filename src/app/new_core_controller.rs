@@ -107,7 +107,7 @@ pub(super) const OPERATIONS: &[(&str, &str)] = &[
 ];
 
 /// Why the rest of the old general's catalog is not here.
-const NOT_HERE: &str = "Not served for a conversation of the new core. Use the core's own tools: consult (session_request), create_topic (create), goal_set/goal_get/goal_clear (session_goal for this conversation). Operations that need a human original of the old engine (dispatch, workflow_declare, goal_prepare/decide/execute, questions, routes, human tasks) wait for originals attested across engines (#1778).";
+const NOT_HERE: &str = "Not served for a conversation of the new core. Use the core's own tools: consult (session_request), route (dispatch: the human's message to the topic that owns it, #1826), create_topic (create), goal_set/goal_get/goal_clear (session_goal for this conversation). Operations that need a human original of the old engine (workflow_declare, goal_prepare/decide/execute, questions, pending routes, human tasks) wait for originals attested across engines (#1778).";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]

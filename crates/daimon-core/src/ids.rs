@@ -73,6 +73,10 @@ ident!(
     TopicCreationId
 );
 ident!(
+    /// A human original a conversation routed to another one (#1826).
+    RouteId
+);
+ident!(
     /// A human participant as known to the transport that admitted them.
     HumanId
 );

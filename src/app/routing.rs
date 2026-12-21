@@ -2486,12 +2486,12 @@ pub(super) async fn dispatch(app: &App, id: &str, human: i64) -> Result<()> {
             Some((caller, a["local_request"].as_str()?.to_string(), visible))
         });
     // Core rewrite entry (docs/core-rewrite-entry.md): a topic owned by the
-    // new engine never receives an instruction routed by a human from another
-    // surface (DaimonApp, another topic): the new engine has no path to answer
-    // at that origin, and an answer anywhere else is the wrong destination.
-    // Nor, with no door and cross-engine coordination off, a session request. The
-    // instruction is cancelled before it is journaled (its card shows it), so
-    // nothing reaches the other engine.
+    // new engine receives an instruction routed by a human only from
+    // DaimonApp (answered in the app, #1785) or from another Telegram topic
+    // (answered in its own topic, #1826), both journaled below. Any other
+    // routed instruction, and with no door and cross-engine coordination off
+    // a session request, is cancelled before it is journaled (its card shows
+    // it), so nothing reaches the other engine.
     let door = app.shared.engine_flag.door(i.target)?;
     // #1785: the human's message routed from DaimonApp (web or voice) is
     // journaled with its return address: the new core answers it in the app,
@@ -2501,19 +2501,27 @@ pub(super) async fn dispatch(app: &App, id: &str, human: i64) -> Result<()> {
     // refuse.
     if request.is_none() && app.shared.engine_flag.foreign(i.target)? {
         let source = app.shared.store.interaction_source(&i.id, human)?;
-        if source.channel == "conversation" && source.origin.message_id.is_none() {
-            let entry = SessionKey::new(source.origin.chat_id, Some(source.origin.thread_id));
+        let entry = SessionKey::new(source.origin.chat_id, Some(source.origin.thread_id));
+        let web = source.channel == "conversation" && source.origin.message_id.is_none();
+        // #1826: the human's Telegram message routed from another topic (the
+        // general) is journaled with where it came from: the new core answers
+        // it as the human's, in its own topic.
+        let telegram = super::new_core::routed_from_telegram(&source);
+        if web || telegram.is_some() {
             let dedup = format!("instruction:{}", i.id);
             let route = app.shared.engine_flag.admit(
                 i.target,
                 crate::engine_flag::EntryPoint::SessionRequest,
                 crate::engine_flag::IngressKind::Return,
                 &dedup,
-                || {
-                    serde_json::json!({
+                || match telegram {
+                    Some(message) => super::new_core::telegram_route(
+                        app, &i.id, &dedup, &i.text, human, entry, message,
+                    ),
+                    None => serde_json::json!({
                         "instruction": i.id, "dedup": dedup, "text": i.text, "author": human,
                         "return": super::new_core::web_return(entry, &source.event_id),
-                    })
+                    }),
                 },
             )?;
             let _confirm = app.shared.engine_flag.confirm_on_drop(route);

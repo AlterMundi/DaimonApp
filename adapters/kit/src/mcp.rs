@@ -39,6 +39,10 @@ fn tools() -> Value {
               "visibility": { "type": "string", "enum": ["private", "shared"] } }), &["to", "question"]) },
         { "name": "create_topic", "description": "Create a topic on this conversation's surface (a Telegram forum topic in its chat), owned by the new core from its first moment. No human message is needed. The reply names the creation; how it ended (the new topic's thread, a refusal, or an unknown outcome) comes back to this conversation as a message of the core. Provisioning its entry is a separate host step.", "annotations": writes,
           "inputSchema": obj(json!({ "name": { "type": "string", "maxLength": 128 } }), &["name"]) },
+        { "name": "route", "description": "Route the human message this turn answers to another conversation (a topic, by name or CHAT:THREAD), which answers it as the human's: in its own topic, or in the app when the message came from the app. The core carries the message's author, surface and origin from its own record; your note, if any, goes beside the human's words, never into them. The reply names the route; how it ended comes back to this conversation as a message of the core (the receipt). Use consult instead when you want the answer back here.", "annotations": writes,
+          "inputSchema": obj(json!({
+              "to": { "type": "string" },
+              "note": { "type": "string", "maxLength": 4000 } }), &["to"]) },
         { "name": "status", "description": "Check that this session's adapter is reachable.", "annotations": reads,
           "inputSchema": obj(json!({}), &[]) },
     ])

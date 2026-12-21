@@ -289,6 +289,18 @@ pub enum ControllerOp {
         /// The topic's name.
         name: String,
     },
+    /// Route the human original the turn answers to another conversation
+    /// (#1826): it answers that original as the human's, in its own topic
+    /// (or at the original's origin when that is the app). The routing
+    /// conversation is told how it ended.
+    Route {
+        /// The conversation it is routed to.
+        to: ConversationId,
+        /// What the routing conversation adds for the target, kept apart
+        /// from the human's words.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        note: Option<String>,
+    },
 }
 
 /// What wakes a goal parked by `goal_wait`, relative to the call; the core
@@ -332,6 +344,9 @@ pub enum ControllerReply {
         /// A topic creation the call requested (#1778).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         topic: Option<crate::ids::TopicCreationId>,
+        /// A route the call recorded (#1826).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        route: Option<crate::ids::RouteId>,
     },
     /// Refused, with a typed reason.
     Refused {

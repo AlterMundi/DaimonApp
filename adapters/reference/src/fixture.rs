@@ -22,6 +22,7 @@
 //! | `goal_consult=CONV` | with `goal=`: the goal's first continuation consults CONV (#1778) |
 //! | `goal_clear` | clear it |
 //! | `create_topic=NAME` | ask the core to create a topic named NAME (#1778) |
+//! | `route=CONV` | route the human original being answered to CONV (#1826) |
 //! | `hook_delay=MS` | the stop hook asks to continue only after MS |
 //! | `external=TEXT` | after the turn, someone types TEXT into the console |
 //! | `env_probe` | run a helper process with a stripped environment (F16) |
@@ -86,6 +87,7 @@ struct Directives {
     goal: Option<String>,
     goal_clear: bool,
     create_topic: Option<String>,
+    route: Option<String>,
     hook_delay_ms: Option<u64>,
     external: Option<String>,
     env_probe: bool,
@@ -133,6 +135,7 @@ fn parse(text: &str) -> Directives {
                 "goal_consult" => d.goal_consult = Some(value),
                 "goal_clear" => d.goal_clear = true,
                 "create_topic" => d.create_topic = Some(value),
+                "route" => d.route = Some(value),
                 "hook_delay" => d.hook_delay_ms = value.parse().ok(),
                 "external" => d.external = Some(value),
                 "env_probe" => d.env_probe = true,
@@ -817,6 +820,24 @@ impl Fixture {
                 call,
                 turn: Some(turn.clone()),
                 op: ControllerOp::CreateTopic { name },
+            });
+        }
+        // A message routed here is answered, not routed again.
+        let routed_here = c
+            .inputs
+            .iter()
+            .any(|i| i.text.contains("[Routed here by #"));
+        if let Some(to) = c.directives.route.clone().filter(|_| !routed_here) {
+            let call = RequestId::new(self.next("call"));
+            self.calls.insert(call.clone(), turn.clone());
+            c.waiting += 1;
+            Self::emit(&AdapterEvent::ControllerCall {
+                call,
+                turn: Some(turn.clone()),
+                op: ControllerOp::Route {
+                    to: ConversationId::new(to),
+                    note: Some("Routed by the fixture".into()),
+                },
             });
         }
         if c.directives.env_probe {

@@ -48,6 +48,11 @@ pub(crate) fn install(flag: Arc<Flag>) {
     let _ = LEDGER.set(flag);
 }
 
+/// The process's flag, once installed (routes, #1826).
+pub(crate) fn shared() -> Option<Arc<Flag>> {
+    LEDGER.get().cloned()
+}
+
 /// A stop withdraws the conversation's open requests, before the stop is
 /// confirmed (review r11). A failed write is a storage failure: the stop
 /// stays in the journal and applies once the store recovers (review r12).

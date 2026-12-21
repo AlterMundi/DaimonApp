@@ -1089,6 +1089,31 @@
             "name"
           ],
           "type": "object"
+        },
+        {
+          "description": "Route the human original the turn answers to another conversation\n(#1826): it answers that original as the human's, in its own topic\n(or at the original's origin when that is the app). The routing\nconversation is told how it ended.",
+          "properties": {
+            "note": {
+              "description": "What the routing conversation adds for the target, kept apart\nfrom the human's words.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "op": {
+              "const": "route",
+              "type": "string"
+            },
+            "to": {
+              "$ref": "#/$defs/ConversationId",
+              "description": "The conversation it is routed to."
+            }
+          },
+          "required": [
+            "op",
+            "to"
+          ],
+          "type": "object"
         }
       ]
     },
@@ -1183,6 +1208,17 @@
             "reply": {
               "const": "ok",
               "type": "string"
+            },
+            "route": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/RouteId"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "A route the call recorded (#1826)."
             },
             "topic": {
               "anyOf": [
@@ -2016,6 +2052,10 @@
         "text"
       ],
       "type": "object"
+    },
+    "RouteId": {
+      "description": "A human original a conversation routed to another one (#1826).",
+      "type": "string"
     },
     "SessionId": {
       "description": "One native session of a conversation at one revision.",

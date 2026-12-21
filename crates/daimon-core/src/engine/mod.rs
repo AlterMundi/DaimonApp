@@ -19,6 +19,7 @@ mod files;
 mod handover;
 mod module;
 mod queue;
+mod routes;
 mod topics;
 mod turns;
 mod wait;
@@ -35,11 +36,11 @@ use crate::events::{CoreEvent, EventKind};
 use crate::files::Root;
 use crate::ids::{
     AttemptId, ConsultationId, ConversationId, DeliveryId, HarnessName, HoldId, OriginalId,
-    SessionId, Timestamp, TopicCreationId, TurnId,
+    RouteId, SessionId, Timestamp, TopicCreationId, TurnId,
 };
 use crate::model::{
     Attempt, BindingState, Consultation, Conversation, Delivery, DeliveryState, Goal, Hold,
-    ModuleRecord, Original, Phase, Session, TopicCreation, Turn,
+    ModuleRecord, Original, Phase, Route, Session, TopicCreation, Turn,
 };
 use crate::store::{DocWrite, Store};
 use crate::wake::Wake;
@@ -243,6 +244,8 @@ pub(crate) struct State {
     pub holds: BTreeMap<HoldId, Hold>,
     /// Topics conversations asked to create (#1778).
     pub topics: BTreeMap<TopicCreationId, TopicCreation>,
+    /// Human originals conversations routed (#1826).
+    pub routes: BTreeMap<RouteId, Route>,
     pub bindings: BTreeMap<String, BindingState>,
     pub conformance: BTreeMap<String, ConformanceRecord>,
     /// Module records (#1823), by `module@conversation`.
@@ -516,6 +519,9 @@ impl State {
         for t in decode::<TopicCreation>(store, "topic")? {
             state.topics.insert(t.id.clone(), t);
         }
+        for r in decode::<Route>(store, "route")? {
+            state.routes.insert(r.id.clone(), r);
+        }
         for b in decode::<Keyed<BindingState>>(store, "binding")? {
             state.bindings.insert(b.key, b.value);
         }
@@ -549,6 +555,7 @@ impl State {
             "goal" => enc(self.goals.get(&ConversationId::new(id))),
             "hold" => enc(self.holds.get(&HoldId::new(id))),
             "topic" => enc(self.topics.get(&TopicCreationId::new(id))),
+            "route" => enc(self.routes.get(&RouteId::new(id))),
             "module" => enc(self.modules.get(id)),
             "binding" => enc(self
                 .bindings
@@ -882,6 +889,10 @@ impl Core {
     pub(crate) fn put_topic(&mut self, v: TopicCreation) {
         self.dirty.insert(("topic", v.id.0.clone()));
         self.state.topics.insert(v.id.clone(), v);
+    }
+    pub(crate) fn put_route(&mut self, v: Route) {
+        self.dirty.insert(("route", v.id.0.clone()));
+        self.state.routes.insert(v.id.clone(), v);
     }
     pub(crate) fn put_module(&mut self, id: String, v: ModuleRecord) {
         self.dirty.insert(("module", id.clone()));

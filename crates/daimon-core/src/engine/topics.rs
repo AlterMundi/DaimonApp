@@ -74,6 +74,7 @@ impl Core {
                 goal: None,
                 consultation: None,
                 topic: Some(existing.id.clone()),
+                route: None,
             };
         }
         let id = TopicCreationId::new(self.next_id("tc"));
@@ -104,6 +105,7 @@ impl Core {
             goal: None,
             consultation: None,
             topic: Some(id),
+            route: None,
         }
     }
 
@@ -425,7 +427,7 @@ impl Core {
     }
 
     /// Queues a message of the core to a conversation, as its input.
-    fn tell_conversation(&mut self, conversation: &ConversationId, text: String) {
+    pub(crate) fn tell_conversation(&mut self, conversation: &ConversationId, text: String) {
         let return_address = self.home_address(conversation).unwrap_or(ReturnAddress {
             surface: Surface::Internal,
             conversation: conversation.0.clone(),

@@ -343,6 +343,7 @@ impl Core {
             core.pause_goal_inner(conversation, by);
             // What it asked for and was not started yet never starts.
             core.withdraw_topics(conversation);
+            core.withdraw_routes(conversation);
             // A check out for its goal's wait is part of what may still run.
             core.cancel_checks(conversation);
             if let Some(t) = core.live_turn_of(conversation) {
@@ -1238,6 +1239,7 @@ impl Core {
                 goal,
                 consultation,
                 topic: None,
+                route: None,
             };
         match op {
             ControllerOp::GoalGet => ok(Some(goal_view(self.state.goals.get(&conv.id))), None),
@@ -1338,6 +1340,8 @@ impl Core {
             ControllerOp::CreateTopic { name } => {
                 self.request_topic(&conv, named.map(|t| &t.id), call, name)
             }
+            // A human original, by the turn that answers it (#1826).
+            ControllerOp::Route { to, note } => self.request_route(&conv, named, call, to, note),
         }
     }
 
@@ -1433,7 +1437,7 @@ impl Core {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn open_consultation(
+    pub(crate) fn open_consultation(
         &mut self,
         conv: &Conversation,
         live: Option<&Turn>,

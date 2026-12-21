@@ -51,6 +51,7 @@ mod operator;
 mod publication;
 mod role;
 mod rollback;
+mod route;
 mod stream;
 mod telegram;
 
