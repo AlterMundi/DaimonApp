@@ -339,6 +339,7 @@ fn a_route_proven_unsent_is_open_again_and_files_are_said() {
                     media_type: "text/plain".into(),
                     bytes: 1,
                     digest: daimon_core::files::digest(b"a"),
+                    kept_at: None,
                 }],
                 return_address: ReturnAddress {
                     surface: Surface::Telegram,
@@ -397,6 +398,7 @@ fn a_message_without_words_is_not_routed() {
                     media_type: "image/jpeg".into(),
                     bytes: 1,
                     digest: daimon_core::files::digest(b"a"),
+                    kept_at: None,
                 }],
                 return_address: ReturnAddress {
                     surface: Surface::Telegram,
