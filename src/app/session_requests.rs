@@ -897,6 +897,44 @@ fn selected(
     }
 }
 
+/// Where a human's message routed by a conversation of the new core must
+/// land (#1826, #1851 review r4): a topic of the routing conversation's own
+/// chat, and exactly the conversation the route was pinned to when the core
+/// knew it. The final selection is checked against it before admission.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RouteScope {
+    chat: Option<i64>,
+    target: Option<String>,
+}
+
+impl RouteScope {
+    /// Why `target`, selected for `caller`, is not where the route lands.
+    fn refusal(
+        &self,
+        caller: crate::models::SessionKey,
+        target: crate::models::SessionKey,
+    ) -> Option<String> {
+        if self.chat != Some(caller.chat_id) || target.chat_id != caller.chat_id {
+            return Some(
+                "A routed message stays in its chat; the selected topic is in another.".into(),
+            );
+        }
+        let selected = format!("{}:{}", target.chat_id, target.thread_id);
+        match self
+            .target
+            .as_deref()
+            .map(daimon_engine_flag::canonical_key)
+        {
+            None => None,
+            Some(Some(pinned)) if pinned == selected => None,
+            Some(_) => Some(format!(
+                "A routed message goes to the conversation it was routed to; {selected} is another."
+            )),
+        }
+    }
+}
+
 /// The requests conversations of the new engine asked (#1728), taken from
 /// the ledger on every pass: a refusal is final there; a store failure
 /// leaves the request pending for the next pass.
@@ -930,6 +968,10 @@ async fn take(app: &App, r: &daimon_engine_flag::Request) -> Result<Option<Strin
         text: String,
         parent: Option<String>,
         private: bool,
+        /// A human's message routed by the asking conversation (#1826):
+        /// where it must land (#1851 review r4).
+        #[serde(default)]
+        route: Option<RouteScope>,
     }
     let refused = |reason: &str| Ok(Some(reason.to_string()));
     let Ok(asked) = serde_json::from_value::<Asked>(r.body.clone()) else {
@@ -952,6 +994,11 @@ async fn take(app: &App, r: &daimon_engine_flag::Request) -> Result<Option<Strin
             asked.selector
         ));
     };
+    if let Some(scope) = &asked.route
+        && let Some(why) = scope.refusal(caller, target)
+    {
+        return refused(&why);
+    }
     if flag.refuses_cross_engine(target)? || cfg.arbiter(target).is_some() {
         return refused("The selected topic takes no request from the new engine.");
     }
@@ -1334,4 +1381,48 @@ pub(super) fn returned(
         });
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod route_scope_tests {
+    use super::RouteScope;
+    use crate::models::SessionKey;
+
+    fn key(chat: i64, thread: i64) -> SessionKey {
+        SessionKey::new(chat, Some(thread))
+    }
+
+    /// `SabioAstra` r4 #2 (#1851): a route from -5:20 whose stable thread
+    /// `t7` the Gateway's profile selects as 100:7 is refused; so is a
+    /// selection other than the pinned conversation. Its own chat passes.
+    #[test]
+    fn a_routed_request_lands_only_in_its_chat_and_at_its_pin() {
+        let scope = |chat: i64, target: Option<&str>| RouteScope {
+            chat: Some(chat),
+            target: target.map(str::to_string),
+        };
+        assert!(scope(-5, None).refusal(key(-5, 20), key(100, 7)).is_some());
+        assert!(scope(100, None).refusal(key(-5, 20), key(-5, 7)).is_some());
+        assert!(scope(-5, None).refusal(key(-5, 20), key(-5, 7)).is_none());
+        assert!(
+            scope(-5, Some("-5:7"))
+                .refusal(key(-5, 20), key(-5, 7))
+                .is_none()
+        );
+        assert!(
+            scope(-5, Some("-5:007"))
+                .refusal(key(-5, 20), key(-5, 7))
+                .is_none()
+        );
+        assert!(
+            scope(-5, Some("-5:8"))
+                .refusal(key(-5, 20), key(-5, 7))
+                .is_some()
+        );
+        let none = RouteScope {
+            chat: None,
+            target: None,
+        };
+        assert!(none.refusal(key(-5, 20), key(-5, 7)).is_some());
+    }
 }

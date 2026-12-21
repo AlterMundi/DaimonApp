@@ -146,6 +146,16 @@ fn choose(
     if !same_chat(home, &to) {
         return core.route_refused(now, &r.id, other_chat(&to));
     }
+    // One route per human original and conversation, on either path and
+    // however it was named (#1851 review r4): another route of the same
+    // original already bound to this conversation decides it.
+    if let Some(other) = already_routed(core, home, r, &to) {
+        return core.route_refused(
+            now,
+            &r.id,
+            format!("the message is already routed to {to} (route {other})"),
+        );
+    }
     if r.pinned.is_none() {
         core.route_pin(now, &r.id, to.clone())?;
     }
@@ -166,26 +176,7 @@ fn choose(
                 .map(|_| ()),
         };
     }
-    // The same original already handed to that conversation under another
-    // selector (`Rewrite`, `#rewrite`, `100:8`): its key is the same, so
-    // nothing more is written; this route says so.
     let key = key(home, r, &to);
-    let written = receipt(&key, &to);
-    if let Some(other) = core.routes().into_iter().find(|o| {
-        o.id != r.id
-            && o.conversation == r.conversation
-            && match &o.state {
-                RouteState::Handing { key: k, .. } => *k == key,
-                RouteState::Admitted { receipt, .. } => *receipt == written,
-                _ => false,
-            }
-    }) {
-        return core.route_refused(
-            now,
-            &r.id,
-            format!("the message is already routed to {to} (route {})", other.id),
-        );
-    }
     core.route_handing(now, &r.id, to.clone(), key.clone())?;
     settle(core, now, flag, home, name, r, &to, &key)
 }
@@ -253,6 +244,31 @@ fn settle(
         // waits, as it is, for the next pass.
         _ => Ok(()),
     }
+}
+
+/// Another route of the same human original that is bound to conversation
+/// `to` (a canonical key), on either path: pinned there (waiting, being
+/// handed on, handed on, or asked of the old engine), or recorded before
+/// pinning with that destination or item. A refused one binds nothing. The
+/// one route an original keeps per conversation (#1851 review r4).
+pub(crate) fn already_routed(core: &Core, home: &str, r: &Route, to: &str) -> Option<String> {
+    let item = key(home, r, to);
+    let written = receipt(&item, to);
+    core.routes()
+        .into_iter()
+        .find(|o| {
+            o.id != r.id
+                && o.conversation == r.conversation
+                && o.original == r.original
+                && !matches!(o.state, RouteState::Refused { .. })
+                && (o.pinned.as_deref() == Some(to)
+                    || match &o.state {
+                        RouteState::Handing { target, .. } => target == to,
+                        RouteState::Admitted { receipt, .. } => *receipt == written,
+                        _ => false,
+                    })
+        })
+        .map(|o| o.id.as_str().to_string())
 }
 
 /// What an admitted route records of its item: its exact identity, compared

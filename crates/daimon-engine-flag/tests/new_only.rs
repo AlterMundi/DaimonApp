@@ -5,7 +5,8 @@
 //! a bounded receipt its producer settles by.
 
 use daimon_engine_flag::{
-    ConversationKey, Engine, EntryPoint, FlagError, FlagStore, IngressKind, OwnedAdmission,
+    ConversationKey, Engine, EntryPoint, FlagError, FlagStore, IngressKind, Obligation,
+    OwnedAdmission, Request,
 };
 use serde_json::{Value, json};
 
@@ -108,4 +109,53 @@ fn compaction_still_deletes_what_the_old_engine_could_read() {
     apply_all(&mut s);
     assert_eq!(s.compact(u64::MAX / 2, 0).unwrap(), 1);
     assert!(s.journal(&beta()).unwrap().is_empty());
+}
+
+/// `SabioAstra` r4 (#1851): a request carrying a routed message is written
+/// as a direct obligation only while the new engine owns its executor with
+/// no handover in progress, checked in the same transaction.
+#[test]
+fn a_routed_direct_request_waits_unless_the_new_engine_owns_its_executor() {
+    let request = Request {
+        requester: ConversationKey::topic(100, 7),
+        consultation: "c-1".into(),
+        body: json!({"selector": "t8", "text": "x", "parent": null, "private": false,
+                     "route": {"chat": 100, "target": "100:8"}}),
+        reason: None,
+    };
+    let obligation = Obligation {
+        id: "req-1".into(),
+        requester: ConversationKey::topic(100, 7),
+        executor: beta(),
+        instruction: "in-1".into(),
+        author: json!({"kind": "session_request"}),
+        state: "open".into(),
+        epoch: "e1".into(),
+    };
+    let content = json!({"text": "x"});
+    // Moving: nothing written.
+    let mut s = store();
+    let h = s.begin(&beta(), Engine::Old, 2, 1_000).unwrap();
+    assert_eq!(
+        s.request_direct_owned(&request, &obligation, &content, 3)
+            .unwrap(),
+        None
+    );
+    assert!(s.requests(None, None).unwrap().is_empty());
+    s.abort(&h.id, "test", 4).unwrap();
+    // Owned by the new engine, no handover: written once.
+    let held = s
+        .request_direct_owned(&request, &obligation, &content, 5)
+        .unwrap();
+    assert_eq!(held.map(|h| h.len()), Some(1));
+    assert_eq!(s.obligations_in("open").unwrap().len(), 1);
+    // The old engine owns it: nothing written.
+    let mut old = FlagStore::memory().unwrap();
+    old.assign(&beta(), Engine::Old, 1).unwrap();
+    assert_eq!(
+        old.request_direct_owned(&request, &obligation, &content, 2)
+            .unwrap(),
+        None
+    );
+    assert!(old.obligations_in("open").unwrap().is_empty());
 }

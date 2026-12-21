@@ -227,6 +227,43 @@ impl Core {
 
     /// Proven not written at the destination it chose (the old engine owns
     /// it now): the route is open again, to be resolved again.
+    /// The ledger resolved the title a route's consultation names to this
+    /// conversation (its canonical key, #1851 review r4): the route is
+    /// pinned there and the consultation asks that key, in one write, before
+    /// anything is published; the title is never looked up again.
+    pub fn route_pin_consulting(
+        &mut self,
+        now: Timestamp,
+        id: &RouteId,
+        key: String,
+    ) -> Result<(), CoreError> {
+        self.run(now, |core| {
+            let mut r = core
+                .state
+                .routes
+                .get(id)
+                .cloned()
+                .ok_or_else(|| CoreError::RouteTransition(id.clone()))?;
+            let RouteState::Consulting { consultation } = &r.state else {
+                return Err(CoreError::RouteTransition(id.clone()));
+            };
+            if r.pinned.is_some() {
+                return Err(CoreError::RouteTransition(id.clone()));
+            }
+            let mut c = core
+                .state
+                .consultations
+                .get(consultation)
+                .cloned()
+                .ok_or_else(|| CoreError::RouteTransition(id.clone()))?;
+            c.to = ConversationId::new(&key);
+            core.put_consultation(c);
+            r.pinned = Some(key);
+            core.put_route(r);
+            Ok(())
+        })
+    }
+
     /// The destination stays pinned: the route is decided again for that
     /// conversation, never for its name.
     pub fn route_unsent(&mut self, now: Timestamp, id: &RouteId) -> Result<(), CoreError> {

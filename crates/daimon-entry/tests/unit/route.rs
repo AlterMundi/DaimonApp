@@ -713,3 +713,271 @@ fn a_title_two_topics_share_is_refused() {
     );
     assert_eq!(rig.items("100:8"), 0);
 }
+
+// ---- Round 4 (`SabioAstra` r4 and our own adversarial pass) -------------
+//
+// Invariants: one chat, one pinned conversation, one request per original
+// and conversation. Paths probed: first resolution in the entry (title,
+// key, equivalent spellings), resolution late in the ledger (unknown
+// title registered later, while moving, renamed after the pin), owner
+// changes in both directions with an alias retry, a failed pin commit, and
+// the request the old Gateway checks.
+
+impl Rig {
+    /// Moves a conversation to `to`, the whole handover.
+    fn move_to(&self, key: &str, to: Engine) {
+        let k = ConversationKey::new(key);
+        let moved = self
+            .flag
+            .with(|s| -> Result<(), daimon_engine_flag::FlagError> {
+                let h = s.begin(&k, to, 10, u64::MAX / 4)?;
+                s.at_rest(&h.id, 10)?;
+                s.writer_yielded(
+                    &h.id,
+                    Some(daimon_engine_flag::WriterEvidence::NotDeclared),
+                    10,
+                )?;
+                s.exported(&h.id, "sha256:x", 10)?;
+                s.positioned(&h.id, 10)?;
+                s.imported(&h.id, 10)?;
+                s.verified(&h.id, true, 10)?;
+                s.flip(&h.id, 10)?;
+                s.release(&h.id, 10)?;
+                Ok(())
+            });
+        assert!(matches!(moved, Some(Ok(()))), "{moved:?}");
+    }
+
+    fn requests(&self) -> Vec<daimon_engine_flag::Request> {
+        self.flag
+            .with(|s| s.requests(None, None))
+            .and_then(Result::ok)
+            .unwrap_or_default()
+    }
+
+    fn executors(&self) -> Vec<String> {
+        self.flag
+            .with(|s| s.obligations_in("open"))
+            .and_then(Result::ok)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|o| o.executor.as_str().to_string())
+            .collect()
+    }
+
+    /// Ledger passes until nothing more is published.
+    fn publish_all(&self, core: &mut Core) {
+        for _ in 0..3 {
+            self.publish(core);
+        }
+    }
+}
+
+fn of(id: &str, to: &str, original: &str) -> Route {
+    let mut r = route(id, Surface::Telegram, to, "tg:12");
+    r.original = OriginalId::new(original);
+    r
+}
+
+/// r4 #3: one original routed to an old-engine topic by its title and by
+/// equivalent spellings of its key: one consultation, one request.
+#[test]
+fn equivalent_selectors_of_an_old_topic_make_one_request() {
+    let rig = Rig::new();
+    rig.register("100:10", "Legacy", Engine::Old);
+    let mut core = rig.with_routes(&[
+        of("rt-a", "Legacy", "o3"),
+        of("rt-b", "100:10", "o3"),
+        of("rt-c", "#100:010", "o3"),
+        of("rt-d", " legacy ", "o3"),
+    ]);
+    rig.pass(&mut core);
+    rig.publish_all(&mut core);
+    assert_eq!(core.observe().consultations.len(), 1);
+    let requests = rig.requests();
+    assert_eq!(requests.len(), 1, "{requests:?}");
+    assert_eq!(requests[0].body["selector"], "t10");
+    for id in ["rt-b", "rt-c", "rt-d"] {
+        assert!(
+            matches!(state(&core, id), RouteState::Refused { ref reason } if reason.contains("already routed")),
+            "{id}: {:?}",
+            state(&core, id)
+        );
+    }
+}
+
+/// Adversarial: asked of the old engine by its title, then the topic moves
+/// to the new engine and the same original is routed again by its key: no
+/// second delivery.
+#[test]
+fn an_alias_after_a_move_to_the_new_engine_is_already_routed() {
+    let rig = Rig::new();
+    rig.register("100:10", "Legacy", Engine::Old);
+    let mut core = rig.with_routes(&[of("rt-a", "Legacy", "o3")]);
+    rig.pass(&mut core);
+    assert!(matches!(
+        state(&core, "rt-a"),
+        RouteState::Consulting { .. }
+    ));
+    rig.move_to("100:10", Engine::New);
+    drop(core);
+    let mut core = rig.with_routes(&[of("rt-b", "100:10", "o3")]);
+    rig.pass(&mut core);
+    assert!(
+        matches!(state(&core, "rt-b"), RouteState::Refused { ref reason } if reason.contains("already routed")),
+        "{:?}",
+        state(&core, "rt-b")
+    );
+    assert_eq!(rig.items("100:10"), 0);
+}
+
+/// Adversarial: handed to a topic of the new engine, which then moves to
+/// the old engine; the same original routed again by an alias is not asked
+/// of the old engine.
+#[test]
+fn an_alias_after_a_move_to_the_old_engine_is_already_routed() {
+    let rig = Rig::new();
+    let mut core = rig.with_routes(&[of("rt-a", "Rewrite", "o3")]);
+    rig.pass(&mut core);
+    assert!(matches!(state(&core, "rt-a"), RouteState::Admitted { .. }));
+    rig.apply_all();
+    rig.move_to("100:8", Engine::Old);
+    drop(core);
+    let mut core = rig.with_routes(&[of("rt-b", "100:8", "o3")]);
+    rig.pass(&mut core);
+    assert!(
+        matches!(state(&core, "rt-b"), RouteState::Refused { ref reason } if reason.contains("already routed")),
+        "{:?}",
+        state(&core, "rt-b")
+    );
+    assert!(core.observe().consultations.is_empty());
+}
+
+/// A genuine second destination of the same original is still routed.
+#[test]
+fn a_second_destination_of_one_original_is_routed() {
+    let rig = Rig::new();
+    rig.register("100:10", "Legacy", Engine::Old);
+    let mut core = rig.with_routes(&[of("rt-a", "Rewrite", "o3"), of("rt-b", "Legacy", "o3")]);
+    rig.pass(&mut core);
+    rig.publish_all(&mut core);
+    assert!(matches!(state(&core, "rt-a"), RouteState::Admitted { .. }));
+    assert!(matches!(
+        state(&core, "rt-b"),
+        RouteState::Consulting { .. }
+    ));
+    assert_eq!(rig.items("100:8"), 1);
+    assert_eq!(rig.requests().len(), 1);
+}
+
+/// r4 #1, third probe: a title unknown when chosen, registered later on an
+/// old-engine topic: the ledger pins it and asks that topic by its thread.
+#[test]
+fn a_title_registered_late_on_an_old_topic_is_asked_by_its_thread() {
+    let rig = Rig::new();
+    let mut core = rig.with_routes(&[of("rt-a", "Faraway", "o3")]);
+    rig.pass(&mut core);
+    rig.register("100:10", "Faraway", Engine::Old);
+    rig.publish_all(&mut core);
+    assert_eq!(pinned(&core, "rt-a").as_deref(), Some("100:10"));
+    let requests = rig.requests();
+    assert_eq!(requests.len(), 1, "{requests:?}");
+    assert_eq!(requests[0].body["selector"], "t10");
+    assert_eq!(requests[0].body["route"]["chat"], 100);
+    assert_eq!(requests[0].body["route"]["target"], "100:10");
+}
+
+/// r4 #1, second probe: a title unknown when chosen, registered on a topic
+/// of the new engine that is moving: the ledger pins it and waits; the
+/// topic is renamed, its move aborted, its old title given to another
+/// topic: the request goes to the pinned topic.
+#[test]
+fn a_title_pinned_while_moving_keeps_its_topic_through_a_rename() {
+    let rig = Rig::new();
+    let mut core = rig.with_routes(&[of("rt-a", "Faraway", "o3")]);
+    rig.pass(&mut core);
+    rig.rename("100:8", "Faraway");
+    let id = rig.begin_move("100:8");
+    rig.publish_all(&mut core);
+    assert_eq!(pinned(&core, "rt-a").as_deref(), Some("100:8"));
+    assert_eq!(rig.ledger(), (0, 0));
+    drop(core);
+    let mut core = rig.open();
+    rig.rename("100:8", "Elsewhere");
+    rig.abort(&id);
+    rig.rename("100:9", "Faraway");
+    rig.publish_all(&mut core);
+    assert_eq!(rig.executors(), vec!["100:8".to_string()]);
+}
+
+/// r4 #1, first probe (deterministic): once the ledger pinned the title's
+/// topic, the title moving to another chat's topic changes nothing.
+#[test]
+fn a_title_pinned_by_the_ledger_is_never_looked_up_again() {
+    let rig = Rig::new();
+    let mut core = rig.with_routes(&[of("rt-a", "Faraway", "o3")]);
+    rig.pass(&mut core);
+    rig.rename("100:8", "Faraway");
+    rig.publish(&mut core);
+    assert_eq!(pinned(&core, "rt-a").as_deref(), Some("100:8"));
+    rig.rename("100:8", "Other");
+    rig.register("-5:3", "Faraway", Engine::New);
+    rig.publish_all(&mut core);
+    assert_eq!(rig.executors(), vec!["100:8".to_string()]);
+}
+
+/// Adversarial: the ledger's pin fails to commit: nothing is published;
+/// the next pass pins and publishes once.
+#[test]
+fn a_failed_pin_publishes_nothing_until_it_commits() {
+    let rig = Rig::new();
+    let mut core = rig.with_routes(&[of("rt-a", "Faraway", "o3")]);
+    rig.pass(&mut core);
+    rig.register("100:10", "Faraway", Engine::Old);
+    core.inject_commit_failures(1);
+    rig.publish(&mut core);
+    core.inject_commit_failures(0);
+    assert_eq!(pinned(&core, "rt-a"), None);
+    assert_eq!(rig.ledger(), (0, 0));
+    rig.publish_all(&mut core);
+    assert_eq!(rig.requests().len(), 1);
+}
+
+/// Adversarial: one original asked of an old topic by an unknown title and
+/// by its key; the title is registered on that topic later: the ledger
+/// does not publish the second.
+#[test]
+fn a_late_title_resolving_to_an_already_routed_topic_is_not_asked() {
+    let rig = Rig::new();
+    let mut core = rig.with_routes(&[of("rt-a", "Faraway", "o3"), of("rt-b", "100:10", "o3")]);
+    rig.pass(&mut core);
+    rig.register("100:10", "Faraway", Engine::Old);
+    rig.publish_all(&mut core);
+    let requests = rig.requests();
+    assert_eq!(requests.len(), 1, "{requests:?}");
+    assert_eq!(requests[0].body["route"]["target"], "100:10");
+    let told: Vec<String> = core
+        .observe()
+        .originals
+        .into_iter()
+        .map(|o| o.text)
+        .filter(|t| t.contains("already routed"))
+        .collect();
+    assert_eq!(told.len(), 1, "{told:?}");
+}
+
+/// An ordinary request (a title the catalog does not know) still carries
+/// its chat, which the old Gateway checks; an ordinary consultation carries
+/// no route.
+#[test]
+fn an_unknown_title_is_asked_held_to_this_chat() {
+    let rig = Rig::new();
+    let mut core = rig.with_routes(&[of("rt-a", "Nowhere", "o3")]);
+    rig.pass(&mut core);
+    rig.publish_all(&mut core);
+    let requests = rig.requests();
+    assert_eq!(requests.len(), 1, "{requests:?}");
+    assert_eq!(requests[0].body["selector"], "Nowhere");
+    assert_eq!(requests[0].body["route"]["chat"], 100);
+    assert!(requests[0].body["route"]["target"].is_null());
+}

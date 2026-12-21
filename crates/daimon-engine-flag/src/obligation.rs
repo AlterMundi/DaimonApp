@@ -518,6 +518,51 @@ impl FlagStore {
         self.requests(None, Some((&r.requester, &r.consultation)))
     }
 
+    /// [`FlagStore::request_direct`] for a request that carries a human's
+    /// routed message (#1826, #1851 review r4): only while the new engine
+    /// owns the executor with no handover in progress, checked in the same
+    /// transaction. `None`: nothing was written; ask again later.
+    pub fn request_direct_owned(
+        &mut self,
+        r: &Request,
+        o: &Obligation,
+        content: &Value,
+        now: u64,
+    ) -> Result<Option<Vec<Request>>, FlagError> {
+        {
+            let tx = self.tx()?;
+            let owned = owner_in(&tx, &o.executor)?.engine == Engine::New
+                && handover_of(&tx, &o.executor)?.is_none();
+            if !owned {
+                return Ok(None);
+            }
+            let (who, body) = (r.requester.as_str(), r.body.to_string());
+            tx.execute(
+                "INSERT INTO requests(requester, consultation, body, state, obligation, at)
+                 VALUES(?1, ?2, ?3, 'taken', ?4, ?5) ON CONFLICT DO NOTHING",
+                params![who, r.consultation, body, o.id, i(now)],
+            )?;
+            let held: Option<(String, Option<String>)> = tx
+                .query_row(
+                    "SELECT body, obligation FROM requests WHERE requester = ?1 AND consultation = ?2",
+                    params![who, r.consultation],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+            let ours = held.is_some_and(|(b, obligation)| {
+                serde_json::from_str::<Value>(&b).ok().as_ref() == Some(&r.body)
+                    && obligation.as_deref() == Some(o.id.as_str())
+            });
+            if ours {
+                register_in(&tx, o, now)?;
+                bind_in(&tx, &o.id, content)?;
+            }
+            tx.commit()?;
+        }
+        self.requests(None, Some((&r.requester, &r.consultation)))
+            .map(Some)
+    }
+
     /// The requests in one state, or the one a key holds, oldest first.
     pub fn requests(
         &self,
