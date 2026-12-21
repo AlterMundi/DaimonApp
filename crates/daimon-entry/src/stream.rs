@@ -11,21 +11,34 @@
 //! stream keeps one sequence, so the app's cursor, its pages and its topic
 //! filter need nothing new.
 //!
+//! - **Only what the human sees.** The rows are those of the paired human's
+//!   binding of the topic: the session the human created and may still use
+//!   (the dashboard's own binding). Only what was shown in the topic is
+//!   projected: the people's messages posted there, the answers and notices
+//!   posted there for everyone or for that human. An internal request (a
+//!   session's, a module's, a consultation's), a return to a conversation
+//!   or a part for another human is never copied, whatever the app hides.
 //! - **Only what this core made.** An original, turn or delivery a handover
 //!   translated from the old engine is already in the stream under the old
 //!   engine's sources; only ids of this core's own id space are written.
 //! - **Not what the Gateway shows itself.** A DaimonApp original and the
 //!   answers on its `web` surface are recorded by the Gateway, which is
 //!   their backend (`gateway.rs`, #1785): neither is written here.
-//! - **Once.** Every row has its `(source, key, kind)`, the table's unique
-//!   key: a row is inserted or ignored, so a restart writes the history
-//!   again and changes nothing. A status is keyed by what it says, as the
-//!   old triggers key theirs (`ID:STATUS`).
+//! - **Once, and never another's.** Every key starts with the paired human
+//!   and the conversation (`HUMAN/CHAT:THREAD/LOCAL`): each core counts its
+//!   own ids from 1, and the table's unique `(source, key, kind)` spans
+//!   every topic. A row is inserted or found: found as it is, it is a replay
+//!   (a restart writes the history again and changes nothing); found
+//!   different, it is a conflict, told and not taken as written. A status
+//!   is keyed by what it says and the attempt's turn (`ID:PHASE:TURN`), so
+//!   a retry in a later turn is recorded, not folded into the first.
+//! - **Only an answer completes.** A reply carries its turn only when it
+//!   answers (an answer, a file of it); a notice on a turn completes nothing.
 //! - **Never the old engine's sources.** Only the read model is written: no
 //!   table the Gateway acts on (its Telegram outbox, its turns) is touched.
 //!
-//! Without `app_stream`, or while the old store has no session for the
-//! conversation's key, nothing is written and the conversation serves as
+//! Without `app_stream`, or while the old store has no session of the
+//! conversation's key bound to the paired human, nothing is written and the conversation serves as
 //! before.
 
 use std::collections::HashSet;
@@ -35,7 +48,7 @@ use std::time::Duration;
 use daimon_core::Core;
 use daimon_core::host::HostHandle;
 use daimon_core::ids::Timestamp;
-use daimon_core::model::{Author, DeliveryKind, Surface, TurnResult};
+use daimon_core::model::{Audience, Author, DeliveryKind, Surface, TurnResult};
 use daimon_core::observe::Observation;
 use rusqlite::{Connection, OpenFlags, OptionalExtension as _, params};
 use serde::Deserialize;
@@ -123,45 +136,67 @@ fn turn_status(state: &str, result: Option<&TurnResult>) -> &'static str {
     }
 }
 
-/// The rows of the conversation `home` in an observation: its originals
-/// (with their phase), its turns' statuses and the replies on its own
-/// surfaces, in the order they happened.
-pub(crate) fn rows(obs: &Observation, home: &str, space: &str, now: Timestamp) -> Vec<Row> {
+/// Whether a delivery is shown to `human`: one for everyone in the topic,
+/// or one for that human alone. Never one for a conversation (an internal
+/// return) or for another human.
+fn visible_to(audience: &Audience, human: &str) -> bool {
+    match audience {
+        Audience::Everyone => true,
+        Audience::Human { id } => id.0 == human,
+        Audience::Conversation { .. } => false,
+    }
+}
+
+/// The rows of the conversation `home` in an observation, as the paired
+/// `human` sees them: the people's messages posted in the topic (with
+/// their phase, per attempt), the replies posted there that the human may
+/// see, and the statuses of the turns that serve or answer them, in the
+/// order they happened. Nothing internal is projected: no module, session
+/// or consultation original, no return to a conversation, no part for
+/// another human, no turn that serves only those (#1849 review).
+pub(crate) fn rows(
+    obs: &Observation,
+    home: &str,
+    space: &str,
+    human: &str,
+    now: Timestamp,
+) -> Vec<Row> {
     let mut out = Vec::new();
     let mut received = std::collections::HashMap::new();
+    let mut seen_turns = HashSet::new();
     for o in &obs.originals {
-        if o.conversation.0 != home || o.surface == Surface::Web || !made_here(&o.id.0, space) {
+        // A person's message in the topic itself: everyone there saw it.
+        let posted = o.surface == Surface::Telegram && matches!(o.author, Author::Human { .. });
+        if o.conversation.0 != home || !posted || !made_here(&o.id.0, space) {
             continue;
         }
         let at = o.receipts.reception.0;
         received.insert(o.id.clone(), at);
-        let (channel, role) = match (o.surface, &o.author) {
-            (Surface::Telegram, Author::Human { .. }) => (format!("telegram:{home}"), "human"),
-            (Surface::Matrix, _) => ("tribu".to_string(), "peer"),
-            (Surface::Telegram, _) => (format!("telegram:{home}"), "authored"),
-            _ => ("internal".to_string(), "authored"),
-        };
         let update = o
             .dedup
             .as_deref()
             .and_then(|d| d.strip_prefix("tg:"))
             .and_then(|n| n.parse::<i64>().ok());
-        let turn = o.attempts.last().map(|a| a.turn.0.clone());
         out.push(Row {
             kind: "original",
             source: "core_originals",
             key: o.id.0.clone(),
             at,
             text: Some(bounded(&o.text)),
-            doc: json!({"channel": channel, "role": role, "input_id": o.id.0,
+            doc: json!({"channel": format!("telegram:{home}"), "role": "human", "input_id": o.id.0,
                 "update_id": update, "conversation": home, "engine": "new",
                 "voice": matches!(o.kind, daimon_core::model::InputKind::VoiceTranscript)}),
         });
+        seen_turns.extend(o.attempts.iter().map(|a| a.turn.clone()));
+        // Every attempt keeps its own rows: a retry in a later turn is a new
+        // status of the original, never the earlier turn's again.
+        let turn = o.attempts.last().map(|a| a.turn.0.clone());
+        let attempt = turn.as_deref().unwrap_or("-");
         if let Some(t) = o.receipts.incorporation {
             out.push(Row {
                 kind: "status",
                 source: "core_originals",
-                key: format!("{}:incorporated", o.id.0),
+                key: format!("{}:incorporated:{attempt}", o.id.0),
                 at: t.0,
                 text: None,
                 doc: json!({"input_id": o.id.0, "native_accepted": true, "local_turn": turn}),
@@ -177,7 +212,7 @@ pub(crate) fn rows(obs: &Observation, home: &str, space: &str, now: Timestamp) -
         out.push(Row {
             kind: "status",
             source: "core_originals",
-            key: format!("{}:{name}", o.id.0),
+            key: format!("{}:{name}:{attempt}", o.id.0),
             at,
             text: None,
             doc: json!({"input_id": o.id.0, "phase": name, "local_turn": turn}),
@@ -185,36 +220,42 @@ pub(crate) fn rows(obs: &Observation, home: &str, space: &str, now: Timestamp) -
     }
     let mut answered = std::collections::HashMap::new();
     for d in &obs.deliveries {
-        let shown = matches!(d.destination.surface, Surface::Telegram | Surface::Matrix)
+        let shown = d.destination.surface == Surface::Telegram
             && d.destination.conversation == home
+            && visible_to(&d.audience, human)
             && made_here(&d.id.0, space);
-        let kind = match d.kind {
-            DeliveryKind::Answer => "answer",
-            DeliveryKind::Notice => "notice",
-            DeliveryKind::File => "file",
+        let (kind, answers) = match d.kind {
+            DeliveryKind::Answer => ("answer", true),
+            DeliveryKind::File => ("file", true),
+            DeliveryKind::Notice => ("notice", false),
             DeliveryKind::Progress => continue,
         };
         if !shown {
             continue;
         }
         if let Some(t) = &d.turn {
-            let last = answered.entry(t.clone()).or_insert(0);
-            *last = d.created_at.0.max(*last);
+            seen_turns.insert(t.clone());
+            if answers {
+                let last = answered.entry(t.clone()).or_insert(0);
+                *last = d.created_at.0.max(*last);
+            }
         }
+        // Only an answer completes its turn in the app: a notice (a quota
+        // refusal, a stop) says something about the turn and answers nothing.
+        let turn = d.turn.as_ref().filter(|_| answers).map(|t| t.0.clone());
         out.push(Row {
             kind: "reply",
             source: "core_deliveries",
             key: d.id.0.clone(),
             at: d.created_at.0,
             text: Some(bounded(&d.text)),
-            doc: json!({"delivery": d.id.0, "kind": kind,
-                "local_turn": d.turn.as_ref().map(|t| t.0.clone()),
+            doc: json!({"delivery": d.id.0, "kind": kind, "local_turn": turn,
                 "covers": d.covers.iter().map(|o| o.0.clone()).collect::<Vec<_>>(),
                 "part": d.part, "parts": d.parts, "conversation": home, "engine": "new"}),
         });
     }
     for t in &obs.turns {
-        if t.conversation.0 != home || !made_here(&t.id.0, space) {
+        if t.conversation.0 != home || !made_here(&t.id.0, space) || !seen_turns.contains(&t.id) {
             continue;
         }
         let started = t
@@ -260,9 +301,30 @@ pub(crate) struct Writer {
     human: i64,
     chat: i64,
     thread: Option<i64>,
+    /// What every key of this writer starts with: the paired human and the
+    /// conversation, so that two conversations' local ids (each core counts
+    /// its own from 1) never meet in the table's one unique key.
+    scope: String,
     conn: Option<Connection>,
     written: HashSet<(&'static str, String, &'static str)>,
+    /// Keys found holding something else, told once and never taken as
+    /// written.
+    conflicts: HashSet<(&'static str, String, &'static str)>,
     missing_told: bool,
+}
+
+/// A stored row as the writer compares it: human, session, text and doc.
+type Held = (i64, Option<i64>, Option<String>, Option<String>);
+
+/// What a write did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct Written {
+    /// Rows new to the store.
+    pub new: usize,
+    /// Rows already there as they are (a restart writing the history again).
+    pub replayed: usize,
+    /// Rows whose key holds different content: not written, told.
+    pub conflicting: usize,
 }
 
 impl Writer {
@@ -284,15 +346,26 @@ impl Writer {
                     .map_err(|_| format!("app_stream: {key} names no Telegram topic"))?,
             )
         };
+        let scope = format!(
+            "{human}/{chat}:{}/",
+            thread.map(|t: i64| t.to_string()).unwrap_or_default()
+        );
         Ok(Self {
             path: path.to_path_buf(),
             human,
             chat,
             thread,
+            scope,
             conn: None,
             written: HashSet::new(),
+            conflicts: HashSet::new(),
             missing_told: false,
         })
+    }
+
+    /// The key a row is stored under.
+    pub(crate) fn key(&self, row: &Row) -> String {
+        format!("{}{}", self.scope, row.key)
     }
 
     fn conn(&mut self) -> Result<&mut Connection, String> {
@@ -312,16 +385,18 @@ impl Writer {
             .ok_or_else(|| "no connection".to_string())
     }
 
-    /// Writes the rows not written yet; returns how many were new to the
-    /// store. Nothing is written while the store has no session of the
-    /// conversation (`Ok(None)`).
-    pub(crate) fn write(&mut self, rows: &[Row]) -> Result<Option<usize>, String> {
-        let fresh: Vec<&Row> = rows
+    /// Writes the rows not written yet. Nothing is written (`Ok(None)`)
+    /// while the store has no session of the conversation that the paired
+    /// human created and may still use, the binding the dashboard shows a
+    /// topic by: the stream of a topic nobody may see is never written.
+    pub(crate) fn write(&mut self, rows: &[Row]) -> Result<Option<Written>, String> {
+        let fresh: Vec<(&Row, String)> = rows
             .iter()
-            .filter(|r| !self.written.contains(&r.id()))
+            .filter(|r| !self.written.contains(&r.id()) && !self.conflicts.contains(&r.id()))
+            .map(|r| (r, self.key(r)))
             .collect();
         if fresh.is_empty() {
-            return Ok(Some(0));
+            return Ok(Some(Written::default()));
         }
         let (human, chat, thread) = (self.human, self.chat, self.thread);
         let failed = |e: rusqlite::Error| e.to_string();
@@ -329,8 +404,10 @@ impl Writer {
         let tx = conn.transaction().map_err(failed)?;
         let session: Option<i64> = tx
             .query_row(
-                "SELECT id FROM sessions WHERE chat_id=?1 AND thread_id IS ?2 ORDER BY id LIMIT 1",
-                params![chat, thread],
+                "SELECT s.id FROM sessions s JOIN users u ON u.tg_user_id=s.creator_user_id
+                 WHERE s.chat_id=?1 AND s.thread_id IS ?2 AND s.creator_user_id=?3 AND u.allowed=1
+                 ORDER BY s.id LIMIT 1",
+                params![chat, thread, human],
                 |r| r.get(0),
             )
             .optional()
@@ -339,13 +416,14 @@ impl Writer {
             drop(tx);
             if !self.missing_told {
                 eprintln!(
-                    "daimon-entry: app_stream: the Gateway store has no session of this conversation; the stream waits"
+                    "daimon-entry: app_stream: the Gateway store has no session of this conversation bound to the paired human; the stream waits"
                 );
                 self.missing_told = true;
             }
             return Ok(None);
         };
-        let mut new = 0;
+        let mut done = Written::default();
+        let (mut known, mut conflicting) = (Vec::new(), Vec::new());
         {
             let mut insert = tx
                 .prepare(
@@ -353,26 +431,57 @@ impl Writer {
                      VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
                 )
                 .map_err(failed)?;
-            for r in &fresh {
-                new += insert
+            let mut there = tx
+                .prepare(
+                    "SELECT human_id,session_id,text,doc FROM integrator_stream
+                     WHERE source=?1 AND source_key=?2 AND kind=?3",
+                )
+                .map_err(failed)?;
+            for (r, key) in &fresh {
+                let doc = r.doc.to_string();
+                let n = insert
                     .execute(params![
                         human,
                         session,
                         r.kind,
                         r.source,
-                        r.key,
+                        key,
                         stamp(r.at),
                         r.text,
-                        r.doc.to_string()
+                        doc
                     ])
                     .map_err(failed)?;
+                if n == 1 {
+                    done.new += 1;
+                    known.push(r.id());
+                    continue;
+                }
+                // Ignored: the same row again, or something else under the key.
+                let held: Option<Held> = there
+                    .query_row(params![r.source, key, r.kind], |x| {
+                        Ok((x.get(0)?, x.get(1)?, x.get(2)?, x.get(3)?))
+                    })
+                    .optional()
+                    .map_err(failed)?;
+                if held == Some((human, Some(session), r.text.clone(), Some(doc))) {
+                    done.replayed += 1;
+                    known.push(r.id());
+                } else {
+                    done.conflicting += 1;
+                    conflicting.push((r.id(), key.clone()));
+                }
             }
         }
         tx.commit().map_err(failed)?;
-        for r in fresh {
-            self.written.insert(r.id());
+        self.written.extend(known);
+        for (id, key) in conflicting {
+            eprintln!(
+                "daimon-entry: app_stream: {} {key} already holds another row; this one is not written",
+                id.0
+            );
+            self.conflicts.insert(id);
         }
-        Ok(Some(new))
+        Ok(Some(done))
     }
 }
 
@@ -389,10 +498,11 @@ pub(crate) fn run(handle: &HostHandle, home: &str, space: &str, mut writer: Writ
     };
     let mut seen = wake.seen();
     let mut after = None;
+    let human = writer.human.to_string();
     loop {
-        let (h, s) = (home.to_owned(), space.to_owned());
+        let (h, s, p) = (home.to_owned(), space.to_owned(), human.clone());
         match call(handle, move |core, now| {
-            news(core, after).map(|(at, obs)| (at, rows(&obs, &h, &s, now)))
+            news(core, after).map(|(at, obs)| (at, rows(&obs, &h, &s, &p, now)))
         }) {
             None => return,
             Some(None) => {}

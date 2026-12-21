@@ -50,8 +50,10 @@ class Rig:
     """The production entry behind the relay, with the flag store as its
     ingress (the old engine's part is played by `say`)."""
 
-    def __init__(self, **config):
+    def __init__(self, thread=THREAD, **config):
         self.config = config
+        # Another topic of the same chat: a second entry beside the first.
+        self.thread, self.key = thread, f'{CHAT}:{thread}'
 
     def __enter__(self):
         self.tmp = tempfile.TemporaryDirectory(prefix='core-files-')
@@ -64,15 +66,15 @@ class Rig:
         self.relay_log = self.root / 'relay.log'
         self.procs.append(child(
             [sys.executable, '-B', str(RELAY), '--token-file', str(self.root / 'token'), '--chat', str(CHAT),
-             '--thread', str(THREAD), '--journal', str(self.root / 'flag.sqlite'), '--human', '100',
+             '--thread', str(self.thread), '--journal', str(self.root / 'flag.sqlite'), '--human', '100',
              '--secret-file', str(self.root / 'secret'), '--log', str(self.relay_log), '--api', self.bot.api.rsplit('/bot', 1)[0]]))
         wait('the relay', lambda: self.relay_log.exists() and 'listen' in self.relay_log.read_text())
         self.relay = 'http://' + json.loads(self.relay_log.read_text().splitlines()[0])['listen'] + '/bot'
-        self.flag('assign', KEY, 'new')
+        self.flag('assign', self.key, 'new')
         (self.root / 'entry.json').write_text(json.dumps({
             'dir': str(self.root / 'entry'),
             'adapter': {'program': str(pathlib.Path(ADAPTER).resolve()), 'profile': 'journey', 'args': []},
-            'conversation': {'id': KEY, 'name': 'Files', 'harness': 'reference'},
+            'conversation': {'id': self.key, 'name': 'Files', 'harness': 'reference'},
             'flag_store': str(self.root / 'flag.sqlite'), 'telegram': self.relay, 'telegram_pacing_ms': 0,
             'relay_secret': str(self.root / 'secret'),
             'status': '127.0.0.1:0', 'ready_file': str(self.root / 'ready.json'),
@@ -112,12 +114,12 @@ class Rig:
     def say(self, text=None, control=None, kind='human', **extra):
         self.n += 1
         update = {'update_id': self.n, 'message': {
-            'message_id': self.n, 'chat': {'id': CHAT}, 'message_thread_id': THREAD, 'from': {'id': 100}, **extra}}
+            'message_id': self.n, 'chat': {'id': CHAT}, 'message_thread_id': self.thread, 'from': {'id': 100}, **extra}}
         if text is not None:
             update['message']['text'] = text
         if control:
             update['x_control'] = control
-        self.flag('admit', KEY, 'old', 'telegram', kind, f'tg:{self.n}', json.dumps(update))
+        self.flag('admit', self.key, 'old', 'telegram', kind, f'tg:{self.n}', json.dumps(update))
         return self.n
 
     def files(self, name):

@@ -23,6 +23,21 @@ S3. a restart writes the history again and adds nothing; a later message
 S4. another topic's session gets nothing, and nothing is written to the old
     engine's own sources.
 
+Review of #1849 (SabioAstra, 2967), each a reproduction that failed on the
+first head:
+S5. two entries, topics 8 and 9, both count their ids from 1: each topic
+    keeps its own first original and answer, across a restart of both.
+S6. an internal session request and a part for another human are never
+    copied into the stream, nor the internal turn's statuses; the human's
+    own message and answer are.
+S7. a topic session the paired human did not create (no viewer binding)
+    gets no row at all, whatever the app would hide.
+S8. a message refused for quota and retried in a later turn shows that
+    turn's work, not the refused turn's phase (the statuses of the two
+    attempts are not folded into one).
+S9. a notice on a turn (its deadline) does not mark the message done at
+    any moment of the stream: only an answer completes.
+
 usage: j_app_stream.py <daimon-entry> <daimon-reference-adapter> <telecodex (release)>
 (daimon-engine-flag is taken from beside daimon-entry)
 """
@@ -32,6 +47,7 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import time
 from contextlib import closing
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -62,6 +78,9 @@ class Gateway:
     paired human's moved topic and one other topic as sessions; and the
     dashboard reading it."""
 
+    def __init__(self, creator=HUMAN):
+        self.creator = creator
+
     def __enter__(self):
         from conversation_requests_http_io import Requests
         self.j = Requests(OLD)
@@ -73,7 +92,7 @@ class Gateway:
             triggers = db.execute("""SELECT count(*) FROM sqlite_schema WHERE type='trigger'
                 AND name LIKE 'integrator_stream_%'""").fetchone()[0]
             assert triggers >= 30, triggers
-            self.moved = self.session(db, THREAD, 'Moved topic')
+            self.moved = self.session(db, THREAD, 'Moved topic', self.creator)
             self.other = self.session(db, THREAD + 1, 'Other topic')
             self.sources = self.counts(db)
         from fastapi.testclient import TestClient
@@ -83,7 +102,8 @@ class Gateway:
         config = {'receiver_config': str(self.j.config), 'state_dir': str(self.j.root / 'dashboard'),
                   'origin': 'https://example.test', 'bot_id': 123}
         self.provider = Provider(config)
-        self.topic = {row['id']: self.provider.identity(row) for row in self.provider.bindings()}[self.moved]
+        self.topics = {row['id']: self.provider.identity(row) for row in self.provider.bindings()}
+        self.topic = self.topics.get(self.moved)
         self.client = TestClient(create_app(config, self.provider, lambda raw, bot: int(raw)), base_url=config['origin'])
         self.headers = {'origin': config['origin']}
         token = self.client.post('/api/session', json={'init_data': str(HUMAN)}, headers=self.headers).json()
@@ -94,11 +114,11 @@ class Gateway:
         self.provider.close()
         self.j.close()
 
-    def session(self, db, thread, title):
+    def session(self, db, thread, title, creator=HUMAN):
         columns = {row[1]: row for row in db.execute('PRAGMA table_info(sessions)')}
         values = {'chat_id': CHAT, 'thread_id': thread, 'session_title': title,
                   'cwd': str(self.j.root), 'sandbox_mode': 'workspace-write', 'approval_policy': 'never',
-                  'search_mode': 'disabled', 'add_dirs_json': '[]', 'creator_user_id': HUMAN,
+                  'search_mode': 'disabled', 'add_dirs_json': '[]', 'creator_user_id': creator,
                   'created_at': '2026-12-21T06:00:00Z', 'updated_at': '2026-12-21T06:00:00Z'}
         assert all(name in values for name, row in columns.items()
                    if row[3] and row[4] is None and name != 'id'), columns
@@ -125,8 +145,14 @@ class Gateway:
                 return events
             before = page['before']
 
-    def mine(self):
-        return [e for e in self.stream() if e['topic'] == self.topic]
+    def mine(self, topic=None):
+        topic = topic or self.topic
+        return [e for e in self.stream() if e['topic'] == topic]
+
+    def rows(self):
+        """Every row of the stream table, whoever may read it."""
+        with closing(sqlite3.connect(self.db)) as db:
+            return db.execute('SELECT session_id,source,source_key,kind,text,doc FROM integrator_stream').fetchall()
 
     def until(self, what, holds):
         """The moved topic's events once they satisfy `holds`."""
@@ -140,13 +166,13 @@ class Gateway:
         selected = [{**e, 'topic': 'b' if e['topic'] == self.topic else 'other'} for e in self.stream()]
         return node('tests/session_workspace_stream_ui.js', 'streamOrder', selected)
 
-    def thread(self):
+    def thread(self, events=None):
         """The topic's items as the app's stream reader makes them."""
-        return node('dashboard/web/integrator-stream.js', 'thread', self.mine())
+        return node('dashboard/web/integrator-stream.js', 'thread', self.mine() if events is None else events)
 
 
-def rig(gateway):
-    return Rig(app_stream={'store': str(gateway.db)})
+def rig(gateway, **config):
+    return Rig(app_stream={'store': str(gateway.db)}, **config)
 
 
 def kinds(events):
@@ -228,9 +254,123 @@ def isolated():
             assert Gateway.counts(db) == g.sources, (Gateway.counts(db), g.sources)
 
 
+def two_entries():
+    with Gateway() as g, rig(g) as x, rig(g, thread=THREAD + 1) as y:
+        other = g.topics[g.other]
+        x.say('Eight [fixture:reply=Ocho]')
+        y.say('Nine [fixture:reply=Nueve]')
+        def both():
+            return all(any((e['doc'] or {}).get('phase') == 'answered' for e in g.mine(t)) for t in (g.topic, other))
+        wait('both answers in the stream', both)
+        x.restart()
+        y.restart()
+        x.say('Eight again [fixture:reply=Ocho otra vez]')
+        y.say('Nine again [fixture:reply=Nueve otra vez]')
+        def twice():
+            return all(sum((e['doc'] or {}).get('phase') == 'answered' for e in g.mine(t)) == 2 for t in (g.topic, other))
+        wait('both second answers in the stream', twice)
+        for topic, texts in ((g.topic, ['Eight', 'Ocho', 'Eight again', 'Ocho otra vez']),
+                             (other, ['Nine', 'Nueve', 'Nine again', 'Nueve otra vez'])):
+            events = g.mine(topic)
+            originals = [e['text'].split(' [')[0] for e in events if e['kind'] == 'original']
+            replies = [e['text'] for e in events if e['kind'] == 'reply']
+            assert originals == texts[0::2], (topic, kinds(events))
+            assert len(replies) == 2 and all(t in r for t, r in zip(texts[1::2], replies)), (topic, replies)
+            assert [(i['role'], i.get('receipt')) for i in g.thread(events)] == [
+                ('user', 'done'), ('assistant', None)] * 2, g.thread(events)
+        keys = [(source, key, kind) for _, source, key, kind, _, _ in g.rows()]
+        assert len(keys) == len(set(keys)), keys
+        assert {k.split('/', 2)[1] for _, k, _ in keys} == {f'{CHAT}:{THREAD}', f'{CHAT}:{THREAD + 1}'}, keys
+
+
+MARKER = 'internal-request-marker-2967'
+
+
+def internal_hidden():
+    with Gateway() as g, rig(g, cross_engine=True) as x:
+        x.flag('admit', x.key, 'old', 'session_request', 'return', 'instruction:i1', json.dumps({
+            'instruction': 'i1', 'text': f'Private request {MARKER} [fixture:reply=internal-answer-2967]',
+            'from': f'{CHAT}:7', 'from_name': 'Integradora', 'obligation': 'ob1', 'parent': None}))
+        wait('the internal request answered', lambda: [o for o in x.observe()['originals']
+                                                      if MARKER in o['text'] and o['outcome'] == 'settled'])
+        x.say('Mine [fixture:reply=Visible,private=200]')
+        wait('the answer in the stream', lambda: any(
+            (e['doc'] or {}).get('phase') == 'answered' for e in g.mine()))
+        obs = x.observe()
+        internal = {a['turn'] for o in obs['originals'] if MARKER in o['text'] for a in o['attempts']}
+        mine = {a['turn'] for o in obs['originals'] if o['text'].startswith('Mine') for a in o['attempts']}
+        assert internal and not internal & mine, (internal, mine)
+        rows = g.rows()
+        texts = [text or '' for *_, text, _ in rows]
+        assert not any(MARKER in t or 'internal-answer-2967' in t for t in texts), rows
+        assert not any('Private note for 200' in t for t in texts), rows
+        assert not any(json.loads(doc or '{}').get('local_turn') in internal for *_, doc in rows), rows
+        assert any(t.startswith('Mine') for t in texts) and any('Visible' in t for t in texts), rows
+        assert [(i['role'], i.get('receipt')) for i in g.thread()] == [('user', 'done'), ('assistant', None)], g.thread()
+
+
+def unbound():
+    with Gateway(creator=200) as g, rig(g) as x:
+        assert g.topic is None, g.topics
+        x.say('Nobody may read this here [fixture:reply=Nor this]')
+        wait('the answer on Telegram', lambda: x.texts('Nor this'))
+        o = wait('settled', lambda: [o for o in x.observe()['originals'] if o['outcome'] == 'settled'])
+        assert o, o
+        time.sleep(3)
+        assert g.rows() == [], g.rows()
+        assert [e for e in g.stream() if e['session_id'] == g.moved] == []
+
+
+def quota_retry():
+    with Gateway() as g, rig(g) as x:
+        x.say('Needs quota [fixture:quota_once,hold]')
+        wait('the quota notice on Telegram', lambda: x.texts('quota'))
+
+        def retried():
+            [o] = [o for o in x.observe()['originals'] if o['text'].startswith('Needs quota')]
+            turns = [a['turn'] for a in o['attempts']]
+            return turns if len(turns) >= 2 and o['outcome'] == 'in_flight' else None
+        turns = wait('the retry running', retried)
+
+        def working():
+            [user] = [i for i in g.thread() if i['role'] == 'user']
+            return user if user.get('turn') == turns[-1] else None
+        # The retry is the original's own status in its own turn, not the
+        # refused turn's phase again.
+        user = wait('the message on its retry turn', working)
+        assert user.get('receipt') == 'working', user
+        x.say('/stop', control={'command': '/stop', 'args': ''})
+        g.until('the retry interrupted', lambda m: any(
+            (e['doc'] or {}).get('status') == 'interrupted' and (e['doc'] or {}).get('local_turn') == turns[-1]
+            for e in m))
+        [user] = [i for i in g.thread() if i['role'] == 'user']
+        assert user.get('receipt') != 'done', user
+
+
+def notice_on_turn():
+    tunables = {'turn_deadline_ms': 1500, 'interrupt_grace_ms': 400, 'retry_backoff_ms': 400}
+    with Gateway() as g, rig(g, core=tunables) as x:
+        x.say('Work without a sign [fixture:hold]')
+        events = g.until('the deadline notice and the turn ended', lambda m: any(
+            e['kind'] == 'reply' and (e['doc'] or {}).get('kind') == 'notice' for e in m) and any(
+            (e['doc'] or {}).get('status') == 'interrupted' for e in m))
+        assert not [e for e in events if (e['doc'] or {}).get('kind') == 'answer'], kinds(events)
+        # What the app showed at every moment: the notice answers nothing.
+        for end in range(1, len(events) + 1):
+            [user] = [i for i in g.thread(events[:end]) if i['role'] == 'user']
+            assert user.get('receipt') != 'done', (end, user, kinds(events[:end]))
+        notice = next(i for i, e in enumerate(events) if (e['doc'] or {}).get('kind') == 'notice')
+        assert events[notice]['doc']['local_turn'] is None, events[notice]
+
+
 if __name__ == '__main__':
     assert OLD, 'usage: j_app_stream.py <daimon-entry> <daimon-reference-adapter> <telecodex (release)>'
     run([("S1 a moved topic's message and answer reach the Mini App", answered),
          ("S2 a Stop's interrupted turn reaches the stream", stopped),
          ('S3 a restart adds nothing; a later turn follows in order', restarted),
-         ("S4 only the moved topic's session, never the old engine's sources", isolated)])
+         ("S4 only the moved topic's session, never the old engine's sources", isolated),
+         ('S5 two entries with the same local ids each keep their topic, across restarts', two_entries),
+         ('S6 an internal request and a part for another human are never copied', internal_hidden),
+         ('S7 a topic without the paired human\'s binding gets no row', unbound),
+         ('S8 a retry in a later turn is its own status, not the refused turn', quota_retry),
+         ('S9 a notice on a turn completes nothing', notice_on_turn)])

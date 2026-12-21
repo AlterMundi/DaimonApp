@@ -180,7 +180,10 @@
       const item = { id: "stream:" + event.seq, seq: event.seq, stream: true, source: event.source, kind: "message",
         role: "assistant", text, timestamp: event.at, more: (event.text || "").length >= TEXT_BOUND };
       const turn = key(d.local_turn);
-      if (turn && event.source !== "topic_publications") { item.turn = turn; replyTurns.add(turn); }
+      // A core notice (a quota refusal, a stop) answers nothing: only an
+      // answer completes its turn's originals.
+      const answers = event.source !== "core_deliveries" || d.kind === "answer" || d.kind === "file";
+      if (turn && event.source !== "topic_publications" && answers) { item.turn = turn; replyTurns.add(turn); }
       if (d.console === true) item.console = true;
       if (TURN_REPLIES.has(event.source)) {
         item.turn_reply = true;
