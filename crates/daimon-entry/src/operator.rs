@@ -301,6 +301,17 @@ fn request(args: &[String]) -> Result<(&String, &'static str, Value), (i32, Stri
             target = RENEW_FILE;
         }
     }
+    // Whatever goes, it must fit a request: a reason or session too long is said here, not by the entry.
+    let size = body.to_string().len();
+    if size > http::MAX_BODY {
+        return Err((
+            2,
+            format!(
+                "the request is {size} bytes, over the {} an entry takes, without the seed: shorten --reason",
+                http::MAX_BODY
+            ),
+        ));
+    }
     Ok((path, target, body))
 }
 
@@ -708,6 +719,12 @@ mod tests {
         assert_eq!(request(&a).unwrap_err().0, 2);
         let a = args(&dir.path().display().to_string());
         assert_eq!(request(&a).unwrap_err().0, 2);
+        // A reason too long for any request: refused before anything is sent.
+        let mut a = args(&escaped);
+        a[2] = "r".repeat(http::MAX_BODY);
+        let (code, message) = request(&a).unwrap_err();
+        assert_eq!(code, 2);
+        assert!(message.contains("shorten --reason"), "{message}");
     }
 
     /// Review r8: an entry from before `/v1/renew-file` answers it 404 (as
