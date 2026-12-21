@@ -64,10 +64,6 @@ pub struct Gated {
 
 /// Applies one observation to its source's state (design §9.1): returns the
 /// occurrences it yields. A failed or incomplete read never clears an item.
-///
-/// # Panics
-///
-/// Never: an item listed from the state is still in it.
 pub fn observe(state: &mut SourceState, config: &SourceConfig, o: &Observation) -> Gated {
     let mut out = Gated::default();
     let h = &mut state.health;
@@ -108,7 +104,9 @@ pub fn observe(state: &mut SourceState, config: &SourceConfig, o: &Observation) 
             .map(|(k, _)| k.clone())
             .collect();
         for k in gone {
-            let item = state.items.get_mut(&k).expect("listed");
+            let Some(item) = state.items.get_mut(&k) else {
+                continue;
+            };
             item.open = false;
             item.transition += 1;
             item.seen_at = o.at;
@@ -363,14 +361,10 @@ fn share(body: &Body, source: &str) -> (usize, usize) {
 }
 
 /// Signals each recorded gap as its own occurrence once its share has room.
-///
-/// # Panics
-///
-/// Never: a source listed from the state is still in it.
 pub fn signal_gaps(body: &mut Body, limits: BacklogLimits) {
     let sources: Vec<String> = body.sources.keys().cloned().collect();
     for source in sources {
-        let Some(gap) = body.sources[&source].gap.clone() else {
+        let Some(gap) = body.sources.get(&source).and_then(|s| s.gap.clone()) else {
             continue;
         };
         let occ = Occurrence {
@@ -395,7 +389,9 @@ pub fn signal_gaps(body: &mut Body, limits: BacklogLimits) {
             continue;
         }
         body.backlog.push(occ);
-        let state = body.sources.get_mut(&source).expect("listed");
+        let Some(state) = body.sources.get_mut(&source) else {
+            continue;
+        };
         state.gap = None;
         state.backlog_full = false;
     }

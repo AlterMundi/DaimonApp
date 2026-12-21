@@ -144,10 +144,6 @@ fn expect(record: Option<&ModuleRecord>, epoch: u64) -> ModuleExpect {
 /// Creates the record (a state-only commit) or adopts a changed
 /// configuration: the state of sources no longer configured is forgotten.
 /// The record afterwards.
-///
-/// # Panics
-///
-/// Never: the record exists once the commit returned.
 pub fn prepare(
     core: &mut Core,
     now: Timestamp,
@@ -183,9 +179,8 @@ pub fn prepare(
             charge: None,
         },
     )?;
-    Ok(core
-        .module_record(&conv, MODULE)
-        .expect("committed just now"))
+    core.module_record(&conv, MODULE)
+        .ok_or_else(|| StepError::Body("the record is absent after its commit".into()))
 }
 
 /// What became of a pending batch's original, if anything final.
@@ -206,7 +201,7 @@ fn settle(core: &Core, conv: &ConversationId, body: &mut Body, now: u64) -> Opti
     let pending = body.pending.as_ref()?;
     let (_, phase, _) = core.original_by_dedup(conv, &pending.dedup)?;
     let review = review(&phase)?;
-    let batch = body.pending.take().expect("pending");
+    let batch = body.pending.take()?;
     let settled = Settled {
         batch: batch.id.clone(),
         dedup: batch.dedup.clone(),
