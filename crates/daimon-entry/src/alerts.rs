@@ -168,13 +168,20 @@ pub(crate) struct Pending {
     pub stage: Stage,
     /// The projection.
     pub payload: Value,
-    /// The general's notice (None: no general).
+    /// The general's notice (None: no general was configured when the stage
+    /// was decided).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notice: Option<Value>,
+    /// The general it is for, as decided with the stage: never redirected
+    /// when the configuration names another one later (the journal's key is
+    /// per conversation), nor dropped while it is absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to: Option<String>,
     /// The service's receipt matched it.
     #[serde(default)]
     pub accepted: bool,
-    /// The general's owner journaled it (or there is no general).
+    /// The general's owner journaled it, or no general was configured when
+    /// the stage was decided.
     #[serde(default)]
     pub told: bool,
 }
@@ -184,6 +191,10 @@ pub(crate) struct Pending {
 pub(crate) struct GoalChain {
     pub revision: u64,
     pub session: String,
+    /// When the first failure of the uninterrupted chain finished (ms), as
+    /// the history shows it: a completed continuation after it starts
+    /// another chain, also one seen only after a restart.
+    pub first_failure: u64,
     pub since_ms: u64,
 }
 
@@ -282,29 +293,49 @@ pub(crate) fn failing(
     if conv.is_some_and(|c| c.loop_paused.is_some()) || goal.is_some_and(|g| g.braked.is_some()) {
         out.insert(Kind::LoopBrake, "loop_brake".into());
     }
-    // The chain of the active goal's own failed continuations, from its
-    // first observation; a new revision or session supersedes it.
-    let why = goal.and_then(|g| {
-        let last = finished.iter().rev().find(|(t, _, _)| {
-            t.continuation && t.goal_revision == Some(g.revision) && t.session == g.session
-        })?;
-        Some((g, failed(last.1)?))
+    // The uninterrupted chain of the active goal's own failed
+    // continuations (its revision, its session; stops are neutral, a
+    // completed one ends it), counted from its first observation. Another
+    // chain (a new revision or session, or a completion in between, also one
+    // only the history shows) starts a fresh interval; an episode open for
+    // the chain before resolves first.
+    let chain = goal.and_then(|g| {
+        let mut why = None;
+        let mut first = None;
+        for (t, r, at) in finished.iter().rev() {
+            if !(t.continuation && t.goal_revision == Some(g.revision) && t.session == g.session) {
+                continue;
+            }
+            match count(r) {
+                Count::Failed(w) => {
+                    why.get_or_insert(w);
+                    first = Some(*at);
+                }
+                Count::Completed => break,
+                Count::Neutral => {}
+            }
+        }
+        Some((g, why?, first?))
     });
-    match why {
-        Some((g, why)) => {
-            let same = state
-                .goal
-                .as_ref()
-                .is_some_and(|c| c.revision == g.revision && c.session == g.session.as_str());
-            if !same {
+    match chain {
+        Some((g, why, first)) => {
+            let same = state.goal.as_ref().is_some_and(|c| {
+                c.revision == g.revision
+                    && c.session == g.session.as_str()
+                    && c.first_failure == first
+            });
+            let fresh = !same;
+            if fresh {
                 state.goal = Some(GoalChain {
                     revision: g.revision,
                     session: g.session.as_str().to_string(),
+                    first_failure: first,
                     since_ms: now_ms,
                 });
             }
             let since = state.goal.as_ref().map_or(now_ms, |c| c.since_ms);
-            if now_ms.saturating_sub(since) >= goal_after_ms {
+            let resolving = fresh && state.active.contains_key(&Kind::GoalRecovery);
+            if !resolving && now_ms.saturating_sub(since) >= goal_after_ms {
                 out.insert(Kind::GoalRecovery, why);
             }
         }
@@ -509,6 +540,7 @@ fn pending(topic: &Topic<'_>, incident: &str, kind: Kind, stage: Stage, payload:
         incident: incident.to_string(),
         kind,
         stage,
+        to: topic.general.map(str::to_string),
         told: notice.is_none(),
         payload,
         notice,
@@ -626,16 +658,21 @@ fn tell_general(flag: &Flag, general: &str, notice: &Value) -> Result<(), String
     }
 }
 
+/// Hands a notice to a general: `(general, notice)`.
+pub(crate) type OfferGeneral<'a> = dyn FnMut(&str, &Value) -> Result<(), String> + 'a;
+
 /// Offers what is owed, in order, to each destination: a delivery waits for
-/// the ones before it there (a resolution never goes before its open). Each
+/// the ones before it there (a resolution never goes before its open). The
+/// general's notices go to the general named with each stage; with no way to
+/// reach it now (`offer_general` None) they wait, and are never marked told
+/// unless journaled. Each
 /// acceptance is checkpointed at once (`checkpoint`, false: not written, and
 /// nothing more is delivered now); a crash before it replays the same
 /// content under the same key. What both destinations took is dropped.
 pub(crate) fn deliver(
-    general: Option<&str>,
     state: &mut State,
     offer_service: &mut dyn FnMut(&Value) -> Result<(), String>,
-    offer_general: &mut dyn FnMut(&str, &Value) -> Result<(), String>,
+    mut offer_general: Option<&mut OfferGeneral<'_>>,
     checkpoint: &mut dyn FnMut(&State) -> bool,
 ) {
     for i in 0..state.outbox.len() {
@@ -663,11 +700,15 @@ pub(crate) fn deliver(
         if state.outbox[i].told {
             continue;
         }
-        let (Some(general), Some(notice)) = (general, state.outbox[i].notice.clone()) else {
-            state.outbox[i].told = true;
-            continue;
+        // Its general, as decided with it; none reachable now: it waits.
+        let (Some(to), Some(notice)) = (state.outbox[i].to.clone(), state.outbox[i].notice.clone())
+        else {
+            break;
         };
-        match offer_general(general, &notice) {
+        let Some(offer) = offer_general.as_mut() else {
+            break;
+        };
+        match offer(&to, &notice) {
             Ok(()) => {
                 state.outbox[i].told = true;
                 if !checkpoint(state) {
@@ -708,13 +749,23 @@ pub(crate) fn load(config: &Config) -> Result<State, String> {
     }
 }
 
+/// Writes the state whole: the new file is synced, renamed into place, and
+/// its directory synced, so a power loss keeps the old or the new one.
 fn save(config: &Config, state: &State) -> Result<(), String> {
     let path = path(config);
     let new = path.with_extension("json.new");
     let body = serde_json::to_vec_pretty(state).map_err(|e| e.to_string())?;
-    std::fs::write(&new, body)
-        .and_then(|()| std::fs::rename(&new, &path))
-        .map_err(|e| e.to_string())
+    let write = || -> std::io::Result<()> {
+        let mut f = std::fs::File::create(&new)?;
+        f.write_all(&body)?;
+        f.sync_all()?;
+        std::fs::rename(&new, &path)?;
+        if let Some(dir) = path.parent() {
+            std::fs::File::open(dir)?.sync_all()?;
+        }
+        Ok(())
+    };
+    write().map_err(|e| e.to_string())
 }
 
 /// The client's loop, for the life of the entry. A decision is written
@@ -736,6 +787,20 @@ pub(crate) fn run(
         general,
     };
     // A state read at start may hold deliveries owed: written as it is.
+    // Notices decided for another general still go there (#1848 r2).
+    for p in state
+        .outbox
+        .iter()
+        .filter(|p| !p.told && p.to.as_deref() != general)
+    {
+        eprintln!(
+            "daimon-entry: alert {} ({}) is still owed to {}, the general when it was decided; the configuration now names {}",
+            p.incident,
+            p.stage.name(),
+            p.to.as_deref().unwrap_or("none"),
+            general.unwrap_or("none")
+        );
+    }
     let mut dirty = false;
     loop {
         let invalid = identity.and_then(|i| i.invalid());
@@ -773,10 +838,9 @@ pub(crate) fn run(
         }
         let mut unwritten = false;
         deliver(
-            general,
             &mut state,
             &mut |p| publish(a, p),
-            &mut |g, n| tell_general(flag, g, n),
+            Some(&mut |g, n| tell_general(flag, g, n)),
             &mut |s| match save(config, s) {
                 Ok(()) => true,
                 Err(e) => {
@@ -792,10 +856,14 @@ pub(crate) fn run(
 }
 
 /// The entry refuses to start for its standing identity (no valid revision
-/// to serve): the identity episode is opened, written and offered to the
-/// service before the refusal, so it is not silent (#1848). The next start
-/// that serves resolves it; one that refuses again opens nothing new.
-pub(crate) fn startup_refused(config: &Config, a: &AlertsConfig, why: &str) {
+/// to serve): the identity episode is opened, written and offered before the
+/// refusal, so it is not silent (#1848). Called only once this process holds
+/// the conversation's writer lock and the flag names this engine its owner
+/// (a blocked duplicate leaves the serving producer's state alone). The
+/// general is the configured one, as in `run`; what was owed to it before
+/// stays owed. The next start that serves resolves it; one that refuses
+/// again opens nothing new.
+pub(crate) fn startup_refused(config: &Config, a: &AlertsConfig, flag: &Flag, why: &str) {
     let mut state = match load(config) {
         Ok(s) => s,
         Err(e) => {
@@ -803,10 +871,11 @@ pub(crate) fn startup_refused(config: &Config, a: &AlertsConfig, why: &str) {
             return;
         }
     };
+    let id = config.conversation.id.clone();
     let topic = Topic {
-        key: &config.conversation.id,
+        key: &id,
         name: &config.conversation.name,
-        general: None,
+        general: a.general.as_deref().filter(|g| *g != id),
     };
     let mut found = Failing::new();
     found.insert(Kind::Identity, "standing_identity_unreadable".into());
@@ -821,10 +890,9 @@ pub(crate) fn startup_refused(config: &Config, a: &AlertsConfig, why: &str) {
         return;
     }
     deliver(
-        None,
         &mut state,
         &mut |p| publish(a, p),
-        &mut |_, _| Ok(()),
+        Some(&mut |g, n| tell_general(flag, g, n)),
         &mut |s| save(config, s).is_ok(),
     );
 }

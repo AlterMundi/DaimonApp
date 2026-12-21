@@ -326,9 +326,11 @@ a resumed thread the text as a context of its turns, which Codex adds only when 
 changed. The earlier text stays before the new one in the history of Codex and of
 Antigravity (its system prompt gets the new text after the old). A harness that gets
 its identity in the first prompt (Goose) takes it in its next
-native session. There is no Alerts producer in the new core yet, so the incident
-is the notice and the health field; `--identity-check` and `--identity-write` of
-the old engine still validate the same file.
+native session. With `alerts` configured (below), an invalid file is also an
+`identity` episode of the entry's Alerts client, and a start refused for want of
+any valid revision opens it before the refusal. Otherwise the incident is the
+notice and the health field. `--identity-check` and `--identity-write` of the old
+engine still validate the same file.
 
 ## The conversation's role (#1785)
 
@@ -388,6 +390,12 @@ Delivery (`alerts.json`, written whole, then renamed into place):
   progress, so an episode that ends and comes back opens again. Each
   destination takes them in order: a resolution never goes before its open
   there.
+- A notice goes to the general named when its stage was decided (`to`),
+  never redirected when the configuration later names another one, nor
+  marked told unless it was journaled.
+- A start refused for the identity reports only once the entry holds the
+  conversation's writer lock and the flag names it the owner: a blocked
+  duplicate leaves the serving producer's state alone.
 - Each acceptance is written at once. A crash before that replays the same
   content under the same key (the service's upsert, the journal's key).
 - The outbox holds 64. Past that no new episode opens (counted in
@@ -404,12 +412,23 @@ conversation's loop brake or ends a goal's wait. The old engine retains it
 as an attention return. Nothing is sent to the human, and nothing is
 started, retried or replayed. Journey: `tests/core_journeys/j_entry_alerts.py`.
 
-Rollback to an entry without the client: restore the matching entry
-configuration with the binary. Remove `alerts`, `core.automatic_limit` and
-`core.human_goal_limit` (the earlier `Config` and `Tunables` deny unknown
-fields). Keep `alerts.json`: an incident it holds in `active` or `outbox`
-is open at the service. Resolve those (or hand them to the old engine's
-client) before the file is retired.
+Rollback to an entry without the client (for example to 4103bc9b):
+
+1. Quiesce: stop ingress on the affected entries, including the receiving
+   general's, and require #1840's rollback gate (`rollback.safe`) at rest
+   there.
+2. Restore the matching entry configuration with the binary. Remove
+   `alerts`, `core.automatic_limit`, `core.human_goal_limit` and any
+   `core.background_report_ms` (#1846); the earlier `Config` and `Tunables`
+   deny unknown fields.
+3. Keep `alerts.json` and reconcile each destination by actual receipt.
+   An `outbox` row is owed to the service while `accepted` is false (an
+   open not yet accepted, or a resolution) and to its general (`to`) while
+   `told` is false (possibly a stage the service already accepted). An
+   `active` episode is open at the service. Resolve each at the service (the
+   stored revision-2 payload where there is one) and give each general what
+   it is owed, or hand them to the old engine's client, before the file is
+   retired.
 
 ## MCP servers of the owner (#1630)
 

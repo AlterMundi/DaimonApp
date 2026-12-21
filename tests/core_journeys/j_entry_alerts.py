@@ -25,8 +25,12 @@ A6. (#1848) the entry dies right after the service accepted a projection,
     restart replays the same content (one incident, byte-identical offers),
     and the general gets one journal item per stage.
 A7. (#1848) with no valid standing identity the entry still refuses to
-    start, and the identity incident is opened before it does; the next
-    start that serves resolves it.
+    start, and the identity incident is opened before it does, also to the
+    configured general; refused twice, it opens one; the next start that
+    serves resolves it.
+A8. (#1848 r2) a second entry for the same conversation, blocked by the
+    writer lock, with no valid identity, reports nothing and leaves the
+    serving producer's state alone.
 
 usage: j_entry_alerts.py <daimon-test-entry> <daimon-reference-adapter>
 (daimon-entry and daimon-engine-flag are taken from beside them)
@@ -219,27 +223,64 @@ def crash_after_acceptance():
         assert len(told) == 2, told
 
 
+def standing(root):
+    f = root / 'identity.md'
+    f.write_text('You are the test being.\n')
+    f.chmod(0o600)
+    return str(f)
+
+
+def unusable(x):
+    """No valid standing identity at all: the file is group-writable and no
+    revision is kept."""
+    (x.root / 'identity.md').chmod(0o666)
+    (x.root / 'entry' / 'standing-identity.last-valid').unlink(missing_ok=True)
+
+
+def entry_once(x):
+    return subprocess.run([str(BIN / 'daimon-entry'), str(x.root / 'entry.json')], capture_output=True, text=True,
+                          timeout=60)
+
+
 def identity_refusal():
-    def standing(root):
-        f = root / 'identity.md'
-        f.write_text('You are the test being.\n')
-        f.chmod(0o600)
-        return str(f)
-    with Rig(alerts=alerts_config(general=None), standing_identity=standing) as x:
+    with Rig(alerts=alerts_config(), standing_identity=standing) as x:
+        x.flag('assign', GENERAL, 'old')
         x.entry.kill()
         x.entry.wait(10)
-        (x.root / 'identity.md').chmod(0o666)
-        (x.root / 'entry' / 'standing-identity.last-valid').unlink()
-        p = subprocess.run([str(BIN / 'daimon-entry'), str(x.root / 'entry.json')], capture_output=True, text=True,
-                           timeout=60)
-        assert p.returncode != 0, p.stderr
-        assert 'no valid revision is kept' in p.stderr, p.stderr
+        unusable(x)
+        for _ in range(2):
+            p = entry_once(x)
+            assert p.returncode != 0, p.stderr
+            assert 'no valid revision is kept' in p.stderr, p.stderr
         [opened] = [o for o in published(x) if o['phase'] == 'identity']
         assert (opened['revision'], opened['problem_code']) == (1, 'authentication_failed'), opened
+        # The configured general is told, once, also from a refused start.
+        told = [t for t in journal(x, GENERAL) if opened['incident_id'] in t['dedup']]
+        assert len(told) == 1 and told[0]['dedup'].endswith(':open'), told
         (x.root / 'identity.md').chmod(0o600)
         x.start()
         wait('resolved', lambda: any(o['phase'] == 'identity' and o['revision'] == 2 for o in published(x)), 30)
         assert len([o for o in published(x) if o['phase'] == 'identity' and o['revision'] == 1]) == 1
+        wait('the general hears it ended',
+             lambda: any(t['dedup'].endswith(f'{opened["incident_id"]}:resolved') for t in journal(x, GENERAL)), 30)
+
+
+def blocked_duplicate():
+    with Rig(alerts=alerts_config(), standing_identity=standing) as x:
+        x.flag('assign', GENERAL, 'old')
+        state = x.root / 'entry' / 'alerts.json'
+        x.say('Hello')
+        wait('serving', lambda: x.texts('Hello'))
+        unusable(x)
+        before = state.read_text() if state.exists() else None
+        p = entry_once(x)
+        assert p.returncode != 0 and 'one writer only' in p.stderr, p.stderr
+        assert not any('standing_identity_unreadable' in json.dumps(o) for o in published(x)), \
+            'a blocked duplicate reported a startup incident'
+        assert not any('identity_unreadable' in json.dumps(t) for t in journal(x, GENERAL))
+        # The serving producer's own state is its own: no startup episode in it.
+        after = state.read_text() if state.exists() else None
+        assert after is None or 'standing_identity_unreadable' not in after, (before, after)
 
 
 if __name__ == '__main__':
@@ -249,4 +290,5 @@ if __name__ == '__main__':
          ('A4 the loop brake opens an incident; a person lifts it and it resolves', loop_brake),
          ('A5 the receiving general keeps an alert once and its goal stays braked', receiving_general),
          ('A6 a crash after an acceptance replays the same content, one incident', crash_after_acceptance),
-         ('A7 a start refused for the identity opens its incident first', identity_refusal)])
+         ('A7 a start refused for the identity opens its incident first, and tells the general', identity_refusal),
+         ('A8 a duplicate blocked by the writer lock leaves the producer alone', blocked_duplicate)])

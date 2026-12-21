@@ -317,13 +317,12 @@ fn a_decision_written_before_delivery_survives_a_crash_with_one_incident() {
     let disk = written(&state);
     let mut refused_offers = Vec::new();
     deliver(
-        None,
         &mut state,
         &mut |p| {
             refused_offers.push(p.clone());
             Err("refused".into())
         },
-        &mut |_, _| Ok(()),
+        Some(&mut |_, _| Ok(())),
         &mut |_| true,
     );
     let mut state = reread(&disk);
@@ -359,16 +358,15 @@ fn a_crash_after_each_acceptance_replays_the_same_content_under_the_same_key() {
             break;
         }
         deliver(
-            Some("100:7"),
             &mut s,
             &mut |p| {
                 service.push(p.clone());
                 Ok(())
             },
-            &mut |_, n| {
+            Some(&mut |_, n| {
                 general.push(n.clone());
                 Ok(())
-            },
+            }),
             &mut |next| {
                 // Every other checkpoint is lost to a crash.
                 if crashed {
@@ -439,19 +437,18 @@ fn an_episode_that_ends_and_comes_back_during_an_outage_opens_again_in_order() {
                  general: &mut Vec<String>,
                  first: &mut bool| {
         deliver(
-            Some("100:7"),
             state,
             &mut |p| {
                 service.push(format!("{}#{}", p["incident_id"], p["revision"]));
                 Ok(())
             },
-            &mut |_, n| {
+            Some(&mut |_, n| {
                 if std::mem::take(first) {
                     return Err("busy".into());
                 }
                 general.push(n["source"].to_string());
                 Ok(())
-            },
+            }),
             &mut |_| true,
         );
     };
@@ -482,6 +479,7 @@ fn a_full_outbox_defers_new_episodes_visibly_and_keeps_resolutions() {
     for i in 0..MAX_OUTBOX {
         state.outbox.push(Pending {
             incident: format!("x{i}"),
+            to: None,
             kind: Kind::Identity,
             stage: Stage::Open,
             payload: json!({}),
@@ -534,4 +532,179 @@ fn the_general_reads_an_attributed_notice_once_through_the_journal() {
     assert!(text.contains("not human speech"), "{text}");
     assert_eq!(journal[0].payload["module"], "alerts");
     assert_eq!(journal[0].entry, EntryPoint::Alert);
+}
+
+// ---- round 2 ------------------------------------------------------------
+
+/// The review's probe: a refused continuation at 2 000 and 597 000 ms, and
+/// between the samples one completed at 600 000 and another failed at
+/// 601 000. The 602 000 sample starts a fresh interval for that new chain.
+#[test]
+fn a_completed_continuation_between_samples_starts_a_fresh_goal_interval() {
+    let mut state = State::default();
+    let mut o = obs(S1, vec![continuation(1, S1, 1_000, 1, refused())]);
+    o.goals = vec![goal(S1, 1, false)];
+    assert!(!step(&mut state, &o, 2_000).contains_key(&Kind::GoalRecovery));
+    o.turns.push(continuation(2, S1, 596_000, 1, refused()));
+    assert!(!step(&mut state, &o, 597_000).contains_key(&Kind::GoalRecovery));
+    o.turns.push(continuation(3, S1, 600_000, 1, completed()));
+    o.turns.push(continuation(4, S1, 601_000, 1, refused()));
+    assert!(
+        !step(&mut state, &o, 602_000).contains_key(&Kind::GoalRecovery),
+        "a failure one second old was told"
+    );
+    assert_eq!(state.goal.as_ref().map(|c| c.since_ms), Some(602_000));
+    assert!(step(&mut state, &o, 1_202_000).contains_key(&Kind::GoalRecovery));
+}
+
+/// An open goal episode whose chain is broken by a completion (seen only
+/// in the history) resolves before a later chain is told again.
+#[test]
+fn a_broken_chain_resolves_its_open_episode_before_a_recurrence() {
+    let mut state = State::default();
+    let mut o = obs(S1, vec![continuation(1, S1, 1_000, 1, refused())]);
+    o.goals = vec![goal(S1, 1, false)];
+    step(&mut state, &o, 2_000);
+    assert!(step(&mut state, &o, 602_000).contains_key(&Kind::GoalRecovery));
+    o.turns.push(continuation(2, S1, 603_000, 1, completed()));
+    o.turns.push(continuation(3, S1, 604_000, 1, refused()));
+    // Restart: the chain is read back from the history.
+    let mut state = reread(&written(&state));
+    assert!(!step(&mut state, &o, 605_000).contains_key(&Kind::GoalRecovery));
+    assert_eq!(
+        state.outbox.last().map(|p| (p.kind, p.stage)),
+        Some((Kind::GoalRecovery, Stage::Resolved))
+    );
+    assert!(step(&mut state, &o, 1_205_000).contains_key(&Kind::GoalRecovery));
+    let opens = state
+        .outbox
+        .iter()
+        .filter(|p| p.kind == Kind::GoalRecovery && p.stage == Stage::Open)
+        .count();
+    assert_eq!(opens, 2, "the recurrence is a new incident");
+}
+
+/// A notice stays with the general it was decided for: a lost
+/// acknowledgment, then the configuration names another general (or none),
+/// and it is offered again to the first one only.
+#[test]
+fn a_notice_is_never_redirected_to_another_or_dropped_for_an_absent_general() {
+    let mut state = State::default();
+    let mut braked = obs(S1, Vec::new());
+    braked.goals = vec![goal(S1, 1, true)];
+    step(&mut state, &braked, 1_000);
+    assert_eq!(state.outbox[0].to.as_deref(), Some("100:7"));
+    let mut to = Vec::new();
+    deliver(
+        &mut state,
+        &mut |_| Ok(()),
+        Some(&mut |g, _| {
+            to.push(g.to_string());
+            Err("lost acknowledgment".into())
+        }),
+        &mut |_| true,
+    );
+    let disk = written(&state);
+    for general in [Some("100:9"), None] {
+        let mut s = reread(&disk);
+        let topic = Topic {
+            key: KEY,
+            name: "Rewrite",
+            general,
+        };
+        // A new stage is for the general named now.
+        let mut clear = obs(S1, Vec::new());
+        clear.goals = vec![goal(S1, 1, false)];
+        let found = failing(&clear, KEY, None, &mut s, 2_000, 600_000);
+        decide(&alerts(), &topic, &mut s, &found, None, 2_000);
+        assert_eq!(s.outbox[1].to.as_deref(), general);
+        assert_eq!(s.outbox[1].told, general.is_none());
+        deliver(
+            &mut s,
+            &mut |_| Ok(()),
+            Some(&mut |g, _| {
+                to.push(g.to_string());
+                Ok(())
+            }),
+            &mut |_| true,
+        );
+        assert!(s.outbox.is_empty(), "{:?}", s.outbox);
+    }
+    assert!(
+        to.iter().filter(|g| *g == "100:7").count() == 3,
+        "the open went to 100:7 each time: {to:?}"
+    );
+    assert_eq!(to.iter().filter(|g| *g == "100:9").count(), 1, "{to:?}");
+}
+
+/// With no way to reach the general now, a notice waits: it is never
+/// marked told without being journaled.
+#[test]
+fn an_unreachable_general_keeps_its_notices_owed() {
+    let mut state = State::default();
+    let mut braked = obs(S1, Vec::new());
+    braked.goals = vec![goal(S1, 1, true)];
+    step(&mut state, &braked, 1_000);
+    deliver(&mut state, &mut |_| Ok(()), None, &mut |_| true);
+    assert_eq!(state.outbox.len(), 1);
+    assert!(state.outbox[0].accepted && !state.outbox[0].told);
+}
+
+fn config_in(dir: &std::path::Path, general: Option<&str>) -> (Config, AlertsConfig) {
+    let echo = "import json,sys;p=json.load(sys.stdin);print(json.dumps({k:p[k] for k in \
+                ('schema','producer_id','incident_id','revision')}))";
+    let a: AlertsConfig = serde_json::from_value(json!({
+        "command": ["python3", "-I", "-c", echo], "producer_id": "p", "receiving_scope": "s",
+        "resource_ref": "r", "general": general
+    }))
+    .unwrap_or_else(|e| panic!("{e}"));
+    let config: Config = serde_json::from_value(json!({
+        "dir": dir, "adapter": {"program": "a", "profile": "p"},
+        "conversation": {"id": KEY, "name": "Rewrite", "harness": "h"},
+        "flag_store": dir.join("flag.sqlite"), "telegram": "http://127.0.0.1:1/bot",
+        "status": "127.0.0.1:0", "ready_file": dir.join("r"), "human": "100",
+        "being": "b", "embodiment": "e"
+    }))
+    .unwrap_or_else(|e| panic!("{e}"));
+    (config, a)
+}
+
+/// The review's probe: a loop-brake open accepted by the service and still
+/// owed to the configured general; the start is refused for the identity,
+/// twice. Both opens reach the general once each, nothing owed is dropped,
+/// and the service gets one identity incident.
+#[test]
+fn a_refused_start_keeps_and_delivers_what_is_owed_to_the_general() {
+    let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+    let (config, a) = config_in(dir.path(), Some("100:7"));
+    let flag = Flag(std::sync::Mutex::new(
+        daimon_engine_flag::FlagStore::open(&dir.path().join("flag.sqlite"))
+            .unwrap_or_else(|e| panic!("{e}")),
+    ));
+    let mut state = State::default();
+    let mut braked = obs(S1, Vec::new());
+    braked.goals = vec![goal(S1, 1, true)];
+    step(&mut state, &braked, 1_000);
+    state.outbox[0].accepted = true;
+    save(&config, &state).unwrap_or_else(|e| panic!("{e}"));
+    for _ in 0..2 {
+        startup_refused(&config, &a, &flag, "no valid revision is kept");
+    }
+    let journal = flag
+        .with(|s| s.journal(&ConversationKey::new("100:7")))
+        .and_then(Result::ok)
+        .unwrap_or_default();
+    let sources: Vec<_> = journal
+        .iter()
+        .map(|e| e.payload["source"].as_str().unwrap_or_default().to_string())
+        .collect();
+    assert_eq!(sources.len(), 2, "{sources:?}");
+    assert!(sources[0].starts_with("core-loop_brake-") && sources[0].ends_with(":open"));
+    assert!(sources[1].starts_with("core-identity-") && sources[1].ends_with(":open"));
+    let state = load(&config).unwrap_or_else(|e| panic!("{e}"));
+    assert!(state.outbox.is_empty(), "{:?}", state.outbox);
+    assert_eq!(
+        state.active.keys().copied().collect::<Vec<_>>(),
+        [Kind::Identity, Kind::LoopBrake]
+    );
 }

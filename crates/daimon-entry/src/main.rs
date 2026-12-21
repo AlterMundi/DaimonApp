@@ -600,21 +600,10 @@ fn run(config: Config) -> Result<(), String> {
         .standing_identity
         .as_ref()
         .map(|file| Arc::new(identity::Identity::new(file, &config.dir)));
-    let text = match standing.as_ref().map(|i| i.read()).transpose() {
-        Ok(text) => text,
-        Err(e) => {
-            // Not silent: its identity episode is opened first (#1848).
-            if let Some(a) = &config.alerts {
-                alerts::startup_refused(&config, a, &e);
-            }
-            return Err(e);
-        }
-    };
     // A role whose duties cannot be read refuses the start.
     if let Some(role) = &config.role {
         role.duties()?;
     }
-    let text = role::compose(&config, text);
     let key = ConversationKey::new(&config.conversation.id);
     // Opening makes the store when there is none, so it has a path to lock.
     let mut store = FlagStore::open(&config.flag_store).map_err(|e| e.to_string())?;
@@ -638,6 +627,21 @@ fn run(config: Config) -> Result<(), String> {
             ));
         }
     };
+    // No valid standing identity refuses the start. Not silent: holding the
+    // writer lock, and with the flag naming this engine the owner, its
+    // identity episode is opened first (#1848); a blocked duplicate never
+    // gets here.
+    let text = match standing.as_ref().map(|i| i.read()).transpose() {
+        Ok(text) => text,
+        Err(e) => {
+            if let Some(a) = config.alerts.as_ref().filter(|_| !held) {
+                let flag = Flag(Mutex::new(store));
+                alerts::startup_refused(&config, a, &flag, &e);
+            }
+            return Err(e);
+        }
+    };
+    let text = role::compose(&config, text);
     // An earlier process of this entry is gone (the lock says so): its direct
     // admissions for this conversation stop holding anything. Another
     // conversation's admissions belong to its own entry.
