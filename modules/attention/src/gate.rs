@@ -115,6 +115,8 @@ pub fn observe(
             return out;
         }
         Read::Items { items, partial } => (items, partial.clone()),
+        // A cursored inbox is applied by the step ([`crate::inbox::apply`]).
+        Read::Inbox(_) => return out,
     };
     // A field that held a collection and now holds a separate value is a
     // malformed read of that collection: partial, its value never an item
@@ -452,6 +454,13 @@ pub fn retain(body: &mut Body, limits: BacklogLimits, occ: Occurrence) -> bool {
     }
     body.backlog.push(occ);
     true
+}
+
+/// Whether an occurrence fits its source's share as it is (a replayable
+/// source waits instead of losing it).
+pub fn fits(body: &Body, limits: BacklogLimits, occ: &Occurrence) -> bool {
+    let (count, bytes) = share(body, &occ.source);
+    count < limits.max_items && bytes + occ.bytes() <= limits.max_bytes
 }
 
 /// Records an occurrence the share (or the record) could not retain.

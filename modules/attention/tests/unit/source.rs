@@ -4,6 +4,7 @@ fn items(read: &Read) -> (&[ObservedItem], bool) {
     match read {
         Read::Items { items, partial } => (items, partial.is_none()),
         Read::Failed { reason } => panic!("{reason}"),
+        Read::Inbox(_) => panic!("not a report"),
     }
 }
 

@@ -199,6 +199,9 @@ pub struct SourceState {
     /// whole-field value clearing its members (review #1855 r2 §2).
     #[serde(default)]
     pub collections: std::collections::BTreeSet<String>,
+    /// A Matrix inbox's cursor and per-message obligations (#1823 P4).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inbox: Option<crate::inbox::InboxState>,
 }
 
 /// One item's state: its episode and transition numbers are durable, so a

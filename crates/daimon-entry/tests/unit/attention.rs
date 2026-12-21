@@ -110,3 +110,37 @@ fn the_exclusive_right_serializes_its_holders() {
     assert!(rx.recv_timeout(std::time::Duration::from_secs(5)).is_ok());
     let _ = waiter.join();
 }
+
+/// One answering owner per feed (#1823 P4, design §9.4 point 7): a second
+/// holder of the same (being, embodiment, channel) is refused across
+/// handles; another channel is another feed; the lock ends with its holder.
+#[test]
+fn one_answering_owner_per_feed() {
+    let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+    let store = dir.path().join("flag.sqlite");
+    std::fs::write(&store, b"").unwrap_or_else(|e| panic!("{e}"));
+    let feed = ("dm:being:v1:me", "embodiment:me", "tribe");
+    let held = answering_lock(&store, feed).unwrap_or_else(|e| panic!("{e}"));
+    let refused = answering_lock(&store, feed).err().unwrap_or_default();
+    assert!(refused.contains("another process answers"), "{refused}");
+    let other = answering_lock(&store, ("dm:being:v1:me", "embodiment:me", "general"));
+    assert!(other.is_ok());
+    drop(held);
+    assert!(answering_lock(&store, feed).is_ok());
+}
+
+#[test]
+fn an_inbox_source_is_validated_at_load() {
+    let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+    let mut v = base(dir.path());
+    v["sources"] = json!([{"id": "tribe", "kind": "matrix_inbox",
+        "command": ["/usr/bin/matrix_operator", "--binding", "/b"],
+        "owner": {"being_ref": "dm:being:v1:me", "embodiment_id": "embodiment:me"},
+        "channel_id": "tribe", "every_crossing": true}]);
+    assert!(parse(&v).is_ok(), "{:?}", parse(&v));
+    v["sources"][0]["command"] = json!(["relative/operator"]);
+    assert!(parse(&v).is_err());
+    v["sources"][0]["command"] = json!(["/usr/bin/x"]);
+    v["sources"][0]["exclude"] = json!(["not-a-uuid"]);
+    assert!(parse(&v).is_err());
+}

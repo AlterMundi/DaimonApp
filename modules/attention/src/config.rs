@@ -72,6 +72,39 @@ pub enum SourceKind {
         /// What the conversation reads at each slot.
         text: String,
     },
+    /// The being's Matrix inbox (#1823 P4): one owner-selected channel read
+    /// page by page through the configured `matrix_operator` command
+    /// (`--inbox`, `daimon.matrix-inbox-page/v1`), from the cursor committed
+    /// with what was retained. Replayable: nothing is lost to backpressure.
+    MatrixInbox {
+        /// The host command (absolute program path, then its arguments);
+        /// the entry appends `--inbox`, `--respond` or `--response-status`.
+        command: Vec<String>,
+        /// The answering owner: the body whose inbox is read.
+        owner: InboxOwner,
+        /// The channel.
+        channel_id: String,
+        /// Each host call's deadline, in milliseconds.
+        #[serde(default = "host_timeout")]
+        timeout_ms: u64,
+        /// Message ids never offered (the old engine's exclusions).
+        #[serde(default)]
+        exclude: Vec<String>,
+    },
+}
+
+/// A Matrix body: the inbox owner, an author.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InboxOwner {
+    /// `dm:being:v1:…`.
+    pub being_ref: String,
+    /// The embodiment.
+    pub embodiment_id: String,
+}
+
+fn host_timeout() -> u64 {
+    10_000
 }
 
 /// One source of a conversation.
@@ -326,6 +359,7 @@ impl AttentionConfig {
                 && matches!(
                     s.kind,
                     SourceKind::Schedule { .. }
+                        | SourceKind::MatrixInbox { .. }
                         | SourceKind::ReportFile {
                             projection: Projection::Whole,
                             ..
@@ -337,9 +371,14 @@ impl AttentionConfig {
                     s.id
                 ));
             }
-            if s.remind_after_ms.is_some() && matches!(s.kind, SourceKind::Schedule { .. }) {
+            if s.remind_after_ms.is_some()
+                && matches!(
+                    s.kind,
+                    SourceKind::Schedule { .. } | SourceKind::MatrixInbox { .. }
+                )
+            {
                 return Err(format!(
-                    "source {}: a schedule has no open items to remind",
+                    "source {}: a schedule or an inbox has no open items to remind",
                     s.id
                 ));
             }
@@ -373,6 +412,22 @@ impl AttentionConfig {
                             s.id
                         ));
                     }
+                }
+                SourceKind::MatrixInbox {
+                    command,
+                    owner,
+                    channel_id,
+                    timeout_ms,
+                    exclude,
+                } => {
+                    crate::inbox::validate(
+                        &s.id,
+                        command,
+                        owner,
+                        channel_id,
+                        *timeout_ms,
+                        exclude,
+                    )?;
                 }
                 SourceKind::Schedule {
                     every_ms,

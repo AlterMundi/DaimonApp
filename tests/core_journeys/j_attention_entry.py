@@ -26,11 +26,24 @@ A8. A restart while attention work runs neither replays nor loses it.
 A9. A schedule source offers its slots on the production entry.
 A10. When the conversation moves away, attention reports off at once,
     writes nothing more, and the old producer may be released.
+A11. A Matrix inbox (#1823 P4, through a fake matrix_operator): a peer
+    message is offered once under its id, a self-authored one never; a
+    restart neither replays nor loses (the cursor is committed with what
+    was retained).
+A12. A reply whose dispatch is ambiguous is reserved, sent once, left
+    uncertain, inspected and reconciled by its receipt; asking again never
+    sends it twice.
+A13. A second answering owner of the same feed is refused across
+    processes: while another process holds the feed's lock, attention stays
+    off with the reason; released, it starts.
 
 usage: j_attention_entry.py <daimon-test-entry> <daimon-reference-adapter>
 (daimon-entry and daimon-engine-flag are taken from beside them)
 """
+import fcntl
+import hashlib
 import json
+import os
 import secrets
 import subprocess
 import time
@@ -71,9 +84,89 @@ def attention_with(*extra):
     return make
 
 
+ME = {'being_ref': 'dm:being:v1:me', 'embodiment_id': 'embodiment:me'}
+PEER = {'being_ref': 'dm:being:v1:peer', 'embodiment_id': 'embodiment:peer'}
+
+# The host command of `matrix_inbox`: pages from matrix.json; --respond
+# records the send first and exits 1 when `ambiguous` is set (the effect
+# landed, the outcome is unknown); --response-status finds recorded sends.
+FAKE_OPERATOR = r'''#!/usr/bin/env python3
+import hashlib, json, os, pathlib, sys, uuid
+root = pathlib.Path(__file__).resolve().parent.parent
+mode, value = sys.argv[-1], json.loads(sys.stdin.read())
+state = json.loads((root / 'matrix.json').read_text())
+def receipt(send, parent):
+    return {"schema": "daimon.matrix-response-outcome/v1", "send_id": send,
+            "parent_message_id": parent["message_id"],
+            "delivery": {"send_id": send, "message_id": str(uuid.uuid5(uuid.NAMESPACE_OID, send)),
+                         "message_hash": hashlib.sha256(send.encode()).hexdigest()}}
+if mode == "--inbox":
+    after, limit = value["after"], value["limit"]
+    items = [i for i in state["items"] if i["inbox_sequence"] > after][:limit]
+    print(json.dumps({"schema": "daimon.matrix-inbox-page/v1", "source": value["source"],
+        "channel_id": value["channel_id"], "after": after,
+        "next_cursor": items[-1]["inbox_sequence"] if items else after,
+        "page_full": len(items) == limit, "items": items, "meaning": "journey fixture"}))
+elif mode == "--respond":
+    state["sends"].append(value["send_id"])
+    tmp = root / "matrix.json.tmp"
+    tmp.write_text(json.dumps(state))
+    os.replace(tmp, root / "matrix.json")
+    if state.get("ambiguous"):
+        sys.exit(1)
+    print(json.dumps(receipt(value["send_id"], value["parent"])))
+elif mode == "--response-status":
+    if value["send_id"] not in state["sends"]:
+        sys.exit(1)
+    print(json.dumps(receipt(value["send_id"], value["parent"])))
+else:
+    sys.exit(2)
+'''
+
+
+def uuid(n):
+    return f'00000000-0000-4000-8000-{n:012x}'
+
+
+def message(seq, author, text):
+    return {'inbox_sequence': seq, 'message_id': uuid(seq), 'message_hash': f'{seq:064x}',
+            'author': author, 'thread_id': uuid(1000 + seq), 'destination': None,
+            'response_context': None, 'coordination': None, 'text': text, 'state': 'available'}
+
+
+def matrix(root, items=None, **over):
+    path = root / 'matrix.json'
+    state = json.loads(path.read_text()) if path.exists() else {'items': [], 'sends': []}
+    if items is not None:
+        state['items'] = items
+    state.update(over)
+    tmp = root / 'matrix.json.new'
+    tmp.write_text(json.dumps(state))
+    os.replace(tmp, path)
+    return state
+
+
+def attention_inbox(root):
+    config = attention_with()(root)
+    (root / 'bin').mkdir(exist_ok=True)
+    fake = root / 'bin' / 'matrix_operator'
+    fake.write_text(FAKE_OPERATOR)
+    fake.chmod(0o755)
+    matrix(root, [])
+    config['sources'].append({'id': 'tribe', 'kind': 'matrix_inbox', 'command': [str(fake)],
+                              'owner': ME, 'channel_id': 'tribe', 'timeout_ms': 5000,
+                              'every_crossing': True})
+    return config
+
+
+def feed_lock(root):
+    digest = hashlib.sha256(f"{ME['being_ref']}\n{ME['embodiment_id']}\ntribe".encode()).hexdigest()
+    return f"{os.path.realpath(root / 'flag.sqlite')}.answering-{digest[:16]}.lock"
+
+
 class Entry(Rig):
-    def __init__(self, *extra):
-        super().__init__(attention=attention_with(*extra), control_secret=secret)
+    def __init__(self, *extra, config=None):
+        super().__init__(attention=config or attention_with(*extra), control_secret=secret)
 
     def health(self):
         with urllib.request.urlopen(self.status + '/v1/health', timeout=10) as r:
@@ -317,6 +410,71 @@ def ownership_lost():
         x.flag('release-hold', KEY, 'old', '1')
 
 
+def offered(x, text):
+    return [o for o in x.attention_originals() if text in o['text']]
+
+
+def inbox_health(x):
+    return x.health().get('sources', {}).get('tribe', {}).get('inbox') or {}
+
+
+def inbox_once():
+    with Entry(config=attention_inbox) as x:
+        matrix(x.root, [message(1, PEER, 'first question'), message(2, ME, 'my own words')])
+        proven(x)
+        [o] = wait('the peer message offered', lambda: offered(x, 'first question'))
+        assert uuid(1) in o['text'] and 'dm:being:v1:peer' in o['text'], o['text']
+        wait('reviewed', lambda: inbox_health(x).get('reviewed') == 1 and inbox_health(x))
+        assert inbox_health(x)['cursor'] == 2 and inbox_health(x)['own'] == 1, inbox_health(x)
+        x.restart()
+        matrix(x.root, [message(1, PEER, 'first question'), message(2, ME, 'my own words'),
+                        message(3, PEER, 'second question')])
+        wait('the new message offered', lambda: offered(x, 'second question'))
+        wait('reviewed', lambda: inbox_health(x).get('reviewed') == 2 and inbox_health(x))
+        time.sleep(1.5)
+        assert len(offered(x, 'first question')) == 1, 'replayed after the restart'
+        assert len(offered(x, 'second question')) == 1
+        assert not offered(x, 'my own words'), 'a self-authored message was offered'
+        assert inbox_health(x)['cursor'] == 3
+
+
+def ambiguous_reply():
+    with Entry(config=attention_inbox) as x:
+        matrix(x.root, [message(1, PEER, 'will you answer?')])
+        proven(x)
+        wait('offered', lambda: offered(x, 'will you answer?'))
+        matrix(x.root, ambiguous=True)
+        p = x.cli('reply', '--source', 'tribe', '--message', uuid(1), '--text', 'yes, here')
+        assert p.returncode == 0, (p.stdout, p.stderr)
+        out = json.loads(p.stdout)
+        assert out['fresh'] and out['state']['state'] == 'uncertain', out
+        assert matrix(x.root)['sends'] == [out['send_id']]
+        # Asked again with the same text: the reservation, never a resend.
+        p = x.cli('reply', '--source', 'tribe', '--message', uuid(1), '--text', 'yes, here')
+        assert p.returncode == 0 and not json.loads(p.stdout)['fresh'], p.stdout
+        # Another text while it is uncertain is refused.
+        assert x.cli('reply', '--source', 'tribe', '--message', uuid(1), '--text', 'other').returncode != 0
+        # The tick inspects it and its receipt reconciles it.
+        wait('reconciled by its receipt', lambda: inbox_health(x).get('replies', {}).get('sent') == 1)
+        assert 'reply_uncertain:tribe' not in x.health()['reasons'], x.health()['reasons']
+        assert matrix(x.root)['sends'] == [out['send_id']], 'sent twice'
+
+
+def one_answering_owner():
+    with Entry(config=attention_inbox) as x:
+        fd = os.open(feed_lock(x.root), os.O_CREAT | os.O_WRONLY, 0o600)
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            x.say('Keep an eye on the incidents for me')
+            x.imported()
+            x.flag('publish-hold', KEY, 'old', '1', BINDING)
+            x.off_because('another process answers the Matrix feed tribe')
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            os.close(fd)
+        x.active()
+
+
 run([
     ('J6-E A1 attention stays off until the transfer proof, each refusal named', off_until_proven),
     ('J6-E A2 on the proof: the baseline and a reword silent, a change once, the old producer held', active_on_proof),
@@ -328,4 +486,7 @@ run([
     ('J6-E A8 a restart while attention works neither replays nor loses it', restart_with_work),
     ('J6-E A9 a schedule source offers its slots', schedule),
     ('J6-E A10 ownership lost: attention off at once, nothing more written, the old producer freed', ownership_lost),
+    ('J6-E A11 an inbox message is offered once under its id; a restart neither replays nor loses', inbox_once),
+    ('J6-E A12 an ambiguous Matrix reply is reconciled by its receipt, never sent twice', ambiguous_reply),
+    ('J6-E A13 a second answering owner of the same feed is refused across processes', one_answering_owner),
 ])

@@ -32,6 +32,7 @@ pub mod config;
 pub mod driver;
 pub mod gate;
 pub mod health;
+pub mod inbox;
 mod schedule;
 pub mod source;
 pub mod state;

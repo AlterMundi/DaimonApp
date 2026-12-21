@@ -314,6 +314,97 @@ imported and verified it, then handed the work forward again).
   nor loses, a schedule offers its slots, and ownership loss turns attention
   off at once.
 
+### The Matrix inbox (#1823 P4, `modules/attention/src/inbox.rs`)
+
+A `matrix_inbox` source reads the being's inbox through the configured
+`matrix_operator` command. It ports the old engine's `read_inbox` and
+`retain_on`, with each message's obligations kept in the attention record.
+
+```json
+{"id": "tribe", "kind": "matrix_inbox",
+ "command": ["/abs/python3", "/abs/scripts/matrix_operator.py", "--binding", "/abs/binding.json",
+             "--native-connection", "/abs/connection.json"],
+ "owner": {"being_ref": "dm:being:v1:…", "embodiment_id": "…"},
+ "channel_id": "tribe", "timeout_ms": 10000, "exclude": ["<message id>", "…"],
+ "every_crossing": true}
+```
+
+- **Reading.**
+  - Pages (`--inbox`, `daimon.matrix-inbox-page/v1`, three items) are read
+    from the cursor committed in the record, up to four pages a tick.
+  - A page counts only when it starts at that cursor, for the configured
+    owner and channel, with every item valid. Then each original is staged
+    whole by digest and retained, and the cursor advances in the same
+    conditional commit as everything else the step writes.
+  - A failed, stale or invalid read retains nothing and moves nothing.
+- **Offering.**
+  - A retained original is offered as an occurrence keyed by its message id
+    (`attention:<source>:n<seq>:msg:<id>`), with its author and thread. It
+    is labeled an SDK-authenticated peer original, not human speech or
+    execution authority.
+  - Self-authored and excluded originals are counted and passed, never
+    offered.
+  - The inbox is replayable, so it never records a gap. An original waits
+    for room in its backlog share. When 64 are retained and unsettled,
+    reading holds (`inbox_held`) and the cursor waits.
+- **Per-message obligations.** Each message records its handling (waiting,
+  retained, offered, reviewed, unreconciled), the mailbox-job phase this
+  implies (pending, taken, retired), and its reply. An interrupted or
+  uncertain batch leaves its originals unreconciled, never offered again on
+  that inference.
+- **Replies.**
+  - `reply` (`POST /v1/attention` `{op: "reply", source, message, text}`, or
+    `daimon-entry attention <config> reply --source ID --message ID --text
+    TEXT`) works in three steps under one direct admission:
+    1. It reserves the reply in the record: a send identity, the text staged
+       by digest, and a deadline.
+    2. It runs `--respond` once, with the original exactly as retained as its
+       parent.
+    3. It records the receipt (sent) or anything else (uncertain).
+  - An uncertain reply is never sent again. Each tick inspects it
+    (`--response-status`) until its receipt reconciles it.
+  - The operator may reconcile it with `reply_reconcile` (`--sent`, or
+    `--unsent` only after its deadline, when no effect can still land) at
+    the current control generation.
+  - Asking again with the same text returns the reservation.
+- **One answering owner per feed.** Attention is active only while this
+  process holds the answering lock of each configured inbox. The lock is
+  keyed by (being, embodiment, channel), in
+  `<flag store>.answering-<16 hex of sha256(being\nembodiment\nchannel)>.lock`
+  beside the writer lock. Another holder keeps attention off with the reason.
+- **Binding.** A configured owner or channel other than the one recorded with
+  the cursor is never read from that cursor (`inbox_owner_mismatch`). A new
+  binding starts from a transfer, never by rebasing.
+- **Transfer** (`daimon.attention-inventory/v2`, the one shape the old
+  engine's export (P6b) produces). An inbox source's inventory carries an
+  `inbox` member; it is required for an inbox source (an empty baseline is
+  explicit: its binding and cursor) and refused on any other source:
+  - the owner, channel and cursor, and the counts of self-authored and
+    excluded originals passed;
+  - each retained original (`message_id`, `inbox_sequence`, `message_hash`,
+    `author`, `thread_id`, `mailbox`) with its `handling`: `unhandled` (the
+    receiver offers it under its message id), `retained` (its `key` names
+    its offer, carried whole in the inventory's `offers`), `unreconciled`
+    (its `key` is a member of the unreconciled `batch` it names: never
+    offered again on that inference) or `reviewed`;
+  - its `job` phase for mail, which must follow its handling (`pending`,
+    `taken`, `retired`);
+  - its page `item` exactly as read (required unless it is reviewed with no
+    open reply), its reply `attempts` and its `reply` (`reserved` or
+    `uncertain` are imported uncertain: inspected, never sent again; `sent`
+    carries its receipt; open replies carry their text).
+  The whole member is checked with the rest of the inventory before
+  anything is written, verified field by field after the import, staged by
+  digest in the entry's attention store, and its open obligations count as
+  work a given-back record keeps until a forward import retires its export.
+
+**Journey** (same file):
+
+- A peer message is offered once and a self-authored one never.
+- A restart neither replays nor loses.
+- An ambiguous reply is reconciled by its receipt and never sent twice.
+- A second answering owner of the feed is refused.
+
 ## One writer
 
 The entry takes an exclusive lock for its conversation key (a file beside the

@@ -117,6 +117,10 @@ pub struct SourceInventory {
     /// The fields seen holding a collection.
     #[serde(default)]
     pub collections: BTreeSet<String>,
+    /// A Matrix inbox's cursor and per-message obligations (#1823 P4):
+    /// required for an inbox source, refused on any other.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inbox: Option<crate::inbox::InboxInventory>,
 }
 
 /// One item's state.
@@ -248,6 +252,23 @@ fn check(inv: &Inventory, config: &AttentionConfig, now: u64) -> Result<(), Step
         )));
     }
     for (id, s) in &inv.sources {
+        let is_inbox = crate::inbox::is_inbox(config, id);
+        match (&s.inbox, config.source(id)) {
+            (Some(i), Some(sc)) if is_inbox => {
+                crate::inbox::check(sc, i, &inv.offers, &inv.unreconciled).map_err(refuse)?;
+            }
+            (None, _) if is_inbox => {
+                return Err(refuse(format!(
+                    "source {id} is a Matrix inbox: its inbox baseline is explicit (its cursor, even with no messages)"
+                )));
+            }
+            (Some(_), _) => {
+                return Err(refuse(format!(
+                    "source {id} is not a Matrix inbox but the inventory gives it one"
+                )));
+            }
+            (None, _) => {}
+        }
         if s.items.len() > MAX_TRACKED {
             return Err(refuse(format!("source {id}: over {MAX_TRACKED} items")));
         }
@@ -410,6 +431,7 @@ fn source_inventory(s: &SourceState) -> SourceInventory {
         last_slot: s.last_slot,
         gap: s.gap.clone(),
         collections: s.collections.clone(),
+        inbox: None,
     }
 }
 
@@ -417,7 +439,11 @@ fn source_inventory(s: &SourceState) -> SourceInventory {
 fn normalized(s: &SourceInventory) -> SourceInventory {
     let mut items = s.items.clone();
     items.sort_by_key(|i| identity(&i.scope, &i.id));
-    SourceInventory { items, ..s.clone() }
+    SourceInventory {
+        items,
+        inbox: None,
+        ..s.clone()
+    }
 }
 
 /// Whether the record may take this inventory, and why not.
@@ -425,7 +451,8 @@ fn may_replace(body: &Body, inv: &Inventory) -> Result<(), StepError> {
     if body.pending.is_some() {
         return Err(refuse("a batch is pending in the record: settle it first"));
     }
-    let work = !body.backlog.is_empty() || !body.unreconciled.is_empty();
+    let work =
+        !body.backlog.is_empty() || !body.unreconciled.is_empty() || crate::inbox::open_work(body);
     match &body.transfer {
         Some(t) if t.given_back.is_some() => {
             let exported = t.given_back.as_ref().and_then(|g| g.exported.as_deref());
@@ -504,6 +531,15 @@ pub fn import(
             )));
         }
     }
+    let mut inboxes = BTreeMap::new();
+    for (id, s) in &inv.sources {
+        if let (Some(i), Some(sc)) = (&s.inbox, config.source(id)) {
+            inboxes.insert(
+                id.clone(),
+                crate::inbox::import(sc, i, now.0, owner, pinner).map_err(refuse)?,
+            );
+        }
+    }
     let mut body = base;
     for (id, s) in &inv.sources {
         body.sources.insert(
@@ -519,6 +555,7 @@ pub fn import(
                 gap: s.gap.clone(),
                 backlog_full: s.gap.is_some(),
                 collections: s.collections.clone(),
+                inbox: inboxes.remove(id),
             },
         );
     }
@@ -646,6 +683,23 @@ pub fn verify(
             .map(source_inventory)
             .unwrap_or_default();
         differs(&mut d, &format!("source {id}"), &have, &normalized(s));
+        if let Some(want) = &s.inbox {
+            let have = match body.sources.get(id).and_then(|s| s.inbox.as_ref()) {
+                None => Err("its inbox is missing".to_string()),
+                Some(i) => {
+                    crate::inbox::export(i, &body.unreconciled, &config.conversation, pinner)
+                }
+            };
+            match have {
+                Ok(have) => differs(
+                    &mut d,
+                    &format!("source {id}'s inbox"),
+                    &have,
+                    &crate::inbox::normalized(want),
+                ),
+                Err(e) => d.push(format!("source {id}'s inbox: {e}")),
+            }
+        }
     }
     differs(
         &mut d,
@@ -748,6 +802,7 @@ pub fn export(
     for (id, s) in &body.sources {
         let work = s.items.values().any(|i| i.open)
             || s.gap.is_some()
+            || s.inbox.is_some()
             || body.backlog.iter().any(|o| &o.source == id);
         if config.source(id).is_none() && work {
             return Err(refuse(format!(
@@ -773,6 +828,19 @@ pub fn export(
             .map_err(|e| refuse(format!("evidence {d} cannot be carried: {e}")))?;
         files.insert(d.clone(), bytes);
     }
+    let mut inboxes = BTreeMap::new();
+    for c in &config.sources {
+        if let Some(i) = body.sources.get(&c.id).and_then(|s| s.inbox.as_ref()) {
+            let carried = crate::inbox::export(i, &body.unreconciled, owner, pinner)
+                .map_err(|e| refuse(format!("source {}'s inbox cannot be carried: {e}", c.id)))?;
+            inboxes.insert(c.id.clone(), carried);
+        } else if crate::inbox::is_inbox(config, &c.id) {
+            return Err(refuse(format!(
+                "source {} is a Matrix inbox with no cursor in the record: nothing to carry it from",
+                c.id
+            )));
+        }
+    }
     // The charges of the window at the give-back: the document does not
     // change with the hour it is exported in.
     let mut charges: Vec<u64> = record
@@ -794,13 +862,13 @@ pub fn export(
             .sources
             .iter()
             .map(|c| {
-                (
-                    c.id.clone(),
-                    body.sources
-                        .get(&c.id)
-                        .map(source_inventory)
-                        .unwrap_or_default(),
-                )
+                let mut s = body
+                    .sources
+                    .get(&c.id)
+                    .map(source_inventory)
+                    .unwrap_or_default();
+                s.inbox = inboxes.remove(&c.id);
+                (c.id.clone(), s)
             })
             .collect(),
         next_seq: body.next_seq,

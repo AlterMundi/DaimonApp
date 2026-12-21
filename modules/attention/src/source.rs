@@ -65,6 +65,10 @@ pub enum Read {
         /// bound): absence and resolutions then prove nothing. None: whole.
         partial: Option<String>,
     },
+    /// Pages of a Matrix inbox and reply receipts (#1823 P4): validated
+    /// and applied by the step against the committed cursor
+    /// ([`crate::inbox`]).
+    Inbox(crate::inbox::InboxRead),
     /// The read failed (never an empty successful read).
     Failed {
         /// Why, for the operator (no private path or I/O detail).
@@ -89,6 +93,10 @@ pub trait Source: Send {
     fn id(&self) -> &str;
     /// Reads it now.
     fn poll(&mut self, now: u64) -> Observation;
+    /// Where the committed record says the next read begins (a cursored
+    /// source: its cursor, whether to hold, what to inspect); taken with
+    /// the snapshot the read is committed against.
+    fn seek(&mut self, _position: &crate::inbox::Position) {}
 }
 
 /// The reader of a configured report file.
@@ -114,7 +122,7 @@ impl ReportFile {
                 pointers: pointers.clone(),
                 projection: *projection,
             }),
-            SourceKind::Schedule { .. } => None,
+            SourceKind::Schedule { .. } | SourceKind::MatrixInbox { .. } => None,
         }
     }
 }

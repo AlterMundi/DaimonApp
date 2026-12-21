@@ -815,6 +815,7 @@ fn run(config: Config) -> Result<(), String> {
             flag.clone(),
             handle.clone(),
             attention::pinner(&config),
+            config.flag_store.clone(),
         ))
     });
     if let Some(att) = attention.clone() {

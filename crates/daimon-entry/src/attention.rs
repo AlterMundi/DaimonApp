@@ -39,12 +39,28 @@
 //! kept in the content store: every batch of the source attaches them.
 //! Controls act on the whole conversation; a `source` scope is refused.
 //!
+//! A `matrix_inbox` source (#1823 P4) adds two things:
+//!
+//! - **One answering owner per feed, across processes.** Attention is
+//!   active only while this process holds the answering lock of each
+//!   configured inbox. The lock is keyed by (being, embodiment, channel) and
+//!   lives beside the flag store, like the writer lock. Another holder keeps
+//!   attention off, with the reason in health.
+//! - **Replies.** A reply is reserved in the record, then dispatched once
+//!   (`--respond`) under the same direct admission (and exclusive right),
+//!   and its outcome is recorded. An ambiguous one is inspected each tick
+//!   and never sent again.
+//!
 //! Status: `GET /v1/attention` (and `/v1/health` → `attention`). Controls
 //! with the operator's secret: `POST /v1/attention` `{op: status | pause |
-//! resume | reconcile | give_back, generation?, batch?, again?}`. CLI:
+//! resume | reconcile | give_back | reply | reply_reconcile, generation?,
+//! batch?, again?, source?, message?, text?, sent?}` (`source` names the
+//! inbox of a reply; it never scopes pause or resume). CLI:
 //! `daimon-entry attention <config.json> status | pause | resume
 //! --generation N | reconcile --batch ID [--again] --generation N |
-//! give-back --generation N` (to the running entry), `import FILE | verify
+//! give-back --generation N | reply --source ID --message ID --text TEXT |
+//! reply-reconcile --source ID --message ID (--sent | --unsent)
+//! --generation N` (to the running entry), `import FILE | verify
 //! FILE | export --generation N --binding B --out FILE` (offline, while the
 //! entry is stopped; the files an inventory names travel in `FILE.files/`)
 //! and `baseline` (what the sources show now, as an inventory's sources).
@@ -55,6 +71,7 @@ use std::time::Duration;
 
 use daimon_attention::AttentionConfig;
 use daimon_attention::driver::{self, Admitted, CoreCall, CoreStep, Ownership, StepError, Stepped};
+use daimon_attention::inbox;
 use daimon_attention::transfer::{self, Binding};
 use daimon_core::host::HostHandle;
 use daimon_core::ids::Timestamp;
@@ -260,8 +277,66 @@ fn keep(store: &Path, hex: &str, bytes: &[u8]) -> Result<(), String> {
 }
 
 enum State {
-    Off { reason: String, checked_at: u64 },
-    Active { epoch: u64, hold: ProducerHold },
+    Off {
+        reason: String,
+        checked_at: u64,
+    },
+    Active {
+        epoch: u64,
+        hold: ProducerHold,
+        /// The answering locks of the configured inboxes, held while active.
+        _answering: Vec<std::fs::File>,
+    },
+}
+
+/// The configured inboxes' answering keys: (being, embodiment, channel).
+fn feeds(config: &AttentionConfig) -> Vec<(String, String, String)> {
+    config
+        .sources
+        .iter()
+        .filter_map(|s| match &s.kind {
+            daimon_attention::SourceKind::MatrixInbox {
+                owner, channel_id, ..
+            } => Some((
+                owner.being_ref.clone(),
+                owner.embodiment_id.clone(),
+                channel_id.clone(),
+            )),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The answering lock of one feed, beside the flag store: one answering
+/// owner per (being, embodiment, channel) across processes (design §9.4
+/// point 7). Its file is named by a digest of the three.
+pub(crate) fn answering_lock(
+    flag_store: &Path,
+    (being, embodiment, channel): (&str, &str, &str),
+) -> Result<std::fs::File, String> {
+    let flag_store = std::fs::canonicalize(flag_store)
+        .map_err(|e| format!("flag store {}: {e}", flag_store.display()))?;
+    let digest = daimon_attention::config::instructions_version(
+        format!("{being}\n{embodiment}\n{channel}").as_bytes(),
+    );
+    let hex = digest
+        .trim_start_matches("sha256:")
+        .get(..16)
+        .unwrap_or_default();
+    let name = format!("{}.answering-{hex}.lock", flag_store.display());
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&name)
+        .map_err(|e| format!("answering lock {name}: {e}"))?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(std::fs::TryLockError::WouldBlock) => Err(format!(
+            "another process answers the Matrix feed {channel} of {embodiment} (answering lock {name}); one answering owner per feed"
+        )),
+        Err(std::fs::TryLockError::Error(e)) => Err(format!("answering lock {name}: {e}")),
+    }
 }
 
 /// One writer of attention's record at a time in this entry (review #1857
@@ -307,6 +382,7 @@ pub(crate) struct Attention {
     state: Mutex<State>,
     exclusive: Exclusive,
     pinner: driver::DirPinner,
+    flag_store: std::path::PathBuf,
 }
 
 fn producer(t: &Transfer) -> Engine {
@@ -328,6 +404,7 @@ impl Attention {
         flag: Arc<Flag>,
         handle: HostHandle,
         pinner: driver::DirPinner,
+        flag_store: std::path::PathBuf,
     ) -> Self {
         Self {
             key: ConversationKey::new(&config.conversation),
@@ -342,6 +419,7 @@ impl Attention {
             }),
             exclusive: Exclusive::default(),
             pinner,
+            flag_store,
         }
     }
 
@@ -378,9 +456,14 @@ impl Attention {
         }
     }
 
-    /// Checks the proof and takes the hold: the owner revision and the hold.
-    /// Called holding the exclusive right.
-    fn activate(&self) -> Result<(u64, ProducerHold), String> {
+    /// Checks the proof, takes the answering locks and the hold: the owner
+    /// revision, the hold and the locks. Called holding the exclusive right.
+    fn activate(&self) -> Result<(u64, ProducerHold, Vec<std::fs::File>), String> {
+        // One answering owner per feed, before anything is taken.
+        let answering = feeds(&self.config)
+            .iter()
+            .map(|(b, e, c)| answering_lock(&self.flag_store, (b, e, c)))
+            .collect::<Result<Vec<_>, _>>()?;
         let owner = self.owner()?;
         if owner.engine != Engine::New {
             return Err(format!("the flag names {} the owner", owner.engine));
@@ -458,7 +541,7 @@ impl Attention {
             .ok_or("the flag store cannot be read")?
             .map_err(|e| e.to_string())?;
         match taken {
-            Ok(hold) => Ok((owner.revision, hold)),
+            Ok(hold) => Ok((owner.revision, hold, answering)),
             Err(refusal) => Err(format!("the producer hold is no proof: {refusal}")),
         }
     }
@@ -484,12 +567,16 @@ impl Attention {
                 let got = self.activate();
                 let mut s = self.state.lock().ok()?;
                 match got {
-                    Ok((epoch, hold)) => {
+                    Ok((epoch, hold, answering)) => {
                         eprintln!(
                             "daimon-entry: attention active at owner revision {epoch} (hold generation {})",
                             hold.generation
                         );
-                        *s = State::Active { epoch, hold };
+                        *s = State::Active {
+                            epoch,
+                            hold,
+                            _answering: answering,
+                        };
                         Some(epoch)
                     }
                     Err(reason) => {
@@ -518,7 +605,7 @@ impl Attention {
         let sources = self.config.sources_digest();
         let owner = self.owner();
         let snapshot = match self.state.lock().as_deref() {
-            Ok(State::Active { epoch, hold }) => Ok((*epoch, hold.clone())),
+            Ok(State::Active { epoch, hold, .. }) => Ok((*epoch, hold.clone())),
             Ok(State::Off { reason, .. }) => Err(reason.clone()),
             Err(_) => Err("poisoned".into()),
         };
@@ -565,7 +652,8 @@ impl Attention {
         if op == "status" {
             return (200, self.health().to_string());
         }
-        if body.get("source").is_some_and(|s| !s.is_null()) {
+        let reply_op = matches!(op.as_str(), "reply" | "reply_reconcile");
+        if !reply_op && body.get("source").is_some_and(|s| !s.is_null()) {
             return answer(
                 400,
                 "source-scoped controls are not supported: pause and resume act on the whole conversation",
@@ -577,8 +665,16 @@ impl Attention {
         let Some(admitted) = self.admit(&self.config.conversation) else {
             return answer(409, &format!("attention is off: {}", self.reason()));
         };
+        if op == "reply" {
+            return self.reply(body, admitted);
+        }
         let (c, epoch) = (self.config.clone(), admitted.epoch);
         let batch = body["batch"].as_str().map(str::to_string);
+        let (source, message) = (
+            body["source"].as_str().unwrap_or_default().to_string(),
+            body["message"].as_str().unwrap_or_default().to_string(),
+        );
+        let sent = body["sent"].as_bool();
         let again = body["again"].as_bool().unwrap_or(false);
         let op2 = op.clone();
         let pinner = self.pinner.clone();
@@ -599,6 +695,20 @@ impl Attention {
                 "give_back" => {
                     transfer::give_back(core, now, &c, epoch, generation.unwrap_or(u64::MAX))
                 }
+                "reply_reconcile" => match sent {
+                    Some(sent) => inbox::reconcile_reply(
+                        core,
+                        now,
+                        &c,
+                        epoch,
+                        (&source, &message),
+                        sent,
+                        generation.unwrap_or(u64::MAX),
+                    ),
+                    None => Err(StepError::Body(
+                        "reply_reconcile needs sent: true or false".into(),
+                    )),
+                },
                 other => Err(StepError::Body(format!("unknown op {other:?}"))),
             }
         });
@@ -622,6 +732,56 @@ impl Attention {
             }
         }
         (200, json!({"control_generation": result}).to_string())
+    }
+
+    /// Reserves a reply, dispatches it once and records its outcome, all
+    /// under `admitted` (with the exclusive right): while it is held no
+    /// handover reaches rest and no give-back interleaves, so a send already
+    /// started drains here with its receipt or its uncertainty.
+    fn reply(&self, body: &Value, admitted: Admitted) -> (u16, String) {
+        let (Some(source), Some(message), Some(text)) = (
+            body["source"].as_str().map(str::to_string),
+            body["message"].as_str().map(str::to_string),
+            body["text"].as_str().map(str::to_string),
+        ) else {
+            return answer(400, "reply needs source, message and text");
+        };
+        let (c, epoch, pinner) = (self.config.clone(), admitted.epoch, self.pinner.clone());
+        let reserved = call(&self.handle, move |core, now| {
+            inbox::reserve(core, now, &c, epoch, (&source, &message, &text), &pinner)
+        });
+        let intent = match reserved {
+            None => return answer(503, "the entry is stopping"),
+            Some(Err(e)) => return answer(409, &e.to_string()),
+            Some(Ok(i)) => i,
+        };
+        if !intent.fresh {
+            drop(admitted);
+            return (200, json!(intent).to_string());
+        }
+        let result = inbox::host(
+            &intent.command,
+            "--respond",
+            &intent.input,
+            intent.timeout_ms,
+        );
+        let (c, i) = (self.config.clone(), intent.clone());
+        let recorded = call(&self.handle, move |core, now| {
+            inbox::outcome(core, now, &c, epoch, &i, result)
+        });
+        drop(admitted);
+        match recorded {
+            None => answer(
+                503,
+                "the entry is stopping; the reply stays reserved and is inspected",
+            ),
+            Some(Err(e)) => answer(500, &e.to_string()),
+            Some(Ok(state)) => {
+                let mut out = intent;
+                out.state = state;
+                (200, json!(out).to_string())
+            }
+        }
     }
 
     fn reason(&self) -> String {
@@ -762,7 +922,7 @@ pub(crate) fn cli(args: &[String]) -> i32 {
     }
 }
 
-const USAGE: &str = "usage: daimon-entry attention <config.json> status | pause | resume --generation N | reconcile --batch ID [--again] --generation N | give-back --generation N | import FILE | verify FILE | export --generation N --binding B --out FILE | baseline";
+const USAGE: &str = "usage: daimon-entry attention <config.json> status | pause | resume --generation N | reconcile --batch ID [--again] --generation N | give-back --generation N | reply --source ID --message ID --text TEXT | reply-reconcile --source ID --message ID (--sent | --unsent) --generation N | import FILE | verify FILE | export --generation N --binding B --out FILE | baseline";
 
 fn flag_value<'a>(rest: &'a [String], name: &str) -> Option<&'a str> {
     rest.iter()
@@ -788,14 +948,14 @@ fn cli_inner(args: &[String]) -> Result<String, (i32, String)> {
         .map(str::parse::<u64>)
         .transpose()
         .map_err(|_| usage())?;
-    if rest.iter().any(|a| a == "--source") {
+    if !verb.starts_with("reply") && rest.iter().any(|a| a == "--source") {
         return Err((
             2,
             "source-scoped controls are not supported: pause and resume act on the whole conversation".into(),
         ));
     }
     match verb.as_str() {
-        "status" | "pause" | "resume" | "reconcile" | "give-back" => {
+        "status" | "pause" | "resume" | "reconcile" | "give-back" | "reply" | "reply-reconcile" => {
             let mut body = json!({"op": verb.replace('-', "_")});
             if let Some(g) = generation {
                 body["generation"] = json!(g);
@@ -803,6 +963,20 @@ fn cli_inner(args: &[String]) -> Result<String, (i32, String)> {
             if verb == "reconcile" {
                 body["batch"] = json!(flag_value(rest, "--batch").ok_or_else(usage)?);
                 body["again"] = json!(rest.iter().any(|a| a == "--again"));
+            }
+            if verb.starts_with("reply") {
+                body["source"] = json!(flag_value(rest, "--source").ok_or_else(usage)?);
+                body["message"] = json!(flag_value(rest, "--message").ok_or_else(usage)?);
+            }
+            if verb == "reply" {
+                body["text"] = json!(flag_value(rest, "--text").ok_or_else(usage)?);
+            }
+            if verb == "reply-reconcile" {
+                let sent = rest.iter().any(|a| a == "--sent");
+                if sent == rest.iter().any(|a| a == "--unsent") {
+                    return Err(usage());
+                }
+                body["sent"] = json!(sent);
             }
             online(&config, &body)
         }
@@ -893,9 +1067,22 @@ fn baseline(module: &AttentionConfig) -> Result<String, String> {
     let at = now();
     let mut sources = serde_json::Map::new();
     for c in &module.sources {
-        sources.insert(c.id.clone(), json!({"items": []}));
+        let base = match &c.kind {
+            // An inbox's baseline is explicit: its binding and a cursor at
+            // the start (everything in it unhandled). A real transfer
+            // carries the other engine's cursor and obligations instead.
+            daimon_attention::SourceKind::MatrixInbox {
+                owner, channel_id, ..
+            } => json!({"items": [], "inbox": {"owner": owner, "channel_id": channel_id,
+                                              "cursor": 0, "messages": []}}),
+            _ => json!({"items": []}),
+        };
+        sources.insert(c.id.clone(), base);
     }
     for mut reader in driver::sources(module) {
+        if daimon_attention::inbox::is_inbox(module, reader.id()) {
+            continue;
+        }
         let o = reader.poll(at);
         let daimon_attention::source::Read::Items { items, partial } = o.read else {
             return Err(format!("source {} cannot be read now", o.source));

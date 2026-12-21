@@ -86,6 +86,7 @@ pub fn health(core: &Core, now: Timestamp, config: &AttentionConfig) -> Value {
             // or it does not fit a batch (review #1855 r2 §3, §4).
             reasons.push(format!("held:{}", sc.id));
         }
+        let inbox = crate::inbox::health(sc, &st, now, &mut reasons);
         let oldest = body
             .backlog
             .iter()
@@ -113,6 +114,7 @@ pub fn health(core: &Core, now: Timestamp, config: &AttentionConfig) -> Value {
                 "oldest_backlog_at": oldest,
                 "backlog_full": st.backlog_full,
                 "gap": st.gap,
+                "inbox": inbox,
             }),
         );
     }

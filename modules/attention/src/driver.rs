@@ -40,7 +40,7 @@
 //!   whole, staged; [`reconcile`] with `again` offers them again under new
 //!   keys, or refuses with nothing changed.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -57,7 +57,8 @@ use sha2::{Digest as _, Sha256};
 
 use crate::config::{AttentionConfig, RECORD_BUDGET};
 use crate::gate;
-use crate::source::{Observation, ReportFile, Source};
+use crate::inbox::{self, Handling, MatrixInbox, Position};
+use crate::source::{Observation, Read, ReportFile, Source};
 use crate::state::{
     Batch, Body, MAX_OUTCOMES, MAX_UNRECONCILED, Occurrence, Review, SCHEMA, Settled, SourceState,
 };
@@ -247,6 +248,8 @@ pub struct Stepped {
     pub stale: bool,
     /// A snapshot taken by [`snapshot`] through [`CoreCall`].
     pub snapshot: Option<Snapshot>,
+    /// Where each cursored source's next read begins, with the snapshot.
+    pub positions: BTreeMap<String, Position>,
 }
 
 fn conversation(config: &AttentionConfig) -> ConversationId {
@@ -443,6 +446,9 @@ fn settle(
     };
     if unreconciled {
         body.unreconciled.push(settled.clone());
+        inbox::mark(body, &settled.members, Handling::Unreconciled);
+    } else {
+        inbox::mark(body, &settled.members, Handling::Reviewed);
     }
     record_outcome(body, &settled);
     Some(settled)
@@ -465,6 +471,7 @@ fn recheck(core: &Core, conv: &ConversationId, body: &mut Body, now: u64) {
                 u.review = review;
                 u.phase = phase.name().to_string();
                 u.settled_at = now;
+                inbox::mark(body, &u.members, Handling::Reviewed);
                 record_outcome(body, &u);
             }
             None => kept.push(u),
@@ -638,6 +645,7 @@ pub(crate) fn references(body: &Body) -> BTreeSet<String> {
                 .cloned()
                 .chain(u.payload.iter().map(|(d, _)| d.clone()))
         }))
+        .chain(inbox::references(body))
         .collect()
 }
 
@@ -764,13 +772,20 @@ fn gate_one(
     config: &AttentionConfig,
     o: &Observation,
     budget: usize,
+    pinner: Option<&dyn Pinner>,
 ) -> Vec<Occurrence> {
     let Some(sc) = config.source(&o.source) else {
         return Vec::new();
     };
     let mut trial: SourceState = body.sources.get(&sc.id).cloned().unwrap_or_default();
     let mut seq = body.next_seq;
-    let gated = gate::observe(&mut trial, sc, o, &mut seq);
+    let gated = match &o.read {
+        Read::Inbox(read) => {
+            inbox::apply(&mut trial, sc, o.at, read, &config.conversation, pinner);
+            gate::Gated::default()
+        }
+        _ => gate::observe(&mut trial, sc, o, &mut seq),
+    };
     let bytes = size_of(&trial);
     let state = body.sources.entry(sc.id.clone()).or_default();
     if bytes > budget {
@@ -824,7 +839,7 @@ fn gate_all(
         };
     let budget = config.source_budget();
     for o in observations {
-        let occs = gate_one(&mut body, config, o, budget);
+        let occs = gate_one(&mut body, config, o, budget, pinner);
         add(&mut per, &o.source, occs);
     }
     for sc in &config.sources {
@@ -872,6 +887,11 @@ fn gate_all(
             }
         }
     }
+    // Retained inbox originals wait for room in their share and in the
+    // record (replayable: never a gap).
+    inbox::offer_waiting(&mut body, config, limits, limit, pinner, |occ| {
+        fold(occ, share, owner, pinner)
+    });
     body
 }
 
@@ -952,6 +972,8 @@ pub fn step(
         let members = gate::drain(&mut offered, config);
         let members = ready(&mut offered, config, members, owner, pinner);
         let members = fit(&mut offered, config, members);
+        let keys: Vec<String> = members.iter().map(|m| m.key.clone()).collect();
+        inbox::mark(&mut offered, &keys, Handling::Offered);
         if members.is_empty() {
             // Everything drained waits (evidence not handed over yet, or too
             // large): the state commit below says so.
@@ -1039,6 +1061,37 @@ pub(crate) fn charges_in_window(record: &ModuleRecord, now: u64) -> usize {
         .iter()
         .filter(|t| t.0.saturating_add(WAKE_WINDOW_MS) > now)
         .count()
+}
+
+/// One state-only commit on the prepared record, keeping its control
+/// generation (a reply's reservation and outcome): `change` says whether to
+/// commit.
+pub(crate) fn mutate(
+    core: &mut Core,
+    now: Timestamp,
+    config: &AttentionConfig,
+    epoch: u64,
+    change: impl FnOnce(&mut Body) -> Result<bool, StepError>,
+) -> Result<bool, StepError> {
+    let record = prepared(core, config)?;
+    let mut body = read(&record)?;
+    authorized(config, &body)?;
+    if !change(&mut body)? {
+        return Ok(false);
+    }
+    core.commit_module(
+        now,
+        ModuleCommit {
+            conversation: conversation(config),
+            module: MODULE.into(),
+            expect: expect(Some(&record), epoch),
+            ownership_epoch: epoch,
+            set: set(record.control_generation, &record.config_digest, &body)?,
+            original: None,
+            charge: None,
+        },
+    )?;
+    Ok(true)
 }
 
 /// One operator commit on the prepared record (a new control generation).
@@ -1163,8 +1216,11 @@ pub fn reconcile(
         };
         let mut u = body.unreconciled.remove(i);
         let mut offered = Vec::new();
+        let mut moved = Vec::new();
         for m in members {
+            // An inbox original has no tracked item: it stays until reviewed.
             let closed = m.kind != crate::state::OccurrenceKind::Cleared
+                && !inbox::is_inbox(config, &m.source)
                 && m.item.as_deref().is_some_and(|about| {
                     let (source, id) = about.split_once('\n').unwrap_or((about, ""));
                     body.sources
@@ -1186,14 +1242,16 @@ pub fn reconcile(
                 )));
             }
             body.next_seq += 1;
+            let key = format!(
+                "{}{}:n{}:again:{}",
+                gate::PREFIX,
+                gate::part(&m.source),
+                body.next_seq,
+                gate::part(batch)
+            );
+            moved.push((m.key.clone(), key.clone()));
             offered.push(Occurrence {
-                key: format!(
-                    "{}{}:n{}:again:{}",
-                    gate::PREFIX,
-                    gate::part(&m.source),
-                    body.next_seq,
-                    gate::part(batch)
-                ),
+                key,
                 replaces: None,
                 again: Some(batch.to_string()),
                 ..m
@@ -1229,6 +1287,10 @@ pub fn reconcile(
             return Err(StepError::Refused(format!(
                 "batch {batch} does not fit the record now: try again once it drains"
             )));
+        }
+        inbox::mark(body, &u.members, Handling::Reviewed);
+        for (old, new) in &moved {
+            inbox::rekey(body, old, new);
         }
         u.review = Review::Reviewed;
         u.phase = match (again, resolved) {
@@ -1275,8 +1337,11 @@ pub fn sources(config: &AttentionConfig) -> Vec<Box<dyn Source>> {
     config
         .sources
         .iter()
-        .filter_map(ReportFile::of)
-        .map(|r| Box::new(r) as Box<dyn Source>)
+        .filter_map(|s| {
+            ReportFile::of(s)
+                .map(|r| Box::new(r) as Box<dyn Source>)
+                .or_else(|| MatrixInbox::of(s).map(|r| Box::new(r) as Box<dyn Source>))
+        })
         .collect()
 }
 
@@ -1341,9 +1406,16 @@ pub fn run(
             };
             let epoch = admitted.epoch;
             let c = config.clone();
-            let snap = host.call(Box::new(move |core, _| {
+            let p = pinner.cloned();
+            let snap = host.call(Box::new(move |core, now| {
                 snapshot(core, &c, epoch).map(|s| Stepped {
                     snapshot: Some(s),
+                    positions: inbox::positions(
+                        core,
+                        &c,
+                        p.as_ref().map(|p| p as &dyn Pinner),
+                        now.0,
+                    ),
                     ..Stepped::default()
                 })
             }));
@@ -1351,8 +1423,17 @@ pub fn run(
             let snap = match snap {
                 None => return,
                 Some(Ok(Stepped {
-                    snapshot: Some(s), ..
-                })) => s,
+                    snapshot: Some(s),
+                    positions,
+                    ..
+                })) => {
+                    for r in &mut readers[i] {
+                        if let Some(p) = positions.get(r.id()) {
+                            r.seek(p);
+                        }
+                    }
+                    s
+                }
                 Some(Ok(_)) => continue,
                 Some(Err(e)) => {
                     eprintln!("daimon-attention: no snapshot: {e}");
