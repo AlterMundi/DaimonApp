@@ -815,6 +815,10 @@ impl Core {
                 _ => "goal",
             };
             self.dirty.insert((kind, id.to_string()));
+            if kind == "turn" {
+                // A renewal's handover turn is stored under its own kind.
+                self.dirty.insert((super::HANDOVER_TURN, id.to_string()));
+            }
         }
     }
 

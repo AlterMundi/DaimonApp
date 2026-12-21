@@ -657,6 +657,10 @@ pub(crate) struct Active {
     granted: Option<u64>,
     draft: String,
     worked: bool,
+    /// A tool started in it (ended or not): it may have had effects, so a
+    /// refusal after that is no refusal before work (#1822, review r2 of
+    /// #1838).
+    tool_started: bool,
     spend: Spend,
     progress_at: Option<Instant>,
     progress_pending: bool,
@@ -685,6 +689,7 @@ impl Active {
             granted: None,
             draft: String::new(),
             worked: false,
+            tool_started: false,
             spend: Spend {
                 tokens: 0,
                 seconds: 0,
@@ -1878,6 +1883,9 @@ impl<B: Backend> Driver<B> {
             Native::ToolStart(id) => {
                 self.tools.insert(id.clone());
                 let turn = if self.in_turn() {
+                    if let Some(a) = self.turn.as_mut() {
+                        a.tool_started = true;
+                    }
                     self.turn.as_ref().map(|a| a.id.clone())
                 } else {
                     self.outside = true;
@@ -2233,7 +2241,7 @@ impl<B: Backend> Driver<B> {
             a.ended = true;
             return;
         }
-        let worked = a.worked || !a.parts.is_empty() || !a.draft.is_empty();
+        let worked = a.worked || a.tool_started || !a.parts.is_empty() || !a.draft.is_empty();
         let spend = a.spend.tokens;
         let result = match end {
             End::Completed => {

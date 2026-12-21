@@ -268,6 +268,10 @@ K96 A compaction of the harness's own context is told to the core with its
     none (#1802).
 K97 A goal continuation gives the objective in full on the first one, after a
     compaction and on a new revision, and otherwise only its revision.
+K98 Codex: before a turn has its native id, an earlier turn's flagged end does
+    not end it and an earlier turn's flagged error does not make its failure a
+    refusal before work; a tool started before a flagged refusal leaves the
+    turn uncertain, never sent again (#1822, review r2 of #1838).
 
 usage: kit_checks.py TARGET_DIR
 """
@@ -3969,6 +3973,27 @@ def k80():
             shutil.rmtree(root, ignore_errors=True)
 
 
+def k98():
+    def refused_content(a):
+        return [e for e in a.seen if e['event'] == 'health' and e['health'].get('refused_content')]
+    with Agy((), 'codex') as a:
+        a.open()
+        r = a.run('t1', 'Go on [fixture:stale_end]')
+        assert r['result'] == 'completed' and answer(r), f"an earlier turn's end ended this one: {r}"
+        r = a.run('t2', 'Again [fixture:stale_error]')
+        assert r['result'] == 'uncertain', f"an earlier turn's error made this one's failure a refusal: {r}"
+        assert not refused_content(a), refused_content(a)
+        r = a.run('t3', 'Work [fixture:tool_flagged]')
+        assert r['result'] == 'uncertain', f'a refusal after a tool started was called before work: {r}'
+        assert not refused_content(a), refused_content(a)
+        # The same refusal before any tool is one before work (the kit keeps
+        # its messages and the core counts it).
+        a.run('t4', 'History')
+        r = a.run('t5', 'Flagged [fixture:flagged]')
+        assert r['result'] == 'refused_before_work' and r.get('reason') == 'unavailable', r
+        assert refused_content(a), 'no content refusal was told'
+
+
 def k95(route, extra=()):
     """Native capabilities stay on; only what conflicts with ours is off:
     native memory (DMK), and on Claude the fast mode billed to extra usage.
@@ -4168,6 +4193,7 @@ def main():
                         lambda r=r: k96(r)) for r in ('codex', 'claude-sdk')),
                      *((f'K97 {r}: a goal continuation gives the objective in full only when needed',
                         lambda r=r: k97(r)) for r in ('codex', 'claude-sdk')),
+                     ('K98 codex: an earlier turn\'s end or error, or a started tool, is no refusal before work', k98),
                      ('K83 a crash around an outcome leaves no file untold', k83),
                      ('K84 a file an answer names arrives in the topic, a stopped one is told', k84),
                      *((f"K95 {r} {' '.join(x) or 'by default'}: native capabilities on, native memory and billing off",

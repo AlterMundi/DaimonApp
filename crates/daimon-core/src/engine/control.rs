@@ -1837,10 +1837,13 @@ impl Core {
     ) -> Result<(), CoreError> {
         self.run(now, |core| {
             let o = core.original(original)?;
+            // A message held after the provider's refusals is the human's
+            // to settle too (#1822, review r2 of #1838).
             if !matches!(
                 o.phase,
                 Phase::Uncertain { .. } | Phase::Reconciliation { .. } | Phase::Unanswered { .. }
-            ) {
+            ) && !super::renewal::is_held(&o.phase)
+            {
                 return Err(CoreError::NotUncertain(original.0.clone()));
             }
             let phase = if action == ResolveAction::SendAgain {
@@ -1848,7 +1851,11 @@ impl Core {
             } else {
                 Phase::Resolved { action }
             };
+            let held = super::renewal::is_held(&o.phase);
             core.force_phase(original, phase);
+            if held {
+                core.arm_resume(&o.conversation);
+            }
             Ok(())
         })
     }

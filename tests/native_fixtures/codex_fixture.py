@@ -271,6 +271,18 @@ class AppServer:
                 text = ''.join(i.get('text', '') for i in p.get('input', []))
                 tid = str(uuid.uuid4())
                 late, self.late = self.late, None
+                stale = parse(text)
+                if stale.get('stale_end') or stale.get('stale_error'):
+                    # Review r2 of #1838: an earlier turn's flagged end or
+                    # error, before this turn has an id.
+                    earlier = f'earlier-{uuid.uuid4()}'
+                    err = {'message': 'This content was flagged for possible cybersecurity risk',
+                           'codexErrorInfo': 'other'}
+                    if stale.get('stale_end'):
+                        self.note('turn/completed', {'turn': {'id': earlier, 'status': 'failed',
+                                                              'items': [], 'error': err}})
+                    else:
+                        self.note('error', {'turnId': earlier, 'error': err, 'willRetry': False})
                 if parse(text).get('start_reply_late'):
                     self.late = (msg, tid)  # answered only once the next turn has started
                 else:
@@ -496,7 +508,17 @@ class AppServer:
             err = {'message': 'This content was flagged for possible cybersecurity risk', 'codexErrorInfo': 'other'}
             self.note('error', {'turnId': tid, 'error': err, 'willRetry': False})
             return self.finish(turn, 'failed', err)
+        if d.get('stale_error') and self.native.once('stale_error', text):
+            # Fails with no error of its own: the earlier turn's is not its.
+            return self.finish(turn, 'failed')
         self.item(turn, {'type': 'userMessage', 'id': str(uuid.uuid4()), 'content': [{'type': 'text', 'text': text}]})
+        if d.get('tool_flagged') and self.native.once('tool_flagged', text):
+            # A tool starts and never ends: the refusal may follow its effects.
+            self.note('item/started', {'turnId': tid, 'item': {'type': 'commandExecution',
+                                                                'id': f'tool-{uuid.uuid4()}'}})
+            err = {'message': 'This content was flagged for possible cybersecurity risk', 'codexErrorInfo': 'other'}
+            self.note('error', {'turnId': tid, 'error': err, 'willRetry': False})
+            return self.finish(turn, 'failed', err)
         soak_mark(self.state, d, 'committed')
         for _ in range(compactions(d)):
             # Codex 0.177 reports a compaction as an item, then the older notice.

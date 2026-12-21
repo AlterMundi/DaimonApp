@@ -784,7 +784,7 @@ impl Core {
                             told.push(o.return_address.conversation.clone());
                             let text = if exhausted {
                                 format!(
-                                    "Not started: the provider refused your message {} times before any work, for its content. It is kept and not sent again by itself; send it again in other words, or /renew.",
+                                    "Not started: the provider refused your message {} times before any work, for its content. It is kept and not sent again by itself, and a goal waits for your decision: /renew sends it again in a new native session, /dismiss lets it go unsent. You can also send it again in other words.",
                                     super::renewal::CONTENT_REFUSALS
                                 )
                             } else {

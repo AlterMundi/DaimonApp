@@ -56,7 +56,7 @@ pub use module::{
 };
 pub use queue::{Incoming, Received};
 pub use renewal::{
-    CONTENT_REFUSALS, CONTENT_THREAD, HANDOVER_MAX_BYTES, RenewalOverrides, RenewalPolicy,
+    CONTENT_REFUSALS, CONTENT_THREAD, HANDOVER_MAX_BYTES, NEVER, RenewalOverrides, RenewalPolicy,
     RenewalThresholds, handover_prompt, renewal_seed,
 };
 pub use wait::{Watch, look};
@@ -484,6 +484,14 @@ struct Keyed<T> {
     value: T,
 }
 
+/// The document kind of a renewal's handover turn (see [`State::load`]).
+pub(crate) const HANDOVER_TURN: &str = "handover_turn";
+
+/// The document kind a turn is stored under.
+pub(crate) fn turn_kind(t: &Turn) -> &'static str {
+    if t.handover { HANDOVER_TURN } else { "turn" }
+}
+
 impl State {
     fn load(store: &Store) -> Result<Self, CoreError> {
         let mut state = State::default();
@@ -505,9 +513,15 @@ impl State {
         for a in decode::<Attempt>(store, "attempt")? {
             state.attempts.insert(a.id.clone(), a);
         }
-        for t in decode::<Turn>(store, "turn")? {
-            state.idx.turn(&t, true);
-            state.turns.insert(t.id.clone(), t);
+        // A renewal's handover turn is stored under a kind of its own, which
+        // a core of the previous release does not read (a rollback): there it
+        // is neither recovered nor published, and no goal history sees it
+        // (#1822).
+        for kind in ["turn", HANDOVER_TURN] {
+            for t in decode::<Turn>(store, kind)? {
+                state.idx.turn(&t, true);
+                state.turns.insert(t.id.clone(), t);
+            }
         }
         for d in decode::<Delivery>(store, "delivery")? {
             state.idx.delivery(&d, true);
@@ -552,7 +566,8 @@ impl State {
             "session" => enc(self.sessions.get(&SessionId::new(id))),
             "original" => enc(self.originals.get(&OriginalId::new(id))),
             "attempt" => enc(self.attempts.get(&AttemptId::new(id))),
-            "turn" => enc(self.turns.get(&TurnId::new(id))),
+            "turn" => enc(self.turns.get(&TurnId::new(id)).filter(|t| !t.handover)),
+            HANDOVER_TURN => enc(self.turns.get(&TurnId::new(id)).filter(|t| t.handover)),
             "delivery" => enc(self.deliveries.get(&DeliveryId::new(id))),
             "consultation" => enc(self.consultations.get(&ConsultationId::new(id))),
             "goal" => enc(self.goals.get(&ConversationId::new(id))),
@@ -854,7 +869,7 @@ impl Core {
         self.state.attempts.insert(v.id.clone(), v);
     }
     pub(crate) fn put_turn(&mut self, v: Turn) {
-        self.dirty.insert(("turn", v.id.0.clone()));
+        self.dirty.insert((turn_kind(&v), v.id.0.clone()));
         self.put_turn_volatile(v);
     }
     /// Changes a turn in memory only: what it changes is replaceable and

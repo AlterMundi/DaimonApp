@@ -9,13 +9,15 @@ mod common;
 
 use common::{Sim, c, caps, config, human};
 use daimon_core::contract::{
-    AdapterEvent, ControllerOp, ControllerRefusal, ControllerReply, HealthReport, Request,
+    AdapterEvent, ContinuationDecision, ContinuationRefusal, ControllerOp, ControllerRefusal,
+    ControllerReply, HealthReport, Request,
 };
-use daimon_core::engine::{CONTENT_REFUSALS, RenewalPolicy, RenewalThresholds};
+use daimon_core::engine::{CONTENT_REFUSALS, NEVER, RenewalPolicy, RenewalThresholds};
 use daimon_core::events::EventKind;
-use daimon_core::ids::{SessionId, Timestamp, TurnId};
+use daimon_core::ids::{OriginalId, RequestId, SessionId, Timestamp, TurnId};
 use daimon_core::model::{
-    Author, FenceReason, HoldScope, InterruptCause, RefusalReason, SessionState, TurnResult,
+    Author, FenceReason, HoldScope, InterruptCause, Phase, RefusalReason, ResolveAction,
+    SessionState, TurnResult,
 };
 use daimon_core::{CoreConfig, CoreError, Store};
 
@@ -1020,4 +1022,225 @@ fn a_running_goal_is_resumed_after_a_renewal() {
     let new = renew_after(&mut s, &sid);
     let (_, inputs) = s.take_prepare(&new).expect("the goal goes on");
     assert!(inputs[0].text.starts_with("Continue working on the goal"));
+}
+
+// ---- review r2 of #1838: a message held after its refusals ----------------
+
+/// The phase's retry time of an original.
+fn retry_at(s: &Sim, id: &OriginalId) -> Option<Timestamp> {
+    match s.original(id).phase {
+        Phase::RetainedUnsent { retry_at, .. } => Some(retry_at),
+        _ => None,
+    }
+}
+
+/// A's three content refusals and its held state, in the session `sid`.
+fn hold_a(s: &mut Sim, sid: &SessionId) -> OriginalId {
+    let a = s.say("c1", "the same words");
+    for n in 0..CONTENT_REFUSALS {
+        s.advance(60_000);
+        let (_, texts) = refuse(s, sid, true);
+        assert_eq!(texts, ["the same words"], "refusal {n}");
+    }
+    assert_eq!(retry_at(s, &a), Some(NEVER), "held");
+    a
+}
+
+/// Review r2 of #1838, case 2a: three refusals of A interleaved with
+/// successes of B and C before A's retries. Each refusal of A still counts
+/// (it is held at the third), while the thread's streak starts again at
+/// every success.
+#[test]
+fn a_messages_refusals_are_not_reset_by_other_messages_successes() {
+    let mut s = sim();
+    let old = s.conversation("c1", "alpha");
+    s.say("c1", "first");
+    s.serve(&old, "first answer");
+    let a = s.say("c1", "A words");
+    let (_, texts) = refuse(&mut s, &old, true);
+    assert_eq!(texts, ["A words"]);
+    s.say("c1", "B words");
+    let (turn, inputs) = s.start(&old);
+    assert_eq!(inputs[0].text, "B words", "B before A's retry");
+    s.complete(&old, &turn, "B answered");
+    assert_eq!(s.obs().conversations[0].health.content_streak, 0);
+    s.advance(60_000);
+    let (_, texts) = refuse(&mut s, &old, true);
+    assert_eq!(texts, ["A words"], "A's retry");
+    s.say("c1", "C words");
+    let (turn, inputs) = s.start(&old);
+    assert_eq!(inputs[0].text, "C words", "C before A's retry");
+    s.complete(&old, &turn, "C answered");
+    assert!(told(&s, "Not started: the provider refused your message").is_empty());
+    s.advance(60_000);
+    let (_, texts) = refuse(&mut s, &old, true);
+    assert_eq!(texts, ["A words"], "A's second retry");
+    // Its third refusal: held, the human told once.
+    assert_eq!(retry_at(&s, &a), Some(NEVER));
+    let kept = told(&s, "Not started: the provider refused your message 3 times");
+    assert_eq!(kept.len(), 1, "{kept:?}");
+    assert!(kept[0].contains("/renew") && kept[0].contains("/dismiss"));
+    // One message refused, three times, between successes: no thread.
+    assert_eq!(s.obs().conversations[0].health.content_streak, 1);
+    assert!(s.obs().conversations[0].renewal_due.is_none());
+    s.advance(24 * 60 * 60 * 1000);
+    assert!(
+        s.take_prepare(&old).is_none(),
+        "A retried after it was held"
+    );
+}
+
+/// Review r2 of #1838, case 2b: after A is held, a distinct B and C refused
+/// for their content in the same served session make the thread's renewal
+/// due. The automatic renewal sends B and C again in the new session, but
+/// not A (held, as the human was told) nor E (a busy refusal, whose retry
+/// keeps its time).
+#[test]
+fn an_automatic_renewal_leaves_a_held_message_held() {
+    let mut s = sim();
+    let old = s.conversation("c1", "alpha");
+    s.say("c1", "first");
+    s.serve(&old, "first answer");
+    let a = hold_a(&mut s, &old);
+    let e = s.say("c1", "E words");
+    let (turn, _) = s.take_prepare(&old).expect("E");
+    s.event(&old, AdapterEvent::Prepared { turn: turn.clone() });
+    let _ = s.take_request(&old, |r| matches!(r, Request::Commit { .. }));
+    s.outcome(
+        &old,
+        &turn,
+        TurnResult::RefusedBeforeWork {
+            reason: RefusalReason::Busy,
+            reset: None,
+        },
+    );
+    let e_retry = retry_at(&s, &e).expect("E waits for its retry");
+    s.say("c1", "B words");
+    let (_, texts) = refuse(&mut s, &old, true);
+    assert_eq!(texts, ["B words"]);
+    s.say("c1", "C words");
+    let (_, texts) = refuse(&mut s, &old, true);
+    assert_eq!(texts, ["C words"]);
+    assert!(s.obs().conversations[0].renewal_due.is_some(), "the thread");
+    hand_over(&mut s, &old, "handover");
+    let new = session(&s);
+    assert_ne!(new, old);
+    assert_eq!(retry_at(&s, &a), Some(NEVER), "A was released");
+    assert_eq!(retry_at(&s, &e), Some(e_retry), "E's retry moved");
+    s.boot(&new);
+    let (turn, inputs) = s.take_prepare(&new).expect("B and C again");
+    let texts: Vec<_> = inputs.iter().map(|i| i.text.as_str()).collect();
+    assert_eq!(texts, ["B words", "C words"]);
+    s.event(&new, AdapterEvent::Prepared { turn: turn.clone() });
+    let _ = s.take_request(&new, |r| matches!(r, Request::Commit { .. }));
+    s.complete(&new, &turn, "answered");
+    assert_eq!(retry_at(&s, &a), Some(NEVER));
+    assert!(
+        !told(&s, "Session renewed")[0].contains("held"),
+        "an automatic renewal sends no held message"
+    );
+}
+
+/// The human's own `/renew` sends a held message again, in the new
+/// session, and says so.
+#[test]
+fn the_humans_renewal_sends_a_held_message_again() {
+    let mut s = sim();
+    let old = s.conversation("c1", "alpha");
+    s.say("c1", "first");
+    s.serve(&old, "first answer");
+    let a = hold_a(&mut s, &old);
+    let t = s.t();
+    s.core.request_renewal(t, &c("c1"), human(), "").unwrap();
+    s.drain();
+    hand_over(&mut s, &old, "handover");
+    let new = session(&s);
+    let renewed = told(&s, "Session renewed");
+    assert!(
+        renewed[0].contains("1 message held after the provider's refusals is sent again"),
+        "{}",
+        renewed[0]
+    );
+    assert_eq!(s.outcome_of(&a), "queued");
+    s.boot(&new);
+    let (_, inputs) = s.take_prepare(&new).expect("A again");
+    assert_eq!(inputs[0].text, "the same words");
+}
+
+/// Review r2 of #1838, case 2c: a held message keeps the goal from going
+/// on; the human's `/dismiss` settles it unsent, says so, and the goal
+/// continues.
+#[test]
+fn a_dismissed_held_message_lets_the_goal_go_on() {
+    let mut s = sim();
+    let old = s.conversation("c1", "alpha");
+    s.say("c1", "first");
+    s.serve(&old, "first answer");
+    let a = hold_a(&mut s, &old);
+    let t = s.t();
+    s.core
+        .set_goal(t, &c("c1"), "write".into(), human())
+        .unwrap();
+    s.drain();
+    let revision = s.obs().goals[0].revision;
+    let ask = |s: &mut Sim| {
+        s.event(
+            &old,
+            AdapterEvent::ContinuationRequest {
+                request: RequestId::new("r"),
+                goal_revision: revision,
+            },
+        );
+        match s.take_request(&old, |r| matches!(r, Request::Continuation { .. })) {
+            Some(Request::Continuation { decision, .. }) => decision,
+            other => panic!("no decision: {other:?}"),
+        }
+    };
+    assert_eq!(
+        ask(&mut s),
+        ContinuationDecision::Refuse {
+            reason: ContinuationRefusal::PendingHumanOriginal
+        },
+        "the held message waits for its human first"
+    );
+    let t = s.t();
+    s.core.dismiss_held(t, &c("c1"), &human()).unwrap();
+    s.drain();
+    assert_eq!(s.outcome_of(&a), "resolved");
+    let told_ = told(&s, "Dismissed: 1 message held");
+    assert_eq!(told_.len(), 1, "{told_:?}");
+    // The goal goes on: the core resumes it, and the stop hook may too.
+    let (turn, inputs) = s.take_prepare(&old).expect("the goal is resumed");
+    assert_eq!(inputs[0].text, "Continue working on the goal: write");
+    s.event(&old, AdapterEvent::Prepared { turn: turn.clone() });
+    let _ = s.take_request(&old, |r| matches!(r, Request::Commit { .. }));
+    s.complete(&old, &turn, "a step");
+    assert!(matches!(ask(&mut s), ContinuationDecision::Continue { .. }));
+    // Never sent.
+    assert!(
+        s.obs().turns.iter().all(|t| !t.originals.contains(&a)
+            || matches!(t.result, Some(TurnResult::RefusedBeforeWork { .. }))),
+        "A was sent"
+    );
+    // Nothing left to dismiss: told so.
+    let t = s.t();
+    s.core.dismiss_held(t, &c("c1"), &human()).unwrap();
+    s.drain();
+    assert_eq!(told(&s, "Nothing to dismiss").len(), 1);
+}
+
+/// The same settlement through `resolve`: a held message is the human's to
+/// dismiss or send again, one by one.
+#[test]
+fn a_held_message_can_be_resolved() {
+    let mut s = sim();
+    let old = s.conversation("c1", "alpha");
+    s.say("c1", "first");
+    s.serve(&old, "first answer");
+    let a = hold_a(&mut s, &old);
+    let t = s.t();
+    s.core.resolve(t, &a, ResolveAction::SendAgain).unwrap();
+    s.drain();
+    let (_, inputs) = s.take_prepare(&old).expect("sent again, by the human");
+    assert_eq!(inputs[0].text, "the same words");
 }

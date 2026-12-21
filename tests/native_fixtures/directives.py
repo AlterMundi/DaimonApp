@@ -82,6 +82,12 @@ KEYS = {'step_words', 'steer_late', 'steer_order', 'start_reply_late', 'reply', 
         # thread with a history on, refuses every prompt as flagged content
         # (Codex: flagged).
         'compact', 'usage', 'refuse_next', 'flagged',
+        # Review r2 of #1838, Codex's face: before this turn has a native id,
+        # an earlier turn's flagged end (stale_end) or its flagged error
+        # (stale_error, and this turn then fails with no error of its own)
+        # arrives; tool_flagged starts a tool, then the turn is refused as
+        # flagged before the tool ends.
+        'stale_end', 'stale_error', 'tool_flagged',
         # Codex's face (#BrainStorm, 2026-12-20): the model spawns a subagent,
         # which works and answers in its own thread; it is sent a followup and
         # answers again, all before the turn's own answer.

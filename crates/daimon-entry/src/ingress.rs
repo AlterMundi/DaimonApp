@@ -355,6 +355,8 @@ pub(crate) fn control(
         op if op.starts_with("renew:") => {
             core.request_renewal(now, conv, author.clone(), &op["renew:".len()..])
         }
+        // Messages held after the provider's refusals go unsent (#1822).
+        "dismiss" => core.dismiss_held(now, conv, author),
         other => Err(CoreError::Rejected(format!("unknown control {other}"))),
     }
 }
@@ -365,7 +367,18 @@ pub(crate) fn item(config: &Config, e: &JournalEntry) -> Item {
     match (e.entry, e.kind) {
         (EntryPoint::Telegram, kind) => telegram(config, p, kind == IngressKind::Control),
         (_, IngressKind::Control) => match p["op"].as_str() {
-            Some(op @ ("stop" | "resume")) => Item::Control(op.into()),
+            Some(op @ ("stop" | "resume" | "dismiss")) => Item::Control(op.into()),
+            // The human's renewal from any surface, as Telegram's /renew
+            // (#1822 review): now, later, or with a reason.
+            Some("renew") => {
+                let args = p["args"].as_str().or(p["reason"].as_str()).unwrap_or("");
+                match args.trim() {
+                    _ if p["later"] == true => Item::Control("renew later".into()),
+                    "" | "now" => Item::Control("renew".into()),
+                    "later" => Item::Control("renew later".into()),
+                    reason => Item::Control(format!("renew:{reason}")),
+                }
+            }
             Some("interrupt") => match p["asked_at"].as_u64() {
                 Some(at) => Item::Interrupt(at),
                 None => Item::Refused("an interruption without its instant".into()),
@@ -661,6 +674,8 @@ fn telegram(config: &Config, u: &Value, control: bool) -> Item {
             ("/renew", "" | "now") => Item::Control("renew".into()),
             ("/renew", "later") => Item::Control("renew later".into()),
             ("/renew", reason) => Item::Control(format!("renew:{reason}")),
+            // Messages held after the provider's refusals go unsent.
+            ("/dismiss", "") => Item::Control("dismiss".into()),
             (name, "") => unavailable(&format!("The command {name}")),
             (name, args) => unavailable(&format!("The command {name} {args}")),
         };

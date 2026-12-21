@@ -27,9 +27,10 @@
 //! same path; the operator's [`Core::renew_session`] renews at once.
 //!
 //! What it stores reads in a core of the previous release (a rollback): the
-//! handover turn is an `originals` turn with no originals and a mark, every
-//! other mark is a field that core ignores, and no event of a kind it does
-//! not know is journaled.
+//! handover turn is stored under a document kind of its own that core does
+//! not read, so it neither recovers that turn nor publishes what it wrote,
+//! and its goal history never meets it; every other mark is a field that
+//! core ignores, and no event of a kind it does not know is journaled.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -384,6 +385,20 @@ pub fn renewal_seed(
 }
 
 /// The text cut to `max` bytes at a character boundary, saying so.
+/// A message held after the provider's refusals: kept, never retried by
+/// itself (see [`NEVER`]).
+pub(crate) fn is_held(phase: &Phase) -> bool {
+    matches!(phase, Phase::RetainedUnsent { retry_at, .. } if *retry_at == NEVER)
+}
+
+fn plural(n: usize, one: &str, many: &str) -> String {
+    if n == 1 {
+        format!("1 {one}")
+    } else {
+        format!("{n} {many}")
+    }
+}
+
 fn bounded(text: &str, max: usize) -> String {
     if text.len() <= max {
         return text.to_string();
@@ -434,9 +449,16 @@ impl Core {
         let busy = self.live_turn_of(conversation).is_some();
         match conv.renewal.as_mut() {
             Some(r) if r.session == sid => {
-                if r.turn.is_none() && r.automatic {
-                    // Asked for now: it is no longer the policy's alone.
+                let human =
+                    matches!(by, Author::Human { .. }) && !matches!(r.by, Author::Human { .. });
+                if (r.turn.is_none() && r.automatic) || human {
+                    // Asked for now: it is no longer the policy's alone, and
+                    // a human's ask makes it theirs (what is held goes with
+                    // it, review r2 of #1838).
                     r.automatic = false;
+                    if human {
+                        r.by = by;
+                    }
                     self.put_conversation(conv);
                 }
             }
@@ -672,7 +694,10 @@ impl Core {
             if matches!(result, TurnResult::Completed { .. }) {
                 h.turns = h.turns.saturating_add(1);
                 h.thread_refused = None;
-                h.content_refused.clear();
+                // Only what this turn carried settled: another message's
+                // count stays until it settles (review r2 of #1838).
+                h.content_refused
+                    .retain(|(o, _, _)| !turn.originals.contains(o));
             }
         }
         if *h == before {
@@ -1180,6 +1205,21 @@ impl Core {
         };
         let id = conv.id.clone();
         let resume = self.goal_was_running(&id);
+        // What the old session refused for its content, before it goes.
+        let refused: Vec<OriginalId> = conv
+            .session
+            .as_ref()
+            .and_then(|sid| self.state.sessions.get(sid))
+            .map(|s| {
+                s.health
+                    .content_refused
+                    .iter()
+                    .map(|(o, _, _)| o.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let by_human = matches!(r.by, Author::Human { .. });
+        let held = self.held_originals(&id);
         conv.renewal = None;
         conv.renewal_stalled = None;
         if r.automatic {
@@ -1193,38 +1233,105 @@ impl Core {
             conv.renewals.push(now);
         }
         let handover = r.handover.is_some();
+        // A message held after its refusals goes to the new session only on
+        // the human's own renewal, and they are told so.
+        let note = if by_human && !held.is_empty() {
+            format!(
+                "{note} {} held after the provider's refusals {} sent again in the new session.",
+                plural(held.len(), "message", "messages"),
+                if held.len() == 1 { "is" } else { "are" }
+            )
+        } else {
+            note
+        };
         self.renew_now(conv, r.by, r.reason, Some(seed), Some(note), handover);
-        // What the refusing thread left unsent goes to the new session now;
-        // any other renewal leaves each retry at its time (a quota's reset
-        // always).
+        // What the refusing thread refused for its content and did not hold
+        // goes to the new session now; any other retry keeps its time (a
+        // quota's reset always), and what is held stays held unless the
+        // human renewed (review r2 of #1838).
+        let mut again: Vec<OriginalId> = Vec::new();
         if r.refusal {
-            let retained: Vec<OriginalId> = self
-                .state
-                .idx
-                .retained
-                .iter()
-                .filter_map(|o| self.state.originals.get(o))
-                .filter(|o| o.conversation == id)
-                .filter(|o| {
-                    !matches!(
-                        o.phase,
-                        Phase::RetainedUnsent {
-                            reason: RefusalReason::Quota,
-                            ..
-                        }
-                    )
-                })
-                .map(|o| o.id.clone())
-                .collect();
-            for oid in retained {
-                self.force_phase(&oid, Phase::Queued);
-            }
+            again.extend(
+                refused
+                    .iter()
+                    .filter(|o| self.state.idx.retained.contains(*o))
+                    .filter(|o| !held.contains(*o))
+                    .filter(|o| {
+                        self.state.originals.get(*o).is_some_and(|o| {
+                            o.conversation == id
+                                && matches!(
+                                    o.phase,
+                                    Phase::RetainedUnsent {
+                                        reason: RefusalReason::Unavailable,
+                                        ..
+                                    }
+                                )
+                        })
+                    })
+                    .cloned(),
+            );
+        }
+        if by_human {
+            again.extend(held);
+        }
+        for oid in again {
+            self.force_phase(&oid, Phase::Queued);
         }
         // No stop hook outlives the old session: a goal that was running is
         // resumed here, one that waits keeps waiting.
         if resume {
             self.arm_resume(&id);
         }
+    }
+
+    /// The conversation's messages held after the provider refused them for
+    /// their content too often (`retry_at` never), oldest first.
+    pub(crate) fn held_originals(&self, conversation: &ConversationId) -> Vec<OriginalId> {
+        self.state
+            .idx
+            .retained
+            .iter()
+            .filter_map(|o| self.state.originals.get(o))
+            .filter(|o| &o.conversation == conversation && is_held(&o.phase))
+            .map(|o| o.id.clone())
+            .collect()
+    }
+
+    /// The human lets the messages held after the provider's refusals go
+    /// unsent (`/dismiss`): they are settled, never sent, and a goal they
+    /// kept waiting goes on. The human is told either way.
+    pub fn dismiss_held(
+        &mut self,
+        now: Timestamp,
+        conversation: &ConversationId,
+        by: &Author,
+    ) -> Result<(), CoreError> {
+        self.run(now, |core| {
+            core.conversation(conversation)?;
+            core.outside_input(conversation, by);
+            let held = core.held_originals(conversation);
+            let text = if held.is_empty() {
+                "Nothing to dismiss: no message is held after the provider's refusals.".to_string()
+            } else {
+                for oid in &held {
+                    core.force_phase(
+                        oid,
+                        Phase::Resolved {
+                            action: crate::model::ResolveAction::Dismissed,
+                        },
+                    );
+                }
+                core.arm_resume(conversation);
+                format!(
+                    "Dismissed: {} held after the provider's refusals {} not sent. The conversation goes on without {}.",
+                    plural(held.len(), "message", "messages"),
+                    if held.len() == 1 { "is" } else { "are" },
+                    if held.len() == 1 { "it" } else { "them" }
+                )
+            };
+            core.notice_home(conversation, held, text);
+            Ok(())
+        })
     }
 
     /// Renews the session now: a new one at the next revision with this seed,
