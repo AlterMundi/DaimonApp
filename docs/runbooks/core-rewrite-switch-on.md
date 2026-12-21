@@ -335,25 +335,41 @@ docs/runbooks/deploy-core-held.patch`; `scripts/deploy_core_held_test.sh
 
 - Before `current` moves, every entry that will restart is pinned to the
   release it runs (its `entry.json` and units name that directory, checked),
-  so a crash restart before its own turn does not load the new release.
+  and one `systemctl --user daemon-reload` of those pins must succeed (also
+  on a retry whose files are already pinned), so a crash restart before its
+  own turn does not load the new release. A unit file that exists but cannot
+  be inspected (`systemctl --user cat` fails; or any entry the pending deploy
+  names), a pin or that reload failing, aborts the deploy there: exit 5,
+  `current` not moved, nothing restarted, `held-pending` kept.
 - The guard runs then (the guard of the target, of the release the entry runs,
   or of the previous current): an entry with a known hold is not disturbed.
-- It runs again once the entry is stopped, when no refusal can hold another
-  message: a hold that came during the idle wait leaves the entry started
-  again on the release it ran. The same holds on an automatic rollback.
+- It runs again once the entry is stopped and both its units are confirmed
+  inactive, when no refusal can hold another message: a hold that came during
+  the idle wait leaves the entry started again on the release it ran, and
+  that recovery must come back open. The same holds on an automatic rollback.
+- A stop that fails (or leaves a unit active), a switch or reload that fails,
+  or a recovery that does not come back open, keeps the entry on the release
+  it ran and is a **FAILURE** in the log (`FAILURE N: …`, `RECOVERY FAILED`
+  for the recovery), exit 5: a person looks before anything else runs.
 - A held or unreadable entry stays pinned there; the log and
-  `~/.local/state/daimon-N/rollback-held.txt` say why. The deploy ends with
-  exit 3 (held) or 4 (unreadable store), with no automatic rollback, and
-  `releases/daimon-core/held-pending` names the target and those entries.
+  `~/.local/state/daimon-N/rollback-held.txt` say why. Exit codes: 0 done,
+  1 a session did not come back open, 3 held, 4 unreadable store, 5 a service
+  operation failed. Holds never roll back automatically, and
+  `releases/daimon-core/held-pending` names the target and every entry not
+  done: held, unreadable, failed, or still not open.
 
 Then:
 
 1. The human resolves the held messages (`/dismiss`, `/renew`, or `resolve`);
-   for exit 4, find why the store could not be read.
-2. `deploy-core.sh --resume` moves only the entries still outstanding to the
-   pending target; the others are unchanged and not restarted. Running the
-   same target again (`deploy-core.sh B`) does the same, and keeps a still
-   held entry where it is (exit 3 again).
+   for exit 4, find why the store could not be read; for exit 5, fix the
+   failed service operation (the log's `FAILURE` and `ABORTED` lines).
+2. `deploy-core.sh --resume` touches only the entries `held-pending` names:
+   the others, and their staged `entry.json.next` or hooks, are left alone.
+   An entry already on the target leaves the list only once its session is
+   open; one that fails stays in it. Running the same target again
+   (`deploy-core.sh B`) is a new deploy of every entry, which also keeps a
+   still held entry where it is (exit 3 again) and keeps a listed entry
+   whose session is not open.
 3. Do not run `--rollback` again: while a deploy is pending it is refused,
    because it would undo the entries already moved. To abandon the pending
    deploy, name the release to go to (`deploy-core.sh A`): entries already on

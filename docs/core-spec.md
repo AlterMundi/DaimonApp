@@ -1104,9 +1104,12 @@ for every harness.
   `scripts/core_rollback_guard.py STORE RELEASE_DIR` reads that line from the
   release's binary and refuses (exit 3; exit 4, also a refusal, when the store
   cannot be read), and the deploy script leaves the entry on the release it
-  runs for the human to decide: pinned there before `current` moves, checked
-  again once the entry is stopped, and moved later by `deploy-core.sh
-  --resume` alone (`docs/runbooks/core-rewrite-switch-on.md` 6a). The previous-release script
+  runs for the human to decide: pinned there (and reloaded) before `current`
+  moves, checked again once the entry is confirmed stopped, and moved later
+  by `deploy-core.sh --resume`, which touches only the entries left. A unit
+  that cannot be inspected, a stop, reload or recovery that fails is a
+  failure (exit 5), never a switch (`docs/runbooks/core-rewrite-switch-on.md`
+  6a). The previous-release script
   checks both: the earlier core quoting the held text after a compaction,
   and the guard refusing that store for it and allowing it for this one.
   A store-level marker that earlier cores refuse to open was not chosen: those

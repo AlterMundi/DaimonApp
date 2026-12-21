@@ -20,7 +20,7 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 grep -q core_rollback_guard "$SRC" || { echo "FAIL: $SRC has no held-message guard (see docs/runbooks/deploy-core-held.patch)"; exit 1; }
 TOP=$(mktemp -d "${TMPDIR:-/tmp}/deploy-held.XXXXXXXX"); trap 'kill $(jobs -p) 2>/dev/null; rm -rf "$TOP"' EXIT
 fail=0
-ok() { if eval "$2"; then echo "ok: $1"; else echo "FAIL: $1"; fail=1; fi; }
+ok() { if eval "$2"; then echo "ok: $1"; else echo "FAIL: $1"; sed 's/^/    | /' $T/run.log; fail=1; fi; }
 
 # sandbox NAME CURRENT PREVIOUS X_HELD: a fresh releases dir, HOME and stubs under $TOP/NAME; sets T R U ST.
 sandbox() {
@@ -31,11 +31,28 @@ sandbox() {
   chmod +x $R/A/bin/daimon-entry $R/B/bin/daimon-entry
   cp "$HERE/core_rollback_guard.py" $R/A/scripts/
   ln -s $2 $R/current; echo $3 > $R/previous
+  # systemctl: units run (state/) unless stopped; ctl/fail-OP-UNIT, ctl/fail-daemon-reload[-once] inject failures;
+  # ctl/hold-x-on-reload-B: a writer still alive holds x's message at a reload while current is B.
+  mkdir -p $T/state
   cat > $T/stub/systemctl <<S
-#!/bin/sh
+#!/bin/bash
 echo "\$* | current=\$(readlink $R/current) x-names-current=\$(grep -c '$R/current/' $U/daimon-x.service)" >> $T/systemctl.log
-[ "\$2" = is-active ] && { echo active; echo active; }
-exit 0
+[ "\$1" = --user ] && shift
+op=\$1; shift; rc=0
+state() { cat $T/state/\$1 2>/dev/null || { [ -e $U/\$1.service ] && echo active || echo inactive; }; }
+case \$op in
+  cat) for u; do { [ -e $U/\$u.service ] && [ ! -e $T/ctl/fail-cat-\$u ]; } || rc=1; done;;
+  stop) for u; do if [ -e $T/ctl/fail-stop-\$u ] || [ -e $T/ctl/fail-stop-\$u-on-\$(readlink $R/current) ]; then rc=1; else echo inactive > $T/state/\$u; fi; done;;
+  start) for u; do if [ -e $T/ctl/fail-start-\$u ]; then rc=1; echo failed > $T/state/\$u; else echo active > $T/state/\$u; fi; done;;
+  daemon-reload)
+    if [ -e $T/ctl/fail-daemon-reload-once ]; then rm -f $T/ctl/fail-daemon-reload-once; rc=1; fi
+    [ -e $T/ctl/fail-daemon-reload ] && rc=1
+    if [ -e $T/ctl/hold-x-on-reload-\$(readlink $R/current) ]; then
+      rm -f $T/ctl/hold-x-on-reload-*; python3 -I $T/hold.py $ST/daimon-x/core/core.sqlite 1
+    fi;;
+  is-active) for u; do s=\$(state \$u); echo \$s; [ "\$s" = active ] || rc=3; done;;
+esac
+exit \$rc
 S
   cat > $T/stub/curl <<S
 #!/bin/sh
@@ -47,8 +64,9 @@ case "\$*" in
     fi;;
 esac
 y=open; [ -e $T/ctl/fence-y-on-\$cur ] && y=fenced
+x=open; [ -e $T/ctl/fence-x-on-\$cur ] && x=fenced
 case "\$*" in
-  *observe*) echo "{\"turns\":[],\"deliveries\":[],\"conversations\":[{\"id\":\"cx\",\"session_state\":\"open\"},{\"id\":\"cy\",\"session_state\":\"\$y\"}]}";;
+  *observe*) echo "{\"turns\":[],\"deliveries\":[],\"conversations\":[{\"id\":\"cx\",\"session_state\":\"\$x\"},{\"id\":\"cy\",\"session_state\":\"\$y\"}]}";;
   *) echo ok;;
 esac
 S
@@ -109,7 +127,7 @@ deploy --resume
 ok "--resume after the hold is resolved: exit 0" '[ $rc = 0 ]'
 ok "--resume: current stays B" '[ "$(readlink $R/current)" = B ]'
 ok "--resume: x moved to current, record and pending gone" 'oncurrent x && [ ! -e $ST/daimon-x/rollback-held.txt ] && [ ! -e $R/held-pending ]'
-ok "--resume: y not restarted" 'grep -q "y: unchanged" $T/run.log && ! grep -q "stop daimon-y" $T/systemctl.log'
+ok "--resume: y not touched" '! grep -q "y:" $T/run.log && ! grep -q "daimon-y" $T/systemctl.log'
 deploy --resume
 ok "--resume with nothing pending: refused" '[ $rc = 1 ]'
 
@@ -155,6 +173,75 @@ kill $LOCKER 2>/dev/null; wait $LOCKER 2>/dev/null
 ok "exit 4 (unreadable)" '[ $rc = 4 ]'
 ok "log: x not moved, store unreadable, not a hold" 'grep -q "x: NOT MOVED: its store could not be read (an error, not a hold), not moved to B (stays on A): unreadable" $T/run.log && ! grep -q "x: HELD" $T/run.log'
 ok "x pinned to A, y moved" 'pinned x A && oncurrent y'
+
+echo "== 6 (r6 #1): the unit lookup of a held x fails"
+sandbox s6 A B held
+touch $T/ctl/fail-cat-daimon-x
+deploy --rollback
+ok "aborted with exit 5 before current moved" '[ $rc = 5 ] && [ "$(readlink $R/current)" = A ] && grep -q "ABORTED: the unit of x cannot be inspected" $T/run.log'
+ok "nothing restarted, no pending deploy" '! grep -q " stop " $T/systemctl.log && [ ! -e $R/held-pending ]'
+
+echo "== 7 (r6 #1): the unit lookup fails during --resume"
+sandbox s7 A B held
+deploy --rollback
+ok "rollback held: exit 3, pending B x" '[ $rc = 3 ] && [ "$(cat $R/held-pending | tr "\n" " ")" = "B x " ]'
+touch $T/ctl/fail-cat-daimon-x
+deploy --resume
+ok "--resume aborted (exit 5), pending kept, x still pinned to A" '[ $rc = 5 ] && [ "$(cat $R/held-pending | tr "\n" " ")" = "B x " ] && pinned x A'
+
+echo "== 8 (r6 #1): a failed reload of the pins, then a retry"
+sandbox s8 A B clear
+touch $T/ctl/fail-daemon-reload-once
+deploy --rollback
+ok "first run aborted (exit 5) on A" '[ $rc = 5 ] && [ "$(readlink $R/current)" = A ] && grep -q "ABORTED: the service manager did not reload the pins" $T/run.log'
+deploy --rollback
+ok "the retry reloads the pins before current moves" '[ $rc = 0 ] && grep -q "^--user daemon-reload | current=A x-names-current=0" $T/systemctl.log && [ "$(readlink $R/current)" = B ]'
+
+echo "== 9 (r6 #2): x's stop fails; a surviving writer holds a message later"
+sandbox s9 A B clear
+touch $T/ctl/fail-stop-daimon-x $T/ctl/hold-x-on-reload-B
+deploy --rollback
+ok "exit 5, reported as a failure" '[ $rc = 5 ] && grep -q "FAILURE x: could not be stopped" $T/run.log && ! grep -q "x: HELD" $T/run.log'
+ok "x kept on A, never named current while current was B, not started on B" 'pinned x A && ! grep -q "current=B x-names-current=[1-9]" $T/systemctl.log'
+ok "x pending; y moved" '[ "$(cat $R/held-pending | tr "\n" " ")" = "B x " ] && oncurrent y'
+
+echo "== 10 (r6 #2): x becomes held during its wait and its recovery on A fails"
+sandbox s10 A B clear
+touch $T/ctl/hold-x $T/ctl/fail-start-daimon-x
+deploy --rollback
+ok "exit 5, the hold kept and the failed recovery said" '[ $rc = 5 ] && grep -q "x: HELD for a human decision" $T/run.log && grep -q "FAILURE x: RECOVERY FAILED: held, and not back on A" $T/run.log && ! grep -q "started again on A" $T/run.log'
+ok "x pinned to A and pending" 'pinned x A && [ "$(cat $R/held-pending | tr "\n" " ")" = "B x " ]'
+
+echo "== 11 (r6 #3): --resume leaves the staged configuration of a completed entry alone"
+sandbox s11 A B held
+deploy --rollback
+python3 -I $T/hold.py $ST/daimon-x/core/core.sqlite 0
+echo '{"staged": true}' > $ST/daimon-y/entry.json.next
+deploy --resume
+ok "--resume: exit 0, x moved" '[ $rc = 0 ] && oncurrent x'
+ok "--resume: y untouched (not stopped, its entry.json.next kept)" '! grep -q "daimon-y" $T/systemctl.log && [ -e $ST/daimon-y/entry.json.next ] && ! grep -q "y:" $T/run.log'
+
+echo "== 12 (r6 #3): a failed entry stays pending until its session is open"
+sandbox s12 A B held
+deploy --rollback
+python3 -I $T/hold.py $ST/daimon-x/core/core.sqlite 0
+touch $T/ctl/fence-x-on-B
+deploy --resume
+ok "--resume: exit 1, x pending, current B" '[ $rc = 1 ] && [ "$(cat $R/held-pending | tr "\n" " ")" = "B x " ] && [ "$(readlink $R/current)" = B ]'
+deploy --resume
+ok "--resume again: x unchanged but fenced, still pending (exit 1)" '[ $rc = 1 ] && grep -q "x: unchanged, but its session is fenced: kept pending" $T/run.log && [ -e $R/held-pending ]'
+deploy B
+ok "naming B: still not done (exit 1, pending kept)" '[ $rc = 1 ] && [ "$(cat $R/held-pending | tr "\n" " ")" = "B x " ]'
+rm -f $T/ctl/fence-x-on-B
+deploy --resume
+ok "once open: exit 0, pending gone" '[ $rc = 0 ] && [ ! -e $R/held-pending ]'
+
+echo "== 13 (r6 #2): on the automatic rollback, x's stop fails"
+sandbox s13 B none clear
+touch $T/ctl/fence-y-on-A $T/ctl/fail-stop-daimon-x-on-B
+deploy A
+ok "rolled back automatically; exit 5 for x's stop" 'grep -q "auto-rollback to B" $T/run.log && [ $rc = 5 ] && grep -q "FAILURE x: could not be stopped" $T/run.log'
+ok "x kept on A, never started on B; pending B x" 'pinned x A && ! grep -q "start daimon-x-relay daimon-x | current=B x-names-current=[1-9]" $T/systemctl.log && [ "$(cat $R/held-pending | tr "\n" " ")" = "B x " ]'
 
 [ $fail = 0 ] || { echo "deploy held guard: FAILED"; exit 1; }
 echo "deploy held guard: ok"
