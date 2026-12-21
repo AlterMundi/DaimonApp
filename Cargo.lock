@@ -382,14 +382,33 @@ dependencies = [
 name = "daimon-entry"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "daimon-continuity-bridge",
  "daimon-core",
  "daimon-engine-flag",
+ "daimon-publication",
  "rusqlite",
  "rustix",
  "serde",
  "serde_json",
  "tempfile",
+ "uuid",
+]
+
+[[package]]
+name = "daimon-publication"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "base64",
+ "ring",
+ "rusqlite",
+ "rustix",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "uuid",
 ]
 
 [[package]]
@@ -2288,6 +2307,7 @@ dependencies = [
  "chrono",
  "daimon-a2a",
  "daimon-engine-flag",
+ "daimon-publication",
  "dotenvy",
  "flate2",
  "futures-util",

@@ -47,6 +47,7 @@ mod ingress;
 mod ledger;
 mod media;
 mod operator;
+mod publication;
 mod role;
 mod telegram;
 
@@ -148,6 +149,16 @@ pub(crate) struct Config {
     /// handover moves the conversation here.
     #[serde(default)]
     pub handover: Option<handover::HandoverConfig>,
+    /// Signed conversation publications to the tribe (#1829,
+    /// publication.rs): the resource, as `[interaction.matrix_publication]`
+    /// names it for the old engine (surface, audience, signing custody).
+    /// Set with `publication_socket`. None: no publication is served.
+    #[serde(default)]
+    pub matrix_publication: Option<daimon_publication::PublicationConfig>,
+    /// The owner-only socket where the Matrix body commits them, speaking
+    /// the Gateway control socket's `matrix publication` commands.
+    #[serde(default)]
+    pub publication_socket: Option<PathBuf>,
 }
 
 impl Config {
@@ -677,6 +688,20 @@ fn run(config: Config) -> Result<(), String> {
     if let Some(identity) = standing.clone() {
         let (handle, config) = (handle.clone(), config.clone());
         std::thread::spawn(move || identity.watch(&handle, &config));
+    }
+    if let Some((cfg, path)) = publication::configured(
+        config.matrix_publication.as_ref(),
+        config.publication_socket.as_ref(),
+    )? {
+        let publisher = Arc::new(publication::Publisher::open(
+            cfg,
+            &config.dir,
+            &config.human,
+            &config.conversation.id,
+        )?);
+        let listener = door::open(&path)?;
+        let (handle, home) = (handle.clone(), config.conversation.id.clone());
+        std::thread::spawn(move || publication::serve(&listener, &handle, &home, &publisher));
     }
     if let Some(path) = &config.door {
         let listener = door::open(path)?;

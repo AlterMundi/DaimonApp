@@ -24,11 +24,11 @@ import sys
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 ADAPTERS = ['adapters/kit', 'adapters/claude-contract', 'adapters/codex-contract', 'adapters/acp-contract', 'adapters/antigravity-sdk']
-NEW = ['crates/daimon-core', 'crates/daimon-continuity-bridge', 'crates/daimon-engine-flag', 'crates/daimon-entry', 'crates/daimon-test-entry', 'adapters/reference',
+NEW = ['crates/daimon-core', 'crates/daimon-continuity-bridge', 'crates/daimon-engine-flag', 'crates/daimon-publication', 'crates/daimon-entry', 'crates/daimon-test-entry', 'adapters/reference',
        'tests/adapter_conformance', 'tests/core_journeys', *ADAPTERS, 'tests/native_fixtures', 'tests/core_routes', 'modules/attention']
 HARNESS_FREE = ['crates/daimon-core', 'crates/daimon-engine-flag', 'crates/daimon-entry', 'crates/daimon-test-entry', 'tests/adapter_conformance', 'tests/core_journeys',
                 'modules/attention']
-NO_UNWRAP = ['crates/daimon-core/src', 'crates/daimon-continuity-bridge/src', 'crates/daimon-engine-flag/src', 'crates/daimon-entry/src', 'crates/daimon-test-entry/src',
+NO_UNWRAP = ['crates/daimon-core/src', 'crates/daimon-continuity-bridge/src', 'crates/daimon-engine-flag/src', 'crates/daimon-publication/src', 'crates/daimon-entry/src', 'crates/daimon-test-entry/src',
              'adapters/reference/src', *[a + '/src' for a in ADAPTERS], 'modules/attention/src']
 HARNESSES = re.compile(r'\b(codex|claude|goose|qwen|minimax|antigravity|muse|gemini|opencode)\b', re.I)
 HOST = re.compile(r'(/home/[a-z]|/srv/|/Users/|C:\\\\Users)')
@@ -36,19 +36,21 @@ SECRET = re.compile(r'(?i)(api[_-]?key|secret|password|bearer)\s*[:=]\s*["\'][A-
 # Production adapters depend on the core's contract and on the shared adapter
 # kit only (ADR 0009); the kit depends on the core only. Modules depend on the
 # core's public API only; the test entry carries them. The engine flag (M4)
-# depends on neither engine; both depend on it.
-CRATES = {'daimon-core': [], 'daimon-engine-flag': [], 'daimon-continuity-bridge': ['daimon-core'],
+# depends on neither engine; both depend on it. So does the signed
+# conversation publication (#1829).
+CRATES = {'daimon-core': [], 'daimon-engine-flag': [], 'daimon-publication': [], 'daimon-continuity-bridge': ['daimon-core'],
           'daimon-adapter-reference': ['daimon-core'],
           'daimon-test-entry': ['daimon-core', 'daimon-engine-flag', 'daimon-attention'],
-          'daimon-entry': ['daimon-core', 'daimon-engine-flag', 'daimon-continuity-bridge'], 'daimon-attention': ['daimon-core'],
+          'daimon-entry': ['daimon-core', 'daimon-engine-flag', 'daimon-continuity-bridge', 'daimon-publication'], 'daimon-attention': ['daimon-core'],
           'daimon-conformance': ['daimon-core'], 'daimon-adapter-kit': ['daimon-core'],
           'daimon-adapter-claude': ['daimon-core', 'daimon-adapter-kit'],
           'daimon-adapter-codex': ['daimon-core', 'daimon-adapter-kit'],
           'daimon-adapter-acp': ['daimon-core', 'daimon-adapter-kit'],
           'daimon-adapter-agy-sdk': ['daimon-core', 'daimon-adapter-kit']}
-# What the old engine may depend on among the new crates: only the flag, so
-# its entry points resolve the owner (M4); never the new core itself.
-OLD_ENGINE_MAY_USE = {'daimon-engine-flag'}
+# What the old engine may depend on among the new crates: the flag, so its
+# entry points resolve the owner (M4), and the signed publication both
+# engines commit (#1829); never the new core itself.
+OLD_ENGINE_MAY_USE = {'daimon-engine-flag', 'daimon-publication'}
 CODE = {'.rs', '.py', '.toml', '.json', '.mjs', '.js'}
 
 
@@ -86,7 +88,7 @@ def main():
         for i, line in enumerate(text.splitlines(), 1):
             if HOST.search(line) or SECRET.search(line):
                 findings.append(f'host specific or secret: {f.relative_to(ROOT)}:{i}: {line.strip()[:120]}')
-    for root in ['crates/daimon-core/src/lib.rs', 'crates/daimon-engine-flag/src/lib.rs', 'crates/daimon-engine-flag/src/main.rs',
+    for root in ['crates/daimon-core/src/lib.rs', 'crates/daimon-engine-flag/src/lib.rs', 'crates/daimon-publication/src/lib.rs', 'crates/daimon-engine-flag/src/main.rs',
                  'crates/daimon-continuity-bridge/src/lib.rs', 'crates/daimon-continuity-bridge/src/main.rs',
                  'crates/daimon-test-entry/src/main.rs', 'crates/daimon-entry/src/main.rs', 'adapters/reference/src/main.rs',
                  'tests/adapter_conformance/src/lib.rs', 'adapters/kit/src/lib.rs', 'adapters/claude-contract/src/main.rs',
