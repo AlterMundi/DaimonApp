@@ -779,6 +779,8 @@ pub(crate) struct Driver<B: Backend> {
     /// woke it), and what it writes there.
     outside: bool,
     outside_draft: String,
+    /// The background work and outside state last reported to the core.
+    reported_background: Option<(Vec<String>, bool)>,
     /// The turn behind each wake since the last native result outside a turn
     /// (None: not known).
     woken: Vec<Option<TurnId>>,
@@ -839,10 +841,15 @@ pub fn main_with<B: Backend>(backend: B) -> i32 {
 /// The model a worker would resolve (its family must be known) and the
 /// backend's own check of the options.
 fn check_options<B: Backend>(b: &B, args: &Args) -> Result<(), String> {
+    // The backend checks what the worker opens with: the concrete model a
+    // family or alias resolves to (`Kit::choose_model`), not the alias.
+    let mut resolved = args.clone();
     if let Some(model) = args.option("model") {
-        crate::models::resolve(args.option("model-registry"), model)?;
+        let model = crate::models::resolve(args.option("model-registry"), model)?;
+        resolved.options.retain(|(k, _)| k != "model");
+        resolved.options.push(("model".into(), model));
     }
-    b.check_options(args)
+    b.check_options(&resolved)
 }
 
 fn run<B: Backend>(b: B, args: Args) -> i32 {
@@ -939,6 +946,8 @@ fn run<B: Backend>(b: B, args: Args) -> i32 {
         started_by: HashMap::new(),
         outside: false,
         outside_draft: String::new(),
+        // As the core starts: no background work, nothing outside a turn.
+        reported_background: Some((Vec::new(), false)),
         woken: Vec::new(),
         result_due: false,
         background: Vec::new(),
@@ -1872,6 +1881,22 @@ impl<B: Backend> Driver<B> {
         let draft = std::mem::take(&mut self.outside_draft);
         self.late(self.origin(), &draft);
         self.outside = false;
+        self.report_background();
+    }
+
+    /// Reports the harness's background work and whether its native session
+    /// works outside any turn, when either changed (#1846): until its result
+    /// ends that, what the background work found is still being brought back,
+    /// and the core replaces no worker meanwhile.
+    fn report_background(&mut self) {
+        let now = (self.background.clone(), self.outside);
+        if self.reported_background.as_ref() != Some(&now) {
+            Kit::emit(&AdapterEvent::Background {
+                tasks: now.0.clone(),
+                outside: now.1,
+            });
+            self.reported_background = Some(now);
+        }
     }
 
     fn native(&mut self, e: Native) {
@@ -1879,11 +1904,13 @@ impl<B: Backend> Driver<B> {
             Native::Text(draft) if !self.in_turn() => {
                 self.seen();
                 self.outside = true;
+                self.report_background();
                 self.outside_draft = draft;
             }
             Native::Part(text) if !self.in_turn() => {
                 self.seen();
                 self.outside = true;
+                self.report_background();
                 self.outside_draft.clear();
                 self.late(self.origin(), &text);
             }
@@ -1898,6 +1925,7 @@ impl<B: Backend> Driver<B> {
                     self.turn.as_ref().map(|a| a.id.clone())
                 } else {
                     self.outside = true;
+                    self.report_background();
                     self.origin()
                 };
                 if let Some(turn) = turn {
@@ -1910,10 +1938,8 @@ impl<B: Backend> Driver<B> {
             }
             Native::Busy => self.busy = true,
             Native::Background(tasks) => {
-                if tasks != self.background {
-                    self.background.clone_from(&tasks);
-                    Kit::emit(&AdapterEvent::Background { tasks });
-                }
+                self.background = tasks;
+                self.report_background();
             }
             Native::Woken(tool) => {
                 let turn = tool.and_then(|t| self.started_by.get(&t).cloned());

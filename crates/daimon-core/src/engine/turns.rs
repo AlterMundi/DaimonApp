@@ -223,7 +223,9 @@ impl Core {
             AdapterEvent::ExternalOriginal { id, label, text } => {
                 self.external_original(sid, id, label, text);
             }
-            AdapterEvent::Background { tasks } => self.on_background(sid, tasks),
+            AdapterEvent::Background { tasks, outside } => {
+                self.on_background(sid, tasks, outside);
+            }
             AdapterEvent::Compacted { .. } => self.on_compacted(sid),
         }
     }
@@ -654,9 +656,17 @@ impl Core {
             at: self.now,
         };
         self.put_turn(turn.clone());
-        // A turn that started after the background work ended took what it
-        // found.
+        // A turn that started after the background work ended and completed
+        // took what it found; one refused (busy, before work) did not.
+        let completed = matches!(
+            turn.state,
+            TurnState::Finished {
+                result: TurnResult::Completed { .. },
+                ..
+            }
+        );
         if let Some(link) = self.links.get_mut(&turn.session)
+            && completed
             && link
                 .report_due
                 .is_some_and(|(since, _)| turn.started_at >= since)

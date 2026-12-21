@@ -62,6 +62,21 @@ fn main() {
             eprintln!("effort {e} is not one of {}", fixture::EFFORTS.join(", "));
             std::process::exit(2);
         }
+        // As agy names them: a model that names its effort takes no other.
+        let model = options.iter().rev().find_map(|o| o.strip_prefix("model="));
+        let named = model
+            .and_then(|m| m.rsplit_once('-'))
+            .map(|(_, l)| l)
+            .filter(|l| fixture::EFFORTS.contains(l));
+        if let (Some(level), Some(e)) = (named, effort)
+            && level != e
+        {
+            eprintln!(
+                "model {} names effort {level}, effort is {e}",
+                model.unwrap_or_default()
+            );
+            std::process::exit(2);
+        }
         return;
     }
     let version = version

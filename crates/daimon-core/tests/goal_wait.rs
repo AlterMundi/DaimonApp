@@ -70,7 +70,13 @@ fn ask(s: &mut Sim, sid: &SessionId) -> Result<TurnId, ContinuationRefusal> {
 
 fn background(s: &mut Sim, sid: &SessionId, tasks: &[&str]) {
     let tasks = tasks.iter().map(|t| (*t).to_string()).collect();
-    s.event(sid, AdapterEvent::Background { tasks });
+    s.event(
+        sid,
+        AdapterEvent::Background {
+            tasks,
+            outside: false,
+        },
+    );
 }
 
 fn wait(s: &mut Sim, on: WaitCondition, deadline_ms: Option<u64>) -> ControllerReply {

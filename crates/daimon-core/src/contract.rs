@@ -732,6 +732,12 @@ pub enum AdapterEvent {
     Background {
         /// The pending tasks, as the harness describes them.
         tasks: Vec<String>,
+        /// The native session works outside any turn now (woken by its
+        /// background work, from its first text or tool to its result), so
+        /// what that work found is still being brought back (#1846).
+        /// Optional: an adapter that cannot tell never sets it.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        outside: bool,
     },
     /// The harness compacted the native session's context by itself: earlier
     /// messages are now its own summary (1.13, #1802). The core gives the

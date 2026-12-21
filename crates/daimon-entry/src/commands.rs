@@ -112,7 +112,7 @@ pub(crate) fn apply(
             match core.renew_session(now, &conv, cx.author.clone(), reason, None) {
                 Ok(_) => return Ok(()),
                 Err(CoreError::Busy(_)) => Ok(
-                    "No new session was opened: a turn is running. Wait for it, or /stop it, and send /new again."
+                    "No new session was opened: a turn is running, or its harness still owes an answer to a message. Wait for it, or /stop it, and send /new again."
                         .into(),
                 ),
                 Err(CoreError::BackgroundWork(_, work)) => Ok(format!(
@@ -307,6 +307,11 @@ fn choose(
     } else {
         &chosen.effort
     };
+    let lower = args.to_lowercase();
+    let words: Vec<&str> = lower.split_whitespace().collect();
+    // `/model reset all` (or `/effort reset all`): both configured ones
+    // again, together, never refused: the way out of any choice.
+    let both = matches!(words.as_slice(), [d, "all"] if DEFAULTS.contains(d));
     let value = if args.is_empty() {
         let shown = current
             .clone()
@@ -315,11 +320,11 @@ fn choose(
             Some(v) => format!("The {what} is {v}."),
             None => format!("The {what} is the harness's default."),
         });
-    } else if DEFAULTS.contains(&args.to_lowercase().as_str()) {
+    } else if both || DEFAULTS.contains(&lower.as_str()) {
         None
     } else {
         let value = if what == "effort" {
-            args.to_lowercase()
+            lower.clone()
         } else {
             args.to_string()
         };
@@ -334,24 +339,37 @@ fn choose(
         }
         Some(value)
     };
+    let mut next = chosen.clone();
+    if both {
+        next.model = None;
+        next.effort = None;
+    } else if what == "model" {
+        next.model.clone_from(&value);
+    } else {
+        next.effort.clone_from(&value);
+    }
     let told = match &value {
+        _ if both => {
+            "The model and the effort are the configured ones again from the next turn.".to_string()
+        }
         Some(v) => format!("The {what} is now {v}: the next turn runs with it."),
         None => format!("The {what} is the configured one again from the next turn."),
     };
-    if *current == value {
+    if (next.model.clone(), next.effort.clone()) == (chosen.model.clone(), chosen.effort.clone()) {
+        // Kept before, and perhaps not arranged (a commit that failed after
+        // the settings were written, #1846 r2): arranged now, again.
+        if chosen.restart {
+            core.restart_worker_at_rest(now, conv)?;
+        }
         return Ok(told);
     }
     if let Some(work) = core.background_work(conv) {
         return Err(CoreError::BackgroundWork(conv.clone(), work));
     }
-    let mut next = chosen.clone();
-    if what == "model" {
-        next.model.clone_from(&value);
-    } else {
-        next.effort.clone_from(&value);
-    }
-    // The configured one is always taken back: the way out of a bad choice.
-    if value.is_some() {
+    // What the next worker would get, model and effort together, configured
+    // ones included, is checked by the adapter (a partial reset too); both
+    // configured ones together are always taken back.
+    if !both {
         let harness = core
             .observe()
             .conversations
@@ -359,8 +377,21 @@ fn choose(
             .find(|c| &c.id == conv)
             .and_then(|c| c.harness)
             .unwrap_or_else(|| cx.config.conversation.harness.clone());
-        check_choice(cx.config, &harness, &next).map_err(CoreError::Rejected)?;
+        check_choice(cx.config, &harness, &next).map_err(|why| {
+            let way = if value.is_none() {
+                format!(
+                    "; the configured {what} does not go with the {} chosen: send /{what} reset all to take both configured ones back",
+                    if what == "model" { "effort" } else { "model" }
+                )
+            } else {
+                String::new()
+            };
+            CoreError::Rejected(format!("{why}{way}"))
+        })?;
     }
+    // The restart intent is kept until the ingress has arranged it in a
+    // committed call (`restart_for_settings`): a commit of this item that
+    // fails loses neither the choice nor its restart.
     cx.settings
         .update(|c| {
             c.model = next.model;
@@ -370,10 +401,6 @@ fn choose(
         .map_err(io)?;
     // Arranged now, before any later item is applied (#1846).
     let waits = core.restart_worker_at_rest(now, conv)?;
-    if let Err(e) = cx.settings.update(|c| c.restart = false) {
-        // The ingress arranges it again.
-        eprintln!("daimon-entry: the restart is arranged, and that is not recorded: {e}");
-    }
     Ok(match waits {
         Some(w) => format!("{told} Its worker restarts with it once nothing else runs ({w})."),
         None => told,
@@ -440,5 +467,85 @@ mod tests {
         );
         assert_eq!(parse("/new", ""), Some(Command::New(String::new())));
         assert_eq!(parse("/fork", "x"), None);
+    }
+
+    /// The second review of #1846, finding 3: a model chosen in an item whose
+    /// commit fails keeps its restart intent. The settings are written
+    /// before the commit, the arrangement of the restart is rolled back with
+    /// it, and only a committed call (`restart_for_settings`) clears the
+    /// intent; the item applied again arranges the restart again.
+    #[test]
+    fn a_failed_commit_keeps_the_restart_intent_of_a_choice() {
+        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let config: Config = serde_json::from_value(serde_json::json!({
+            "dir": dir.path(), "adapter": {"program": "true", "profile": "p"},
+            "conversation": {"id": "100:8", "name": "Rewrite", "harness": "h"},
+            "flag_store": dir.path().join("f"), "telegram": "http://127.0.0.1:1/bot",
+            "status": "127.0.0.1:0", "ready_file": dir.path().join("r"),
+            "human": "100", "being": "b", "embodiment": "e"
+        }))
+        .unwrap_or_else(|e| panic!("{e}"));
+        let mut core = Core::open(
+            daimon_core::Store::memory().unwrap_or_else(|e| panic!("{e}")),
+            crate::core_config(&config),
+            Timestamp(1_000),
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+        let conv = ConversationId::new("100:8");
+        core.create_conversation(
+            Timestamp(1_001),
+            daimon_core::engine::NewConversation {
+                id: conv.clone(),
+                owner: crate::LOCAL.into(),
+                participants: vec![daimon_core::ids::HumanId::new("100")],
+                workspace: dir.path().display().to_string(),
+                embodiment: daimon_core::model::Embodiment {
+                    being: "b".into(),
+                    embodiment: "e".into(),
+                },
+                arbiter: false,
+            },
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+        core.select_harness(
+            Timestamp(1_002),
+            &conv,
+            daimon_core::ids::HarnessName::new("h"),
+            crate::human(&config),
+            None,
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+        let _ = core.take_effects();
+        let settings = Arc::new(Settings::open(dir.path()).unwrap_or_else(|e| panic!("{e}")));
+        let cx = Context {
+            config: &config,
+            settings: &settings,
+            author: crate::human(&config),
+            key: "journal:7".into(),
+            address: ReturnAddress {
+                surface: daimon_core::model::Surface::Telegram,
+                conversation: "100:8".into(),
+                message: None,
+            },
+        };
+        let model = Command::Model("m-large".into());
+
+        core.inject_commit_failures(1);
+        let failed = core.apply_once(Timestamp(1_003), "journal:7", |c, n| {
+            apply(c, n, &cx, &model)
+        });
+        assert!(failed.is_err(), "the injected commit failure is returned");
+        let kept = settings.get();
+        assert_eq!(kept.model.as_deref(), Some("m-large"));
+        assert!(kept.restart, "a failed commit lost the restart intent");
+
+        // Applied again: the value is unchanged, the restart is arranged
+        // again in a committed call, and the intent is still owed until the
+        // ingress clears it after that commit.
+        let again = core.apply_once(Timestamp(1_004), "journal:7", |c, n| {
+            apply(c, n, &cx, &model)
+        });
+        assert!(matches!(again, Ok(Some(()))), "{again:?}");
+        assert!(settings.get().restart);
     }
 }

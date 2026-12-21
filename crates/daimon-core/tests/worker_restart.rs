@@ -8,8 +8,11 @@ mod common;
 
 use common::{Sim, c, config, human};
 use daimon_core::CoreError;
-use daimon_core::contract::{AdapterEvent, ContinuationDecision, ContinuationRefusal, Request};
+use daimon_core::contract::{
+    AdapterEvent, ContinuationDecision, ContinuationRefusal, Request, SteerAck,
+};
 use daimon_core::ids::{RequestId, SessionId, TurnId};
+use daimon_core::model::{RefusalReason, TurnResult};
 use daimon_core::{CoreConfig, Store};
 
 fn cfg() -> CoreConfig {
@@ -53,7 +56,13 @@ fn ask(s: &mut Sim, sid: &SessionId) -> Result<TurnId, ContinuationRefusal> {
 
 fn background(s: &mut Sim, sid: &SessionId, tasks: &[&str]) {
     let tasks = tasks.iter().map(|t| (*t).to_string()).collect();
-    s.event(sid, AdapterEvent::Background { tasks });
+    s.event(
+        sid,
+        AdapterEvent::Background {
+            tasks,
+            outside: false,
+        },
+    );
 }
 
 fn restart(s: &mut Sim) -> Option<String> {
@@ -195,4 +204,168 @@ fn an_idle_worker_restarts_at_once_and_a_stop_still_works() {
     s.core.stop(t, &c("c1"), &human()).unwrap();
     s.drain();
     assert!(s.obs().conversations[0].stopped);
+}
+
+// ---- round 2 ------------------------------------------------------------
+
+fn outside(s: &mut Sim, sid: &SessionId, outside: bool) {
+    s.event(
+        sid,
+        AdapterEvent::Background {
+            tasks: Vec::new(),
+            outside,
+        },
+    );
+}
+
+fn late(s: &mut Sim, sid: &SessionId, turn: &TurnId, text: &str) {
+    s.event(
+        sid,
+        AdapterEvent::LateText {
+            id: format!("late-{text}"),
+            turn: Some(turn.clone()),
+            text: text.into(),
+        },
+    );
+}
+
+/// The review's first probe: a restart arranged during the foreground turn,
+/// a task reported, the turn finished, the list emptied, then the native
+/// session's first text outside any turn ("checking the output"). The
+/// worker is kept through that text, and through a tool after it, until
+/// the adapter says its native turn ended (`outside` false).
+#[test]
+fn partial_text_of_the_background_report_keeps_the_worker() {
+    let mut s = Sim::with(cfg(), Store::memory().unwrap(), common::caps());
+    let sid = s.conversation("c1", "alpha");
+    s.say("c1", "start the review");
+    let (turn, _) = s.start(&sid);
+    assert!(restart(&mut s).is_some(), "a turn runs");
+    background(&mut s, &sid, &["Review the PR (local_agent)"]);
+    s.complete(&sid, &turn, "started it");
+    assert!(!ended(&s, &sid), "ended under its background work");
+    // The task ends; the harness wakes on it.
+    background(&mut s, &sid, &[]);
+    outside(&mut s, &sid, true);
+    late(&mut s, &sid, &turn, "checking the output");
+    assert!(!ended(&s, &sid), "ended after a partial text");
+    s.advance(120_000);
+    assert!(
+        !ended(&s, &sid),
+        "a known running native turn is not timed out"
+    );
+    late(&mut s, &sid, &turn, "the review found two issues");
+    outside(&mut s, &sid, false);
+    assert!(ended(&s, &sid), "ended once the native turn ended");
+}
+
+/// Without the adapter's `outside`, a text alone does not end the report
+/// either: the grace does.
+#[test]
+fn a_late_text_alone_does_not_end_the_report() {
+    let mut s = Sim::with(cfg(), Store::memory().unwrap(), common::caps());
+    let sid = s.conversation("c1", "alpha");
+    s.say("c1", "start");
+    let (turn, _) = s.start(&sid);
+    background(&mut s, &sid, &["build"]);
+    s.complete(&sid, &turn, "started");
+    background(&mut s, &sid, &[]);
+    assert!(restart(&mut s).is_some());
+    late(&mut s, &sid, &turn, "checking the output");
+    assert!(!ended(&s, &sid), "ended on a partial text");
+    s.advance(61_000);
+    assert!(ended(&s, &sid), "the grace ends it");
+}
+
+/// The review's second probe: with no goal, a task reported and ended; an
+/// unrelated human turn runs, the restart is asked meanwhile, and that turn
+/// is refused (busy). It took no report: the worker is kept.
+#[test]
+fn a_refused_unrelated_turn_does_not_take_the_report() {
+    let mut s = Sim::with(cfg(), Store::memory().unwrap(), common::caps());
+    let sid = s.conversation("c1", "alpha");
+    s.say("c1", "start");
+    let (turn, _) = s.start(&sid);
+    background(&mut s, &sid, &["build"]);
+    s.complete(&sid, &turn, "started");
+    background(&mut s, &sid, &[]);
+    s.say("c1", "unrelated");
+    let (other, _) = s.start(&sid);
+    assert!(restart(&mut s).is_some());
+    s.outcome(
+        &sid,
+        &other,
+        TurnResult::RefusedBeforeWork {
+            reason: RefusalReason::Busy,
+            reset: None,
+        },
+    );
+    assert!(!ended(&s, &sid), "a refused turn took the report");
+}
+
+/// The review's renewal probe: a steer taken and not answered, the
+/// foreground turn completed, then a renewal: refused while the answer is
+/// owed, the follow-up kept in flight; after the answer (taken or declined)
+/// it goes on.
+#[test]
+fn a_renewal_waits_for_an_undecided_steer() {
+    for ack in [SteerAck::Incorporated, SteerAck::Declined] {
+        let mut s = Sim::with(cfg(), Store::memory().unwrap(), common::caps());
+        let sid = s.conversation("c1", "alpha");
+        s.say("c1", "first");
+        let (turn, _) = s.start(&sid);
+        let follow = s.say("c1", "follow-up");
+        let Some(Request::Steer { input, .. }) =
+            s.take_request(&sid, |r| matches!(r, Request::Steer { .. }))
+        else {
+            panic!("no steer");
+        };
+        s.complete(&sid, &turn, "done");
+        let t = s.t();
+        let renewed = s
+            .core
+            .renew_session(t, &c("c1"), human(), "the person asked".into(), None);
+        assert!(matches!(renewed, Err(CoreError::Busy(_))), "{renewed:?}");
+        s.drain();
+        assert!(!ended(&s, &sid));
+        assert_ne!(s.outcome_of(&follow), "uncertain");
+        s.event(
+            &sid,
+            AdapterEvent::Steered {
+                attempt: input.attempt,
+                ack,
+                unread: false,
+            },
+        );
+        if ack == SteerAck::Declined {
+            s.serve(&sid, "answered the follow-up");
+        }
+        assert_ne!(s.outcome_of(&follow), "uncertain");
+        let t = s.t();
+        let renewed = s
+            .core
+            .renew_session(t, &c("c1"), human(), "the person asked".into(), None);
+        assert!(renewed.is_ok(), "{ack:?}: {renewed:?}");
+    }
+}
+
+/// A worker that is gone owes no answer: the renewal is the way out.
+#[test]
+fn a_lost_worker_with_an_unanswered_steer_can_be_renewed() {
+    let mut s = Sim::with(cfg(), Store::memory().unwrap(), common::caps());
+    let sid = s.conversation("c1", "alpha");
+    s.say("c1", "first");
+    let (turn, _) = s.start(&sid);
+    s.say("c1", "follow-up");
+    assert!(
+        s.take_request(&sid, |r| matches!(r, Request::Steer { .. }))
+            .is_some()
+    );
+    s.complete(&sid, &turn, "done");
+    s.exit(&sid);
+    let t = s.t();
+    let renewed = s
+        .core
+        .renew_session(t, &c("c1"), human(), "the worker is lost".into(), None);
+    assert!(renewed.is_ok(), "{renewed:?}");
 }

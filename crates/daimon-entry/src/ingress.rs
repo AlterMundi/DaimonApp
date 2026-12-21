@@ -137,9 +137,14 @@ pub(crate) fn run(
                 what = Item::Read(Box::new(message), told);
             }
             // The items after one that waits do too. A model or an effort
-            // arranges its restart as it is applied (commands.rs).
+            // arranges its restart as it is applied (commands.rs); its
+            // intent is cleared only once a committed call arranged it.
+            let chooses = matches!(what, Item::Command(Command::Model(_) | Command::Effort(_)));
             if !apply(handle, config, settings, e, what) {
                 break;
+            }
+            if chooses {
+                restart_for_settings(handle, config, settings);
             }
             settle(flag, &media, e.seq);
             stops.retain(|s| *s != e.seq);

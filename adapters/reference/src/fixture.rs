@@ -399,7 +399,10 @@ impl Fixture {
                     Timer::Background(task) => {
                         self.record.background_ended.push(task);
                         self.persist();
-                        Self::emit(&AdapterEvent::Background { tasks: Vec::new() });
+                        Self::emit(&AdapterEvent::Background {
+                            tasks: Vec::new(),
+                            outside: false,
+                        });
                     }
                 }
             }
@@ -1149,6 +1152,7 @@ impl Fixture {
             // the turn ends, before its outcome.
             let task = format!("fixture task of {turn}");
             Self::emit(&AdapterEvent::Background {
+                outside: false,
                 tasks: vec![task.clone()],
             });
             self.timers.push((

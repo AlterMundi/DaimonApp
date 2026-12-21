@@ -29,6 +29,10 @@ C9. (#1846) renames: a second /rename while one is unsettled (in a 429
     hold) is refused as busy and never posted; a rename posted without an
     answer, across a restart, is told as uncertain once and never posted
     again, and /status shows the name Telegram took.
+C10. (#1846 r2) a partial reset is checked with the other choice: with the
+    configured model naming effort high, /model reset after /effort low is
+    refused with the way out and nothing is kept; /model reset all takes both
+    configured ones back.
 
 usage: j_entry_commands.py <daimon-test-entry> <daimon-reference-adapter>
 (daimon-entry and daimon-engine-flag are taken from beside them)
@@ -283,6 +287,32 @@ def refused_choice():
         assert settings(x).get('effort') is None
 
 
+def partial_reset():
+    from j_files import ADAPTER
+    import pathlib
+    with Rig(adapter={'program': str(pathlib.Path(ADAPTER).resolve()), 'profile': 'journey',
+                      'args': ['--option', 'model=m-high']}) as x:
+        asked = command(x, '/model m')
+        assert wait('told', lambda: replies(x, asked))[0].startswith('The model is now m:')
+        asked = command(x, '/effort low')
+        assert wait('told', lambda: replies(x, asked))[0].startswith('The effort is now low:')
+        asked = command(x, '/model reset')
+        [text] = wait('refused', lambda: replies(x, asked))
+        assert text.startswith('Nothing was changed: refused: the adapter refuses it: model m-high names effort high, effort is low'), text
+        assert 'send /model reset all to take both configured ones back' in text, text
+        kept = settings(x)
+        assert (kept.get('model'), kept.get('effort')) == ('m', 'low'), kept
+        asked = command(x, '/model reset all')
+        assert wait('told', lambda: replies(x, asked)) == [
+            'The model and the effort are the configured ones again from the next turn.']
+        kept = settings(x)
+        assert (kept.get('model'), kept.get('effort')) == (None, None), kept
+        x.say('After reset all')
+        wait('the answer', lambda: x.texts('After reset all'))
+        [(_, after)] = received(x, 'After reset all')
+        assert 'effort=low' not in after.get('options', []), after
+
+
 def renames():
     with Rig() as x:
         x.bot.retry_after = 4
@@ -331,4 +361,5 @@ if __name__ == '__main__':
          ('C6 a command not offered is still answered', unavailable),
          ('C7 background work is never cut by a restart or a renewal', background),
          ('C8 a choice the adapter refuses is refused before it is kept', refused_choice),
-         ('C9 one rename at a time, and an unanswered one is uncertain', renames)])
+         ('C9 one rename at a time, and an unanswered one is uncertain', renames),
+         ('C10 a partial reset is checked with the other choice; reset all restores both', partial_reset)])

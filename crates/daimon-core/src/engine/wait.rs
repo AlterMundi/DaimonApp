@@ -358,6 +358,12 @@ impl Core {
                 tasks.join(", ")
             ));
         }
+        if self.links.get(sid).is_some_and(|l| l.outside) {
+            return Some(
+                "the harness is bringing back the result of its background work (its native turn runs)"
+                    .into(),
+            );
+        }
         // A turn started since takes the report: until it ends it runs, which
         // holds a restart anyway.
         let taken = |since: Timestamp| self.live_turn(sid).is_some_and(|t| t.started_at >= since);
@@ -425,7 +431,7 @@ impl Core {
 
     /// The harness reported its background work. Its end wakes a goal that
     /// waits for it: that is a new result, as late text is.
-    pub(crate) fn on_background(&mut self, sid: &SessionId, tasks: Vec<String>) {
+    pub(crate) fn on_background(&mut self, sid: &SessionId, tasks: Vec<String>, outside: bool) {
         let grace = self.now.plus(
             self.config
                 .background_report_ms
@@ -433,11 +439,15 @@ impl Core {
         );
         if let Some(link) = self.links.get_mut(sid) {
             let ran = link.background.as_ref().is_some_and(|t| !t.is_empty());
-            if !tasks.is_empty() {
+            if !tasks.is_empty() || outside {
+                // Still running, or being brought back: `outside` says so,
+                // and its end (the native result) is the explicit completion.
                 link.report_due = None;
-            } else if ran {
+            } else if ran && !link.outside {
+                // Ended, and the harness has not begun to bring it back.
                 link.report_due = Some((self.now, grace));
             }
+            link.outside = outside;
             link.background = Some(tasks.clone());
         }
         let Some(conversation) = self.state.sessions.get(sid).map(|s| s.conversation.clone())

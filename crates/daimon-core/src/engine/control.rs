@@ -172,6 +172,7 @@ impl Core {
                 ));
             }
             core.at_rest(&conv)?;
+            core.steer_owed(&conv)?;
             let sid = core.open_session(conv, harness, seed);
             core.notice_home(
                 conversation,
@@ -202,6 +203,23 @@ impl Core {
         // background work with it, nor what it found (#1846).
         if let Some(work) = conv.session.as_ref().and_then(|s| self.background_due(s)) {
             return Err(CoreError::BackgroundWork(conv.id.clone(), work));
+        }
+        Ok(())
+    }
+
+    /// Refuses a renewal while the worker owes the answer to a steer
+    /// (#1846 r2): renewed meanwhile, the original would turn uncertain.
+    /// A worker that is gone owes nothing: the next one says what became of
+    /// it. A harness switch tells such a steer unanswered instead (files.rs).
+    fn steer_owed(&self, conv: &Conversation) -> Result<(), CoreError> {
+        if let Some(sid) = &conv.session
+            && self.links.get(sid).is_some_and(|l| {
+                l.opened
+                    && l.ending.is_none()
+                    && (l.steers_due.is_some() || !self.open_attempts(sid).is_empty())
+            })
+        {
+            return Err(CoreError::Busy(conv.id.clone()));
         }
         Ok(())
     }

@@ -562,6 +562,10 @@
               "const": "background",
               "type": "string"
             },
+            "outside": {
+              "description": "The native session works outside any turn now (woken by its\nbackground work, from its first text or tool to its result), so\nwhat that work found is still being brought back (#1846).\nOptional: an adapter that cannot tell never sets it.",
+              "type": "boolean"
+            },
             "tasks": {
               "description": "The pending tasks, as the harness describes them.",
               "items": {

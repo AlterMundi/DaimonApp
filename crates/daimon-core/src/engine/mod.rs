@@ -369,11 +369,16 @@ pub(crate) struct Link {
     /// Ended as soon as the conversation is at rest, before anything else
     /// starts on it ([`Core::restart_worker_at_rest`]).
     pub restart_at_rest: bool,
-    /// Its harness's background list became empty then: until a turn that
-    /// started since, or a text outside any turn, brings back what that work
-    /// found, or until the grace (`wait_background_grace_ms`) is over, the
-    /// worker is not replaced (#1846).
+    /// Its harness's background list became empty then, before the harness
+    /// began to bring back what that work found: until it begins (`outside`),
+    /// a turn that started since completes, or the grace
+    /// (`background_report_ms`) is over, the worker is not replaced (#1846).
+    /// A text outside any turn or a turn refused does not end it.
     pub report_due: Option<(Timestamp, Timestamp)>,
+    /// Its native session works outside any turn, as the adapter last said
+    /// (`AdapterEvent::Background::outside`): until it says that ended, the
+    /// worker is not replaced (#1846).
+    pub outside: bool,
 }
 
 impl Link {
