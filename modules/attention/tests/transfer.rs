@@ -48,6 +48,8 @@ fn config_of(dir: &tempfile::TempDir, pointer: &str, remind: Option<u64>) -> Att
         conversation: "t".into(),
         interval_ms: 1_000,
         stuck_after_ms: 60_000,
+        offer_within_ms: None,
+        source_failing_after_ms: None,
         max_wakes_per_hour: 12,
         batch: BatchLimits::default(),
         backlog: BacklogLimits::default(),

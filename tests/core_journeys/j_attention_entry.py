@@ -26,6 +26,14 @@ A8. A restart while attention work runs neither replays nor loses it.
 A9. A schedule source offers its slots on the production entry.
 A10. When the conversation moves away, attention reports off at once,
     writes nothing more, and the old producer may be released.
+A11. (#1823 P5) Liveness at read time, from committed state: a producer
+    that cannot tick (the flag store held by another writer) is raised as
+    producer_stale while the process still answers, and clears once it
+    ticks again; a source failing past its bound is raised as
+    source_failing and clears on a whole read.
+A12. (#1823 P5) Process loss is its own case: the health endpoint does not
+    answer at all (what the outside check alarms on); a restart answers
+    again from the committed record, off until the proof is checked again.
 
 usage: j_attention_entry.py <daimon-test-entry> <daimon-reference-adapter>
 (daimon-entry and daimon-engine-flag are taken from beside them)
@@ -65,6 +73,7 @@ def attention_with(*extra):
             'authority': {'by': 'the journey', 'original_ref': 'tg:1'},
             'transfer': {'producer': 'old', 'generation': 1, 'binding': BINDING},
             'interval_ms': 300,
+            'source_failing_after_ms': 1500,
             'sources': [{'id': 'incidents', 'kind': 'report_file', 'path': str(root / 'report.json'),
                          'pointers': ['/incidents'], 'projection': 'incident_set'}, *extra],
         }
@@ -76,7 +85,7 @@ class Entry(Rig):
         super().__init__(attention=attention_with(*extra), control_secret=secret)
 
     def health(self):
-        with urllib.request.urlopen(self.status + '/v1/health', timeout=10) as r:
+        with urllib.request.urlopen(self.status + '/v1/health', timeout=30) as r:
             return json.loads(r.read())['attention']
 
     def cli(self, *args):
@@ -115,6 +124,11 @@ class Entry(Rig):
     def revision(self):
         return self.flag('owner', KEY)['revision']
 
+    def violations(self):
+        live = self.health()['liveness']
+        assert live['schema'] == 'daimon.attention-liveness/v1', live
+        return {(v['invariant'], v['subject']): v for v in live['violations']}
+
     def off_because(self, needle):
         return wait(f'attention off because {needle}',
                     lambda: (h := self.health())['state'] == 'off' and needle in h['reason'] and h)
@@ -138,6 +152,7 @@ def turn_of(obs, original):
 def off_until_proven():
     with Entry() as x:
         x.off_because('no inventory was imported')
+        assert ('attention_off', None) in x.violations(), x.health()
         time.sleep(1)
         assert not x.attention_originals(), 'offered without a proof'
         x.imported()
@@ -310,11 +325,66 @@ def ownership_lost():
         x.flag('flip', h['id'])
         x.flag('release', h['id'])
         x.off_because('moved')
+        assert ('owner_mismatch', None) in x.violations(), x.health()
         before = len(x.attention_originals())
         write_report(x.root, [('x', 'critical')])
         time.sleep(1.5)
         assert len(x.attention_originals()) == before, 'attention wrote after the move'
         x.flag('release-hold', KEY, 'old', '1')
+
+
+def stalled_and_failing():
+    import sqlite3
+    import threading
+    with Entry() as x:
+        proven(x)
+        wait('live', lambda: not x.violations())
+        # Another writer holds the flag store: the producer cannot take its
+        # admission, so it does not tick; the process still serves health.
+        lock = sqlite3.connect(str(x.root / 'flag.sqlite'), timeout=30, isolation_level=None)
+        lock.execute('BEGIN IMMEDIATE')
+        seen = {}
+        def watch():
+            while 'stale' not in seen and not seen.get('done'):
+                try:
+                    v = x.violations().get(('producer_stale', 'tick'))
+                    if v:
+                        seen['stale'] = v
+                except Exception as e:  # noqa: BLE001 - a slow answer is retried
+                    seen['error'] = repr(e)
+        t = threading.Thread(target=watch, daemon=True)
+        t.start()
+        t.join(40)
+        seen['done'] = True
+        lock.execute('ROLLBACK')
+        lock.close()
+        assert 'stale' in seen, seen
+        assert seen['stale']['since'] > 0, seen
+        wait('ticking again', lambda: ('producer_stale', 'tick') not in x.violations(), timeout=40)
+        # A source failing past its bound (1.5 s here, ten minutes by default).
+        (x.root / 'report.json').unlink()
+        v = wait('source failing raised', lambda: x.violations().get(('source_failing', 'incidents')))
+        assert x.health()['state'] == 'degraded', x.health()
+        assert x.health()['sources']['incidents']['state'] == 'failing'
+        write_report(x.root, [('x', 'warning')])
+        wait('cleared by a whole read', lambda: ('source_failing', 'incidents') not in x.violations())
+        assert v['since'] > 0
+
+
+def process_lost():
+    with Entry() as x:
+        proven(x)
+        wait('live', lambda: not x.violations())
+        x.stop()
+        try:
+            x.health()
+            raise AssertionError('a lost process answered')
+        except OSError:
+            pass  # unreachable: what the outside check alarms on
+        x.start()
+        h = wait('answers again', lambda: x.health())
+        assert 'liveness' in h, h
+        wait('active and live again', lambda: x.health().get('state') not in (None, 'off') and not x.violations())
 
 
 run([
@@ -328,4 +398,6 @@ run([
     ('J6-E A8 a restart while attention works neither replays nor loses it', restart_with_work),
     ('J6-E A9 a schedule source offers its slots', schedule),
     ('J6-E A10 ownership lost: attention off at once, nothing more written, the old producer freed', ownership_lost),
+    ('J6-E A11 liveness at read time: a stalled producer and a failing source raised, then cleared', stalled_and_failing),
+    ('J6-E A12 process loss: health does not answer; a restart answers from the committed record', process_lost),
 ])

@@ -59,7 +59,7 @@ use daimon_attention::transfer::{self, Binding};
 use daimon_core::host::HostHandle;
 use daimon_core::ids::Timestamp;
 use daimon_core::{Core, Store};
-use daimon_engine_flag::{ConversationKey, Engine, FlagStore, ProducerHold};
+use daimon_engine_flag::{ConversationKey, Engine, FlagStore, ProducerHold, TakeRefusal};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
@@ -99,7 +99,8 @@ pub(crate) struct Authority {
 }
 
 /// The entry's `attention`: the module's settings (`interval_ms`,
-/// `stuck_after_ms`, `max_wakes_per_hour`, `batch`, `backlog`, `sources`;
+/// `stuck_after_ms`, the liveness bounds `offer_within_ms` and
+/// `source_failing_after_ms`, `max_wakes_per_hour`, `batch`, `backlog`, `sources`;
 /// a source may name an absolute `instructions_file`, pinned by digest),
 /// plus how it answers, who authorized it and the transfer it starts from.
 #[derive(Debug, Clone, Deserialize)]
@@ -120,9 +121,11 @@ fn internal() -> String {
     "internal".into()
 }
 
-const SETTINGS: [&str; 6] = [
+const SETTINGS: [&str; 8] = [
     "interval_ms",
     "stuck_after_ms",
+    "offer_within_ms",
+    "source_failing_after_ms",
     "max_wakes_per_hour",
     "batch",
     "backlog",
@@ -259,9 +262,39 @@ fn keep(store: &Path, hex: &str, bytes: &[u8]) -> Result<(), String> {
     std::fs::rename(&tmp, &path).map_err(|e| e.to_string())
 }
 
+/// Liveness causes of an off state (#1823 P5, design §9.5 invariant 5).
+const OWNER: &str = "owner_mismatch";
+const BINDING: &str = "binding_mismatch";
+const OFF: &str = "attention_off";
+
+/// Sets off, keeping when it went off if it already was.
+fn set_off(s: &mut State, cause: &'static str, reason: String) {
+    let since = match s {
+        State::Off { since, .. } => *since,
+        State::Active { .. } => now(),
+    };
+    *s = State::Off {
+        cause,
+        reason,
+        checked_at: now(),
+        since,
+    };
+}
+
 enum State {
-    Off { reason: String, checked_at: u64 },
-    Active { epoch: u64, hold: ProducerHold },
+    Off {
+        /// The liveness invariant it breaks (P5): `owner_mismatch`,
+        /// `binding_mismatch` or `attention_off`.
+        cause: &'static str,
+        reason: String,
+        checked_at: u64,
+        /// Off since (kept across rechecks that stay off).
+        since: u64,
+    },
+    Active {
+        epoch: u64,
+        hold: ProducerHold,
+    },
 }
 
 /// One writer of attention's record at a time in this entry (review #1857
@@ -337,8 +370,10 @@ impl Attention {
             flag,
             handle,
             state: Mutex::new(State::Off {
+                cause: OFF,
                 reason: "not checked yet".into(),
                 checked_at: 0,
+                since: now(),
             }),
             exclusive: Exclusive::default(),
             pinner,
@@ -380,10 +415,10 @@ impl Attention {
 
     /// Checks the proof and takes the hold: the owner revision and the hold.
     /// Called holding the exclusive right.
-    fn activate(&self) -> Result<(u64, ProducerHold), String> {
-        let owner = self.owner()?;
+    fn activate(&self) -> Result<(u64, ProducerHold), (&'static str, String)> {
+        let owner = self.owner().map_err(|e| (OFF, e))?;
         if owner.engine != Engine::New {
-            return Err(format!("the flag names {} the owner", owner.engine));
+            return Err((OWNER, format!("the flag names {} the owner", owner.engine)));
         }
         let (c, reference) = (self.config.clone(), self.authority.clone());
         let (receipt, authority) = call(&self.handle, move |core, _| {
@@ -393,29 +428,37 @@ impl Attention {
                 core.human_original(&conv, &reference),
             )
         })
-        .ok_or("the core is stopping")?;
-        let receipt = receipt
-            .ok_or("no inventory was imported (daimon-entry attention import, then verify)")?;
+        .ok_or((OFF, "the core is stopping".to_string()))?;
+        let receipt = receipt.ok_or((
+            OFF,
+            "no inventory was imported (daimon-entry attention import, then verify)".to_string(),
+        ))?;
         if let Some(g) = &receipt.given_back {
             let done = self.complete_give_back(receipt.generation);
-            return Err(match (done, &g.exported) {
-                (Err(e), _) => format!(
-                    "given back; the hold is not given back yet ({e}), tried again at the next check"
-                ),
-                (Ok(()), None) => {
-                    "given back: export the work, then a new transfer is needed to start".into()
-                }
-                (Ok(()), Some(d)) => format!(
-                    "given back and exported ({d}): a new transfer that retires it is needed to start"
-                ),
-            });
+            return Err((
+                OFF,
+                match (done, &g.exported) {
+                    (Err(e), _) => format!(
+                        "given back; the hold is not given back yet ({e}), tried again at the next check"
+                    ),
+                    (Ok(()), None) => {
+                        "given back: export the work, then a new transfer is needed to start".into()
+                    }
+                    (Ok(()), Some(d)) => format!(
+                        "given back and exported ({d}): a new transfer that retires it is needed to start"
+                    ),
+                },
+            ));
         }
         // The standing authority resolves to the retained human original
         // that granted it (design §5.6, review #1857 §5).
         if authority.is_none() {
-            return Err(format!(
-                "the authority {} is not a retained human original of this conversation",
-                self.authority
+            return Err((
+                OFF,
+                format!(
+                    "the authority {} is not a retained human original of this conversation",
+                    self.authority
+                ),
             ));
         }
         let t = &self.transfer;
@@ -425,23 +468,30 @@ impl Attention {
             receipt.binding.as_str(),
         ) != (t.producer.as_str(), t.generation, t.binding.as_str())
         {
-            return Err(format!(
-                "the import is for {} generation {} binding {}, not the configured transfer",
-                receipt.producer, receipt.generation, receipt.binding
+            return Err((
+                BINDING,
+                format!(
+                    "the import is for {} generation {} binding {}, not the configured transfer",
+                    receipt.producer, receipt.generation, receipt.binding
+                ),
             ));
         }
         if receipt.verified_at.is_none() {
-            return Err("the imported inventory is not verified".into());
+            return Err((OFF, "the imported inventory is not verified".into()));
         }
         if receipt.sources_digest != self.config.sources_digest() {
-            return Err(
+            return Err((
+                BINDING,
                 "the receipt was verified for other sources than the configured ones".into(),
-            );
+            ));
         }
         if receipt.owner_revision != owner.revision {
-            return Err(format!(
-                "the import was made at owner revision {}, the owner is at {}",
-                receipt.owner_revision, owner.revision
+            return Err((
+                OWNER,
+                format!(
+                    "the import was made at owner revision {}, the owner is at {}",
+                    receipt.owner_revision, owner.revision
+                ),
             ));
         }
         let taken = self
@@ -455,20 +505,24 @@ impl Attention {
                     now(),
                 )
             })
-            .ok_or("the flag store cannot be read")?
-            .map_err(|e| e.to_string())?;
+            .ok_or((OFF, "the flag store cannot be read".to_string()))?
+            .map_err(|e| (OFF, e.to_string()))?;
         match taken {
             Ok(hold) => Ok((owner.revision, hold)),
-            Err(refusal) => Err(format!("the producer hold is no proof: {refusal}")),
+            Err(refusal) => {
+                let cause = match refusal {
+                    TakeRefusal::NotOwner => OWNER,
+                    TakeRefusal::Generation { .. } | TakeRefusal::Binding { .. } => BINDING,
+                    _ => OFF,
+                };
+                Err((cause, format!("the producer hold is no proof: {refusal}")))
+            }
         }
     }
 
-    fn off(&self, reason: String) {
+    fn off(&self, cause: &'static str, reason: String) {
         if let Ok(mut s) = self.state.lock() {
-            *s = State::Off {
-                reason,
-                checked_at: now(),
-            };
+            set_off(&mut s, cause, reason);
         }
     }
 
@@ -492,11 +546,8 @@ impl Attention {
                         *s = State::Active { epoch, hold };
                         Some(epoch)
                     }
-                    Err(reason) => {
-                        *s = State::Off {
-                            reason,
-                            checked_at: now(),
-                        };
+                    Err((cause, reason)) => {
+                        set_off(&mut s, cause, reason);
                         None
                     }
                 }
@@ -519,29 +570,51 @@ impl Attention {
         let owner = self.owner();
         let snapshot = match self.state.lock().as_deref() {
             Ok(State::Active { epoch, hold }) => Ok((*epoch, hold.clone())),
-            Ok(State::Off { reason, .. }) => Err(reason.clone()),
-            Err(_) => Err("poisoned".into()),
+            Ok(State::Off {
+                cause,
+                reason,
+                since,
+                ..
+            }) => Err((*cause, reason.clone(), *since)),
+            Err(_) => Err((OFF, "poisoned".into(), now())),
         };
         let state = snapshot.and_then(|(epoch, hold)| {
             match &owner {
                 Ok(o) if o.engine == Engine::New && o.revision == epoch => {}
                 Ok(o) => {
-                    return Err(format!(
-                        "the conversation moved (owner {} at revision {}); attention stopped",
-                        o.engine, o.revision
+                    return Err((
+                        OWNER,
+                        format!(
+                            "the conversation moved (owner {} at revision {}); attention stopped",
+                            o.engine, o.revision
+                        ),
+                        now(),
                     ));
                 }
-                Err(e) => return Err(format!("the owner cannot be read: {e}")),
+                Err(e) => {
+                    return Err((OFF, format!("the owner cannot be read: {e}"), now()));
+                }
             }
             match module.as_ref().map(|(_, r)| r) {
                 Some(Some(r)) if r.active(&sources) => Ok((epoch, hold)),
-                Some(_) => Err("the receipt no longer authorizes attention".into()),
-                None => Err("the entry is stopping".into()),
+                Some(_) => Err((
+                    OFF,
+                    "the receipt no longer authorizes attention".into(),
+                    now(),
+                )),
+                None => Err((OFF, "the entry is stopping".into(), now())),
             }
         });
         let mut out = match &state {
             Ok((epoch, hold)) => json!({"owner_revision": epoch, "hold": hold}),
-            Err(reason) => json!({"state": "off", "reason": reason}),
+            // Off is itself a broken invariant once attention was meant to
+            // run (the outside check is installed after activation, P8).
+            Err((cause, reason, since)) => json!({
+                "state": "off", "reason": reason,
+                "liveness": daimon_attention::health::liveness(now(), &[
+                    daimon_attention::health::violation(cause, None, *since, reason),
+                ]),
+            }),
         };
         if let Some((module, receipt)) = module {
             if state.is_ok()
@@ -609,7 +682,7 @@ impl Attention {
         };
         if op == "give_back" {
             // The receipt is retired: nothing writes under it from now on.
-            self.off("given back: a new transfer is needed to start".into());
+            self.off(OFF, "given back: a new transfer is needed to start".into());
             let done = self.complete_give_back(self.transfer.generation);
             drop(admitted);
             if let Err(e) = done {
@@ -642,7 +715,10 @@ impl Ownership for Attention {
                 || "the owner cannot be read".to_string(),
                 |o| format!("owner {} at revision {}", o.engine, o.revision),
             );
-            self.off(format!("the conversation moved ({why}); attention stopped"));
+            self.off(
+                OWNER,
+                format!("the conversation moved ({why}); attention stopped"),
+            );
         };
         let Some(Ok(Some(id))) = self
             .flag

@@ -110,3 +110,26 @@ fn the_exclusive_right_serializes_its_holders() {
     assert!(rx.recv_timeout(std::time::Duration::from_secs(5)).is_ok());
     let _ = waiter.join();
 }
+
+/// #1823 P5: the liveness bounds are settings of the entry's attention,
+/// each at least the read interval.
+#[test]
+fn the_liveness_bounds_are_settings_at_least_the_interval() {
+    let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+    let mut v = base(dir.path());
+    v["interval_ms"] = json!(1_000);
+    v["offer_within_ms"] = json!(5_000);
+    v["source_failing_after_ms"] = json!(2_000);
+    let c = parse(&v).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!((c.offer_bound(), c.failing_bound()), (5_000, 2_000));
+    for key in ["offer_within_ms", "source_failing_after_ms"] {
+        let mut short = v.clone();
+        short[key] = json!(999);
+        assert!(parse(&short).is_err(), "{key} under the interval accepted");
+    }
+    let c = parse(&base(dir.path())).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(
+        (c.offer_bound(), c.failing_bound()),
+        (3_600_000, daimon_attention::health::FAILING_AFTER_MS)
+    );
+}

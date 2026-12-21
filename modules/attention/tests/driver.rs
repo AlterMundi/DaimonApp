@@ -50,6 +50,8 @@ fn rig(sources: &[&str]) -> Rig {
         conversation: "t".into(),
         interval_ms: 1_000,
         stuck_after_ms: 60_000,
+        offer_within_ms: None,
+        source_failing_after_ms: None,
         max_wakes_per_hour: 12,
         batch: BatchLimits::default(),
         backlog: BacklogLimits::default(),
@@ -1526,4 +1528,143 @@ fn a_reoffer_checks_resolution_and_refuses_what_it_cannot_offer_whole() {
     let body = r.body();
     assert!(body.backlog.iter().all(|o| o.again.is_none()));
     assert_eq!(body.outcomes.last().unwrap().phase, "resolved_since");
+}
+
+// ---- #1823 P5: liveness invariants at read time (design §9.5) ---------
+
+fn violations(r: &Rig) -> Vec<(String, Option<String>, u64)> {
+    let h = r.health();
+    assert_eq!(
+        h["liveness"]["schema"], "daimon.attention-liveness/v1",
+        "{h}"
+    );
+    assert_eq!(h["liveness"]["checked_at"], r.s.now, "{h}");
+    h["liveness"]["violations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| {
+            (
+                v["invariant"].as_str().unwrap().to_string(),
+                v["subject"].as_str().map(str::to_string),
+                v["since"].as_u64().unwrap(),
+            )
+        })
+        .collect()
+}
+
+/// Steps every `every` ms for `total` ms (the producer alive meanwhile).
+fn live_for(r: &mut Rig, total: u64, every: u64) {
+    let end = r.s.now + total;
+    while r.s.now < end {
+        r.s.advance(every);
+        r.step();
+    }
+}
+
+/// Invariant 1: a producer that stops ticking is raised from the committed
+/// tick alone (health needs no tick thread), and clears once it ticks.
+#[test]
+fn a_stalled_producer_is_raised_at_read_time_and_clears_when_it_ticks() {
+    let mut r = rig(&["incidents"]);
+    r.step();
+    let ticked = r.body().last_tick_at;
+    assert!(violations(&r).is_empty(), "{}", r.health());
+    r.s.advance(3 * r.config.interval_ms - 100);
+    assert!(violations(&r).is_empty(), "inside 3 x interval");
+    r.s.advance(200);
+    assert_eq!(
+        violations(&r),
+        vec![("producer_stale".into(), Some("tick".into()), ticked)]
+    );
+    assert_eq!(r.health()["state"], "degraded");
+    r.step();
+    assert!(violations(&r).is_empty(), "{}", r.health());
+}
+
+/// Invariant 2: an occurrence retained behind a pending batch past its
+/// bound is raised with when it was retained; never while paused.
+#[test]
+fn a_retained_occurrence_waiting_past_its_bound_is_raised_but_not_while_paused() {
+    let mut r = rig(&["incidents"]);
+    r.config.offer_within_ms = Some(5_000);
+    r.prepare(0);
+    write(&r.dir, "incidents", &[("i1", "warning", "open")]);
+    assert!(r.step().admitted.is_some());
+    write(
+        &r.dir,
+        "incidents",
+        &[("i1", "warning", "open"), ("i2", "critical", "open")],
+    );
+    r.step();
+    let retained = r.body().backlog[0].observed_at;
+    live_for(&mut r, 4_000, 1_000);
+    assert!(violations(&r).is_empty(), "{}", r.health());
+    live_for(&mut r, 2_000, 1_000);
+    assert_eq!(
+        violations(&r),
+        vec![("backlog_waiting".into(), Some("incidents".into()), retained)]
+    );
+    let t = r.s.t();
+    driver::control(&mut r.s.core, t, &r.config, 0, true, None).unwrap();
+    assert!(violations(&r).is_empty(), "paused: {}", r.health());
+    assert_eq!(r.health()["state"], "paused");
+}
+
+/// Invariant 3: admitted work no turn began on is raised as no progress;
+/// once its turn runs and still does not settle, as unsettled.
+#[test]
+fn admitted_work_without_progress_then_unsettled_is_raised_with_its_admission() {
+    let mut r = rig(&["incidents"]);
+    write(&r.dir, "incidents", &[("i1", "warning", "open")]);
+    r.step();
+    let pending = r.body().pending.unwrap();
+    let bound = r.config.stuck_after_ms;
+    live_for(&mut r, bound + 1_000, 2_000);
+    assert_eq!(
+        violations(&r),
+        vec![(
+            "admitted_without_progress".into(),
+            Some(pending.id.clone()),
+            pending.admitted_at
+        )]
+    );
+    let sid = r.sid.clone();
+    let _ = r.s.start(&sid);
+    assert_eq!(
+        violations(&r),
+        vec![(
+            "attention_unsettled".into(),
+            Some(pending.id),
+            pending.admitted_at
+        )]
+    );
+}
+
+/// Invariant 4: a source failing past ten minutes, since its first failure.
+#[test]
+fn a_source_failing_past_ten_minutes_is_raised_since_its_first_failure() {
+    let mut r = rig(&["incidents"]);
+    let failed = |r: &Rig| Observation {
+        source: "incidents".into(),
+        at: r.s.now,
+        read: Read::Failed {
+            reason: "gone".into(),
+        },
+    };
+    let o = failed(&r);
+    r.step_with(&[o]);
+    let since = r.body().sources["incidents"].health.failing_since.unwrap();
+    let end = r.s.now + daimon_attention::health::FAILING_AFTER_MS + 1_000;
+    while r.s.now < end {
+        r.s.advance(2_000);
+        let o = failed(&r);
+        r.step_with(&[o]);
+    }
+    assert_eq!(
+        violations(&r),
+        vec![("source_failing".into(), Some("incidents".into()), since)]
+    );
+    r.step();
+    assert!(violations(&r).is_empty(), "a whole read clears it");
 }

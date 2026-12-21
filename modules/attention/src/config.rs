@@ -221,6 +221,15 @@ pub struct AttentionConfig {
     /// in health (never dismissed).
     #[serde(default = "stuck")]
     pub stuck_after_ms: u64,
+    /// A retained occurrence still waiting for its offer after this long is
+    /// raised in health (#1823 P5, design §9.5). None: an hour, the wake
+    /// window, the longest an ordinary throttle can make it wait.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offer_within_ms: Option<u64>,
+    /// A source failing this long is raised in health (#1823 P5, design
+    /// §5.7). None: ten minutes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_failing_after_ms: Option<u64>,
     /// New batches per rolling hour (the wake budget).
     #[serde(default = "wakes")]
     pub max_wakes_per_hour: u32,
@@ -255,6 +264,15 @@ impl AttentionConfig {
         }
         if self.interval_ms == 0 {
             return Err("interval_ms must be at least 1".into());
+        }
+        if self.offer_within_ms.is_some_and(|b| b < self.interval_ms) {
+            return Err("offer_within_ms must be at least interval_ms".into());
+        }
+        if self
+            .source_failing_after_ms
+            .is_some_and(|b| b < self.interval_ms)
+        {
+            return Err("source_failing_after_ms must be at least interval_ms".into());
         }
         if !(1..=1024).contains(&self.max_wakes_per_hour) {
             return Err("max_wakes_per_hour must be 1 to 1024".into());
@@ -412,6 +430,18 @@ impl AttentionConfig {
             }
         }
         Ok(())
+    }
+
+    /// How long a retained occurrence may wait for its offer (P5).
+    pub fn offer_bound(&self) -> u64 {
+        self.offer_within_ms
+            .unwrap_or(crate::driver::WAKE_WINDOW_MS)
+    }
+
+    /// How long a source may fail before it is raised (P5).
+    pub fn failing_bound(&self) -> u64 {
+        self.source_failing_after_ms
+            .unwrap_or(crate::health::FAILING_AFTER_MS)
     }
 
     /// The digest of the sources a transfer receipt is bound to (review

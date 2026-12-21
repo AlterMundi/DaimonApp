@@ -300,6 +300,41 @@ imported and verified it, then handed the work forward again).
     give-back --generation N`.
   - `GET /v1/attention` is the health.
 
+**Liveness (#1823 P5, design §9.5).** The `attention` member of
+`/v1/health` carries `liveness`, computed when health is read from the
+committed record and the core, never by the tick thread, so a stalled loop
+cannot hide its own failure:
+
+```json
+"liveness": {"schema": "daimon.attention-liveness/v1", "checked_at": 1766400000000,
+  "violations": [{"invariant": "source_failing", "subject": "incidents",
+                  "since": 1766399300000, "detail": "41 failed reads in a row: ..."}]}
+```
+
+- `producer_stale` (subject `tick` or `commit`): no committed tick or commit
+  for 3 × `interval_ms`. The loop commits its tick every interval, paused
+  or not.
+- `backlog_waiting` (subject: the source): a retained occurrence not offered
+  within `offer_within_ms` (default one hour, the wake window). Not raised
+  while paused.
+- `admitted_without_progress` (subject: the batch): admitted
+  `stuck_after_ms` ago and no turn began on it (queued, handed over but
+  never acknowledged, or proven unsent). `attention_unsettled`: its turn
+  began and it is still unsettled. Both are raised, never dismissed by age.
+- `source_failing` (subject: the source): failing since `since`, longer than
+  `source_failing_after_ms` (default ten minutes).
+- Off, from the entry: `owner_mismatch` (the flag names another owner or
+  revision), `binding_mismatch` (the import or hold is for another
+  generation, binding or set of sources), `attention_off` (any other missing
+  proof). Off before the first activation also reads `attention_off`: the
+  outside check is installed only after activation (P8).
+
+`since` is when the condition began; an outside check opens one incident per
+(`invariant`, `subject`) and resolves it when the pair is gone. Daimon
+Alerts' `new_core_attention_probe.py` is that check: it alarms on these and
+on an entry that does not answer, refuses its token or answers malformed
+health. The answering-owner case of the inbox lands with P4.
+
 **Journey.** `tests/core_journeys/j_attention_entry.py`, on `daimon-entry`:
 
 - A1: it stays off at each missing piece of the proof, and says which.
@@ -313,6 +348,11 @@ imported and verified it, then handed the work forward again).
   coalesce behind a pending batch, a restart with live work neither replays
   nor loses, a schedule offers its slots, and ownership loss turns attention
   off at once.
+- A11–A12 (P5): a producer that cannot tick (the flag store held by another
+  writer) is raised as `producer_stale` while the process still answers, and
+  clears when it ticks; a failing source is raised past its bound and clears
+  on a whole read. Process loss is separate: health does not answer at all,
+  and a restart answers again from the committed record.
 
 ## One writer
 

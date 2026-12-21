@@ -115,6 +115,8 @@ impl Config {
                 conversation: conversation.clone(),
                 interval_ms: self.heartbeat_ms.min(30_000),
                 stuck_after_ms: self.stuck_after_ms,
+                offer_within_ms: None,
+                source_failing_after_ms: None,
                 max_wakes_per_hour: per_hour,
                 batch: config::BatchLimits::default(),
                 backlog: config::BacklogLimits::default(),
