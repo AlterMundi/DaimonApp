@@ -20,10 +20,15 @@
 //! - takes session requests from old-engine conversations at a local door
 //!   (or, with `cross_engine`, from the journal), executes them and returns
 //!   their results as ledger events; it asks no other conversation yet;
-//! - refuses to start unless the flag names it the owner: one writer.
+//! - refuses to start unless the flag names it the owner, or a handover
+//!   moves the conversation here: one writer;
+//! - takes the new core's steps of a handover into it (handover.rs): a
+//!   conversation of the old engine with its history moves here in place
+//!   (R2, a *held* start: nothing is served until the flag names this core
+//!   the owner).
 //!
-//! There is no handover, no way back and no direct ingress: moving a
-//! conversation back is not a path this entry offers (Nicolás, 2026-12-13).
+//! There is no way back and no direct ingress: moving a conversation back is
+//! not a path this entry offers (Nicolás, 2026-12-13).
 //!
 //! `daimon-entry <config.json>`; see [`Config`]. When ready it writes
 //! `{"status": "127.0.0.1:PORT", "pid": N}` to `ready_file`.
@@ -35,6 +40,7 @@
 
 mod door;
 mod gateway;
+mod handover;
 mod http;
 mod identity;
 mod ingress;
@@ -137,6 +143,11 @@ pub(crate) struct Config {
     /// gives it the general's duties (role.rs). None: a topic like any other.
     #[serde(default)]
     pub role: Option<role::Role>,
+    /// What a held start imports (R2 into this core, handover.rs): the old
+    /// engine's bundle for the handover in progress. Read only while a
+    /// handover moves the conversation here.
+    #[serde(default)]
+    pub handover: Option<handover::HandoverConfig>,
 }
 
 impl Config {
@@ -581,32 +592,53 @@ fn run(config: Config) -> Result<(), String> {
     // to start. The lock lives beside the flag store both engines share and is
     // held for the life of this process (released by the kernel when it ends).
     let _writer = writer_lock(&config.flag_store, &key)?;
-    // One writer: the flag must name this core the owner before it serves.
+    // One writer: the flag must name this core the owner before it serves,
+    // or a handover must be moving the conversation here (a held start).
     let owner = store.owner(&key).map_err(|e| e.to_string())?;
-    if owner.engine != Engine::New {
-        return Err(format!(
-            "the engine flag names {} the owner of {key}; assign it to new first (runbook)",
-            owner.engine
-        ));
-    }
-    if store.handover(&key).map_err(|e| e.to_string())?.is_some() {
-        return Err(format!("{key} has a handover in progress"));
-    }
+    let moving = store.handover(&key).map_err(|e| e.to_string())?;
+    let held = match (&owner.engine, &moving) {
+        (Engine::New, None) => false,
+        (Engine::New, Some(_)) => return Err(format!("{key} has a handover in progress")),
+        (Engine::Old, Some(h)) if h.to == Engine::New => true,
+        (Engine::Old, _) => {
+            return Err(format!(
+                "the engine flag names {} the owner of {key}; assign it to new, or move it here by R2 (runbook)",
+                owner.engine
+            ));
+        }
+    };
     // An earlier process of this entry is gone (the lock says so): its direct
     // admissions for this conversation stop holding anything. Another
     // conversation's admissions belong to its own entry.
     store
         .release_conversation_admissions(Engine::New, &key)
         .map_err(|e| e.to_string())?;
-    // The other entries of this engine find it by its name (#1778).
-    store
-        .register_conversation(&key, &config.conversation.name, now())
-        .map_err(|e| e.to_string())?;
     let flag = Arc::new(Flag(Mutex::new(store)));
     ledger::install(flag.clone());
 
     let core_store = Store::open(&config.dir.join("core.sqlite")).map_err(|e| e.to_string())?;
     let mut core = Core::open(core_store, core_config(&config), Timestamp::now())
+        .map_err(|e| e.to_string())?;
+    if held {
+        let ended = handover::incoming(
+            &mut core,
+            &flag,
+            &key,
+            &mut |h| handover::translated(&config, h),
+            &mut || std::thread::sleep(Duration::from_millis(250)),
+        )?;
+        if let handover::Held::Aborted(reason) = ended {
+            // The old engine keeps the conversation; nothing was served here.
+            eprintln!("daimon-entry: not serving {key}: {reason}");
+            return Ok(());
+        }
+    }
+    // A copy a handover imported runs here once the flag released it (also
+    // after a restart between the release and this point).
+    handover::activate(&mut core, &ConversationId::new(&config.conversation.id))?;
+    // The other entries of this engine find it by its name (#1778).
+    flag.with(|s| s.register_conversation(&key, &config.conversation.name, now()))
+        .ok_or("engine flag store poisoned")?
         .map_err(|e| e.to_string())?;
     if let Some(text) = text {
         core.set_standing_identity(text);

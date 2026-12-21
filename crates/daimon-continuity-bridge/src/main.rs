@@ -8,19 +8,14 @@
 
 #![forbid(unsafe_code)]
 
-use std::io::{Read, Write};
+use std::io::Write;
 
 use daimon_continuity_bridge::{Target, core_to_old, old_to_core};
 use daimon_core::model::Embodiment;
 use serde_json::{Value, json};
 
 fn read_m1(path: &str) -> Result<Value, String> {
-    let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
-    let mut text = String::new();
-    flate2::read::GzDecoder::new(file)
-        .read_to_string(&mut text)
-        .map_err(|e| e.to_string())?;
-    serde_json::from_str(&text).map_err(|e| e.to_string())
+    daimon_continuity_bridge::read_m1(std::path::Path::new(path))
 }
 
 fn write_m1(path: &str, v: &Value) -> Result<(), String> {
@@ -52,17 +47,7 @@ fn run(args: &[String]) -> Result<Value, String> {
             let core = old_to_core(&m1, &target).map_err(|e| e.to_string())?;
             // The carried files go to the incoming engine's file store.
             if let Some(dir) = args.get(6) {
-                std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-                for (key, data) in daimon_continuity_bridge::carried_files(&m1) {
-                    let bytes = base64::Engine::decode(
-                        &base64::engine::general_purpose::STANDARD,
-                        data.split_whitespace().collect::<String>(),
-                    )
-                    .map_err(|e| format!("bad file data: {e}"))?;
-                    let name = key.replace('/', "-");
-                    std::fs::write(std::path::Path::new(dir).join(name), bytes)
-                        .map_err(|e| e.to_string())?;
-                }
+                daimon_continuity_bridge::write_carried_files(&m1, std::path::Path::new(dir))?;
             }
             serde_json::to_value(core).map_err(|e| e.to_string())
         }

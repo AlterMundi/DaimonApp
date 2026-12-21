@@ -40,7 +40,7 @@ SECRET = re.compile(r'(?i)(api[_-]?key|secret|password|bearer)\s*[:=]\s*["\'][A-
 CRATES = {'daimon-core': [], 'daimon-engine-flag': [], 'daimon-continuity-bridge': ['daimon-core'],
           'daimon-adapter-reference': ['daimon-core'],
           'daimon-test-entry': ['daimon-core', 'daimon-engine-flag', 'daimon-attention'],
-          'daimon-entry': ['daimon-core', 'daimon-engine-flag'], 'daimon-attention': ['daimon-core'],
+          'daimon-entry': ['daimon-core', 'daimon-engine-flag', 'daimon-continuity-bridge'], 'daimon-attention': ['daimon-core'],
           'daimon-conformance': ['daimon-core'], 'daimon-adapter-kit': ['daimon-core'],
           'daimon-adapter-claude': ['daimon-core', 'daimon-adapter-kit'],
           'daimon-adapter-codex': ['daimon-core', 'daimon-adapter-kit'],
