@@ -1409,8 +1409,7 @@ impl<B: Backend> Driver<B> {
                 model: self.kit.args.option("model"),
                 conversation: req.conversation.as_str(),
                 workspace: &req.workspace,
-                daimon_status: servers
-                    .is_some_and(|s| s.gives("matrix_foundation", "daimon_status")),
+                daimon_status: servers.and_then(|s| s.giving("foundation", "daimon_status")),
                 skills: !self.kit.args.plugins.is_empty(),
                 checkpoint: crate::context::checkpoint(Path::new(&req.workspace)),
             };

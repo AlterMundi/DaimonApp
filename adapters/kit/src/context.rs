@@ -54,8 +54,10 @@ pub struct Facts<'a> {
     pub conversation: &'a str,
     /// The workspace.
     pub workspace: &'a str,
-    /// The owner's servers give `daimon_status` (`matrix_foundation`).
-    pub daimon_status: bool,
+    /// The owner's server that gives `daimon_status` (a Matrix foundation
+    /// server: `matrix_foundation`, or another name where Codex's own
+    /// configuration has that one).
+    pub daimon_status: Option<String>,
     /// The owner gave the harness skills (plugin directories).
     pub skills: bool,
     /// The workspace's `CONTINUITY.md`, bounded ([`checkpoint`]).
@@ -174,10 +176,12 @@ pub fn block(base: &BaseContext, facts: &Facts<'_>) -> String {
     }
     lines.push(format!("- {ROUTED}"));
     lines.push(format!("- {HOLDS}"));
-    lines.push(if facts.daimon_status {
-        "- Use daimon_status (matrix_foundation) when asked for signed body coordinates or current integrity. The daimon server's status only checks that this adapter is reachable.".into()
-    } else {
-        "- No tool here reads signed body coordinates (daimon_status is not offered). The daimon server's status only checks that this adapter is reachable.".into()
+    lines.push(match &facts.daimon_status {
+        Some(server) => format!(
+            "- Use daimon_status (server {}) when asked for signed body coordinates or current integrity. The daimon server's status only checks that this adapter is reachable.",
+            fact(server)
+        ),
+        None => "- No tool here reads signed body coordinates (daimon_status is not offered). The daimon server's status only checks that this adapter is reachable.".into(),
     });
     if facts.skills {
         lines.push(if facts.harness == "claude" {

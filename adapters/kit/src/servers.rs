@@ -182,13 +182,14 @@ pub(crate) fn endpoint(url: &str) -> bool {
 }
 
 impl Servers {
-    /// Whether the list has the server `server` with the tool `tool` (all its
-    /// tools, or that one).
-    pub fn gives(&self, server: &str, tool: &str) -> bool {
-        self.list.iter().any(|s| {
-            s.server.name == server
+    /// The first server of the list whose name has `part` and that gives the
+    /// tool `tool` (all its tools, or that one).
+    pub fn giving(&self, part: &str, tool: &str) -> Option<String> {
+        let s = self.list.iter().find(|s| {
+            s.server.name.contains(part)
                 && (s.server.tools.is_empty() || s.server.tools.iter().any(|t| t == tool))
-        })
+        })?;
+        Some(s.server.name.clone())
     }
 
     /// Reads the owner's list, a private file of this user. The error says

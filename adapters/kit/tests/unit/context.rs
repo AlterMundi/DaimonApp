@@ -296,14 +296,14 @@ fn the_old_engines_lines_are_in_the_block() {
     let mut named = base(None);
     named.human_name = Some("Nicolás".into());
     let f = Facts {
-        daimon_status: true,
+        daimon_status: Some("matrix_foundation".into()),
         skills: true,
         checkpoint: Some("Phase 2 is in review.".into()),
         ..facts("claude", "agent-sdk", "2.1.346", None)
     };
     let claude = block(&named, &f);
     assert!(claude.contains("as your paired human, Nicolás, the human paired"));
-    assert!(claude.contains("Use daimon_status (matrix_foundation)"));
+    assert!(claude.contains("Use daimon_status (server matrix_foundation)"));
     assert!(claude.contains("Use the Skill tool"));
     assert!(!claude.contains(TELEGRAM_STYLE));
     assert!(claude.ends_with(&format!("{CHECKPOINT}\n\nPhase 2 is in review.")));
