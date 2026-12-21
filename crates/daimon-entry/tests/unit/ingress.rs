@@ -674,15 +674,25 @@ fn a_message_of_the_app_routed_by_the_general_is_answered_in_the_app() {
 }
 
 #[test]
-fn a_route_from_itself_or_of_no_human_is_refused() {
+fn a_route_from_itself_or_of_no_named_human_is_refused() {
+    let tg = json!({"surface": "telegram", "conversation": "100:7", "message": "55"});
     let routed = |from: &str, author: Value| {
         json!({"instruction": "i6", "text": "x", "author": author,
-               "route": {"from": from, "surface": "telegram"}})
+               "route": {"from": from, "surface": "telegram", "origin": tg}})
     };
+    let mut no_author = routed("100:7", json!(100));
+    no_author.as_object_mut().map(|o| o.remove("author"));
     for p in [
         routed("100:8", json!(100)),
         routed("", json!(100)),
-        json!({"instruction": "i6", "text": "x", "author": 100, "route": {"from": "100:7", "surface": "internal"}}),
+        // SabioAstra 2967: a missing author is never the paired human.
+        no_author,
+        routed("100:7", Value::Null),
+        routed("100:7", json!("")),
+        routed("100:7", json!("someone")),
+        routed("100:7", json!(-3)),
+        json!({"instruction": "i6", "text": "x", "author": 100,
+               "route": {"from": "100:7", "surface": "internal", "origin": tg}}),
     ] {
         assert!(
             matches!(
@@ -695,4 +705,60 @@ fn a_route_from_itself_or_of_no_human_is_refused() {
             "{p}"
         );
     }
+}
+
+/// `SabioAstra` 2967: surface, origin and return say the same thing, or the
+/// item reaches no surface (a Web route with no return was posted on
+/// Telegram).
+#[test]
+fn a_route_whose_surface_origin_and_return_disagree_reaches_no_surface() {
+    let web = json!({"surface": "web", "conversation": "100:7", "message": "in-5"});
+    let tg = json!({"surface": "telegram", "conversation": "100:7", "message": "55"});
+    let route = |surface: &str, origin: &Value, ret: Option<&Value>| {
+        let mut p = json!({"instruction": "i7", "text": "x", "author": 100,
+                           "route": {"from": "100:7", "surface": surface, "origin": origin}});
+        if let Some(r) = ret {
+            p["return"] = r.clone();
+        }
+        p
+    };
+    for p in [
+        route("web", &web, None),
+        route("web", &tg, Some(&web)),
+        route("telegram", &tg, Some(&web)),
+        route("telegram", &web, None),
+        route("telegram", &Value::Null, None),
+        json!({"instruction": "i7", "text": "x", "author": 100, "route": {"from": "100:7", "origin": tg}}),
+    ] {
+        assert!(
+            matches!(
+                item(
+                    &config(),
+                    &entry(EntryPoint::SessionRequest, IngressKind::Return, p.clone())
+                ),
+                Item::Refused(_)
+            ),
+            "{p}"
+        );
+    }
+}
+
+#[test]
+fn omitted_files_are_said_to_the_target() {
+    let p = json!({"instruction": "i8", "text": "mirá esto", "author": 100,
+                   "route": {"from": "100:7", "from_name": "Integradora", "surface": "telegram",
+                             "origin": {"surface": "telegram", "conversation": "100:7", "message": "9"},
+                             "files_omitted": 2}});
+    let Item::Routed(o, _) = item(
+        &config(),
+        &entry(EntryPoint::SessionRequest, IngressKind::Return, p),
+    ) else {
+        panic!("not routed")
+    };
+    assert!(
+        o.text
+            .contains("[The message brought 2 files, which the route did not carry.]"),
+        "{}",
+        o.text
+    );
 }

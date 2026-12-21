@@ -40,6 +40,7 @@ pub(crate) const MAX_ROUTE_NOTE: usize = 4_000;
 fn state_name(s: &RouteState) -> &'static str {
     match s {
         RouteState::Requested => "requested",
+        RouteState::Handing { .. } => "handing",
         RouteState::Admitted { .. } => "admitted",
         RouteState::Consulting { .. } => "consulting",
         RouteState::Refused { .. } => "refused",
@@ -89,13 +90,24 @@ impl Core {
             topic: None,
             route: Some(id),
         };
+        // A message routed here (by a general, or by the human from the
+        // app) is answered here, never routed a second hop (#1851 review):
+        // its key says so, whatever its words say.
+        if original
+            .dedup
+            .as_deref()
+            .is_some_and(|d| d.starts_with("instruction:"))
+        {
+            return refused(ControllerRefusal::OutOfScope);
+        }
         let call_key = call.map_or_else(
             || format!("{}/{}", turn.id.0, original.id.0),
             |c| format!("{}/{c}", turn.id.0),
         );
+        let wanted = selector(&to);
         if let Some(existing) = self.state.routes.values().find(|r| {
             r.conversation == conv.id
-                && (r.call == call_key || (r.original == original.id && r.to == to))
+                && (r.call == call_key || (r.original == original.id && selector(&r.to) == wanted))
         }) {
             return ok(existing.id.clone());
         }
@@ -116,6 +128,7 @@ impl Core {
             state: RouteState::Requested,
             created_at: self.now,
             told: false,
+            files: original.attachments.len(),
         });
         self.emit(EventKind::Route {
             route: id.clone(),
@@ -130,7 +143,7 @@ impl Core {
             .state
             .routes
             .values()
-            .filter(|r| r.state == RouteState::Requested)
+            .filter(|r| !r.state.is_terminal())
             .cloned()
             .collect();
         out.sort_by(|a, b| (a.created_at, &a.id).cmp(&(b.created_at, &b.id)));
@@ -152,8 +165,58 @@ impl Core {
         receipt: String,
     ) -> Result<(), CoreError> {
         self.route_transition(now, id, |s, now| match s {
-            RouteState::Requested => Some(RouteState::Admitted { receipt, at: now }),
+            RouteState::Requested | RouteState::Handing { .. } => {
+                Some(RouteState::Admitted { receipt, at: now })
+            }
             _ => None,
+        })
+    }
+
+    /// The entry chose the route's destination and the key of its item
+    /// there: committed before the item is written (#1851 review).
+    pub fn route_handing(
+        &mut self,
+        now: Timestamp,
+        id: &RouteId,
+        target: String,
+        key: String,
+    ) -> Result<(), CoreError> {
+        self.route_step(now, id, |s| match s {
+            RouteState::Requested => Some(RouteState::Handing { target, key }),
+            _ => None,
+        })
+    }
+
+    /// Proven not written at the destination it chose (the old engine owns
+    /// it now): the route is open again, to be resolved again.
+    pub fn route_unsent(&mut self, now: Timestamp, id: &RouteId) -> Result<(), CoreError> {
+        self.route_step(now, id, |s| match s {
+            RouteState::Handing { .. } => Some(RouteState::Requested),
+            _ => None,
+        })
+    }
+
+    /// A step that is not an outcome: nobody is told.
+    fn route_step(
+        &mut self,
+        now: Timestamp,
+        id: &RouteId,
+        f: impl FnOnce(&RouteState) -> Option<RouteState>,
+    ) -> Result<(), CoreError> {
+        self.run(now, |core| {
+            let mut r = core
+                .state
+                .routes
+                .get(id)
+                .cloned()
+                .ok_or_else(|| CoreError::RouteTransition(id.clone()))?;
+            r.state = f(&r.state).ok_or_else(|| CoreError::RouteTransition(id.clone()))?;
+            core.emit(EventKind::Route {
+                route: id.clone(),
+                state: state_name(&r.state).into(),
+            });
+            core.put_route(r);
+            Ok(())
         })
     }
 
@@ -165,7 +228,9 @@ impl Core {
         reason: String,
     ) -> Result<(), CoreError> {
         self.route_transition(now, id, |s, _| match s {
-            RouteState::Requested => Some(RouteState::Refused { reason }),
+            RouteState::Requested | RouteState::Handing { .. } => {
+                Some(RouteState::Refused { reason })
+            }
             _ => None,
         })
     }
@@ -269,7 +334,10 @@ impl Core {
     }
 
     /// A Stop withdraws, in its own write, the routes of the stopped
-    /// conversation not handed on yet; the conversation is told.
+    /// conversation the entry has not started to hand on; the conversation
+    /// is told. One being handed on (`handing`) is not withdrawn here: it
+    /// may be in its destination's journal already, so the entry settles it
+    /// by what that journal holds under its key (#1851 review).
     pub(crate) fn withdraw_routes(&mut self, conversation: &ConversationId) {
         let requested: Vec<Route> = self
             .state
@@ -301,27 +369,48 @@ impl Core {
             Author::Human { id } => format!("the human {id}"),
             _ => "the human".into(),
         };
+        let files = match r.files {
+            0 => String::new(),
+            1 => " The message brought 1 file, which a route does not carry.".into(),
+            n => format!(" The message brought {n} files, which a route does not carry."),
+        };
         let text = match &r.state {
             RouteState::Admitted { receipt, .. } => format!(
-                "[core] Route {}: the message of {who} was handed to {} ({receipt}). It answers it \
-                 there as the human's: in its own topic, or in the app when the message came from \
-                 the app. Its answer does not come back here.",
+                "[core] Route {}: the message of {who} is in the ingress of {} ({receipt}). It \
+                 answers it there as the human's: in its own topic, or in the app when the message \
+                 came from the app. Its answer does not come back here.{files}",
                 r.id, r.to
             ),
             RouteState::Consulting { consultation } => format!(
-                "[core] Route {}: {} is a conversation of the old engine; the message of {who} was \
-                 sent to it as a visible request standing on the human's message (consultation \
-                 {consultation}). Its answer comes back here as that consultation's return.",
+                "[core] Route {}: {} is not a conversation of this engine; the message of {who} is \
+                 requested of the old engine as a visible request standing on the human's message \
+                 (consultation {consultation}). It is requested, not yet confirmed delivered: the \
+                 old engine may still refuse it, and its answer or refusal comes back here as that \
+                 consultation's return.{files}",
                 r.id, r.to
             ),
             RouteState::Refused { reason } => {
                 format!("[core] Route {}: not routed to {}: {reason}.", r.id, r.to)
             }
-            RouteState::Requested => return,
+            RouteState::Requested | RouteState::Handing { .. } => return,
         };
         self.tell_conversation(&r.conversation, text);
         let mut told = r.clone();
         told.told = true;
         self.put_route(told);
+    }
+}
+
+/// A target as a selector compares: without spaces or a leading `#`,
+/// case-insensitive, and a key in its canonical form (`100:007` is
+/// `100:7`), so equivalent selectors of one original are one route.
+fn selector(to: &ConversationId) -> String {
+    let plain = to.0.trim().trim_start_matches('#').to_lowercase();
+    match plain.split_once(':') {
+        Some((chat, thread)) => match (chat.parse::<i64>(), thread.parse::<i64>()) {
+            (Ok(c), Ok(t)) => format!("{c}:{t}"),
+            _ => plain,
+        },
+        None => plain,
     }
 }

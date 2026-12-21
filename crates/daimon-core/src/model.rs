@@ -1002,6 +1002,16 @@ pub struct TopicCreation {
 pub enum RouteState {
     /// Recorded; the entry has still to hand it on.
     Requested,
+    /// The entry chose its destination and is handing it on there, under
+    /// this key (#1851 review): committed before the item is written, so a
+    /// retry, a Stop or a restart recovers the actual admission by the key,
+    /// at the same destination, never choosing another one.
+    Handing {
+        /// The destination chosen (a conversation key of the new engine).
+        target: String,
+        /// The key of the item in the destination's journal.
+        key: String,
+    },
     /// In the asked conversation's ingress (a conversation of the new
     /// engine): it answers the original there, as the human's.
     Admitted {
@@ -1026,7 +1036,7 @@ pub enum RouteState {
 impl RouteState {
     /// True once nothing more happens to it.
     pub fn is_terminal(&self) -> bool {
-        !matches!(self, Self::Requested)
+        !matches!(self, Self::Requested | Self::Handing { .. })
     }
 }
 
@@ -1072,6 +1082,15 @@ pub struct Route {
     /// The routing conversation was told how it ended.
     #[serde(default)]
     pub told: bool,
+    /// Files the original brought, which a route does not carry: said to the
+    /// target and in the receipt.
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub files: usize,
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_zero_usize(n: &usize) -> bool {
+    *n == 0
 }
 
 /// The consulted side's scope.

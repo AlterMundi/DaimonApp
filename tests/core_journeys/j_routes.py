@@ -107,6 +107,11 @@ def new_to_new():
         assert len(routed_at(beta)) == 1 and len(told(alpha, 'Route ')) == 1
         assert not [o for o in alpha.observe()['originals'] if o['author'].get('id') == beta.key]
         assert not sent(bot, 8, '→ Routed')
+        # Beta's turn read the same directive and asked to route it again: the
+        # core refused the second hop, so nothing was recorded or journaled.
+        assert routes(beta) == [], routes(beta)
+        assert not rows(flag, "SELECT 1 FROM journal WHERE conversation = ? AND dedup LIKE 'instruction:route-%'",
+                        alpha.key)
 
 
 def target_down():
@@ -148,7 +153,7 @@ def new_to_old():
         assert body['text'].startswith('[Route from #Alpha: a message of the human 100'), body
         assert 'For the old topic' in body['text'], body
         [r] = wait('consulting', lambda: [r for r in routes(alpha) if r['state']['state'] == 'consulting'], 30)
-        wait('the receipt', lambda: told(alpha, f'Route {r["id"]}: Gamma is a conversation of the old engine'), 30)
+        wait('the receipt', lambda: told(alpha, f'Route {r["id"]}: Gamma is not a conversation of this engine'), 30)
         assert not routed_at(beta)
         assert not rows(flag, "SELECT 1 FROM journal WHERE dedup LIKE 'instruction:route-%'")
 

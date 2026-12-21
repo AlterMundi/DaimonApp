@@ -666,23 +666,51 @@ fn routed(config: &Config, p: &Value, text: &str, dedup: String) -> Item {
             "a routed instruction {dedup} from this conversation"
         ));
     }
-    let author = app_author(config, p);
-    if !author.is_human() {
-        return Item::Refused(format!("a routed instruction {dedup} not of a human"));
-    }
+    // The human who wrote it, named by the item: never assumed to be the
+    // paired human when the item does not say (#1851 review).
+    let author = match &p["author"] {
+        Value::Number(n) if n.as_i64().is_some_and(|n| n > 0) => n.to_string(),
+        Value::String(s) if !s.trim().is_empty() && s.chars().all(|c| c.is_ascii_digit()) => {
+            s.clone()
+        }
+        _ => {
+            return Item::Refused(format!(
+                "a routed instruction {dedup} that names no human who wrote it"
+            ));
+        }
+    };
+    let author = Author::Human {
+        id: HumanId::new(author),
+    };
     let name = r["from_name"]
         .as_str()
         .map_or_else(|| from.to_string(), |n| plain(n, 80));
     let surface = match r["surface"].as_str() {
         Some("web") => Surface::Web,
         Some("matrix") => Surface::Matrix,
-        Some("telegram") | None => Surface::Telegram,
-        Some(other) => {
+        Some("telegram") => Surface::Telegram,
+        other => {
             return Item::Refused(format!(
-                "a routed instruction {dedup} from a surface this entry does not answer ({other})"
+                "a routed instruction {dedup} from a surface this entry does not answer ({other:?})"
             ));
         }
     };
+    // Where it is answered follows from where it was written, and the item
+    // must say the same thing three ways: a message of the app comes from
+    // the app and returns to the app; any other message has no app return.
+    // Otherwise it reaches no surface at all.
+    let web_origin = r["origin"]["surface"] == "web";
+    let web_return_given = !p["return"].is_null();
+    let consistent = if surface == Surface::Web {
+        web_origin && p["return"]["surface"] == "web"
+    } else {
+        !web_origin && !web_return_given
+    };
+    if !consistent || !r["origin"].is_object() {
+        return Item::Refused(format!(
+            "a routed instruction {dedup} whose surface, origin and return disagree"
+        ));
+    }
     let (address, post) = if p["return"]["surface"] == "web" {
         match web_return(config, p, None) {
             Some(address) => (address, None),
@@ -712,6 +740,16 @@ fn routed(config: &Config, p: &Value, text: &str, dedup: String) -> Item {
         "[Routed here by #{name} ({from}): the human's own message, as they wrote it {at} in that \
          conversation. {answer}; #{name} does not receive your answer.]\n\n{text}"
     );
+    match r["files_omitted"].as_u64().unwrap_or(0) {
+        0 => {}
+        1 => framed.push_str("\n\n[The message brought 1 file, which the route did not carry.]"),
+        n => {
+            let _ = write!(
+                framed,
+                "\n\n[The message brought {n} files, which the route did not carry.]"
+            );
+        }
+    }
     if let Some(note) = r["note"].as_str().filter(|n| !n.trim().is_empty()) {
         let _ = write!(
             framed,

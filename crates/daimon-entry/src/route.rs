@@ -26,10 +26,10 @@
 
 use std::fmt::Write as _;
 
-use daimon_core::Core;
 use daimon_core::host::HostHandle;
 use daimon_core::ids::Timestamp;
-use daimon_core::model::{Author, Route, Surface};
+use daimon_core::model::{Author, Route, RouteState, Surface};
+use daimon_core::{Core, CoreError};
 use daimon_engine_flag::{Admission, ConversationKey, Engine, EntryPoint, IngressKind};
 use serde_json::{Value, json};
 
@@ -68,63 +68,154 @@ pub(crate) fn pass(handle: &HostHandle, config: &Config) {
 
 /// Hands one route on, or refuses it; a store that cannot be read now
 /// leaves it for the next pass.
-fn hand_on(core: &mut Core, now: Timestamp, flag: &Flag, home: &str, name: &str, r: &Route) {
-    let Some(Ok(named)) = flag.with(|s| s.conversation_named(r.to.as_str())) else {
-        return;
-    };
-    let outcome = match named {
-        Some((to, _)) if to.as_str() == home => {
-            core.route_refused(now, &r.id, "it names this conversation itself".into())
-        }
-        Some((to, to_name)) => {
-            let instruction = instruction(home, r);
-            let dedup = format!("instruction:{instruction}");
-            let body = payload(home, name, r, &instruction, &dedup);
-            let admitted = flag.with(|s| {
-                s.admit(
-                    &to,
-                    Engine::Old,
-                    EntryPoint::SessionRequest,
-                    IngressKind::Return,
-                    &dedup,
-                    &body,
-                    crate::now(),
-                )
-            });
-            match admitted {
-                Some(Ok(Admission::Journaled { seq, .. })) => core.route_admitted(
-                    now,
-                    &r.id,
-                    format!("item {seq} of the journal of #{to_name}, {to}"),
-                ),
-                // The old engine owns it since it was named: nothing was
-                // journaled; the next pass asks it through the old engine.
-                Some(Ok(Admission::Direct { id, .. })) => {
-                    let _ = flag.with(|s| s.release_direct(id));
-                    return;
-                }
-                _ => return,
-            }
-        }
-        None => match unresolvable(home, r) {
-            Some(why) => core.route_refused(now, &r.id, why),
-            None => core
-                .route_through_consultation(now, &r.id, question(name, r))
-                .map(|_| ()),
-        },
+///
+/// A route to a conversation of this engine is handed on in two commits of
+/// the core around one admission of the flag store (#1851 review): first
+/// the destination and the item's key (`handing`), then the outcome. A
+/// route left `handing` (a failed commit, a crash, a Stop in between) is
+/// settled only by what that destination's journal holds under that key:
+/// never resolved again, never sent elsewhere, never told it was not handed
+/// on while the item is there.
+pub(crate) fn hand_on(
+    core: &mut Core,
+    now: Timestamp,
+    flag: &Flag,
+    home: &str,
+    name: &str,
+    r: &Route,
+) {
+    let outcome = match &r.state {
+        RouteState::Handing { target, key } => settle(core, now, flag, home, name, r, target, key),
+        RouteState::Requested => choose(core, now, flag, home, name, r),
+        _ => return,
     };
     if let Err(e) = outcome {
         eprintln!("daimon-entry: route {} not settled: {e}", r.id);
     }
 }
 
-/// The route's instruction id: stable, from this conversation and the route.
-fn instruction(home: &str, r: &Route) -> String {
-    let plain: String = home
-        .chars()
-        .map(|ch| if ch.is_ascii_alphanumeric() { ch } else { '_' })
-        .collect();
-    format!("route-{plain}-{}", r.id)
+/// A route not handed on yet: its destination, chosen once.
+fn choose(
+    core: &mut Core,
+    now: Timestamp,
+    flag: &Flag,
+    home: &str,
+    name: &str,
+    r: &Route,
+) -> Result<(), CoreError> {
+    let Some(Ok(named)) = flag.with(|s| s.conversation_named(r.to.as_str())) else {
+        return Ok(());
+    };
+    match named {
+        Some((to, _)) if to.as_str() == home => {
+            core.route_refused(now, &r.id, "it names this conversation itself".into())
+        }
+        Some((to, _)) => {
+            // The same original already handed to that conversation under
+            // another selector (`Rewrite`, `#rewrite`, `100:8`): its key is
+            // the same, so nothing more is written; this route says so.
+            let key = key(home, r, to.as_str());
+            if let Some(other) = core.routes().into_iter().find(|o| {
+                o.id != r.id
+                    && o.conversation == r.conversation
+                    && match &o.state {
+                        RouteState::Handing { key: k, .. } => *k == key,
+                        RouteState::Admitted { receipt, .. } => receipt.contains(&key),
+                        _ => false,
+                    }
+            }) {
+                return core.route_refused(
+                    now,
+                    &r.id,
+                    format!("the message is already routed to {to} (route {})", other.id),
+                );
+            }
+            core.route_handing(now, &r.id, to.as_str().to_string(), key.clone())?;
+            let target = to.as_str().to_string();
+            settle(core, now, flag, home, name, r, &target, &key)
+        }
+        None => match refusal_outside(home, r) {
+            Some(why) => core.route_refused(now, &r.id, why),
+            None => core
+                .route_through_consultation(now, &r.id, question(name, r))
+                .map(|_| ()),
+        },
+    }
+}
+
+/// A route being handed on to `target` under `key`: admitted once the item
+/// is in its journal (found there, or written now). After a Stop of this
+/// conversation nothing is written: an item found is still admitted (it is
+/// there, and its target answers it), none found is withdrawn, which is
+/// then true. A destination the old engine owns now proves nothing was
+/// written: the route is open again.
+#[allow(clippy::too_many_arguments)]
+fn settle(
+    core: &mut Core,
+    now: Timestamp,
+    flag: &Flag,
+    home: &str,
+    name: &str,
+    r: &Route,
+    target: &str,
+    key: &str,
+) -> Result<(), CoreError> {
+    let to = ConversationKey::new(target);
+    let receipt = format!("journal item {key} of {target}");
+    let found = flag.with(|s| -> Result<bool, daimon_engine_flag::FlagError> {
+        Ok(s.journal_applied(&to, key)?.is_some() || s.journal_outcome(&to, key)?.is_some())
+    });
+    match found {
+        Some(Ok(true)) => return core.route_admitted(now, &r.id, receipt),
+        Some(Ok(false)) => {}
+        // Not known now: it stays as it is, for the next pass.
+        _ => return Ok(()),
+    }
+    if core.stopped(&r.conversation) {
+        return core.route_refused(
+            now,
+            &r.id,
+            "the conversation was stopped before it was handed on".into(),
+        );
+    }
+    let instruction = key.strip_prefix("instruction:").unwrap_or(key);
+    let body = payload(home, name, r, instruction, key);
+    let admitted = flag.with(|s| {
+        s.admit(
+            &to,
+            Engine::Old,
+            EntryPoint::SessionRequest,
+            IngressKind::Return,
+            key,
+            &body,
+            crate::now(),
+        )
+    });
+    match admitted {
+        Some(Ok(Admission::Journaled { .. })) => core.route_admitted(now, &r.id, receipt),
+        Some(Ok(Admission::Direct { id, .. })) => {
+            let _ = flag.with(|s| s.release_direct(id));
+            core.route_unsent(now, &r.id)
+        }
+        _ => Ok(()),
+    }
+}
+
+/// The key of a route's item in its destination's journal: one per
+/// original and destination, so no retry, alias or second route of the same
+/// original makes a second item there.
+fn key(home: &str, r: &Route, target: &str) -> String {
+    let plain = |s: &str| -> String {
+        s.chars()
+            .map(|ch| if ch.is_ascii_alphanumeric() { ch } else { '_' })
+            .collect()
+    };
+    format!(
+        "instruction:route-{}-{}-{}",
+        plain(home),
+        plain(r.original.as_str()),
+        plain(target)
+    )
 }
 
 fn surface_name(s: Surface) -> Value {
@@ -146,6 +237,7 @@ pub(crate) fn payload(home: &str, name: &str, r: &Route, instruction: &str, dedu
             "origin": {"surface": surface_name(r.origin.surface),
                        "conversation": r.origin.conversation, "message": r.origin.message},
             "note": r.note, "source": r.source, "route": r.id.as_str(),
+            "files_omitted": r.files,
         },
     });
     // A message of the app is answered in the app, where it was written.
@@ -182,10 +274,23 @@ fn question(name: &str, r: &Route) -> String {
     text
 }
 
-/// Why the old engine cannot be asked with this route's target: an explicit
-/// key of another chat, which it can only read as a title (as a
-/// consultation's, `ledger::unresolvable`).
-fn unresolvable(home: &str, r: &Route) -> Option<String> {
+/// Why the old engine cannot be asked with this route: a message that did
+/// not come from Telegram (the old Gateway takes a routed request only on a
+/// Telegram message of the human it can check against its own record,
+/// `session_requests::take`), or an explicit key of another chat, which it
+/// can only read as a title (as a consultation's, `ledger::unresolvable`).
+fn refusal_outside(home: &str, r: &Route) -> Option<String> {
+    if !r.source.as_deref().is_some_and(|s| s.starts_with("tg:")) {
+        return Some(format!(
+            "{} is not a conversation of this engine, and the old engine takes a routed message \
+             only from Telegram; this one came from {}",
+            r.to,
+            serde_json::to_value(r.surface)
+                .ok()
+                .and_then(|v| v.as_str().map(str::to_string))
+                .unwrap_or_else(|| "elsewhere".into())
+        ));
+    }
     let (chat, thread) = daimon_engine_flag::explicit_key(r.to.as_str())?;
     let ours = daimon_engine_flag::explicit_key(home).map(|(c, _)| c);
     (ours != Some(chat)).then(|| {

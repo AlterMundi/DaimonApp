@@ -44,7 +44,7 @@
 //! received and how each turn ended; it survives the worker and is the
 //! evidence reported when the core reopens the session.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::fs::File;
 use std::io::Write;
@@ -260,6 +260,8 @@ pub struct Fixture {
     /// What the goal's next continuation consults (`goal_consult`, #1778).
     goal_consult: Option<String>,
     calls: HashMap<RequestId, TurnId>,
+    /// The calls that route; a refused route is no consultation.
+    route_calls: HashSet<RequestId>,
     seq: u64,
 }
 
@@ -286,6 +288,7 @@ impl Fixture {
                 waiting: None,
             },
             calls: HashMap::new(),
+            route_calls: HashSet::new(),
             seq: 0,
         }
     }
@@ -504,6 +507,7 @@ impl Fixture {
                 let Some(turn) = self.calls.remove(&call) else {
                     return;
                 };
+                let routed = self.route_calls.remove(&call);
                 if let Some(c) = self.current.as_mut().filter(|c| c.turn == turn) {
                     c.waiting = c.waiting.saturating_sub(1);
                     if let ControllerReply::Ok {
@@ -513,7 +517,9 @@ impl Fixture {
                     {
                         c.consulted = Some(id.0.clone());
                     }
-                    if let ControllerReply::Refused { reason } = &reply {
+                    if let ControllerReply::Refused { reason } = &reply
+                        && !routed
+                    {
                         c.consulted = Some(format!("refused:{reason:?}"));
                     }
                 }
@@ -822,14 +828,12 @@ impl Fixture {
                 op: ControllerOp::CreateTopic { name },
             });
         }
-        // A message routed here is answered, not routed again.
-        let routed_here = c
-            .inputs
-            .iter()
-            .any(|i| i.text.contains("[Routed here by #"));
-        if let Some(to) = c.directives.route.clone().filter(|_| !routed_here) {
+        // A message routed here asks again too: the core refuses the second
+        // hop (#1851 review), whatever the words say.
+        if let Some(to) = c.directives.route.clone() {
             let call = RequestId::new(self.next("call"));
             self.calls.insert(call.clone(), turn.clone());
+            self.route_calls.insert(call.clone());
             c.waiting += 1;
             Self::emit(&AdapterEvent::ControllerCall {
                 call,
