@@ -215,7 +215,7 @@ pub fn project(doc: &Value, pointers: &[String], projection: Projection) -> Read
                         }
                     }
                     // A separate value (a level, a state): one whole item.
-                    None => items.push(whole(pointer, field)),
+                    None => items.push(whole(&component(pointer), field)),
                 }
             }
         }
@@ -275,16 +275,36 @@ fn whole(scope: &str, value: &Value) -> ObservedItem {
     }
 }
 
-/// The entries of an incident collection: a list or a map whose entries
-/// are all objects (an empty one is an empty collection). Anything else is
-/// a separate value.
+/// The entries of an incident collection: a list or a map that is empty
+/// or holds at least one object. Every entry is a member: one that is not
+/// a valid incident (a null, a scalar, an object without an id) makes the
+/// read partial, never turns the field into a separate value (review #1855
+/// r2 §2). A non-empty list or map without any object is a separate value;
+/// the gate refuses it as partial where the field held a collection before.
 fn collection(value: &Value) -> Option<Vec<&Value>> {
     let entries: Vec<&Value> = match value {
         Value::Array(items) => items.iter().collect(),
         Value::Object(map) => map.values().collect(),
         _ => return None,
     };
-    entries.iter().all(|e| e.is_object()).then_some(entries)
+    (entries.is_empty() || entries.iter().any(|e| e.is_object())).then_some(entries)
+}
+
+/// A component of a scope, encoded so that joined components never
+/// collide (`%`, `#` and line breaks are escaped): `q` with producer `a#b`
+/// and `q#a` with producer `b` stay two scopes (review #1855 r2 §2).
+pub fn component(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '%' => out.push_str("%25"),
+            '#' => out.push_str("%23"),
+            '\n' => out.push_str("%0A"),
+            '\r' => out.push_str("%0D"),
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 /// The states of an incident that close it.
@@ -311,7 +331,12 @@ fn incident(pointer: &str, receiving: &str, entry: &Value) -> Option<ObservedIte
         .or_else(|| entry["problem"].as_str())
         .unwrap_or(id);
     Some(ObservedItem {
-        scope: format!("{pointer}#{receiving}#{producer}"),
+        scope: format!(
+            "{}#{}#{}",
+            component(pointer),
+            component(receiving),
+            component(producer)
+        ),
         id: id.to_string(),
         open: !CLOSED.contains(&state),
         severity,
@@ -333,7 +358,7 @@ fn report_item(scope: &str, pointer: &str, entry: &Value) -> Option<ObservedItem
         Some(v) => Some(Severity::parse(v.as_str()?)?),
     };
     Some(ObservedItem {
-        scope: format!("{pointer}#{scope}"),
+        scope: format!("{}#{}", component(pointer), component(scope)),
         id: id.to_string(),
         open: !CLOSED.contains(&state),
         severity,

@@ -173,9 +173,27 @@ pub const RECORD_BUDGET: usize = 240 * 1024;
 pub const KEY_MAX: usize = 512;
 /// Per occurrence: its JSON framing beyond key and text.
 const OCCURRENCE_FRAME: usize = 400;
-/// The most bytes of a batch's framing (header, instruction versions).
+/// The longest instruction version (a digest such as `sha256:<64 hex>`).
+pub const VERSION_MAX: usize = 96;
+
+/// The most bytes of a batch's framing, measured from what
+/// `driver::batch_original` writes (review #1855 r2 §3): the header and
+/// its notice (up to 192), per source its name in the list and its
+/// instructions line (up to 256 with a source id of at most 64 and a
+/// version of at most [`VERSION_MAX`]), a line per re-offered batch and the
+/// number before each member. The assembled prompt is also measured before
+/// admission; this bound only guarantees that every member fits its share.
 pub fn header_max(sources: usize) -> usize {
-    256 + 128 * sources
+    192 + 256 * sources + 80 * MAX_BATCH_ITEMS + 8 * MAX_BATCH_ITEMS
+}
+
+/// Whether `v` is an instruction version this module can pin: a short
+/// digest-like token (`[A-Za-z0-9:._-]`, at most [`VERSION_MAX`] bytes).
+pub fn version_ok(v: &str) -> bool {
+    !v.is_empty()
+        && v.len() <= VERSION_MAX
+        && v.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b':' | b'.' | b'_' | b'-'))
 }
 
 /// The attention configuration of one conversation.
@@ -255,6 +273,15 @@ impl AttentionConfig {
                     .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
             if !valid || !ids.insert(&s.id) {
                 return Err(format!("source id {:?} is invalid or repeated", s.id));
+            }
+            if s.instructions_version
+                .as_deref()
+                .is_some_and(|v| !version_ok(v))
+            {
+                return Err(format!(
+                    "source {}: instructions_version must be a digest-like token of at most {VERSION_MAX} bytes",
+                    s.id
+                ));
             }
             if s.min_severity.is_some()
                 && matches!(
@@ -370,6 +397,20 @@ impl AttentionConfig {
             + crate::state::MAX_OUTCOMES * OCCURRENCE_FRAME
             + 4096;
         RECORD_BUDGET.saturating_sub(reserve) / self.sources.len().max(1)
+    }
+
+    /// What the record may hold before the reserve (review #1855 r2 §1):
+    /// room kept for settling the pending batch into the unreconciled list
+    /// and the outcome history, a batch's framing, a gap signal per source
+    /// and the churn of every source's health. Retention never takes it, so
+    /// a settlement and a failure signal always fit.
+    pub fn record_limit(&self) -> usize {
+        let reserve = self.batch.max_items * (KEY_MAX + 96)
+            + 2048
+            + MAX_SOURCES * (KEY_MAX + 512)
+            + MAX_SOURCES * 512
+            + 1024;
+        RECORD_BUDGET.saturating_sub(reserve)
     }
 
     /// The bytes each member of a batch may take inline, after the batch's

@@ -76,8 +76,16 @@ fn shown(s: &str) -> String {
     format!("{}…", &s[..end])
 }
 
+/// An item's tracked identity: its scope and id, each encoded, so two
+/// different pairs never join alike (review #1855 r2 §2).
 fn identity(scope: &str, id: &str) -> String {
-    format!("{scope}\n{id}")
+    use crate::source::component;
+    format!("{}\n{}", component(scope), component(id))
+}
+
+/// The field (encoded pointer) of a collection member's scope.
+fn field_of(scope: &str) -> Option<&str> {
+    scope.split_once('#').map(|(field, _)| field)
 }
 
 /// What one observation changed.
@@ -108,6 +116,33 @@ pub fn observe(
         }
         Read::Items { items, partial } => (items, partial.clone()),
     };
+    // A field that held a collection and now holds a separate value is a
+    // malformed read of that collection: partial, its value never an item
+    // (review #1855 r2 §2).
+    let mut partial = partial;
+    let mut broken = std::collections::BTreeSet::new();
+    for item in items {
+        match field_of(&item.scope) {
+            Some(field) => {
+                state.collections.insert(field.to_string());
+            }
+            None if state.collections.contains(&item.scope) => {
+                broken.insert(item.scope.clone());
+            }
+            None => {}
+        }
+    }
+    if !broken.is_empty() {
+        let note = format!(
+            "{} no longer hold(s) a collection",
+            broken.iter().cloned().collect::<Vec<_>>().join(", ")
+        );
+        partial = Some(match partial {
+            Some(p) => format!("{p}; {note}"),
+            None => note,
+        });
+    }
+    let h = &mut state.health;
     h.failures = 0;
     h.reason = None;
     h.failing_since = None;
@@ -116,6 +151,9 @@ pub fn observe(
     let whole = partial.is_none();
     let mut seen = std::collections::BTreeSet::new();
     for item in items {
+        if field_of(&item.scope).is_none() && broken.contains(&item.scope) {
+            continue;
+        }
         if config
             .min_severity
             .is_some_and(|min| item.severity.is_none_or(|s| s < min))
@@ -279,6 +317,7 @@ fn occurrence(
         ),
         observed_at: at,
         pinned: None,
+        again: None,
         evidence: evidence.map(str::to_string),
     }
 }
@@ -332,6 +371,7 @@ pub fn reminders(
                 ),
                 observed_at: now,
                 pinned: None,
+                again: None,
                 evidence: None,
             });
         }
@@ -379,6 +419,7 @@ pub fn slot(
         text: format!("{} · {name}: {text}", config.id),
         observed_at: now,
         pinned: None,
+        again: None,
         evidence: None,
     })
 }
@@ -413,8 +454,8 @@ pub fn retain(body: &mut Body, limits: BacklogLimits, occ: Occurrence) -> bool {
     true
 }
 
-/// Records an occurrence the share could not retain.
-fn lost(body: &mut Body, occ: &Occurrence) {
+/// Records an occurrence the share (or the record) could not retain.
+pub fn lost(body: &mut Body, occ: &Occurrence) {
     let state = body.sources.entry(occ.source.clone()).or_default();
     state.backlog_full = true;
     let g = state.gap.get_or_insert(Gap {
@@ -473,6 +514,7 @@ pub fn signal_gaps(body: &mut Body, limits: BacklogLimits) {
             ),
             observed_at: gap.to,
             pinned: None,
+            again: None,
             evidence: None,
         };
         body.backlog.push(occ);

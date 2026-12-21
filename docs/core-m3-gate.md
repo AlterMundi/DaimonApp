@@ -98,7 +98,11 @@ is kept unreconciled with its membership and never offered again on that
 inference; each step commits only against the snapshot its poll began
 under; every key carries the record's sequence number; and each source's
 state, the backlog and the batch text stay within their bounds (review of
-#1855).
+#1855). Since r3 the record is measured as stored, with a reserve that
+keeps every settlement committable; evidence is in the content store
+before the original naming it exists; the assembled prompt is measured;
+a malformed collection member never clears an incident; and an operator
+re-offer offers the members whole or is refused.
 
 ### Parity soak on each route (new engine) against the old engine's baseline
 

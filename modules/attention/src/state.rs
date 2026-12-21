@@ -93,6 +93,12 @@ pub struct SourceHealth {
     /// over the bound): nothing was cleared by it.
     #[serde(default)]
     pub partial: Option<String>,
+    /// A member of this source waits, and why: its staged evidence is not
+    /// in the content store yet (never offered claiming what the harness
+    /// cannot read; each step tries again, review #1855 r2 §4), or it does
+    /// not fit a batch (§3).
+    #[serde(default)]
+    pub held: Option<String>,
 }
 
 /// Occurrences a full backlog share could not retain (design §10.2).
@@ -124,6 +130,11 @@ pub struct SourceState {
     /// The backlog share was full at the last observation.
     #[serde(default)]
     pub backlog_full: bool,
+    /// The fields (encoded pointers) seen holding a collection: a later
+    /// read where such a field holds something else is partial, never a
+    /// whole-field value clearing its members (review #1855 r2 §2).
+    #[serde(default)]
+    pub collections: std::collections::BTreeSet<String>,
 }
 
 /// One item's state: its episode and transition numbers are durable, so a
@@ -205,12 +216,17 @@ pub struct Occurrence {
     /// text (and pins what does not fit): never stored.
     #[serde(skip)]
     pub evidence: Option<String>,
+    /// The unreconciled batch the operator offered it again from (its
+    /// batch says so; review #1855 r2 §5).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub again: Option<String>,
 }
 
 impl Occurrence {
-    /// Its weight in a backlog share.
+    /// Its weight in a backlog share and in the record: its bytes as the
+    /// record stores it (review #1855 r2 §1).
     pub fn bytes(&self) -> usize {
-        self.text.len() + self.key.len()
+        serde_json::to_vec(self).map_or(usize::MAX, |b| b.len())
     }
 }
 
@@ -259,6 +275,12 @@ pub struct Settled {
     /// The evidence files it references (staged digests).
     #[serde(default)]
     pub pins: Vec<String>,
+    /// Its members whole (text, severity, source, item, pins), staged by
+    /// digest when it was kept unreconciled: what an operator re-offer
+    /// offers again (review #1855 r2 §5). None: not kept, and a re-offer is
+    /// refused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payload: Option<(String, u64)>,
     /// What became of it.
     pub review: Review,
     /// The original's phase name.

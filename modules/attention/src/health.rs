@@ -81,6 +81,11 @@ pub fn health(core: &Core, now: Timestamp, config: &AttentionConfig) -> Value {
         if st.health.partial.is_some() {
             reasons.push(format!("source_partial:{}", sc.id));
         }
+        if st.health.held.is_some() {
+            // A member waits: its evidence is not in the content store yet,
+            // or it does not fit a batch (review #1855 r2 §3, §4).
+            reasons.push(format!("held:{}", sc.id));
+        }
         let oldest = body
             .backlog
             .iter()
@@ -102,6 +107,7 @@ pub fn health(core: &Core, now: Timestamp, config: &AttentionConfig) -> Value {
                 "last_success_at": st.health.last_success_at,
                 "failures": st.health.failures,
                 "reason": st.health.reason,
+                "held": st.health.held,
                 "open_items": st.items.values().filter(|i| i.open).count(),
                 "backlog": body.backlog.iter().filter(|o| o.source == sc.id).count(),
                 "oldest_backlog_at": oldest,

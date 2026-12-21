@@ -1047,6 +1047,478 @@ fn a_refused_step_leaves_no_staged_evidence() {
     };
     let t = r.s.t();
     assert!(driver::step(&mut r.s.core, t, &r.config, older, &obs, Some(&pinner)).is_err());
-    let left = std::fs::read_dir(&stage).map_or(0, Iterator::count);
+    let left = std::fs::read_dir(stage.join("t")).map_or(0, Iterator::count);
     assert_eq!(left, 0, "staged evidence left behind");
+}
+
+// ---- Review #1855 r2: each finding as a regression test. ----
+
+fn pinner_in(r: &Rig) -> driver::DirPinner {
+    driver::DirPinner {
+        staging: r.dir.path().join("staging"),
+        store: r.dir.path().join("store"),
+    }
+}
+
+fn step_pinned(r: &mut Rig, pinner: &driver::DirPinner) -> Stepped {
+    let obs = r.read();
+    let snap = r.snap();
+    let t = r.s.t();
+    let s = driver::step(&mut r.s.core, t, &r.config, snap, &obs, Some(pinner)).unwrap();
+    r.s.drain();
+    s
+}
+
+fn record_bytes(r: &Rig) -> usize {
+    serde_json::to_vec(&r.s.core.module_record(&c("t"), MODULE).unwrap().body)
+        .unwrap()
+        .len()
+}
+
+fn files_under(dir: &std::path::Path) -> usize {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .map(|e| {
+            if e.path().is_dir() {
+                files_under(&e.path())
+            } else {
+                1
+            }
+        })
+        .sum()
+}
+
+/// r2 §1: ten report files of nine open items with 3,150-character details
+/// while a pending batch settles. The step commits within the record: the
+/// settlement is recorded, every source's state progresses, what does not
+/// fit is a gap of its source, and draining offers everything or its gap.
+#[test]
+fn ten_full_sources_progress_within_the_record_while_a_batch_settles() {
+    let ids: Vec<String> = (0..10).map(|i| format!("s{i}")).collect();
+    let mut all: Vec<&str> = ids.iter().map(String::as_str).collect();
+    all.push("z");
+    let mut r = rig(&all);
+    r.config.max_wakes_per_hour = 1024;
+    r.prepare(0);
+    write(&r.dir, "z", &[("blocker", "warning", "open")]);
+    r.step().admitted.expect("the pending batch");
+    for id in &ids {
+        let list: Vec<_> = (0..9)
+            .map(|k| {
+                json!({"producer_id": "p", "incident_id": format!("i{k}"), "severity": "warning",
+                       "processing_state": "open", "summary": "short", "detail": "d".repeat(3_150)})
+            })
+            .collect();
+        std::fs::write(
+            r.dir.path().join(format!("{id}.json")),
+            json!({ "incidents": list }).to_string(),
+        )
+        .unwrap();
+    }
+    r.answer();
+    let revision = r.snap().revision;
+    let s = r.step();
+    assert!(s.committed, "the step commits");
+    assert_eq!(s.settled.expect("settled").review, Review::Reviewed);
+    assert!(r.snap().revision > revision, "the revision advanced");
+    assert!(record_bytes(&r) <= daimon_attention::config::RECORD_BUDGET);
+    let body = r.body();
+    for id in &ids {
+        let st = &body.sources[id];
+        assert_eq!(st.items.len(), 9, "{id} progressed");
+        let kept = body
+            .backlog
+            .iter()
+            .chain(body.pending.iter().flat_map(|b| &b.members))
+            .filter(|o| &o.source == id)
+            .count() as u64;
+        let lost = st.gap.as_ref().map_or(0, |g| g.count);
+        assert_eq!(kept + lost, 9, "{id}: every occurrence kept or a gap");
+    }
+    for _ in 0..80 {
+        if r.body().pending.is_some() {
+            r.answer();
+        }
+        r.s.advance(1_000);
+        r.step();
+        assert!(record_bytes(&r) <= daimon_attention::config::RECORD_BUDGET);
+    }
+    let body = r.body();
+    assert!(body.pending.is_none() && body.backlog.is_empty(), "drained");
+    assert!(
+        body.sources.values().all(|s| s.gap.is_none()),
+        "every gap was offered"
+    );
+}
+
+/// r2 §2: a null member makes the read partial; it never turns the field
+/// into a whole value nor clears a present incident. Only a complete read
+/// without it clears it.
+#[test]
+fn a_malformed_member_never_clears_a_present_incident() {
+    let mut r = rig(&["incidents"]);
+    write(&r.dir, "incidents", &[("x", "warning", "open")]);
+    r.step().admitted.expect("x opened");
+    r.answer();
+    r.step();
+    let path = r.dir.path().join("incidents.json");
+    let x = json!({"producer_id": "p", "incident_id": "x", "severity": "warning",
+                   "processing_state": "open", "summary": "x is warning"});
+    std::fs::write(&path, json!({"incidents": [x, null]}).to_string()).unwrap();
+    assert!(r.step().admitted.is_none(), "nothing offered");
+    let open = |r: &Rig| {
+        r.body().sources["incidents"]
+            .items
+            .values()
+            .filter(|i| i.open)
+            .count()
+    };
+    assert_eq!(open(&r), 1, "{:?}", r.body().sources["incidents"].items);
+    assert!(
+        r.health()["reasons"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|x| x == "source_partial:incidents"),
+        "{}",
+        r.health()
+    );
+    // The field held a collection: alone, a null is still a malformed one.
+    std::fs::write(&path, json!({"incidents": [null]}).to_string()).unwrap();
+    assert!(r.step().admitted.is_none());
+    assert_eq!(open(&r), 1);
+    // A complete read without it clears it.
+    std::fs::write(&path, json!({"incidents": []}).to_string()).unwrap();
+    r.step().admitted.expect("the clearance");
+    assert_eq!(open(&r), 0);
+}
+
+/// r2 §2: receiving scope `q` with producer `a#b` and scope `q#a` with
+/// producer `b` are two incidents, tracked and offered apart.
+#[test]
+fn structured_identities_never_collide() {
+    let mut r = rig(&["incidents"]);
+    std::fs::write(
+        r.dir.path().join("incidents.json"),
+        json!({"incidents": [
+            {"receiving_scope": "q", "producer_id": "a#b", "incident_id": "X"},
+            {"receiving_scope": "q#a", "producer_id": "b", "incident_id": "X"},
+            {"producer_id": "p", "incident_id": "a\nb"},
+            {"producer_id": "p\na", "incident_id": "b"}
+        ]})
+        .to_string(),
+    )
+    .unwrap();
+    r.step().admitted.expect("a batch");
+    assert_eq!(r.body().sources["incidents"].items.len(), 4);
+    assert_eq!(r.pending_keys().len(), 4, "{:?}", r.pending_keys());
+}
+
+fn digest_like() -> String {
+    format!("sha256:{}", "a".repeat(64))
+}
+
+fn four_long_sources() -> Rig {
+    let ids: Vec<String> = ["a", "b", "c", "d"].iter().map(|l| l.repeat(64)).collect();
+    let refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+    let mut r = rig(&refs);
+    for s in &mut r.config.sources {
+        s.instructions_version = Some(digest_like());
+    }
+    r.config.validate().unwrap();
+    r.prepare(0);
+    r
+}
+
+fn sized_entry(detail: usize) -> serde_json::Value {
+    json!({"incidents": [{"producer_id": "p", "incident_id": "x", "severity": "warning",
+        "processing_state": "open", "summary": "s", "detail": "d".repeat(detail)}]})
+}
+
+/// r2 §3: four 64-byte source names with ordinary SHA-256 versions and
+/// four members each eight bytes below its share: the assembled prompt,
+/// first member included, stays within `max_inline_bytes`.
+#[test]
+fn the_assembled_prompt_stays_within_its_limit() {
+    let mut probe = four_long_sources();
+    let id = probe.config.sources[0].id.clone();
+    std::fs::write(
+        probe.dir.path().join(format!("{id}.json")),
+        sized_entry(0).to_string(),
+    )
+    .unwrap();
+    probe.step().admitted.expect("probe");
+    let base = probe.body().pending.unwrap().members[0].text.len();
+    let mut r = four_long_sources();
+    let share = r.config.share();
+    let detail = share - 8 - base;
+    for s in r.config.sources.clone() {
+        std::fs::write(
+            r.dir.path().join(format!("{}.json", s.id)),
+            sized_entry(detail).to_string(),
+        )
+        .unwrap();
+    }
+    let (_, original) = r.step().admitted.expect("a batch");
+    let members = r.body().pending.unwrap().members;
+    assert_eq!(members.len(), 4);
+    assert!(members.iter().all(|m| m.text.len() == share - 8));
+    let text = r.s.original(&original).text;
+    assert!(
+        text.len() <= r.config.batch.max_inline_bytes,
+        "{} > {}",
+        text.len(),
+        r.config.batch.max_inline_bytes
+    );
+}
+
+/// r2 §3: an instruction version is a bounded digest-like token: a
+/// 17,000-character one is refused at load.
+#[test]
+fn an_unbounded_instruction_version_is_refused() {
+    let mut r = rig(&["incidents"]);
+    r.config.sources[0].instructions_version = Some("v".repeat(17_000));
+    assert!(r.config.validate().is_err());
+    r.config.sources[0].instructions_version = Some("sha256:a b".into());
+    assert!(r.config.validate().is_err());
+    r.config.sources[0].instructions_version = Some(digest_like());
+    assert!(r.config.validate().is_ok());
+}
+
+fn big_entry() -> serde_json::Value {
+    json!({"producer_id": "p", "incident_id": "x", "processing_state": "open",
+        "severity": "critical", "summary": "big", "detail": "d".repeat(70_000)})
+}
+
+/// r2 §4: evidence is in the content store before the original that names
+/// it exists. A hand-over that fails holds the member, said in health, and
+/// nothing is offered promising it; after a restart with the store
+/// writable, the next step hands it over and only then admits it.
+#[test]
+fn evidence_is_handed_over_before_its_original_and_a_failure_waits() {
+    let mut r = rig(&["incidents"]);
+    let pinner = pinner_in(&r);
+    std::fs::write(&pinner.store, b"not a directory").unwrap();
+    std::fs::write(
+        r.dir.path().join("incidents.json"),
+        json!({"incidents": [big_entry()]}).to_string(),
+    )
+    .unwrap();
+    let s = step_pinned(&mut r, &pinner);
+    assert!(
+        s.admitted.is_none(),
+        "never offered promising unreadable evidence"
+    );
+    assert!(r.s.obs().originals.is_empty());
+    assert!(
+        r.health()["reasons"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|x| x == "held:incidents"),
+        "{}",
+        r.health()
+    );
+    assert_eq!(r.body().backlog.len(), 1, "the member waits");
+    // A restart: a new pinner over the same directories, the store fixed.
+    std::fs::remove_file(&pinner.store).unwrap();
+    let pinner = pinner_in(&r);
+    r.s.advance(1_000);
+    let (_, original) = step_pinned(&mut r, &pinner).admitted.expect("now admitted");
+    let view = r.s.original(&original);
+    assert!(view.text.contains("whole evidence attached"));
+    let digest = r.body().pending.unwrap().members[0]
+        .pinned
+        .clone()
+        .unwrap()
+        .0;
+    let hex = digest.strip_prefix("sha256:").unwrap();
+    let whole: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(pinner.store.join(hex)).unwrap()).unwrap();
+    assert_eq!(whole, big_entry());
+    assert!(r.health()["sources"]["incidents"]["held"].is_null());
+}
+
+/// r2 §4: staged evidence lost before its offer is never promised: the
+/// member says it was not kept and carries no attachment.
+#[test]
+fn lost_staged_evidence_is_never_promised() {
+    let mut r = rig(&["incidents", "other"]);
+    let pinner = pinner_in(&r);
+    write(&r.dir, "other", &[("blocker", "warning", "open")]);
+    step_pinned(&mut r, &pinner).admitted.expect("blocker");
+    std::fs::write(
+        r.dir.path().join("incidents.json"),
+        json!({"incidents": [big_entry()]}).to_string(),
+    )
+    .unwrap();
+    step_pinned(&mut r, &pinner);
+    assert!(r.body().backlog[0].pinned.is_some(), "staged, waiting");
+    std::fs::remove_dir_all(&pinner.staging).unwrap();
+    r.answer();
+    let (_, original) = step_pinned(&mut r, &pinner).admitted.expect("admitted");
+    let view = r.s.original(&original);
+    assert!(
+        !view.text.contains("whole evidence attached"),
+        "{}",
+        view.text
+    );
+    assert!(view.text.contains("was not kept"));
+    assert!(
+        r.body()
+            .pending
+            .unwrap()
+            .members
+            .iter()
+            .all(|m| m.pinned.is_none())
+    );
+}
+
+/// r2 §4: one staging directory shared by two conversations: a step of one
+/// never reclaims what the other staged.
+#[test]
+fn reclaim_never_touches_another_conversations_staging() {
+    let mut r = rig(&["incidents", "other"]);
+    let pinner = pinner_in(&r);
+    write(&r.dir, "other", &[("blocker", "warning", "open")]);
+    step_pinned(&mut r, &pinner).admitted.expect("blocker");
+    std::fs::write(
+        r.dir.path().join("incidents.json"),
+        json!({"incidents": [big_entry()]}).to_string(),
+    )
+    .unwrap();
+    step_pinned(&mut r, &pinner);
+    assert_eq!(files_under(&pinner.staging), 1, "t staged its evidence");
+    // A second conversation with its own configuration, the same pinner.
+    r.s.conversation("u", "beta");
+    let mut u = r.config.clone();
+    u.conversation = "u".into();
+    u.sources.truncate(1);
+    let t = r.s.t();
+    driver::prepare(&mut r.s.core, t, &u, 0).unwrap();
+    let snap = driver::snapshot(&r.s.core, &u, 0).unwrap();
+    let t = r.s.t();
+    driver::step(&mut r.s.core, t, &u, snap, &[], Some(&pinner)).unwrap();
+    assert_eq!(files_under(&pinner.staging), 1, "u reclaimed t's staging");
+}
+
+/// r2 §5: an operator re-offer offers the members whole: severity, the
+/// source's text, the original task and the evidence, as a new original
+/// that says it is offered again.
+#[test]
+fn an_operator_reoffer_offers_the_members_whole() {
+    let mut r = rig(&["incidents"]);
+    let pinner = pinner_in(&r);
+    std::fs::write(
+        r.dir.path().join("incidents.json"),
+        json!({"incidents": [big_entry()]}).to_string(),
+    )
+    .unwrap();
+    let (batch, first) = step_pinned(&mut r, &pinner).admitted.expect("a batch");
+    let pin = |r: &Rig| r.body().pending.unwrap().members[0].pinned.clone();
+    let first_pin = pin(&r);
+    assert!(first_pin.is_some());
+    r.serve(TurnResult::Interrupted {
+        cause: InterruptCause::Requested,
+        parts: Vec::new(),
+    });
+    step_pinned(&mut r, &pinner);
+    assert_eq!(r.body().unreconciled.len(), 1);
+    let generation =
+        r.s.core
+            .module_record(&c("t"), MODULE)
+            .unwrap()
+            .control_generation;
+    let t = r.s.t();
+    driver::reconcile(
+        &mut r.s.core,
+        t,
+        &r.config,
+        0,
+        &batch,
+        true,
+        generation,
+        Some(&pinner),
+    )
+    .unwrap();
+    r.s.advance(1_000);
+    let (_, again) = step_pinned(&mut r, &pinner)
+        .admitted
+        .expect("offered again");
+    assert_ne!(again, first, "a new original, not the core's retry");
+    let view = r.s.original(&again);
+    assert!(
+        view.text.contains("Offered again by the operator"),
+        "{}",
+        view.text
+    );
+    assert!(view.text.contains("[critical]"), "{}", view.text);
+    assert!(view.text.contains("opened"));
+    assert!(view.text.contains("whole evidence attached"));
+    assert_eq!(pin(&r), first_pin, "the same evidence");
+    assert!(r.body().unreconciled.is_empty());
+}
+
+/// r2 §5: a re-offer is refused, with nothing changed, after a later human
+/// resolution of its original or when its members were not kept; one whose
+/// item has closed since offers nothing again.
+#[test]
+fn a_reoffer_checks_resolution_and_refuses_what_it_cannot_offer_whole() {
+    let mut r = rig(&["incidents"]);
+    write(&r.dir, "incidents", &[("x", "critical", "open")]);
+    let (batch, original) = r.step().admitted.expect("a batch");
+    r.serve(TurnResult::Uncertain);
+    r.step();
+    let generation = |r: &Rig| {
+        r.s.core
+            .module_record(&c("t"), MODULE)
+            .unwrap()
+            .control_generation
+    };
+    // Its members were not kept (no evidence store): refused, unchanged.
+    let g = generation(&r);
+    let t = r.s.t();
+    assert!(driver::reconcile(&mut r.s.core, t, &r.config, 0, &batch, true, g, None).is_err());
+    assert_eq!(r.body().unreconciled.len(), 1);
+    // A later human resolution: refused, the next step settles it.
+    let t = r.s.t();
+    r.s.core
+        .resolve(t, &original, daimon_core::model::ResolveAction::Settled)
+        .unwrap();
+    let t = r.s.t();
+    assert!(driver::reconcile(&mut r.s.core, t, &r.config, 0, &batch, false, g, None).is_err());
+    assert_eq!(r.body().unreconciled.len(), 1);
+    r.step();
+    assert!(r.body().unreconciled.is_empty());
+
+    // An item closed since: nothing of it is offered again.
+    let mut r = rig(&["incidents"]);
+    let pinner = pinner_in(&r);
+    write(&r.dir, "incidents", &[("y", "critical", "open")]);
+    let (batch, _) = step_pinned(&mut r, &pinner).admitted.expect("a batch");
+    r.serve(TurnResult::Uncertain);
+    step_pinned(&mut r, &pinner);
+    write(&r.dir, "incidents", &[("y", "critical", "resolved")]);
+    step_pinned(&mut r, &pinner)
+        .admitted
+        .expect("the clearance");
+    let g = generation(&r);
+    let t = r.s.t();
+    driver::reconcile(
+        &mut r.s.core,
+        t,
+        &r.config,
+        0,
+        &batch,
+        true,
+        g,
+        Some(&pinner),
+    )
+    .unwrap();
+    let body = r.body();
+    assert!(body.backlog.iter().all(|o| o.again.is_none()));
+    assert_eq!(body.outcomes.last().unwrap().phase, "resolved_since");
 }
