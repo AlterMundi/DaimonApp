@@ -9,7 +9,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
-import test from 'node:test';
+import test, { describe } from 'node:test';
 
 import { parse, sdkOptions } from './agent-sdk-bridge.mjs';
 
@@ -111,13 +111,13 @@ const at = (p) => fileURLToPath(new URL(p, import.meta.url));
 const FIXTURES = '../../tests/native_fixtures/';
 const SDK = process.env.CLAUDE_AGENT_SDK_MODULE || at(`${FIXTURES}fake_agent_sdk.mjs`);
 
-function bridge(sdk = SDK, script = at('./agent-sdk-bridge.mjs')) {
+function bridge(sdk = SDK, script = at('./agent-sdk-bridge.mjs'), env = {}) {
   const state = mkdtempSync(join(tmpdir(), 'bridge-state-'));
   const cwd = mkdtempSync(join(tmpdir(), 'bridge-ws-'));
   const child = spawn(process.execPath, [script, '--agent-sdk-module', sdk,
     '--claude-executable', at(`${FIXTURES}claude_sdk_cli`), '--session-id', '11111111-1111-4111-8111-111111111111',
     '--permission-mode', 'bypassPermissions'],
-  { cwd, env: { PATH: process.env.PATH, DAIMON_FIXTURE_STATE: state } });
+  { cwd, env: { PATH: process.env.PATH, DAIMON_FIXTURE_STATE: state, ...env } });
   const frames = [];
   let rest = '';
   let errors = '';
@@ -244,6 +244,52 @@ test('SIGTERM to the bridge ends Claude', async () => {
   await sleep(200);
   const stat = `/proc/${claude}/stat`;
   if (existsSync('/proc/self/stat')) assert.ok(!existsSync(stat) || / Z /.test(readFileSync(stat, 'utf8')));
+});
+
+// The adapter leaves at rest (contract 1.14): it closes the input and goes on
+// reading. A turn that is alive then is finished, however long it is silent.
+const TELLS = { CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS: '1' };
+const LATE = '[fixture:background=600000,wake=at_close,wake_late=10000,wake_text=Late words]';
+describe('the input closes and the adapter still reads', { concurrency: true }, () => {
+  for (const [what, env] of [['a turn that Claude says it opened', TELLS], ['a task that ended', {}]]) {
+    test(`${what} is not cut before its first word`, async () => {
+      const b = bridge(SDK, undefined, env);
+      await b.open();
+      b.send(user(uuid(1), `start ${LATE}`));
+      b.send(answer(await b.until('prompt hook', isHook('prompt'))));
+      b.send(answer(await b.until('stop hook', isHook('stop'))));
+      await b.until('result', (f) => f.type === 'result');
+      if (env === TELLS) await b.until('idle', (f) => f.state === 'idle');
+      b.child.stdin.end();
+      assert.equal(await b.exit, 0, b.errors);
+      assert.equal(b.frames.filter((f) => f.type === 'result').at(-1).result, 'Late words');
+    });
+  }
+
+  test('a turn that was already writing is not cut', async () => {
+    const b = bridge(SDK, undefined, TELLS);
+    await b.open();
+    b.send(user(uuid(1), 'work [fixture:late_result=11000]'));
+    b.send(answer(await b.until('prompt hook', isHook('prompt'))));
+    b.send(answer(await b.until('stop hook', isHook('stop'))));
+    b.child.stdin.end();
+    assert.equal(await b.exit, 0, b.errors);
+    assert.equal(b.frames.filter((f) => f.type === 'result').at(-1).user_message_uuid, uuid(1));
+  });
+
+  test('a turn whose adapter no longer reads is ended', async () => {
+    const b = bridge(SDK, undefined, TELLS);
+    await b.open();
+    b.send(user(uuid(1), 'work [fixture:slow=600000]'));
+    b.send(answer(await b.until('prompt hook', isHook('prompt'))));
+    await b.until('a draft', (f) => f.type === 'stream_event');
+    b.child.stdin.end();
+    b.child.stdout.destroy();
+    const from = Date.now();
+    await new Promise((r) => { if (b.child.exitCode !== null) r(); else b.child.on('exit', r); });
+    assert.ok(Date.now() - from < 5_000);
+    assert.match(b.errors, /does not read/);
+  });
 });
 
 for (const end of ['', 'throw new Error("stub broke");']) {

@@ -48,8 +48,12 @@ const STREAM_FLAGS = new Set(['-p', '--verbose', '--replay-user-messages', '--in
 /** A Stop must be proven within this time, or Claude is terminated: less than
  * the adapter waits before it ends this whole tree (driver/owner.rs). */
 const STOP_MS = 3_000;
-/** After its input closed, a running turn may end by itself this long before
- * Claude's own input is closed too, and Claude has CLOSE_KILL_MS in all. */
+/** After its input closed, a live turn ends by itself, for as long as the
+ * adapter still reads: after CLOSE_INPUT_MS it is told every CLOSE_LOOK_MS,
+ * and a write that fails means that nobody owns the turn. With no turn for
+ * CLOSE_INPUT_MS Claude's own input is closed too, and for CLOSE_KILL_MS
+ * Claude is terminated. */
+const CLOSE_LOOK_MS = 250;
 const CLOSE_INPUT_MS = 1_000;
 const CLOSE_KILL_MS = 8_000;
 /** Output waiting for the adapter above this pauses Claude's output. */
@@ -300,6 +304,14 @@ async function run(o) {
   // and it is `unproven` until Claude names it in a replay or a result.
   const queue = [];
   const unproven = new Set();
+  // What Claude is doing, from its own messages. A task's end opens a turn
+  // that nobody submitted seconds before its first word: Claude says that it
+  // runs (`state`), and one that does not say it at least told the task's end
+  // (`woken`).
+  let running = false;
+  let state = null;
+  let woken = false;
+  const alive = () => running || unproven.size > 0 || (state ? state !== 'idle' : woken);
   let handing = null;
   let first = null; // the message that started the latest turn
   let fences = 0;
@@ -316,7 +328,7 @@ async function run(o) {
         yield m;
         written();
         handing = null;
-      } else if (fences === 0 && closed) {
+      } else if (fences === 0 && closed && !alive()) {
         return;
       } else {
         await new Promise((r) => { wake = r; });
@@ -330,18 +342,24 @@ async function run(o) {
     options: sdkOptions(o, { hooks, cwd: process.cwd(), env: process.env, spawnClaude }),
   });
 
-  // What Claude is doing, from its own messages.
-  let running = false;
   let quiet = null; // resolves when nothing runs and nothing is unproven
   let broken = null; // rejects the same wait: Claude ended
   let ended = false;
   let held = []; // results held back while a Stop is being proven
+  let since = Date.now(); // the last sign of a turn
   const observe = (m) => {
     if (m.parent_tool_use_id) return;
+    if (m.type === 'system' && m.subtype === 'session_state_changed') {
+      state = m.state;
+      if (state === 'idle') woken = false;
+      since = Date.now();
+    }
+    if (m.type === 'system' && m.subtype === 'task_notification') { woken = true; since = Date.now(); }
     if (m.type === 'user' && m.isReplay) { unproven.delete(m.uuid); running = true; }
     if (m.type === 'assistant' || m.type === 'stream_event') running = true;
     if (m.type === 'result') {
-      running = false;
+      running = woken = false;
+      since = Date.now();
       for (const u of [m.user_message_uuid, ...(m.user_message_uuids ?? [])]) unproven.delete(u);
     }
   };
@@ -395,26 +413,33 @@ async function run(o) {
   };
   let stops = Promise.resolve();
 
-  // End of input: hooks settle without a continuation, and a running turn
-  // may end and be reported, within a bound. Nothing is made up for a turn
-  // that does not end.
+  // End of input: hooks settle without a continuation, and a turn that is
+  // alive then, or that Claude opens by itself in that very moment, ends by
+  // itself and is reported. Nothing is made up for one that does not end: the
+  // adapter ends this whole tree when it wants no more of it.
   const closeInput = () => {
     if (closed) return;
     closed = true;
     for (const resolve of pending.values()) resolve({});
     pending.clear();
     stir();
-    // The SDK keeps Claude's input open until the turn ends by itself.
-    setTimeout(() => claude?.stdin.end(), CLOSE_INPUT_MS).unref();
-    // Closed at rest, the adapter leaves in order: a turn that Claude opened
-    // by itself in that very moment ends by itself. One that ran already is
-    // of an adapter that is gone, and has only this long.
-    const rested = !running && unproven.size === 0;
-    let since = Date.now();
+    const from = Date.now();
+    since = from;
+    let telling = false;
     setInterval(() => {
-      if (rested && running) since = Date.now();
-      else if (Date.now() - since > CLOSE_KILL_MS) terminate('Claude did not end after its input closed');
-    }, 250).unref();
+      if (alive()) {
+        since = Date.now();
+        if (telling || since - from < CLOSE_INPUT_MS) return;
+        telling = true;
+        out({ type: 'keep_alive' });
+        output.drained().then(() => { telling = false; });
+        return;
+      }
+      stir();
+      const quietFor = Date.now() - since;
+      if (quietFor > CLOSE_INPUT_MS) claude?.stdin.end();
+      if (quietFor > CLOSE_KILL_MS) terminate('Claude did not end after its input closed');
+    }, CLOSE_LOOK_MS).unref();
   };
 
   const lines = createInterface({ input: process.stdin });
@@ -464,6 +489,7 @@ async function run(o) {
       if (message.type === 'result' && fences > 0) held.push(message);
       else out(message);
       checkQuiet();
+      stir();
     }
   } catch (e) {
     failed ??= 'the Agent SDK ended with an error';

@@ -662,6 +662,7 @@ class Sdk(Harness):
         self.notified(tool, d)
         if d.get('wake') == 'notice':
             return
+        time.sleep(float(d.get('wake_late') or 0) / 1000.0)
         self.said = '' if d.get('wake') == 'silent' else d.get('wake_text') or 'Background report'
         if self.said:
             self.draft('Reading the result')

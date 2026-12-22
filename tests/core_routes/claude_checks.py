@@ -594,6 +594,16 @@ def woken_as_it_leaves(w):
     assert [e['text'] for e in w.seen if e['event'] == 'late_text'] == ['Kept words'], w.seen
 
 
+def woken_late_as_it_leaves(w):
+    """The same when its first word takes longer than anybody waits for a
+    harness that does nothing."""
+    w.opened()
+    texts(w.run('t1', 'Start it [fixture:background=600000,wake=at_close,wake_late=16000,wake_text=Late words]'))
+    assert asked(w) == {'state': 'closing'}
+    left(w, 30)
+    assert [e['text'] for e in w.seen if e['event'] == 'late_text'] == ['Late words'], w.seen
+
+
 def never_says_idle(w):
     w.opened()
     texts(w.run('t1', 'Hello'))
@@ -647,6 +657,7 @@ CHECKS = [
     ('9 its turn holds it', leaves_after_its_turn, BOTH, {}),
     ('9 its work in the background and the turn that wakes hold it', leaves_after_its_background, BOTH, {}),
     ('9 a turn that wakes as it leaves is not cut', woken_as_it_leaves, BOTH, {}),
+    ('9 nor one that is silent for long before its first word', woken_late_as_it_leaves, BOTH, {}),
     ('9 a Claude that never says it is idle stays', never_says_idle, BOTH, {'workspace': 'ws#mute'}),
 ]
 
