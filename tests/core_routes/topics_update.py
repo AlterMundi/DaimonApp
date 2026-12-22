@@ -8,10 +8,14 @@ T1. `update` checks both topics and names the release in `current`; each
     crosses by itself at rest, a turn and work in the background are not cut
     and `status` names them meanwhile; `rollback` comes back.
 T2. nothing changes when one topic cannot run the release, when a unit would
-    not follow it or could cut a turn, when a file of either release is not
+    not follow it, could cut a turn, would not start again after status 75 or
+    has no start limit that ends (also when that changed during the check),
+    when a file of either release is not
     what it was, or when a topic changed while it was checked.
 T3. a release that passes the check and does not start is left with one
-    `rollback`, which starts the topics that systemd had given up.
+    `rollback`, which starts the topics that systemd had given up; so is one
+    whose files are gone, or whose adapter does not start any more.
+T4. `status` counts a topic as there only when its entry answers so.
 
 usage: topics_update.py <daimon-test-entry> <daimon-reference-adapter>
 needs systemd, and a user manager or passwordless sudo
@@ -22,6 +26,7 @@ import json
 import os
 import pathlib
 import subprocess
+import signal
 import tempfile
 import time
 
@@ -77,10 +82,13 @@ class Unit(Topic):
     def name(self, release):
         pass
 
-    def install(self, start='current', kill='process'):
-        (self.host.manager.home / '.config/systemd/user' / self.unit_name).write_text(
-            f'[Service]\nExecStart={self.host.releases}/{start}/bin/daimon-entry {self.root}/entry.json\n'
-            f'Restart=on-failure\nKillMode={kill}\n')
+    def path(self):
+        return self.host.manager.home / '.config/systemd/user' / self.unit_name
+
+    def install(self, start='current', kill='process', restart='on-failure', limit='', **service):
+        self.path().write_text(
+            f'[Unit]\n{limit}\n[Service]\nExecStart={self.host.releases}/{start}/bin/daimon-entry {self.root}/entry.json\n'
+            f'Restart={restart}\nKillMode={kill}\n' + ''.join(f'{k}={v}\n' for k, v in service.items()))
         self.host.manager.ctl('daemon-reload')
 
     def start(self, program=None):
@@ -144,7 +152,7 @@ def host():
 
 def one_act():
     with host() as (h, a, b):
-        assert h.topics('status') == 'current: one\n  alpha: one\n  beta-two: one\n'
+        assert h.topics('status') == 'current: one\n  alpha: one (reference)\n  beta-two: one (codex)\n'
         before = a.main_pid(), b.main_pid()
         a.say('Long work [fixture:slow=6000]')
         b.say('Leave it [fixture:background=7000]')
@@ -156,11 +164,11 @@ def one_act():
         a.held('turn')
         b.held('sleep 600')
         said = h.topics('status', code=3)
-        assert 'alpha: one  a turn runs' in said and 'beta-two: one  in the background: sleep 600 (for ' in said, said
+        assert 'alpha: one (reference)  a turn runs' in said and 'beta-two: one (codex)  in the background: sleep 600 (for ' in said, said
         a.crossed('two')
         b.crossed('two')
         a.answered('Long work')
-        assert h.topics('status') == 'current: two\n  alpha: two\n  beta-two: two\n'
+        assert h.topics('status') == 'current: two\n  alpha: two (reference)\n  beta-two: two (codex)\n'
         assert a.main_pid() != before[0] and b.main_pid() != before[1]
         h.topics('rollback')
         assert h.current() == 'one'
@@ -190,6 +198,20 @@ def nothing_changes():
         refused('two', 'beta-two: KillMode=control-group')
         b.install(start='one')
         refused('two', 'beta-two: its unit does not start')
+        for words, how in {
+                'Restart=no': {'restart': 'no'},
+                'RestartPreventExitStatus=75': {'RestartPreventExitStatus': '3 75'},
+                'SuccessExitStatus=75': {'SuccessExitStatus': 75},
+                'it has no start limit': {'limit': 'StartLimitIntervalSec=0'},
+                'do not fit in StartLimitIntervalSec=10s': {'RestartSec': 5},
+                'StartLimitIntervalSec=infinity': {'limit': 'StartLimitIntervalSec=infinity'}}.items():
+            b.install(**how)
+            refused('two', 'beta-two: ', words.split('=')[0], words.split('=')[-1])
+        b.install()
+        # The unit changes while it is checked.
+        h.release('late', entry=f'#!/bin/sh\n[ "$1" = check ] && sed -i s/^Restart=.*/Restart=no/ {b.path()} && '
+                                f'systemctl --user daemon-reload\nexec {h.releases}/late/bin/real-entry "$@"\n')
+        refused('late', 'beta-two: ok', 'beta-two: Restart=no')
         b.install()
         # The way back is part of the check.
         edited = h.releases / 'one/scripts/server.py'
@@ -202,7 +224,7 @@ def nothing_changes():
         refused('slow', 'a Topic changed while it was checked')
         assert 'is not a release' in h.topics('update', 'current', code=1)
         assert 'no update to one is on record' in h.topics('rollback', code=1)
-        assert h.topics('status') == 'current: one\n  alpha: one\n  beta-two: one\n'
+        assert h.topics('status') == 'current: one\n  alpha: one (reference)\n  beta-two: one (codex)\n'
 
 
 def comes_back():
@@ -219,10 +241,48 @@ def comes_back():
             x.crossed('one')
         wait('the answer', lambda: a.texts('Written meanwhile'))
         a.answered('Hello', 'Written meanwhile')
-        assert h.topics('status') == 'current: one\n  alpha: one\n  beta-two: one\n'
+        # The release that runs loses its files, and one topic its worker.
+        h.topics('update', 'two')
+        for x in (a, b):
+            x.crossed('two')
+        a.say('Hello again')
+        wait('the answer', lambda: a.texts('Hello again'))
+        for gone in ('daimon-entry', 'daimon-reference-adapter', 'daimon-codex-adapter'):
+            (h.releases / 'two/bin' / gone).unlink()
+        workers = [p for p in pathlib.Path('/proc').glob('[0-9]*') if str(a.root) in cmdline(p) and 'reference-adapter' in cmdline(p)]
+        assert workers, 'no worker of alpha'
+        for p in workers:
+            os.kill(int(p.name), signal.SIGKILL)
+        a.say('Nobody to answer')
+        assert 'nothing was changed' in h.topics('update', 'one', code=1)
+        h.topics('rollback')
+        for x in (a, b):
+            x.crossed('one')
+        wait('the answer', lambda: a.texts('Nobody to answer'))
+        assert h.topics('status') == 'current: one\n  alpha: one (reference)\n  beta-two: one (codex)\n'
+
+
+def cmdline(process):
+    try:
+        return (process / 'cmdline').read_bytes().replace(b'\0', b' ').decode(errors='replace')
+    except OSError:
+        return ''
+
+
+def there():
+    with host() as (h, a, _):
+        pid = a.main_pid()
+        os.kill(pid, signal.SIGSTOP)
+        try:
+            said = h.topics('status', code=3)
+        finally:
+            os.kill(pid, signal.SIGCONT)
+        assert 'alpha: one  its entry does not say which release it runs' in said and 'beta-two: one (codex)\n' in said, said
+        wait('the entry', lambda: 'alpha: one (reference)' in h.topics('status'))
 
 
 if __name__ == '__main__':
     run([('T1 one act moves every topic, cuts nothing, and comes back', one_act),
          ('T2 nothing changes when one topic could not follow', nothing_changes),
-         ('T3 a release that does not start is left with one rollback', comes_back)])
+         ('T3 a release that does not start is left with one rollback', comes_back),
+         ('T4 a topic is there only when its entry says so', there)])

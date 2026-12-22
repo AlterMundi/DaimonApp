@@ -4,7 +4,8 @@
   core_topics.py status         per Topic: the release it runs, why it has not crossed yet and since when
   core_topics.py check REL      whether every Topic can run REL, and go back; changes nothing
   core_topics.py update REL     the same check, and then `current` names REL
-  core_topics.py rollback       `update` to the release before the last update
+  core_topics.py rollback [REL] `current` names the release before the last update, or REL, once that one is checked:
+                                nothing of the release it leaves has to work
 
 An update is that one change of `current`. Each entry sees it and leaves by itself at rest, and its unit starts it
 again through `current`; this command restarts nobody. The Topics are the user's units that start ROOT/*/bin/daimon-entry,
@@ -24,7 +25,10 @@ import sys
 import urllib.request
 
 ENTRY = 'bin/daimon-entry'
-PROPERTIES = ('Id', 'ActiveState', 'SubState', 'MainPID', 'KillMode', 'Restart', 'NeedDaemonReload', 'ExecStart')
+PROPERTIES = ('Id', 'ActiveState', 'SubState', 'MainPID', 'KillMode', 'Restart', 'RestartUSec', 'RestartSteps', 'RestartMaxDelayUSec',
+              'RestartPreventExitStatus', 'SuccessExitStatus', 'StartLimitBurst', 'StartLimitIntervalUSec', 'NeedDaemonReload', 'ExecStart')
+CROSSED = '75'  # the exit status of an entry that leaves for `current`
+STARTS = 1  # seconds that a start which fails is given to do it
 KEPT = 50  # updates on record
 
 
@@ -40,6 +44,18 @@ def systemctl(*args):
     return ran.stdout
 
 
+def seconds(span):
+    """A time span as systemd writes it (`1min 40s`, `100ms`); none for `infinity`."""
+    if span == 'infinity':
+        return None
+    units = {'us': 1e-6, 'ms': 1e-3, 's': 1, 'min': 60, 'h': 3600, 'd': 86400, 'w': 604800, 'month': 2629800, 'y': 31557600}
+    parts = [re.fullmatch(r'([\d.]+)([a-z]*)', p) for p in span.split()]
+    try:
+        return sum(float(p[1]) * (units[p[2]] if p[2] else 1) for p in parts)
+    except (KeyError, TypeError, ValueError):
+        raise Refused(f'systemd says a time that is not understood: {span}') from None
+
+
 class Topic:
     def __init__(self, root, shown, start):
         self.unit = shown['Id']
@@ -49,14 +65,19 @@ class Topic:
         self.config = pathlib.Path(args[0]) if len(args) == 1 else None
         self.root = root
 
+    def ask(self, path):
+        """A GET on its status port: only the process of this unit counts."""
+        ready = json.loads(pathlib.Path(json.loads(self.config.read_text())['ready_file']).read_text())
+        if ready['pid'] != self.pid:
+            raise ValueError('it is starting, or its ready file is of another process')
+        with urllib.request.urlopen(f"http://{ready['status']}{path}", timeout=10) as r:
+            return json.loads(r.read())
+
     def answer(self):
-        """What its running entry says of its release: only the process of this unit counts."""
+        """What its running entry says of its release, or why it says nothing."""
         try:
-            ready = json.loads(pathlib.Path(json.loads(self.config.read_text())['ready_file']).read_text())
-            if ready['pid'] != self.pid:
-                return None, 'its entry is starting, or its ready file is of another process'
-            with urllib.request.urlopen(f"http://{ready['status']}/v1/release", timeout=10) as r:
-                return json.loads(r.read()), None
+            said = self.ask('/v1/release')
+            return (said, None) if said['release'] else (None, 'its entry names no release')
         except (OSError, ValueError, KeyError, TypeError) as e:
             return None, f'its entry does not say which release it runs ({e})'
 
@@ -76,20 +97,41 @@ class Topic:
             return None, False
         return exe.parent.parent.name, started == str(self.root / 'current' / ENTRY)
 
-    def unfit(self, now):
-        """Why its unit would not follow `current`, or could cut its work."""
+    def restarts(self):
+        """Why its unit, as systemd applies it, would not start it again when it leaves, or would not give up a release
+        that never starts."""
+        says, found = self.shown, []
+        if says['Restart'] not in ('on-failure', 'always'):
+            found.append(f"Restart={says['Restart']}: nothing starts it again when it leaves")
+        for name in ('RestartPreventExitStatus', 'SuccessExitStatus'):
+            if CROSSED in says[name].split():
+                found.append(f'{name}={says[name]}: nothing starts it again when it leaves with {CROSSED}')
+        burst, within = int(says['StartLimitBurst']), seconds(says['StartLimitIntervalUSec'])
+        delay = seconds(says['RestartUSec'])
+        if int(says['RestartSteps']):
+            delay = max(delay, seconds(says['RestartMaxDelayUSec']) or delay)
+        if not burst or within == 0:
+            found.append('it has no start limit: a release that does not start would be tried for ever (StartLimitBurst, StartLimitIntervalSec)')
+        elif within is None:
+            found.append('StartLimitIntervalSec=infinity: its starts are counted for ever, and in the end it would not be started again')
+        elif burst * (delay + STARTS) >= within:
+            found.append(f"{burst} starts, {says['RestartUSec']} apart, do not fit in StartLimitIntervalSec={says['StartLimitIntervalUSec']}: "
+                         'a release that does not start would be tried for ever')
+        return found
+
+    def unfit(self, now=None):
+        """Why its unit would not follow `current`, or could cut its work. With `now`, also why its running entry would
+        not."""
         want, says = str(self.root / 'current' / ENTRY), self.shown
         if self.program != want or self.config is None:
             return [f'its unit does not start {want} CONFIG']
-        found = []
+        found = self.restarts()
         if says['KillMode'] != 'process':
             found.append(f"KillMode={says['KillMode']}: a restart would kill the turns that run")
-        if says['Restart'] not in ('on-failure', 'always'):
-            found.append(f"Restart={says['Restart']}: nothing starts it again when it leaves")
         if says['NeedDaemonReload'] != 'no':
             found.append('its unit file changed and systemd has not read it (daemon-reload)')
-        # One on `now` through `current` may be starting, or failing again and again: a rollback must be possible then.
-        if self.pid and self.runs() != (now, True):
+        # One on `now` through `current` may be starting.
+        if now and self.pid and self.runs() != (now, True):
             said, why = self.answer()
             if why or not said['follows']:
                 found.append(why or 'its running entry was not started through `current`: restart it once, at rest')
@@ -154,10 +196,10 @@ def cannot(root, release, topic):
 
 
 def check(root, release, now):
-    """Raises unless every Topic can go to `release` and come back to `now`. Returns what was checked."""
+    """Raises unless every Topic can go to `release` and, with `now`, come back to that. Returns what was checked."""
     if pathlib.PurePath(release).name != release or (root / release).is_symlink() or not (root / release).is_dir():
         raise Refused(f'{release} is not a release of {root}')
-    both = dict.fromkeys((release, now))
+    both = dict.fromkeys((release, now or release))
     problems = [p for r in both for p in damaged(root, r)]
     checked, found = {}, [] if problems else topics(root)
     for t in found:
@@ -190,27 +232,36 @@ def records(root):
     return path, json.loads(path.read_text()) if path.exists() else []
 
 
-def update(root, release):
+def same(root, checked):
+    """Raises unless every Topic is, right now, what was checked: its files, and its unit as systemd applies it."""
+    found = topics(root)
+    problems = [f'{t.name}: {p}' for t in found for p in t.unfit()]
+    if not problems and {t.name: t.files() for t in found} != checked:
+        problems = ['a Topic changed while it was checked; run it again']
+    if problems:
+        raise Refused('\n'.join(['nothing was changed:', *problems]))
+
+
+def update(root, release, back=False):
+    """One change of `current`. `back`: it leaves a release that may be broken, so only the other one is checked."""
     with open(root / '.update.lock', 'w') as held:
         fcntl.flock(held, fcntl.LOCK_EX)
         now = current(root)
         if release is None:
             last = next((r for r in reversed(records(root)[1]) if r['to'] == now), None)
             if last is None:
-                raise Refused(f'no update to {now} is on record; name the release: update REL')
+                raise Refused(f'no update to {now} is on record; name the release: rollback REL')
             release = last['from']
         print(f'{now} -> {release}', flush=True)
-        checked = check(root, release, now)
+        checked = check(root, release, None if back else now)
         if release != now:
-            after = {t.name: t.files() for t in topics(root)}
-            if after != checked:
-                raise Refused('nothing was changed: a Topic changed while it was checked; run it again')
             path, kept = records(root)
             kept.append({'at': datetime.datetime.now(datetime.UTC).isoformat(timespec='seconds'), 'from': now, 'to': release})
             new = path.with_suffix('.new')
             new.write_text(json.dumps(kept[-KEPT:], indent=1) + '\n')
-            os.replace(new, path)
+            same(root, checked)
             flip(root, release)
+            os.replace(new, path)
             print(f'current is {release}; each Topic crosses at rest', flush=True)
         # Nobody runs there, so nothing is cut: one that could not start gets another chance.
         for t in topics(root):
@@ -227,6 +278,15 @@ def ago(ms):
     return f' (for {s // 3600}h{s % 3600 // 60:02}m{s % 60:02}s)'
 
 
+def harness(topic):
+    """The one its conversation is really on: its configuration names only the first."""
+    try:
+        found = topic.ask('/v1/observe')['conversations']
+        return ', '.join(sorted({c['harness'] for c in found if c.get('harness')})) or None
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
 def status(root):
     now, behind = current(root), False
     print(f'current: {now}')
@@ -240,8 +300,9 @@ def status(root):
                 print(f"  {t.name}: its MCP server list was edited and is not used: {said['mcp_servers']}")
         else:
             runs = t.runs()[0] or '-'
-        behind |= runs != now
-        print(f"  {t.name}: {runs}" + (f'  {why}' if why else ''))
+        behind |= not said or runs != now
+        on = harness(t) if t.pid else None
+        print(f"  {t.name}: {runs}" + (f' ({on})' if on else '') + (f'  {why}' if why else ''))
     return 3 if behind else 0
 
 
@@ -252,7 +313,7 @@ def main():
     ap.add_argument('command', choices=('status', 'check', 'update', 'rollback'))
     ap.add_argument('release', nargs='?')
     a = ap.parse_args()
-    if (a.command in ('check', 'update')) != (a.release is not None):
+    if a.command != 'rollback' and (a.command in ('check', 'update')) != (a.release is not None):
         ap.error(f"{a.command} takes {'a release' if a.release is None else 'no release'}")
     root = a.root.resolve()
     try:
@@ -261,7 +322,7 @@ def main():
         if a.command == 'check':
             check(root, a.release, current(root))
         else:
-            update(root, a.release)
+            update(root, a.release, back=a.command == 'rollback')
     except (Refused, subprocess.SubprocessError, OSError) as e:
         print(e, file=sys.stderr)
         return 1

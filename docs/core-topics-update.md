@@ -8,12 +8,16 @@ R=/srv/development/debian/releases/daimon-core
 python3 -I $R/current/scripts/core_topics.py status       # per Topic: release, why it has not crossed, since when
 python3 -I $R/REL/scripts/core_topics.py check REL        # changes nothing
 python3 -I $R/REL/scripts/core_topics.py update REL       # the same check, then `current` names REL
-python3 -I $R/current/scripts/core_topics.py rollback     # the same, to the release before the last update
+python3 -I $R/current/scripts/core_topics.py rollback     # to the release before the last update
 ```
 
 Nobody restarts a Topic. Each running entry sees that `current` names another release, waits until its harness says that
 it is at rest, ends in order with status 75, and its unit starts it again through `current`. The work is finished by the
 version that started it.
+
+`rollback` checks only the release it goes to, and `rollback REL` goes to another than the last one: a release that is
+broken, whose files are gone or whose adapters do not start, never keeps a Topic. If `current` has lost the script too,
+run REL's.
 
 A release carries the script as `scripts/core_topics.py`, `bin/daimon-entry`, and a `release.sha256` that names every
 file.
@@ -26,6 +30,10 @@ ExecStart=/srv/development/debian/releases/daimon-core/current/bin/daimon-entry 
 Restart=on-failure
 KillMode=process
 ```
+
+systemd's default start limit (5 starts in 10 s, 100 ms apart) is enough. With another `RestartSec`, its starts must fit
+in the interval: `StartLimitBurst` x (`RestartSec` + 1 s) < `StartLimitIntervalSec`. Else a release that never starts
+would be tried for ever, and no `status` would say `failed`.
 
 `entry.json` and the MCP server lists name `ROOT/current/...` too, never a release. The entry resolves those paths once,
 as it starts, to the release it runs; the lists are given to the harnesses as private copies in `DIR/run/`. So
@@ -42,16 +50,20 @@ does not do.
 
 - the files of the new release and of the one that runs are what their `release.sha256` names;
 - both releases' own `daimon-entry check CONFIG` accept it: the configuration with their paths, every adapter's
-  program and its `--check-config`, the MCP lists, the secrets' custody, the store (a private copy) and the harness the
-  conversation is on; and every file of the release that the configuration or a list names is there. So the way back is checked before leaving;
-- systemd's effective unit starts `current/bin/daimon-entry`, with `KillMode=process` and a `Restart` that brings
-  it back;
+  program and its `--check-config`, the MCP lists, the secrets' custody, the owner's texts, the store (a private copy)
+  and the harness the conversation is on, that is, what a start reads (the seed only while there is no first session); and every file of the release that the configuration or a list names is there. So the way back is checked before leaving;
+- systemd's effective unit starts `current/bin/daimon-entry`, with `KillMode=process`, a restart after status 75
+  (`Restart`, `RestartPreventExitStatus`, `SuccessExitStatus`) and a start limit that ends;
 - a running entry was started through `current`;
-- its configuration and lists did not change while they were checked.
+- its configuration and lists did not change while they were checked, and its unit is still like that: both are read
+  again right before `current` changes.
 
-The entry then asks the new release again before it leaves, and again if its configuration, its lists or `current` changed
-since: an edit made in between is never started unchecked. The refusal is its reason in `status`, and the
-check is repeated each minute.
+`rollback` asks the same of the units and of the release it goes to; not of the one it leaves, nor of the running entries.
+
+The entry then asks the new release again before it leaves. Only an answer that it finished and that accepts is a
+permission, and only for exactly what it read: the configuration, every file that it names (content, owner and mode),
+the harness of the conversation and `current`. Any change ends the permission at once, and the new release is
+asked again. The refusal is its reason in `status`, and the check is repeated each minute.
 
 A Topic is one of the user's `daimon-*.service` that starts `.../daimon-entry`, as systemd has it loaded. If the user
 manager does not answer, nothing is done.
@@ -62,6 +74,10 @@ The adapter declares it, when the core asks (`close_at_rest`, contract 1.14): be
 one. No answer in 30 s, or an adapter that cannot tell, is not rest. It is asked again when a turn or
 work in the background ends, and every 10 s.
 
+The harness that counts is the one the conversation is on now, which `status` shows in brackets, read from the entry
+(`/v1/observe`). `entry.json` only names the first one: a Topic whose file says Antigravity and that was switched to Codex
+follows Codex's row.
+
 | Harness | What it is asked | It stays for |
 | --- | --- | --- |
 | Claude (`sdk`, `agent-sdk`) | its own `session_state_changed` and its list of background work | a turn, also one that ended work woke; a background command or subagent, by name. A Claude Code that does not say that it is idle stays |
@@ -70,8 +86,12 @@ work in the background ends, and every 10 s.
 
 While it is asked, nothing is given to the session. Messages wait in the store and are served next, a person's first. A
 continuation that a goal's harness asks for in that moment becomes the goal's one stored wake: one turn takes it, here
-if the adapter stays or in the next process. A delivery that nobody could confirm holds nothing; one that is being
+if the adapter stays or in the next process, and in both only once the entry has accounted for its journal again: a voice
+that came meanwhile and is still being written down goes first. A delivery that nobody could confirm holds nothing; one that is being
 sent does, until its receipt.
+
+A turn that the harness opens by itself in the very moment it is being closed is finished, however long it is silent
+before its first word; its words are kept.
 
 **What it does not see**, so such a Topic can be declared at rest and lose it in the restart:
 
@@ -88,11 +108,11 @@ cross, end that work.
 
 ```
 current: core-B
-  alpha: core-B
-  beta: core-A  a turn runs, since 2026-12-22T16:42:48Z (for 0h01m12s)
+  alpha: core-B (claude)
+  beta: core-A (codex)  a turn runs, since 2026-12-22T16:42:48Z (for 0h01m12s)
 ```
 
-Exit status 0 when every Topic runs `current`, 3 otherwise. The same is `GET /v1/release` on a Topic's status port:
+Exit status 0 when every Topic runs `current` and its entry says so itself, 3 otherwise. The same is `GET /v1/release` on a Topic's status port:
 `release`, `current`, `follows`, `why`, `why_since`, `since`, and `mcp_servers` when an edited list cannot be read.
 
 `ROOT/updates.json` keeps the last 50 updates.
@@ -116,7 +136,7 @@ this mechanism is refused (`cannot check it`); that way back is by hand, as the 
 ## Tests
 
 - `crates/daimon-core/tests/crossing.rs`: every answer of the adapter (accepts, refuses, none, dies), with a person's
-  message before, during and after, under Stop, pause, wait and brake, with each store write failing in turn;
+  message before, during and after, and a voice that is still being written down, under Stop, pause, wait and brake, with each store write failing in turn;
 - `tests/core_routes/topics_follow.py`: the production entry with the reference, Claude and Codex adapters, from two
   releases through `current`;
 - `tests/core_routes/topics_update.py`: the command and two such Topics on a private systemd user manager;
