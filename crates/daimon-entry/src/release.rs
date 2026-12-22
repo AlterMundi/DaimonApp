@@ -13,7 +13,9 @@
 //! What a topic runs, and why it has not crossed, is `GET /v1/release`.
 
 use std::io::Write as _;
-use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _, PermissionsExt as _};
+use std::os::unix::fs::{
+    DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _,
+};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -21,9 +23,13 @@ use std::time::{Duration, Instant};
 
 use daimon_core::Core;
 use daimon_core::host::{Host, HostHandle};
+use daimon_core::ids::Timestamp;
 use serde_json::{Value, json};
 
-use crate::{AdapterFile, Config, EntryLauncher, body, call, media, operator, role, rollback};
+use crate::{
+    AdapterFile, Config, EntryLauncher, alerts, body, call, media, operator, publication, role,
+    rollback, stream,
+};
 
 /// The exit status of an entry that left for the current release: a failure
 /// for the service manager, which starts it again (`Restart=on-failure`).
@@ -262,11 +268,14 @@ fn check(path: &Path, release: Option<&Release>) -> Vec<String> {
                 adapters: adapters.clone(),
                 state_dir: dir.clone(),
                 attachments: config.attachments(),
+                running: Arc::default(),
             };
             need(launcher.check());
             // A new version may read a store the one before cannot.
             need(
                 rollback::bound_harness(&config).and_then(|bound| match bound {
+                    // Its first session is still to come, with the seed.
+                    None => crate::seed_text(&config).map(|_| ()),
                     Some(h) if !adapters.contains_key(&h) => Err(format!(
                         "the conversation is on harness {h}, which has no adapter here"
                     )),
@@ -285,12 +294,23 @@ fn check(path: &Path, release: Option<&Release>) -> Vec<String> {
         need(role::Role::duties(role).map(|_| ()));
     }
     if let Some(file) = &config.standing_identity {
-        need(
-            crate::identity::owned_file(file)
-                .map(|_| ())
-                .map_err(|e| format!("the standing identity {}: {e}", file.display())),
-        );
+        need(crate::identity::Identity::new(file, &config.dir).check());
     }
+    if config.alerts.is_some() {
+        need(alerts::load(&config).map(|_| ()));
+    }
+    if let Some(app) = &config.app_stream {
+        let writer = stream::Writer::new(&app.store, &config.human, &config.conversation.id);
+        need(writer.map(|_| ()));
+    }
+    let publishes = publication::configured(
+        config.matrix_publication.as_ref(),
+        config.publication_socket.as_ref(),
+    );
+    need(publishes.and_then(|p| match p {
+        Some((cfg, _)) => publication::check(&cfg, &config.human).map(|_| ()),
+        None => Ok(()),
+    }));
     let _ = std::fs::remove_dir_all(&dir);
     problems
 }
@@ -305,9 +325,81 @@ fn program(path: &Path) -> Result<(), String> {
     }
 }
 
+/// One file that a start reads, as it is now: what it says, and whether it
+/// would be admitted (its owner and mode); any write or change of custody
+/// moves its times.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Source {
+    path: PathBuf,
+    text: Option<Vec<u8>>,
+    /// Of the name itself, and of the file it leads to.
+    custody: [Option<[i64; 9]>; 2],
+}
+
+impl Source {
+    fn new(path: PathBuf, read: bool) -> Self {
+        let custody = [std::fs::symlink_metadata(&path), std::fs::metadata(&path)].map(|found| {
+            let m = found.ok()?;
+            let of = |n: u64| n.cast_signed();
+            Some([
+                of(m.dev()),
+                of(m.ino()),
+                of(m.size()),
+                i64::from(m.mode()),
+                i64::from(m.uid()),
+                m.mtime(),
+                m.mtime_nsec(),
+                m.ctime(),
+                m.ctime_nsec(),
+            ])
+        });
+        Self {
+            text: read.then(|| std::fs::read(&path).ok()).flatten(),
+            path,
+            custody,
+        }
+    }
+}
+
+/// What a check is of: every file that a start with the configuration as it
+/// is now would read, and the harness the conversation is on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Sources(Vec<Source>, Option<String>);
+
+impl Sources {
+    fn now(config: &Path, harness: Option<String>) -> Self {
+        let mut all = vec![Source::new(config.into(), true)];
+        if let Ok(c) = load(config, None) {
+            let adapters = || std::iter::once(&c.adapter).chain(c.adapters.values());
+            let lists = adapters().filter_map(|a| a.mcp_servers.clone());
+            all.extend(lists.map(|p| Source::new(p, true)));
+            let programs = adapters().flat_map(|a| a.plugins.iter().chain([&a.program]));
+            let named = [
+                &c.relay_secret,
+                &c.control_secret,
+                &c.standing_identity,
+                &c.body_orientation,
+                &c.doctrine,
+                &c.dmk_writer,
+                &c.human_identity,
+                &c.labels_registry,
+                &c.conversation.seed_file,
+            ];
+            let duties = c.role.iter().filter_map(|r| r.duties.as_ref());
+            let signs = c.matrix_publication.iter().map(|p| &p.signing_key_file);
+            let owned = named.into_iter().flatten().chain(duties).chain(signs);
+            let files = programs.chain(owned);
+            all.extend(files.map(|p| Source::new(p.clone(), false)));
+        }
+        Self(all, harness)
+    }
+}
+
 /// What `current` asks of this process, and what the last look found.
 pub(crate) struct Follower {
     release: Release,
+    /// The conversation it serves.
+    home: String,
     config: PathBuf,
     lists: Lists,
     seen: Mutex<Seen>,
@@ -315,85 +407,131 @@ pub(crate) struct Follower {
 
 #[derive(Default)]
 struct Seen {
-    /// The release that checked this topic, and what it checked.
-    checked: Option<(String, Vec<Vec<u8>>)>,
-    /// Why it does not leave, where the core is not asked at all.
-    refused: Option<(String, Instant)>,
+    /// The release that is current instead of this one, and since when.
+    behind: Option<(String, Timestamp)>,
+    /// The only permission to leave: the release that finished its check of
+    /// this topic and accepted it, and what exactly it checked.
+    approved: Option<(String, Sources)>,
+    /// What the last check refused, and when.
+    refused: Option<((String, Sources), Instant)>,
+    /// Why it does not leave, where the core is not asked at all, and since
+    /// when that is the reason.
+    why: Option<(String, Timestamp)>,
     /// A list the owner edited that cannot be read.
     list: Option<String>,
 }
 
+impl Seen {
+    fn stays(&mut self, why: String) {
+        self.approved = None;
+        if self.why.as_ref().is_none_or(|(w, _)| *w != why) {
+            self.why = Some((why, Timestamp::now()));
+        }
+    }
+}
+
 impl Follower {
-    pub fn new(release: Release, config: &Path, lists: Lists) -> Self {
+    pub fn new(release: Release, config: &Path, lists: Lists, home: &str) -> Self {
         let config = config.canonicalize().unwrap_or_else(|_| config.into());
         Self {
             release,
+            home: home.into(),
             config,
             lists,
             seen: Mutex::default(),
         }
     }
 
-    /// What the check is of, by content: the configuration and the lists.
-    fn content(&self) -> Vec<Vec<u8>> {
-        let sources = self.lists.0.iter().map(|(source, _)| source);
-        std::iter::once(&self.config)
-            .chain(sources)
-            .map(|p| std::fs::read(p).unwrap_or_default())
-            .collect()
-    }
-
     /// Looks at `current` for as long as the host serves.
     pub fn run(self: &Arc<Self>, handle: &HostHandle) {
-        loop {
-            let to = self.look();
-            let Some(told) = call(handle, move |core: &mut Core, now| core.update_to(now, to))
-            else {
-                return;
-            };
-            if let Err(e) = told {
+        let tell = |to: Option<String>| {
+            let told = call(handle, move |core: &mut Core, now| core.update_to(now, to));
+            if let Some(Err(e)) = &told {
                 eprintln!("daimon-entry: the update waits: {e}");
+            }
+            told.is_some()
+        };
+        loop {
+            let harness = || {
+                let home = self.home.clone();
+                call(handle, move |core, _| crate::bound_harness(core, &home)).flatten()
+            };
+            let to = self.look(&harness, &|| {
+                tell(None);
+            });
+            if !tell(to) {
+                return;
             }
             std::thread::sleep(LOOK);
         }
     }
 
-    /// The release to leave for, once it checked this topic.
-    fn look(&self) -> Option<String> {
+    /// The release to leave for, once it checked this topic. `withdraw` is
+    /// called as soon as an earlier permission is no longer of what is there,
+    /// before anything is checked again.
+    fn look(&self, harness: &dyn Fn() -> Option<String>, withdraw: &dyn Fn()) -> Option<String> {
         let list = self.lists.refresh(&self.release).err();
         self.seen().list = list;
         let current = match self.release.current() {
             Ok(name) if name == self.release.name => {
                 let mut seen = self.seen();
-                (seen.checked, seen.refused) = (None, None);
+                let list = seen.list.take();
+                *seen = Seen {
+                    list,
+                    ..Seen::default()
+                };
                 return None;
             }
             Ok(name) => name,
             Err(e) => {
-                self.seen().refused = Some((e, Instant::now()));
+                self.seen().stays(e);
                 return None;
             }
         };
+        if self.seen().behind.as_ref().is_none_or(|b| b.0 != current) {
+            self.seen().behind = Some((current.clone(), Timestamp::now()));
+        }
         if !self.release.follows {
             return None;
         }
-        let of = (current.clone(), self.content());
+        let of = (current.clone(), Sources::now(&self.config, harness()));
         {
             let mut seen = self.seen();
-            let same = seen.checked.as_ref() == Some(&of);
-            match &seen.refused {
-                None if same => return Some(current),
-                Some((_, at)) if same && at.elapsed() < AGAIN => return None,
-                _ => seen.checked = Some(of),
+            if seen.approved.as_ref() == Some(&of) {
+                return Some(current);
+            }
+            seen.approved = None;
+            let refused = seen.refused.as_ref();
+            if refused.is_some_and(|(was, at)| *was == of && at.elapsed() < AGAIN) {
+                return None;
+            }
+            // A refusal that is only made sure of keeps its words and time.
+            if refused.is_none_or(|(was, _)| was.0 != current) {
+                seen.stays(format!("{current} is checking this topic"));
             }
         }
-        let refused = self.ask(&current).err();
-        if let Some(why) = &refused {
-            eprintln!("daimon-entry: staying on {}: {why}", self.release.name);
-        }
+        withdraw();
+        let asked = self.ask(&current);
+        // Its answer is of what it read, and only while that is still there.
+        let still = self.release.current().as_ref() == Ok(&current)
+            && Sources::now(&self.config, harness()) == of.1;
         let mut seen = self.seen();
-        seen.refused = refused.map(|why| (why, Instant::now()));
-        seen.refused.is_none().then_some(current)
+        match asked {
+            Err(why) => {
+                eprintln!("daimon-entry: staying on {}: {why}", self.release.name);
+                seen.refused = Some((of, Instant::now()));
+                seen.stays(why);
+                None
+            }
+            Ok(()) if !still => {
+                seen.stays("its files changed while they were checked".into());
+                None
+            }
+            Ok(()) => {
+                (seen.approved, seen.refused, seen.why) = (Some(of), None, None);
+                Some(current)
+            }
+        }
     }
 
     fn seen(&self) -> std::sync::MutexGuard<'_, Seen> {
@@ -436,13 +574,14 @@ impl Follower {
     }
 
     /// In the host's thread, once every session has left at rest: true when
-    /// the process may end. What was checked must be what the next one reads:
+    /// the process may end. What was accepted must be what the next one reads:
     /// an edit since then, or another `current`, is checked first.
     pub fn may_leave(&self, host: &mut Host) -> bool {
         let to = host.core.crossing().map(|c| c.to);
         let same = to.is_some() && self.release.current().ok() == to && {
-            let now = to.map(|to| (to, self.content()));
-            self.seen().checked == now
+            let harness = crate::bound_harness(&host.core, &self.home);
+            let now = to.map(|to| (to, Sources::now(&self.config, harness)));
+            self.seen().approved == now
         };
         if !same {
             let now = host.now();
@@ -458,21 +597,26 @@ impl Follower {
         let crossing = call(handle, |core, _| core.crossing())?;
         let current = self.release.current();
         let seen = self.seen();
-        let why = if current.as_ref() == Ok(&self.release.name) {
+        let behind = seen.behind.as_ref().map(|b| b.1);
+        let behind = behind.filter(|_| current.as_ref() != Ok(&self.release.name));
+        let (why, why_since) = if current.as_ref() == Ok(&self.release.name) {
             None
         } else if !self.release.follows {
-            Some("its unit names a release, not `current`: it never follows".to_string())
+            let why = "its unit names a release, not `current`: it never follows";
+            Some((why.to_string(), behind))
+        } else if let Some((why, since)) = &seen.why {
+            Some((why.clone(), Some(*since)))
         } else {
-            let refused = seen.refused.as_ref().map(|(why, _)| why.clone());
-            refused.or_else(|| crossing.as_ref().and_then(|c| c.why.clone()))
-        };
+            crossing.and_then(|c| Some((c.why?, c.why_since)))
+        }
+        .unzip();
         Some(json!({
             "release": self.release.name,
             "current": current.unwrap_or_else(|e| e),
             "follows": self.release.follows,
             "why": why,
-            "why_since": crossing.as_ref().and_then(|c| c.why_since),
-            "since": crossing.as_ref().map(|c| c.since),
+            "why_since": why_since.flatten(),
+            "since": behind,
             "mcp_servers": seen.list,
         }))
     }

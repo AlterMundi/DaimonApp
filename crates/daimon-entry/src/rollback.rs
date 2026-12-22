@@ -370,13 +370,7 @@ fn core_view(config: &Config, keys: &[String]) -> Result<CoreView, String> {
         let applied = keys
             .iter()
             .map(|k| core.applied(k).map_err(|e| e.to_string()));
-        let home = daimon_core::ids::ConversationId::new(&config.conversation.id);
-        let bound = core
-            .observe()
-            .conversations
-            .into_iter()
-            .find(|c| c.id == home)
-            .and_then(|c| c.harness);
+        let bound = crate::bound_harness(&core, &config.conversation.id);
         Ok((kept.collect(), applied.collect::<Result<_, _>>()?, bound))
     })
 }

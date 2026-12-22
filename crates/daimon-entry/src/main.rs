@@ -824,7 +824,14 @@ fn bind_home(
     Ok(())
 }
 
-fn seed_text(config: &Config) -> Result<Option<String>, String> {
+/// The harness the served conversation is on; none before its first start.
+pub(crate) fn bound_harness(core: &Core, home: &str) -> Option<String> {
+    let conversations = core.observe().conversations;
+    let home = conversations.into_iter().find(|c| c.id.as_str() == home)?;
+    home.harness
+}
+
+pub(crate) fn seed_text(config: &Config) -> Result<Option<String>, String> {
     config
         .conversation
         .seed_file
@@ -868,22 +875,6 @@ fn run(
     release: Option<release::Release>,
 ) -> Result<Ended, String> {
     std::fs::create_dir_all(&config.dir).map_err(|e| e.to_string())?;
-    // The lists are this release's while it runs, whatever `current` names.
-    let follower = match release {
-        Some(release) => {
-            let dir = config.dir.join("run");
-            let lists = release::lists(&mut config, &release, &dir)?;
-            Some(Arc::new(release::Follower::new(release, path, lists)))
-        }
-        None => None,
-    };
-    let launcher = EntryLauncher {
-        adapters: config.harness_adapters()?,
-        state_dir: adapter_state(&config),
-        attachments: config.attachments(),
-        running: Arc::default(),
-    };
-    launcher.check()?;
     if let Some(file) = &config.relay_secret {
         media::secret(file)?;
     }
@@ -906,6 +897,28 @@ fn run(
     // to start. The lock lives beside the flag store both engines share and is
     // held for the life of this process (released by the kernel when it ends).
     let _writer = writer_lock(&config.flag_store, &key)?;
+    // The lists are this release's while it runs, whatever `current` names.
+    // Written under the lock: a second entry leaves the first one's as they are.
+    let follower = match release {
+        Some(release) => {
+            let dir = config.dir.join("run");
+            let lists = release::lists(&mut config, &release, &dir)?;
+            Some(Arc::new(release::Follower::new(
+                release,
+                path,
+                lists,
+                &config.conversation.id,
+            )))
+        }
+        None => None,
+    };
+    let launcher = EntryLauncher {
+        adapters: config.harness_adapters()?,
+        state_dir: adapter_state(&config),
+        attachments: config.attachments(),
+        running: Arc::default(),
+    };
+    launcher.check()?;
     // One writer: the flag must name this core the owner before it serves,
     // or a handover must be moving the conversation here (a held start).
     let owner = store.owner(&key).map_err(|e| e.to_string())?;
@@ -972,7 +985,15 @@ fn run(
     if let Some(text) = text {
         core.set_standing_identity(text);
     }
-    prepare(&mut core, &config, seed_text(&config)?).map_err(|e| e.to_string())?;
+    // The seed is of the first session alone: a topic that has one starts
+    // without it, whatever became of its file.
+    let bound = bound_harness(&core, &config.conversation.id);
+    let seed = if bound.is_none() {
+        seed_text(&config)?
+    } else {
+        None
+    };
+    prepare(&mut core, &config, seed).map_err(|e| e.to_string())?;
     let harnesses = launcher.harnesses();
     bound_harness_served(&core, &config, &harnesses)?;
     for stale in launcher.default_reports() {

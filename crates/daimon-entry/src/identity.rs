@@ -65,15 +65,27 @@ impl Identity {
     /// The identity to serve now. An error only where no revision was ever
     /// valid, here or for the old engine.
     pub fn read(&self) -> Result<String, String> {
-        let (text, fault) = match owned_text(&self.file) {
-            Ok(text) => {
-                if owned_text(&self.kept).ok().as_ref() != Some(&text)
-                    && let Err(e) = replace(&self.kept, &text)
-                {
-                    eprintln!("standing identity: the valid revision is not kept: {e}");
-                }
-                (text, None)
-            }
+        let (text, fault) = self.served()?;
+        if fault.is_none()
+            && owned_text(&self.kept).ok().as_ref() != Some(&text)
+            && let Err(e) = replace(&self.kept, &text)
+        {
+            eprintln!("standing identity: the valid revision is not kept: {e}");
+        }
+        if let Ok(mut now) = self.fault.lock() {
+            *now = fault;
+        }
+        Ok(text)
+    }
+
+    /// Whether [`Self::read`] would serve one; nothing is written.
+    pub fn check(&self) -> Result<(), String> {
+        self.served().map(|_| ())
+    }
+
+    fn served(&self) -> Result<(String, Option<Fault>), String> {
+        Ok(match owned_text(&self.file) {
+            Ok(text) => (text, None),
             Err(fault) => {
                 let mut old = self.file.clone().into_os_string();
                 old.push(".last-valid");
@@ -88,11 +100,7 @@ impl Identity {
                     })?;
                 (text, Some(fault))
             }
-        };
-        if let Ok(mut now) = self.fault.lock() {
-            *now = fault;
-        }
-        Ok(text)
+        })
     }
 
     fn fault(&self) -> Option<Fault> {

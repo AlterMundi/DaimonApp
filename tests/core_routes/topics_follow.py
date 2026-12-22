@@ -16,10 +16,13 @@ U3. a goal that chains turns goes on once in the other release: no step is
 U4. messages queued as the topic leaves are answered once each, in order.
 U5. a delivery whose arrival is uncertain does not hold the crossing for ever.
 U6. a release that cannot serve the topic is not crossed to, and says why;
-    a configuration edited after it was checked is checked again before.
+    a configuration edited after it was checked, or a list whose mode changed,
+    is checked again before, and nothing leaves on the earlier check meanwhile.
 U7. while both releases are there, the running one starts nothing of the
     other: its harness's MCP servers are its own, by content.
 U8. an entry that no `current` started does not follow, and says so.
+U9. the seed of a topic's first session is not read again: one that is gone
+    keeps neither the check nor the start.
 
 usage: topics_follow.py <daimon-test-entry> <daimon-reference-adapter>
 (the other binaries are taken from beside them)
@@ -28,6 +31,7 @@ import json
 import os
 import pathlib
 import shutil
+import subprocess
 import sys
 import time
 import urllib.request
@@ -337,7 +341,8 @@ def checked_first():
         x.name('two')
         x.held('turn')
         edited(x, lambda c: c.update(relay_secret=str(x.root / 'no-such-secret')))
-        x.held('two cannot serve this topic', "the relay's secret")
+        said = x.held('two cannot serve this topic', "the relay's secret")
+        assert said['why_since'] >= said['since'] > 0, said
         wait('the answer', lambda: x.texts('Slow one'))
         time.sleep(3 * WAIT_SCALE)
         assert x.runs('one') and not x.exits(), x.exits()
@@ -345,6 +350,60 @@ def checked_first():
         wait('the answer', lambda: x.texts('Still served'))
         edited(x, lambda c: c.update(relay_secret=str(x.root / 'secret')))
         x.crossed('two')
+        assert x.exits() == ['75'], x.exits()
+
+
+def checked_meanwhile():
+    """The topic comes to rest while the other release still checks an edit."""
+    def servers(current):
+        return [{'name': 'tool', 'command': sys.executable, 'args': [str(current / 'scripts/server.py')]}]
+
+    with Topic('claude', servers) as x:
+        hold, asked = x.root / 'hold', x.root / 'asked'
+        real = x.root / 'releases/two/bin/daimon-entry'
+        real.rename(real.with_name('real-entry'))
+        real.write_text(f'#!/bin/sh\nif [ "$1" = check ]; then echo >> {asked}; while [ -e {hold} ]; do sleep 0.1; done; fi\n'
+                        f'exec {real.with_name("real-entry")} "$@"\n')
+        real.chmod(0o755)
+        checks = lambda: len(asked.read_text().splitlines()) if asked.exists() else 0  # noqa: E731
+        lists = x.root / 'mcp.json'
+        for n, (spoil, mend, words) in enumerate([
+                (lambda: edited(x, lambda c: c.update(relay_secret=str(x.root / 'no-such-secret'))),
+                 lambda: edited(x, lambda c: c.update(relay_secret=str(x.root / 'secret'))), "the relay's secret"),
+                (lambda: lists.chmod(0o644), lambda: lists.chmod(0o600), 'not private')]):
+            x.say(f'Slow one {n} [fixture:slow=6000]')
+            wait('the turn', lambda: [t for t in x.observe()['turns'] if not t['result']])
+            x.name('two')
+            x.held('turn')
+            before = checks()
+            hold.touch()
+            spoil()
+            wait('the next check', lambda: checks() > before)
+            wait('the answer', lambda: x.texts(f'Slow one {n}'))
+            time.sleep(4 * WAIT_SCALE)
+            assert x.runs('one') and not x.exits(), x.exits()
+            hold.unlink()
+            x.held('two cannot serve this topic', words)
+            assert not x.exits(), x.exits()
+            x.name('one')
+            mend()
+            wait('no reason', lambda: (x.ready() or {}).get('why', '') is None)
+        since = (x.ready() or {}).get('since')
+        assert since is None, since
+        x.name('two')
+        x.crossed('two')
+        assert x.exits() == ['75'], x.exits()
+
+
+def seeded_once():
+    with Topic() as x:
+        x.say('Hello')
+        wait('the answer', lambda: x.texts('Hello'))
+        edited(x, lambda c: c['conversation'].update(seed_file=str(x.root / 'no-such-seed')))
+        x.name('two')
+        x.crossed('two')
+        x.say('Still here')
+        wait('the answer', lambda: x.texts('Still here'))
         assert x.exits() == ['75'], x.exits()
 
 
@@ -382,6 +441,12 @@ def unmixed():
         assert 'releases/one/' in copy.read_text() and 'releases/two/' not in copy.read_text(), copy.read_text()
         assert 'current' not in copy.read_text() and copy.stat().st_mode & 0o777 == 0o600
         assert x.programs() == {('one', 'daimon-entry'), ('one', 'daimon-claude-adapter')}, x.programs()
+        # A second entry of the other release is refused, and touches nothing.
+        was = copy.read_text(), copy.stat().st_mtime_ns
+        second = subprocess.run([x.root / 'releases/two/bin/daimon-entry', x.root / 'entry.json'],
+                                capture_output=True, text=True, timeout=30)
+        assert second.returncode and 'one writer only' in second.stderr, second
+        assert (copy.read_text(), copy.stat().st_mtime_ns) == was, copy.read_text()
         x.crossed('two')
         x.say('Go on')
         wait('the answer', lambda: x.texts('Go on'))
@@ -409,6 +474,8 @@ if __name__ == '__main__':
         ('U4 queued messages are answered once, in order', queued_in_order),
         ('U5 an uncertain delivery does not hold it for ever', uncertain_delivery),
         ('U6 a release or an edit that cannot serve it is not crossed to', checked_first),
+        ('U6 nothing leaves on a check that is not finished', checked_meanwhile),
         ('U7 two releases never mix, by content', unmixed),
         ('U8 an entry that names a release says that it does not follow', pinned),
+        ('U9 a seed that is gone keeps no topic that has its session', seeded_once),
     ] if c[0].startswith(ONLY)])
