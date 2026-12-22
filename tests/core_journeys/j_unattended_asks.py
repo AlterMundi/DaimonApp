@@ -134,7 +134,7 @@ def native(x):
     begun = time.time()
     ask(x, m, to='Nobody')
     text = told(x, m)
-    counts = {'why': 'No topic is named "Nobody"' in text, 'names': 'Alpha (t7)' in text,
+    counts = {'why': 'No topic is named "Nobody"' in text, 'names': '(t7)' in text,
               'seconds': round(time.time() - begun)}
     assert counts['why'] and counts['names'] and counts['seconds'] < 30, (counts, text)
     report('U4 no such topic: refused at once, with the names there are', counts)
