@@ -175,7 +175,7 @@ class Harness:
         if d.get('repeat_continuations'):
             self.native.record['repeat'] = True
         if d.get('tool_steps'):
-            self.native.record['tool_steps'] = True
+            self.native.record['tool_steps'] = d['tool_steps']
         if d.get('finish_after'):
             self.native.record['finish_after'] = int(d['finish_after'])
         earlier = len(self.native.record['history'])
@@ -221,7 +221,8 @@ class Harness:
         # A held turn ends by itself only where the case restarts the worker.
         hold = bool(d.get('hold'))
         ends = time.monotonic() + 2 if d.get('steer_silent') or d.get('steer_drop') else float('inf')
-        delay = float(d.get('slow') or 40) / 1000.0
+        step = self.native.record.get('tool_steps') if continuation else 0  # how long its tool runs
+        delay = float(d.get('slow') or max(40, float(step or 0))) / 1000.0
         start = time.monotonic()
         self.soak('first_text')
         if not d.get('reply_empty'):
@@ -370,6 +371,7 @@ class Sdk(Harness):
     def __init__(self, state, argv):
         super().__init__(state, argv)
         self.hooks = {}
+        self.shut = False      # its input closed
         self.n = 0
         self.sent = None       # the uuid of the user message read last
         self.consumed = []     # the uuids the running turn consumed
@@ -447,6 +449,9 @@ class Sdk(Harness):
         ids = [k for k, v in self.hooks.items() if v == cb]
         if not ids:
             return {}
+        if self.shut:  # nobody can answer: Claude ends its turn, and runs no tool
+            return {} if cb != 'PreToolUse' else {'hookSpecificOutput': {
+                'permissionDecision': 'deny', 'permissionDecisionReason': 'the app closed its connection'}}
         self.n += 1
         rid = f'hook-{self.n}'
         self.emit({'type': 'control_request', 'request_id': rid, 'request': {
@@ -628,12 +633,20 @@ class Sdk(Harness):
         self.emit({'type': 'system', 'subtype': 'compact_boundary', 'session_id': self.session,
                    'compact_metadata': {'trigger': 'auto', 'pre_tokens': 368000}})
 
+    def state_changed(self, state):
+        """As Claude Code 2.1.354 tells whoever asks for it: `running` from the
+        moment a task's end wakes it, `idle` once the turn gave its result. One
+        that does not know it (by workspace, #mute) says nothing."""
+        if os.environ.get('CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS') == '1' and not self.cwd.endswith('#mute'):
+            self.emit({'type': 'system', 'subtype': 'session_state_changed', 'state': state, 'session_id': self.session})
+
     def tasks(self):
         """What runs in the background now, as Claude Code lists it."""
         self.emit({'type': 'system', 'subtype': 'background_tasks_changed', 'session_id': self.session,
                    'tasks': [{'task_id': w[2].get('task_id') or 'task-' + w[1],
                               'task_type': w[2].get('task_type') or 'local_bash', 'description': 'work',
-                              **({} if w[2].get('list_anon') else {'tool_use_id': w[1]})} for w in self.wakes]})
+                              **({} if w[2].get('list_anon') else {'tool_use_id': w[1]})}
+                             for w in self.wakes if w[2].get('wake') != 'at_close']})
 
     def notified(self, tool, d):
         named = {} if d.get('wake_anon') else {'tool_use_id': tool}
@@ -727,11 +740,19 @@ class Sdk(Harness):
             for w in due:
                 self.wakes.remove(w)
                 self.tasks()
+                if w[2].get('wake') != 'notice':
+                    self.state_changed('running')
                 self.wake(*w[1:])
+                self.state_changed('idle')
             ev = self.get(0.05 if self.wakes else 1.0)
             if ev is None:
                 continue
             if ev == 'EOF':
+                self.shut = True
+                for w in self.wakes:  # it had just begun when the input closed
+                    if w[2].get('wake') == 'at_close':
+                        self.state_changed('running')
+                        self.wake(*w[1:])
                 return
             if ev.get('type') == 'control_request':
                 req = ev['request']
@@ -759,4 +780,6 @@ class Sdk(Harness):
                 continue
             text = self.is_steer(ev)
             if text is not None:
+                self.state_changed('running')
                 self.turn(text)
+                self.state_changed('idle')

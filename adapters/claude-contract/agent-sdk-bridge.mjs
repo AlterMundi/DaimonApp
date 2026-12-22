@@ -406,7 +406,15 @@ async function run(o) {
     stir();
     // The SDK keeps Claude's input open until the turn ends by itself.
     setTimeout(() => claude?.stdin.end(), CLOSE_INPUT_MS).unref();
-    setTimeout(() => terminate('Claude did not end after its input closed'), CLOSE_KILL_MS).unref();
+    // Closed at rest, the adapter leaves in order: a turn that Claude opened
+    // by itself in that very moment ends by itself. One that ran already is
+    // of an adapter that is gone, and has only this long.
+    const rested = !running && unproven.size === 0;
+    let since = Date.now();
+    setInterval(() => {
+      if (rested && running) since = Date.now();
+      else if (Date.now() - since > CLOSE_KILL_MS) terminate('Claude did not end after its input closed');
+    }, 250).unref();
   };
 
   const lines = createInterface({ input: process.stdin });

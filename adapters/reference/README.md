@@ -16,7 +16,7 @@ Profiles (A.4):
 
 | Profile | Declares |
 |---|---|
-| `minimal` | `resume`, native `interrupt`, `acceptance_receipt` (attestation instead of identity readback; no steer; no native goal) |
+| `minimal` | `resume`, native `interrupt`, `acceptance_receipt`, `close_at_rest` (attestation instead of identity readback; no steer; no native goal) |
 | `rest` | minimal, one audience per turn, + `interrupt_at_rest`: no steer, so the core emulates it by ending the turn at rest (contract 1.11, as Antigravity over ACP) |
 | `steer` | minimal + `steer` (incorporates) |
 | `steer-declines` | minimal + `steer` that always declines |

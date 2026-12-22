@@ -248,6 +248,11 @@ impl Proc {
             .is_ok()
     }
 
+    /// Closes its input: a harness at rest then ends by itself.
+    pub fn close_input(&mut self) {
+        self.stdin = None;
+    }
+
     /// Its process number.
     pub fn id(&self) -> u32 {
         self.child.id()

@@ -29,6 +29,8 @@ impl Profile {
             resume: true,
             interrupt: Some(InterruptSupport::Native),
             acceptance_receipt: true,
+            // It runs nothing but its turns and what `background` names.
+            close_at_rest: true,
             ..Capabilities::default()
         };
         let stop_hook = Capabilities {

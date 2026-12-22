@@ -26,7 +26,10 @@ use crate::journal::{JAttempt, JLate, JTurn, Journal};
 use crate::words::{Asked, Words};
 use crate::{bridge, launch, mcp, render};
 
+mod leave;
 mod owner;
+
+pub use leave::Unrest;
 
 const PROGRESS_EVERY: Duration = Duration::from_millis(200);
 /// After the core went away, what the session writes outside any turn has
@@ -327,6 +330,22 @@ pub trait Backend {
     /// `interrupt_at_rest`): no prompt held back, no work in the background.
     fn at_rest(&self) -> bool {
         true
+    }
+    /// Whether the harness does nothing that the end of its process would
+    /// cut, beside what the kit sees by itself (contract 1.14,
+    /// `close_at_rest`): no turn, also none it opened by itself, and no work
+    /// in the background, nor a turn that work is about to open. A backend
+    /// that cannot tell says so.
+    fn rest(&mut self, _kit: &mut Kit) -> Result<(), Unrest> {
+        Err(Unrest::Works(
+            "this harness does not say whether it is at rest".into(),
+        ))
+    }
+    /// The worker leaves, at rest: closes the harness's input, where it then
+    /// ends by itself and its end is reported ([`Native::Gone`]). False: it
+    /// is ended by [`Backend::shutdown`].
+    fn leave(&mut self) -> bool {
+        false
     }
     /// Where the harness keeps this native session's transcript, once known.
     /// The kit tells the core after the open and after each turn, when it
@@ -801,6 +820,12 @@ pub(crate) struct Driver<B: Backend> {
     result_due: bool,
     /// The harness's background work as the core was last told.
     background: Vec<String>,
+    /// The core asked whether the session is at rest: answered by then.
+    close_by: Option<Instant>,
+    /// It is, and this worker leaves.
+    leaving: Option<leave::Leaving>,
+    /// The harness's process ended, and no other was started.
+    gone: bool,
 }
 
 /// Runs an adapter (or one of its helpers) with this backend; returns the
@@ -945,6 +970,9 @@ fn run<B: Backend>(b: B, args: Args) -> i32 {
         woken: Vec::new(),
         result_due: false,
         background: Vec::new(),
+        close_by: None,
+        leaving: None,
+        gone: false,
     };
     d.run()
 }
@@ -1048,7 +1076,7 @@ fn hook_delay(inputs: &[TurnInput]) -> Option<Duration> {
 impl<B: Backend> Driver<B> {
     fn run(&mut self) -> i32 {
         loop {
-            if let Some(status) = self.over() {
+            if let Some(status) = self.left().or_else(|| self.over()) {
                 return status;
             }
             let due = self.turn.as_ref().is_some_and(|a| a.due.is_some());
@@ -1077,6 +1105,7 @@ impl<B: Backend> Driver<B> {
             self.rest_due();
             self.answer_tools();
             self.words_due();
+            self.close_due();
             if let Some((_, Some(at))) = self.sync_pending
                 && Instant::now() >= at
             {
@@ -1223,7 +1252,17 @@ impl<B: Backend> Driver<B> {
     }
 
     fn request(&mut self, r: Request) {
+        if self.leaving.is_some() {
+            // It accepted to leave, and takes nothing more: a turn that was
+            // on its way was never given, and the core gives it again.
+            return match r {
+                Request::Controller { call, reply } => self.answered(&call, &reply),
+                Request::Steer { input, .. } => decline(input.attempt),
+                _ => {}
+            };
+        }
         match r {
+            Request::CloseAtRest => self.close_asked(),
             Request::Open {
                 session,
                 conversation,
@@ -1320,22 +1359,25 @@ impl<B: Backend> Driver<B> {
                 });
             }
             Request::Continuation { request, decision } => self.continuation(&request, decision),
-            Request::Controller { call, reply } => {
-                if let ControllerReply::Ok { goal: Some(g), .. } = &reply {
-                    self.goal = g.clone();
+            Request::Controller { call, reply } => self.answered(&call, &reply),
+        }
+    }
+
+    /// The core's answer to a call of the session's tools.
+    fn answered(&mut self, call: &RequestId, reply: &ControllerReply) {
+        if let ControllerReply::Ok { goal: Some(g), .. } = reply {
+            self.goal = g.clone();
+        }
+        if let Some(tx) = self.calls.remove(call) {
+            let (ok, text) = match reply {
+                ControllerReply::Ok { .. } => {
+                    (true, serde_json::to_string(reply).unwrap_or_default())
                 }
-                if let Some(tx) = self.calls.remove(&call) {
-                    let (ok, text) = match &reply {
-                        ControllerReply::Ok { .. } => {
-                            (true, serde_json::to_string(&reply).unwrap_or_default())
-                        }
-                        ControllerReply::Refused { reason } => {
-                            (false, format!("refused: {reason:?}. {}", way_out(*reason)))
-                        }
-                    };
-                    let _ = tx.send(json!({ "ok": ok, "text": text }));
+                ControllerReply::Refused { reason } => {
+                    (false, format!("refused: {reason:?}. {}", way_out(*reason)))
                 }
-            }
+            };
+            let _ = tx.send(json!({ "ok": ok, "text": text }));
         }
     }
 
@@ -1862,6 +1904,7 @@ impl<B: Backend> Driver<B> {
             self.busy = true;
             self.sign_at = Instant::now();
         }
+        self.heard();
         for e in events {
             self.native(e);
         }
@@ -2105,6 +2148,7 @@ impl<B: Backend> Driver<B> {
             Native::Refused(end) => self.refused(end),
             Native::StopHook(token) => self.stop_hook(token),
             Native::Gone => {
+                self.gone = true;
                 if self.turn.as_ref().is_some_and(|a| a.due.is_some()) {
                     self.ended(&End::Unavailable); // it was given nothing
                 } else if self.turn.as_ref().is_some_and(|a| a.committed) {
@@ -2464,6 +2508,7 @@ impl<B: Backend> Driver<B> {
         }
         // An unconfirmed native goal state grants no continuation.
         let asks = self.closing.is_none()
+            && self.leaving.is_none()
             && self.caps.native_goal.is_some()
             && self.active_seen
             && self.sync_pending.is_none();

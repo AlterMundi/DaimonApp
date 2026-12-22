@@ -521,6 +521,87 @@ def supervisor_killed(w):
     until('something outlived its owner', lambda: not any(map(running, (bridge, claude, tool))), 3)
 
 
+# 9. Leaving at rest (contract 1.14) ------------------------------------------
+def asked(w, timeout=12):
+    """The core asks this worker to leave at rest: its answer."""
+    w.send({'op': 'close_at_rest'})
+    ev = w.wait('close', timeout)
+    assert ev, f'no answer: {w.seen[-4:]}'
+    return ev['answer']
+
+
+def left(w, timeout=20):
+    """It accepted: it says that it closed, and ends in order with Claude."""
+    while (ev := w.wait('close', timeout)) and ev['answer'] == {'state': 'closing'}:
+        pass
+    assert ev and ev['answer'] == {'state': 'closed'}, w.seen[-4:]
+    assert w.p.wait(10) == 0, w.p.returncode
+    if (w.state / 'claude.pid').exists():
+        gone(w)
+
+
+def leaves_at_rest(w):
+    w.opened()
+    assert texts(w.run('t1', 'Hello'))
+    assert asked(w) == {'state': 'closing'}
+    left(w)
+
+
+def leaves_unused(w):
+    w.opened()
+    assert asked(w) == {'state': 'closing'}
+    left(w)
+
+
+def leaves_after_its_turn(w):
+    w.opened()
+    w.send(*turn('t1', 'Work [fixture:slow=1500]'))
+    assert w.wait('accepted', 10), w.seen
+    said = asked(w)
+    assert said['state'] == 'stays' and 't1' in said['why'], said
+    assert texts(w.wait('outcome', 10, turn='t1')['result'])
+    assert asked(w) == {'state': 'closing'}
+    left(w)
+
+
+def leaves_after_its_background(w):
+    """Its work in the background holds it, by name, and so does the turn it
+    wakes: that turn's words are told before the worker leaves."""
+    w.opened()
+    texts(w.run('t1', 'Start it [fixture:background=1500,wake_slow=1500]'))
+    said = asked(w)
+    assert said['state'] == 'stays' and 'work (local_bash)' in said['why'], said
+    until('the task did not end', lambda: w.wait('background', 0.1, tasks=[]), 5)
+    answers, end = [], time.time() + 20
+    while not answers or answers[-1]['state'] == 'stays':
+        assert time.time() < end, answers[-2:]
+        answers.append(asked(w))
+        time.sleep(0.2)
+    assert answers[0]['state'] == 'stays' or any(e['event'] == 'late_text' for e in w.seen), answers
+    left(w)
+    names = [e['event'] for e in w.seen]
+    closing = next(i for i, e in enumerate(w.seen) if e['event'] == 'close' and e['answer']['state'] == 'closing')
+    assert 'late_text' in names[:closing], w.seen
+
+
+def woken_as_it_leaves(w):
+    """A turn that Claude opens in the very moment its input closes ends by
+    itself, and its words are kept."""
+    w.opened()
+    texts(w.run('t1', 'Start it [fixture:background=600000,wake=at_close,wake_slow=3000,wake_text=Kept words]'))
+    assert asked(w) == {'state': 'closing'}
+    left(w)
+    assert [e['text'] for e in w.seen if e['event'] == 'late_text'] == ['Kept words'], w.seen
+
+
+def never_says_idle(w):
+    w.opened()
+    texts(w.run('t1', 'Hello'))
+    said = asked(w)
+    assert said['state'] == 'stays' and 'does not say whether it is idle' in said['why'], said
+    assert texts(w.run('t2', 'Still here'))
+
+
 TARGET = sys.argv[1] if len(sys.argv) > 1 else 'target/debug'
 BOTH = ('claude-agent-sdk', 'claude-sdk')
 BRIDGE = ('claude-agent-sdk',)
@@ -561,15 +642,22 @@ CHECKS = [
     ('8 a killed adapter takes Claude and its tool', adapter_killed, BRIDGE, {}),
     ('8 the same when Claude leaves first', adapter_killed_eof, BRIDGE, {}),
     ('8 a killed supervisor leaves nothing', supervisor_killed, BRIDGE, {}),
+    ('9 at rest it leaves', leaves_at_rest, BOTH, {}),
+    ('9 with no turn yet it leaves', leaves_unused, BOTH, {}),
+    ('9 its turn holds it', leaves_after_its_turn, BOTH, {}),
+    ('9 its work in the background and the turn that wakes hold it', leaves_after_its_background, BOTH, {}),
+    ('9 a turn that wakes as it leaves is not cut', woken_as_it_leaves, BOTH, {}),
+    ('9 a Claude that never says it is idle stays', never_says_idle, BOTH, {'workspace': 'ws#mute'}),
 ]
 
 
 def main():
     target, routes = sys.argv[1], sys.argv[2:] or BOTH
+    only = os.environ.get('CLAUDE_CHECKS', '')  # the checks whose name starts so
     failed = 0
     for route in routes:
         for name, fn, on, how in CHECKS:
-            if route not in on:
+            if route not in on or not name.startswith(only):
                 continue
             w = Worker(target, route, **how)
             try:

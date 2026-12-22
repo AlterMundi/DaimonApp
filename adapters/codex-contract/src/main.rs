@@ -25,7 +25,7 @@ use std::time::{Duration, Instant};
 
 use daimon_adapter_kit::{
     Args, Backend, CONTROLLER, End, Kit, Native, Offer, OpenReq, Picture, Proc, Server,
-    SteerAnswer, Transport, bridge,
+    SteerAnswer, Transport, Unrest, bridge,
 };
 use daimon_core::contract::{Capabilities, ControllerOp, GoalView, InterruptSupport, NativeGoal};
 use daimon_core::ids::{AttemptId, ConversationId};
@@ -34,6 +34,8 @@ use daimon_core::model::Spend;
 use serde_json::{Value, json};
 
 const START: Duration = Duration::from_secs(30);
+/// How long Codex has to say what it runs, for each question.
+const LOOK: Duration = Duration::from_secs(3);
 /// How long a thread held by another Codex process is waited for.
 const WRITER_WAIT: Duration = Duration::from_secs(10);
 /// Codex's refusal to resume a thread another process holds.
@@ -386,6 +388,58 @@ impl Codex {
                 r => return r,
             }
         }
+    }
+
+    /// What Codex says it runs now, over every thread it has loaded (its
+    /// subagents too): a turn, or a command that a turn left in a background
+    /// terminal, which no longer shows in the thread's status. Asked at this
+    /// moment, never remembered; what it does not answer is not rest.
+    fn runs(&mut self, kit: &mut Kit) -> Result<(), String> {
+        let mut p = self.proc.take().ok_or("app-server not running")?;
+        let mut ask = |method: &str, params: Value| {
+            kit.rpc(&mut p, method, &params, LOOK)
+                .map_err(|e| format!("Codex does not say what it runs ({method}: {e})"))
+        };
+        let looked = (|| {
+            let mut threads = vec![json!(self.thread)];
+            let mut cursor = Value::Null;
+            loop {
+                let page = ask("thread/loaded/list", json!({ "cursor": cursor }))?;
+                let more = page["data"]
+                    .as_array()
+                    .ok_or("Codex does not list its threads")?;
+                let more = more.iter().filter(|t| **t != self.thread);
+                threads.extend(more.cloned());
+                cursor = page["nextCursor"].clone();
+                if cursor.is_null() {
+                    break;
+                }
+            }
+            for thread in threads {
+                let read = ask("thread/read", json!({ "threadId": thread }))?;
+                if !matches!(
+                    read["thread"]["status"]["type"].as_str(),
+                    Some("idle" | "notLoaded" | "systemError")
+                ) {
+                    return Err("a thread of Codex is at work (a subagent)".to_string());
+                }
+                let left = ask(
+                    "thread/backgroundTerminals/list",
+                    json!({ "threadId": thread }),
+                )?;
+                let left = left["data"]
+                    .as_array()
+                    .ok_or("Codex does not list its background terminals")?;
+                if !left.is_empty() {
+                    let names = left.iter().filter_map(|t| t["command"].as_str());
+                    let names: Vec<String> = names.map(|c| c.chars().take(80).collect()).collect();
+                    return Err(format!("in the background: {}", names.join("; ")));
+                }
+            }
+            Ok(())
+        })();
+        self.proc = Some(p);
+        looked
     }
 
     /// Whether a notification is of a thread other than the session's: the
@@ -900,6 +954,7 @@ impl Backend for Codex {
             acceptance_receipt: true,
             work_receipt: true,
             controller_tools: true,
+            close_at_rest: true,
             attachments: vec!["image/*".into()],
             ..Capabilities::default()
         })
@@ -1112,6 +1167,18 @@ impl Backend for Codex {
             }
             Err(e) => Err(e.to_string()),
         }
+    }
+
+    /// Codex opens no turn by itself (its goal is held, `goal_sync`): with
+    /// none running and nothing left in the background, its end cuts nothing.
+    fn rest(&mut self, kit: &mut Kit) -> Result<(), Unrest> {
+        if self.proc.is_none() {
+            return Ok(());
+        }
+        if self.turn.is_some() || self.starting {
+            return Err(Unrest::Ending("Codex is in a turn".into()));
+        }
+        self.runs(kit).map_err(Unrest::Works)
     }
 
     fn shutdown(&mut self, _kit: &mut Kit) {

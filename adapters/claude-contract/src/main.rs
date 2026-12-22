@@ -49,6 +49,7 @@ pub fn capabilities(profile: &str) -> Option<Capabilities> {
         acceptance_receipt: true,
         work_receipt: true,
         controller_tools: true,
+        close_at_rest: true,
         attachments: vec!["image/*".into(), "audio/*".into()],
         ..Capabilities::default()
     })
@@ -297,6 +298,12 @@ impl Backend for Claude {
     }
     fn transcript(&self, _kit: &Kit) -> Option<String> {
         self.0.transcript()
+    }
+    fn rest(&mut self, _kit: &mut Kit) -> Result<(), daimon_adapter_kit::Unrest> {
+        self.0.rest()
+    }
+    fn leave(&mut self) -> bool {
+        self.0.leave()
     }
     fn shutdown(&mut self, _kit: &mut Kit) {
         self.0.shutdown();

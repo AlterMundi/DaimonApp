@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use daimon_adapter_kit::{
-    End, Kit, Msg, Native, OpenReq, Picture, Proc, SteerAnswer, Waited, bridge,
+    End, Kit, Msg, Native, OpenReq, Picture, Proc, SteerAnswer, Unrest, Waited, bridge,
 };
 use daimon_core::ids::{AttemptId, ConversationId};
 use daimon_core::model::Spend;
@@ -137,6 +137,14 @@ pub struct Sdk {
     held: Option<Value>,
     /// Claude is in a turn, ours or one its background work woke.
     working: bool,
+    /// What Claude last said of its session (`session_state_changed`): idle,
+    /// once a turn and all that follows it is over, or running, from the
+    /// moment work in the background wakes it. None: it never said.
+    idles: Option<bool>,
+    /// This Claude was given a prompt: before, it has nothing that runs.
+    prompted: bool,
+    /// When its list of background work last changed.
+    changed: Option<Instant>,
     /// The pictures of this turn's messages, by the text they go with.
     pictures: HashMap<String, Vec<Value>>,
 }
@@ -144,6 +152,10 @@ pub struct Sdk {
 /// The most picture bytes one message carries, as in the old engine. Claude
 /// opens any other by the path its text gives.
 const MAX_PICTURE_BYTES: u64 = 4 * 1024 * 1024;
+
+/// After its list of background work changed, Claude is looked at again: it
+/// says that it runs right after.
+const SETTLED: Duration = Duration::from_secs(1);
 
 /// How many messages of earlier turns are remembered.
 const PAST: usize = 256;
@@ -180,6 +192,8 @@ impl Sdk {
         self.cancels = false;
         self.background.clear();
         self.working = false;
+        (self.idles, self.changed) = (None, None);
+        self.prompted = false;
         self.held = None;
         let mut extra = vec![
             "-p".into(),
@@ -392,7 +406,11 @@ impl Sdk {
         self.native.clone_from(&native);
         (self.args, self.placement) = crate::common_args(kit, req, &native)?;
         self.standing.clone_from(&req.identity);
-        for (name, value) in crate::BILLED_ELSEWHERE {
+        // The second: Claude says when its session is idle (`rest`).
+        for (name, value) in crate::BILLED_ELSEWHERE
+            .into_iter()
+            .chain([("CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS", "1")])
+        {
             kit.args.env.retain(|(k, _)| k != name);
             kit.args.env.push((name.into(), value.into()));
         }
@@ -490,11 +508,48 @@ impl Sdk {
         self.proc.is_none() || (self.background.is_empty() && !self.working)
     }
 
+    /// Whether Claude does nothing that its end would cut (contract 1.14).
+    /// Its own word decides: `idle` is never said while a turn runs, nor once
+    /// a task that ended is about to open one, before any of its words. A
+    /// Claude that was given a prompt and does not say it cannot be told to be
+    /// at rest. What it
+    /// lists as work in the background is the kit's to tell. Neither says
+    /// anything of its scheduled wake-ups, nor of a process a tool detached.
+    pub fn rest(&self) -> Result<(), Unrest> {
+        if self.proc.is_none() {
+            return Ok(());
+        }
+        match self.idles {
+            None if !self.prompted && !self.working => Ok(()),
+            None => Err(Unrest::Works(
+                "this Claude Code does not say whether it is idle".into(),
+            )),
+            Some(false) => Err(Unrest::Ending("Claude is in a turn".into())),
+            Some(true) if self.changed.is_some_and(|at| at.elapsed() < SETTLED) => Err(
+                Unrest::Ending("its work in the background has just ended".into()),
+            ),
+            Some(true) => Ok(()),
+        }
+    }
+
+    /// Closes Claude's input: it ends by itself, within milliseconds. Only
+    /// what `rest` cannot see (a scheduled wake-up) could open a turn in
+    /// them: that one still ends and its words are kept, but Claude 2.1.354
+    /// refuses it any tool whose hook nobody is left to answer.
+    pub fn leave(&mut self) -> bool {
+        let Some(p) = self.proc.as_mut() else {
+            return false;
+        };
+        p.close_input();
+        true
+    }
+
     /// A frame about Claude's background tasks: a new list of them, or one
     /// task's notification (it wakes the session, and the task is over
     /// whether or not a new list follows).
     fn background_frame(&mut self, v: &Value) -> Vec<Native> {
         let mut out = Vec::new();
+        self.changed = Some(Instant::now());
         if v["subtype"] == "background_tasks_changed" {
             self.background = background_tasks(&v["tasks"]);
             out.push(Native::Background(self.tasks()));
@@ -646,6 +701,9 @@ impl Sdk {
     /// that reads what a move cut ends; its identity.
     fn send_user(&mut self, text: &str, hold: bool) -> Result<String, String> {
         let id = crate::new_id();
+        // It is about to run: what it said of its session before is over.
+        self.prompted = true;
+        self.idles = self.idles.map(|_| false);
         let mut content = vec![json!({ "type": "text", "text": text })];
         content.extend(self.pictures.get(text).into_iter().flatten().cloned());
         let m = json!({ "type": "user", "uuid": id, "message": { "role": "user", "content": content },
@@ -764,6 +822,9 @@ impl Sdk {
                 let can = v["capabilities"].as_array();
                 let can = can.is_some_and(|c| c.iter().any(|x| x == "interrupt_cancel_queued_v1"));
                 self.cancels = can;
+            }
+            "system" if v["subtype"] == "session_state_changed" => {
+                self.idles = Some(v["state"] == "idle");
             }
             // Claude compacted its context (auto or /compact): the core
             // gives the next prompt what the summary lost (#1802).
