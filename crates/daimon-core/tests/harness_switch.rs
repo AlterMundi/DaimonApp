@@ -5,6 +5,7 @@
 
 mod common;
 use std::process::Command;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use common::{Sim, c, caps, config, human};
@@ -143,6 +144,71 @@ impl Launcher for Sleeper {
     }
 }
 
+/// A worker that only sleeps, and the sessions it was started for.
+struct Counted(Arc<Mutex<Vec<SessionId>>>);
+impl Launcher for Counted {
+    fn command(&self, session: &SessionId, _: &HarnessName) -> Option<Command> {
+        self.0.lock().unwrap().push(session.clone());
+        let mut cmd = Command::new("sleep");
+        cmd.arg("60");
+        Some(cmd)
+    }
+}
+
+/// Live on #Ratios (core-56c18a17): the previous worker, a tree of
+/// processes, took longer than the host's single end wait to be seen to end.
+/// The switch was refused, the late end restarted the old session's worker,
+/// and every retry met the same. Now the switch keeps waiting for that end,
+/// on the host's thread, and nothing restarts the worker meanwhile: an end
+/// seen only after several waits still switches, and the old session's
+/// worker is never started again.
+#[test]
+fn a_switch_waits_for_a_slow_end_and_the_old_worker_is_not_restarted() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("core.sqlite");
+    let mut s = Sim::with(config(), Store::open(&path).unwrap(), caps());
+    let first = s.conversation("c1", "alpha");
+    s.say("c1", "answered");
+    s.serve(&first, "done");
+    let now = s.now + 10;
+    drop(s);
+    let core = Core::open(Store::open(&path).unwrap(), config(), Timestamp(now)).unwrap();
+    let started = Arc::new(Mutex::new(Vec::new()));
+    let mut host = Host::new(
+        core,
+        Box::new(Counted(started.clone())),
+        Box::new(SystemClock),
+    );
+    host.apply();
+    assert_eq!(*started.lock().unwrap(), std::slice::from_ref(&first));
+    // Its end is seen only after the first several waits.
+    host.inject_wait_failures(5);
+    let second = host
+        .switch_harness(
+            &c("c1"),
+            HarnessName::new("beta"),
+            operator(),
+            "alpha's quota is exhausted".into(),
+            None,
+            Vec::new(),
+        )
+        .unwrap();
+    let _ = host.run_until(Duration::from_millis(500), |_| false);
+    let o = host.core.observe();
+    assert_eq!(
+        (
+            o.conversations[0].revision,
+            o.conversations[0].session.clone()
+        ),
+        (2, Some(second.clone()))
+    );
+    assert_eq!(
+        *started.lock().unwrap(),
+        [first, second],
+        "the old session's worker was started again"
+    );
+}
+
 /// Through the host: the previous worker is ended and its end observed
 /// before the core switches. When the end is not observed (a failed wait),
 /// nothing is switched: the conversation stays where it was, stopped by
@@ -192,7 +258,9 @@ fn the_host_switches_only_once_the_previous_worker_is_seen_to_end() {
     };
     let before = at(&host);
     assert_eq!(before.1.as_ref(), Some(&first));
-    host.inject_wait_failures(1);
+    // Its end is not seen within the switch's wait.
+    host.set_switch_end_wait(Duration::from_millis(300));
+    host.inject_wait_failures(1_000);
     let refused = host.switch_harness(
         &c("c1"),
         HarnessName::new("beta"),
@@ -206,6 +274,7 @@ fn the_host_switches_only_once_the_previous_worker_is_seen_to_end() {
         "{refused:?}"
     );
     assert_eq!(at(&host), before, "switched beside a worker that may run");
+    host.inject_wait_failures(0);
     // The kept worker is reaped and its end reported; the session goes on
     // where it was, with a new worker. Then the switch goes.
     let reaped = host

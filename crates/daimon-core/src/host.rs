@@ -78,6 +78,9 @@ pub struct Host {
     unreaped: Vec<Killed>,
     /// Fault injection: reaping attempts that fail.
     fail_waits: u32,
+    /// How long a switch waits for the previous worker's end ([`SWITCH_END`];
+    /// shorter in tests).
+    switch_end: Duration,
     /// Checks of waiting goals running on their threads, with the flag that
     /// cancels each.
     watches: HashMap<u64, std::sync::Arc<std::sync::atomic::AtomicBool>>,
@@ -147,6 +150,13 @@ const TRACE_KEEP: usize = 400;
 const RESTART_DELAY_MS: u64 = 100;
 /// How long the processes below a killed worker may take to end.
 const END: Duration = Duration::from_secs(2);
+/// How long a harness switch waits, on the host's thread, for the previous
+/// worker and everything it started to be seen to end. A harness that is a
+/// tree of processes (an adapter, its supervisor, a relay and the native
+/// server) can take longer than [`END`] on a loaded host; nothing
+/// restarts it meanwhile, since nothing else runs on this thread. Below the
+/// operator's own request timeout (30 s).
+const SWITCH_END: Duration = Duration::from_secs(20);
 
 impl Host {
     /// A host around a core.
@@ -166,6 +176,7 @@ impl Host {
             resync: Vec::new(),
             unreaped: Vec::new(),
             fail_waits: 0,
+            switch_end: SWITCH_END,
             watches: HashMap::new(),
             watched: PendingReports::new(),
         };
@@ -472,10 +483,11 @@ impl Host {
             .check_switch(conversation, &harness, &reason, &send_again)?;
         let unreaped = self.unreaped.iter().any(|k| k.session == previous);
         if unreaped || self.workers.contains_key(&previous) {
-            if unreaped || !self.end_observed(&previous, true) {
+            if !self.end_for_switch(&previous) {
                 self.apply();
                 return Err(CoreError::Rejected(format!(
-                    "the worker of {previous} was told to end and its end was not observed: nothing was switched (the session goes on once it has ended)"
+                    "the worker of {previous} was told to end and its end was not observed within {} s: nothing was switched (the session goes on once it has ended)",
+                    self.switch_end.as_secs()
                 )));
             }
             self.report_end(&previous);
@@ -486,6 +498,54 @@ impl Host {
                 .switch_harness(now, conversation, harness, by, reason, seed, send_again);
         self.apply();
         switched
+    }
+
+    /// Ends a session's worker for a switch, with all it started, and waits
+    /// until that end is observed (reaped), for at most `switch_end`: true
+    /// once it is. One already told to end and not reaped yet is waited for
+    /// the same way. The wait is on the host's thread, so nothing restarts
+    /// the worker meanwhile (#1870, live: a harness tree took longer
+    /// than [`END`], the refused switch restarted it, and every retry met the
+    /// same). When the time runs out it is kept, reaped later and reported
+    /// then, as any worker whose end was not observed.
+    fn end_for_switch(&mut self, session: &SessionId) -> bool {
+        let mut worker = if let Some(w) = self.workers.remove(session) {
+            w
+        } else {
+            let Some(i) = self.unreaped.iter().position(|k| &k.session == session) else {
+                return true;
+            };
+            self.unreaped.swap_remove(i).worker
+        };
+        let deadline = Instant::now() + self.switch_end;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let ended = if self.fail_waits > 0 {
+                self.fail_waits -= 1;
+                std::thread::sleep(left.min(Duration::from_millis(20)));
+                false
+            } else {
+                ended(&mut worker.child, left.min(END))
+            };
+            if ended {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                let (now, process) = (self.now(), worker.child.id());
+                self.core.on_adapter_unended(now, session, process);
+                self.unreaped.push(Killed {
+                    session: session.clone(),
+                    worker,
+                    report: true,
+                });
+                return false;
+            }
+        }
+    }
+
+    /// How long a switch waits for the previous worker's end (for tests).
+    pub fn set_switch_end_wait(&mut self, wait: Duration) {
+        self.switch_end = wait;
     }
 
     /// Fault injection: the next `n` reaping attempts fail, as a failed
