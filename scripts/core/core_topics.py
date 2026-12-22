@@ -474,7 +474,7 @@ def launch(but=None):
             continue
         subprocess.run(['systemd-run', '--user', '--quiet', f'--unit=daimon-core-cross:{t.name}:{time.time_ns()}',
                         f'--description=Topic {t.name} crosses to {t.target()} when it has no work',
-                        '--property=Restart=on-abnormal', '/usr/bin/python3', '-I', str(HERE / SCRIPT), 'cross',
+                        f'--setenv=XDG_RUNTIME_DIR={env["XDG_RUNTIME_DIR"]}', '--property=Restart=on-abnormal', '/usr/bin/python3', '-I', str(HERE / SCRIPT), 'cross',
                         t.name], check=True, env=env)
         print(f'  {t.name}: crosses to {t.target()} as soon as its own work ends', flush=True)
 
@@ -536,6 +536,9 @@ def stale(t):
 
 def due(t):
     """Whether a crossing has something to do: a Topic stopped by its owner starts on `current` when started."""
+    if show(t.unit.name, 'LoadState') != 'loaded':
+        # A manager that does not know the unit would call it inactive: stopped, with nothing to do.
+        raise Refused(f'the user manager does not have {t.unit.name} loaded: systemctl --user status {t.unit.name}')
     return t.marker.exists() or (show(t.unit.name, 'ActiveState') != 'inactive' and stale(t) is not None)
 
 
