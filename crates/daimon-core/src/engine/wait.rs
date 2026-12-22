@@ -476,19 +476,19 @@ impl Core {
         &mut self,
         sid: &SessionId,
         tasks: Vec<String>,
-        ids: Vec<String>,
+        ids: &[String],
         ended: &[crate::contract::TaskEnded],
         told: &[String],
     ) {
         if let Some(link) = self.links.get_mut(sid) {
             link.background = Some(tasks.clone());
-            link.task_ids.clone_from(&ids);
+            link.task_ids = ids.to_vec();
         }
         let Some(conversation) = self.state.sessions.get(sid).map(|s| s.conversation.clone())
         else {
             return;
         };
-        self.harness_tasks(&conversation, &tasks, &ids, ended);
+        self.harness_tasks(&conversation, &tasks, ids, ended);
         self.tasks_told(&conversation, told);
         let Some(mut g) = self
             .state

@@ -4,9 +4,9 @@
 //! These are plain data. The rules that change them live in
 //! [`crate::engine`]; this module only says what each object is.
 
-use schemars::JsonSchema;
 use std::collections::BTreeMap;
 
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::ids::{

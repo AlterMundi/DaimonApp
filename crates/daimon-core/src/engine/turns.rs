@@ -235,7 +235,7 @@ impl Core {
                 ids,
                 ended,
                 told,
-            } => self.on_background(sid, tasks, ids, &ended, &told),
+            } => self.on_background(sid, tasks, &ids, &ended, &told),
             AdapterEvent::Compacted { .. } => self.on_compacted(sid),
         }
     }
