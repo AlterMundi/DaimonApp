@@ -26,6 +26,9 @@ use crate::report::{PendingReports, Report};
 pub trait Launcher: Send {
     /// The worker command for this harness, or `None` if it cannot start.
     fn command(&self, session: &SessionId, harness: &HarnessName) -> Option<Command>;
+
+    /// A worker of this harness was started with that command.
+    fn started(&self, _harness: &HarnessName) {}
 }
 
 /// A message to the host thread.
@@ -352,6 +355,7 @@ impl Host {
             let _ = child.kill();
             return;
         };
+        self.launcher.started(harness);
         self.generation += 1;
         let generation = self.generation;
         *self.starts.entry(session.clone()).or_default() += 1;

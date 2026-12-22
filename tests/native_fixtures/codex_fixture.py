@@ -207,6 +207,9 @@ class AppServer:
                 hooks = [{'key': HOOK_KEY, 'eventName': 'preToolUse', 'command': self.hook, 'source': 'sessionFlags',
                           'currentHash': HOOK_HASH, 'trustStatus': 'untrusted'}] if self.hook else []
                 self.ok(msg, {'data': [{'cwd': self.cwd, 'hooks': hooks, 'warnings': [], 'errors': []}]})
+            elif method == 'skills/list':
+                skills = [{'name': 'fixture-skill', 'description': 'd', 'scope': 'user', 'enabled': True, 'path': '/s', 'pluginId': None}]
+                self.ok(msg, {'data': [{'cwd': cwd, 'skills': skills, 'errors': []} for cwd in p['cwds']]})
             elif method == 'config/read':
                 # A project not trusted yet is a layer, not in effect.
                 user, project, _ = self.ambient(p.get('cwd') or self.cwd)

@@ -61,6 +61,9 @@ pub struct Server {
 pub struct Offer {
     /// The controller first, then the owner's servers that can run now.
     pub servers: Vec<Server>,
+    /// Those the harness runs by its own very same definition
+    /// ([`Offer::leave_to_harness`]).
+    theirs: Vec<Server>,
     /// The DMK recall bindings among them, accepted (custody checked against
     /// the binding file): the server's name, its being and body.
     bound: Vec<(String, String, String)>,
@@ -82,16 +85,62 @@ impl Offer {
     }
 
     /// It gives the attributed DMK write route: a `dmk_curate` server that
-    /// gives `dmk_remember`, accepted for this harness.
+    /// gives `dmk_remember`, accepted for this harness, also where the
+    /// harness runs it by its own definition.
     pub fn curates(&self) -> bool {
-        self.servers.iter().any(|s| {
+        self.servers.iter().chain(&self.theirs).any(|s| {
             s.name.contains("dmk_curate")
                 && (s.tools.is_empty() || s.tools.iter().any(|t| t == "dmk_remember"))
         })
     }
 }
 
+/// A command line and the variables `/usr/bin/env` puts before it.
+fn command_line<'a>(line: &[&'a str]) -> (BTreeMap<&'a str, &'a str>, Vec<&'a str>) {
+    let mut env = BTreeMap::new();
+    let mut rest = line;
+    if let Some(("/usr/bin/env", mut after)) = line.split_first().map(|(c, a)| (*c, a)) {
+        while let Some((name, value)) = after.first().and_then(|a| a.split_once('=')) {
+            env.insert(name, value);
+            after = &after[1..];
+        }
+        // An option of `env` itself: not taken apart.
+        if after.first().is_some_and(|a| !a.starts_with('-')) {
+            rest = after;
+        } else {
+            env.clear();
+        }
+    }
+    (env, rest.to_vec())
+}
+
 impl Server {
+    /// Whether a stdio server a harness defines (`command`, `args`, `env`)
+    /// is this very one: the same program, arguments and variables, where the
+    /// owner's selection adds nothing the harness would not keep (a list of
+    /// tools, a secret by reference).
+    #[must_use]
+    pub fn is_the_same(&self, command: &str, args: &[&str], env: &BTreeMap<&str, &str>) -> bool {
+        let Transport::Stdio { args: launch, .. } = &self.transport else {
+            return false;
+        };
+        let Some(at) = launch.iter().position(|a| a == "--mcp-exec") else {
+            return false;
+        };
+        if !self.tools.is_empty() || launch[..at].iter().any(|a| a == "--env-file") {
+            return false;
+        }
+        let ours: Vec<&str> = launch[at + 1..].iter().map(String::as_str).collect();
+        let theirs: Vec<&str> = std::iter::once(command)
+            .chain(args.iter().copied())
+            .collect();
+        let (mut variables, line) = command_line(&theirs);
+        for (name, value) in env {
+            variables.entry(name).or_insert(value);
+        }
+        command_line(&ours) == (variables, line)
+    }
+
     /// What it takes of an argument that gives all servers: its entry in the
     /// configuration, as JSON, and its name in the approvals.
     fn size(&self) -> usize {
@@ -109,6 +158,16 @@ impl Offer {
     /// The owner's servers, without the controller.
     pub fn selected(&self) -> &[Server] {
         &self.servers[1..]
+    }
+
+    /// Leaves a server to the harness, whose own configuration defines the
+    /// very same one: it is not given again, and the report says whose it is.
+    pub fn leave_to_harness(&mut self, name: &str) {
+        let left = self.servers.iter().position(|s| s.name == name);
+        self.theirs.extend(left.map(|at| self.servers.remove(at)));
+        for entry in self.report.iter_mut().filter(|e| e["name"] == name) {
+            entry["provided_by"] = json!("harness");
+        }
     }
 
     /// Takes out a server this harness cannot run as selected.
@@ -423,6 +482,7 @@ pub(crate) fn offer_for(
                 },
                 tools: Vec::new(),
             }],
+            theirs: Vec::new(),
             bound: Vec::new(),
             harness: harness.into(),
             report: Vec::new(),
@@ -501,8 +561,13 @@ impl Kit {
         self.report(REPORT, &report);
     }
 
-    /// Writes a report of the running harness, whole or not at all.
-    pub(crate) fn report(&self, name: &str, report: &Value) {
+    /// Writes a report of the running harness, whole or not at all, under the
+    /// name the entry started this adapter for.
+    pub fn report(&self, name: &str, report: &Value) {
+        let mut report = report.clone();
+        if let Some(harness) = &self.args.harness {
+            report["harness"] = json!(harness);
+        }
         let path = self.args.state_dir.join(name);
         let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
         if let Err(e) =

@@ -18,14 +18,14 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
 
 use daimon_adapter_kit::{
-    Args, Backend, CONTROLLER, End, Kit, Native, Offer, OpenReq, Picture, Proc, SteerAnswer,
-    Transport, bridge,
+    Args, Backend, CONTROLLER, End, Kit, Native, Offer, OpenReq, Picture, Proc, Server,
+    SteerAnswer, Transport, bridge,
 };
 use daimon_core::contract::{Capabilities, ControllerOp, GoalView, InterruptSupport, NativeGoal};
 use daimon_core::ids::{AttemptId, ConversationId};
@@ -88,6 +88,9 @@ struct Codex {
     /// The standing text the latest `thread/start` or `thread/resume` sent:
     /// composed from the servers that thread runs with.
     standing: String,
+    /// The skills Codex listed for the directory of the latest thread
+    /// parameters, for the report once the thread runs.
+    skills: Value,
     /// The pictures of this turn's messages, by the text they go with.
     pictures: HashMap<String, Vec<Picture>>,
 }
@@ -147,6 +150,77 @@ fn ambient(read: &Value) -> serde_json::Map<String, Value> {
         }
     }
     off
+}
+
+/// Whether Codex's configuration defines this very server and no other of its
+/// name: every layer's definition counts, as starting a thread in an untrusted
+/// project trusts it. A definition with anything the owner's has not (a
+/// directory, tools turned off) is another one.
+fn same(read: &Value, server: &Server) -> bool {
+    let is = |theirs: &Value| {
+        let words = |v: &Value| -> Option<Vec<String>> { serde_json::from_value(v.clone()).ok() };
+        let known = theirs.as_object().is_some_and(|t| {
+            t.iter().all(|(field, v)| match field.as_str() {
+                "command"
+                | "args"
+                | "env"
+                | "enabled"
+                | "required"
+                | "startup_timeout_sec"
+                | "tool_timeout_sec" => true,
+                "environment_id" => v.is_null() || v == "local",
+                _ => v.is_null(),
+            })
+        });
+        let args = match &theirs["args"] {
+            Value::Null => Some(Vec::new()),
+            args => words(args),
+        };
+        let env: Option<BTreeMap<String, String>> = match &theirs["env"] {
+            Value::Null => Some(BTreeMap::new()),
+            env => serde_json::from_value(env.clone()).ok(),
+        };
+        let (Some(command), Some(args), Some(env)) = (theirs["command"].as_str(), args, env) else {
+            return false;
+        };
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        let env = env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        known && server.is_the_same(command, &args, &env)
+    };
+    let layers = read["layers"].as_array().into_iter().flatten();
+    is(&read["config"]["mcp_servers"][&server.name])
+        && layers
+            .map(|l| &l["config"]["mcp_servers"][&server.name])
+            .filter(|theirs| !theirs.is_null())
+            .all(is)
+}
+
+/// The report of Codex's own answer to `skills/list`. With the owner's list
+/// the plugins are off, and their skills with them. A failure is named by its
+/// code alone: Codex's words and data may hold anything.
+fn skills(listed: Result<Value, Value>, plugins: bool) -> Value {
+    let listed = match listed {
+        Ok(listed) if listed["data"].is_array() => listed,
+        Ok(_) => return json!({ "harness": "codex", "error": "skills/list gave no list" }),
+        Err(e) => {
+            let code = e["code"].as_i64().map(|c| format!(" (code {c})"));
+            let error = format!("skills/list failed{}", code.unwrap_or_default());
+            return json!({ "harness": "codex", "error": error });
+        }
+    };
+    let all = |field: &str| -> Vec<Value> {
+        let data = listed["data"].as_array().into_iter().flatten();
+        data.filter_map(|d| d[field].as_array())
+            .flatten()
+            .cloned()
+            .collect()
+    };
+    let given = all("skills")
+        .into_iter()
+        .filter(|s| plugins || s["pluginId"].is_null())
+        .map(|s| json!({ "name": s["name"], "scope": s["scope"], "enabled": s["enabled"] }))
+        .collect::<Vec<_>>();
+    json!({ "harness": "codex", "skills": given, "not_read": all("errors").len() })
 }
 
 /// Places the standing text in a thread's parameters: as its base
@@ -632,11 +706,20 @@ impl Codex {
             let params = json!({ "cwd": cwd, "includeLayers": true });
             let read = kit.rpc(&mut p, "config/read", &params, timeout);
             self.proc = Some(p);
-            servers = ambient(&read?);
+            let read = &read?;
+            servers = ambient(read);
             // The two definitions would be merged, the other's variables too.
             for s in offer.servers.clone() {
                 if servers.contains_key(&s.name) {
-                    if offer.selected().contains(&s) {
+                    if offer.selected().contains(&s) && same(read, &s) {
+                        // The same server twice: Codex's own stays on, with
+                        // the approval the owner's selection gives.
+                        servers.insert(
+                            s.name.clone(),
+                            json!({ "enabled": true, "default_tools_approval_mode": "approve" }),
+                        );
+                        offer.leave_to_harness(&s.name);
+                    } else if offer.selected().contains(&s) {
                         // Merged, the two would mix their commands and
                         // variables: the owner's is left out, and said, so
                         // that the clash is resolved (one of them renamed or
@@ -657,6 +740,10 @@ impl Codex {
             // `~/.agents/skills` and `$CODEX_HOME/skills`, and its own.
             config["features"] = json!({ "plugins": false, "apps": false });
         }
+        let mut p = self.proc.take().ok_or(json!("app-server not running"))?;
+        let listed = kit.rpc(&mut p, "skills/list", &json!({ "cwds": [cwd] }), timeout);
+        self.proc = Some(p);
+        self.skills = skills(listed, kit.args.servers.is_none());
         // Codex's memories (generated from threads and read back into new
         // ones) compete with DMK, our memory, which Codex reads through the
         // DMK MCP server. Off whatever Codex's own configuration says.
@@ -778,6 +865,7 @@ impl Codex {
             self.resumed = true;
             self.rollout = rollout(&r).or(self.rollout.take());
             kit.mcp_applied(&offer);
+            kit.report("skills.json", &self.skills);
         })
     }
 }
@@ -854,6 +942,7 @@ impl Backend for Codex {
                 .ok_or("thread/start returned no thread")?
                 .to_string();
             kit.mcp_applied(&offer);
+            kit.report("skills.json", &self.skills);
         }
         Ok(self.thread.clone())
     }
@@ -1116,6 +1205,94 @@ mod tests {
                 .ends_with(&identity)
         );
         assert_eq!(resumed_context(false, false, &identity), None);
+    }
+
+    /// The answer of Codex 0.177.4 to `skills/list`, reduced to what each
+    /// skill is; a plugin's is not given while the plugins are off.
+    #[test]
+    fn the_skills_are_what_codex_lists() {
+        let answer = json!({ "data": [{ "cwd": "/w", "errors": [{ "path": "/w/bad", "message": "m" }],
+            "skills": [
+                { "name": "pdf", "scope": "user", "enabled": true, "path": "/s/pdf", "pluginId": null },
+                { "name": "off", "scope": "system", "enabled": false, "path": "/s/off", "pluginId": null },
+                { "name": "extra", "scope": "user", "enabled": true, "path": "/s/x", "pluginId": "p" }] }] });
+        let report = skills(Ok(answer.clone()), false);
+        assert_eq!(
+            report,
+            json!({ "harness": "codex", "not_read": 1, "skills": [
+                { "name": "pdf", "scope": "user", "enabled": true },
+                { "name": "off", "scope": "system", "enabled": false }] })
+        );
+        assert_eq!(skills(Ok(answer), true)["skills"][2]["name"], "extra");
+        // A failure is named by its code alone: Codex's own words and data
+        // may hold anything.
+        let said = "SYNTHETIC-MARKER".repeat(100);
+        let failed = json!({ "code": -32601, "message": said, "data": { "token": said } });
+        assert_eq!(
+            skills(Err(failed), false),
+            json!({ "harness": "codex", "error": "skills/list failed (code -32601)" })
+        );
+        for odd in [
+            json!({ "message": said }),
+            json!({ "code": said }),
+            json!(said),
+        ] {
+            assert_eq!(
+                skills(Err(odd), false),
+                json!({ "harness": "codex", "error": "skills/list failed" })
+            );
+        }
+    }
+
+    /// Codex's own server is the owner's only when nothing differs, in any
+    /// layer.
+    #[test]
+    fn only_the_very_same_server_is_left_to_codex() {
+        let given = |launch: &[&str], tools: &[&str]| Server {
+            name: "drive".into(),
+            transport: Transport::Stdio {
+                command: "/adapter".into(),
+                args: launch.iter().map(ToString::to_string).collect(),
+            },
+            tools: tools.iter().map(ToString::to_string).collect(),
+        };
+        let line = [
+            "--env",
+            "HOME=/h",
+            "--mcp-exec",
+            "/usr/bin/env",
+            "D=/d",
+            "/py",
+            "-I",
+            "mcp",
+        ];
+        let ours = given(&line, &[]);
+        let theirs = json!({ "command": "/py", "args": ["-I", "mcp"], "env": { "D": "/d" },
+            "environment_id": "local", "enabled": true, "tool_timeout_sec": null });
+        let read = |config: &Value, layer: &Value| {
+            json!({ "config": { "mcp_servers": { "drive": config } },
+                "layers": [{ "config": { "mcp_servers": { "drive": layer } } }, { "config": {} }] })
+        };
+        assert!(same(&read(&theirs, &theirs), &ours));
+        for (field, value) in [
+            ("command", json!("/other")),
+            ("args", json!(["mcp"])),
+            ("env", json!({ "D": "/e" })),
+            ("env", json!({ "D": "/d", "E": "1" })),
+            ("cwd", json!("/x")),
+            ("disabled_tools", json!(["t"])),
+        ] {
+            let mut other = theirs.clone();
+            other[field] = value;
+            assert!(!same(&read(&other, &other), &ours), "{field}");
+            assert!(!same(&read(&theirs, &other), &ours), "a layer's {field}");
+        }
+        // What the owner's selection adds, Codex's own would not have.
+        assert!(!same(&read(&theirs, &theirs), &given(&line, &["t"])));
+        let mut secret = vec!["--env-file", "T=/t"];
+        secret.extend(line);
+        assert!(!same(&read(&theirs, &theirs), &given(&secret, &[])));
+        assert!(!same(&json!({ "config": {} }), &ours));
     }
 
     /// A placement is recorded only once the app-server answered the
