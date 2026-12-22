@@ -24,7 +24,7 @@ VERSION = subprocess.run([PYTHON, '-c', 'import sys; print("%d.%d" % sys.version
                          text=True, check=True).stdout.strip()
 
 FAKE_ENTRY = r'''
-import http.server, json, os, pathlib, subprocess, sys
+import http.server, json, os, pathlib, subprocess, sys, time
 base = pathlib.Path(sys.orig_argv[0]).parents[1]
 def fail(text):
     print(text, file=sys.stderr); os._exit(1)
@@ -67,10 +67,15 @@ class H(http.server.BaseHTTPRequestHandler):
         elif self.path == '/v1/health':
             out = {'ok': True, 'processes': [{'pid': 1}], 'standing_identity': 'valid'}
         else:
-            busy = (core / 'busy').exists()
+            # A goal chains turns until it is asked to rest, as an entry that knows goal-rest.json does.
+            rest = core / 'goal-rest.json'
+            rests = rest.exists() and json.loads(rest.read_text())['until_ms'] > time.time() * 1000
+            goal = (core / 'goal').exists()
+            busy = (core / 'busy').exists() or goal and not rests
             out = {'conversations': [{'id': c['conversation']['id'], 'native_session': 'sid',
                                       'session_state': 'opening' if shut else 'open'}],
                    'turns': [{'state': 'running' if busy else 'finished'}],
+                   'goals': [{'status': 'active', 'waiting': None}] if goal else [],
                    'deliveries': [{'state': {'state': 'published'}}]}
         body = json.dumps(out).encode()
         self.send_response(200); self.send_header('Content-Length', str(len(body))); self.end_headers()
@@ -356,6 +361,23 @@ class Topics(unittest.TestCase):
         self.assertEqual(self.pid('beta'), was)
         self.busy('beta', False)
         self.all_on('two')
+        self.settled()
+
+    def test_a_goal_that_chains_turns_rests_for_the_update_and_no_longer(self):
+        goal, rest = self.dir('beta') / 'core/goal', self.dir('beta') / 'core/goal-rest.json'
+        goal.touch()
+        self.busy('beta')  # a turn that runs is waited for, whatever its goal does next
+        self.topics('update', 'two')
+        self.all_on('two', ('alpha', 'gamma-two'))
+        self.assertIn('beta: runs one, not two; waits for: 1 turn(s) in flight; goal chains turns',
+                      self.topics('status', code=3))
+        asked = json.loads(wait('the request', lambda: rest.exists() and rest.read_text()))
+        self.assertIn('an update to two waits', asked['why'])
+        self.assertLess(asked['until_ms'] / 1000 - time.time(), 31)
+        self.busy('beta', False)
+        self.all_on('two')
+        wait('its end', lambda: not rest.exists())
+        self.assertFalse((self.dir('alpha') / 'core/goal-rest.json').exists())
         self.settled()
 
     def test_an_old_entry_starts_its_own_releases_adapter_after_the_switch(self):

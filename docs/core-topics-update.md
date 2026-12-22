@@ -86,6 +86,18 @@ A turn that begins in the instant between the last reading and the stop is not c
 and the next entry takes its outcome ([ADR 0009](adr/0009-production-adapters.md)). Limit: subagents that run inside
 Antigravity's own process are not seen once their turn has finished.
 
+### A goal that chains turns
+
+An active goal starts its next turn as the last one ends, so the idle moment would never come. While a crossing waits
+for a turn, it asks the Topic's goal to take no *next* continuation: `goal-rest.json` in the Topic's `dir`, with an
+end 30 s away that the crossing renews. The turn that runs goes to its end, messages are served, the goal stays
+active and `/v1/observe` says why it waits; after the restart the core resumes it. If the update does not happen (returned,
+crossing killed), the rest ends by itself within 30 s. With no turn left but other work under way the goal goes on,
+so a long command does not hold it.
+
+This needs an entry that reads `goal-rest.json` (#1888). An older one ignores it:
+`status` then says `goal chains turns` until the goal pauses, waits or ends, or its session calls `goal_wait` for a moment.
+
 ## When a Topic does not open
 
 A Topic must come back as good as it was: the release and configuration it should have, the session open, health ok, a

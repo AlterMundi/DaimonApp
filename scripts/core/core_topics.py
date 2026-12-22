@@ -50,6 +50,8 @@ LAUNCHED = re.compile(rf'^ExecStart=/usr/bin/python3 -I {re.escape(str(ROOT))}/c
 ENTRY_UNIT = re.compile(r'^ExecStart=.*(?:/daimon-entry |core_topics\.py start )', re.M)
 IN_RELEASE = re.compile(rf'{re.escape(str(ROOT))}/([^/\s"]+)(/[^\s"]*)?')
 
+# How long a goal rests without being asked again: a crossing that dies holds nothing.
+REST_SECONDS = 30
 IDLE_READINGS, IDLE_SECONDS, OPEN_SECONDS = 2, 3, 90
 OVER = ('completed', 'failed', 'killed', 'stopped', 'cancelled')
 
@@ -568,6 +570,22 @@ def condition(t):
             'healthy': health.get('ok') is True and health.get('standing_identity', 'valid') == 'valid'}
 
 
+TURN = 'turn(s) in flight'
+CHAINS = 'goal chains turns'
+
+
+def rest(t, on):
+    """Asks the Topic's goal to take no next continuation while its crossing waits: an active goal chains turns, and
+    the idle moment would never come. Nothing running is cut and messages are served. An entry from before this file
+    ignores it."""
+    file = pathlib.Path(json.loads(t.config.read_text())['dir']) / 'goal-rest.json'
+    if on:
+        until = int((time.time() + REST_SECONDS) * 1000)
+        write(file, json.dumps({'until_ms': until, 'why': f'an update to {t.target()} waits to restart it'}), 0o600)
+    else:
+        file.unlink(missing_ok=True)
+
+
 SILENT = 'its status port does not answer'
 
 
@@ -583,7 +601,9 @@ def waiting(t):
         sessions = [c['native_session'] for c in seen['conversations'] if c.get('native_session')]
     except (OSError, ValueError, KeyError):
         return [SILENT]
-    found = [f'{turns} turn(s) in flight'] if turns else []
+    found = [f'{turns} {TURN}'] if turns else []
+    if turns and any(g.get('status') == 'active' and not g.get('waiting') for g in seen.get('goals', [])):
+        found.append(CHAINS)
     found += [f'{unsent} delivery(ies) not published'] if unsent else []
     try:
         work, natives = processes(pid)
@@ -753,6 +773,7 @@ def cross(name):
         while True:
             t = topic(name)
             if not due(t):
+                rest(t, False)
                 log(f'{name}: ' + (f'on {t.target()}' if running(t) else 'stopped; it starts on `current`'))
                 systemctl('reset-failed', f'daimon-core-cross:{name}:*')
                 return
@@ -762,6 +783,8 @@ def cross(name):
                 if waits != said and waits:
                     print(f'{name} waits: ' + '; '.join(waits), flush=True)
                 said, idle = waits, 0 if waits else idle + 1
+                # With only other work left the goal goes on: that work may be long, and the goal its reason.
+                rest(t, not waits or any(w.endswith(TURN) for w in waits))
                 if idle < IDLE_READINGS:
                     time.sleep(IDLE_SECONDS)
                     continue
@@ -769,6 +792,7 @@ def cross(name):
             before = json.loads(t.marker.read_text())
             idle, reason = 0, stale(t) or 'its restart was cut'
             systemctl('stop', *t.services, check=True)
+            rest(t, False)
             keep_store(t)
             systemctl('reset-failed', *t.services)
             systemctl('start', *reversed(t.services))
