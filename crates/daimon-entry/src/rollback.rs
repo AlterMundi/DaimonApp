@@ -25,7 +25,7 @@ use crate::ingress::{Item, item};
 use crate::{Config, core_config, media};
 
 /// Settings of this release that an earlier entry refuses.
-const NEW_SETTINGS: [&str; 9] = [
+const NEW_SETTINGS: [&str; 10] = [
     "max_file_bytes",
     "incoming_max_bytes",
     "adapters",
@@ -35,6 +35,7 @@ const NEW_SETTINGS: [&str; 9] = [
     "dmk_writer",
     "display_name",
     "embodiment_label",
+    "labels_registry",
     "human_identity",
 ];
 

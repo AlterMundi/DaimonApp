@@ -800,17 +800,6 @@
             "null"
           ]
         },
-        "embodiment": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/EmbodimentLabel"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "description": "What this body's embodiment label is made of (daimon-matrix\n`embodiment-labels.md`): the adapter writes `<being>.<harness>@<host>`\nwith the harness it runs, so the label follows a harness switch.\nPresentation and authorship (DMK `source_instance`), never identity\nor authority."
-        },
         "engine": {
           "description": "The engine that serves the conversation, as the harness is told it.",
           "type": "string"
@@ -825,6 +814,13 @@
             }
           ],
           "description": "Who the human paired with this daimon is: one person, whom each\nclient of the gateway knows by an identifier of its own (the owner's\nfile, else the entry's own paired identifier). Absent: nobody is\ntold apart as the paired human."
+        },
+        "labels": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "The embodiment label of each harness's body (daimon-matrix\n`embodiment-labels.md`), by the harness's name: `<being>.<harness>@<host>`,\nderived by the entry from the owner's labels registry through the\nbeing of the body's DMK binding, its `body_ref` host and the harness.\nThe adapter tells the one of the harness it runs, so the label follows\na harness switch; a harness without one has none. Presentation and\nauthorship, never identity or authority.",
+          "type": "object"
         }
       },
       "required": [
@@ -1401,32 +1397,6 @@
       },
       "required": [
         "reason"
-      ],
-      "type": "object"
-    },
-    "EmbodimentLabel": {
-      "additionalProperties": false,
-      "description": "The parts of an embodiment label the owner gives; the harness is the\nadapter's own.",
-      "properties": {
-        "being": {
-          "description": "The being's registry name (`compaii`).",
-          "type": "string"
-        },
-        "harnesses": {
-          "additionalProperties": {
-            "type": "string"
-          },
-          "description": "How an adapter's harness is written in the label where its own name\ndoes not read as the harness (`{\"adapter name\": \"label name\"}`).",
-          "type": "object"
-        },
-        "host": {
-          "description": "The host (`itaca`).",
-          "type": "string"
-        }
-      },
-      "required": [
-        "being",
-        "host"
       ],
       "type": "object"
     },

@@ -188,7 +188,7 @@ fn the_doctrine_and_the_paired_human_are_configured_per_entry() {
         assert!(human.resolve(client, "100").paired, "{client}");
     }
     assert!(!human.resolve("telegram", "200").paired);
-    assert_eq!(base.embodiment, None);
+    assert!(base.labels.is_empty());
     assert_eq!(base.display_name, None);
     let named = config(&json!({"display_name": "CompAII · body@host"}));
     let base = base_context(&named);
@@ -247,29 +247,20 @@ fn the_paired_human_is_described_by_the_owners_file() {
     }
 }
 
-/// The embodiment label's parts are written as embodiment-labels.md
-/// derives a label, the harness left to the adapter that runs; any other
-/// text refuses the start.
+/// `embodiment_label` is no name source: accepted so an earlier
+/// configuration still starts, never served; only the labels registry
+/// gives a label.
 #[test]
-fn the_embodiment_label_is_being_harness_at_host() {
+fn an_embodiment_label_of_the_owner_is_not_a_source() {
     let c = config(&json!({"embodiment_label": {"being": "kit", "host": "host",
         "harnesses": {"acp": "agy"}}}));
     check(&c).unwrap();
-    let label = base_context(&c).embodiment.unwrap();
-    assert_eq!(label.of("h"), "kit.h@host");
-    assert_eq!(label.of("acp"), "kit.agy@host");
-    for bad in [
-        json!({"being": "Kit", "host": "host"}),
-        json!({"being": "kit", "host": ""}),
-        json!({"being": "kit", "host": "a@b"}),
-        json!({"being": "kit", "host": "ho st"}),
-        json!({"being": "", "host": "host"}),
-        json!({"being": "kit", "host": "host", "harnesses": {"acp": "a.b"}}),
-        json!({"being": "kit", "host": "x".repeat(120)}),
-    ] {
-        let c = config(&json!({"embodiment_label": bad}));
-        assert!(check(&c).unwrap_err().contains("embodiment label"), "{bad}");
-    }
+    assert!(base_context(&c).labels.is_empty());
+    let said = crate::labels::derive(&c).said;
+    assert!(
+        said.iter().any(|s| s.contains("not a name source")),
+        "{said:?}"
+    );
     // Not the old form: a fixed label would name one harness for all.
     let fixed: Result<Config, _> =
         serde_json::from_value(json!({"embodiment_label": "kit.h@host"}));

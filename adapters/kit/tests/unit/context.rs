@@ -341,7 +341,7 @@ fn the_old_engines_lines_are_in_the_block() {
     assert!(!plain.contains("Skill"));
     assert!(!plain.contains("Project checkpoint"));
     let mut named = base(None);
-    named.embodiment = Some(parts());
+    named.labels = labels();
     named.dmk_writer = Some("/opt/dmk/bin/dmk".into());
     named.human = Some(Box::new(daimon_core::contract::PairedHuman {
         name: Some("Ana".into()),
@@ -455,7 +455,7 @@ fn a_turn_is_situated_in_time_place_and_body() {
         situation(&b, "codex", "2026-12-21T10:00:00Z", &[], None),
         "[Now: 2026-12-21T10:00:00Z. This body: CompAII.]"
     );
-    b.embodiment = Some(parts());
+    b.labels = labels();
     let one = input("telegram conversation 1:2, read by everyone there");
     let two = input("web conversation 1:2, read by human:1 only");
     assert_eq!(
@@ -470,7 +470,7 @@ fn a_turn_is_situated_in_time_place_and_body() {
             "{INTERRUPTED}\n\n[Now: 2026-12-21T10:00:00Z. Place: each message names its own. This body: compaii.codex@itaca.]"
         )
     );
-    b.embodiment = None;
+    b.labels.clear();
     b.display_name = None;
     assert_eq!(
         situation(&b, "codex", "t", &[one.clone(), one], None),
@@ -478,12 +478,16 @@ fn a_turn_is_situated_in_time_place_and_body() {
     );
 }
 
-fn parts() -> daimon_core::contract::EmbodimentLabel {
-    daimon_core::contract::EmbodimentLabel {
-        being: "compaii".into(),
-        host: "itaca".into(),
-        harnesses: [("acp".to_string(), "antigravity".to_string())].into(),
-    }
+/// The labels the entry derived, by harness.
+fn labels() -> std::collections::BTreeMap<String, String> {
+    [
+        ("antigravity", "compaii.antigravity@itaca"),
+        ("codex", "compaii.codex@itaca"),
+        ("claude", "compaii.claude@itaca"),
+    ]
+    .into_iter()
+    .map(|(h, l)| (h.to_string(), l.to_string()))
+    .collect()
 }
 
 /// The label follows the harness this session runs: an entry switched from
@@ -492,12 +496,11 @@ fn parts() -> daimon_core::contract::EmbodimentLabel {
 #[test]
 fn the_label_follows_the_effective_harness() {
     let mut b = base(Some("/opt/dmk/bin/dmk"));
-    b.embodiment = Some(parts());
+    b.labels = labels();
     for (harness, label) in [
         ("antigravity", "compaii.antigravity@itaca"),
         ("codex", "compaii.codex@itaca"),
         ("antigravity", "compaii.antigravity@itaca"),
-        ("acp", "compaii.antigravity@itaca"),
     ] {
         let text = block(&b, &facts(harness, harness, "1", None));
         assert!(
@@ -513,6 +516,10 @@ fn the_label_follows_the_effective_harness() {
         assert!(!text.contains(other), "{text}");
         assert!(situation(&b, harness, "t", &[], None).contains(&format!("This body: {label}.")));
     }
+    // A harness the entry derived no label for has none.
+    b.labels.remove("claude");
+    let text = block(&b, &facts("claude", "claude", "1", None));
+    assert!(!text.contains("embodiment label"), "{text}");
 }
 
 /// The DMK line follows the write route the owner configured: with the

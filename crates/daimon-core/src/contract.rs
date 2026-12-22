@@ -171,17 +171,20 @@ pub struct BaseContext {
     /// The owner-configured display name of this body.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display_name: Option<String>,
-    /// What this body's embodiment label is made of (daimon-matrix
-    /// `embodiment-labels.md`): the adapter writes `<being>.<harness>@<host>`
-    /// with the harness it runs, so the label follows a harness switch.
-    /// Presentation and authorship (DMK `source_instance`), never identity
-    /// or authority.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub embodiment: Option<EmbodimentLabel>,
+    /// The embodiment label of each harness's body (daimon-matrix
+    /// `embodiment-labels.md`), by the harness's name: `<being>.<harness>@<host>`,
+    /// derived by the entry from the owner's labels registry through the
+    /// being of the body's DMK binding, its `body_ref` host and the harness.
+    /// The adapter tells the one of the harness it runs, so the label follows
+    /// a harness switch; a harness without one has none. Presentation and
+    /// authorship, never identity or authority.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub labels: std::collections::BTreeMap<String, String>,
 }
 
-/// The parts of an embodiment label the owner gives; the harness is the
-/// adapter's own.
+/// The parts of an embodiment label as an owner once wrote them in an entry's
+/// configuration (`embodiment_label`). No longer a name source: the labels
+/// registry is the one; an entry only checks these against what it derives.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct EmbodimentLabel {
@@ -196,7 +199,7 @@ pub struct EmbodimentLabel {
 }
 
 impl EmbodimentLabel {
-    /// The label of the body running `harness`.
+    /// The label these parts make for the body running `harness`.
     #[must_use]
     pub fn of(&self, harness: &str) -> String {
         let harness = self.harnesses.get(harness).map_or(harness, String::as_str);

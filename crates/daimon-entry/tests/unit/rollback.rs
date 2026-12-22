@@ -11,6 +11,7 @@ fn the_base_context_settings_block_a_downgrade() {
         "dir": "/x", "human": "1", "max_file_bytes": 1,
         "body_orientation": "/o", "doctrine": "/d", "dmk_writer": "/w",
         "display_name": "n", "embodiment_label": {"being": "b", "host": "h"},
+        "labels_registry": "/l",
         "human_identity": "/h", "adapters": {}
     });
     let blockers = refused_settings(&raw);
@@ -22,6 +23,7 @@ fn the_base_context_settings_block_a_downgrade() {
         "dmk_writer",
         "display_name",
         "embodiment_label",
+        "labels_registry",
         "human_identity",
     ] {
         assert!(

@@ -22,7 +22,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use daimon_core::contract::{BaseContext, ClientIdentifier, EmbodimentLabel, PairedHuman};
+use daimon_core::contract::{BaseContext, ClientIdentifier, PairedHuman};
 
 use crate::Config;
 
@@ -54,8 +54,10 @@ pub(crate) fn check(config: &Config) -> Result<(), String> {
     if let Some(writer) = &config.dmk_writer {
         writer_valid(writer)?;
     }
-    if let Some(label) = &config.embodiment_label {
-        label_valid(label)?;
+    // The labels come from the owner's registry alone; what keeps one from
+    // being derived is said, never refused: the body runs without a label.
+    for said in crate::labels::derive(config).said {
+        eprintln!("daimon-entry: {said}");
     }
     if let Some(file) = &config.human_identity {
         let human = described(file)?;
@@ -72,44 +74,6 @@ pub(crate) fn check(config: &Config) -> Result<(), String> {
         }
     }
     Ok(())
-}
-
-/// The parts of an embodiment label as daimon-matrix `embodiment-labels.md`
-/// writes one, `<being>.<harness>@<host>`: the being's registry name, a host
-/// and harness names without whitespace, `.` or `@`, at most 128 bytes.
-fn label_valid(label: &EmbodimentLabel) -> Result<(), String> {
-    let being_ok = {
-        let b = &label.being;
-        let mut chars = b.chars();
-        chars
-            .next()
-            .is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
-            && b.len() <= 31
-            && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
-    };
-    let part_ok = |p: &str| !p.is_empty() && !p.chars().any(|c| c.is_whitespace() || c == '@');
-    let harness_ok = |h: &str| part_ok(h) && !h.contains('.');
-    let longest = label
-        .harnesses
-        .values()
-        .map(String::len)
-        .max()
-        .unwrap_or(0)
-        .max(16);
-    let valid = being_ok
-        && part_ok(&label.host)
-        && label
-            .harnesses
-            .iter()
-            .all(|(k, v)| harness_ok(k) && harness_ok(v))
-        && label.being.len() + longest + label.host.len() + 2 <= 128;
-    if valid {
-        Ok(())
-    } else {
-        Err(format!(
-            "the embodiment label {label:?} does not make <being>.<harness>@<host>"
-        ))
-    }
 }
 
 /// Who the paired human is: the owner's description, else the entry's own
@@ -247,7 +211,7 @@ pub(crate) fn base_context(config: &Config) -> BaseContext {
         dmk_writer: config.dmk_writer.as_ref().map(|w| w.display().to_string()),
         human: paired(config),
         display_name: config.display_name.clone(),
-        embodiment: config.embodiment_label.clone(),
+        labels: crate::labels::derive(config).labels,
     }
 }
 

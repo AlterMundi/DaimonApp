@@ -309,7 +309,7 @@ pub fn block(base: &BaseContext, facts: &Facts<'_>) -> String {
 /// follows a harness switch, never naming the harness of another direction.
 #[must_use]
 pub fn label(base: &BaseContext, harness: &str) -> Option<String> {
-    base.embodiment.as_ref().map(|e| e.of(harness))
+    base.labels.get(harness).cloned()
 }
 
 /// Who the paired human is: one person, whom each client knows by an
