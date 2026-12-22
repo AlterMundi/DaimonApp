@@ -556,7 +556,7 @@ impl Core {
         if self.open_attempts(sid).is_empty()
             && let Some(link) = self.links.get_mut(sid)
         {
-            link.steers_due = None;
+            link.steers_since = None;
         }
         let Some(mut o) = self.state.originals.get(&oid).cloned() else {
             return;
@@ -844,8 +844,7 @@ impl Core {
             self.end_worker(&turn.session);
         } else if self.has_open(tid) {
             // The answer to a steer may cross the end of its turn.
-            let due = self.now.plus(self.config.interrupt_grace_ms);
-            self.links.entry(turn.session).or_default().steers_due = Some(due);
+            self.links.entry(turn.session).or_default().steers_since = Some(self.now);
         }
     }
 
@@ -1741,7 +1740,7 @@ impl Core {
         if let Some(t) = self.live_turn(sid) {
             match (&t.state, t.interrupt_requested) {
                 // It did not get ready in time (`on_tick`).
-                (TurnState::Preparing, None) if t.deadline <= self.now => self.finish(
+                (TurnState::Preparing, None) if self.time_is_over(&t) => self.finish(
                     &t.id,
                     TurnResult::RefusedBeforeWork {
                         reason: RefusalReason::Unavailable,
@@ -1789,7 +1788,7 @@ impl Core {
     /// worker that owns it, so its silence counts from now.
     fn recovering(&mut self, mut t: Turn) {
         t.state = TurnState::Recovering;
-        t.deadline = self.turn_deadline(t.started_at);
+        t.deadline = self.turn_deadline();
         self.put_turn(t);
     }
 
@@ -1886,7 +1885,7 @@ impl Core {
     /// Deadlines, interrupts past their grace, retries, holds, consultations.
     pub(crate) fn on_tick(&mut self) {
         self.wait_tick();
-        let now = self.now;
+        let (now, grace) = (self.now, self.config.interrupt_grace_ms);
         let due: Vec<OriginalId> = self
             .state
             .idx
@@ -1945,7 +1944,10 @@ impl Core {
         let unanswered: Vec<SessionId> = self
             .links
             .iter_mut()
-            .filter_map(|(sid, l)| l.steers_due.take_if(|at| *at <= now).map(|_| sid.clone()))
+            .filter_map(|(sid, l)| {
+                let over = |at: &mut Timestamp| self.listened.between(*at, now) >= grace;
+                l.steers_since.take_if(over).map(|_| sid.clone())
+            })
             .collect();
         for sid in unanswered {
             self.end_worker(&sid);
@@ -1955,19 +1957,17 @@ impl Core {
         for t in live {
             match t.interrupt_requested {
                 // Not ready in time: proven unsent once its worker ended.
-                None if t.state == TurnState::Preparing && t.deadline <= now => {
+                None if t.state == TurnState::Preparing && self.time_is_over(&t) => {
                     self.end_worker(&t.session);
                 }
                 None if t.state == TurnState::Preparing => {}
-                None if t.deadline <= now => self.request_interrupt(&t, InterruptReason::Deadline),
+                None if self.time_is_over(&t) => {
+                    self.request_interrupt(&t, InterruptReason::Deadline);
+                }
                 // The worker that waits for a turn's owner bounds that itself;
                 // ending it would leave the owner alone with the turn.
                 Some((at, _))
-                    if t.state != TurnState::Recovering
-                        && at
-                            .max(self.listening_since)
-                            .plus(self.config.interrupt_grace_ms)
-                            <= now =>
+                    if t.state != TurnState::Recovering && self.listened_since(at) >= grace =>
                 {
                     self.end_worker(&t.session);
                 }
@@ -1979,7 +1979,7 @@ impl Core {
     /// A stop waits for the end of a worker that does not end: its human is
     /// told that, once.
     fn tell_unended(&mut self) {
-        let (now, grace) = (self.now, self.config.interrupt_grace_ms);
+        let grace = self.config.interrupt_grace_ms;
         let stopping: Vec<_> = self
             .state
             .conversations
@@ -1988,9 +1988,8 @@ impl Core {
             .filter_map(|c| Some((c.id.clone(), c.session.clone()?)))
             .collect();
         for (id, sid) in stopping {
-            let late = |l: &super::Link| {
-                !l.end_told && l.leaving().is_some_and(|at| at.plus(grace) <= now)
-            };
+            let over = |at| self.listened_since(at) >= grace;
+            let late = |l: &super::Link| !l.end_told && l.leaving().is_some_and(over);
             if self.links.get(&sid).is_some_and(late) {
                 let why = self.waits_for(&id);
                 let text = format!(

@@ -17,6 +17,7 @@ mod control;
 mod deadline;
 mod files;
 mod handover;
+mod listened;
 mod module;
 mod queue;
 mod topics;
@@ -362,9 +363,9 @@ pub(crate) struct Link {
     pub unended: Option<(u32, Timestamp)>,
     /// The human who waits for that end was told that it takes long.
     pub end_told: bool,
-    /// Its turn is over and a steer of it has no answer yet: how long that is
-    /// waited for.
-    pub steers_due: Option<Timestamp>,
+    /// Its turn is over and a steer of it has no answer yet: since when that
+    /// is waited for.
+    pub steers_since: Option<Timestamp>,
     /// The harness's own background work, as this worker last reported it
     /// (`None`: it never did).
     pub background: Option<Vec<String>>,
@@ -449,9 +450,9 @@ pub struct Core {
     events: Vec<CoreEvent>,
     dirty: BTreeSet<(&'static str, String)>,
     pub(crate) now: Timestamp,
-    /// The host listens to the workers without a gap since then
-    /// ([`Core::not_listening`]).
-    pub(crate) listening_since: Timestamp,
+    /// The time the host listened. Stored with the next durable change: a
+    /// pause writes nothing by itself.
+    pub(crate) listened: listened::Listened,
     ticks: u64,
     /// Nesting of [`Core::run`]: an operation made of public operations
     /// (as [`Core::apply_once`]) commits once, as one.
@@ -470,6 +471,9 @@ pub struct Core {
     /// Bumped after every operation that changed something (a6).
     wake: std::sync::Arc<Wake>,
 }
+
+/// The key of the host's pauses in the store ([`listened::Listened`]).
+const PAUSES: &str = "pauses";
 
 /// Counters of the core's own work since it was opened (the latency
 /// benchmark reads them to tell CPU, disk and transport apart).
@@ -602,6 +606,7 @@ impl Core {
     /// turns wait for their adapter's recovered evidence.
     pub fn open(store: Store, config: CoreConfig, now: Timestamp) -> Result<Self, CoreError> {
         let state = State::load(&store)?;
+        let listened = listened::Listened::stored(store.meta(PAUSES)?.as_deref());
         let outputs = config.adapter.outputs.as_ref();
         let output_root = outputs.and_then(|dir| Root::made(dir.as_ref()).ok());
         let mut core = Self {
@@ -621,7 +626,7 @@ impl Core {
             events: Vec::new(),
             dirty: BTreeSet::new(),
             now,
-            listening_since: now,
+            listened,
             ticks: 0,
             depth: 0,
             meta_writes: Vec::new(),
@@ -803,8 +808,12 @@ impl Core {
                 .iter()
                 .map(|(k, v)| (k.as_str(), v.clone())),
         );
+        if self.listened.unsaved {
+            meta.push((PAUSES, self.listened.text()?));
+        }
         self.store
             .commit(&docs, &self.file_writes, &meta, &self.events)?;
+        self.listened.unsaved = false;
         self.meta_writes.clear();
         self.file_writes.clear();
         self.dirty.clear();

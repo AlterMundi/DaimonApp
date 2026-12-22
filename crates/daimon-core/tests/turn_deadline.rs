@@ -808,11 +808,11 @@ impl TestClock {
 }
 
 /// A host whose worker was just given a turn.
-fn host_at_work() -> (daimon_core::host::Host, TestClock) {
+fn host_at_work(config: CoreConfig) -> (daimon_core::host::Host, TestClock) {
     let clock = TestClock(std::sync::Arc::new(std::sync::atomic::AtomicU64::new(
         1_000,
     )));
-    let core = daimon_core::Core::open(Store::memory().unwrap(), config(), clock.now()).unwrap();
+    let core = daimon_core::Core::open(Store::memory().unwrap(), config, clock.now()).unwrap();
     let mut host = daimon_core::host::Host::new(core, Box::new(Quiet), Box::new(clock.clone()));
     let now = host.now();
     host.core
@@ -878,35 +878,76 @@ fn has(host: &daimon_core::host::Host, frame: &str) -> bool {
 
 const INTERRUPT: &str = r#""op":"interrupt""#;
 
+/// The host listens for that long, coming back every second.
+fn listens(host: &mut daimon_core::host::Host, clock: &TestClock, ms: u64) {
+    for _ in 0..ms / 1_000 {
+        clock.advance(1_000);
+        host.step(std::time::Duration::ZERO).unwrap();
+    }
+}
+
 /// CI, 2026-12-22 (`uncertain_on_missing_outcome`): the host's disk stalled
 /// for four seconds as a turn began, and its first look at the clock after
 /// it interrupted a worker that had been given the turn a moment before. A
-/// machine that slept would do the same to every turn. The time the host did
-/// not listen is not the worker's silence; silence it did listen to still is.
+/// machine that slept would do the same to every turn. What the host did not
+/// listen to is not the worker's silence; what it did listen to is.
 #[test]
-fn a_host_that_did_not_listen_does_not_call_it_silence() {
-    let (mut host, clock) = host_at_work();
-    for _ in 0..3 {
-        clock.advance(3_600_000);
-        host.step(std::time::Duration::ZERO).unwrap();
-        assert!(!has(&host, INTERRUPT), "{:#?}", host.trace);
+fn a_long_suspension_does_not_cut_a_turn() {
+    let minutes = 60_000;
+    for (config, silence) in [
+        (config(), config().turn_deadline_ms),
+        (CoreConfig::default(), 30 * minutes),
+    ] {
+        let (mut host, clock) = host_at_work(config);
+        listens(&mut host, &clock, silence / 2);
+        for asleep in [31 * minutes, 13 * 60 * minutes] {
+            clock.advance(asleep);
+            host.step(std::time::Duration::ZERO).unwrap();
+            assert!(!has(&host, INTERRUPT), "{:#?}", host.trace);
+        }
+        listens(&mut host, &clock, silence / 2 - 1_000);
+        assert!(!has(&host, INTERRUPT), "too early: {:#?}", host.trace);
+        listens(&mut host, &clock, 1_000);
+        assert!(has(&host, INTERRUPT), "never: {:#?}", host.trace);
     }
-    // The deadline of `config()`, 10 s, heard in full.
-    for _ in 0..19 {
-        clock.advance(500);
-        host.step(std::time::Duration::ZERO).unwrap();
-    }
-    assert!(!has(&host, INTERRUPT), "too early: {:#?}", host.trace);
-    clock.advance(500);
-    host.step(std::time::Duration::ZERO).unwrap();
-    assert!(has(&host, INTERRUPT), "never: {:#?}", host.trace);
 }
 
-/// The same for the grace of a stop: the worker asked just before is not
-/// ended for what the host did not hear.
+/// Review of #1896: what the host listened between its pauses adds up, so a
+/// silent turn ends also on a host that is held again and again.
 #[test]
-fn a_host_that_did_not_listen_gives_a_stop_its_grace() {
-    let mut s = Sim::new();
+fn silence_adds_up_between_pauses() {
+    let config = CoreConfig {
+        turn_deadline_ms: 2_000,
+        ..config()
+    };
+    let wait = 25;
+    let steps = config.turn_deadline_ms / wait;
+    let (mut host, clock) = host_at_work(config);
+    for i in 1..=steps + 10 {
+        assert!(i <= steps || has(&host, INTERRUPT), "never");
+        assert!(i > steps || !has(&host, INTERRUPT), "cut at step {i}");
+        clock.advance(1_200 + wait);
+        host.step(std::time::Duration::from_millis(wait)).unwrap();
+    }
+}
+
+/// The core's host was held for that long.
+fn held(s: &mut Sim, ms: u64) {
+    s.now += ms;
+    let held = std::time::Duration::from_millis(ms);
+    s.core
+        .not_listening(daimon_core::ids::Timestamp(s.now), held);
+    s.advance(0);
+}
+
+/// Review of #1896: a pause does not begin the grace of a stop again.
+#[test]
+fn the_grace_of_a_stop_adds_up_between_pauses() {
+    let config = CoreConfig {
+        interrupt_grace_ms: 5_000,
+        ..config()
+    };
+    let mut s = Sim::with(config, Store::memory().unwrap(), caps());
     let sid = s.conversation("c1", "alpha");
     s.say("c1", "Work on it");
     let _ = s.start(&sid);
@@ -914,13 +955,54 @@ fn a_host_that_did_not_listen_gives_a_stop_its_grace() {
     s.core.stop(t, &c("c1"), &human()).unwrap();
     s.drain();
     assert!(asked_to_stop(&mut s, &sid));
-    s.now += 3_600_000;
-    s.core.not_listening(
-        daimon_core::ids::Timestamp(s.now),
-        std::time::Duration::from_secs(3_600),
+    held(&mut s, 3_600_000);
+    s.advance(4_000);
+    held(&mut s, 2_000);
+    s.advance(900);
+    assert_eq!(s.ended, [], "ended before its grace");
+    s.advance(100);
+    assert_eq!(s.ended, [sid]);
+}
+
+/// Review of #1896: the limit of a whole turn is the same before and after a
+/// sign of work, and after a restart.
+#[test]
+fn a_pause_does_not_count_for_the_limit_of_a_turn() {
+    let limited = || CoreConfig {
+        turn_max_ms: 30_000,
+        ..config()
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("core.sqlite");
+    let mut s = Sim::with(limited(), Store::open(&path).unwrap(), caps());
+    let sid = s.conversation("c1", "alpha");
+    s.say("c1", "loop");
+    let (turn, _) = s.start(&sid);
+    for _ in 0..3 {
+        s.advance(5_000);
+        work(&mut s, &sid, &turn);
+    }
+    held(&mut s, 10_000);
+    for _ in 0..2 {
+        s.advance(5_000);
+        work(&mut s, &sid, &turn);
+    }
+    s.advance(0);
+    assert!(
+        !asked_to_stop(&mut s, &sid),
+        "35 s, and 25 of them listened"
     );
-    s.advance(500);
-    assert_eq!(s.ended, [], "ended for time nobody listened");
-    s.advance(1_000);
-    assert_eq!(s.ended, [sid], "the grace, heard in full");
+    // Stored with the next thing that is.
+    s.conversation("c2", "alpha");
+    let now = s.now;
+    drop(s);
+    // The next worker is told to stop it only past the limit.
+    for (more, over) in [(4_000, false), (5_000, true)] {
+        let copy = dir.path().join(format!("{more}.sqlite"));
+        std::fs::copy(&path, &copy).unwrap();
+        let mut s = Sim::reopen(&copy, limited(), caps(), now);
+        s.advance(more);
+        s.boot(&sid);
+        assert_eq!(asked_to_stop(&mut s, &sid), over, "{more} ms later");
+    }
 }

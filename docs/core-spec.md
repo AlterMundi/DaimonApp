@@ -782,9 +782,10 @@ below the first) for the whole turn. The adapter repeats `work`, with no spend,
 about every 30 seconds while a tool runs or the model works without writing, so
 one silent tool of an hour is healthy; a dead worker is seen at once, a hung one
 or a harness silent with no tool running at the deadline, and a harness hung
-inside a tool only at `turn_max_ms`. Time the host itself did not listen (its
-disk stalled, the machine slept: more than a second between two steps) is not
-silence of the worker, and the deadlines move by as much. A turn stopped at its deadline delivers
+inside a tool only at `turn_max_ms`. All of it, and the grace of a stop, is
+time the host listened to its workers: one clock, which stands still while the
+host itself is held (its disk stalled, the machine slept: more than a second in
+which it did not come back to wait for them) and never goes back. A turn stopped at its deadline delivers
 what it had written (`interrupted {parts}`), once per destination and audience,
 and one notice per original, at its own full address (its message included) and
 for its audience, that says why and that it can be continued; a

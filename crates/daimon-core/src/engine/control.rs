@@ -1288,7 +1288,7 @@ impl Core {
                     originals: Vec::new(),
                     state: TurnState::Running,
                     started_at: self.now,
-                    deadline: self.turn_deadline(self.now),
+                    deadline: self.turn_deadline(),
                     interrupt_requested: None,
                     rest_requested: None,
                     progress: Vec::new(),
@@ -1549,9 +1549,9 @@ impl Core {
         let hook_due = self
             .hook_window
             .get(conversation)
-            .map(|at| at.plus(self.config.interrupt_grace_ms));
+            .is_some_and(|at| self.listened_since(*at) < self.config.interrupt_grace_ms);
         let hooked = self.link(sid).caps().native_goal.is_some();
-        if native_wake && hooked && hook_due.is_some_and(|due| due > self.now) {
+        if native_wake && hooked && hook_due {
             return;
         }
         // A step that ended uncertain or under reconciliation since it was

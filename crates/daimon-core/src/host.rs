@@ -90,8 +90,8 @@ pub struct Host {
     /// Checks that ended and whose end the core has not recorded yet
     /// ([`crate::report`]): only the record is retried, never the check.
     watched: PendingReports<Watched>,
-    /// When the last step looked at its deadlines ([`STALL`]).
-    stepped: Timestamp,
+    /// Until when what the host did is accounted for ([`Host::listened`]).
+    accounted: Timestamp,
 }
 
 /// The end of one check of a waiting goal's condition, as the host saw it.
@@ -152,9 +152,8 @@ impl HostHandle {
 }
 
 const TRACE_KEEP: usize = 400;
-/// A host that took longer than this between two steps was not listening to
-/// its workers: its disk stalled, or the machine slept. Their silence
-/// meanwhile is its own ([`Core::not_listening`]).
+/// Past this, what the host does without waiting for its workers is a pause:
+/// its disk stalled, or the machine slept ([`Core::not_listening`]).
 const STALL: Duration = Duration::from_secs(1);
 const RESTART_DELAY_MS: u64 = 100;
 /// How long the processes below a killed worker may take to end.
@@ -172,7 +171,7 @@ impl Host {
     /// A host around a core.
     pub fn new(core: Core, launcher: Box<dyn Launcher>, clock: Box<dyn Clock>) -> Self {
         let (tx, rx) = mpsc::channel();
-        let stepped = clock.now();
+        let accounted = clock.now();
         let mut host = Self {
             core,
             launcher,
@@ -190,7 +189,7 @@ impl Host {
             switch_end: SWITCH_END,
             watches: HashMap::new(),
             watched: PendingReports::new(),
-            stepped,
+            accounted,
         };
         host.apply();
         host
@@ -659,7 +658,9 @@ impl Host {
     /// Processes one inbound message (waiting at most `wait`), the restarts
     /// due, and a tick.
     pub fn step(&mut self, wait: Duration) -> Result<(), CoreError> {
-        match self.rx.recv_timeout(wait) {
+        let received = self.rx.recv_timeout(wait);
+        self.listened(wait);
+        match received {
             Ok(msg) => self.dispatch(msg),
             Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => {}
         }
@@ -687,17 +688,28 @@ impl Host {
                 self.resync.push(session);
             }
         }
-        let since = Duration::from_millis(now.0.saturating_sub(self.stepped.0));
-        if since > wait + STALL {
-            self.note(format!("!! not listening for {} ms", since.as_millis()));
-            self.core.not_listening(now, since);
-        }
+        // The clock may have moved since the last message.
+        let now = self.listened(Duration::ZERO);
         if let Err(e) = self.core.tick(now) {
             self.note(format!("!! tick: {e}"));
         }
-        self.stepped = now;
         self.apply();
         Ok(())
+    }
+
+    /// Accounts for the time since the last call, in which the host waited
+    /// for its workers for `wait` at most: what goes well past that is a
+    /// pause, and the wait itself is not. Returns the time now.
+    fn listened(&mut self, wait: Duration) -> Timestamp {
+        let now = self.now();
+        let since = Duration::from_millis(now.0.saturating_sub(self.accounted.0));
+        self.accounted = now;
+        let paused = since.saturating_sub(wait);
+        if paused > STALL {
+            self.note(format!("!! not listening for {} ms", paused.as_millis()));
+            self.core.not_listening(now, paused);
+        }
+        now
     }
 
     /// A core operation on behalf of a worker failed and was rolled back:
@@ -709,7 +721,7 @@ impl Host {
     }
 
     fn dispatch(&mut self, msg: Inbound) {
-        let now = self.now();
+        let now = self.listened(Duration::ZERO);
         match msg {
             Inbound::Event {
                 session,

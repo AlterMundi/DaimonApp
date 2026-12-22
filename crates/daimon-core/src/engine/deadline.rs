@@ -24,12 +24,41 @@ use crate::model::{
 type Place = (Surface, String, Audience, Option<OriginalId>);
 
 impl Core {
-    /// When a turn that started then, and shows work now, is asked to stop.
-    pub(crate) fn turn_deadline(&self, started: Timestamp) -> Timestamp {
-        let silence = self.config.turn_deadline_ms;
-        self.now
-            .plus(silence)
-            .min(started.plus(self.config.turn_max_ms.max(silence)))
+    /// When a turn that shows work now is asked to stop, if it falls silent
+    /// and the host listens until then ([`Core::time_is_over`]).
+    pub(crate) fn turn_deadline(&self) -> Timestamp {
+        self.now.plus(self.config.turn_deadline_ms)
+    }
+
+    /// How long the host has listened since then
+    /// ([`Listened`](super::listened::Listened)).
+    pub(crate) fn listened_since(&self, at: Timestamp) -> u64 {
+        self.listened.between(at, self.now)
+    }
+
+    /// The host heard none of its workers for the last `time`, until now.
+    pub fn not_listening(&mut self, now: Timestamp, time: Duration) {
+        let ms = u64::try_from(time.as_millis()).unwrap_or(u64::MAX);
+        self.listened.pause(now, ms);
+    }
+
+    /// Whether the time of a turn is over: to get ready, or else its silence
+    /// or its limit, all of them time the host listened.
+    pub(crate) fn time_is_over(&self, t: &Turn) -> bool {
+        let ready = t.state != TurnState::Preparing;
+        let time = if ready {
+            self.config.turn_deadline_ms
+        } else {
+            self.config.prepare_deadline_ms
+        };
+        let last = Timestamp(t.deadline.0.saturating_sub(time));
+        self.listened_since(last) >= time
+            || ready && self.listened_since(t.started_at) >= self.turn_max()
+    }
+
+    /// The limit of a whole turn, never below that of its silence.
+    fn turn_max(&self) -> u64 {
+        self.config.turn_max_ms.max(self.config.turn_deadline_ms)
     }
 
     /// An event that shows its turn at work moves the deadline. Kept in
@@ -66,29 +95,8 @@ impl Core {
         else {
             return;
         };
-        t.deadline = self.turn_deadline(t.started_at);
+        t.deadline = self.turn_deadline();
         self.put_turn_volatile(t);
-    }
-
-    /// The host did not listen to its workers for that long, until now. What
-    /// it did not hear is no silence of theirs: the running deadlines move by
-    /// as much, never past a whole one from now, and a stop asked before has
-    /// its grace again.
-    pub fn not_listening(&mut self, now: Timestamp, time: Duration) {
-        self.now = now;
-        self.listening_since = now;
-        let ms = u64::try_from(time.as_millis()).unwrap_or(u64::MAX);
-        let live: Vec<Turn> = self.live_turns().cloned().collect();
-        for mut t in live {
-            if t.interrupt_requested.is_none() {
-                let whole = match t.state {
-                    TurnState::Preparing => self.config.prepare_deadline_ms,
-                    _ => self.config.turn_deadline_ms,
-                };
-                t.deadline = t.deadline.plus(ms).min(now.plus(whole));
-                self.put_turn_volatile(t);
-            }
-        }
     }
 
     /// The status of a turn the deadline asked to stop; `None` when a human
@@ -98,8 +106,9 @@ impl Core {
             return None;
         };
         let silence = self.config.turn_deadline_ms;
-        let max = self.config.turn_max_ms.max(silence);
-        let reason = if max > silence && turn.started_at.plus(max) <= at {
+        let max = self.turn_max();
+        let whole = self.listened.between(turn.started_at, at);
+        let reason = if max > silence && whole >= max {
             format!("the turn reached the limit of {}", span(max))
         } else {
             format!("the turn showed no sign of work for {}", span(silence))
