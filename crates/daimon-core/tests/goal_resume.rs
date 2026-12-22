@@ -33,7 +33,11 @@ fn limited() -> CoreConfig {
 
 /// A goal a human set, after one answered human message, on a stored core.
 fn with_goal(path: &Path) -> (Sim, SessionId) {
-    let mut s = Sim::with(limited(), Store::open(path).unwrap(), caps());
+    with_goal_on(path, limited())
+}
+
+fn with_goal_on(path: &Path, config: CoreConfig) -> (Sim, SessionId) {
+    let mut s = Sim::with(config, Store::open(path).unwrap(), caps());
     let sid = s.conversation("c1", "alpha");
     s.say("c1", "start");
     s.serve(&sid, "started");
@@ -1037,4 +1041,71 @@ fn a_rest_ends_with_the_process() {
     assert_eq!(ask(&mut s, &sid), Err(ContinuationRefusal::Held));
     let mut s = restart(s, &path, &sid);
     assert!(resumed(&mut s, &sid).is_some(), "the core resumes the goal");
+}
+
+/// A goal at rest that was refused its next continuation.
+fn refused_at_rest(path: &Path, config: CoreConfig) -> (Sim, SessionId) {
+    let (mut s, sid) = with_goal_on(path, config);
+    let turn = ask(&mut s, &sid).expect("the goal continues");
+    rest(&mut s, 60_000);
+    s.complete(&sid, &turn, "step");
+    assert_eq!(ask(&mut s, &sid), Err(ContinuationRefusal::Held));
+    (s, sid)
+}
+
+/// The write that would end the rest at its time fails: the refused
+/// continuation is still owed, and the next tick starts it (review of #1888).
+#[test]
+fn a_failed_write_when_a_rest_expires_loses_no_continuation() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut s, sid) = refused_at_rest(&dir.path().join("core.db"), limited());
+    s.now += 60_001;
+    s.core.fail_next_commits(1);
+    assert!(s.core.tick(Timestamp(s.now)).is_err());
+    s.drain();
+    assert!(s.take_core_continuation(&sid).is_none());
+    s.advance(1_000);
+    assert!(s.take_core_continuation(&sid).is_some(), "it is lost");
+}
+
+/// The same when the rest is ended before its time (its file went).
+#[test]
+fn a_failed_write_when_a_rest_is_ended_loses_no_continuation() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut s, sid) = refused_at_rest(&dir.path().join("core.db"), limited());
+    let end = |s: &mut Sim| {
+        let t = s.t();
+        s.core.rest_goal(t, &c("c1"), None, String::new())
+    };
+    s.core.fail_next_commits(1);
+    assert!(end(&mut s).is_err());
+    end(&mut s).unwrap();
+    s.drain();
+    assert!(s.take_core_continuation(&sid).is_some(), "it is lost");
+}
+
+/// A human's voice still being written down when the rest ends goes before
+/// the goal: the entry accounts for its journal first (review of #1888).
+#[test]
+fn a_message_the_entry_holds_goes_before_the_goal_that_rested() {
+    let dir = tempfile::tempdir().unwrap();
+    let gated = CoreConfig {
+        ingress_gate: true,
+        ..limited()
+    };
+    let (mut s, sid) = refused_at_rest(&dir.path().join("core.db"), gated);
+    s.advance(60_001);
+    assert!(s.take_prepare(&sid).is_none(), "continued past the journal");
+    let heard = s.say("c1", "what I said while it rested");
+    let (turn, inputs) = s.start(&sid);
+    assert_eq!(
+        inputs.iter().map(|i| &i.original).collect::<Vec<_>>(),
+        [&heard]
+    );
+    s.complete(&sid, &turn, "answered");
+    assert!(s.take_prepare(&sid).is_none(), "before the account");
+    let t = s.t();
+    s.core.ingress_accounted(t, &c("c1")).unwrap();
+    s.drain();
+    assert!(ask(&mut s, &sid).is_ok(), "then the goal goes on");
 }
