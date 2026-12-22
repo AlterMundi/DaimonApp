@@ -39,8 +39,14 @@ pub(crate) enum Item {
     Read(Box<Option<Incoming>>, Option<String>),
     /// A request of an old-engine conversation (`receive_request`).
     Request(Box<SessionRequest>),
-    /// A conversation control (`stop`, `resume`), applied once.
+    /// A conversation control (`stop`), applied once.
     Control(String),
+    /// The paired human's Resume of the conversation (the author verified at
+    /// ingress), applied once and answered at `reply`, where it was asked.
+    Resume {
+        author: Author,
+        reply: ReturnAddress,
+    },
     /// The paired human's `/renew [REASON]` (the author verified at
     /// ingress), answered once at `reply`, where the command came from.
     Renew {
@@ -122,8 +128,11 @@ pub(crate) fn run(handle: &HostHandle, config: &Config, flag: &Arc<Flag>, gate: 
                 // A Stop never waits for the file of an earlier message, and
                 // nothing is read while the conversation is stopped.
                 let later = |op: &str| {
-                    let op = Item::Control(op.into());
-                    asked.as_slice().iter().find(|(_, i)| *i == op)
+                    asked.as_slice().iter().find(|(_, i)| match i {
+                        Item::Resume { .. } => op == "resume",
+                        Item::Control(c) => c == op,
+                        _ => false,
+                    })
                 };
                 let got = match now {
                     Some(Ok((true, _))) => {
@@ -309,16 +318,12 @@ fn apply(handle: &HostHandle, config: &Config, e: &JournalEntry, what: Item) -> 
                 .map(|_| ())
             })
         }
-        Item::Control(op) if op == "resume" => {
-            let author = human(config);
-            let reply = reply_of(config, e);
-            call(handle, move |core, now| {
-                core.apply_once(now, &key, |core, now| {
-                    resume_and_tell_goal(core, now, &conv, &author, reply)
-                })
-                .map(|_| ())
+        Item::Resume { author, reply } => call(handle, move |core, now| {
+            core.apply_once(now, &key, |core, now| {
+                resume_and_tell_goal(core, now, &conv, &author, reply)
             })
-        }
+            .map(|_| ())
+        }),
         Item::Control(op) => {
             let author = human(config);
             call(handle, move |core, now| {
@@ -502,9 +507,9 @@ fn goal_op(args: &str) -> Result<HumanGoal, String> {
             "The goal editor is not available here. Send /goal edit OBJECTIVE (or /goal OBJECTIVE) to change the objective. Nothing was changed."
                 .into(),
         ),
-        args => Ok(HumanGoal::Set(
-            args.strip_prefix("edit ").map_or(args, str::trim).to_owned(),
-        )),
+        // Only the keywords are folded: the objective is kept as written.
+        lower if lower.starts_with("edit ") => Ok(HumanGoal::Set(args[5..].trim().to_owned())),
+        _ => Ok(HumanGoal::Set(args.to_owned())),
     }
 }
 
@@ -526,6 +531,21 @@ fn goal_command(config: &Config, args: &str, author: Option<Author>, reply: Retu
         );
     }
     Item::Goal { author, op, reply }
+}
+
+/// The conversation's Resume from `author` (`None`: no sender the door
+/// carried), answered at `reply`. Only the paired human resumes it, recorded
+/// as theirs (it may resume the goal the Stop paused too): anyone else, or a
+/// sender that cannot be verified, is told so there, and the Stop and the
+/// goal stay as they are.
+fn resume_command(config: &Config, author: Option<Author>, reply: ReturnAddress) -> Item {
+    match author {
+        Some(author) if author == human(config) => Item::Resume { author, reply },
+        _ => Item::Tell(
+            reply,
+            "Only the paired human can resume this conversation. Nothing was changed.".into(),
+        ),
+    }
 }
 
 /// Who changed the goal, for the person reading the answer.
@@ -671,7 +691,7 @@ pub(crate) fn control(
         "stop" => {
             ledger::withdraw_requested_by(conv.as_str()).and_then(|()| core.stop(now, conv, author))
         }
-        "resume" => core.resume_or_tell(now, conv),
+        "resume" => core.resume_or_tell(now, conv, author.clone()),
         other => Err(CoreError::Rejected(format!("unknown control {other}"))),
     }
 }
@@ -682,7 +702,16 @@ pub(crate) fn item(config: &Config, e: &JournalEntry) -> Item {
     match (e.entry, e.kind) {
         (EntryPoint::Telegram, kind) => telegram(config, p, kind == IngressKind::Control),
         (_, IngressKind::Control) => match p["op"].as_str() {
-            Some(op @ ("stop" | "resume")) => Item::Control(op.into()),
+            Some("stop") => Item::Control("stop".into()),
+            // The human's Resume from the app, from the sender it names; no
+            // other entry point speaks for the human (Telegram's comes as a
+            // command, above).
+            Some("resume") if e.entry == EntryPoint::Web => {
+                resume_command(config, named_author(p), reply_of(config, e))
+            }
+            Some("resume") => {
+                Item::Refused("a resume from an entry point that names no paired human".into())
+            }
             // The human's renewal from the app, as Telegram's /renew: answered
             // where it was asked, from the sender it names. Only the app's own
             // entry point asks it (no other one speaks for the human).
@@ -847,7 +876,11 @@ fn web(config: &Config, p: &Value) -> Item {
     if no_files && p["voice"] != true {
         match text.trim() {
             "/stop" | "/interrupt" => return Item::Control("stop".into()),
-            "/resume" => return Item::Control("resume".into()),
+            "/resume" => {
+                let id = p["client_id"].as_str().filter(|id| !id.is_empty());
+                let reply = web_return(config, p, id).unwrap_or_else(|| home(config, None));
+                return resume_command(config, named_author(p), reply);
+            }
             t if t == "/renew" || t.starts_with("/renew ") => {
                 let id = p["client_id"].as_str().filter(|id| !id.is_empty());
                 return match web_return(config, p, id) {
@@ -1074,7 +1107,12 @@ fn telegram(config: &Config, u: &Value, control: bool) -> Item {
         let args = c["args"].as_str().unwrap_or_default().trim();
         return match (name.as_str(), args) {
             ("/stop" | "/interrupt", "") => Item::Control("stop".into()),
-            ("/resume", "") => Item::Control("resume".into()),
+            ("/resume", "") => {
+                let sender = m["from"]["id"].as_i64().map(|id| Author::Human {
+                    id: HumanId::new(id.to_string()),
+                });
+                resume_command(config, sender, self::home(config, m["message_id"].as_i64()))
+            }
             ("/renew", args) => {
                 let sender = m["from"]["id"].as_i64().map(|id| Author::Human {
                     id: HumanId::new(id.to_string()),

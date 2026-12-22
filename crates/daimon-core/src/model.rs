@@ -1270,6 +1270,11 @@ pub struct GoalWake {
     /// leaves it to the next one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turn: Option<TurnId>,
+    /// Armed because the goal became eligible to go on (set, replaced or
+    /// resumed), not because a wait ended: its continuation is the plain
+    /// one, and only a harness with a native goal runs it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub eligible: bool,
 }
 
 /// Why and until when a goal waits ([`Goal::waiting`]).

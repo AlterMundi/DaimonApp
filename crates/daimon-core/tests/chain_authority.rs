@@ -168,8 +168,18 @@ fn a_stop_after_the_result_arrived_ends_the_chain() {
     assert_eq!(to_gamma(&s), 0);
 }
 
-/// Starts a continuation of the current goal; its turn.
+/// The continuation of the current goal; its turn. A goal set on an idle
+/// conversation goes on in the core's own turn at once (no stop hook is to
+/// come); otherwise the harness's stop hook asks for it.
 fn continuation(s: &mut Sim, sid: &SessionId, revision: u64) -> TurnId {
+    if let Some((turn, _)) = s.take_prepare(sid) {
+        s.event(sid, AdapterEvent::Prepared { turn: turn.clone() });
+        assert!(
+            s.take_request(sid, |r| matches!(r, Request::Commit { .. }))
+                .is_some()
+        );
+        return turn;
+    }
     s.event(
         sid,
         AdapterEvent::ContinuationRequest {
@@ -301,6 +311,9 @@ fn a_consultation_request_lends_no_authority_at_the_destination() {
         .unwrap();
     assert_eq!(goal.revision, beta_goal.revision);
     s.drain();
+    // Beta's goal, set on an idle conversation, goes on at once.
+    let (own, _) = s.start(&beta);
+    s.complete(&beta, &own, "Beta's own step");
     let turn = continuation(&mut s, &alpha, goal.revision);
     opened(&consult(&mut s, &alpha, &turn, "c2"));
     s.complete(&alpha, &turn, "asking Beta");

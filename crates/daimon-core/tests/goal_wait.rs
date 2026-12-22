@@ -51,6 +51,11 @@ fn with_goal() -> (Sim, SessionId) {
 
 /// The harness asks to continue the current goal: the turn, or the refusal.
 fn ask(s: &mut Sim, sid: &SessionId) -> Result<TurnId, ContinuationRefusal> {
+    // A goal made eligible on an idle conversation went on in the core's
+    // own turn: that is its continuation.
+    if let Some(turn) = s.take_core_continuation(sid) {
+        return Ok(turn);
+    }
     let goal_revision = s.obs().goals[0].revision;
     s.event(
         sid,
@@ -410,12 +415,13 @@ fn a_pause_or_a_human_resume_ends_the_wait() {
     let t = s.t();
     s.core.resume_goal(t, &c("c1"), human()).unwrap();
     s.drain();
-    // The resumed goal goes on at once, in the core's own turn.
+    // The resumed goal goes on in the core's own turn, once the stop hook of
+    // the turn just served had its grace (1 s).
+    s.advance(1_000);
     let (turn, input) = woken(&mut s, &sid).expect("continued after the resume");
-    assert!(
-        input.text.contains("the goal was resumed"),
-        "{}",
-        input.text
+    assert_eq!(
+        input.text,
+        daimon_core::contract::continuation_prompt("ship it")
     );
     prepared_and_committed(&mut s, &sid, &turn);
     idle_outcome(&mut s, &sid, &turn);
@@ -426,8 +432,9 @@ fn a_pause_or_a_human_resume_ends_the_wait() {
     s.core.resume_goal(t, &c("c1"), human()).unwrap();
     s.drain();
     assert_eq!(waiting(&s), None);
-    // It goes on at once, in the core's own turn: no stop hook of an idle
-    // harness would ask.
+    // It goes on in the core's own turn after the grace: no stop hook of an
+    // idle harness would ask.
+    s.advance(1_000);
     let (_, input) = woken(&mut s, &sid).expect("continued");
     assert!(
         input.text.contains("a person resumed the goal"),
@@ -658,7 +665,16 @@ fn a_replaced_goal_never_receives_the_old_wake() {
             assert!(!input.text.contains("ship it"), "{}", input.text);
         }
     }
-    assert!(s.obs().goals[0].woken.is_none(), "the old wake is void");
+    // The old wake is void; the new goal's own (armed when it was set) is
+    // all that is left, carried by its continuation.
+    let g = &s.obs().goals[0];
+    assert!(
+        g.woken
+            .as_ref()
+            .is_none_or(|w| w.eligible && w.revision == g.revision),
+        "the old wake is void: {:?}",
+        g.woken
+    );
 }
 
 /// Finding 2: a pause between the wake turn's Prepare and its Prepared:

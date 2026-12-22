@@ -1,7 +1,7 @@
 //! A person's goal controls (`/goal`, `/goal pause|resume|clear|OBJECTIVE`)
 //! through [`Core::human_goal`]: a paused goal resumed by its human really
-//! goes on, on every harness family the entry serves (Codex's native goal
-//! held paused by its adapter, Claude's and Antigravity's stop hook), on an
+//! goes on, on every capability set the production adapters declare (a
+//! native goal its adapter holds paused, or a stop hook that asks), on an
 //! idle conversation, while a turn runs (once, never twice), in a stopped
 //! conversation (after its Resume), and after a restart.
 
@@ -13,16 +13,18 @@ use common::{Sim, c, config, human};
 use daimon_core::Store;
 use daimon_core::contract::{
     AdapterEvent, Capabilities, ContinuationDecision, ControllerOp, ControllerRefusal,
-    ControllerReply, InterruptSupport, NativeGoal, Request,
+    ControllerReply, InterruptSupport, NativeGoal, Request, continuation_prompt,
 };
 use daimon_core::engine::{GoalChange, HumanGoal};
 use daimon_core::ids::{RequestId, SessionId};
 use daimon_core::model::{Author, GoalStatus};
 
-/// The capabilities each production adapter declares (codex-contract
-/// app-server, claude-contract agent-sdk, antigravity-sdk sdk).
+/// The capabilities the production adapters declare: `held`, a native goal
+/// the adapter holds paused (turns start only through the core); `hooked`,
+/// a native goal whose stop hook asks for each continuation (two adapters
+/// declare exactly this set).
 fn family(name: &str) -> Capabilities {
-    let pause = name == "codex";
+    let pause = name == "held";
     Capabilities {
         resume: true,
         steer: true,
@@ -39,7 +41,7 @@ fn family(name: &str) -> Capabilities {
     }
 }
 
-const FAMILIES: [&str; 3] = ["codex", "claude", "antigravity"];
+const FAMILIES: [&str; 2] = ["held", "hooked"];
 
 /// A conversation that served one message, with a goal its human set and
 /// then paused, idle.
@@ -101,7 +103,10 @@ fn a_resumed_goal_goes_on_on_an_idle_conversation_on_every_family() {
         assert!(goal.paused_by.is_none());
         assert!(r.goes_on && !r.stopped && !r.running, "{fam}: {r:?}");
         let text = continued(&mut s, &sid).unwrap_or_else(|| panic!("{fam}: not continued"));
-        assert!(text.contains("the goal was resumed"), "{fam}: {text}");
+        assert!(
+            text.starts_with("Continue working on the goal"),
+            "{fam}: {text}"
+        );
         assert!(
             text.contains("Continue working on the goal: write"),
             "{fam}: {text}"
@@ -126,9 +131,8 @@ fn a_goal_resumed_while_a_turn_runs_goes_on_once_after_it() {
         // Nothing beside the running turn.
         assert!(s.take_prepare(&sid).is_none(), "{fam}");
         s.complete(&sid, &turn, "done meanwhile");
-        // The stop hook asks too. One of the two continues the goal, never
-        // both: the core's own continuation (then the hook is refused as
-        // busy) or the hook's (then it took the person's resume).
+        // Its stop hook asks right after it: the hook takes the person's
+        // resume, and the core starts no continuation of its own.
         let goal_revision = s.obs().goals[0].revision;
         s.event(
             &sid,
@@ -147,7 +151,7 @@ fn a_goal_resumed_while_a_turn_runs_goes_on_once_after_it() {
             })
         );
         assert!(
-            hook_went_on ^ core.is_some(),
+            hook_went_on && core.is_none(),
             "{fam}: hook {hook:?}, core {core:?}"
         );
         assert_eq!(continuations(&s), 1, "{fam}");
@@ -180,11 +184,25 @@ fn a_goal_resumed_while_a_turn_runs_goes_on_even_if_its_hook_never_asks() {
         let (mut s, sid) = paused(&dir.path().join("core.db"), fam);
         s.say("c1", "meanwhile");
         let (turn, _) = s.start(&sid);
-        resume(&mut s);
+        let r = resume(&mut s);
+        assert_eq!(r.change, GoalChange::Resumed);
+        assert!(r.running && r.goes_on, "{fam}: {r:?}");
+        // Nothing beside the running turn.
+        assert!(s.take_prepare(&sid).is_none(), "{fam}");
         s.complete(&sid, &turn, "done meanwhile");
-        s.advance(1_000);
+        // The turn's stop hook may still ask within the grace; it never does.
+        let grace = config().interrupt_grace_ms;
+        s.advance(grace / 2);
+        assert!(
+            s.take_prepare(&sid).is_none(),
+            "{fam}: within the hook's grace"
+        );
+        s.advance(grace);
         let text = continued(&mut s, &sid).unwrap_or_else(|| panic!("{fam}: not continued"));
-        assert!(text.contains("the goal was resumed"), "{fam}: {text}");
+        assert!(
+            text.starts_with("Continue working on the goal"),
+            "{fam}: {text}"
+        );
     }
 }
 
@@ -205,7 +223,10 @@ fn a_goal_resumed_in_a_stopped_conversation_goes_on_after_its_resume() {
         s.core.resume(t, &c("c1")).unwrap();
         s.drain();
         let text = continued(&mut s, &sid).unwrap_or_else(|| panic!("{fam}: not continued"));
-        assert!(text.contains("the goal was resumed"), "{fam}: {text}");
+        assert!(
+            text.starts_with("Continue working on the goal"),
+            "{fam}: {text}"
+        );
     }
 }
 
@@ -229,7 +250,10 @@ fn a_resumed_goal_goes_on_after_a_restart() {
         s.core.resume(t, &c("c1")).unwrap();
         s.drain();
         let text = continued(&mut s, &sid).unwrap_or_else(|| panic!("{fam}: not continued"));
-        assert!(text.contains("the goal was resumed"), "{fam}: {text}");
+        assert!(
+            text.starts_with("Continue working on the goal"),
+            "{fam}: {text}"
+        );
     }
 }
 
@@ -237,8 +261,8 @@ fn a_resumed_goal_goes_on_after_a_restart() {
 fn the_answers_say_what_happened() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("core.db");
-    let mut s = Sim::with(config(), Store::open(&path).unwrap(), family("claude"));
-    let sid = s.conversation("c1", "claude");
+    let mut s = Sim::with(config(), Store::open(&path).unwrap(), family("hooked"));
+    let sid = s.conversation("c1", "hooked");
     s.say("c1", "start");
     s.serve(&sid, "started");
     let op = |s: &mut Sim, op| {
@@ -259,13 +283,11 @@ fn the_answers_say_what_happened() {
     let r = op(&mut s, HumanGoal::Set("write".into()));
     assert_eq!(r.change, GoalChange::Set);
     assert_eq!(r.goal.as_ref().unwrap().updated_by, human());
-    // A goal set by its human starts, as the old engine's /goal did.
+    // A goal set by its human starts, as the old engine's /goal did (after
+    // the grace the stop hook of the turn just served has to ask).
+    s.advance(5_000);
     let (turn, inputs) = s.start(&sid);
-    assert!(
-        inputs[0].text.contains("a person set this goal"),
-        "{}",
-        inputs[0].text
-    );
+    assert_eq!(inputs[0].text, continuation_prompt("write"));
     assert_eq!(op(&mut s, HumanGoal::Resume).change, GoalChange::NotPaused);
     s.complete(&sid, &turn, "step");
     assert_eq!(op(&mut s, HumanGoal::Show).change, GoalChange::Shown);
@@ -316,7 +338,10 @@ fn the_session_manages_its_own_goal_whoever_paused_it() {
         assert_eq!(shown(&s, "resumed"), 1, "{fam}");
         // It goes on, on an idle conversation.
         let text = continued(&mut s, &sid).unwrap_or_else(|| panic!("{fam}: not continued"));
-        assert!(text.contains("the goal was resumed"), "{fam}: {text}");
+        assert!(
+            text.starts_with("Continue working on the goal"),
+            "{fam}: {text}"
+        );
         let turn = s
             .obs()
             .turns
@@ -347,7 +372,7 @@ fn the_session_manages_its_own_goal_whoever_paused_it() {
 }
 
 /// A goal the session sets while it is paused (by the human) is active and
-/// really continues on an idle conversation, Codex's included.
+/// really continues on an idle conversation, a held native goal included.
 #[test]
 fn a_paused_goal_the_session_replaces_goes_on_when_idle() {
     for fam in FAMILIES {
@@ -385,7 +410,7 @@ fn a_paused_goal_the_session_replaces_goes_on_when_idle() {
 #[test]
 fn a_stop_still_holds_the_session() {
     let dir = tempfile::tempdir().unwrap();
-    let (mut s, _sid) = paused(&dir.path().join("core.db"), "codex");
+    let (mut s, _sid) = paused(&dir.path().join("core.db"), "held");
     let t = s.t();
     s.core.stop(t, &c("c1"), &human()).unwrap();
     s.drain();
@@ -407,8 +432,8 @@ fn the_resume_lifts_what_the_stop_paused_and_only_that() {
     for paused_first in [false, true] {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("core.db");
-        let mut s = Sim::with(config(), Store::open(&path).unwrap(), family("codex"));
-        let sid = s.conversation("c1", "codex");
+        let mut s = Sim::with(config(), Store::open(&path).unwrap(), family("held"));
+        let sid = s.conversation("c1", "held");
         s.say("c1", "start");
         s.serve(&sid, "started");
         let t = s.t();
@@ -434,8 +459,308 @@ fn the_resume_lifts_what_the_stop_paused_and_only_that() {
             assert!(s.take_prepare(&sid).is_none());
         } else {
             assert_eq!(status, GoalStatus::Active);
+            // The stop hook of the turn just served may still ask: the core
+            // waits its grace, then goes on itself.
+            s.advance(5_000);
             let text = continued(&mut s, &sid).expect("the goal goes on");
-            assert!(text.contains("the goal was resumed"), "{text}");
+            assert!(text.starts_with("Continue working on the goal"), "{text}");
         }
+    }
+}
+
+// ---- SabioAstra's probes of #1881 (a864d500), kept as tests ----
+
+/// Probe of finding 2: the human pauses the goal while the conversation is
+/// stopped. That pause is theirs: the conversation's Resume lets the
+/// conversation run but not this goal, until it is resumed by itself.
+#[test]
+fn a_pause_during_a_stop_outlives_the_resume() {
+    for fam in FAMILIES {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("core.db");
+        let mut s = Sim::with(config(), Store::open(&path).unwrap(), family(fam));
+        let sid = s.conversation("c1", fam);
+        s.say("c1", "start");
+        s.serve(&sid, "started");
+        let t = s.t();
+        s.core
+            .set_goal(t, &c("c1"), "write".into(), human())
+            .unwrap();
+        s.drain();
+        // The hook of the turn just served takes the set goal.
+        s.event(
+            &sid,
+            AdapterEvent::ContinuationRequest {
+                request: RequestId::new("r"),
+                goal_revision: s.obs().goals[0].revision,
+            },
+        );
+        let _ = s.take_request(&sid, |r| matches!(r, Request::Continuation { .. }));
+        let live = s
+            .obs()
+            .turns
+            .into_iter()
+            .find(|t| t.continuation)
+            .unwrap()
+            .id;
+        s.complete(&sid, &live, "step");
+        let t = s.t();
+        s.core.stop(t, &c("c1"), &human()).unwrap();
+        s.drain();
+        let t = s.t();
+        let r = s
+            .core
+            .human_goal(t, &c("c1"), HumanGoal::Pause, human())
+            .unwrap();
+        assert_eq!(r.change, GoalChange::Paused, "{fam}");
+        s.drain();
+        let t = s.t();
+        s.core.resume_as(t, &c("c1"), human()).unwrap();
+        s.drain();
+        assert!(!s.core.stopped(&c("c1")), "{fam}: the conversation runs");
+        assert_eq!(s.core.goal(&c("c1")).unwrap().status, GoalStatus::Paused);
+        s.advance(5_000);
+        assert!(
+            s.take_prepare(&sid).is_none(),
+            "{fam}: the goal stays paused"
+        );
+        // Resumed by itself, it goes on.
+        resume(&mut s);
+        s.advance(5_000);
+        assert!(continued(&mut s, &sid).is_some(), "{fam}");
+    }
+}
+
+/// Probe of finding 3: a wait the core refuses changes nothing, not even on
+/// a paused goal: same revision, status and author, no sync, nothing starts.
+#[test]
+fn a_refused_wait_changes_nothing() {
+    use daimon_core::contract::WaitCondition;
+    for fam in FAMILIES {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut s, sid) = paused(&dir.path().join("core.db"), fam);
+        let before = s.core.goal(&c("c1")).unwrap().clone();
+        s.sent.clear();
+        let reply = session(
+            &mut s,
+            ControllerOp::GoalWait {
+                reason: "the file".into(),
+                on: WaitCondition::File {
+                    path: "relative/file".into(),
+                },
+                deadline_ms: None,
+                every_ms: None,
+            },
+        );
+        assert!(
+            matches!(reply, ControllerReply::Refused { .. }),
+            "{fam}: {reply:?}"
+        );
+        let after = s.core.goal(&c("c1")).unwrap().clone();
+        assert_eq!(after, before, "{fam}");
+        assert!(
+            !s.sent
+                .iter()
+                .any(|(_, r)| matches!(r, Request::GoalSync { .. })),
+            "{fam}: no sync"
+        );
+        s.advance(5_000);
+        assert!(s.take_prepare(&sid).is_none(), "{fam}");
+    }
+}
+
+/// Probe of finding 4 (second half): the session resumes or replaces its
+/// goal from inside an ordinary turn whose stop hook then never asks: the
+/// goal goes on exactly once after that turn, on every capability set.
+#[test]
+fn a_session_change_in_a_turn_goes_on_once_without_its_hook() {
+    for which in ["resume", "set"] {
+        for fam in FAMILIES {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut s, sid) = paused(&dir.path().join("core.db"), fam);
+            s.say("c1", "meanwhile");
+            let (turn, _) = s.start(&sid);
+            let op = match which {
+                "resume" => ControllerOp::GoalResume,
+                _ => ControllerOp::GoalSet {
+                    objective: "write more".into(),
+                },
+            };
+            s.event(
+                &sid,
+                AdapterEvent::ControllerCall {
+                    call: RequestId::new("k"),
+                    turn: Some(turn.clone()),
+                    op,
+                },
+            );
+            let reply = s.take_request(&sid, |r| matches!(r, Request::Controller { .. }));
+            assert!(
+                matches!(
+                    reply,
+                    Some(Request::Controller {
+                        reply: ControllerReply::Ok { .. },
+                        ..
+                    })
+                ),
+                "{which} {fam}: {reply:?}"
+            );
+            assert!(
+                s.take_prepare(&sid).is_none(),
+                "{which} {fam}: beside the turn"
+            );
+            s.complete(&sid, &turn, "done meanwhile");
+            s.advance(5_000);
+            assert!(
+                continued(&mut s, &sid).is_some(),
+                "{which} {fam}: not continued"
+            );
+            s.advance(60_000);
+            assert!(s.take_prepare(&sid).is_none(), "{which} {fam}: twice");
+            assert_eq!(continuations(&s), 1, "{which} {fam}");
+        }
+    }
+}
+
+// ---- the property over goal transitions ----
+
+/// One goal operation, by the human or by the session.
+#[derive(Debug, Clone)]
+enum GoalOp {
+    HumanSet,
+    HumanPause,
+    HumanResume,
+    HumanClear,
+    SessionSet,
+    SessionPause,
+    SessionResume,
+    SessionClear,
+}
+
+fn goal_op() -> impl proptest::strategy::Strategy<Value = GoalOp> {
+    use proptest::prelude::*;
+    prop_oneof![
+        Just(GoalOp::HumanSet),
+        Just(GoalOp::HumanPause),
+        Just(GoalOp::HumanResume),
+        Just(GoalOp::HumanClear),
+        Just(GoalOp::SessionSet),
+        Just(GoalOp::SessionPause),
+        Just(GoalOp::SessionResume),
+        Just(GoalOp::SessionClear),
+    ]
+}
+
+fn apply(s: &mut Sim, op: &GoalOp, n: usize) {
+    let human_op = |s: &mut Sim, op| {
+        let t = s.t();
+        s.core.human_goal(t, &c("c1"), op, human()).unwrap();
+        s.drain();
+    };
+    match op {
+        GoalOp::HumanSet => human_op(s, HumanGoal::Set(format!("objective {n}"))),
+        GoalOp::HumanPause => human_op(s, HumanGoal::Pause),
+        GoalOp::HumanResume => human_op(s, HumanGoal::Resume),
+        GoalOp::HumanClear => human_op(s, HumanGoal::Clear),
+        GoalOp::SessionSet => {
+            session(
+                s,
+                ControllerOp::GoalSet {
+                    objective: format!("own objective {n}"),
+                },
+            );
+        }
+        GoalOp::SessionPause => {
+            session(s, ControllerOp::GoalPause);
+        }
+        GoalOp::SessionResume => {
+            session(s, ControllerOp::GoalResume);
+        }
+        GoalOp::SessionClear => {
+            session(s, ControllerOp::GoalClear);
+        }
+    }
+}
+
+/// What the goal is owed once the conversation is idle: one continuation
+/// when it is active, none otherwise.
+fn owed(s: &Sim) -> usize {
+    usize::from(
+        s.core
+            .goal(&c("c1"))
+            .is_some_and(|g| g.status == GoalStatus::Active),
+    )
+}
+
+/// After the ops, the conversation idle and the hook silent: exactly what
+/// is owed starts, and nothing more after it.
+fn settle_and_count(s: &mut Sim, sid: &SessionId) -> usize {
+    s.advance(5_000);
+    let mut started = 0;
+    while let Some(turn) = s.take_core_continuation(sid) {
+        started += 1;
+        s.complete(sid, &turn, "step");
+        s.advance(60_000);
+    }
+    started
+}
+
+proptest::proptest! {
+    #![proptest_config(proptest::prelude::ProptestConfig::with_cases(48))]
+
+    /// Any sequence of human and session operations during an ordinary turn
+    /// whose stop hook never asks: once the turn ended, an active goal gets
+    /// exactly one continuation, a paused or cleared one none.
+    #[test]
+    fn any_goal_operations_during_a_turn_leave_one_continuation_if_active(
+        ops in proptest::collection::vec(goal_op(), 0..8),
+        held in proptest::bool::ANY,
+    ) {
+        let fam = if held { "held" } else { "hooked" };
+        let dir = tempfile::tempdir().unwrap();
+        let (mut s, sid) = paused(&dir.path().join("core.db"), fam);
+        s.say("c1", "meanwhile");
+        let (turn, _) = s.start(&sid);
+        for (n, op) in ops.iter().enumerate() {
+            apply(&mut s, op, n);
+        }
+        proptest::prop_assert!(s.take_prepare(&sid).is_none(), "beside the turn");
+        s.complete(&sid, &turn, "done meanwhile");
+        let want = owed(&s);
+        proptest::prop_assert_eq!(settle_and_count(&mut s, &sid), want, "{:?}", ops);
+    }
+
+    /// The same while the conversation is stopped, then resumed by its
+    /// human: nothing starts while stopped; after the Resume, an active goal
+    /// gets exactly one continuation, a paused or cleared one none.
+    #[test]
+    fn any_goal_operations_during_a_stop_leave_one_continuation_if_active(
+        ops in proptest::collection::vec(goal_op(), 0..8),
+        active_at_stop in proptest::bool::ANY,
+        held in proptest::bool::ANY,
+    ) {
+        let fam = if held { "held" } else { "hooked" };
+        let dir = tempfile::tempdir().unwrap();
+        let (mut s, sid) = paused(&dir.path().join("core.db"), fam);
+        if active_at_stop {
+            resume(&mut s);
+            s.advance(5_000);
+            if let Some(turn) = s.take_core_continuation(&sid) {
+                s.complete(&sid, &turn, "step");
+            }
+        }
+        let t = s.t();
+        s.core.stop(t, &c("c1"), &human()).unwrap();
+        s.drain();
+        for (n, op) in ops.iter().enumerate() {
+            apply(&mut s, op, n);
+        }
+        s.advance(60_000);
+        proptest::prop_assert!(s.take_prepare(&sid).is_none(), "while stopped");
+        let t = s.t();
+        s.core.resume_as(t, &c("c1"), human()).unwrap();
+        s.drain();
+        let want = owed(&s);
+        proptest::prop_assert_eq!(settle_and_count(&mut s, &sid), want, "{:?}", ops);
     }
 }

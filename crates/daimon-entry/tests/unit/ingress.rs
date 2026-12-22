@@ -87,7 +87,12 @@ fn stops_from_a_command_or_a_typed_stop_order_are_controls() {
                 update("/resume@bot")
             )
         ),
-        Item::Control("resume".into())
+        Item::Resume {
+            author: Author::Human {
+                id: HumanId::new("100")
+            },
+            reply: home(&c, Some(41)),
+        }
     );
     assert_eq!(
         item(
@@ -171,6 +176,7 @@ fn the_old_engines_recognition_is_applied_as_it_is() {
             ),
         );
         match want {
+            Some("resume") => assert!(matches!(got, Item::Resume { .. }), "{text}: {got:?}"),
             Some(op) => assert_eq!(got, Item::Control(op.into()), "{text}"),
             None => assert!(matches!(&got, Item::Unavailable(_)), "{text}: {got:?}"),
         }
@@ -359,25 +365,25 @@ fn a_typed_app_control_is_a_control() {
             &entry(
                 EntryPoint::Web,
                 IngressKind::Human,
-                json!({"text": text, "client_id": "c"}),
+                json!({"text": text, "client_id": "c", "author": 100}),
             ),
         )
     };
-    assert_eq!(ask("/resume"), Item::Control("resume".into()));
+    assert!(matches!(ask("/resume"), Item::Resume { .. }));
     assert_eq!(ask(" /stop "), Item::Control("stop".into()));
     assert_eq!(ask("/interrupt"), Item::Control("stop".into()));
     assert!(matches!(ask("siguiente"), Item::Original(_)));
-    assert_eq!(
+    assert!(matches!(
         item(
             &config(),
             &entry(
                 EntryPoint::Web,
                 IngressKind::Control,
-                json!({"op": "resume"})
+                json!({"op": "resume", "author": 100})
             )
         ),
-        Item::Control("resume".into())
-    );
+        Item::Resume { .. }
+    ));
     // SabioAstra r6 #1797-2: an interruption names the instant it was
     // asked, never a conversation Stop.
     assert_eq!(
@@ -973,6 +979,46 @@ fn goal_arguments_are_read_as_the_old_engine_reads_them() {
     assert!(goal(&"x".repeat(4_001)).is_err());
 }
 
+/// `SabioAstra` #1881-5: only the keywords are folded; the objective is kept
+/// exactly as written, through each route (Telegram, typed in the app, the
+/// app's control).
+#[test]
+fn the_objective_keeps_its_case_on_every_route() {
+    let c = config();
+    let set = |i: Item| match i {
+        Item::Goal {
+            op: HumanGoal::Set(objective),
+            ..
+        } => objective,
+        other => panic!("{other:?}"),
+    };
+    for (args, want) in [
+        ("Check /Data/Foo", "Check /Data/Foo"),
+        ("EDIT Check /Data/Foo ", "Check /Data/Foo"),
+        ("edit  Ship README.md", "Ship README.md"),
+    ] {
+        assert_eq!(set(telegram_goal(args, Some(100))), want, "telegram {args}");
+        let typed = item(
+            &c,
+            &entry(
+                EntryPoint::Web,
+                IngressKind::Human,
+                json!({"text": format!("/goal {args}"), "client_id": "c", "author": 100}),
+            ),
+        );
+        assert_eq!(set(typed), want, "typed {args}");
+        let control = item(
+            &c,
+            &entry(
+                EntryPoint::Web,
+                IngressKind::Control,
+                json!({"op": "goal", "args": args, "client_id": "c", "author": 100}),
+            ),
+        );
+        assert_eq!(set(control), want, "control {args}");
+    }
+}
+
 /// Only the paired human changes the goal; another person, or a sender the
 /// door did not carry, is told where they asked and nothing changes. Anyone
 /// may see it. From the app: the sender the item names, never a default.
@@ -1183,4 +1229,72 @@ fn the_goal_answers_say_what_happened() {
         ))
         .starts_with("Nothing was paused")
     );
+}
+
+/// `SabioAstra` #1881-1: the conversation's Resume (which may resume the goal
+/// the Stop paused) needs the paired human's evidence on every door: the
+/// Telegram sender, the author the app names. Anyone else, or no sender, is
+/// told, and nothing changes; no other entry point speaks for the human.
+#[test]
+fn only_the_paired_human_resumes() {
+    use daimon_core::model::Surface;
+    let c = config();
+    let tg = |from: Option<i64>| {
+        let mut u = recognized_update("/resume", json!({"command": "/resume", "args": ""}));
+        match from {
+            Some(id) => u["message"]["from"]["id"] = json!(id),
+            None => {
+                u["message"].as_object_mut().map(|m| m.remove("from"));
+            }
+        }
+        item(&c, &entry(EntryPoint::Telegram, IngressKind::Control, u))
+    };
+    let typed = |author: Value| {
+        let mut p = json!({"text": "/resume", "client_id": "c"});
+        if !author.is_null() {
+            p["author"] = author;
+        }
+        item(&c, &entry(EntryPoint::Web, IngressKind::Human, p))
+    };
+    let control = |at: EntryPoint, author: Value| {
+        let mut p = json!({"op": "resume"});
+        if !author.is_null() {
+            p["author"] = author;
+        }
+        item(&c, &entry(at, IngressKind::Control, p))
+    };
+    let paired = Author::Human {
+        id: HumanId::new("100"),
+    };
+    let told = |i: &Item| matches!(i, Item::Tell(_, text) if text.starts_with("Only the paired human can resume"));
+    // The paired human, recorded as theirs and answered where they asked.
+    assert_eq!(
+        tg(Some(100)),
+        Item::Resume {
+            author: paired.clone(),
+            reply: home(&c, Some(41)),
+        }
+    );
+    assert!(matches!(typed(json!(100)), Item::Resume { author, reply }
+        if author == paired && reply.surface == Surface::Web));
+    assert!(
+        matches!(control(EntryPoint::Web, json!("100")), Item::Resume { author, .. }
+        if author == paired)
+    );
+    // Anyone else, or no sender: told, nothing changes.
+    for i in [
+        tg(Some(999)),
+        tg(None),
+        typed(json!(999)),
+        typed(Value::Null),
+        control(EntryPoint::Web, json!(999)),
+        control(EntryPoint::Web, Value::Null),
+    ] {
+        assert!(told(&i), "{i:?}");
+    }
+    // No other entry point names the paired human.
+    assert!(matches!(
+        control(EntryPoint::Mailbox, json!(100)),
+        Item::Refused(_)
+    ));
 }

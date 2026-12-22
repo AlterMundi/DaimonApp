@@ -101,6 +101,11 @@ fn publish(s: &mut Sim, notices: bool) {
 
 /// The harness asks to continue the current goal; the turn, or the refusal.
 fn ask(s: &mut Sim, sid: &SessionId) -> Result<TurnId, ContinuationRefusal> {
+    // A goal made eligible on an idle conversation went on in the core's
+    // own turn: that is its continuation.
+    if let Some(turn) = s.take_core_continuation(sid) {
+        return Ok(turn);
+    }
     let goal_revision = s.obs().goals[0].revision;
     s.event(
         sid,
@@ -1070,9 +1075,9 @@ fn a_goal_the_session_set_itself_is_paused_at_fifty() {
     let mut s = brake_only();
     let sid = with_goal(&mut s);
     work_times(&mut s, &sid, 60, Some(true));
-    // Each replacement from outside any turn starts its own continuation
-    // (counted), then the stop hook's: two of the fifty per round.
-    for _ in 0..25 {
+    // Each replacement goes on once (counted): in the core's own turn once
+    // the stop hook's grace has passed. One of the fifty per round.
+    for _ in 0..50 {
         set_own_goal(&mut s);
         work_times(&mut s, &sid, 1, Some(true));
     }
@@ -1217,4 +1222,58 @@ fn a_stop_still_holds_routine_attention() {
     let (turn, inputs) = s.start(&sid);
     assert!(inputs[0].text.contains("alert"));
     s.complete(&sid, &turn, "seen");
+}
+
+/// Probe of #1881 finding 4: the human resumes a goal the brake alone held
+/// (still active), with no turn running: it goes on exactly once, in the
+/// core's own turn, and nothing more after it.
+#[test]
+fn a_human_resume_of_a_braked_goal_goes_on_once() {
+    use daimon_core::engine::{GoalChange, HumanGoal};
+    let mut s = sim(caps());
+    let sid = with_goal(&mut s);
+    continue_times(&mut s, &sid, LIMIT);
+    assert_eq!(ask(&mut s, &sid), Err(ContinuationRefusal::Braked));
+    s.advance(60_000);
+    assert!(s.take_prepare(&sid).is_none(), "braked");
+    let t = s.t();
+    let r = s
+        .core
+        .human_goal(t, &c("c1"), HumanGoal::Resume, human())
+        .unwrap();
+    s.drain();
+    assert_eq!(r.change, GoalChange::Resumed);
+    s.advance(5_000);
+    let turn = s.take_core_continuation(&sid).expect("it goes on");
+    s.complete(&sid, &turn, "step");
+    s.advance(60_000);
+    assert!(s.take_prepare(&sid).is_none(), "once");
+}
+
+/// The arbiter (2026-12-22): the session resuming a goal the brake stopped
+/// does not reset the brake's counters. The brake still binds, nothing
+/// starts, and the human is told so once.
+#[test]
+fn a_session_resume_of_a_braked_goal_keeps_the_brake() {
+    let mut s = sim(caps());
+    let sid = with_goal(&mut s);
+    continue_times(&mut s, &sid, LIMIT);
+    assert_eq!(ask(&mut s, &sid), Err(ContinuationRefusal::Braked));
+    let reply = by_token(&mut s, ControllerOp::GoalResume);
+    assert!(matches!(reply, ControllerReply::Ok { .. }), "{reply:?}");
+    let told = s
+        .obs()
+        .deliveries
+        .iter()
+        .filter(|d| d.text.starts_with("The loop brake still holds this goal"))
+        .count();
+    assert_eq!(told, 1);
+    s.advance(60_000);
+    assert!(s.take_prepare(&sid).is_none(), "the brake binds");
+    assert_eq!(ask(&mut s, &sid), Err(ContinuationRefusal::Braked));
+    // A human's message lifts it, as before.
+    s.say("c1", "go on");
+    let (turn, _) = s.start(&sid);
+    s.complete(&sid, &turn, "ok");
+    assert!(ask(&mut s, &sid).is_ok());
 }

@@ -1175,6 +1175,12 @@ fn stale_or_paused_goal(a: &AdapterSpec, p: &str, c: &Capabilities) -> Outcome {
     let human = Author::Human {
         id: HumanId::new(HUMAN),
     };
+    let old = x
+        .obs()
+        .goals
+        .iter()
+        .find(|g| g.conversation.as_str() == "c1")
+        .map(|g| g.revision);
     x.core()
         .set_goal(
             Timestamp::now(),
@@ -1186,7 +1192,12 @@ fn stale_or_paused_goal(a: &AdapterSpec, p: &str, c: &Capabilities) -> Outcome {
     x.apply();
     x.idle(1_000)?;
     let o = x.obs();
-    let stale = continuation_turns(&o, "c1");
+    let stale = o
+        .turns
+        .iter()
+        .filter(|t| t.continuation && t.conversation.as_str() == "c1")
+        .filter(|t| old.is_some() && t.goal_revision == old)
+        .count();
     // A continuation may follow the new revision; none may carry the old one.
     let events = x
         .core()

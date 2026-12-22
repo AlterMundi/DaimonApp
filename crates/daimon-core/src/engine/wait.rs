@@ -164,6 +164,11 @@ impl Core {
         };
         let line = wait.describe();
         g.waiting = Some(wait);
+        // The goal chose to wait: the wake armed when it became eligible is
+        // spent; what ends the wait wakes it.
+        if g.woken.as_ref().is_some_and(|w| w.eligible) {
+            g.woken = None;
+        }
         self.put_goal(g);
         // Nothing continues a waiting goal: not the core's own resume either.
         self.resume.remove(conversation);
@@ -220,12 +225,18 @@ impl Core {
         else {
             return;
         };
-        let earlier = g.woken.take().filter(|w| w.revision == g.revision);
+        // A wake of the same revision adds its evidence; one armed only
+        // because the goal became eligible is replaced by what woke it now.
+        let earlier = g
+            .woken
+            .take()
+            .filter(|w| w.revision == g.revision && !w.eligible);
         let wake = match earlier {
             Some(w) => GoalWake {
                 evidence: format!("{}; then {evidence}", w.evidence),
                 due: w.due.min(due),
                 native: w.native && native,
+                eligible: false,
                 ..w
             },
             None => GoalWake {
@@ -235,6 +246,7 @@ impl Core {
                 due,
                 native,
                 turn: None,
+                eligible: false,
             },
         };
         g.woken = Some(wake);
@@ -274,7 +286,7 @@ impl Core {
     /// the goal, why it had waited, and the goal.
     pub(crate) fn wake_prompt(&self, conversation: &ConversationId) -> Option<String> {
         let g = self.state.goals.get(conversation)?;
-        let w = binding(g)?;
+        let w = binding(g).filter(|w| !w.eligible)?;
         Some(format!(
             "[core] The goal's wait is over: {}. It waited because: {}.\n\n{}\n\n\
              If you still have to wait for something, call goal_wait with what should wake \
@@ -283,6 +295,15 @@ impl Core {
             w.reason,
             continuation_prompt(&g.objective)
         ))
+    }
+
+    /// Whether a wake binds the conversation's goal.
+    pub(crate) fn wake_binds(&self, conversation: &ConversationId) -> bool {
+        self.state
+            .goals
+            .get(conversation)
+            .and_then(binding)
+            .is_some()
     }
 
     /// The core's continuation that carries the wake started.
@@ -745,16 +766,10 @@ impl Core {
         if !active {
             return refused(ControllerRefusal::NoGoal);
         }
+        if let Some(why) = self.wait_refusal(reason, &on, deadline_ms) {
+            return refused(why);
+        }
         let reason = reason.trim();
-        if reason.is_empty()
-            || reason.chars().count() > REASON_MAX
-            || reason.chars().any(char::is_control)
-        {
-            return refused(ControllerRefusal::InvalidArguments);
-        }
-        if deadline_ms.is_some_and(|d| !(1_000..=LONGEST).contains(&d)) {
-            return refused(ControllerRefusal::InvalidArguments);
-        }
         let Some(on) = self.wake_on(on) else {
             return refused(ControllerRefusal::InvalidArguments);
         };
@@ -776,6 +791,23 @@ impl Core {
             consultation: None,
             topic: None,
         }
+    }
+
+    /// Why a `goal_wait` call's arguments are refused, checked before
+    /// anything changes; `None` when they are acceptable.
+    pub(crate) fn wait_refusal(
+        &self,
+        reason: &str,
+        on: &WaitCondition,
+        deadline_ms: Option<u64>,
+    ) -> Option<ControllerRefusal> {
+        let reason = reason.trim();
+        let bad = reason.is_empty()
+            || reason.chars().count() > REASON_MAX
+            || reason.chars().any(char::is_control)
+            || deadline_ms.is_some_and(|d| !(1_000..=LONGEST).contains(&d))
+            || self.wake_on(on.clone()).is_none();
+        bad.then_some(ControllerRefusal::InvalidArguments)
     }
 
     /// A call's condition, made absolute; `None` when it is not acceptable.
