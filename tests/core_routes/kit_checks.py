@@ -1633,6 +1633,29 @@ def k20():
     codex_turns(body)
 
 
+def k20_revived():
+    """Codex starts again and refuses to resume the thread: the turn goes to
+    no process without it, and the next one to a new process that has it."""
+    def body(w, state, ws, native):
+        runs(w, 't1', 'One')
+        held = pathlib.Path(state) / 'writer-held'
+        held.write_text('2')
+        native_killed(state)
+        time.sleep(0.5)  # the adapter has seen its harness end
+        for tid in ('t2', 't3'):
+            for r in turn(tid, 'Two'):
+                w.send(r)
+            out = w.wait('outcome', 20)
+            assert out and out['turn'] == tid and out['result'] == {
+                'result': 'refused_before_work', 'reason': 'unavailable', 'reset': None}, out
+            assert not [p for p in below(w.p.pid) if started_at(p[0])], 'a process without the thread is left'
+        assert held.read_text() == '0'
+        runs(w, 't4', 'Two')
+        [record] = [json.loads(p.read_text()) for p in pathlib.Path(state).glob('native-*.json')]
+        assert record['id'] == native and sum('Two' in h['text'] for h in record['history']) == 1, record
+    codex_turns(body)
+
+
 def ends(state):
     """The marked turns that a fixture harness ran to their end."""
     path = pathlib.Path(state) / 'soak-events.jsonl'
@@ -4304,6 +4327,7 @@ def main():
                      ('K17 an agent that can only be steered is asked for words once, then the core is told', k17),
                      ('K18 a Codex without our hook is steered for its words', k18),
                      ('K20 a thread its last app-server still holds is waited for', k20),
+                     ('K20 a thread refused to a new app-server gets no turn before it is resumed', k20_revived),
                      ('K21 a frozen owner is ended before its session opens again, a live one never', k21),
                      ('K22 nothing a dead worker or core left works beside the next worker', k22),
                      ('K23 a Codex approval request is declined', k23),
