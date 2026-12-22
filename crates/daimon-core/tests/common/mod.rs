@@ -444,6 +444,28 @@ impl Sim {
         }
     }
 
+    /// The core's own continuation of the goal, when it started one (a goal
+    /// made eligible on an idle conversation goes on at once): prepared and
+    /// committed; its turn.
+    #[allow(dead_code)]
+    pub fn take_core_continuation(&mut self, sid: &SessionId) -> Option<TurnId> {
+        let pos = self.sent.iter().position(|(s, r)| {
+            s == sid
+                && matches!(r, Request::Prepare { inputs, .. }
+                    if inputs.iter().any(|i| i.author == "core"))
+        })?;
+        let Request::Prepare { turn, .. } = self.sent.remove(pos).1 else {
+            return None;
+        };
+        self.event(sid, AdapterEvent::Prepared { turn: turn.clone() });
+        let committed = self.take_request(
+            sid,
+            |r| matches!(r, Request::Commit { turn: t } if *t == turn),
+        );
+        assert!(committed.is_some(), "commit after prepared");
+        Some(turn)
+    }
+
     pub fn take_request(
         &mut self,
         sid: &SessionId,

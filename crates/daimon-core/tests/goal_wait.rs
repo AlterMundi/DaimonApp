@@ -51,6 +51,11 @@ fn with_goal() -> (Sim, SessionId) {
 
 /// The harness asks to continue the current goal: the turn, or the refusal.
 fn ask(s: &mut Sim, sid: &SessionId) -> Result<TurnId, ContinuationRefusal> {
+    // A goal made eligible on an idle conversation went on in the core's
+    // own turn: that is its continuation.
+    if let Some(turn) = s.take_core_continuation(sid) {
+        return Ok(turn);
+    }
     let goal_revision = s.obs().goals[0].revision;
     s.event(
         sid,
@@ -356,7 +361,9 @@ fn a_deadline_wakes_a_wait_anyway() {
     );
 }
 
-/// No active goal, a paused one, or arguments out of bounds: refused.
+/// No goal, or arguments out of bounds: refused. A paused goal waits too:
+/// the session manages its own goal whatever its state (Nicolás,
+/// 2026-12-22), so `goal_wait` resumes it to wait.
 #[test]
 fn goal_wait_needs_an_active_goal_and_sane_arguments() {
     let mut s = Sim::with(cfg(), Store::memory().unwrap(), caps());
@@ -389,10 +396,10 @@ fn goal_wait_needs_an_active_goal_and_sane_arguments() {
     let t = s.t();
     s.core.pause_goal(t, &c("c1"), &human()).unwrap();
     s.drain();
-    assert_eq!(
-        refused(wait(&mut s, WaitCondition::Message, None)),
-        ControllerRefusal::Paused
-    );
+    let reply = wait(&mut s, WaitCondition::Message, None);
+    assert!(matches!(reply, ControllerReply::Ok { .. }), "{reply:?}");
+    assert!(waiting(&s).is_some());
+    assert_eq!(s.obs().goals[0].paused_by, None);
 }
 
 /// A pause ends the wait (the human decides what comes next); so does the
@@ -408,14 +415,26 @@ fn a_pause_or_a_human_resume_ends_the_wait() {
     let t = s.t();
     s.core.resume_goal(t, &c("c1"), human()).unwrap();
     s.drain();
+    // The resumed goal goes on in the core's own turn, once the stop hook of
+    // the turn just served had its grace (1 s).
+    s.advance(1_000);
+    let (turn, input) = woken(&mut s, &sid).expect("continued after the resume");
+    assert_eq!(
+        input.text,
+        daimon_core::contract::continuation_prompt("ship it")
+    );
+    prepared_and_committed(&mut s, &sid, &turn);
+    idle_outcome(&mut s, &sid, &turn);
+    s.drain();
     wait(&mut s, WaitCondition::Message, None);
     assert_eq!(ask(&mut s, &sid), Err(ContinuationRefusal::Waiting));
     let t = s.t();
     s.core.resume_goal(t, &c("c1"), human()).unwrap();
     s.drain();
     assert_eq!(waiting(&s), None);
-    // It goes on at once, in the core's own turn: no stop hook of an idle
-    // harness would ask.
+    // It goes on in the core's own turn after the grace: no stop hook of an
+    // idle harness would ask.
+    s.advance(1_000);
     let (_, input) = woken(&mut s, &sid).expect("continued");
     assert!(
         input.text.contains("a person resumed the goal"),
@@ -646,7 +665,16 @@ fn a_replaced_goal_never_receives_the_old_wake() {
             assert!(!input.text.contains("ship it"), "{}", input.text);
         }
     }
-    assert!(s.obs().goals[0].woken.is_none(), "the old wake is void");
+    // The old wake is void; the new goal's own (armed when it was set) is
+    // all that is left, carried by its continuation.
+    let g = &s.obs().goals[0];
+    assert!(
+        g.woken
+            .as_ref()
+            .is_none_or(|w| w.eligible && w.revision == g.revision),
+        "the old wake is void: {:?}",
+        g.woken
+    );
 }
 
 /// Finding 2: a pause between the wake turn's Prepare and its Prepared:
@@ -1124,4 +1152,39 @@ fn an_import_keeps_a_goal_wait_and_fresh_evidence_wakes_it_once() {
     assert_eq!(inputs.len(), 1);
     assert_eq!(inputs[0].text, "CI is green");
     b.complete(&sid, &turn, "merging");
+}
+
+/// Review of #1881, round 2 (follow-up): a goal the session sets during a
+/// turn that leaves background work pending, the hook silent: the core's own
+/// continuation parks it as a hook's request would, and the work's end wakes
+/// it, once.
+#[test]
+fn the_cores_continuation_parks_behind_background_work() {
+    let (mut s, sid) = with_goal();
+    let first = ask(&mut s, &sid).unwrap();
+    s.complete(&sid, &first, "step");
+    s.say("c1", "build it");
+    let (turn, _) = s.start(&sid);
+    s.event(
+        &sid,
+        AdapterEvent::ControllerCall {
+            call: RequestId::new("k"),
+            turn: Some(turn.clone()),
+            op: ControllerOp::GoalSet {
+                objective: "ship the build".into(),
+            },
+        },
+    );
+    let _ = s.take_request(&sid, |r| matches!(r, Request::Controller { .. }));
+    background(&mut s, &sid, &["build"]);
+    s.complete(&sid, &turn, "building");
+    s.advance(10_000);
+    assert!(s.take_prepare(&sid).is_none(), "not beside the build");
+    assert!(waiting(&s).is_some(), "parked behind the build");
+    background(&mut s, &sid, &[]);
+    // After the harness's grace for its own notification (as above).
+    s.advance(121_000);
+    assert!(woken(&mut s, &sid).is_some(), "its end wakes it");
+    s.advance(60_000);
+    assert!(s.take_prepare(&sid).is_none(), "once");
 }

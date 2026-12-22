@@ -60,6 +60,11 @@ fn restart_with(s: Sim, path: &Path, sid: &SessionId, caps: Capabilities) -> Sim
 
 /// The harness asks to continue the current goal; the turn, or the refusal.
 fn ask(s: &mut Sim, sid: &SessionId) -> Result<TurnId, ContinuationRefusal> {
+    // A goal made eligible on an idle conversation went on in the core's
+    // own turn: that is its continuation.
+    if let Some(turn) = s.take_core_continuation(sid) {
+        return Ok(turn);
+    }
     let goal_revision = s.obs().goals[0].revision;
     s.event(
         sid,
@@ -163,11 +168,13 @@ fn a_paused_goal_is_not_resumed() {
     s.core.pause_goal(t, &c("c1"), &human()).unwrap();
     let mut s = restart(s, &path, &sid);
     assert!(resumed(&mut s, &sid).is_none());
-    // Resumed by its human, the goal goes on through its stop hook.
+    // Resumed by its human, the goal goes on at once, in the core's own
+    // turn: an idle harness has no stop hook left to ask for it.
     let t = s.t();
     s.core.resume_goal(t, &c("c1"), human()).unwrap();
     s.drain();
-    assert!(resumed(&mut s, &sid).is_none());
+    let (_, input) = resumed(&mut s, &sid).expect("the human's resume continues it");
+    assert!(input.text == continuation_prompt("write"), "{}", input.text);
 }
 
 #[test]
@@ -266,14 +273,17 @@ fn a_stopped_conversation_is_not_resumed() {
     s.drain();
     let mut s = restart(s, &path, &sid);
     assert!(resumed(&mut s, &sid).is_none());
+    // The human's Resume resumes the goal the Stop paused: it goes on.
     let t = s.t();
     s.core.resume(t, &c("c1")).unwrap();
     s.drain();
-    assert!(resumed(&mut s, &sid).is_none(), "a stop ended the loop");
+    let (_, input) = resumed(&mut s, &sid).expect("the Resume resumes the goal the Stop paused");
+    assert!(input.text == continuation_prompt("write"), "{}", input.text);
 }
 
 /// A human original pending at the restart goes first; the stop hook at the
-/// end of its turn asks for the goal's continuation, so the core does not.
+/// end of its turn asks for the goal's continuation within the grace, so the
+/// core does not.
 #[test]
 fn a_pending_human_original_goes_first() {
     let dir = tempfile::tempdir().unwrap();
@@ -288,6 +298,9 @@ fn a_pending_human_original_goes_first() {
     assert!(!continuation(&s, &turn));
     assert_eq!(inputs[0].text, "first this");
     s.complete(&sid, &turn, "done");
+    let asked = ask(&mut s, &sid).expect("the stop hook goes on");
+    assert!(continuation(&s, &asked));
+    s.complete(&sid, &asked, "step");
     s.advance(5_000);
     assert!(
         s.take_prepare(&sid).is_none(),
@@ -845,7 +858,8 @@ fn a_routine_turn_inside_a_refusal_streak_is_named_for_a_rollback() {
     let (turn, _) = resumed(&mut s, &sid).unwrap();
     refuse(&mut s, &turn);
     routine_turn(&mut s, &sid);
-    s.advance(600);
+    // After the routine turn's stop hook had its grace (1 s).
+    s.advance(1_000);
     let (turn, _) = resumed(&mut s, &sid).expect("tried again after the backoff");
     refuse(&mut s, &turn);
     s.advance(600);

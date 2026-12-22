@@ -149,16 +149,9 @@ fn f6_controller_outside_turns() {
     s.conversation("c1", "alpha");
     let token = s.core.controller_token(&c("c1")).unwrap();
     let t = s.t();
-    let r = s
-        .core
-        .controller(
-            t,
-            &token,
-            ControllerOp::GoalSet {
-                objective: "o".into(),
-            },
-        )
-        .unwrap();
+    let r = s.core.controller(t, &token, ControllerOp::GoalGet).unwrap();
+    // (A goal set here would start at once; a read keeps the session idle
+    // for the harness change.)
     assert!(matches!(r, ControllerReply::Ok { goal: Some(_), .. }));
     let t = s.t();
     s.core

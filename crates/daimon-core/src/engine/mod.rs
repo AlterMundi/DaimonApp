@@ -44,7 +44,9 @@ use crate::model::{
 use crate::store::{DocWrite, Store};
 use crate::wake::Wake;
 
-pub use control::{ControllerToken, NewConversation, human_renew_reason};
+pub use control::{
+    ControllerToken, GoalChange, GoalReport, HumanGoal, NewConversation, human_renew_reason,
+};
 pub use handover::{
     BUNDLE_FORMAT, ConversationBundle, DORMANT_HOLD, HANDOVER_HOLD, OutboundReturn, Rest,
     WriterYield,
@@ -431,6 +433,10 @@ pub struct Core {
     /// Goals the core continues by itself once their conversation is idle
     /// (not stored: `recover` derives them again).
     pub(crate) resume: BTreeMap<ConversationId, Resume>,
+    /// When each conversation's latest turn that did work ended in this
+    /// process: that turn's stop hook may still ask (not stored: after a
+    /// restart no earlier worker's hook can ask).
+    pub(crate) hook_window: BTreeMap<ConversationId, Timestamp>,
     /// Conversations whose carried goal waits for the entry to account for
     /// what its journal holds ([`CoreConfig::ingress_gate`]; not stored: a
     /// restart rebuilds it for every active goal, since the entry replays
@@ -604,6 +610,7 @@ impl Core {
             left: BTreeSet::new(),
             handover_evidence: BTreeMap::new(),
             yield_requested: BTreeMap::new(),
+            hook_window: BTreeMap::new(),
             resume: BTreeMap::new(),
             ingress_owed: BTreeSet::new(),
             waits: wait::Waits::default(),

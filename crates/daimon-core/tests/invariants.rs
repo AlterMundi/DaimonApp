@@ -207,6 +207,10 @@ fn continuation_check_and_durable_pause() {
     let path = dir.path().join("core.sqlite");
     let mut s = Sim::with(config(), Store::open(&path).unwrap(), caps());
     let sid = s.conversation("c1", "alpha");
+    // A turn just served: its stop hook asks for the goal's continuation
+    // (on an idle conversation the core would start its own at once).
+    s.say("c1", "start");
+    s.serve(&sid, "started");
     let t = s.t();
     let goal = s
         .core
@@ -485,7 +489,11 @@ fn consultation_has_one_owner() {
 #[test]
 fn harness_change_keeps_continuity() {
     let mut s = Sim::new();
-    s.conversation("c1", "alpha");
+    let sid = s.conversation("c1", "alpha");
+    // A turn just served: its stop hook asks for the goal's continuation
+    // (on an idle conversation the core would start its own at once).
+    s.say("c1", "start");
+    s.serve(&sid, "started");
     let t = s.t();
     s.core
         .set_goal(t, &c("c1"), "the objective".into(), human())
@@ -1441,7 +1449,7 @@ fn a_resume_before_the_stop_is_confirmed_is_refused() {
         assert_eq!(s.obs().deliveries.len(), told);
         // An entry that cannot answer tells it, once for each time it is asked.
         let t = s.t();
-        s.core.resume_or_tell(t, &c("c1")).unwrap();
+        s.core.resume_or_tell(t, &c("c1"), human()).unwrap();
         let last = s.obs().deliveries.into_iter().skip(told);
         let last: Vec<_> = last.map(|d| d.text).collect();
         assert!(
@@ -2159,6 +2167,10 @@ fn recovered_continuation_without_outcome_is_uncertain() {
     let path = dir.path().join("core.sqlite");
     let mut s = Sim::with(config(), Store::open(&path).unwrap(), caps());
     let sid = s.conversation("c1", "alpha");
+    // A turn just served: its stop hook asks for the goal's continuation
+    // (on an idle conversation the core would start its own at once).
+    s.say("c1", "start");
+    s.serve(&sid, "started");
     let t = s.t();
     let goal = s
         .core

@@ -408,6 +408,12 @@ pub enum ControllerOp {
     },
     /// Clear (complete) the session's goal.
     GoalClear,
+    /// Pause the session's goal: no continuation runs until it is resumed
+    /// (by the session itself or the human).
+    GoalPause,
+    /// Resume the session's goal: a paused, waiting or braked goal goes on,
+    /// and the core continues it once the conversation may run.
+    GoalResume,
     /// Read the goal.
     GoalGet,
     /// Park the active goal as waiting until a deterministic wake: no

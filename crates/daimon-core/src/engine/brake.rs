@@ -272,6 +272,14 @@ impl Core {
             || self.spent(conv).is_some()
     }
 
+    /// Whether the loop brake holds the conversation (by its id).
+    pub(crate) fn brake_holds(&self, conversation: &ConversationId) -> bool {
+        self.state
+            .conversations
+            .get(conversation)
+            .is_some_and(|c| self.loop_braked(c))
+    }
+
     /// Pauses if a bound of the core's own is what stops the conversation.
     pub(crate) fn pause_spent(&mut self, conversation: &ConversationId) {
         let Some(conv) = self.state.conversations.get(conversation) else {
