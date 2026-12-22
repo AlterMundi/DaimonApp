@@ -108,47 +108,109 @@ fn bare(digest: &str) -> &str {
     digest.strip_prefix("sha256:").unwrap_or(digest)
 }
 
+/// The refusal of a move with a goal, with the steps out.
+fn goal_refusal(found: &[String]) -> String {
+    format!(
+        "not moved: {}. No conversation with a goal moves, in any status. Check the flag first \
+         (daimon-engine-flag STORE handover KEY): the held start aborts the handover itself when \
+         it can; if one is still in progress, abort it (daimon-engine-flag STORE abort ID REASON). \
+         Then keep the goal's text in the continuity seed, have it cleared on the old engine \
+         (/goal clear in the topic), read the native goal again with the harness adapter's own \
+         goal reader (which never writes \"no goal\" for a session it cannot read), export again with --native-goals FILE and begin a new handover",
+        found.join("; ")
+    )
+}
+
 /// No conversation with a goal is moved (Nicolás, 2026-12-22: "No mudemos
-/// sesiones con objetivos"), whatever its status: a Gateway goal, a native
-/// goal the adapter read, or a native goal nobody read. The handover is not
-/// imported; the operator aborts it, clears the goal on the old engine and
-/// begins again.
+/// sesiones con objetivos"), whatever its status. Every source of the M1
+/// bundle is read, not only its summary: the contract's goal list (which
+/// must be there), the store's `gateway_goals` table, and the native goal
+/// of the effective native session, which must have been read and found
+/// none. A native goal that was not read, or could not be read, is its own
+/// state and refuses: it is never taken as "no goal". A topic with no
+/// native session needs no native read.
 pub(crate) fn no_goal(m1: &serde_json::Value) -> Result<(), String> {
-    let goals = m1["contract"]["goals"]
-        .as_array()
-        .cloned()
-        .unwrap_or_default();
-    let found: Vec<String> = goals
-        .iter()
-        .filter_map(|g| {
-            match (
-                g["kind"].as_str(),
-                g["state"].as_str(),
-                g["status"].as_str(),
-            ) {
-                (Some("native"), Some("observed"), Some("none")) => None,
-                (Some("native"), Some("unknown"), _) => Some(format!(
-                    "the native goal of session {} was not read (export with --native-goals)",
-                    g["native_session"].as_str().unwrap_or("?")
-                )),
-                (kind, _, status) => Some(format!(
-                    "a {} goal ({})",
-                    kind.unwrap_or("?"),
-                    status.unwrap_or("status not recorded")
-                )),
-            }
+    let Some(goals) = m1["contract"]["goals"].as_array() else {
+        return Err(goal_refusal(&[
+            "the bundle's contract has no goal list (contract.goals missing or not a list)".into(),
+        ]));
+    };
+    let mut found = Vec::new();
+    for g in goals {
+        match (
+            g["kind"].as_str(),
+            g["state"].as_str(),
+            g["status"].as_str(),
+        ) {
+            (Some("native"), Some("observed"), Some("none")) => {}
+            (Some("native"), Some("observed"), status) => found.push(format!(
+                "a native goal ({}) of session {}",
+                status.unwrap_or("status not recorded"),
+                g["native_session"].as_str().unwrap_or("?")
+            )),
+            (Some("native"), state, _) => found.push(format!(
+                "the native goal of session {} was not read ({}: {})",
+                g["native_session"].as_str().unwrap_or("?"),
+                state.unwrap_or("no state"),
+                g["reason"].as_str().unwrap_or("no reason recorded")
+            )),
+            (kind, _, status) => found.push(format!(
+                "a {} goal ({})",
+                kind.unwrap_or("?"),
+                status.unwrap_or("status not recorded")
+            )),
+        }
+    }
+    let rows = &m1["tables"]["gateway_goals"]["rows"];
+    let table = rows.as_array().map_or(0, Vec::len);
+    if table > 0 {
+        found.push(format!("{table} row(s) in the store's gateway_goals table"));
+    }
+    if let Some(session) = m1["contract"]["native"]["effective"]["session"].as_str() {
+        let read = goals.iter().any(|g| {
+            g["kind"] == "native"
+                && g["native_session"] == session
+                && g["state"] == "observed"
+                && g["status"] == "none"
+        });
+        if !read && !found.iter().any(|f| f.contains(session)) {
+            found.push(format!(
+                "the native goal of the effective native session {session} has no reading of \"none\""
+            ));
+        }
+    }
+    if found.is_empty() {
+        Ok(())
+    } else {
+        Err(goal_refusal(&found))
+    }
+}
+
+/// No goal in what is actually imported (fresh or kept translation): any
+/// goal document of the conversation that is not ended refuses.
+pub(crate) fn no_goal_imported(bundle: &ConversationBundle) -> Result<(), String> {
+    let found: Vec<String> = bundle
+        .docs
+        .get("goal")
+        .into_iter()
+        .flat_map(|goals| goals.values())
+        .filter(|g| {
+            let status = g["status"].as_str().unwrap_or_default();
+            !(g["objective"].as_str().is_none_or(str::is_empty)
+                || matches!(status, "complete" | "cleared" | "none"))
+        })
+        .map(|g| {
+            format!(
+                "an imported goal ({})",
+                g["status"].as_str().unwrap_or("status not recorded")
+            )
         })
         .collect();
     if found.is_empty() {
-        return Ok(());
+        Ok(())
+    } else {
+        Err(goal_refusal(&found))
     }
-    Err(format!(
-        "not moved: {}. No conversation with a goal moves, in any status: abort this handover \
-         (daimon-engine-flag STORE abort ID REASON), clear the goal on the old engine (/goal clear \
-         in the topic, or the owner's goal clear), keep its text in the continuity seed, export \
-         again with --native-goals and begin a new handover",
-        found.join("; ")
-    ))
 }
 
 /// The bundle a held start imports for `h`: the translation kept from an
@@ -165,6 +227,7 @@ pub(crate) fn translated(config: &Config, h: &Handover) -> Result<ConversationBu
         .and_then(|b| serde_json::from_slice::<ConversationBundle>(&b).ok())
         .filter(|b| b.intact() && b.conversation == conversation)
     {
+        no_goal_imported(&b)?;
         return Ok(b);
     }
     let source = config
@@ -202,6 +265,7 @@ pub(crate) fn translated(config: &Config, h: &Handover) -> Result<ConversationBu
         },
     };
     let mut bundle = old_to_core(&m1, &target).map_err(|e| e.to_string())?;
+    no_goal_imported(&bundle)?;
     if let Some(path) = &source.seed_file {
         let prepared = crate::operator::seed_file(&path.display().to_string())?;
         bundle = with_prepared_seed(bundle, &prepared)?;
@@ -548,20 +612,65 @@ mod tests {
     #[test]
     fn a_conversation_with_a_goal_is_not_moved() {
         use serde_json::json;
-        let none = json!({"contract": {"goals": [{"kind": "native", "state": "observed", "status": "none", "native_session": "n"}]}});
-        assert!(no_goal(&none).is_ok());
-        assert!(no_goal(&json!({"contract": {"goals": []}})).is_ok());
-        for goals in [
-            json!([{"kind": "gateway", "state": "observed", "status": "paused"}]),
-            json!([{"kind": "native", "state": "observed", "status": "active", "native_session": "n"}]),
-            json!([{"kind": "native", "state": "unknown", "native_session": "n"}]),
+        let read_none =
+            json!({"kind": "native", "state": "observed", "status": "none", "native_session": "n"});
+        let with = |goals: serde_json::Value, rows: serde_json::Value, session: Option<&str>| {
+            json!({"contract": {"goals": goals, "native": {"effective": {"session": session}}},
+                   "tables": {"gateway_goals": {"columns": ["status"], "rows": rows}}})
+        };
+        // Goal-free: a reading of none for the effective session, no table row.
+        assert!(no_goal(&with(json!([read_none.clone()]), json!([]), Some("n"))).is_ok());
+        // A topic with no native session needs no native read.
+        assert!(no_goal(&with(json!([]), json!([]), None)).is_ok());
+        for (why, m1) in [
+            (
+                "gateway goal in the list",
+                with(
+                    json!([{"kind": "gateway", "state": "observed", "status": "paused"}]),
+                    json!([]),
+                    None,
+                ),
+            ),
+            (
+                "active native goal",
+                with(
+                    json!([{"kind": "native", "state": "observed", "status": "active", "native_session": "n"}]),
+                    json!([]),
+                    Some("n"),
+                ),
+            ),
+            (
+                "unread native goal",
+                with(
+                    json!([{"kind": "native", "state": "unknown", "native_session": "n"}]),
+                    json!([]),
+                    Some("n"),
+                ),
+            ),
+            // SabioAstra r1: an empty list with the goal still in the table.
+            (
+                "table row, empty list",
+                with(json!([]), json!([["active"]]), None),
+            ),
+            (
+                "effective session never read",
+                with(json!([]), json!([]), Some("n")),
+            ),
+            (
+                "reading of another session",
+                with(
+                    json!([{"kind": "native", "state": "observed", "status": "none", "native_session": "m"}]),
+                    json!([]),
+                    Some("n"),
+                ),
+            ),
+            ("no goal list", json!({"contract": {}})),
+            ("goal list not a list", json!({"contract": {"goals": {}}})),
         ] {
-            let refused = no_goal(&json!({"contract": {"goals": goals}}))
-                .err()
-                .unwrap_or_default();
+            let refused = no_goal(&m1).err().unwrap_or_default();
             assert!(
-                refused.starts_with("not moved: ") && refused.contains("clear the goal"),
-                "{refused}"
+                refused.starts_with("not moved: ") && refused.contains("abort"),
+                "{why}: {refused}"
             );
         }
     }

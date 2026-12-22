@@ -78,18 +78,77 @@ one the import carried queued, starts from it. `conversation.seed_file` is
 not used for a moved conversation: the import binds its session.
 
 An original carried to run (queued, or kept unsent) begins with a head that
-says it was carried and when it was written (the old store's time, in UTC):
-the human's own as "not answered there", every other one (a result, another
-topic's request, a late packet) as "It may no longer apply: verify it still
-applies before acting on it". The human's goes first, as every human
-original does (`first_class`). A move back (R3) takes the head off again.
+says it was carried and when it was written (in UTC: a Telegram message's own
+`date`, else the time the old store recorded): the human's own as "not
+answered there", every other one (a result, another topic's request, a late
+packet) as "It may no longer apply: verify it still applies before acting on
+it". The human's goes first, as every human original does (`first_class`). A
+move back (R3) takes off only a head exactly as the import writes it; words a
+person wrote that merely start the same way stay as written.
+
+What the import maps, and what proves it (SabioAstra on #1883). An original
+is answered only with a proof of its answer in the export; without the proof
+it is uncertain (visible, never replayed) or still open, never silently
+closed. An unknown state stops the move.
+
+| Origin | Old state | New state | Proof | Without the proof |
+|---|---|---|---|---|
+| Telegram update | `settled` | answered | its turn is in the export and completed | uncertain |
+| Telegram update | `handled` | answered | the source row the old engine writes with the instruction (same transaction) | uncertain |
+| Telegram update | `journaled` | not imported | the journal delivers it | |
+| Telegram update | `stop_held` | queued under the stop (interrupted when no stop holds) | | |
+| Telegram update | `received`, `queued` | queued | | |
+| Telegram update | `processing`, `answering`, `started`, `steering`, `undetermined` | uncertain | | |
+| Telegram update | a command, a bot's message | not imported | | |
+| App input | `claude_replied`, `matrix_replied`, `answered` | answered | the state is the reply's | |
+| App input | `accepted`, `foreground`, `settled` | answered | its turn (`local_turn`) completed | uncertain |
+| App input | `routed` | answered | its `conversation` source row | uncertain |
+| App input | `journaled` | not imported | the journal delivers it | |
+| App input | `received`, `queued`, `pending`, `retained` | queued | | |
+| App input | `retained_unsent` | kept unsent | | |
+| App input | `claude_rejected`, `interruption` | interrupted | | |
+| App input | `uncertain`, `preparation_unconfirmed`, `foreground_captured`, `matrix_received`, `matrix_requested`, `claude_unconfirmed`, `sending`, `steering`, `general_delivery` | uncertain | | |
+| Instruction | `accepted` | answered | its turn (`local_turn`) completed | uncertain |
+| Instruction | `cancelled` with `new_core_journal` | not imported | the journal delivers it once, under `instruction:ID` | |
+| Instruction | `cancelled`, `rejected` | interrupted | | |
+| Instruction | `submitting`, `steering`, `uncertain` | uncertain | | |
+| Instruction | `queued` | queued | | |
+| Instruction | `retained_unsent` | kept unsent | | |
+| General delivery | `delivered` | answered | its turn completed | uncertain |
+| General delivery | `received`, `queued`, `pending`, `retained` | queued | | |
+| General delivery | `retained_unsent` | kept unsent | | |
+| General delivery | `uncertain`, `sending`, `submitting` | uncertain | | |
+| Engine-flag return | `retained`, `handing`, `queued` | queued | | |
+| Engine-flag return | `submitting`, `uncertain`, `submitted` | uncertain | | |
+| Engine-flag return | `routed` | answered | the route's authorship row names it | uncertain |
+| Engine-flag return | `refused` | kept unsent | | |
+
+Authorship and destination. An author is never inferred: a Telegram message's
+author is its `from`, an app input's its recorded human, and an instruction's
+the session or module that asked first, else the human its source row and
+document record (both agree when both name one). What the export does not
+prove is "author unknown", with no human's authority. An instruction is
+answered where its human wrote only when its source row is of this
+conversation's own chat and thread and of the same origin (a Telegram message,
+or the app conversation and input); a thread of the same number in another
+chat is not this conversation. Otherwise its answer stays internal, and a
+human message still owed an answer with no such return stops the move.
+`cargo run -p daimon-continuity-bridge --example census -- BUNDLE.json.gz`
+prints how many of each row an export holds, read only.
 
 No conversation with a goal moves, in any status (Nicolás, 2026-12-22: "No
 mudemos sesiones con objetivos"): the held start refuses to import a bundle
-whose contract lists a Gateway goal, a native goal the adapter read with a
-status other than none, or a native goal that was not read. The handover
-stays begun until the operator aborts it; the goal is cleared on the old
-engine (its text kept in the seed) and the move starts again.
+whose contract does not list its goals, lists a Gateway goal, a native goal
+the adapter read with a status other than none, or a native goal that could
+not be read; whose `gateway_goals` table holds a row; or whose effective
+native session has no native read that says none. "Could not read" is its own
+state and refuses; it is never written as "no goal". The imported bundle is
+checked again (a kept translation too). The handover stays begun: the
+operator checks the flag first (`daimon-engine-flag STORE handover KEY`) and, if
+the handover is still in progress, aborts it (`daimon-engine-flag STORE abort ID
+REASON`); the goal is cleared on the old
+engine (its text kept in the seed), read back with
+`adapters/claude/goal-read.py`, exported again and the move starts again.
 
 There is no way back (R3) from this entry: the migration is one-way
 (Nicolás, 2026-12-13). After the flip, recovery is a forward fix on the new

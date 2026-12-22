@@ -143,22 +143,280 @@ fn outcome(state: &str) -> &'static str {
     }
 }
 
-/// The outcome of an old-engine interaction instruction. Its phase is read
-/// with `outcome`, except `cancelled`, which the old engine writes for three
-/// different ends, told apart by the instruction's document: handed to the
-/// new core's journal (`new_core_journal`, #1785) is settled here (the
-/// original lives on there, under its journal key); an
-/// interrupt the native session confirmed, or a withdrawal before it crossed
-/// the native submission fence (`interaction_cancel_unsent`), is interrupted:
-/// it ended without an answer and is never run again. `submitting` crossed
-/// the fence or may have: uncertain, never replayed (C4).
-fn instruction_outcome(i: &Map<String, Value>) -> &'static str {
-    let phase = i.get("phase").and_then(Value::as_str).unwrap_or_default();
-    match phase {
-        "cancelled" if !parsed(i.get("doc"))["new_core_journal"].is_null() => "settled",
+/// What the old store proves about the inputs of one conversation, read once:
+/// which turns completed, and which inputs became an instruction. "Settled"
+/// (answered) is given only with such a proof; without it an input arrives
+/// uncertain (told once, never replayed) or open, never silently closed.
+pub(crate) struct Proofs {
+    completed_turns: std::collections::HashSet<i64>,
+    /// The source of each Telegram update, and of each app input (`event_id`
+    /// of a `conversation` source). The old store writes a source and its
+    /// instruction in one transaction (`interaction.rs`, the instruction
+    /// insert), so a source proves its instruction exists, in this topic or
+    /// in the one it was routed to.
+    source_of_update: BTreeMap<i64, String>,
+    source_of_input: BTreeMap<String, String>,
+}
+
+impl Proofs {
+    pub(crate) fn of(m1: &Value) -> Self {
+        let completed_turns = table_rows(m1, "turns")
+            .into_iter()
+            .filter(|t| text(t.get("status")) == "completed")
+            .filter_map(|t| t.get("id").and_then(Value::as_i64))
+            .collect();
+        let mut source_of_update = BTreeMap::new();
+        let mut source_of_input = BTreeMap::new();
+        for src in table_rows(m1, "interaction_sources") {
+            let id = text(src.get("id"));
+            if let Some(update) = src.get("update_id").and_then(Value::as_i64) {
+                source_of_update.insert(update, id.clone());
+            }
+            if channel_kind(&text(src.get("channel"))) == "conversation" {
+                source_of_input.insert(text(src.get("event_id")), id);
+            }
+        }
+        Self {
+            completed_turns,
+            source_of_update,
+            source_of_input,
+        }
+    }
+
+    fn completed(&self, turn: Option<&Value>) -> bool {
+        turn.and_then(Value::as_i64)
+            .is_some_and(|t| self.completed_turns.contains(&t))
+    }
+}
+
+/// Settled with its proof, uncertain without.
+fn proven(proof: bool) -> &'static str {
+    if proof { "settled" } else { "uncertain" }
+}
+
+/// The outcome of an old-engine interaction instruction (`TransportPhase`).
+/// - `accepted`: the native session took it; answered only if its turn
+///   (`local_turn`) completed, else uncertain.
+/// - `cancelled` with `new_core_journal` (#1785): handed to the new core's
+///   journal, which owns it and delivers it under its key: `journaled`, not
+///   imported. Any other `cancelled` (an interrupt the native session
+///   confirmed, or a withdrawal before the submission fence) ended without
+///   an answer and is never run again: interrupted.
+/// - `rejected`: refused by the native side before work: refused.
+/// - `submitting`, `steering`, `uncertain`: may have reached the native
+///   session: uncertain, never replayed (C4).
+fn instruction_outcome(i: &Map<String, Value>, proofs: &Proofs) -> &'static str {
+    let doc = parsed(i.get("doc"));
+    match i.get("phase").and_then(Value::as_str).unwrap_or_default() {
+        "accepted" => proven(proofs.completed(doc.get("local_turn"))),
+        "cancelled" if !doc["new_core_journal"].is_null() => "journaled",
         "cancelled" => "interrupted",
-        "submitting" => "uncertain",
-        other => outcome(other),
+        "rejected" => "refused",
+        "submitting" | "steering" | "uncertain" => "uncertain",
+        "queued" => "queued",
+        "retained_unsent" => "retained_unsent",
+        _ => "unrepresented",
+    }
+}
+
+/// The outcome of a Telegram update (`incoming_updates.status`).
+/// - `settled`: its turn completed with an answer; checked against the turn.
+/// - `handled`: dispatched as an instruction, whose own phase carries the
+///   answer (a restart consults it): settled here only if its source row is
+///   in the bundle (written with that instruction), else uncertain.
+/// - `journaled`: the engine flag's journal owns it (not imported).
+/// - `stop_held`: held by a stop.
+fn update_outcome(u: &Map<String, Value>, proofs: &Proofs) -> &'static str {
+    let update = u.get("update_id").and_then(Value::as_i64).unwrap_or(0);
+    match u.get("status").and_then(Value::as_str).unwrap_or_default() {
+        "settled" => proven(proofs.completed(u.get("turn_id"))),
+        "handled" => proven(proofs.source_of_update.contains_key(&update)),
+        "journaled" => "journaled",
+        "stop_held" => "held",
+        "received" | "queued" => "queued",
+        "processing" | "answering" | "started" | "steering" | "undetermined" => "uncertain",
+        _ => "unrepresented",
+    }
+}
+
+/// The outcome of a DaimonApp input (`conversation_inputs.phase`).
+/// - `claude_replied`, `matrix_replied`, `answered`: an answer was recorded.
+/// - `accepted`, `foreground`, `settled`: answered only if its turn
+///   (`local_turn`) completed, else uncertain.
+/// - `routed`: now another topic's instruction; settled here only if its
+///   source row (written with that instruction) is in the bundle, else
+///   uncertain.
+/// - `journaled`: the new core's journal owns it (not imported).
+fn input_outcome(input: &Map<String, Value>, proofs: &Proofs) -> &'static str {
+    let id = text(input.get("id"));
+    match input
+        .get("phase")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+    {
+        "claude_replied" | "matrix_replied" | "answered" => "settled",
+        "accepted" | "foreground" | "settled" => proven(proofs.completed(input.get("local_turn"))),
+        "routed" => proven(proofs.source_of_input.contains_key(&id)),
+        "journaled" => "journaled",
+        "received" | "queued" | "pending" | "retained" => "queued",
+        "retained_unsent" => "retained_unsent",
+        "claude_rejected" => "refused",
+        "interruption" => "interrupted",
+        "uncertain"
+        | "preparation_unconfirmed"
+        | "foreground_captured"
+        | "matrix_received"
+        | "matrix_requested"
+        | "claude_unconfirmed"
+        | "sending"
+        | "steering"
+        | "general_delivery" => "uncertain",
+        _ => "unrepresented",
+    }
+}
+
+/// The outcome of a retained return (`engine_flag_returns.phase`).
+/// - `routed`: now an attributed input of the topic's route, carried as that
+///   instruction: settled here only if that instruction is in the bundle
+///   (`interaction_session_authors.flag_return`), else uncertain.
+/// - `submitted`: handed to a native turn whose outcome this row does not
+///   record: uncertain (a return the new engine wrote keeps its own phase
+///   from `engine_flag_return_meta`).
+/// - `refused` by the route before any work: kept unsent, retried (#1576).
+fn return_outcome(phase: &str, routed: bool) -> &'static str {
+    match phase {
+        "retained" | "handing" | "queued" => "queued",
+        "submitting" | "uncertain" | "submitted" => "uncertain",
+        "routed" => proven(routed),
+        "refused" => "retained_unsent",
+        _ => "unrepresented",
+    }
+}
+
+/// How the import maps every input of an M1 bundle, by origin, old state and
+/// the state it gets (with the instruction's authorship and return), and how
+/// many of each: the operator's read-only check before a move
+/// (`examples/census.rs`). Same rules as `old_to_core`, nothing written.
+#[must_use]
+pub fn census(m1: &Value) -> BTreeMap<String, usize> {
+    let proofs = Proofs::of(m1);
+    let conv = ConversationId::new(format!(
+        "{}:{}",
+        m1["conversation"]["chat"].as_i64().unwrap_or(0),
+        m1["conversation"]["thread"].as_i64().unwrap_or(0)
+    ));
+    let mut out = BTreeMap::new();
+    let mut count = |key: String| *out.entry(key).or_insert(0) += 1;
+    for u in table_rows(m1, "incoming_updates") {
+        let payload = parsed(u.get("payload_json"));
+        let m = &payload["message"];
+        let status = text(u.get("status"));
+        let body = m["text"]
+            .as_str()
+            .or_else(|| m["caption"].as_str())
+            .unwrap_or_default();
+        let new = if m.is_null() || m["from"]["is_bot"] == json!(true) {
+            "not imported (no human message)"
+        } else if status == "journaled" {
+            "not imported (the journal owns it)"
+        } else if body.starts_with('/') {
+            "not imported (a command)"
+        } else {
+            update_outcome(&u, &proofs)
+        };
+        let author = if recorded_human(m["from"].get("id")).is_some() {
+            "human"
+        } else {
+            "author unknown"
+        };
+        count(format!("telegram update | {status} -> {new} | {author}"));
+    }
+    for input in table_rows(m1, "conversation_inputs") {
+        let phase = text(input.get("phase"));
+        let author = if recorded_human(input.get("human_id")).is_some() {
+            "human"
+        } else {
+            "author unknown"
+        };
+        count(format!(
+            "app input | {phase} -> {} | {author}",
+            input_outcome(&input, &proofs)
+        ));
+    }
+    let sources = table_rows(m1, "interaction_sources");
+    let requests = table_rows(m1, "interaction_session_requests");
+    for i in table_rows(m1, "interaction_instructions") {
+        let id = text(i.get("id"));
+        let doc = parsed(i.get("doc"));
+        let phase = text(i.get("phase"));
+        let source = sources
+            .iter()
+            .find(|src| text(src.get("id")) == text(i.get("input_id")));
+        let named = requests
+            .iter()
+            .any(|r| text(r.get("target_instruction")) == id)
+            || instruction_author(m1, &text(i.get("input_id"))).is_some();
+        let outcome = instruction_outcome(&i, &proofs);
+        let (author, ret) = if named {
+            ("session or module".to_string(), "internal".to_string())
+        } else {
+            let a = instruction_human(&doc, source);
+            let r = human_return(&doc, source, &conv).map_or_else(
+                || "no proven return".to_string(),
+                |(surface, _)| format!("{surface:?} proven").to_lowercase(),
+            );
+            let a = match a {
+                Author::Human { .. } => "human".to_string(),
+                Author::Module { name } if name == UNKNOWN_AUTHOR => "author unknown".to_string(),
+                Author::Module { name } => format!("module {name}"),
+                _ => "other".to_string(),
+            };
+            (a, r)
+        };
+        let refused = author == "human"
+            && ret == "no proven return"
+            && matches!(outcome, "queued" | "held" | "retained_unsent");
+        let new = if outcome == "journaled" {
+            "not imported (the journal owns it)"
+        } else if refused {
+            "REFUSED (human, owed, no proven return)"
+        } else {
+            outcome
+        };
+        count(format!("instruction | {phase} -> {new} | {author}, {ret}"));
+    }
+    for g in table_rows(m1, "general_deliveries") {
+        let phase = text(g.get("phase"));
+        count(format!(
+            "general delivery | {phase} -> {}",
+            general_outcome(&g, &proofs)
+        ));
+    }
+    let authors = table_rows(m1, "interaction_session_authors");
+    for r in table_rows(m1, "engine_flag_returns") {
+        let dedup = text(r.get("dedup"));
+        let phase = text(r.get("phase"));
+        let routed = authors
+            .iter()
+            .any(|a| parsed(a.get("doc"))["flag_return"] == dedup.as_str());
+        count(format!(
+            "retained return | {phase} -> {}",
+            return_outcome(&phase, routed)
+        ));
+    }
+    out
+}
+
+/// The outcome of a delivery to the general (`general_deliveries.phase`):
+/// `delivered` into a turn is incorporated only if that turn
+/// (`local_turn`) completed, else uncertain.
+fn general_outcome(g: &Map<String, Value>, proofs: &Proofs) -> &'static str {
+    match g.get("phase").and_then(Value::as_str).unwrap_or_default() {
+        "delivered" => proven(proofs.completed(g.get("local_turn"))),
+        "retained_unsent" => "retained_unsent",
+        "received" | "queued" | "pending" | "retained" => "queued",
+        "uncertain" | "sending" | "submitting" => "uncertain",
+        _ => "unrepresented",
     }
 }
 
@@ -239,31 +497,84 @@ fn mark_carried(o: &mut Original, written_ms: u64) {
     if !matches!(o.phase, Phase::Queued | Phase::RetainedUnsent { .. }) {
         return;
     }
-    let when = utc_minute(written_ms).map_or_else(
-        || "at a time the old engine did not record".to_string(),
-        |t| format!("on {t}"),
-    );
-    let note = if o.author.is_human() {
+    let when =
+        utc_minute(written_ms).map_or_else(|| UNRECORDED_TIME.to_string(), |t| format!("on {t}"));
+    let note = carried_head(&when, o.author.is_human());
+    o.text = format!("{note}\n\n{}", o.text);
+}
+
+/// The head `mark_carried` gives an original written `when` (`on <minute>
+/// UTC`, or that the old engine did not record it).
+fn carried_head(when: &str, human: bool) -> String {
+    if human {
         format!("{CARRIED}written {when}, before this session began, and not answered there.]")
     } else {
         format!(
             "{CARRIED}written {when}, before this session began. It may no longer apply: verify it still applies before acting on it.]"
         )
-    };
-    o.text = format!("{note}\n\n{}", o.text);
+    }
 }
 
-/// The head `mark_carried` gave an original.
+/// When Telegram says a message was sent (`date`, in seconds), in
+/// milliseconds.
+fn telegram_date(message: &Value) -> Option<u64> {
+    message["date"]
+        .as_u64()
+        .filter(|s| *s > 0)
+        .and_then(|s| s.checked_mul(1000))
+}
+
+/// The start of the head `mark_carried` gives an original.
 const CARRIED: &str = "[Carried over from the old engine: ";
 
 /// An original's text as the old engine wrote it: without the head of
 /// `mark_carried`, so a move back (R3) leaves the old store's text as it was.
+/// Only a head exactly as the import writes it is taken off (one of its two
+/// forms, with a time it can write): words a person wrote that merely start
+/// the same way stay as they are (`SabioAstra` on #1883).
 fn uncarried(text: &Value) -> Value {
-    text.as_str()
-        .filter(|t| t.starts_with(CARRIED))
-        .and_then(|t| t.split_once("]\n\n"))
-        .map_or_else(|| text.clone(), |(_, rest)| Value::from(rest))
+    let Some((head, rest)) = text.as_str().and_then(|t| t.split_once("]\n\n")) else {
+        return text.clone();
+    };
+    let head = format!("{head}]");
+    let when = head
+        .strip_prefix(CARRIED)
+        .and_then(|h| h.strip_prefix("written "))
+        .and_then(|h| h.split_once(", before this session began"))
+        .map(|(when, _)| when)
+        .filter(|when| is_carried_time(when));
+    match when {
+        Some(when) if head == carried_head(when, true) || head == carried_head(when, false) => {
+            Value::from(rest)
+        }
+        _ => text.clone(),
+    }
 }
+
+/// A time as `mark_carried` writes it: `on YYYY-MM-DD HH:MM UTC`, or that the
+/// old engine did not record one.
+fn is_carried_time(when: &str) -> bool {
+    if when == UNRECORDED_TIME {
+        return true;
+    }
+    let Some(t) = when
+        .strip_prefix("on ")
+        .and_then(|w| w.strip_suffix(" UTC"))
+    else {
+        return false;
+    };
+    let b = t.as_bytes();
+    b.len() == 16
+        && b.iter().enumerate().all(|(i, c)| match i {
+            4 | 7 => *c == b'-',
+            10 => *c == b' ',
+            13 => *c == b':',
+            _ => c.is_ascii_digit(),
+        })
+}
+
+/// What `mark_carried` says when the old engine recorded no time.
+const UNRECORDED_TIME: &str = "at a time the old engine did not record";
 
 /// Old-engine stop operations that no longer hold their topics.
 const RELEASED: [&str; 4] = ["resumed", "resumed_with_failures", "released", "superseded"];
@@ -277,13 +588,121 @@ fn uuid_millis(id: &str) -> u64 {
         .unwrap_or(0)
 }
 
-/// The human of a row (its id), or the conversation's.
-fn human_author(h: Option<&Value>, human: &str) -> Author {
-    Author::Human {
-        id: HumanId::new(
-            h.and_then(Value::as_i64)
-                .map_or_else(|| human.to_string(), |i| i.to_string()),
-        ),
+/// Who wrote an original whose author the old store did not record. An
+/// author is never inferred (not the conversation's human, not the target's):
+/// what the export does not prove stays unknown, and an unknown author has no
+/// human's authority.
+pub const UNKNOWN_AUTHOR: &str = "author unknown (the old engine recorded none)";
+
+/// A recorded human identifier (a number, or a number written as text).
+fn recorded_human(h: Option<&Value>) -> Option<i64> {
+    match h? {
+        Value::Number(n) => n.as_i64(),
+        Value::String(s) => s.trim().parse().ok(),
+        _ => None,
+    }
+}
+
+/// The author a row recorded: its human, or unknown.
+fn human_author(h: Option<&Value>) -> Author {
+    recorded_human(h).map_or_else(
+        || Author::Module {
+            name: UNKNOWN_AUTHOR.into(),
+        },
+        |id| Author::Human {
+            id: HumanId::new(id.to_string()),
+        },
+    )
+}
+
+/// The kind of an `interaction_sources.channel`: `telegram` (written
+/// `telegram:<bot>`), `conversation` (DaimonApp), or a local producer
+/// (`local-session`, `local-session-result`, `local-late-originals`,
+/// `local-goal-continuation`, `local-general-delivery`, ...).
+fn channel_kind(channel: &str) -> &str {
+    channel.split(':').next().unwrap_or_default()
+}
+
+/// Who wrote an instruction no session request or session author names, as
+/// its source records it:
+/// - a person's channel (Telegram, DaimonApp): the human its document and its
+///   source both record (they must agree; one alone is enough);
+/// - a local producer's channel: that producer, a module, never a human
+///   (its `human_id` is the topic's owner, not a writer);
+/// - no source, or recorded humans that disagree: unknown.
+fn instruction_human(doc: &Value, source: Option<&Map<String, Value>>) -> Author {
+    let Some(source) = source else {
+        return human_author(None);
+    };
+    let channel = text(source.get("channel"));
+    match channel_kind(&channel) {
+        "telegram" | "conversation" => {}
+        "" => return human_author(None),
+        producer => {
+            return Author::Module {
+                name: producer.to_string(),
+            };
+        }
+    }
+    let mine = recorded_human(doc.get("human_id"));
+    let theirs = recorded_human(source.get("human_id"));
+    match (mine, theirs) {
+        (Some(a), Some(b)) if a != b => human_author(None),
+        (Some(a), _) | (None, Some(a)) => human_author(Some(&json!(a))),
+        (None, None) => human_author(None),
+    }
+}
+
+/// Where a person reads the answer to a human instruction, where the record
+/// proves it; None otherwise. The instruction's origin and its source's must
+/// agree on chat, thread and message (a message id is chat-local: the thread
+/// alone proves nothing).
+/// - A Telegram source in this conversation's own chat and thread: its message.
+/// - A DaimonApp source (`conversation`, no Telegram message): the app
+///   conversation where the human wrote and the app's input id, as the old
+///   Gateway journals such a message for the new core (`web_return`).
+fn human_return(
+    doc: &Value,
+    source: Option<&Map<String, Value>>,
+    conv: &ConversationId,
+) -> Option<(Surface, ReturnAddress)> {
+    let (chat, thread) = conv.0.split_once(':')?;
+    let (chat, thread): (i64, i64) = (chat.parse().ok()?, thread.parse().ok()?);
+    let source = source?;
+    let origin = &doc["origin"];
+    let (o_chat, o_thread) = (origin["chat_id"].as_i64()?, origin["thread_id"].as_i64()?);
+    let agrees = source.get("origin_chat").and_then(Value::as_i64) == Some(o_chat)
+        && source.get("origin_thread").and_then(Value::as_i64) == Some(o_thread)
+        && source.get("origin_message").and_then(Value::as_i64) == origin["message_id"].as_i64();
+    if !agrees {
+        return None;
+    }
+    match (
+        channel_kind(&text(source.get("channel"))),
+        origin["message_id"].as_i64(),
+    ) {
+        ("telegram", Some(message)) if o_chat == chat && o_thread == thread => Some((
+            Surface::Telegram,
+            ReturnAddress {
+                surface: Surface::Telegram,
+                conversation: conv.0.clone(),
+                message: Some(message.to_string()),
+            },
+        )),
+        ("conversation", None) => {
+            let input = text(source.get("event_id"));
+            (!input.is_empty()).then(|| {
+                (
+                    Surface::Web,
+                    ReturnAddress {
+                        surface: Surface::Web,
+                        conversation: format!("{o_chat}:{o_thread}"),
+                        message: Some(input),
+                    },
+                )
+            })
+        }
+        _ => None,
     }
 }
 
@@ -367,6 +786,7 @@ pub fn old_to_core(m1: &Value, target: &Target) -> Result<ConversationBundle, Br
         .as_i64()
         .ok_or_else(|| BridgeError::Missing("conversation.chat".into()))?;
     let thread = m1["conversation"]["thread"].as_i64().unwrap_or(0);
+    let proofs = Proofs::of(m1);
     let human = m1["conversation"]["human"]
         .as_i64()
         .map(|h| h.to_string())
@@ -503,7 +923,7 @@ pub fn old_to_core(m1: &Value, target: &Target) -> Result<ConversationBundle, Br
             InputKind::Text
         };
         let status = u.get("status").and_then(Value::as_str).unwrap_or_default();
-        let state_name = match outcome(status) {
+        let state_name = match update_outcome(&u, &proofs) {
             "held" if stop_op.is_none() => "interrupted",
             other => other,
         };
@@ -538,11 +958,14 @@ pub fn old_to_core(m1: &Value, target: &Target) -> Result<ConversationBundle, Br
         };
         // A private chat's answer is for its human only.
         let audience = if m["chat"]["type"] == "private" {
+            // A private chat is one person's: its id is theirs.
             Audience::Human {
                 id: HumanId::new(
                     m["from"]["id"]
                         .as_i64()
-                        .map_or_else(|| human.clone(), |i| i.to_string()),
+                        .or_else(|| m["chat"]["id"].as_i64())
+                        .unwrap_or_default()
+                        .to_string(),
                 ),
             }
         } else {
@@ -552,13 +975,7 @@ pub fn old_to_core(m1: &Value, target: &Target) -> Result<ConversationBundle, Br
         let mut o = Original {
             id: id.clone(),
             conversation: conv.clone(),
-            author: Author::Human {
-                id: HumanId::new(
-                    m["from"]["id"]
-                        .as_i64()
-                        .map_or_else(|| human.clone(), |i| i.to_string()),
-                ),
-            },
+            author: human_author(m["from"].get("id")),
             surface: Surface::Telegram,
             kind,
             text: body,
@@ -583,18 +1000,20 @@ pub fn old_to_core(m1: &Value, target: &Target) -> Result<ConversationBundle, Br
             dedup: Some(format!("tg:{update}")),
             envelope: Some(SurfaceEnvelope::telegram(&payload)),
         };
-        mark_carried(&mut o, receipts.reception.0);
+        // Written when Telegram says it was sent (`message.date`), not when
+        // the old engine last touched the row (SabioAstra on #1883).
+        mark_carried(&mut o, telegram_date(m).unwrap_or(receipts.reception.0));
         put(&mut docs, "original", &id.0, &o)?;
     }
     let address = format!("{chat}:{thread}");
-    carry_more(m1, &conv, &address, &human, &mut docs)?;
+    carry_more(m1, &conv, &address, &proofs, &mut docs)?;
     // Stopped, also with nothing queued, confirmed as the old engine saw
     // it: nothing runs until the human resumes it (C8).
     let stop = stop_op.map(|s| {
         let at = Timestamp(uuid_millis(&text(s.get("id"))));
         StopRecord {
             confirmed_at: (text(s.get("phase")) == "stopped").then_some(at),
-            by: human_author(s.get("human"), &human),
+            by: human_author(s.get("human")),
             at,
         }
     });
@@ -1346,10 +1765,9 @@ fn carry_more(
     m1: &Value,
     conv: &ConversationId,
     address: &str,
-    human: &str,
+    proofs: &Proofs,
     docs: &mut BTreeMap<String, BTreeMap<String, Value>>,
 ) -> Result<(), BridgeError> {
-    let human_author = |h: Option<&Value>| human_author(h, human);
     for input in table_rows(m1, "conversation_inputs") {
         let id = text(input.get("id"));
         let doc = parsed(input.get("doc"));
@@ -1362,6 +1780,11 @@ fn carry_more(
         } else {
             InputKind::File
         };
+        // Journaled for the new core: its journal owns it (not imported).
+        let state = input_outcome(&input, proofs);
+        if state == "journaled" {
+            continue;
+        }
         let o = original(
             conv,
             format!("o-web-{id}"),
@@ -1375,12 +1798,7 @@ fn carry_more(
                 conversation: conv.0.clone(),
                 message: Some(id.clone()),
             },
-            outcome(
-                input
-                    .get("phase")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default(),
-            ),
+            state,
             format!("web:{id}"),
         )?;
         let mut o = o;
@@ -1409,10 +1827,21 @@ fn carry_more(
         let sources = table_rows(m1, "interaction_sources");
         let written = request.as_ref().map_or_else(
             || {
-                sources
+                let src = sources
                     .iter()
-                    .find(|src| text(src.get("id")) == text(i.get("input_id")))
-                    .map_or(0, |src| millis(src.get("created_at")))
+                    .find(|src| text(src.get("id")) == text(i.get("input_id")));
+                // A Telegram message's own date when its update is in the
+                // export; else when the old engine received it.
+                let sent = src
+                    .and_then(|src| src.get("update_id").and_then(Value::as_i64))
+                    .and_then(|update| {
+                        table_rows(m1, "incoming_updates")
+                            .into_iter()
+                            .find(|u| u.get("update_id").and_then(Value::as_i64) == Some(update))
+                    })
+                    .and_then(|u| telegram_date(&parsed(u.get("payload_json"))["message"]));
+                sent.or_else(|| src.map(|src| millis(src.get("created_at"))))
+                    .unwrap_or(0)
             },
             |r| millis(r.get("requested_at")),
         );
@@ -1439,40 +1868,56 @@ fn carry_more(
                     .as_str()
                     .map(str::to_string)
             });
-        // The human's own message, captured in this topic, is answered where
-        // the human wrote it (its Telegram message), as the old engine did;
-        // a session's or a module's stays internal.
-        let origin = &doc["origin"];
-        let (surface, address) = match origin["message_id"].as_i64() {
-            Some(message)
-                if name.is_none()
-                    && origin["thread_id"].as_i64().map(|t| t.to_string())
-                        == conv.0.rsplit_once(':').map(|(_, t)| t.to_string()) =>
-            {
-                (
-                    Surface::Telegram,
-                    ReturnAddress {
-                        surface: Surface::Telegram,
-                        conversation: conv.0.clone(),
-                        message: Some(message.to_string()),
-                    },
-                )
-            }
-            _ => (Surface::Internal, internal(conv)),
+        // The human's own message is answered where the human wrote it, its
+        // Telegram message, only where the record proves all of it: a
+        // recorded human (the instruction's and its source's agree), a
+        // Telegram source, and the same chat and thread as this conversation
+        // in the instruction and in its source, with the same message. A
+        // message id is chat-local: the thread alone proves nothing. A
+        // session's or a module's stays internal.
+        let source = sources
+            .iter()
+            .find(|src| text(src.get("id")) == text(i.get("input_id")));
+        let author = match &name {
+            Some(name) => Author::Module { name: name.clone() },
+            None => instruction_human(&doc, source),
         };
+        let proven = name
+            .is_none()
+            .then(|| human_return(&doc, source, conv))
+            .flatten()
+            .filter(|_| author.is_human());
+        let (surface, address) = proven
+            .clone()
+            .unwrap_or_else(|| (Surface::Internal, internal(conv)));
+        let outcome = instruction_outcome(&i, proofs);
+        // Handed to the new core's journal (#1785): the journal owns it and
+        // delivers it under its key; importing it too would be a copy that
+        // takes that key as already answered.
+        if outcome == "journaled" {
+            continue;
+        }
+        // A person's message still owed an answer that has no return where a
+        // person reads (not proven to be this topic's Telegram message) is
+        // not answered internally in silence: the move stops and says so.
+        if author.is_human()
+            && proven.is_none()
+            && matches!(outcome, "queued" | "held" | "retained_unsent")
+        {
+            return Err(BridgeError::Unrepresented(format!(
+                "instruction {id}: a human message still owed an answer with no proven return in this topic"
+            )));
+        }
         let o = original(
             conv,
             format!("o-instr-{id}"),
-            name.map_or_else(
-                || human_author(i.get("human_id")),
-                |name| Author::Module { name },
-            ),
+            author,
             surface,
             InputKind::Text,
             body,
             Vec::new(),
             address,
-            instruction_outcome(&i),
+            outcome,
             event.map_or_else(|| format!("instruction:{id}"), |e| format!("event:{e}")),
         )?;
         let mut o = o;
@@ -1495,27 +1940,20 @@ fn carry_more(
         // memory of the old process, which is at rest) is pending, as its own
         // restart recovery makes it; `submitting` may have reached a turn:
         // uncertain, never replayed (C4); any other phase stops the move.
-        let state = match phase.as_str() {
-            "retained" | "handing" | "queued" => "queued",
-            "submitting" | "uncertain" => "uncertain",
-            // `routed`: now an attributed input of the topic's route, carried
-            // as that instruction. `refused` by that route before any work:
-            // kept unsent, retried (#1576).
-            "submitted" | "routed" => "settled",
-            "refused" => "retained_unsent",
-            other => {
+        let routed = authors
+            .iter()
+            .any(|a| parsed(a.get("doc"))["flag_return"] == dedup.as_str());
+        let state = match return_outcome(&phase, routed) {
+            "unrepresented" => {
                 return Err(BridgeError::Unrepresented(format!(
-                    "return {dedup} in phase {other}"
+                    "return {dedup} in phase {phase}"
                 )));
             }
+            state => state,
         };
         // Already admitted as a portable instruction (its own original)
         // while the row is still pending: a snapshot taken mid-way.
-        if state == "queued"
-            && authors
-                .iter()
-                .any(|a| parsed(a.get("doc"))["flag_return"] == dedup.as_str())
-        {
+        if state == "queued" && routed {
             return Err(BridgeError::Unsettled(format!(
                 "return {dedup} handed to its route"
             )));
@@ -1560,7 +1998,7 @@ fn carry_more(
             text(g.get("body")),
             Vec::new(),
             internal(conv),
-            outcome(g.get("phase").and_then(Value::as_str).unwrap_or_default()),
+            general_outcome(&g, proofs),
             format!("general:{id}"),
         )?;
         let mut o = o;
@@ -1865,8 +2303,13 @@ fn carry_back(
             let (back, turn) = back_of_instruction(core, bundle, o, &session, human, now)?;
             if let Some(back) = back {
                 let mut outcome = json!({"id": id, "phase": back, "turn": turn});
-                if turn.is_string() {
+                // An author the old engine never recorded goes back as none,
+                // never as a session's name (the old import matches it with
+                // the row's requester).
+                if turn.is_string() && o["author"]["name"] != UNKNOWN_AUTHOR {
                     outcome["author"] = o["author"]["name"].clone();
+                } else if turn.is_string() {
+                    outcome["author"] = Value::Null;
                 }
                 outcomes.push(outcome);
             } else {
@@ -1986,5 +2429,7 @@ fn carry_back(
     Ok(())
 }
 
+#[cfg(test)]
+mod test_carried;
 #[cfg(test)]
 mod test_times;
