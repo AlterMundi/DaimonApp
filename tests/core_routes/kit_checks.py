@@ -1204,10 +1204,14 @@ def k11_again():
         assert all(r.exists() for r in reports)
         native_killed(state)
         (state / 'writer-held').write_text('99')
-        for r in turn('t2', 'Again'):
-            w.send(r)
-        out = w.wait('outcome', 30)
-        assert out and out['result']['result'] != 'completed', out
+        # A turn may still go to the process that was killed, before its end is seen.
+        for tid in ('t2', 't3', 't4'):
+            for r in turn(tid, 'Again'):
+                w.send(r)
+            out = w.wait('outcome', 30)
+            if out and out['result']['result'] == 'refused_before_work':
+                break
+        assert out and out['result']['result'] == 'refused_before_work', out
         assert not [r.name for r in reports if r.exists()], 'reports of a harness that is gone'
         (state / 'writer-held').write_text('0')
         w.close()
