@@ -2545,8 +2545,51 @@ mod mapping {
             "incoming_updates",
             json!([ID + 2, update(ID + 2, "fine"), "settled", "i", "t", 1]),
         );
+        // The late packet that carried the message told first: it repeats
+        // it, and is not counted.
+        push(
+            &mut b,
+            "interaction_sources",
+            json!([
+                "s3",
+                100,
+                null,
+                "local-late-originals",
+                "e",
+                100,
+                7,
+                null,
+                "{}",
+                "2026-12-22T00:16:00Z"
+            ]),
+        );
+        push(
+            &mut b,
+            "interaction_instructions",
+            json!([
+                "p",
+                "s3",
+                1,
+                3,
+                closed,
+                json!({"text": "[late packet]\nare you there?\nsecond line"}).to_string(),
+                "i"
+            ]),
+        );
+        // Two voice notes of the same day with no words: one line.
+        for (n, minute) in [(3, 1_797_085_806), (4, 1_797_086_406)] {
+            let mut v: Value = serde_json::from_str(&update(ID + n, "")).unwrap();
+            v["message"].as_object_mut().unwrap().remove("text");
+            v["message"]["voice"] = json!({"file_id": format!("v{n}")});
+            v["message"]["date"] = json!(minute);
+            push(
+                &mut b,
+                "incoming_updates",
+                json!([ID + n, v.to_string(), "undetermined", "i", "t", null]),
+            );
+        }
         stamp(&mut b);
-        let c = daimon_continuity_bridge::closing_message(&b, "/list.txt");
+        let c = daimon_continuity_bridge::closing_message(&b);
         let t = &c.text;
         let first = t
             .find("Mensaje que quedó sin responder (21/12/2026 20:45, vos)")
@@ -2556,14 +2599,30 @@ mod mapping {
             .find("- 12/12/2026 11:30, vos: did it work? — no sé si se hizo.")
             .expect(t);
         assert!(first < person, "{t}");
-        assert!(t.contains("Pedidos de sesiones y módulos que no terminaron con una respuesta: 1 (1 cerrados por la mudanza, sin procesar). La lista está aparte, en /list.txt."), "{t}");
         assert!(
-            t.contains("de 4 registros: 1 cerrados con respuesta registrada"),
+            t.starts_with("Este tema ya funciona en el motor nuevo."),
+            "{t}"
+        );
+        assert!(
+            t.contains("- 12/12/2026 11:30 a 11:40, vos: 2 audios — no sé si se hizo."),
+            "{t}"
+        );
+        assert!(!t.contains("(un audio)"), "{t}");
+        assert!(t.contains("Pedidos de sesiones y módulos que no terminaron con una respuesta: 1 (1 cerrados por la mudanza, sin procesar). Si querés, te paso la lista."), "{t}");
+        assert!(!t.contains(".txt"), "no path: {t}");
+        assert!(
+            t.contains("de 6 registros: 1 cerrados con respuesta registrada en el motor viejo, 3 que no sé si se hicieron, 0 que se cortaron y 2 cerrados por la mudanza"),
             "{t}"
         );
         assert!(!t.contains("entregad"), "{t}");
         assert!(!t.contains("fine"), "an answered one is only counted: {t}");
-        assert_eq!(c.internal.lines().count(), 1);
+        assert_eq!(c.internal.lines().count(), 2, "{}", c.internal);
+        assert!(
+            c.internal
+                .contains("| repite el mensaje de arriba | [late packet]"),
+            "{}",
+            c.internal
+        );
         assert!(
             c.internal.contains(
                 "local-session-result | se cortó: cerrado por la mudanza, sin procesar | a result"

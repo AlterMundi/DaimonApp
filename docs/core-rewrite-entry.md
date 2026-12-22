@@ -163,10 +163,17 @@ Telegram thread; its published receipt (`/v1/observe`, delivery
 closing act closed goes first, with its words, as old and not run; then each
 request of a person (or of an unknown author) that did not end with an
 answer: its date in Córdoba time, who by its label, one line of what it was,
-and "no sé si se hizo" or "se cortó"; sessions' and modules' requests as a
-count, listed in `handover/ID.closed-from-sessions.txt` (0600). Answered
-ones are counted as "cerrados", never "entregados"; nothing is redone on its
-own.
+and "no sé si se hizo" or "se cortó" (consecutive ones of the same day,
+author and state with no words of their own share one line with a count:
+"2 audios"); sessions' and modules' requests as a count, with the list
+offered ("Si querés, te paso la lista") and never named by a path, since
+the person is on another host. The list is kept in
+`handover/ID.closed-from-sessions.txt` (0600) and the moved session's seed
+names it, so the conversation can give it when asked. A session's or
+module's request that only repeats the message told first (the late packet
+that carried it) is not counted; the list marks it "repite el mensaje de
+arriba". Answered ones are counted as "cerrados", never "entregados";
+nothing is redone on its own.
 `cargo run -p daimon-continuity-bridge --example census -- BUNDLE.json.gz`
 prints how many of each row an export holds, read only.
 

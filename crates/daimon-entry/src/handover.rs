@@ -69,8 +69,9 @@ pub(crate) struct HandoverConfig {
     /// old engine (`daimon_continuity_bridge::closing_message`): a notice
     /// imported with the conversation, published by this core on Telegram
     /// in the conversation's thread; its published receipt closes the move
-    /// (runbook). Sessions' and modules' requests are counted in it, their
-    /// list kept apart in `handover/ID.closed-from-sessions.txt` (0600).
+    /// (runbook). Sessions' and modules' requests are counted in it and the
+    /// list is offered; it is kept in `handover/ID.closed-from-sessions.txt`
+    /// (0600), which the seed names so the conversation can give it.
     #[serde(default)]
     pub closing_notice: bool,
 }
@@ -360,8 +361,9 @@ pub(crate) fn translated(config: &Config, h: &Handover) -> Result<ConversationBu
     }
     if source.closing_notice {
         let list = files(config).join(format!("{}.closed-from-sessions.txt", h.id));
-        let closing = closing_message(&m1, &list.display().to_string());
+        let closing = closing_message(&m1);
         write_whole(&list, closing.internal.as_bytes())?;
+        bundle = with_seed_note(bundle, &closing_list_note(&list));
         bundle = with_closing_notice(bundle, &config.conversation.id, &h.id, closing.text);
     }
     write_carried_files(&m1, &config.attachments())?;
@@ -400,6 +402,35 @@ pub(crate) fn with_prepared_seed(
     session["seed"] =
         serde_json::Value::String(format!("{}\n\n---\n\n{bridge}", prepared.trim_end()));
     Ok(ConversationBundle::new(conversation, docs))
+}
+
+/// What the seed says of the closing notice's list: the notice offered it
+/// ("Si querés, te paso la lista") and names no path, since the person is on
+/// another host; the conversation reads it here when asked.
+pub(crate) fn closing_list_note(list: &std::path::Path) -> String {
+    format!(
+        "Closing notice of this move: the human was told, in Spanish, what did not end well in the old engine, and offered the list of requests from sessions and modules that did not end with an answer (\"Si querés, te paso la lista\"). That list is the file {} (one line each: date in Córdoba time | who | state | what). If the human asks for it, read it and give it in the conversation; do not redo any of those requests unless asked.",
+        list.display()
+    )
+}
+
+/// The bundle with `note` after the seed of each seeded session.
+pub(crate) fn with_seed_note(bundle: ConversationBundle, note: &str) -> ConversationBundle {
+    let ConversationBundle {
+        conversation,
+        mut docs,
+        ..
+    } = bundle;
+    for session in docs
+        .get_mut("session")
+        .into_iter()
+        .flat_map(|sessions| sessions.values_mut())
+        .filter(|s| s["seed"].is_string())
+    {
+        let seed = session["seed"].as_str().unwrap_or_default().to_string();
+        session["seed"] = serde_json::Value::String(format!("{}\n\n{note}", seed.trim_end()));
+    }
+    ConversationBundle::new(conversation, docs)
 }
 
 /// A journey's crash point (debug builds only): the process dies once right
@@ -730,6 +761,26 @@ mod tests {
     #[test]
     fn the_closing_notice_is_published_once_after_the_move() {
         let r = rig("closing");
+        let list = std::path::Path::new("/state/core/handover/h1.closed-from-sessions.txt");
+        let mut docs = r.bundle.docs.clone();
+        docs.entry("session".into()).or_default().insert(
+            "b".into(),
+            serde_json::json!({"id": "b", "seed": "Continuity seed: latest turns", "state": {"state": "open"}}),
+        );
+        let seeded = ConversationBundle::new(r.bundle.conversation.clone(), docs);
+        let bundle = with_seed_note(seeded, &closing_list_note(list));
+        let seeds: Vec<String> = bundle.docs["session"]
+            .values()
+            .filter_map(|s| s["seed"].as_str().map(str::to_string))
+            .collect();
+        assert!(!seeds.is_empty(), "no seeded session");
+        assert!(
+            seeds.iter().all(
+                |s| s.ends_with("do not redo any of those requests unless asked.")
+                    && s.contains("/state/core/handover/h1.closed-from-sessions.txt")
+            ),
+            "{seeds:?}"
+        );
         let bundle = with_closing_notice(r.bundle.clone(), KEY, "h1", "cerrados".into());
         assert!(bundle.intact());
         let mut core = r.core();

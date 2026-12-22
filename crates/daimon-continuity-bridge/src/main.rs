@@ -5,7 +5,7 @@
 //! daimon-continuity-bridge to-core M1.json.gz KEY HARNESS BEING EMBODIMENT [FILES_DIR] > core.json
 //! daimon-continuity-bridge to-old CORE.json BASE_M1.json.gz OUT_M1.json.gz  > carry.json
 //! daimon-continuity-bridge pending M1.json.gz             > pending.json
-//! daimon-continuity-bridge closing-message M1.json.gz LIST_PATH > closing.json
+//! daimon-continuity-bridge closing-message M1.json.gz          > closing.json
 //! ```
 //!
 //! `pending` lists what is still to be done in the old store (the move
@@ -85,7 +85,7 @@ fn run(args: &[String]) -> Result<Value, String> {
         }
         "closing-message" => {
             let m1 = read_m1(arg(args, 1)?)?;
-            let c = daimon_continuity_bridge::closing_message(&m1, arg(args, 2)?);
+            let c = daimon_continuity_bridge::closing_message(&m1);
             Ok(json!({"text": c.text, "internal": c.internal}))
         }
         other => Err(format!("unknown command {other}")),

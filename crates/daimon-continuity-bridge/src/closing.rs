@@ -9,7 +9,12 @@
 //! - Then each request of a person (or of an unknown author) that did not
 //!   end with an answer: its date in Córdoba time, who by its label, one
 //!   line of what it was, and "no sé si se hizo" or "se cortó".
-//! - Requests of sessions and modules as a count; their list goes apart.
+//!   Consecutive ones of the same day, author and state with no text of
+//!   their own (a voice note, a photo, a file) share one line with a count.
+//! - Requests of sessions and modules as a count; their list goes apart
+//!   and is offered, never named by a path (the person is on another host).
+//!   One that only repeats the message told first (the late packet that
+//!   carried it) is not counted; the list says so.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -77,19 +82,24 @@ fn said(state: &str) -> &'static str {
     }
 }
 
+/// What a request with no text of its own was, singular and plural.
+fn wordless(e: &Entry) -> (&'static str, &'static str) {
+    match e.carried {
+        Some("voice") => ("un audio", "audios"),
+        Some("photo") => ("una foto", "fotos"),
+        Some("document") => ("un archivo", "archivos"),
+        _ => ("sin texto", "mensajes sin texto"),
+    }
+}
+
+/// The first line of its own text, if it has any.
+fn own_line(e: &Entry) -> Option<&str> {
+    e.text.lines().map(str::trim).find(|l| !l.is_empty())
+}
+
 fn line(e: &Entry) -> String {
-    let none = match e.carried {
-        Some("voice") => "(un audio)",
-        Some("photo") => "(una foto)",
-        Some("document") => "(un archivo)",
-        _ => "(sin texto)",
-    };
-    let first = e
-        .text
-        .lines()
-        .map(str::trim)
-        .find(|l| !l.is_empty())
-        .unwrap_or(none);
+    let none = format!("({})", wordless(e).0);
+    let first = own_line(e).unwrap_or(&none);
     let mut out: String = first.chars().take(100).collect();
     if first.chars().count() > 100 {
         out.push('…');
@@ -97,10 +107,62 @@ fn line(e: &Entry) -> String {
     out
 }
 
-/// The closing message of a bundle exported after the closing act. `list`
-/// says where the sessions' and modules' list is kept.
+/// The day of a request (`DD/MM/YYYY`), for grouping.
+fn day(e: &Entry) -> Option<String> {
+    cordoba(e.written).map(|w| w[..10].to_string())
+}
+
+/// The people's lines: one per request, except consecutive ones of the
+/// same day, author and state with no text of their own and of the same
+/// kind, which share one line with a count.
+fn people_lines(people: &[&&Entry]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < people.len() {
+        let e = people[i];
+        let mut j = i + 1;
+        if own_line(e).is_none() && day(e).is_some() {
+            while j < people.len() {
+                let f = people[j];
+                let same = own_line(f).is_none()
+                    && day(f) == day(e)
+                    && f.label == e.label
+                    && f.state == e.state
+                    && wordless(f) == wordless(e);
+                if !same {
+                    break;
+                }
+                j += 1;
+            }
+        }
+        if j - i > 1 {
+            let last = when(people[j - 1]);
+            out.push(format!(
+                "- {} a {}, {}: {} {} — {}.",
+                when(e),
+                &last[11..],
+                who(&e.label),
+                j - i,
+                wordless(e).1,
+                said(e.state)
+            ));
+        } else {
+            out.push(format!(
+                "- {}, {}: {} — {}.",
+                when(e),
+                who(&e.label),
+                line(e),
+                said(e.state)
+            ));
+        }
+        i = j;
+    }
+    out
+}
+
+/// The closing message of a bundle exported after the closing act.
 #[must_use]
-pub fn closing_message(m1: &Value, list: &str) -> Closing {
+pub fn closing_message(m1: &Value) -> Closing {
     let inv = inventory(m1);
     // A Telegram update the old engine turned into an instruction is told
     // once, as that instruction.
@@ -118,10 +180,6 @@ pub fn closing_message(m1: &Value, list: &str) -> Closing {
         })
         .collect();
     entries.sort_by_key(|e| e.written);
-    let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
-    for e in inv.entries.values() {
-        *counts.entry(e.state).or_insert(0) += 1;
-    }
     let open = |e: &&&Entry| e.state != "settled";
     let unanswered: Vec<&&Entry> = entries
         .iter()
@@ -142,8 +200,31 @@ pub fn closing_message(m1: &Value, list: &str) -> Closing {
         .filter(open)
         .filter(|e| matches!(e.label, Label::Record { .. } | Label::Producer(_)))
         .collect();
+    // A session's or module's request that only carries a message told
+    // above (the late packet that held it) repeats it: not counted.
+    let told: Vec<&str> = unanswered
+        .iter()
+        .map(|e| e.text.trim())
+        .filter(|t| !t.is_empty())
+        .collect();
+    let repeats = |e: &Entry| told.iter().any(|t| e.text.contains(t));
+    let repeated: Vec<&str> = internal
+        .iter()
+        .filter(|e| repeats(e))
+        .map(|e| e.state)
+        .collect();
+    let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+    for e in inv.entries.values() {
+        *counts.entry(e.state).or_insert(0) += 1;
+    }
+    for state in &repeated {
+        if let Some(n) = counts.get_mut(state) {
+            *n -= 1;
+        }
+    }
+    let counted: Vec<&&&Entry> = internal.iter().filter(|e| !repeats(e)).collect();
     let mut text = String::from(
-        "Este tema ya funciona en el núcleo nuevo. Antes de mudarlo cerré en el motor viejo lo que había quedado pendiente, sin procesarlo. No rehago nada por mi cuenta: decime qué querés retomar.",
+        "Este tema ya funciona en el motor nuevo. Antes de mudarlo cerré en el motor viejo lo que había quedado pendiente, sin procesarlo. No rehago nada por mi cuenta: decime qué querés retomar.",
     );
     for e in &unanswered {
         let _ = write!(
@@ -156,23 +237,17 @@ pub fn closing_message(m1: &Value, list: &str) -> Closing {
     }
     if !people.is_empty() {
         text.push_str("\n\nPedidos de personas que no terminaron con una respuesta:");
-        for e in &people {
-            let _ = write!(
-                text,
-                "\n- {}, {}: {} — {}.",
-                when(e),
-                who(&e.label),
-                line(e),
-                said(e.state)
-            );
+        for l in people_lines(&people) {
+            text.push('\n');
+            text.push_str(&l);
         }
     }
-    if !internal.is_empty() {
-        let closed = internal.iter().filter(|e| e.state == "closed").count();
+    if !counted.is_empty() {
+        let closed = counted.iter().filter(|e| e.state == "closed").count();
         let _ = write!(
             text,
-            "\n\nPedidos de sesiones y módulos que no terminaron con una respuesta: {}{}. La lista está aparte, en {list}.",
-            internal.len(),
+            "\n\nPedidos de sesiones y módulos que no terminaron con una respuesta: {}{}. Si querés, te paso la lista.",
+            counted.len(),
             if closed > 0 {
                 format!(" ({closed} cerrados por la mudanza, sin procesar)")
             } else {
@@ -184,7 +259,7 @@ pub fn closing_message(m1: &Value, list: &str) -> Closing {
     let _ = write!(
         text,
         "\n\nEn total, de {} registros: {} cerrados con respuesta registrada en el motor viejo, {} que no sé si se hicieron, {} que se cortaron y {} cerrados por la mudanza sin procesar.",
-        inv.entries.len(),
+        inv.entries.len() - repeated.len(),
         n("settled"),
         n("uncertain"),
         n("interrupted") + n("refused"),
@@ -197,7 +272,11 @@ pub fn closing_message(m1: &Value, list: &str) -> Closing {
             "{} | {} | {} | {}",
             when(e),
             who(&e.label),
-            said(e.state),
+            if repeats(e) {
+                "repite el mensaje de arriba"
+            } else {
+                said(e.state)
+            },
             line(e)
         );
     }
