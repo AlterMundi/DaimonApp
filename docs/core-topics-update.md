@@ -55,17 +55,30 @@ does not do.
 - systemd's effective unit starts `current/bin/daimon-entry`, with `KillMode=process`, a restart after status 75
   (`Restart`, `RestartPreventExitStatus`, `SuccessExitStatus`) and a start limit that ends;
 - a running entry was started through `current`;
-- its configuration and lists did not change while they were checked, and its unit is still like that: both are read
+- nothing that its next start opens changed since it was checked, and its unit is still like that: both are looked at
   again right before `current` changes.
 
 `rollback` asks the same of the units and of the release it goes to; not of the one it leaves, nor of the running entries.
+It moves every Topic of these releases or none: one whose unit would not start it again refuses it.
+
+**One value says what a start opens**: `sources` in the answer of `daimon-entry check CONFIG`, and alone, without the
+check, in `daimon-entry sources CONFIG`. It is a digest of the entry's program, the configuration, every file that it
+names and every file that its MCP lists name, each by the path that the start uses: where that leads through its links,
+whether it is a link, its type, mode, owner and content (above 4 MiB, size and times; of a directory or a database, no
+content: a running Topic writes them). The answer of a check, the entry's permission to leave and the last look of
+`update` and `rollback` are that same value, each time from the release that would start; nothing else is compared. A
+named file that some program keeps rewriting makes the check be repeated, and `status` says so.
+What is not in it: the content of the plugins' directories, which a start checks one by one and leaves out if bad, and
+what the harnesses read of their own.
 
 The entry then asks the new release again before it leaves. Only an answer that it finished and that accepts is a
-permission, and only for exactly what it read: the configuration, every file that it names (content, owner and mode),
-the harness of the conversation and `current`. Any change ends the permission at once, and the new release is
-asked again. The refusal is its reason in `status`, and the check is repeated each minute.
+permission, and only for that value, the harness of the conversation and `current`. Any change ends the permission at
+once, and the new release is asked again. The refusal is its reason in `status`, and the check is repeated each minute.
 
-A Topic is one of the user's `daimon-*.service` that starts `.../daimon-entry`, as systemd has it loaded. If the user
+A Topic is one of the user's `daimon-*.service` that starts `ROOT/*/bin/daimon-entry`, as systemd has it loaded, also a
+disabled one. One that starts an entry of another place is an installation of its own when that place has its own
+`current`, or when the unit is disabled and not running; otherwise `update` refuses, since nothing says what it follows.
+`rollback` leaves every one of another place as it is, and names those that run. If the user
 manager does not answer, nothing is done.
 
 ## What rest is
@@ -91,7 +104,10 @@ that came meanwhile and is still being written down goes first. A delivery that 
 sent does, until its receipt.
 
 A turn that the harness opens by itself in the very moment it is being closed is finished, however long it is silent
-before its first word; its words are kept.
+before its first word; its words are kept. So is one that Claude did not announce: the end of a task after its `idle`
+counts as activity until Claude says that it is idle again. While the adapter waits for that, `status` says that the
+worker accepted to end and finishes what its harness still does. An adapter that accepted takes nothing more, so its
+word holds whatever `current` does meanwhile: silent for 60 s, its worker is ended and another one serves what waits.
 
 **What it does not see**, so such a Topic can be declared at rest and lose it in the restart:
 

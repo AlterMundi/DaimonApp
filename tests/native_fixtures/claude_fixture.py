@@ -752,7 +752,8 @@ class Sdk(Harness):
                 self.shut = True
                 for w in self.wakes:  # it had just begun when the input closed
                     if w[2].get('wake') == 'at_close':
-                        self.state_changed('running')
+                        if not w[2].get('wake_unsaid'):
+                            self.state_changed('running')
                         self.wake(*w[1:])
                 return
             if ev.get('type') == 'control_request':

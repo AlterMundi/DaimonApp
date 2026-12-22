@@ -251,11 +251,12 @@ test('SIGTERM to the bridge ends Claude', async () => {
 const TELLS = { CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS: '1' };
 const LATE = '[fixture:background=600000,wake=at_close,wake_late=10000,wake_text=Late words]';
 describe('the input closes and the adapter still reads', { concurrency: true }, () => {
-  for (const [what, env] of [['a turn that Claude says it opened', TELLS], ['a task that ended', {}]]) {
+  for (const [what, env, more] of [['a turn that Claude says it opened', TELLS, ''], ['a task that ended', {}, ''],
+    ['a task that ended after an idle', TELLS, ',wake_unsaid=1']]) {
     test(`${what} is not cut before its first word`, async () => {
       const b = bridge(SDK, undefined, env);
       await b.open();
-      b.send(user(uuid(1), `start ${LATE}`));
+      b.send(user(uuid(1), `start ${LATE.replace(']', `${more}]`)}`));
       b.send(answer(await b.until('prompt hook', isHook('prompt'))));
       b.send(answer(await b.until('stop hook', isHook('stop'))));
       await b.until('result', (f) => f.type === 'result');

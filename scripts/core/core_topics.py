@@ -26,7 +26,8 @@ import urllib.request
 
 ENTRY = 'bin/daimon-entry'
 PROPERTIES = ('Id', 'ActiveState', 'SubState', 'MainPID', 'KillMode', 'Restart', 'RestartUSec', 'RestartSteps', 'RestartMaxDelayUSec',
-              'RestartPreventExitStatus', 'SuccessExitStatus', 'StartLimitBurst', 'StartLimitIntervalUSec', 'NeedDaemonReload', 'ExecStart')
+              'RestartPreventExitStatus', 'SuccessExitStatus', 'StartLimitBurst', 'StartLimitIntervalUSec', 'NeedDaemonReload',
+              'UnitFileState', 'ExecStart')
 CROSSED = '75'  # the exit status of an entry that leaves for `current`
 STARTS = 1  # seconds that a start which fails is given to do it
 KEPT = 50  # updates on record
@@ -81,12 +82,14 @@ class Topic:
         except (OSError, ValueError, KeyError, TypeError) as e:
             return None, f'its entry does not say which release it runs ({e})'
 
-    def files(self):
-        """What a check is of: its configuration and the MCP lists that names."""
-        config = json.loads(self.config.read_text())
-        adapters = [config['adapter'], *config.get('adapters', {}).values()]
-        lists = [pathlib.Path(a['mcp_servers']) for a in adapters if a.get('mcp_servers')]
-        return {str(p): hashlib.sha256(p.read_bytes()).hexdigest() for p in [self.config, *lists]}
+    def outside(self, back):
+        """Whether it is of another releases root and nothing of it can depend on this `current`: it follows its own, or
+        it is out of use. Going `back`, any of another root: what this one leaves behind is not its."""
+        root = pathlib.Path(self.program).parent.parent.parent
+        if root.resolve() == self.root:
+            return False
+        unused = self.shown['UnitFileState'] in ('disabled', 'masked') and self.shown['ActiveState'] in ('inactive', 'failed')
+        return back or unused or (root / 'current').is_symlink()
 
     def runs(self):
         """The release its process runs from, and whether it was started through `current`; none with no process."""
@@ -138,7 +141,8 @@ class Topic:
         return found
 
 
-def topics(root):
+def topics(root, back=False, say=False):
+    """The Topics of this root; `say` names the others that run."""
     listed = [line.split()[0] for line in systemctl('list-unit-files', '--no-legend', '--plain', 'daimon-*.service').splitlines()]
     units = [u for u in listed if '@.' not in u]
     found = []
@@ -149,7 +153,11 @@ def topics(root):
             if start and start[1].split(' ')[0].endswith('/daimon-entry'):
                 if missing := set(PROPERTIES) - set(shown):
                     raise Refused(f"systemd does not say {', '.join(sorted(missing))} of {shown.get('Id')}")
-                found.append(Topic(root, shown, start[1]))
+                t = Topic(root, shown, start[1])
+                if not t.outside(back):
+                    found.append(t)
+                elif say and t.pid:
+                    print(f'  {t.name}: not of this root, left as it is ({t.program})')
     if not found:
         raise Refused('no unit of this user starts an entry')
     return found
@@ -182,34 +190,32 @@ def damaged(root, release):
     return problems
 
 
-def cannot(root, release, topic):
-    """Why this release cannot serve this Topic, in its own words."""
+def asked(root, release, verb, topic):
+    """What this release says of this Topic, with one value of all that its start would open (`sources`)."""
     try:
-        ran = subprocess.run([root / release / ENTRY, 'check', topic.config], capture_output=True, text=True,
+        ran = subprocess.run([root / release / ENTRY, verb, topic.config], capture_output=True, text=True,
                              stdin=subprocess.DEVNULL, timeout=120)
         said = json.loads(ran.stdout)
-    except (OSError, ValueError, subprocess.SubprocessError):
-        return [f'{release} cannot check it (a release from before `daimon-entry check`?)']
-    if ran.returncode == 0 and said.get('ok') is True:
-        return []
-    return [f'{release}: {p}' for p in said.get('problems') or ['refused, without a reason']]
+        problems = [f'{release}: {p}' for p in said.get('problems') or ['refused, without a reason']]
+        return {'ok': ran.returncode == 0 and said.get('ok') is True, 'sources': str(said['sources']), 'problems': problems}
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+        return {'problems': [f'{release} cannot check it (a release from before `daimon-entry check`?)']}
 
 
 def check(root, release, now):
-    """Raises unless every Topic can go to `release` and, with `now`, come back to that. Returns what was checked."""
+    """Raises unless every Topic can go to `release` and, with `now`, come back to that. Returns what each release would
+    read of each Topic, as it accepted it."""
     if pathlib.PurePath(release).name != release or (root / release).is_symlink() or not (root / release).is_dir():
         raise Refused(f'{release} is not a release of {root}')
     both = dict.fromkeys((release, now or release))
     problems = [p for r in both for p in damaged(root, r)]
-    checked, found = {}, [] if problems else topics(root)
+    checked, found = {}, [] if problems else topics(root, back=now is None, say=True)
     for t in found:
         bad = t.unfit(now)
         if not bad:
-            try:
-                checked[t.name] = t.files()
-                bad = [p for r in both for p in cannot(root, r, t)]
-            except (OSError, ValueError, KeyError, TypeError) as e:
-                bad = [f'its configuration: {e}']
+            said = {r: asked(root, r, 'check', t) for r in both}
+            bad = [p for a in said.values() if not a.get('ok') for p in a['problems']]
+            checked[t.name] = {r: a.get('sources') for r, a in said.items()}
         print(f"  {t.name}: {'FAILS' if bad else 'ok'}", flush=True)
         problems += [f'{t.name}: {b}' for b in bad]
     if problems:
@@ -232,11 +238,13 @@ def records(root):
     return path, json.loads(path.read_text()) if path.exists() else []
 
 
-def same(root, checked):
-    """Raises unless every Topic is, right now, what was checked: its files, and its unit as systemd applies it."""
-    found = topics(root)
+def same(root, checked, back):
+    """Raises unless every Topic is, right now, what was checked: all that its start would open, by the same value, and
+    its unit as systemd applies it."""
+    found = topics(root, back)
     problems = [f'{t.name}: {p}' for t in found for p in t.unfit()]
-    if not problems and {t.name: t.files() for t in found} != checked:
+    now = {} if problems else {t.name: {r: asked(root, r, 'sources', t).get('sources') for r in checked.get(t.name, ())} for t in found}
+    if not problems and now != checked:
         problems = ['a Topic changed while it was checked; run it again']
     if problems:
         raise Refused('\n'.join(['nothing was changed:', *problems]))
@@ -259,12 +267,12 @@ def update(root, release, back=False):
             kept.append({'at': datetime.datetime.now(datetime.UTC).isoformat(timespec='seconds'), 'from': now, 'to': release})
             new = path.with_suffix('.new')
             new.write_text(json.dumps(kept[-KEPT:], indent=1) + '\n')
-            same(root, checked)
+            same(root, checked, back)
             flip(root, release)
             os.replace(new, path)
             print(f'current is {release}; each Topic crosses at rest', flush=True)
         # Nobody runs there, so nothing is cut: one that could not start gets another chance.
-        for t in topics(root):
+        for t in topics(root, back):
             if t.shown['ActiveState'] == 'failed':
                 systemctl('reset-failed', t.unit)
                 systemctl('start', '--no-block', t.unit)
@@ -290,7 +298,7 @@ def harness(topic):
 def status(root):
     now, behind = current(root), False
     print(f'current: {now}')
-    for t in topics(root):
+    for t in topics(root, say=True):
         said, why = t.answer() if t.pid else (None, f"not running: {t.shown['ActiveState']} ({t.shown['SubState']})")
         if said:
             runs, since = said['release'], ago(said.get('why_since') or said.get('since'))

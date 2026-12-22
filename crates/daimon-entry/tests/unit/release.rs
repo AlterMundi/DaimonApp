@@ -91,49 +91,6 @@ fn the_lists_stay_the_releases_own() {
     assert!(read().contains("/r1/bin/two"));
 }
 
-/// What a check is of moves with every file a start would read, by content
-/// and by custody, and with the harness the conversation is on.
-#[test]
-fn any_change_of_a_source_is_another_check() {
-    let dir = tempfile::tempdir().unwrap();
-    let at = |name: &str| dir.path().join(name);
-    for name in ["mcp.json", "secret", "seed", "identity", "a"] {
-        private(&at(name), "1");
-    }
-    private(
-        &at("entry.json"),
-        &json!({
-            "dir": at("entry"), "flag_store": at("flag"), "telegram": "t", "status": "s",
-            "ready_file": at("ready"), "human": "1", "being": "b", "embodiment": "e",
-            "adapter": { "program": at("a"), "profile": "p", "mcp_servers": at("mcp.json") },
-            "relay_secret": at("secret"), "standing_identity": at("identity"),
-            "conversation": { "id": "1:2", "name": "n", "harness": "h", "seed_file": at("seed") },
-        })
-        .to_string(),
-    );
-    let now = |harness: &str| Sources::now(&at("entry.json"), Some(harness.into()));
-    let mut was = now("h");
-    assert_eq!(was, now("h"));
-    assert_ne!(was, now("other"));
-    for name in ["mcp.json", "secret", "seed", "identity", "a", "entry.json"] {
-        let file = at(name);
-        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
-        assert_ne!(was, now("h"), "the mode of {name}");
-        was = now("h");
-        let link = at("moved");
-        std::fs::rename(&file, &link).unwrap();
-        std::os::unix::fs::symlink(&link, &file).unwrap();
-        assert_ne!(was, now("h"), "{name} is a link now");
-        std::fs::rename(&link, &file).unwrap();
-        was = now("h");
-        let text = std::fs::read(&file).unwrap();
-        std::fs::remove_file(&file).unwrap();
-        assert_ne!(was, now("h"), "{name} is gone");
-        std::fs::write(&file, text).unwrap();
-        was = now("h");
-    }
-}
-
 /// The seed is a dependency only until the first session.
 #[test]
 fn a_missing_seed_is_a_problem_only_before_the_first_session() {

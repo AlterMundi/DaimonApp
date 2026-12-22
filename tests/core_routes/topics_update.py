@@ -11,10 +11,14 @@ T2. nothing changes when one topic cannot run the release, when a unit would
     not follow it, could cut a turn, would not start again after status 75 or
     has no start limit that ends (also when that changed during the check),
     when a file of either release is not
-    what it was, or when a topic changed while it was checked.
+    what it was, or when anything a start reads changed after it was checked,
+    also in its mode only, and also for `rollback`.
 T3. a release that passes the check and does not start is left with one
     `rollback`, which starts the topics that systemd had given up; so is one
     whose files are gone, or whose adapter does not start any more.
+T5. an installation with releases of its own, or out of use, is not part of it;
+    going back, none of another root is, and one of this root that would not
+    start again still refuses it.
 T4. `status` counts a topic as there only when its entry answers so.
 
 usage: topics_update.py <daimon-test-entry> <daimon-reference-adapter>
@@ -66,9 +70,9 @@ class Manager:
 class Unit(Topic):
     """A topic that a systemd unit starts, on releases it shares."""
 
-    def __init__(self, host, name, thread, harness):
+    def __init__(self, host, name, thread, harness, servers=None):
         self.host, self.unit_name = host, f'daimon-{name}.service'
-        super().__init__(harness)
+        super().__init__(harness, servers)
         self.thread, self.key = thread, f'-1001:{thread}'
 
     def adapter(self, root):
@@ -139,12 +143,16 @@ class Host:
         return os.readlink(self.releases / 'current')
 
 
+def servers(current):
+    return [{'name': 'tool', 'command': '/usr/bin/python3', 'args': [str(current / 'scripts/server.py')]}]
+
+
 @contextlib.contextmanager
 def host():
     with tempfile.TemporaryDirectory(prefix='topics-', ignore_cleanup_errors=True) as root:
         h = Host(pathlib.Path(root))
         try:
-            with Unit(h, 'alpha', 8, 'reference') as a, Unit(h, 'beta-two', 9, 'codex') as b:
+            with Unit(h, 'alpha', 8, 'reference') as a, Unit(h, 'beta-two', 9, 'codex', servers) as b:
                 yield h, a, b
         finally:
             h.manager.close()
@@ -219,9 +227,32 @@ def nothing_changes():
         edited.write_text(text + '\n')
         refused('two', 'one: scripts/server.py is not the file')
         edited.write_text(text)
-        h.release('slow', entry=f'#!/bin/sh\n[ "$1" = check ] && echo >> {b.root}/entry.json\n'
-                                f'exec {h.releases}/slow/bin/real-entry "$@"\n')
-        refused('slow', 'a Topic changed while it was checked')
+        # What a start of alpha reads changes once both releases have checked
+        # it: while beta-two is checked.
+        config, secret, lists = a.root / 'entry.json', a.root / 'secret', h.root / 'mcp.json'
+
+        def late(name, when, spoil):
+            h.release(name, entry=f'#!/bin/sh\nreal={h.releases}/{name}/bin/real-entry\ncase "$1 $2" in "{when}/entry.json") ;; *) exec $real "$@";; esac\n'
+                                  f'$real "$@"; code=$?\n{spoil}\nexit $code\n')
+
+        for n, (spoil, mend) in enumerate([
+                (f'echo >> {config}', lambda: None),
+                (f'chmod 644 {secret}', lambda: secret.chmod(0o600)),
+                (f'cp -p {config} {config}.2; ln -sf {config}.2 {config}', lambda: os.replace(f'{config}.2', config))]):
+            late(f'late{n}', f'check {b.root}', spoil)
+            refused(f'late{n}', 'alpha: ok', 'beta-two: ok', 'a Topic changed while it was checked')
+            mend()
+            said = h.topics('rollback', f'late{n}', code=1)
+            assert 'a Topic changed while it was checked' in said and h.current() == 'one', said
+            mend()
+        # And the last list, after every check.
+        late('last', f'check {b.root}', f'chmod 644 {lists}')
+        said = h.topics('rollback', 'last', code=1)
+        assert 'beta-two: ok' in said and 'a Topic changed while it was checked' in said and h.current() == 'one', said
+        lists.chmod(0o600)
+        late('look', f'sources {a.root}', f'chmod 644 {lists}')
+        refused('look', 'beta-two: ok', 'a Topic changed while it was checked')
+        lists.chmod(0o600)
         assert 'is not a release' in h.topics('update', 'current', code=1)
         assert 'no update to one is on record' in h.topics('rollback', code=1)
         assert h.topics('status') == 'current: one\n  alpha: one (reference)\n  beta-two: one (codex)\n'
@@ -231,7 +262,7 @@ def comes_back():
     with host() as (h, a, b):
         a.say('Hello')
         wait('the answer', lambda: a.texts('Hello'))
-        h.release('bad', entry=f'#!/bin/sh\n[ "$1" = check ] || exit 1\nexec {h.releases}/bad/bin/real-entry "$@"\n')
+        h.release('bad', entry=f'#!/bin/sh\ncase "$1" in check|sources) ;; *) exit 1;; esac\nexec {h.releases}/bad/bin/real-entry "$@"\n')
         h.topics('update', 'bad')
         wait('both to fail', lambda: h.topics('status', code=3).count('not running: failed') == 2, 60)
         a.say('Written meanwhile')
@@ -262,6 +293,38 @@ def comes_back():
         assert h.topics('status') == 'current: one\n  alpha: one (reference)\n  beta-two: one (codex)\n'
 
 
+def of_others():
+    with host() as (h, a, b):
+        units, other = h.manager.home / '.config/systemd/user', h.root / 'other'
+        (other / 'rel/bin').mkdir(parents=True)
+        (other / 'rel/bin/daimon-entry').write_text('#!/bin/sh\nexec sleep 1000\n')
+        (other / 'rel/bin/daimon-entry').chmod(0o755)
+        units.joinpath('daimon-old.service').write_text(
+            f'[Service]\nExecStart={other}/rel/bin/daimon-entry {other}/entry.json\n[Install]\nWantedBy=default.target\n')
+        h.manager.ctl('daemon-reload')
+        h.topics('update', 'two')  # disabled, not running
+        for x in (a, b):
+            x.crossed('two')
+        assert 'old' not in h.topics('status')
+        h.manager.ctl('start', 'daimon-old.service')
+        # In use, and nothing says what it follows: not without a person's look.
+        assert 'old: its unit does not start' in h.topics('update', 'one', code=1)
+        # One of this root that would not come back refuses the way back whole.
+        b.install(restart='no')
+        said = h.topics('rollback', code=1)
+        assert 'beta-two: Restart=no' in said and 'old: its' not in said and h.current() == 'two', said
+        b.install()
+        said = h.topics('rollback')
+        assert 'old: not of this root, left as it is' in said and h.current() == 'one', said
+        for x in (a, b):
+            x.crossed('one')
+        (other / 'current').symlink_to('rel')  # an installation of its own
+        h.topics('update', 'two')
+        for x in (a, b):
+            x.crossed('two')
+        assert h.manager.ctl('show', '-p', 'ActiveState', '--value', 'daimon-old.service') == 'active'
+
+
 def cmdline(process):
     try:
         return (process / 'cmdline').read_bytes().replace(b'\0', b' ').decode(errors='replace')
@@ -285,4 +348,5 @@ if __name__ == '__main__':
     run([('T1 one act moves every topic, cuts nothing, and comes back', one_act),
          ('T2 nothing changes when one topic could not follow', nothing_changes),
          ('T3 a release that does not start is left with one rollback', comes_back),
-         ('T4 a topic is there only when its entry says so', there)])
+         ('T4 a topic is there only when its entry says so', there),
+         ('T5 an installation of another root is not part of it', of_others)])

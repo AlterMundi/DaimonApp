@@ -307,7 +307,8 @@ async function run(o) {
   // What Claude is doing, from its own messages. A task's end opens a turn
   // that nobody submitted seconds before its first word: Claude says that it
   // runs (`state`), and one that does not say it at least told the task's end
-  // (`woken`).
+  // (`woken`). After its `idle` that holds nothing of the input, since no turn
+  // may follow, but Claude is not ended by a timer then.
   let running = false;
   let state = null;
   let woken = false;
@@ -427,18 +428,16 @@ async function run(o) {
     since = from;
     let telling = false;
     setInterval(() => {
-      if (alive()) {
-        since = Date.now();
-        if (telling || since - from < CLOSE_INPUT_MS) return;
+      if (alive()) since = Date.now();
+      if ((alive() || woken) && !telling && Date.now() - from >= CLOSE_INPUT_MS) {
         telling = true;
         out({ type: 'keep_alive' });
         output.drained().then(() => { telling = false; });
-        return;
       }
       stir();
       const quietFor = Date.now() - since;
       if (quietFor > CLOSE_INPUT_MS) claude?.stdin.end();
-      if (quietFor > CLOSE_KILL_MS) terminate('Claude did not end after its input closed');
+      if (!woken && quietFor > CLOSE_KILL_MS) terminate('Claude did not end after its input closed');
     }, CLOSE_LOOK_MS).unref();
   };
 

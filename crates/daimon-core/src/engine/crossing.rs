@@ -18,7 +18,7 @@
 
 use std::collections::BTreeMap;
 
-use super::{Core, Effect};
+use super::{Core, Link};
 use crate::contract::{CloseAnswer, Request};
 use crate::error::CoreError;
 use crate::ids::{ConversationId, SessionId, Timestamp};
@@ -54,8 +54,9 @@ enum Asked {
     Not,
     /// Waits for the answer, until then.
     Out(Timestamp),
-    /// The adapter accepted and finishes; its next sign is due by then.
-    Closing(Timestamp),
+    /// The adapter accepted and finishes. How long that may take is its
+    /// worker's own (`Link::closing`): it accepted for good.
+    Closing,
     Closed,
 }
 
@@ -138,8 +139,8 @@ impl Core {
                 Asked::Out(_) => {
                     Some(("the harness is asked whether it is at rest".into(), c.since))
                 }
-                Asked::Closing(_) => Some((
-                    "the harness is at rest and its worker is ending".into(),
+                Asked::Closing => Some((
+                    "its worker accepted to end, and finishes what its harness still does".into(),
                     c.since,
                 )),
                 _ => a.why.clone(),
@@ -180,22 +181,23 @@ impl Core {
             return false;
         };
         let ask = crossing.asks.entry(id.clone()).or_default();
+        // The worker's own word, also one it gave for an earlier crossing.
+        let conv = self.state.conversations.get(id);
+        let link = conv.and_then(|c| self.links.get(c.session.as_ref()?));
+        let closing = link.is_some_and(|l| l.closing.is_some() && l.leaving().is_none());
+        match ask.state {
+            Asked::Not | Asked::Out(_) if closing => ask.state = Asked::Closing,
+            Asked::Closing if !closing => ask.state = Asked::Not,
+            _ => {}
+        }
         let holds = match ask.state {
-            Asked::Closed => true,
-            Asked::Out(until) | Asked::Closing(until) if now < until => true,
+            Asked::Closed | Asked::Closing => true,
+            Asked::Out(until) if now < until => true,
             Asked::Out(_) => {
                 ask.stays("the adapter did not say whether it is at rest".into(), now);
                 ask.next = now.plus(AGAIN);
                 self.owe_ingress(id);
                 false
-            }
-            Asked::Closing(_) => {
-                // It takes nothing more, and is not leaving: another one.
-                ask.stays("the worker did not end".into(), now);
-                ask.next = now.plus(AGAIN);
-                self.owe_ingress(id);
-                self.end_closing(id);
-                true
             }
             Asked::Not => match self.may_ask(id) {
                 Err(why) => {
@@ -274,19 +276,33 @@ impl Core {
         Ok(Some(sid))
     }
 
-    /// A worker that accepted to end, and did not, is ended.
-    fn end_closing(&mut self, id: &ConversationId) {
-        let conv = self.state.conversations.get(id);
-        let Some(sid) = conv.and_then(|c| c.session.clone()) else {
-            return;
-        };
+    /// A worker that accepted to end, and neither ended nor said again that it
+    /// is about to, is ended, with a crossing or without: it takes nothing
+    /// more, so what waits needs another.
+    pub(crate) fn closing_tick(&mut self) {
         let now = self.now;
-        if let Some(link) = self.links.get_mut(&sid) {
-            link.ending = Some(now);
-            self.effect(Effect::End {
-                session: sid,
-                restart: true,
-            });
+        let late = |l: &Link| l.closing.is_some_and(|by| by <= now) && l.leaving().is_none();
+        let late: Vec<SessionId> = self
+            .links
+            .iter()
+            .filter(|(_, l)| late(l))
+            .map(|(sid, _)| sid.clone())
+            .collect();
+        for sid in late {
+            let Some(id) = self
+                .state
+                .sessions
+                .get(&sid)
+                .map(|s| s.conversation.clone())
+            else {
+                continue;
+            };
+            if let Some(ask) = self.ask(&id).filter(|a| a.state == Asked::Closing) {
+                ask.stays("the worker did not end".into(), now);
+                ask.next = now.plus(AGAIN);
+            }
+            self.owe_ingress(&id);
+            self.end_worker(&sid);
         }
     }
 
@@ -296,7 +312,9 @@ impl Core {
         let now = self.now;
         let leaves = !matches!(answer, CloseAnswer::Stays { .. });
         if let Some(link) = self.links.get_mut(sid) {
-            link.closing |= leaves;
+            if leaves {
+                link.closing = Some(now.plus(SILENT));
+            }
         }
         let Some(id) = self.state.sessions.get(sid).map(|s| s.conversation.clone()) else {
             return;
@@ -312,7 +330,7 @@ impl Core {
                 ask.next = now.plus(AGAIN);
                 self.owe_ingress(&id);
             }
-            CloseAnswer::Closing => ask.state = Asked::Closing(now.plus(SILENT)),
+            CloseAnswer::Closing => ask.state = Asked::Closing,
             CloseAnswer::Closed => ask.state = Asked::Closed,
         }
     }

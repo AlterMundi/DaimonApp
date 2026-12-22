@@ -1889,6 +1889,7 @@ impl Core {
     /// Deadlines, interrupts past their grace, retries, holds, consultations.
     pub(crate) fn on_tick(&mut self) {
         self.wait_tick();
+        self.closing_tick();
         let now = self.now;
         let due: Vec<OriginalId> = self
             .state

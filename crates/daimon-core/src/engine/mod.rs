@@ -357,8 +357,9 @@ pub(crate) struct Link {
     /// When the core asked the host to end this worker, whose end it has not
     /// observed yet.
     pub ending: Option<Timestamp>,
-    /// It said that it is at rest and leaves (1.14): it takes nothing more.
-    pub closing: bool,
+    /// It accepted to leave (1.14): it takes nothing more, whatever version is
+    /// current since, and its next sign or its end is due by then.
+    pub closing: Option<Timestamp>,
     /// It did not open, and says that all an earlier one ran has ended.
     pub alone: bool,
     /// Its process, once the host tried to end it and could not see that it

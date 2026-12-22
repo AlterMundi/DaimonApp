@@ -17,7 +17,7 @@ U4. messages queued as the topic leaves are answered once each, in order.
 U5. a delivery whose arrival is uncertain does not hold the crossing for ever.
 U6. a release that cannot serve the topic is not crossed to, and says why;
     a configuration edited after it was checked, or a list whose mode changed,
-    is checked again before, and nothing leaves on the earlier check meanwhile.
+    or a link that leads to another file, is checked again before, and nothing leaves on the earlier check meanwhile.
 U7. while both releases are there, the running one starts nothing of the
     other: its harness's MCP servers are its own, by content.
 U8. an entry that no `current` started does not follow, and says so.
@@ -355,6 +355,38 @@ def checked_first():
         assert x.exits() == ['75'], x.exits()
 
 
+def linked_elsewhere():
+    """The configuration is a link: what counts is where it leads now."""
+    with Topic() as x:
+        path, good, bad = (x.root / n for n in ('entry.json', 'good.json', 'bad.json'))
+        config = json.loads(path.read_text())
+        good.write_text(json.dumps(config))
+        config['adapter']['program'] = str(x.root / 'no-such-adapter')
+        bad.write_text(json.dumps(config))
+
+        def lead(to):
+            new = x.root / '.link'
+            new.symlink_to(to)
+            os.replace(new, path)
+
+        lead(good)
+        # Started by its link, as every start will be.
+        x.name('two')
+        x.crossed('two')
+        x.say('Slow one [fixture:slow=5000]')
+        wait('the turn', lambda: [t for t in x.observe()['turns'] if not t['result']])
+        x.name('one')
+        x.held('turn')
+        lead(bad)
+        x.held('one cannot serve this topic', 'no-such-adapter')
+        wait('the answer', lambda: x.texts('Slow one'))
+        time.sleep(3 * WAIT_SCALE)
+        assert x.runs('two') and x.exits() == ['75'], x.exits()
+        lead(good)
+        x.crossed('one')
+        assert x.exits() == ['75', '75'], x.exits()
+
+
 def checked_meanwhile():
     """The topic comes to rest while the other release still checks an edit."""
     def servers(current):
@@ -476,6 +508,7 @@ if __name__ == '__main__':
         ('U4 queued messages are answered once, in order', queued_in_order),
         ('U5 an uncertain delivery does not hold it for ever', uncertain_delivery),
         ('U6 a release or an edit that cannot serve it is not crossed to', checked_first),
+        ('U6 nothing leaves by a link that leads elsewhere now', linked_elsewhere),
         ('U6 nothing leaves on a check that is not finished', checked_meanwhile),
         ('U7 two releases never mix, by content', unmixed),
         ('U8 an entry that names a release says that it does not follow', pinned),

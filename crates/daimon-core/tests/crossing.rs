@@ -200,6 +200,46 @@ fn a_worker_that_accepted_and_went_silent_is_ended() {
     assert!(asked(&mut s, &sid), "the next one is asked");
 }
 
+/// It accepted for good: that `current` changes meanwhile, before or after
+/// its answer, takes nothing from how long it may stay silent.
+#[test]
+fn an_accepted_close_is_recovered_whatever_is_current() {
+    let closing = || CloseAnswer::Closing;
+    let accepted = [vec![closing()], vec![closing(), CloseAnswer::Closed]];
+    for (answers, before, again) in accepted
+        .iter()
+        .flat_map(|a| [(a, true), (a, false)])
+        .flat_map(|(a, b)| [(a, b, false), (a, b, true)])
+    {
+        let (mut s, sid) = idle();
+        update(&mut s, Some("v2"));
+        assert!(asked(&mut s, &sid));
+        if !before {
+            update(&mut s, None);
+        }
+        for a in answers {
+            answer(&mut s, &sid, a.clone());
+        }
+        if before {
+            update(&mut s, None);
+        }
+        if again {
+            update(&mut s, Some("v3"));
+        }
+        let waits = s.say("c1", "are you there?");
+        s.advance(50_000);
+        assert!(s.ended.is_empty() && s.take_prepare(&sid).is_none());
+        s.advance(20_000);
+        let what = format!("{answers:?} before {before} again {again}");
+        assert_eq!(s.ended, std::slice::from_ref(&sid), "{what}");
+        s.exit(&sid);
+        s.boot(&sid);
+        s.advance(1_000);
+        assert!(s.take_prepare(&sid).is_some(), "{what}");
+        assert_ne!(s.original(&waits).phase, Phase::Queued, "{what}");
+    }
+}
+
 /// A version whose adapter does not start any more is left all the same,
 /// also with a message that waits.
 #[test]

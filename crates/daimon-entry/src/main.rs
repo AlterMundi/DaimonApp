@@ -56,6 +56,7 @@ mod publication;
 mod release;
 mod role;
 mod rollback;
+mod sources;
 mod stream;
 mod switch;
 mod telegram;
@@ -691,6 +692,9 @@ fn main() {
     }
     if args.first().map(String::as_str) == Some("check") {
         std::process::exit(release::check_cli(&args[1..]));
+    }
+    if args.first().map(String::as_str) == Some("sources") {
+        std::process::exit(sources::cli(&args[1..]));
     }
     let path = args.first().cloned().unwrap_or_else(|| {
         eprintln!(

@@ -985,7 +985,8 @@ release is current (`Core::update_to`), the core asks each session with no
 turn of its own to end its worker if nothing would be cut (`close_at_rest`,
 only where that capability is declared). The adapter answers `close` with
 `stays {why}`, or `closing` and, once its harness ended and everything is
-written, `closed`. A turn the harness opened by itself and work in the
+written, `closed`. It accepted for good, also if the update is withdrawn: silent
+for 60 s and still there, its worker is ended and replaced. A turn the harness opened by itself and work in the
 background are not rest; neither is what an adapter cannot tell, nor no answer
 in 30 s. While the question is out the session is given nothing, and a
 continuation its stop hook asks for is refused and stored as the goal's one

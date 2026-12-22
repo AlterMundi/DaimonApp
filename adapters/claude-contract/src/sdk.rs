@@ -141,6 +141,9 @@ pub struct Sdk {
     /// once a turn and all that follows it is over, or running, from the
     /// moment work in the background wakes it. None: it never said.
     idles: Option<bool>,
+    /// A task of its ended and it has not said since that it is idle, nor
+    /// ended a turn: the turn that reports it may still be to come.
+    woken: bool,
     /// This Claude was given a prompt: before, it has nothing that runs.
     prompted: bool,
     /// When its list of background work last changed.
@@ -193,6 +196,7 @@ impl Sdk {
         self.background.clear();
         self.working = false;
         (self.idles, self.changed) = (None, None);
+        self.woken = false;
         self.prompted = false;
         self.held = None;
         let mut extra = vec![
@@ -519,6 +523,11 @@ impl Sdk {
         if self.proc.is_none() {
             return Ok(());
         }
+        if self.woken {
+            return Err(Unrest::Ending(
+                "a task in the background ended, and its turn may be still to come".into(),
+            ));
+        }
         match self.idles {
             None if !self.prompted && !self.working => Ok(()),
             None => Err(Unrest::Works(
@@ -555,6 +564,7 @@ impl Sdk {
             out.push(Native::Background(self.tasks()));
             return out;
         }
+        self.woken = true;
         out.push(Native::Woken(v["tool_use_id"].as_str().map(Into::into)));
         let id = v["task_id"].as_str().unwrap_or_default();
         let before = self.background.len();
@@ -825,6 +835,7 @@ impl Sdk {
             }
             "system" if v["subtype"] == "session_state_changed" => {
                 self.idles = Some(v["state"] == "idle");
+                self.woken &= v["state"] != "idle";
             }
             // Claude compacted its context (auto or /compact): the core
             // gives the next prompt what the summary lost (#1802).
@@ -912,6 +923,7 @@ impl Sdk {
             }
             "result" => {
                 self.working = false;
+                self.woken = false;
                 let ids: Vec<&str> = v["user_message_uuids"]
                     .as_array()
                     .into_iter()
