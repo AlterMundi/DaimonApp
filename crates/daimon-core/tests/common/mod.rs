@@ -182,7 +182,7 @@ impl Sim {
         let t = self.t();
         let sid = self
             .core
-            .select_harness(t, &c(id), HarnessName::new(harness), human(), None)
+            .select_harness(t, &c(id), HarnessName::new(harness), Some(human()), None)
             .unwrap();
         self.drain();
         self.boot(&sid);

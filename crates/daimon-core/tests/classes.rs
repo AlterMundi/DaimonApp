@@ -162,7 +162,7 @@ fn f6_controller_outside_turns() {
     assert!(matches!(r, ControllerReply::Ok { goal: Some(_), .. }));
     let t = s.t();
     s.core
-        .select_harness(t, &c("c1"), HarnessName::new("beta"), human(), None)
+        .select_harness(t, &c("c1"), HarnessName::new("beta"), Some(human()), None)
         .unwrap();
     let t = s.t();
     let r = s

@@ -135,7 +135,7 @@ fn a_tree_is_stopped_only_when_all_of_it_ended() {
             let other = HarnessName::new("another");
             let moved = x
                 .core()
-                .select_harness(Timestamp::now(), &c1, other, human(), None);
+                .select_harness(Timestamp::now(), &c1, other, Some(human()), None);
             let why = moved.expect_err("moved too early").to_string();
             assert!(why.contains("worker process "), "{case}: {why}");
             let entry = x.core().resume_or_tell(Timestamp::now(), &c1);

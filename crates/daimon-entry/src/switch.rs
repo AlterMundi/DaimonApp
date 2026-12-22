@@ -3,15 +3,19 @@
 //! served conversation to another harness while the entry runs, and back.
 //!
 //! - `POST /v1/switch-harness`
-//!   `{harness, reason, seed_file?, session?, human?, send_again?}`
-//!   with `Authorization: Bearer <secret>`: [`daimon_core::Core::switch_harness`]
-//!   when the conversation is at rest. `harness` must be one this entry has
+//!   `{harness, reason, seed_file?, session?, send_again?}`
+//!   with `Authorization: Bearer <secret>`:
+//!   [`daimon_core::host::Host::switch_harness`] when the conversation is
+//!   wholly at rest and its goal is not active: the previous session's worker
+//!   is ended and its end observed before the new session opens or anything
+//!   is offered or sent again; when it is not observed nothing is switched. `harness` must be one this entry has
 //!   an adapter for (`adapter` with `conversation.harness`, or `adapters`):
 //!   the new session's worker runs that adapter, the old session's worker is
 //!   ended and the session archived read-only. `session`: the session the
 //!   operator saw (`/v1/observe`); another one now is refused, so a request
-//!   sent again switches once. The author is the operator, or the
-//!   conversation's human when `human` names them. The answer names the
+//!   sent again switches once. The author is always the operator, who holds
+//!   the credential: a person's decision is not written in history from this
+//!   route (#1870 review). The answer names the
 //!   previous and the new session, the harnesses and the author, and
 //!   `queued`: every original of the conversation the new session is offered
 //!   (what was queued, what the previous harness refused before work and is
@@ -31,7 +35,7 @@
 //!   when it is not an object, has a field it does not know, or one that is
 //!   not a string.
 //! - `daimon-entry switch-harness <config.json> --harness NAME --reason TEXT
-//!   [--seed-file PATH] [--session ID] [--human ID] [--send-again ID,ID]`: the
+//!   [--seed-file PATH] [--session ID] [--send-again ID,ID]`: the
 //!   same request to the
 //!   running entry, found by its `ready_file`.
 //!
@@ -44,15 +48,15 @@ use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
 use std::path::Path;
 use std::time::Duration;
 
-use daimon_core::host::HostHandle;
-use daimon_core::ids::{ConversationId, HarnessName, HumanId, OriginalId, SessionId, Timestamp};
+use daimon_core::CoreError;
+use daimon_core::host::{Host, HostHandle};
+use daimon_core::ids::{ConversationId, HarnessName, OriginalId, SessionId};
 use daimon_core::model::Author;
-use daimon_core::{Core, CoreError};
 use rustix::fs::OFlags;
 use serde_json::{Value, json};
 
 use crate::operator::{answer, authorized, control_secret, operator, ready_status, status_of};
-use crate::{Config, call, http};
+use crate::{Config, http};
 
 /// The most a seed file may hold (as #1838's renewal).
 pub(crate) const MAX_SEED_FILE: u64 = 4 * 1024 * 1024;
@@ -107,7 +111,6 @@ struct Fields {
     reason: Option<String>,
     seed_file: Option<String>,
     session: Option<String>,
-    human: Option<String>,
     send_again: Option<String>,
 }
 
@@ -126,7 +129,6 @@ fn request_fields(body: &[u8]) -> Result<Fields, String> {
             "reason" => &mut out.reason,
             "seed_file" => &mut out.seed_file,
             "session" => &mut out.session,
-            "human" => &mut out.human,
             "send_again" => &mut out.send_again,
             _ => return Err(format!("{key} is not a field of this request")),
         };
@@ -141,8 +143,6 @@ pub(crate) struct Switching {
     pub home: String,
     /// The harnesses this entry has an adapter for.
     pub harnesses: Vec<String>,
-    /// The conversation's human, who may be named as the author.
-    pub human: String,
 }
 
 /// The switch control of the status port; `None`: not this control.
@@ -183,18 +183,7 @@ pub(crate) fn serve(
             ),
         ));
     }
-    let by = match fields.human.as_deref() {
-        None => operator(),
-        Some(id) if id == switching.human => Author::Human {
-            id: HumanId::new(id),
-        },
-        Some(id) => {
-            return Some(answer(
-                400,
-                &format!("{id} is not this conversation's human: nothing was switched"),
-            ));
-        }
-    };
+    let by = operator();
     let seed = match fields.seed_file.as_deref().map(seed_file).transpose() {
         Ok(seed) => seed,
         Err(e) => return Some(answer(400, &e)),
@@ -209,10 +198,9 @@ pub(crate) fn serve(
         .map(OriginalId::new)
         .collect();
     let conv = ConversationId::new(&switching.home);
-    let got = call(handle, move |core, now| {
+    let got = handle.call(move |host| {
         switch(
-            core,
-            now,
+            host,
             &conv,
             Switch {
                 harness,
@@ -247,13 +235,9 @@ struct Switch {
 
 /// Switches if the session is still the one expected, in one operation of
 /// the host's thread: what the core answers, with the sessions.
-fn switch(
-    core: &mut Core,
-    now: Timestamp,
-    conv: &ConversationId,
-    s: Switch,
-) -> Result<Value, CoreError> {
-    let view = core
+fn switch(host: &mut Host, conv: &ConversationId, s: Switch) -> Result<Value, CoreError> {
+    let view = host
+        .core
         .observe()
         .conversations
         .into_iter()
@@ -267,8 +251,7 @@ fn switch(
             view.session.map_or_else(|| "none".into(), |s| s.0)
         )));
     }
-    let session = core.switch_harness(
-        now,
+    let session = host.switch_harness(
         conv,
         HarnessName::new(&s.harness),
         s.by.clone(),
@@ -276,7 +259,8 @@ fn switch(
         s.seed,
         s.send_again.clone(),
     )?;
-    let queued: Vec<OriginalId> = core
+    let queued: Vec<OriginalId> = host
+        .core
         .observe()
         .originals
         .into_iter()
@@ -295,7 +279,7 @@ fn switch(
 }
 
 /// `daimon-entry switch-harness <config.json> --harness NAME --reason TEXT
-/// [--seed-file PATH] [--session ID] [--human ID]`: asks the running entry;
+/// [--seed-file PATH] [--session ID] [--send-again ID,ID]`: asks the running entry;
 /// the exit code says how it went (0 switched, 1 refused or failed, 2 a bad
 /// invocation).
 pub(crate) fn cli(args: &[String]) -> i32 {
@@ -315,7 +299,7 @@ fn cli_inner(args: &[String]) -> Result<String, (i32, String)> {
     let usage = || {
         (
             2,
-            "usage: daimon-entry switch-harness <config.json> --harness NAME --reason TEXT [--seed-file PATH] [--session ID] [--human ID] [--send-again ID,ID]"
+            "usage: daimon-entry switch-harness <config.json> --harness NAME --reason TEXT [--seed-file PATH] [--session ID] [--send-again ID,ID]"
                 .to_string(),
         )
     };
@@ -328,7 +312,6 @@ fn cli_inner(args: &[String]) -> Result<String, (i32, String)> {
             "--harness" => body["harness"] = json!(value),
             "--reason" => body["reason"] = json!(value),
             "--session" => body["session"] = json!(value),
-            "--human" => body["human"] = json!(value),
             "--send-again" => body["send_again"] = json!(value),
             "--seed-file" => {
                 // Read by the entry; checked here first, so a file the entry
@@ -401,10 +384,11 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    use daimon_core::Store;
     use daimon_core::events::EventKind;
     use daimon_core::host::{Host, Launcher};
     use daimon_core::ids::SystemClock;
+    use daimon_core::ids::Timestamp;
+    use daimon_core::{Core, Store};
 
     use super::*;
 
@@ -417,9 +401,11 @@ mod tests {
 
     /// The operator switches the served conversation to a harness of
     /// `adapters` through the running entry's status port, and back:
-    /// authenticated, with a reason, once per session seen, attributed to the
-    /// operator or the conversation's human; a harness with no adapter, or
-    /// another human, is refused and changes nothing.
+    /// authenticated, with a reason, once per session seen, always attributed
+    /// to the operator (naming a human, even the conversation's own, is
+    /// refused: a person's decision never comes from this credential); the
+    /// first binding, from configuration, is attributed to nobody; a harness
+    /// with no adapter is refused and changes nothing.
     #[test]
     fn the_operator_switches_the_harness_through_the_running_entry_and_back() {
         let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
@@ -470,7 +456,6 @@ mod tests {
             let switching = Switching {
                 home: "100:8".into(),
                 harnesses,
-                human: "100".into(),
             };
             std::thread::spawn(move || {
                 http::serve(&listener, move |req| {
@@ -506,10 +491,10 @@ mod tests {
         assert_eq!(
             post(
                 &bearer,
-                &json!({ "harness": "beta", "reason": "r", "human": "999" })
+                &json!({ "harness": "beta", "reason": "r", "human": "100" })
             ),
             400,
-            "another human"
+            "the operator's credential never records the human's decision"
         );
         assert_eq!(
             post(&bearer, &json!({ "harness": "alpha", "reason": "r" })),
@@ -602,7 +587,18 @@ mod tests {
         assert_eq!(view(), (Some("100:8~2".into()), Some("beta".into())));
         std::fs::set_permissions(&seed_path, std::fs::Permissions::from_mode(0o600))
             .unwrap_or_else(|e| panic!("{e}"));
-        // Back, by the human, with the handoff: a new session on alpha.
+        // No --human flag either.
+        let named = cli_inner(&args(&[
+            "--harness",
+            "alpha",
+            "--reason",
+            "r",
+            "--human",
+            "100",
+        ]))
+        .unwrap_err();
+        assert_eq!(named.0, 2, "{named:?}");
+        // Back, by the operator, with the handoff: a new session on alpha.
         let back = [
             "--harness",
             "alpha",
@@ -610,8 +606,6 @@ mod tests {
             "the quota is back",
             "--session",
             "100:8~2",
-            "--human",
-            "100",
             "--seed-file",
             &seed_arg,
         ];
@@ -623,7 +617,7 @@ mod tests {
                 &json!("100:8~2"),
                 &json!("100:8~3"),
                 &json!("alpha"),
-                &json!({"kind": "human", "id": "100"})
+                &json!({"kind": "module", "name": "operator"})
             )
         );
         assert_eq!(view(), (Some("100:8~3".into()), Some("alpha".into())));
@@ -632,11 +626,11 @@ mod tests {
                 e.into_iter()
                     .filter_map(|(_, e)| match e.kind {
                         EventKind::HarnessSelected {
-                            previous: Some(previous),
+                            previous,
                             by,
                             reason,
                             ..
-                        } => Some((previous.0, by, reason)),
+                        } => Some((previous.map(|p| p.0), by, reason)),
                         _ => None,
                     })
                     .collect::<Vec<_>>()
@@ -647,16 +641,16 @@ mod tests {
         assert_eq!(
             switched,
             [
+                // The first binding, from configuration: nobody's decision.
+                (None, None, None),
                 (
-                    "100:8~1".to_string(),
+                    Some("100:8~1".to_string()),
                     Some(operator()),
                     Some("alpha's quota is exhausted".to_string())
                 ),
                 (
-                    "100:8~2".to_string(),
-                    Some(Author::Human {
-                        id: HumanId::new("100")
-                    }),
+                    Some("100:8~2".to_string()),
+                    Some(operator()),
                     Some("the quota is back".to_string())
                 ),
             ]
@@ -675,7 +669,6 @@ mod tests {
         let switching = Switching {
             home: "100:8".into(),
             harnesses: vec!["alpha".into(), "beta".into()],
-            human: "100".into(),
         };
         let req = http::Request {
             method: "POST".into(),

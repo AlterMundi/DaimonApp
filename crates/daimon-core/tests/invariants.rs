@@ -493,7 +493,7 @@ fn harness_change_keeps_continuity() {
     let t = s.t();
     let new = s
         .core
-        .select_harness(t, &c("c1"), HarnessName::new("beta"), human(), None)
+        .select_harness(t, &c("c1"), HarnessName::new("beta"), Some(human()), None)
         .unwrap();
     s.drain();
     let open = {
@@ -525,6 +525,10 @@ fn session_renewal_keeps_continuity_on_the_same_harness() {
     s.core
         .set_goal(t, &c("c1"), "the objective".into(), human())
         .unwrap();
+    // A switch is refused while the goal is active (harness_switch.rs); a
+    // paused goal moves, paused.
+    let t = s.t();
+    s.core.pause_goal(t, &c("c1"), &human()).unwrap();
     let operator = daimon_core::model::Author::Module {
         name: "operator".into(),
     };
@@ -700,10 +704,18 @@ fn harness_switch_is_attributed_and_switches_back_to_a_new_session() {
     s.core
         .set_goal(t, &c("c1"), "the objective".into(), human())
         .unwrap();
+    // A switch is refused while the goal is active (harness_switch.rs); a
+    // paused goal moves, paused.
+    let t = s.t();
+    s.core.pause_goal(t, &c("c1"), &human()).unwrap();
     let operator = daimon_core::model::Author::Module {
         name: "operator".into(),
     };
-    let switch = |s: &mut Sim, to: &str, reason: &str| {
+    let switch = |s: &mut Sim, to: &str, reason: &str, seed: Option<String>| {
+        // The previous worker is seen to end first (as `Host::switch_harness`
+        // does).
+        let current = s.obs().conversations[0].session.clone().unwrap();
+        s.exit(&current);
         let t = s.t();
         let sid = s
             .core
@@ -713,14 +725,14 @@ fn harness_switch_is_attributed_and_switches_back_to_a_new_session() {
                 HarnessName::new(to),
                 operator.clone(),
                 reason.into(),
-                None,
+                seed,
                 Vec::new(),
             )
             .unwrap();
         s.drain();
         sid
     };
-    let second = switch(&mut s, "beta", "alpha's quota is exhausted");
+    let second = switch(&mut s, "beta", "alpha's quota is exhausted", None);
     assert!(s.ended.contains(&first), "the old worker was not ended");
     assert_eq!(
         s.started.last().unwrap(),
@@ -761,8 +773,10 @@ fn harness_switch_is_attributed_and_switches_back_to_a_new_session() {
     s.serve(&second, "answered on beta");
     assert_eq!(s.outcome_of(&id), "settled");
 
-    // Back: a third session on alpha, never the archived first one.
-    let third = switch(&mut s, "alpha", "the quota is back");
+    // Back: a third session on alpha, never the archived first one, with
+    // the handoff it is given (the return keeps its seed too).
+    let handback = "the handoff back to alpha".to_string();
+    let third = switch(&mut s, "alpha", "the quota is back", Some(handback.clone()));
     assert!(s.ended.contains(&second));
     assert_ne!(third, first);
     assert_eq!(
@@ -770,6 +784,7 @@ fn harness_switch_is_attributed_and_switches_back_to_a_new_session() {
         &(third.clone(), HarnessName::new("alpha"))
     );
     s.boot(&third);
+    assert_eq!(opened_seed(&s, &third), Some(handback));
     let o = s.obs();
     assert_eq!(
         (
@@ -777,6 +792,11 @@ fn harness_switch_is_attributed_and_switches_back_to_a_new_session() {
             o.conversations[0].harness.as_deref()
         ),
         (3, Some("alpha"))
+    );
+    assert_eq!(
+        o.goals[0].status,
+        daimon_core::model::GoalStatus::Paused,
+        "the goal stays paused"
     );
     assert_eq!(o.goals[0].session, third);
     let id = s.say("c1", "back on alpha");
@@ -938,6 +958,9 @@ fn harness_switch_carries_the_queue_exactly_once_and_back() {
     );
     // A repeated send-again of what is settled now is refused whole.
     assert!(switch(&mut s, "alpha", vec![unknown.clone()]).is_err());
+    // Refused while beta's worker runs; once it is seen to end, it goes.
+    assert!(switch(&mut s, "alpha", Vec::new()).is_err());
+    s.exit(&second);
     // Back to alpha: a new session, a new native one, nothing queued
     // against the archived sessions.
     let third = switch(&mut s, "alpha", Vec::new()).unwrap();
@@ -1019,7 +1042,10 @@ fn harness_switch_is_refused_unless_at_rest() {
         &turn,
         TurnResult::interrupted(daimon_core::model::InterruptCause::Requested),
     );
-    // Once at rest (the stop confirmed), it switches, by the human here.
+    // Once at rest (the stop confirmed) and the worker seen to end, it
+    // switches.
+    assert!(switch(&mut s, "beta", "worker still up").is_err());
+    s.exit(&sid);
     let new = switch(&mut s, "beta", "now at rest").unwrap();
     assert_ne!(new, sid);
     let t = s.t();
@@ -1579,7 +1605,7 @@ fn identity_and_harness_are_checked_at_open() {
     let t = s.t();
     let sid = s
         .core
-        .select_harness(t, &c("c1"), HarnessName::new("alpha"), human(), None)
+        .select_harness(t, &c("c1"), HarnessName::new("alpha"), Some(human()), None)
         .unwrap();
     s.drain();
     let descriptor = |harness: &str| daimon_core::contract::Descriptor {
@@ -1740,7 +1766,7 @@ fn return_before_the_consulting_turn_ends_answers_once() {
         let t = s.t();
         let owner = s
             .core
-            .select_harness(t, &c("c1"), HarnessName::new("alpha"), human(), None)
+            .select_harness(t, &c("c1"), HarnessName::new("alpha"), Some(human()), None)
             .unwrap();
         s.drain();
         s.caps.insert(owner.clone(), owner_caps);

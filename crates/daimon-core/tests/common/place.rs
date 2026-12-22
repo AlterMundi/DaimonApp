@@ -63,7 +63,7 @@ pub fn place_in(caps: Capabilities, stored: bool) -> Place {
     let t = s.t();
     let sid = s
         .core
-        .select_harness(t, &c("a"), HarnessName::new("h"), human(), None)
+        .select_harness(t, &c("a"), HarnessName::new("h"), Some(human()), None)
         .unwrap();
     s.drain();
     s.boot(&sid);

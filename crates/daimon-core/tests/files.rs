@@ -769,7 +769,7 @@ fn a_steer_of_a_replaced_session_keeps_no_file() {
     p.publish(&p.one());
     let t = p.s.t();
     p.s.core
-        .select_harness(t, &c("a"), HarnessName::new("other"), human(), None)
+        .select_harness(t, &c("a"), HarnessName::new("other"), Some(human()), None)
         .unwrap();
     assert_eq!(
         (p.kept(&f), p.s.outcome_of(&steer)),

@@ -638,11 +638,13 @@ fn bind_home(
         .iter()
         .any(|c| c.id == home && c.harness.is_none());
     if unbound {
+        // From configuration: nobody's decision, recorded as none (#1870
+        // review).
         core.select_harness(
             now,
             &home,
             HarnessName::new(&config.conversation.harness),
-            human(config),
+            None,
             seed,
         )?;
     }
@@ -874,7 +876,6 @@ fn run(config: Config) -> Result<(), String> {
         let switching = switch::Switching {
             home: home.clone(),
             harnesses,
-            human: config.human.clone(),
         };
         std::thread::spawn(move || {
             http::serve(&listener, move |req| {

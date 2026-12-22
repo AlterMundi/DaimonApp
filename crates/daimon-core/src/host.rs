@@ -16,8 +16,8 @@ use std::time::{Duration, Instant};
 use crate::contract::AdapterEvent;
 use crate::engine::{Core, Effect, Watch, look};
 use crate::error::CoreError;
-use crate::ids::{Clock, ConversationId, HarnessName, SessionId, Timestamp};
-use crate::model::TurnState;
+use crate::ids::{Clock, ConversationId, HarnessName, OriginalId, SessionId, Timestamp};
+use crate::model::{Author, SessionState, TurnState};
 use crate::process::ProcessId;
 use crate::report::{PendingReports, Report};
 
@@ -311,6 +311,17 @@ impl Host {
     }
 
     fn start(&mut self, session: &SessionId, harness: &HarnessName) {
+        // An archived session never runs again: a restart asked for before
+        // it was archived (its worker's end, at a switch) is void.
+        if self
+            .core
+            .state
+            .sessions
+            .get(session)
+            .is_some_and(|s| s.state == SessionState::Archived)
+        {
+            return;
+        }
         let Some(mut cmd) = self.launcher.command(session, harness) else {
             self.note(format!("!! no adapter for {session}"));
             self.resync.push(session.clone());
@@ -436,6 +447,45 @@ impl Host {
         for session in observed {
             self.report_end(&session);
         }
+    }
+
+    /// [`Core::switch_harness`] once the previous session's worker is seen
+    /// to end (#1870 review): the switch is checked first
+    /// ([`Core::check_switch`]), then that worker, with the harness it runs,
+    /// is ended and reaped, and only then is the new session opened and
+    /// anything offered or sent again. When its end is not observed nothing
+    /// is switched: the worker is reaped later, the core told then, and the
+    /// session goes on where it was (a new worker for it). In one operation
+    /// of the host's thread: nothing else happens between.
+    #[allow(clippy::too_many_arguments)]
+    pub fn switch_harness(
+        &mut self,
+        conversation: &ConversationId,
+        harness: HarnessName,
+        by: Author,
+        reason: String,
+        seed: Option<String>,
+        send_again: Vec<OriginalId>,
+    ) -> Result<SessionId, CoreError> {
+        let previous = self
+            .core
+            .check_switch(conversation, &harness, &reason, &send_again)?;
+        let unreaped = self.unreaped.iter().any(|k| k.session == previous);
+        if unreaped || self.workers.contains_key(&previous) {
+            if unreaped || !self.end_observed(&previous, true) {
+                self.apply();
+                return Err(CoreError::Rejected(format!(
+                    "the worker of {previous} was told to end and its end was not observed: nothing was switched (the session goes on once it has ended)"
+                )));
+            }
+            self.report_end(&previous);
+        }
+        let now = self.now();
+        let switched =
+            self.core
+                .switch_harness(now, conversation, harness, by, reason, seed, send_again);
+        self.apply();
+        switched
     }
 
     /// Fault injection: the next `n` reaping attempts fail, as a failed

@@ -142,9 +142,9 @@ fn a_session_that_never_opens_again_can_be_left_after_a_stop() {
         let t = s.t();
         let resumed = s.core.resume(t, &c("c1")).map(|()| SessionId::new(""));
         let t = s.t();
-        let other = s
-            .core
-            .select_harness(t, &c("c1"), HarnessName::new("beta"), human(), None);
+        let other =
+            s.core
+                .select_harness(t, &c("c1"), HarnessName::new("beta"), Some(human()), None);
         for refused in [resumed, other] {
             let why = refused.unwrap_err().to_string();
             assert!(
@@ -158,7 +158,7 @@ fn a_session_that_never_opens_again_can_be_left_after_a_stop() {
         let fresh = s.say("c1", "And now?");
         let t = s.t();
         s.core
-            .select_harness(t, &c("c1"), HarnessName::new("beta"), human(), None)
+            .select_harness(t, &c("c1"), HarnessName::new("beta"), Some(human()), None)
             .unwrap();
         let t = s.t();
         s.core.resume(t, &c("c1")).unwrap();
