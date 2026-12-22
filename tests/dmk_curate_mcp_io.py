@@ -53,6 +53,11 @@ STAND_IN = textwrap.dedent('''
         u.add_argument(f)
     u.add_argument('--importance', type=float); u.add_argument('--event-ts', type=int)
     x = p.parse_args()
+    # DMK's native metadata fields (native_records.SOURCE_FIELDS).
+    if x.metadata_json and set(json.loads(x.metadata_json)) - {
+            'source_instance', 'source_event_id', 'source_version', 'source_uri', 'subject', 'actor', 'mode',
+            'reported_at', 'event_end_ts', 'date_precision', 'evidence', 'correction_of', 'selection_version'}:
+        sys.exit('ValueError: unsupported native source metadata')
     with open(db + '.argv', 'a') as log:
         log.write(json.dumps(sys.argv[1:]) + '\\n')
     con.execute('BEGIN IMMEDIATE')
@@ -238,6 +243,47 @@ class Curation(unittest.TestCase):
         self.assertTrue(error)
         self.assertIn('already on the shelf', text)
         self.assertEqual([(t, r, u) for t, r, _, u in self.rows()], [(title, 1, uid)], 'revision 1 is intact')
+
+    def test_a_being_name_stamps_the_body_label_whatever_the_model_asks(self):
+        _, [added] = self.serve(
+            ('dmk_remember', {'shelf': 'library', 'title': 'Labelled', 'text': 'Written by a labelled body.',
+                              'source_instance': 'compaii.claude@elsewhere'}),
+            extra=('--being-name', 'compaii'))
+        error, text = self.result(added)
+        self.assertFalse(error, text)
+        answer = json.loads(text)
+        self.assertEqual((answer['source_instance'], answer['body_ref']), ('compaii.codex@host', 'codex:host:being'))
+        [(_, _, meta, uid)] = self.rows()
+        meta = json.loads(meta)
+        self.assertEqual(meta['source_instance'], 'compaii.codex@host', 'the model cannot choose the body')
+        # A correction by another labelled body names that body; one without a
+        # name names its body_ref.
+        _, [fixed] = self.serve(('dmk_correct', {'record_uid': uid, 'expected_revision': 1, 'text': 'Corrected.'}),
+                                binding=self.write_binding('antigravity:host:being', name='agy.json'),
+                                extra=('--being-name', 'compaii'))
+        self.assertFalse(self.result(fixed)[0], self.result(fixed)[1])
+        meta = json.loads(self.rows()[0][2])
+        self.assertEqual(meta['source_instance'], 'compaii.antigravity@host')
+        _, [plain] = self.serve(('dmk_correct', {'record_uid': uid, 'expected_revision': 2, 'text': 'Again.'}))
+        self.assertFalse(self.result(plain)[0], self.result(plain)[1])
+        meta = json.loads(self.rows()[0][2])
+        self.assertEqual(meta['source_instance'], 'codex:host:being')
+
+    def test_invalid_being_name_or_unlabelable_body_starts_no_server(self):
+        for extra, binding in ((('--being-name', 'Comp AII'), None),
+                               (('--being-name', 'compaii'), self.write_binding('opaque-body', name='opaque.json'))):
+            out, replies = self.serve(('dmk_remember', {'shelf': 'library', 'title': 'x', 'text': 'y'}),
+                                      binding=binding, extra=extra)
+            self.assertNotEqual(out.returncode, 0)
+            self.assertEqual(replies, [])
+        self.assertEqual(self.rows() if self.db.exists() and self.has_chapters() else [], [])
+
+    def has_chapters(self):
+        con = sqlite3.connect(self.db)
+        try:
+            return con.execute("SELECT 1 FROM sqlite_master WHERE name='chapters'").fetchone() is not None
+        finally:
+            con.close()
 
     def test_correct_needs_the_revision_read_and_keeps_provenance(self):
         _, [added] = self.serve(('dmk_remember', {'shelf': 'episodes', 'title': 'A day', 'text': 'It rained.',

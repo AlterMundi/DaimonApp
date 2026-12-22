@@ -812,8 +812,15 @@ add-text --help` and `update --help` first and refuses every write with
 entry only after its `dmk` reader runs such a release; the reader's per-harness
 binding does not depend on it and can be deployed alone.
 
-Every write carries `source_instance` = the binding's `body_ref` and
-`source_version` = `daimonapp-dmk-curate-mcp/1`, whatever the model sends;
+Every write carries `source_instance` = the body and `source_version` =
+`daimonapp-dmk-curate-mcp/1`, whatever the model sends. The body is the
+binding's `body_ref` (`claude:itaca:compaii`) or, when the server has
+`--being-name NAME` (`curate --being-name compaii`), its presentation label
+`NAME.<harness>@<host>` (`compaii.claude@itaca`, daimon-matrix
+`docs/embodiment-labels.md`), derived from the custody's `body_ref` at every
+start, so it follows a later `select`. The label is the form CompAII's DMK
+records already use for body-attributed experience, so new-core bodies
+should be curated with it;
 the model may add `subject`, `mode`, `reported_at`, `date_precision`,
 `evidence` and `correction_of`, and a correction keeps the record's earlier
 provenance. Writes go to the binding's one pool (`--pool NAME` when it has
@@ -834,7 +841,7 @@ binding, changes nothing:
 ```sh
 python3 -I -B scripts/core/topic_dmk.py curate --list $ST/mcp-servers.json \
   --script /srv/development/debian/releases/daimon-core/current/scripts/dmk_curate_mcp.py \
-  --backup .before-dmk-curation-$(date -u +%Y%m%d)
+  --being-name compaii --backup .before-dmk-curation-$(date -u +%Y%m%d)
 ```
 
 Which harness gets a custody named for a harness body is decided by the

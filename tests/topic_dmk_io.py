@@ -138,6 +138,22 @@ class TopicDmk(unittest.TestCase):
         writer = json.loads(listing.read_text())['servers'][1]
         self.assertEqual(writer['args'][-2:], ['--pool', 'main'])
 
+    def test_curate_with_a_being_name_stamps_the_body_label(self):
+        codex = self.root / 'codex-dmk.json'
+        run('bind', '--from', self.agy, '--harness', 'codex', '--out', codex)
+        listing = self.reader_list()
+        run('select', '--list', listing, '--harness', 'codex', '--binding', codex)
+        before = listing.read_text()
+        r = run('curate', '--list', listing, '--script', '/rel/scripts/dmk_curate_mcp.py', '--being-name', 'Comp AII')
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn('--being-name', r.stderr)
+        self.assertEqual(listing.read_text(), before, 'nothing is added')
+        r = run('curate', '--list', listing, '--script', '/rel/scripts/dmk_curate_mcp.py', '--being-name', 'compaii')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        writer = json.loads(listing.read_text())['servers'][1]
+        self.assertEqual(writer['args'][-2:], ['--being-name', 'compaii'])
+        self.assertNotIn('--binding', writer['args'], 'custody still gives the binding')
+
     def test_select_after_curate_moves_the_writer_with_the_reader_or_changes_nothing(self):
         codex, claude = self.root / 'codex-dmk.json', self.root / 'claude-dmk.json'
         run('bind', '--from', self.agy, '--harness', 'codex', '--out', codex)

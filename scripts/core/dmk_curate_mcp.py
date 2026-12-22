@@ -3,13 +3,19 @@
 authorized write route of a new-core topic, for every harness.
 
   dmk_curate_mcp.py --memoryctl RUNTIME/scripts/memoryctl.py --binding FILE [--pool NAME]
+                    [--being-name NAME]
 
 The binding is the topic's DMK recall binding (`hmk.deep-recall.binding/v1`,
 the kit's `dmk_recall` custody adds `--binding`): the same being, body and pool
 the reader uses. Every write goes through DMK's own `memoryctl.py` (its
 revisions, history, secret scan and projection guards) on that pool, and
-carries the binding's body as `source_instance`: the record says which body
-of the being wrote it, whatever the model asks.
+carries the body as `source_instance`: the record says which body of the
+being wrote it, whatever the model asks. With `--being-name NAME` (the
+owner's name of the being, as in daimon-matrix `docs/embodiment-labels.md`)
+that is the body's presentation label `NAME.<harness>@<host>`, derived from
+the binding's `body_ref` (`<harness>:<host>:<name>`); without it, the
+`body_ref` itself. (DMK's native metadata has no field for both; the answer
+reports both.)
 
 Two tools, both writes and neither destructive:
 
@@ -54,10 +60,27 @@ MAX_TITLE = 200
 MAX_TAGS = 16
 TIMEOUT = 120
 UID = re.compile(r'^[A-Za-z0-9:_-]{1,128}$')
+BEING_NAME = re.compile(r'^[a-z0-9][a-z0-9-]{0,30}$')
+LABEL_PART = re.compile(r'^[a-z0-9][a-z0-9-]{0,62}$')
 TAG = re.compile(r'^[^,\s][^,]{0,63}$')
 
 
-def load_binding(path, pool_name):
+def label_of(body_ref, being_name):
+    """The body's presentation label `<being>.<harness>@<host>`
+    (daimon-matrix docs/embodiment-labels.md): harness and host from the
+    body reference `<kind>:<host>:<name>`, the being's name from the owner."""
+    if not BEING_NAME.match(being_name):
+        raise ValueError('--being-name must match ^[a-z0-9][a-z0-9-]{0,30}$')
+    parts = body_ref.split(':')
+    if len(parts) != 3 or not all(LABEL_PART.match(p) for p in parts[:2]) or not parts[2]:
+        raise ValueError('a labelled body needs a body_ref of the form <harness>:<host>:<name>')
+    label = f'{being_name}.{parts[0]}@{parts[1]}'
+    if len(label.encode()) > 128:
+        raise ValueError('the body label exceeds 128 bytes')
+    return label
+
+
+def load_binding(path, pool_name, being_name=None):
     """The binding as DMK's reader checks it, and the one pool written."""
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
     with os.fdopen(fd, 'rb') as f:
@@ -77,7 +100,9 @@ def load_binding(path, pool_name):
     database = pools[0].get('database')
     if not isinstance(database, str) or not os.path.isabs(database):
         raise ValueError('the pool needs an absolute database path')
-    return {'being_ref': value['being_ref'], 'body_ref': value['body_ref'],
+    body = value['body_ref']
+    return {'being_ref': value['being_ref'], 'body_ref': body,
+            'source_instance': label_of(body, being_name) if being_name else body,
             'pool': pools[0].get('name'), 'database': database}
 
 
@@ -123,7 +148,7 @@ def tags_of(args):
 def metadata(binding, args, kept=None):
     """Attributed source metadata: the body is the binding's, never the model's.
     A correction keeps the record's other provenance unless it changes it."""
-    meta = {**(kept or {}), 'source_instance': binding['body_ref'], 'source_version': VERSION}
+    meta = {**(kept or {}), 'source_instance': binding['source_instance'], 'source_version': VERSION}
     for key in ('subject', 'date_precision', 'correction_of'):
         value = text(args, key, limit=512)
         if value is not None:
@@ -230,6 +255,7 @@ class Curator:
 
     def answer(self, receipt, shelf, **extra):
         return json.dumps({'ok': True, 'pool': self.binding['pool'], 'body_ref': self.binding['body_ref'],
+                           'source_instance': self.binding['source_instance'],
                            'record_uid': receipt['record_uid'], 'revision': receipt['revision'], 'shelf': shelf,
                            'title': receipt.get('title'), **extra,
                            **({'embedding': f"disabled by DMK: {receipt.get('embed_disable_reason') or 'unknown'}"}
@@ -380,10 +406,16 @@ def main():
     p.add_argument('--memoryctl', required=True)
     p.add_argument('--binding', required=True)
     p.add_argument('--pool', default='')
+    p.add_argument('--being-name', default='',
+                   help="the owner's name of the being: source_instance becomes the body label NAME.<harness>@<host>")
     a = p.parse_args()
     if not os.path.isabs(a.memoryctl) or not os.path.isfile(a.memoryctl):
         p.error('--memoryctl must be the absolute path of DMK runtime memoryctl.py')
-    curator = Curator(a.memoryctl, load_binding(a.binding, a.pool))
+    try:
+        binding = load_binding(a.binding, a.pool, a.being_name or None)
+    except ValueError as e:
+        p.error(str(e))
+    curator = Curator(a.memoryctl, binding)
     for line in sys.stdin:
         if not line.strip():
             continue

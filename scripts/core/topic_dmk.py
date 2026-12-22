@@ -23,12 +23,16 @@ of its own harness: copying another harness's `dmk` entry reads as that body.
       changed.
 
   topic_dmk.py curate --list MCP_SERVERS --script RELEASE/scripts/dmk_curate_mcp.py
-                      [--pool NAME] [--name dmk_curate] [--backup SUFFIX]
+                      [--pool NAME] [--being-name NAME] [--name dmk_curate] [--backup SUFFIX]
       Adds the curation server (`dmk_curate_mcp.py`, the write route) beside
       the list's `dmk` reader, already selected: the reader's DMK environment
       and interpreter, its runtime's `memoryctl.py`, and the same harness and
       custody, so it writes as the same body. A binding with several pools
-      needs `--pool`, the one pool written. Run `select` first.
+      needs `--pool`, the one pool written. `--being-name` (the owner's name
+      of the being, `compaii`) makes every record's `source_instance` the
+      body label `NAME.<harness>@<host>` (`compaii.codex@itaca`), derived
+      from the custody's body each time the server starts, so it follows a
+      later `select`. Run `select` first.
 
 DMK's MCP reader has no write tool and a binding has no mode that would give
 one; writing is the curation server's, under the same binding.
@@ -212,10 +216,13 @@ def curate(args):
     if (binding['being_ref'], binding['body_ref']) != (custody.get('being_ref'), custody.get('body_ref')):
         raise ValueError(f'{args.list}: the dmk reader\'s custody does not match {path}; run select again')
     pool = written_pool(binding, args.pool, path)
+    if args.being_name is not None and not re.match(r'^[a-z0-9][a-z0-9-]{0,30}$', args.being_name):
+        raise ValueError('--being-name must match ^[a-z0-9][a-z0-9-]{0,30}$')
     memoryctl = os.path.join(os.path.dirname(mcp), 'memoryctl.py')
     server = {'name': args.name, 'command': '/usr/bin/env',
               'args': [*head, python, '-B', args.script, '--memoryctl', memoryctl,
-                       *(['--pool', pool] if pool is not None else [])],
+                       *(['--pool', pool] if pool is not None else []),
+                       *(['--being-name', args.being_name] if args.being_name is not None else [])],
               'harnesses': list(harnesses), 'custody': dict(custody)}
     others = [s for s in servers if isinstance(s, dict) and s.get('name') == args.name]
     if [s for s in curators(servers, reader) if s not in others]:
@@ -250,6 +257,7 @@ def main(argv=None):
     c.add_argument('--list', required=True)
     c.add_argument('--script', required=True)
     c.add_argument('--pool', help="the binding's one pool to write (required when it has several)")
+    c.add_argument('--being-name', help="the owner's name of the being; records carry the body label NAME.<harness>@<host>")
     c.add_argument('--name', default='dmk_curate')
     c.add_argument('--backup', help='keep the list as LIST+SUFFIX before changing it')
     args = parser.parse_args(argv)
