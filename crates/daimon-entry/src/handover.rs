@@ -522,7 +522,7 @@ mod tests {
             "# Who you are here\n\n---\n\nContinuity seed: latest turns"
         );
         assert!(given.docs["session"]["a"]["seed"].is_null());
-        docs.get_mut("session").unwrap().remove("b");
+        docs.entry("session".into()).or_default().remove("b");
         let none = ConversationBundle::new(r.bundle.conversation.clone(), docs);
         assert!(with_prepared_seed(none, "x").is_err());
     }
