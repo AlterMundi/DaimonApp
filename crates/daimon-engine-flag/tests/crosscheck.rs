@@ -139,6 +139,38 @@ fn a_consultation_is_refused_or_run_never_both() {
     assert_eq!(states(&s), (false, true));
 }
 
+/// An earlier version could register an open obligation for a request it had
+/// refused: what it left is never handed (second review of #1882).
+#[test]
+fn an_open_obligation_an_earlier_version_left_for_a_refused_request_is_never_handed() {
+    for closed in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("flag.sqlite");
+        let mut s = FlagStore::open(&path).unwrap();
+        let (r, o) = consulted(&mut s);
+        assert!(s.settle_request(&r, true, "why").unwrap());
+        assert!(!closed || s.settle_request(&r, false, "receipt").unwrap());
+        // As that version wrote it: only a withdrawn request was looked at.
+        Connection::open(&path)
+            .unwrap()
+            .execute(
+                "INSERT INTO obligations(id, requester, executor, instruction, author, state, created_at, epoch)
+                 VALUES(?1, ?2, ?3, ?4, ?5, 'open', 2, ?6)",
+                rusqlite::params![
+                    o.id,
+                    o.requester.as_str(),
+                    o.executor.as_str(),
+                    o.instruction,
+                    o.author.to_string(),
+                    o.epoch
+                ],
+            )
+            .unwrap();
+        s.register_obligation(&o, 3).unwrap();
+        assert!(!s.on_behalf(&alpha(), "req-1").unwrap());
+    }
+}
+
 /// A notice that there is no answer is never the last word: the answer is
 /// still looked for, and emitted once, saying that it corrects the notice.
 /// After an answer there is no notice (review of #1882).
@@ -173,6 +205,13 @@ fn an_answer_corrects_the_notice_that_there_was_none() {
     let emit = |s: &mut FlagStore, body: &serde_json::Value| {
         s.emit_answer(&o, "a1", EventKind::Completed, body, Engine::Old, 4)
     };
+    // What comes before the answer does not present itself as the answer.
+    let more = json!({"text": "Half done.", "parts": []});
+    assert!(
+        s.emit_answer(&o, "p1", EventKind::Progress, &more, Engine::Old, 4)
+            .unwrap()
+    );
+    assert_eq!(s.obligation_events(&alpha()).unwrap()[1].body, more);
     assert!(emit(&mut s, &answer).unwrap());
     assert!(!emit(&mut s, &answer).unwrap(), "once");
     assert!(matches!(
@@ -180,8 +219,8 @@ fn an_answer_corrects_the_notice_that_there_was_none() {
         Err(FlagError::ObligationConflict(_))
     ));
     let events = s.obligation_events(&alpha()).unwrap();
-    assert_eq!(events.len(), 2);
-    let text = events[1].body["text"].as_str().unwrap();
+    assert_eq!(events.len(), 3);
+    let text = events[2].body["text"].as_str().unwrap();
     assert!(text.contains("corrects the earlier notice") && text.ends_with("The answer."));
 
     // The answer first: it says nothing of a notice, and none follows, also

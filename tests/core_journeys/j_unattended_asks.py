@@ -22,6 +22,8 @@ U10. The ledger does not take a request already admitted, and the name it
    used comes to name two topics: it runs once, where it was admitted.
 U11. The same, and the request is refused meanwhile: it never runs, also
    after a restart.
+U12. The ledger misses a progress and takes the final answer; a Stop, and the
+   Gateway starts again: the progress is recorded, and never read as new work.
 P1-P6, on each portable route: the answer returns; it does also when the
    Gateway is down as it asks; a worker that dies with no answer is told; U8;
    U9; a turn its provider's quota refuses is told.
@@ -233,6 +235,43 @@ def one_decision(x):
     report('U11 refused after its admission: it never runs, also after a restart', counts)
 
 
+def after_the_stop(x):
+    m = f'unattended-stopped-{time.time_ns()}'
+    c = ask(x, m)
+    wait('Alpha took the request', lambda: x.old_read(m) >= 1, 60)
+    door.trigger(x.store, 'unanswered', "BEFORE INSERT ON obligation_events WHEN NEW.kind = 'progress'")
+    with sqlite3.connect(x.store, timeout=20) as db:
+        [(instruction,)] = db.execute("SELECT instruction FROM obligations"
+                                      " WHERE json_extract(author, '$.consultation') = ?", (c['id'],)).fetchall()
+    claim = {'requests': [instruction], 'covered': [instruction], 'completed': [], 'deferred': [instruction]}
+    x.j.broadcast('native-topic-7', 'item/completed', {'turnId': x.j.runs['native-topic-7'], 'item': {
+        'id': f'progress-{c["id"]}', 'type': 'agentMessage', 'phase': 'final_answer',
+        'text': f'Halfway {m}\n<daimon-result>{json.dumps(claim)}</daimon-result>'}})
+    answered_in_the_old_store(x, c)
+    door.alpha_answers(x, c['id'], m, f'Alpha answers {m}')
+    wait('#Rewrite read the answer', lambda: x.harness_read(f'Alpha answers {m}'), 60)
+    wait('it returned', lambda: [s for _, s in door.obligations(x, c['id'])] == ['returned'])
+    door.stopped(x, True)
+    wait('the Stop withdrew the request', lambda: door.requests(x, c['id']) == ['withdrawn'])
+    state = {'request': door.requests(x, c['id']), 'obligations': [s for _, s in door.obligations(x, c['id'])],
+             'events': [k for k, _, _ in events_of(x, c)]}
+    assert state == {'request': ['withdrawn'], 'obligations': ['returned'], 'events': ['completed']}, state
+    stop_gateway(x)
+    door.trigger(x.store, 'unanswered')
+    x.j.start()
+    wait('the recovery recorded the progress', lambda: 'progress' in [k for k, _, _ in events_of(x, c)], 60)
+
+    def receipts():
+        return [e['receipt'] for e in x.events(x.rewrite) if e['kind'] == 'progress' and m in json.dumps(e['body'])]
+    wait('the entry receipted it', lambda: all(receipts()), 30)
+    door.stopped(x, False)
+    time.sleep(5)
+    counts = {'progress_read': x.harness_read(f'Halfway {m}'), 'receipts': receipts(),
+              'originals': len(x.originals(lambda o: f'Halfway {m}' in o['text']))}
+    assert counts == {'progress_read': 0, 'receipts': ['suppressed:request withdrawn'], 'originals': 0}, counts
+    report('U12 a progress recovered after the final and a Stop: recorded, never new work', counts)
+
+
 def native(x):
     m = f'unattended-{time.time_ns()}'
     c = ask(x, m)
@@ -412,7 +451,8 @@ def portable(x, route):
 def main():
     sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
     from portable_session_fixture import ROUTES
-    rows = [('native', native, None), ('late', late, 8000), ('lost', lost, None), ('one_decision', one_decision, None)]
+    rows = [('native', native, None), ('late', late, 8000), ('lost', lost, None), ('one_decision', one_decision, None),
+            ('after_the_stop', after_the_stop, None)]
     rows += [(route, lambda x, route=route: portable(x, route), None) for route in ROUTES]
     wanted = os.environ.get('ROWS')
     failed = []

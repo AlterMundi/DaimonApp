@@ -3266,7 +3266,32 @@ async fn a_request_of_the_new_engine_is_refused_or_run_never_both() {
         assert!(x.request_in("refused", "c-refused").is_some());
         assert!(x.events("c-refused").is_empty());
     }
-    assert_eq!(x.work, SessionKey::new(HUMAN, Some(5)));
+
+    // What the earlier version could leave: refused, and an open obligation.
+    x.fault(Some("obligations"));
+    x.asks("c-older").await;
+    let (id, helper) = x.admitted("c-older");
+    of_new_engine_within(&x.app, std::time::Duration::ZERO).await;
+    assert!(x.request_in("refused", "c-older").is_some());
+    x.fault(None);
+    let author = json!({"kind": "session_request", "consultation": "c-older"});
+    rusqlite::Connection::open(x.fixture.state.join("flag.sqlite"))
+        .unwrap()
+        .execute(
+            "INSERT INTO obligations(id, requester, executor, instruction, author, state, created_at, epoch)
+             VALUES(?1, ?2, ?3, ?4, ?5, 'open', 2, '')",
+            [
+                id.as_str(),
+                crate::engine_flag::key(x.asker).as_str(),
+                crate::engine_flag::key(x.work).as_str(),
+                helper.as_str(),
+                author.to_string().as_str(),
+            ],
+        )
+        .unwrap();
+    let _ = routing::dispatch(&x.app, &helper, HUMAN).await;
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    assert_eq!(x.runs("c-older"), 0);
 }
 
 /// Review of #1882, blockers 1 and 2: the target's tools name no human for a
