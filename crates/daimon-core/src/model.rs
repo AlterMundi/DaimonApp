@@ -106,6 +106,12 @@ pub enum Author {
     Core,
 }
 
+/// The author an unnamed member of the tribe is recorded as (a Tribu
+/// mention, whose door names no author): a person, never the paired human,
+/// whose identifiers never include it. Kept as a plain human identifier so an
+/// earlier release reads the record too, and never as the paired human.
+pub const TRIBE_MEMBER: &str = "tribe-member";
+
 impl Author {
     /// True for a human author: human originals go first.
     pub fn is_human(&self) -> bool {
@@ -205,8 +211,8 @@ pub struct SurfaceEnvelope {
     pub raw: serde_json::Value,
     /// Whether the door carried the author's identifier (`carried`) or the
     /// entry wrote its paired human by default (`presumed`: a DaimonApp
-    /// submission without an author, a Tribu mention, a Telegram update
-    /// without `from`). Absent: not recorded (an original kept before this
+    /// submission without an author, a Telegram update without `from`). A
+    /// Tribu mention has none: its author is [`TRIBE_MEMBER`]. Absent: not recorded (an original kept before this
     /// field, or a door that does not say), never taken as carried. The one
     /// field the core reads.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -504,6 +510,37 @@ impl WakeClass {
 }
 
 impl Original {
+    /// Written by an unnamed member of the tribe: recorded as
+    /// [`TRIBE_MEMBER`], or a Tribu mention an earlier entry kept under the
+    /// paired human's identifier (on Matrix, under a `tribu:` key). Never
+    /// the paired human, wherever its author is told again (the next prompt,
+    /// a steer, the record after a compaction, a consultation).
+    pub fn tribe_member(&self) -> bool {
+        match &self.author {
+            Author::Human { id } => {
+                id.as_str() == TRIBE_MEMBER
+                    || (self.surface == Surface::Matrix
+                        && self
+                            .dedup
+                            .as_deref()
+                            .is_some_and(|d| d.starts_with("tribu:")))
+            }
+            _ => false,
+        }
+    }
+
+    /// Its author as the record tells it: a member of the tribe as
+    /// [`TRIBE_MEMBER`], whatever identifier an earlier entry kept.
+    pub fn effective_author(&self) -> Author {
+        if self.tribe_member() {
+            Author::Human {
+                id: crate::ids::HumanId::new(TRIBE_MEMBER),
+            }
+        } else {
+            self.author.clone()
+        }
+    }
+
     /// The files its turn carries: all but those the surface kept for the
     /// session to open by their path (#1844).
     pub fn given(&self) -> impl Iterator<Item = &Attachment> {

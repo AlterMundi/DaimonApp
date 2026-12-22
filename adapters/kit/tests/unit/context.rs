@@ -107,7 +107,10 @@ fn every_harness_profile_gets_the_same_base_context() {
         assert!(at("\"BrainStorm\" (160773344:492442)") > 0);
         assert!(at("Workspace: /var/lib/daimon-brainstorm/workspace.") > 0);
         assert!(at("topic_history has no counterpart here yet") > 0);
-        assert!(at("DMK wrapper at \"/opt/dmk/bin/dmk\"") > 0);
+        // The wrapper is never named; without the write route, none.
+        assert!(at(&format!("- {DMK_NO_WRITE}")) > 0);
+        assert!(!text.contains("/opt/dmk"));
+        assert!(at("- Project: no project checkout in the workspace.") > 0);
         assert!(at("tools actually available to you") > 0);
         match model {
             Some(m) => assert!(at(&format!("Model: {m}.")) > 0),
@@ -226,6 +229,66 @@ fn an_appendix_is_chosen_by_version_and_model() {
     }
 }
 
+/// Choosing a placement records nothing; the receipt the adapter writes
+/// once the harness answered says the operation, its session, the digest of
+/// the base text sent and the outcome: a failure is never a placement. Past
+/// its bound the file is kept aside once.
+#[test]
+fn a_placement_is_recorded_only_with_its_answer() {
+    let dir = tempfile::tempdir().unwrap();
+    let standing = compose_standing(IDENTITY, None, None);
+    let mut codex = args(&[("model", "gpt-6.3-astra")]);
+    codex.state_dir = dir.path().to_path_buf();
+    let placed = placement(&codex, "codex-cli 0.177.4", "codex", &standing).unwrap();
+    let file = dir.path().join("identity-placement.jsonl");
+    assert!(!file.exists(), "choosing records nothing");
+    let first = placed.first.clone().unwrap();
+    let r = |outcome: Result<(), String>| Receipt {
+        harness: "codex",
+        version: "codex-cli 0.177.4",
+        operation: "resume",
+        session: "t1",
+        placement: &placed,
+        standing: &standing,
+        sent: Some(&first),
+        outcome,
+    };
+    receipt(&codex, &r(Err("refused".into())));
+    receipt(&codex, &r(Ok(())));
+    let lines: Vec<serde_json::Value> = std::fs::read_to_string(&file)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 2);
+    assert_eq!(lines[0]["outcome"], "failed");
+    assert_eq!(lines[0]["error"], "refused");
+    assert_eq!(lines[0]["placement"], "identity-first not placed");
+    assert_eq!(lines[1]["outcome"], "accepted");
+    assert_eq!(lines[1]["placement"], "identity-first");
+    assert_eq!(lines[1]["appendix"], "codex-0.177.4-gpt-6.3-astra");
+    assert_eq!(
+        lines[1]["base_sha256"],
+        daimon_core::files::digest(first.as_bytes())
+    );
+    assert_eq!(lines[1]["session"], "t1");
+    // Off: the append placement, with why.
+    let off = placement(
+        &args(&[("identity-first", "off")]),
+        "codex-cli 0.177.4",
+        "codex",
+        &standing,
+    )
+    .unwrap();
+    assert_eq!(off.first, None);
+    assert_eq!(off.why.as_deref(), Some("turned off"));
+    // Bounded.
+    std::fs::write(&file, vec![b'x'; 1024 * 1024 + 1]).unwrap();
+    receipt(&codex, &r(Ok(())));
+    assert!(dir.path().join("identity-placement.jsonl.1").exists());
+    assert_eq!(std::fs::read_to_string(&file).unwrap().lines().count(), 1);
+}
+
 /// Identity first replaces the base prompt with the standing text first;
 /// where it cannot, or the owner turned it off, the append placement stays
 /// and the standing text is never left out.
@@ -302,7 +365,7 @@ fn the_old_engines_lines_are_in_the_block() {
     assert!(!plain.contains("Skill"));
     assert!(!plain.contains("Project checkpoint"));
     let mut named = base(None);
-    named.embodiment = Some(parts());
+    named.labels = labels();
     named.dmk_writer = Some("/opt/dmk/bin/dmk".into());
     named.human = Some(Box::new(daimon_core::contract::PairedHuman {
         name: Some("Ana".into()),
@@ -333,7 +396,8 @@ fn the_old_engines_lines_are_in_the_block() {
     assert!(claude.contains(
         "- This body's embodiment label is compaii.claude@itaca (<being>.<harness>@<host>, the harness this session runs)"
     ));
-    assert!(claude.contains(r#"Give each write --metadata-json with "source_instance": "compaii.claude@itaca", this body's label."#));
+    assert!(!claude.contains("source_instance"));
+    assert!(!claude.contains("/opt/dmk"));
     assert!(!plain.contains("embodiment label"));
     assert!(!plain.contains("source_instance"));
     assert!(claude.contains("Use daimon_status (server matrix_foundation)"));
@@ -413,9 +477,9 @@ fn a_turn_is_situated_in_time_place_and_body() {
     let mut b = base(None);
     assert_eq!(
         situation(&b, "codex", "2026-12-21T10:00:00Z", &[], None),
-        "[Now: 2026-12-21T10:00:00Z. This body: CompAII.]"
+        "[Now: 2026-12-21T10:00:00Z. This body: not labelled (display name \"CompAII\").]"
     );
-    b.embodiment = Some(parts());
+    b.labels = labels();
     let one = input("telegram conversation 1:2, read by everyone there");
     let two = input("web conversation 1:2, read by human:1 only");
     assert_eq!(
@@ -430,7 +494,7 @@ fn a_turn_is_situated_in_time_place_and_body() {
             "{INTERRUPTED}\n\n[Now: 2026-12-21T10:00:00Z. Place: each message names its own. This body: compaii.codex@itaca.]"
         )
     );
-    b.embodiment = None;
+    b.labels.clear();
     b.display_name = None;
     assert_eq!(
         situation(&b, "codex", "t", &[one.clone(), one], None),
@@ -438,11 +502,53 @@ fn a_turn_is_situated_in_time_place_and_body() {
     );
 }
 
-fn parts() -> daimon_core::contract::EmbodimentLabel {
-    daimon_core::contract::EmbodimentLabel {
-        being: "compaii".into(),
-        host: "itaca".into(),
-        harnesses: [("acp".to_string(), "antigravity".to_string())].into(),
+/// The labels the entry derived, by harness, with their bindings.
+fn labels() -> std::collections::BTreeMap<String, daimon_core::contract::BodyLabel> {
+    [
+        ("antigravity", "compaii.antigravity@itaca"),
+        ("codex", "compaii.codex@itaca"),
+        ("claude", "compaii.claude@itaca"),
+    ]
+    .into_iter()
+    .map(|(h, l)| {
+        (
+            h.to_string(),
+            daimon_core::contract::BodyLabel {
+                label: l.to_string(),
+                being_ref: "being".into(),
+                body_ref: format!("{h}:itaca:compaii"),
+            },
+        )
+    })
+    .collect()
+}
+
+/// The label is served only for the binding the adapter accepted for the
+/// session (the same being and body); refused, there is none. The turn's
+/// head never passes the display name for a label.
+#[test]
+fn the_label_needs_its_accepted_binding() {
+    let accepted = |body: &str| vec![("being".to_string(), body.to_string())];
+    let mut b = base(None);
+    b.labels = labels();
+    accept_label(&mut b, "codex", &accepted("codex:itaca:compaii"));
+    assert_eq!(label(&b, "codex").as_deref(), Some("compaii.codex@itaca"));
+    assert_eq!(b.labels.len(), 1, "only the harness that runs");
+    for refused in [
+        vec![],
+        accepted("codex:itaca:other"),
+        vec![("other".into(), "codex:itaca:compaii".into())],
+    ] {
+        let mut b = base(None);
+        b.labels = labels();
+        accept_label(&mut b, "codex", &refused);
+        assert_eq!(label(&b, "codex"), None, "{refused:?}");
+        let text = block(&b, &facts("codex", "app-server", "1", None));
+        assert!(!text.contains("embodiment label"), "{text}");
+        assert_eq!(
+            situation(&b, "codex", "t", &[], None),
+            "[Now: t. This body: not labelled (display name \"CompAII\").]"
+        );
     }
 }
 
@@ -452,19 +558,18 @@ fn parts() -> daimon_core::contract::EmbodimentLabel {
 #[test]
 fn the_label_follows_the_effective_harness() {
     let mut b = base(Some("/opt/dmk/bin/dmk"));
-    b.embodiment = Some(parts());
+    b.labels = labels();
     for (harness, label) in [
         ("antigravity", "compaii.antigravity@itaca"),
         ("codex", "compaii.codex@itaca"),
         ("antigravity", "compaii.antigravity@itaca"),
-        ("acp", "compaii.antigravity@itaca"),
     ] {
         let text = block(&b, &facts(harness, harness, "1", None));
         assert!(
             text.contains(&format!("- This body's embodiment label is {label} (")),
             "{text}"
         );
-        assert!(text.contains(&format!("\"source_instance\": \"{label}\"")));
+        assert!(!text.contains("source_instance"));
         let other = if label.contains("codex") {
             "antigravity@"
         } else {
@@ -473,4 +578,157 @@ fn the_label_follows_the_effective_harness() {
         assert!(!text.contains(other), "{text}");
         assert!(situation(&b, harness, "t", &[], None).contains(&format!("This body: {label}.")));
     }
+    // A harness the entry derived no label for has none.
+    b.labels.remove("claude");
+    let text = block(&b, &facts("claude", "claude", "1", None));
+    assert!(!text.contains("embodiment label"), "{text}");
+}
+
+/// The DMK line follows the write route the owner configured: with the
+/// attributed route the curation tools, without it that this body cannot
+/// write; never the wrapper, never a source the model sets.
+#[test]
+fn the_dmk_line_follows_the_write_route() {
+    let b = base(Some("/opt/dmk/bin/dmk"));
+    let without = block(&b, &facts("codex", "app-server", "1", None));
+    assert!(without.contains(&format!("- {DMK_NO_WRITE}")));
+    assert!(!without.contains("dmk_remember"));
+    let with = block(
+        &b,
+        &Facts {
+            dmk_curate: true,
+            ..facts("codex", "app-server", "1", None)
+        },
+    );
+    assert!(with.contains(&format!("- {DMK_CURATE}")));
+    assert!(!with.contains("cannot write memory"));
+    for text in [&without, &with] {
+        assert!(!text.contains("/opt/dmk") && !text.contains("wrapper"));
+        assert!(!text.contains("source_instance"));
+    }
+}
+
+fn git(dir: &std::path::Path, args: &[&str]) {
+    let ok = std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args([
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "-c",
+            "init.defaultBranch=main",
+        ])
+        .args(args)
+        .output()
+        .unwrap_or_else(|e| panic!("git: {e}"))
+        .status
+        .success();
+    assert!(ok, "git {args:?}");
+}
+
+/// Which project and revision the conversation works on (C11), read from
+/// the workspace checkout: its origin's owner/name (never a credential),
+/// short commit and branch; a local repository by its directory; detached
+/// said; and no checkout said.
+#[test]
+fn the_project_and_revision_come_from_the_workspace_checkout() {
+    let none = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(project(none.path()), None);
+    let text = block(&base(None), &facts("codex", "app-server", "1", None));
+    assert!(text.contains("- Project: no project checkout in the workspace."));
+
+    let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+    let repo = dir.path().join("DaimonApp");
+    std::fs::create_dir(&repo).unwrap_or_else(|e| panic!("{e}"));
+    git(&repo, &["init", "-q"]);
+    git(&repo, &["commit", "-q", "--allow-empty", "-m", "one"]);
+    let local = project(&repo.join(".")).unwrap_or_else(|| panic!("a checkout"));
+    assert_eq!(local.name, "DaimonApp");
+    assert!(!local.remote);
+    assert_eq!(local.branch.as_deref(), Some("main"));
+    assert!(local.commit.len() >= 7, "{local:?}");
+
+    git(
+        &repo,
+        &[
+            "remote",
+            "add",
+            "origin",
+            "https://user:secret@github.com/AlterMundi/DaimonApp.git",
+        ],
+    );
+    let sub = repo.join("crates");
+    std::fs::create_dir(&sub).unwrap_or_else(|e| panic!("{e}"));
+    let p = project(&sub).unwrap_or_else(|| panic!("a checkout"));
+    assert_eq!(p.name, "AlterMundi/DaimonApp");
+    assert!(p.remote);
+    let text = block(
+        &base(None),
+        &Facts {
+            project: Some(p.clone()),
+            ..facts("codex", "app-server", "1", None)
+        },
+    );
+    let line = format!(
+        "- Project: AlterMundi/DaimonApp (its origin remote), revision {} on branch main, as the workspace checkout was when this session opened",
+        p.commit
+    );
+    assert!(text.contains(&line), "{text}");
+    assert!(!text.contains("secret") && !text.contains("user:"));
+
+    git(&repo, &["checkout", "-q", "--detach"]);
+    let detached = project(&repo).unwrap_or_else(|| panic!("a checkout"));
+    assert_eq!(detached.branch, None);
+    let text = block(
+        &base(None),
+        &Facts {
+            project: Some(detached),
+            ..facts("codex", "app-server", "1", None)
+        },
+    );
+    assert!(text.contains("(detached, no branch)"));
+
+    for (url, name) in [
+        (
+            "git@github.com:AlterMundi/DaimonApp.git",
+            Some("AlterMundi/DaimonApp"),
+        ),
+        ("ssh://git@host:22/owner/repo/", Some("owner/repo")),
+        ("/opt/git/owner/repo.git", Some("owner/repo")),
+        ("repo", None),
+        // A credential in each position: userinfo, query, fragment, an
+        // scp-style user, inside the path.
+        ("https://MARK:MARK@host/org/repo.git", Some("org/repo")),
+        ("https://host/org/repo.git?token=MARK", Some("org/repo")),
+        ("https://host/org/repo.git#MARK", Some("org/repo")),
+        ("https://host/org/repo?x=1#MARK", Some("org/repo")),
+        ("MARK@host:org/repo.git", Some("org/repo")),
+        ("https://host/org/repo.git;MARK", None),
+        ("https://host/org/re%20po", None),
+    ] {
+        assert_eq!(repository(url).as_deref(), name, "{url}");
+    }
+    // The rendered block, with the credential in the query and fragment.
+    git(
+        &repo,
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            "https://u:MARK1@host/org/repo.git?token=MARK2#MARK3",
+        ],
+    );
+    let p = project(&repo).unwrap_or_else(|| panic!("a checkout"));
+    assert_eq!(p.name, "org/repo");
+    let text = block(
+        &base(None),
+        &Facts {
+            project: Some(p),
+            ..facts("codex", "app-server", "1", None)
+        },
+    );
+    assert!(!text.contains("MARK"), "{text}");
+    assert!(!text.contains("token"), "{text}");
 }

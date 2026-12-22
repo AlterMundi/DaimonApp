@@ -88,10 +88,10 @@ class Pool:
         time.sleep(0.3)  # what was sent meanwhile has arrived
         hold.unlink()
 
-    def worker(self, native=None, options=None, env=(), extra=()):
+    def worker(self, native=None, options=None, env=(), extra=(), config=None):
         options = self.options() if options is None else options
         w = Worker(self.target, self.route, options=options, native=native, root=self.root,
-                   env=[f'HOME={self.root}', *env], extra=extra)
+                   env=[f'HOME={self.root}', *env], extra=extra, config=config)
         self.workers.append(w)
         return w
 

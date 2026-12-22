@@ -3,8 +3,8 @@
 //! The old engine journals every item of a conversation the flag names
 //! `new`: Telegram updates (also a stop typed in a message, as a control),
 //! web and voice submissions and instructions routed from the app (answered
-//! in the app through the Gateway, gateway.rs), the paired human's Tribu
-//! requests, heartbeat batches, session requests, returns and controls. This loop claims them, applies each once (its effect keyed by
+//! in the app through the Gateway, gateway.rs), Tribu requests by a member
+//! of the tribe, heartbeat batches, session requests, returns and controls. This loop claims them, applies each once (its effect keyed by
 //! the transport's identity or the journal item) and acknowledges it. After
 //! a transient failure the conversation's later items wait: two human
 //! decisions are never inverted by a retry.
@@ -490,7 +490,8 @@ pub(crate) fn item(config: &Config, e: &JournalEntry) -> Item {
         // A DaimonApp submission (web or voice, #1785): answered in the app,
         // through the Gateway (gateway.rs).
         (EntryPoint::Web, IngressKind::Human) => web(config, p),
-        // The paired human's own @mention in public Tribu (#1785).
+        // A tribe member's @mention in public Tribu (#1785): who wrote it is
+        // not recorded.
         (EntryPoint::Matrix, IngressKind::Human) => tribe(config, p),
         (other, IngressKind::Human) => Item::Refused(format!(
             "a human item from {} this entry does not read",
@@ -647,7 +648,7 @@ fn web(config: &Config, p: &Value) -> Item {
     Item::Original(Box::new(incoming))
 }
 
-/// The paired human's public Tribu @mention: an original of the human, with
+/// A public Tribu @mention by a member of the tribe: an original, with
 /// the Gateway's text (the request and how to answer it publicly); its answer
 /// is shown in this conversation's topic, where the old engine showed it.
 fn tribe(config: &Config, p: &Value) -> Item {
@@ -658,18 +659,21 @@ fn tribe(config: &Config, p: &Value) -> Item {
     let Some(dedup) = p["dedup"].as_str().filter(|d| !d.is_empty()) else {
         return Item::Refused("a Tribu request without its source id".into());
     };
-    // The Gateway's Tribu request names no author: the paired human is
-    // presumed.
-    Item::Original(Box::new(evidenced(
-        incoming(
-            config,
-            human(config),
-            Surface::Matrix,
-            text,
-            home(config, None),
-            dedup.into(),
-        ),
-        AuthorEvidence::Presumed,
+    // The Gateway's Tribu request names no author: a member of the tribe
+    // wrote it, and who is not recorded. It is kept under the tribe
+    // member's own identifier, never the paired human's, with nothing said
+    // of evidence: an earlier release reads it as someone who is not the
+    // paired human, and so does every later reading of the record.
+    let author = Author::Human {
+        id: HumanId::new(daimon_core::model::TRIBE_MEMBER),
+    };
+    Item::Original(Box::new(incoming(
+        config,
+        author,
+        Surface::Matrix,
+        text,
+        home(config, None),
+        dedup.into(),
     )))
 }
 

@@ -31,7 +31,7 @@ core (`crates/daimon-core`) for the conversations the engine flag names
 | A conversation of the old engine, moved in place | The new core's steps of R2 (`src/handover.rs`), taken by the entry itself from the engine flag. Below, "Handover" |
 | First-turn context | The core's continuity seed (`select_harness(.., seed)`): given to the first native session only. A start that finds the conversation created but with no harness (the process died between the two commits) binds it then, with the seed; a bound session is never selected or seeded again (review r4) |
 | A native session the provider no longer takes | The same seeded session change a harness change makes, on the same harness: `Core::renew_session(.., by, reason, seed)` opens a new session at a new revision with the continuity seed (or a given one), archives the old one read-only, journals `session_renewed {previous, session, by, reason}` and tells the human why. The one session-change path a harness switch takes too: only wholly at rest (`Core::check_renew`: no live turn, no stop settling, no worker told to end and not seen to, no turn a lost worker left, no exposure unanswered for, no check out, no background work the harness reported), never under a handover hold, never queued; the previous session's worker is ended and its end observed before the new session opens (`Host::renew_session`, waiting up to 20 s as a switch does; when its end is not observed nothing is renewed and that worker stays accounted for until it ends). An active goal is carried across with its next continuation: it moves, active, at the new revision with a wake no turn took and its brake, and the core takes it up once the new session is idle (after what is queued, under the same check as any continuation; a pause, a wait, a refusal's retry and a Stop hold as before). In the production entry it waits, too, until nothing of the conversation is left in the journal (`CoreConfig::ingress_gate`, `Core::ingress_accounted`, read on the host's thread): a human message already journaled, also one whose voice is still being written down, and a Stop journaled before then always go first. The hold is not stored: a restart rebuilds it for every active goal it recovers, since the entry replays its journal beside the recovered workers. The operator asks it of the running entry, never through a human's command: `daimon-entry renew ENTRY.json --reason TEXT [--seed-file PATH] [--session ID]`, or `POST /v1/renew {reason, session?}` on the status port with `Authorization: Bearer` and the secret in `control_secret` (a file of mode 0600; without it no control is served). Every field is a string and any other field is refused (400). A seed travels one way only, as a file: `POST /v1/renew-file {reason, seed_file, session?}`, an absolute path the entry reads itself, a regular file of its user that only its owner can read or write (no group or other bits, not a symlink, not a FIFO), UTF-8 without NUL, not blank, at most 4 MiB; a `seed` in a request body is refused. `--seed-file` checks the file as the entry will and always asks `/v1/renew-file`; an entry before this route answers it `404` and the command stops there (exit 1, nothing renewed), never sending the seed another way. `tests/core_routes/renew_seed_compat.py OLD_TARGET NEW_TARGET` checks that against a real earlier entry. `session` (the one `/v1/observe` showed) makes a request sent again renew once. Tests in `crates/daimon-core/tests/session_change.rs`; journeys `tests/core_journeys/j_renew_session.py`, `j_session_change.py`, `j_switch_harness.py` S4-S8 |
-| A conversation moved to another harness, and back | `Core::switch_harness(.., harness, by, reason, seed)`: the seeded session change of a harness change, for a bound conversation, attributed and with its reason: a new session of the other harness at a new revision with the continuity seed (or a given handoff), the old one archived read-only, the goal moved, the human told; journaled as `harness_selected {session, previous, by, reason}` (the added fields are optional, so an earlier release reads the event as before). Only wholly at rest (no live turn, no stop settling, no worker told to end and not seen to, no turn a lost worker left, no exposure unanswered for, no check out, no background work the harness reported), never under a handover hold (the checks of a renewal: one session-change path); refused for the harness it is on. An active goal is carried across with its next continuation, as by a renewal. The previous session's worker is ended and its end observed before the new session opens or anything is offered or sent again (`Host::switch_harness`), waiting up to 20 s for that end on the host's thread, so nothing restarts the worker meanwhile (a tree of processes such as Antigravity's can take longer than the 2 s of an ordinary end); when its end is not observed by then nothing is switched. Nothing of the queue is lost or left on the archived session: what is queued is offered to the new session; what the previous harness refused before work (kept until its reset, e.g. its quota) is offered at once instead; what is of unknown outcome there (uncertain, reconciliation, unanswered) is never replayed on its own, only when the decider names it in `send_again` (refused whole if one named is anything else), and the event lists it as `sent_again`. Each is offered once. Switching back opens another new session: an archived native session is never resumed. Read-only handoff tools for a conversation that cannot write its own: `scripts/core_native_transcript.py export|verify` (the archived native transcript as Markdown in the workspace) and `scripts/core_handoff_seed.py` (the seed: identity seed, goal, the previous harness's last summary, the newest turns verbatim, what comes next, pointers). The entry holds one adapter per harness: `adapter` for `conversation.harness`, more in `adapters` (`{"codex": {program, profile, args, mcp_servers, plugins}}`); a session runs the adapter of its own harness, so the switch needs no restart and switching back is the same call. Skills go with each adapter: a harness that takes the owner's plugins (Claude, Antigravity) gets the shared catalog as `--plugin-dir ~/.agents/skills` (the catalog itself; its parent is left out as holding no skill); Codex takes no plugins (its adapter refuses `plugins`, so a start with them is refused, never silent) and loads the same catalog natively from `$HOME/.agents/skills`, so its adapter runs with `HOME` of the catalog's owner. The operator asks it of the running entry: `daimon-entry switch-harness ENTRY.json --harness NAME --reason TEXT [--seed-file PATH] [--session ID] [--send-again ID,ID]`, or `POST /v1/switch-harness {harness, reason, seed_file?, session?, send_again?}` with the `control_secret` bearer. A harness with no adapter in the running entry is refused (409). The handoff is read by the entry from `seed_file` (absolute, owner-only, regular, UTF-8, at most 4 MiB; the rules of #1838's `/v1/renew-file`). The author is always the operator (a field or flag naming a human is refused: a person's decision is never written from the operator's credential); the first binding, from configuration, is recorded with no author. A start whose configuration has no adapter for the harness the conversation is on is refused and switches nothing (never a silent switch at a start); `rollback-check` names a conversation on another harness than `conversation.harness`, and the `adapters` setting. Tests `harness_switch_*` in `crates/daimon-core/tests/invariants.rs`, `switch.rs`; journey `tests/core_journeys/j_switch_harness.py` |
+| A conversation moved to another harness, and back | `Core::switch_harness(.., harness, by, reason, seed)`: the seeded session change of a harness change, for a bound conversation, attributed and with its reason: a new session of the other harness at a new revision with the continuity seed (or a given handoff), the old one archived read-only, the goal moved, the human told; journaled as `harness_selected {session, previous, by, reason}` (the added fields are optional, so an earlier release reads the event as before). Only wholly at rest (no live turn, no stop settling, no worker told to end and not seen to, no turn a lost worker left, no exposure unanswered for, no check out, no background work the harness reported), never under a handover hold (the checks of a renewal: one session-change path); refused for the harness it is on. An active goal is carried across with its next continuation, as by a renewal. The previous session's worker is ended and its end observed before the new session opens or anything is offered or sent again (`Host::switch_harness`), waiting up to 20 s for that end on the host's thread, so nothing restarts the worker meanwhile (a tree of processes such as Antigravity's can take longer than the 2 s of an ordinary end); when its end is not observed by then nothing is switched. Nothing of the queue is lost or left on the archived session: what is queued is offered to the new session; what the previous harness refused before work (kept until its reset, e.g. its quota) is offered at once instead; what is of unknown outcome there (uncertain, reconciliation, unanswered) is never replayed on its own, only when the decider names it in `send_again` (refused whole if one named is anything else), and the event lists it as `sent_again`. Each is offered once. Switching back opens another new session: an archived native session is never resumed. Read-only handoff tools for a conversation that cannot write its own: `scripts/core_native_transcript.py export|verify` (the archived native transcript as Markdown in the workspace) and `scripts/core_handoff_seed.py` (the seed: identity seed, goal, the previous harness's last summary, the newest turns verbatim, what comes next, pointers). The entry holds one adapter per harness: `adapter` for `conversation.harness`, more in `adapters` (`{"codex": {program, profile, args, mcp_servers, plugins}}`); a session runs the adapter of its own harness, so the switch needs no restart and switching back is the same call. Skills go with each adapter: a harness that takes the owner's plugins (Claude, Antigravity) gets the shared catalog as `--plugin-dir ~/.agents/skills` (the catalog itself; its parent is left out as holding no skill); Codex takes no plugins (its adapter refuses `plugins`, so a start with them is refused, never silent) and loads the same catalog natively from `$HOME/.agents/skills`, so its adapter runs with `HOME` of the catalog's owner. The operator asks it of the running entry: `daimon-entry switch-harness ENTRY.json --harness NAME --reason TEXT [--seed-file PATH] [--session ID] [--send-again ID,ID]`, or `POST /v1/switch-harness {harness, reason, seed_file?, session?, send_again?}` with the `control_secret` bearer. A harness with no adapter in the running entry is refused (409). The handoff is read by the entry from `seed_file` (absolute, owner-only, regular, UTF-8, at most 4 MiB; the rules of #1838's `/v1/renew-file`). The author is always the operator (a field or flag naming a human is refused: a person's decision is never written from the operator's credential); the first binding, from configuration, is recorded with no author. A start whose configuration has no adapter for the harness the conversation is on is refused and switches nothing (never a silent switch at a start); `rollback-check` names a conversation on another harness than `conversation.harness`, and the `adapters` setting (and the base context settings `body_orientation`, `doctrine`, `dmk_writer`, `display_name`, `embodiment_label`, `labels_registry`, `human_identity`, which an earlier release refuses). Tests `harness_switch_*` in `crates/daimon-core/tests/invariants.rs`, `switch.rs`; journey `tests/core_journeys/j_switch_harness.py` |
 | The human's `/renew` | The same renewal, asked by the human from Telegram (`/renew`, `/renew REASON`), as a journaled control `{"op": "renew", "reason"?}` or typed in the app: Only the paired human's own command counts (the Telegram sender, or the `author` the app item names, must be the configured `human`); anyone else, or a sender that cannot be verified, is told so where they wrote and nothing changes. `Core::renew_or_tell` renews with the core's continuity seed and the human's reason ("the human asked for it" without one), only at rest, recorded as by that human. While a turn runs, a stop still settles or no session is bound yet, nothing changes. Either way exactly one reply goes where the command came from (its Telegram topic, or the app conversation and input), also for the first command of a conversation, never to the conversation's home. `/renew later` is answered as not available: postponing belongs to the automatic renewal policy (#1822), which this entry does not have. Journey `tests/core_journeys/j_human_renew.py` |
 
 What it deliberately does not have: R2/R3 HTTP routes (the flag drives
@@ -348,14 +348,48 @@ Every harness gets one standing text, composed in the kit
    revision served, an invalid one at start refuses the start), then a role's
    duties;
 2. `# This body`: the display name (`display_name`), the embodiment label
-   (`embodiment_label: {"being", "host", "harnesses"}`: the adapter writes
-   `<being>.<harness>@<host>` as daimon-matrix `embodiment-labels.md` does with
-   the harness it runs, so a harness switch changes it; also named as
-   `source_instance` for DMK writes), the engine, harness, version and model, the conversation and
-   workspace, who the paired human is (below), the routed/peer-data and holds lines, a `daimon_status` hint only where
-   the owner's servers give it, the skills line where there are plugin
-   directories, the Telegram style for harnesses other than Claude, where
-   earlier sessions are (no history tool yet), the DMK writer (`dmk_writer`);
+   `<being>.<harness>@<host>` (daimon-matrix `embodiment-labels.md`) from one
+   source, the owner's labels registry (`labels_registry`,
+   `dm.labels.registry/v1`, validated by daimon-matrix's rules as DMK's
+   writers do): the being's name is the registry's for the `being_ref` of the
+   harness's DMK binding (the `dmk_recall` custody of its MCP list), the host
+   is its `body_ref`'s, the harness the session's, so a harness switch
+   changes it. A being the registry does not name, a harness without a DMK
+   binding, or a registry with embodiment overrides (keyed by embodiment ID,
+   which a binding does not name) gives no label, which the entry says at
+   start; a name is never invented. The adapter tells the label only once
+   the start's own offer of the owner's servers accepted that same binding
+   (being and body, checked against the binding file); refused, missing or
+   of another body, there is none, which the adapter says, and the turn's
+   head then says `not labelled (display name "…")`, never passing the
+   display name for a label. The DMK write line is likewise chosen from that
+   offer, for this harness. That offer is the final one: the standing text is
+   composed from what the harness start actually runs with, once the harness
+   took out what it cannot run (Codex leaves out a server its own
+   configuration also defines, and the binding goes with its server), and
+   again at every later start of the same session (a Codex revival or
+   workspace change, a Claude restart or seat move), so a label or write line
+   is never told once its server is no longer given; each turn's head follows
+   the latest start too. `embodiment_label`, an owner's earlier
+   parts, is accepted but never served: only checked against the derived
+   label, a difference said. Then the engine, harness,
+   version and model, the conversation and workspace, the project and revision
+   (C11: the workspace checkout's `origin` repository as `owner/name`, else its
+   directory, the short commit and branch, read by the adapter with `git` at
+   open and resume; the remote's query, fragment and userinfo are cut and
+   only plain name parts are told, so no credential in any of them is read
+   out; "no project checkout in the
+   workspace" without one), who the paired human is (below), the
+   routed/peer-data and holds lines, a `daimon_status` hint only where the
+   owner's servers give it, the skills line where there are plugin directories,
+   the Telegram style for harnesses other than Claude, where earlier sessions
+   are (no history tool yet), and the DMK line, chosen by the write route the
+   owner configured (the arbiter's ruling): with a `dmk_curate` server (giving
+   `dmk_remember`) read with `dmk_recall` and write only with `dmk_remember` /
+   `dmk_correct`, which record the body as the author; without it, this body
+   cannot write memory yet and says so to the person. A wrapper is never named
+   to the model, and the model is never asked to set a source (`dmk_writer`
+   stays a validated key, unused in the text);
 3. the workspace's `CONTINUITY.md` (8 KiB, a regular file, framed as a
    possibly stale project checkpoint);
 4. the file rule and a profile's own rule.
@@ -376,9 +410,32 @@ the entry records on every person's original what its door said of the author,
 `SurfaceEnvelope.author` (the one envelope field the core reads): `carried`
 where the door carried the identifier, `presumed` where it carried none and the
 entry wrote its paired human by default (a DaimonApp submission without an
-author, a Tribu mention, a Telegram update without `from`). Presumed reads
-`human:ID (presumed to be Ana, your paired human: this DaimonApp web door
-carried no author, and nothing authenticated who wrote it)`. An original kept
+author, a Telegram update without `from`). Presumed reads `human:ID (presumed
+to be Ana, your paired human: this DaimonApp web door carried no author, and
+nothing authenticated who wrote it)`. A Tribu mention names no author: the
+entry keeps it under the tribe member's own identifier (`human:tribe-member`,
+`model::TRIBE_MEMBER`, never one of the paired human's), with nothing said of
+evidence, so the record holds no value an earlier release cannot read and an
+earlier release reads it as someone who is not the paired human. The core
+tells it apart by that author, and a mention an earlier entry kept under the
+paired human's identifier by its Matrix surface and `tribu:` key. Wherever its
+author is told again it is a member of the tribe, never the paired human: the
+prompt and a steer read `A member of the tribe (through Matrix; who wrote it is
+not recorded, and it is not presumed to be your paired human)` (with or without
+a paired human described, also after a restart), the record after a compaction
+names `a member of the tribe (who is not recorded; not your paired human)` and
+never lists what they said among the human's decisions, and a member gives a
+turn no human authority: a consultation it opens names no human original and
+is attributed to the conversation. One decision in the core
+(`human_authority`) says whether an original carries the paired human's
+authority: a person's original, not a member of the tribe's (also a mention
+an earlier release kept under the paired human's identifier) and, where the
+paired human is described, under one of their identifiers. Every path asks
+it: the turn's authority to consult, a consultation's link back to its human
+original (one an earlier release opened for a mention gives the next hop
+none), the corrections a return carries (only the paired human's own later
+words, never a mention or another person's), and the decisions the record
+after a compaction keeps. An original kept
 before the field (no envelope, or one without it) is not recorded, and reads
 neutrally (`whether the door carried it was not recorded, so it is not known to
 be authenticated`): absence is never taken as carried. A routed original keeps its attribution. Inputs of
@@ -387,7 +444,16 @@ Each submitted turn (not a native goal continuation, nor a steer, which
 carries its speaker but no situation) begins, after the standing identity, with
 `[Now: TIME. Place: PLACE. This body: LABEL.]`: the time it was prepared, where
 its inputs' answers go and who reads them (or "each message names its own"),
-and the label of the harness it runs (the display name without one).
+and the label of the harness it runs (without one, `not labelled`, with the
+display name said as such). The kit keeps no turn text: a turn keeps its facts
+(its inputs, attachments and pictures, the seed, the continuity block, what is
+told of the previous turn's end and the time it was prepared), and one
+function (`render::compose`) writes its text at each send, reading from the
+process that receives it then the label of that process's offer and whether
+the standing identity is still owed. A turn sent again (to another seat
+after a refusal before work, to a revived process, or a continuation in a
+new process) is told the body it reaches, with the same inputs, time and
+pictures. A goal continuation is a kind of content, composed the same way.
 
 Without the entry's base context (a raw open request) only 1 and 4 are given.
 With it, a turn that ended at a quota boundary after work, was stopped or has
@@ -402,8 +468,20 @@ followed by the reviewed appendix of `adapters/{claude,codex}/identity-first/`
 (compiled into the adapters) for the installed version (and Codex model): the
 exact one, else the newest older, else the newest. Without one (an unknown
 version, a Codex model with no capture) the text keeps the append placement,
-said on the adapter's error output. `--option identity-first=off` is the
-rollback. Antigravity takes it at its system-prompt rank (agy-sdk replaces
+said on the adapter's error output. Neither harness records a base prompt it
+takes over a resumed thread, so each native operation that carries one leaves
+a receipt once the harness answered it (Codex's `thread/start` or
+`thread/resume`, every attempt; Claude's start, after its `initialize`): one
+line of `identity-placement.jsonl` in the adapter's state directory (past
+1 MiB kept aside once as `.1`), also said on its error output
+(`identity placement: {...}`), with the time, the process, the version and
+model, the operation and its session (thread), the placement, the appendix and
+whether it is exact, `base_sha256` of the base text the request actually sent,
+`standing_sha256`, why where it was not placed first, and the outcome:
+`accepted` (the harness acknowledged the request that carried that text;
+`placement: identity-first`) or `failed` with the error (`identity-first not
+placed`). Choosing a placement records nothing.
+`--option identity-first=off` is the rollback. Antigravity takes it at its system-prompt rank (agy-sdk replaces
 "You are Antigravity"; ACP appends). Check the appendices against an installed
 harness with `scripts/harness_identity_appendix.py` (copy it with
 `adapters/{claude,codex}/identity-first/` into the release, same layout).

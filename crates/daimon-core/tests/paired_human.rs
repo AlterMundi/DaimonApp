@@ -2,8 +2,9 @@
 //! an identifier of its own. Where the owner described them, the core
 //! resolves each person's original by its client and identifier and tells
 //! the harness who wrote it, with what the door said of the author: carried
-//! (authenticated), presumed (written by default), or not recorded (an
-//! original kept before the door said). Authentication is never inferred
+//! (authenticated), presumed (written by default), a member of the tribe
+//! (who is not recorded, never presumed to be the paired human), or not
+//! recorded (an original kept before the door said). Authentication is never inferred
 //! from the absence of a word, and a routed original keeps its attribution.
 
 mod common;
@@ -16,6 +17,7 @@ use daimon_core::contract::{
 };
 use daimon_core::engine::Incoming;
 use daimon_core::ids::{HumanId, SessionId};
+use daimon_core::model::TRIBE_MEMBER;
 use daimon_core::model::{
     Audience, Author, AuthorEvidence, InputKind, ReturnAddress, Surface, SurfaceEnvelope, WakeClass,
 };
@@ -104,6 +106,7 @@ fn speaker(
         client: client.into(),
         identifier: identifier.into(),
         paired: name.is_some(),
+        member: false,
         evidence,
         name: name.map(Into::into),
     }
@@ -154,9 +157,9 @@ fn an_author_the_door_did_not_carry_is_presumed() {
     let mut s = described();
     let sid = s.conversation("c1", "h");
     let presumed = Some(SurfaceEnvelope::author(AuthorEvidence::Presumed));
-    let tribe = handed(&mut s, &sid, Surface::Matrix, human(), presumed.clone());
+    let matrix = handed(&mut s, &sid, Surface::Matrix, human(), presumed.clone());
     let expected = speaker("matrix", "100", None, Some(AuthorEvidence::Presumed));
-    assert_eq!(tribe.speaker.as_deref(), Some(&expected));
+    assert_eq!(matrix.speaker.as_deref(), Some(&expected));
     let telegram = handed(&mut s, &sid, Surface::Telegram, human(), presumed);
     let speaker = telegram.speaker.unwrap();
     assert_eq!(speaker.evidence, Some(AuthorEvidence::Presumed));
@@ -290,4 +293,137 @@ fn without_the_owners_description_no_one_is_named() {
     let plain = handed(&mut s, &sid, Surface::Telegram, human(), Some(carried()));
     assert_eq!(plain.speaker, None);
     assert_eq!(plain.author, "human:100");
+}
+
+/// A Tribu mention as an entry keeps it: under the tribe member's own
+/// identifier, or (an earlier entry) under the paired human's, presumed, on
+/// Matrix under a `tribu:` key.
+fn mention(s: &mut Sim, legacy: bool) {
+    s.seq += 1;
+    let t = s.t();
+    let (author, envelope) = if legacy {
+        (
+            human(),
+            Some(SurfaceEnvelope::author(AuthorEvidence::Presumed)),
+        )
+    } else {
+        (
+            Author::Human {
+                id: HumanId::new(TRIBE_MEMBER),
+            },
+            None,
+        )
+    };
+    s.core
+        .receive(
+            t,
+            Incoming {
+                conversation: c("c1"),
+                author,
+                surface: Surface::Matrix,
+                kind: InputKind::Text,
+                text: "@daimon hola".into(),
+                attachments: Vec::new(),
+                return_address: ReturnAddress {
+                    surface: Surface::Telegram,
+                    conversation: "c1@Telegram".into(),
+                    message: None,
+                },
+                audience: Audience::Everyone,
+                dedup: Some(format!("tribu:{}", s.seq)),
+                envelope,
+                wake: WakeClass::Evidence,
+            },
+        )
+        .unwrap();
+    s.drain();
+}
+
+fn member() -> Speaker {
+    Speaker {
+        client: "matrix".into(),
+        identifier: String::new(),
+        paired: false,
+        member: true,
+        evidence: None,
+        name: None,
+    }
+}
+
+/// The owner's description with the paired human's Matrix identifier too.
+fn with_matrix() -> CoreConfig {
+    let mut c = described_config();
+    if let Some(human) = c
+        .adapter
+        .base_context
+        .as_mut()
+        .and_then(|b| b.human.as_mut())
+    {
+        human.identifiers.push(ClientIdentifier {
+            client: "matrix".into(),
+            id: "100".into(),
+        });
+    }
+    c
+}
+
+/// A Tribu mention names no author: a member of the tribe wrote it. Even
+/// where the paired human's Matrix identifier is described, and for a
+/// mention an earlier entry kept under that identifier, it is never resolved
+/// to them, nor named: in the prompt, in a steer and after a restart, and
+/// without the owner's description too.
+#[test]
+fn a_tribe_member_is_never_presumed_to_be_the_paired_human() {
+    for legacy in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("core.sqlite");
+        let mut s = Sim::with(with_matrix(), Store::open(&path).unwrap(), caps());
+        let sid = s.conversation("c1", "h");
+        mention(&mut s, legacy);
+        let (turn, inputs) = s.start(&sid);
+        assert_eq!(inputs[0].speaker.as_deref(), Some(&member()), "{legacy}");
+        assert_eq!(inputs[0].author, "human:tribe-member", "{legacy}");
+        // A steer re-renders it the same.
+        mention(&mut s, legacy);
+        let Some(Request::Steer { input, .. }) =
+            s.take_request(&sid, |r| matches!(r, Request::Steer { .. }))
+        else {
+            panic!("no steer")
+        };
+        assert_eq!(input.speaker.as_deref(), Some(&member()), "{legacy}");
+        s.complete(&sid, &turn, "ok");
+        // Kept, and read back after a restart (resume).
+        mention(&mut s, legacy);
+        let now = s.now + 10;
+        drop(s);
+        let mut s = Sim::reopen(&path, with_matrix(), caps(), now);
+        s.boot(&sid);
+        let (_, inputs) = s.start(&sid);
+        assert_eq!(inputs[0].speaker.as_deref(), Some(&member()), "{legacy}");
+    }
+    let mut s = Sim::new();
+    let sid = s.conversation("c1", "h");
+    mention(&mut s, false);
+    let (_, inputs) = s.start(&sid);
+    assert_eq!(inputs[0].speaker.as_deref(), Some(&member()));
+}
+
+/// What the record keeps of a door's word stays what earlier releases read
+/// (#1879 review: one of them refused a value it did not know, so a
+/// downgrade could not open the store): only `carried` and `presumed`. A
+/// Tribu mention is told apart by its author, a plain human identifier.
+#[test]
+fn the_author_evidence_stays_what_earlier_releases_read() {
+    for known in ["carried", "presumed"] {
+        assert!(serde_json::from_str::<AuthorEvidence>(&format!("\"{known}\"")).is_ok());
+    }
+    assert!(serde_json::from_str::<AuthorEvidence>("\"tribe_member\"").is_err());
+    let author = serde_json::to_value(Author::Human {
+        id: HumanId::new(TRIBE_MEMBER),
+    })
+    .unwrap();
+    assert_eq!(
+        author,
+        serde_json::json!({"kind": "human", "id": "tribe-member"})
+    );
 }

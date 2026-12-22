@@ -13,7 +13,7 @@ use daimon_core::contract::{
     Request, SteerAck, TurnInput, WaitCondition,
 };
 use daimon_core::files::Root;
-use daimon_core::ids::{AttemptId, ConversationId, RequestId, SessionId, TurnId};
+use daimon_core::ids::{AttemptId, ConversationId, RequestId, SessionId, Timestamp, TurnId};
 use daimon_core::model::{
     ConsultScope, EarlyStop, GoalStatus, InterruptCause, RefusalReason, ResultPart, Spend,
     TurnFile, TurnResult, Visibility,
@@ -405,6 +405,11 @@ pub struct Kit {
     pub native_home: Option<String>,
     /// The model of the configuration: one, or a family of them.
     wanted_model: Option<String>,
+    /// The MCP offer an open told the body block from, for the harness to
+    /// start with that same result (taken once).
+    pub(crate) prepared: std::sync::Mutex<Option<crate::servers::Offer>>,
+    /// The session's standing text but the offer ([`Kit::standing_for`]).
+    pub(crate) composer: Option<crate::context::Composer>,
 }
 
 impl Kit {
@@ -633,7 +638,8 @@ enum Due {
 pub(crate) struct Active {
     pub(crate) id: TurnId,
     inputs: Vec<TurnInput>,
-    prompt: String,
+    /// What it gives, composed only at each send (`Driver::composed`).
+    content: render::Content,
     committed: bool,
     /// The harness took the prompt, which was committed before.
     echoed: bool,
@@ -674,7 +680,7 @@ impl Active {
         Self {
             id,
             inputs: Vec::new(),
-            prompt: String::new(),
+            content: render::Content::default(),
             committed: continuation,
             echoed: continuation,
             accepted: continuation,
@@ -857,6 +863,8 @@ fn run<B: Backend>(b: B, args: Args) -> i32 {
         seq: 0,
         version: String::new(),
         from_person: false,
+        prepared: std::sync::Mutex::new(None),
+        composer: None,
     };
     kit.version = kit.ask_version();
     Kit::emit(&AdapterEvent::Descriptor {
@@ -987,7 +995,7 @@ fn refuse(turn: TurnId, reason: RefusalReason, reset: Option<u64>) {
         turn,
         result: TurnResult::RefusedBeforeWork {
             reason,
-            reset: reset.map(daimon_core::ids::Timestamp),
+            reset: reset.map(Timestamp),
         },
         ran_tool: None,
         stopped_early: None,
@@ -1404,23 +1412,58 @@ impl<B: Backend> Driver<B> {
         self.config = config;
         // The model first: the body block names the one chosen.
         let model = self.kit.choose_model();
-        self.body = self.config.base_context.as_ref().map(|base| {
-            let servers = self.kit.args.servers.as_ref();
-            let facts = crate::context::Facts {
-                harness: self.b.harness(),
-                profile: &self.kit.args.profile,
-                version: &self.kit.version,
-                model: self.kit.args.option("model"),
-                conversation: req.conversation.as_str(),
-                workspace: &req.workspace,
-                daimon_status: servers.and_then(|s| s.giving("foundation", "daimon_status")),
-                skills: !self.kit.args.plugins.is_empty(),
-                checkpoint: crate::context::checkpoint(Path::new(&req.workspace)),
-            };
-            crate::context::block(base, &facts)
-        });
+        // The owner's servers as this start gets them: the label is told only
+        // for a DMK binding they accepted, and the DMK write line only for a
+        // curation route they give; the harness then starts with this same
+        // offer.
+        let offer = self
+            .kit
+            .mcp_servers(self.b.harness(), &req.mcp, &req.conversation);
+        let taken = self.b.takes_mcp_servers(&self.kit.args.profile);
+        let servers = self.kit.args.servers.as_ref();
+        let mut composer = crate::context::Composer {
+            identity: self
+                .config
+                .standing_identity
+                .clone()
+                .unwrap_or_else(|| self.identity.clone()),
+            base: self.config.base_context.clone(),
+            harness: self.b.harness().into(),
+            profile: self.kit.args.profile.clone(),
+            version: self.kit.version.clone(),
+            model: self.kit.args.option("model").map(String::from),
+            conversation: req.conversation.as_str().into(),
+            workspace: req.workspace.clone(),
+            daimon_status: servers.and_then(|s| s.giving("foundation", "daimon_status")),
+            skills: !self.kit.args.plugins.is_empty(),
+            checkpoint: crate::context::checkpoint(Path::new(&req.workspace)),
+            project: crate::context::project(Path::new(&req.workspace)),
+            taken,
+            rule: self.b.standing_rule(&self.kit.args.profile),
+            ..crate::context::Composer::default()
+        };
+        if !(taken && offer.curates())
+            && servers.is_some_and(|s| s.giving("dmk_curate", "dmk_remember").is_some())
+        {
+            eprintln!(
+                "the DMK curation server is configured but not given to this harness now: this body is told it cannot write memory"
+            );
+        }
+        // Told from this offer; a harness that takes a server out of it, or
+        // starts again with another one, composes its standing text again
+        // from what it runs with (`Kit::standing_for`).
+        self.body = composer.body(&offer);
+        self.kit.composer = Some(composer);
+        if let Ok(mut prepared) = self.kit.prepared.lock() {
+            *prepared = Some(offer);
+        }
         req.identity = self.standing();
-        let native = match model.and_then(|()| self.b.open(&mut self.kit, &req)) {
+        let opened = model.and_then(|()| self.b.open(&mut self.kit, &req));
+        // What the harness did not take is never given to a later start.
+        if let Ok(mut prepared) = self.kit.prepared.lock() {
+            *prepared = None;
+        }
+        let native = match opened {
             Ok(n) => n,
             Err(reason) => {
                 self.open_failed(reason);
@@ -1533,8 +1576,8 @@ impl<B: Backend> Driver<B> {
             std::process::exit(3);
         }
         self.kit.from_person = inputs.iter().any(render::from_person);
-        let prompt = match self.ready(&mut inputs, continuity) {
-            Ok(prompt) => prompt,
+        let content = match self.ready(&mut inputs, continuity) {
+            Ok(content) => content,
             Err(e) => {
                 eprintln!("native unavailable: {e}");
                 let (reason, reset) = self.b.refusal();
@@ -1542,7 +1585,7 @@ impl<B: Backend> Driver<B> {
             }
         };
         let mut a = Active::new(turn.clone(), false);
-        a.prompt = prompt;
+        a.content = content;
         if inputs.iter().any(render::from_person) {
             a.words.owe();
         }
@@ -1580,7 +1623,17 @@ impl<B: Backend> Driver<B> {
             return;
         };
         a.committed = true;
-        let prompt = a.prompt.clone();
+        let prompt = match self.composed(true) {
+            Ok(prompt) => prompt,
+            Err(e) => {
+                eprintln!("native unavailable: {e}");
+                let reason = RefusalReason::Unavailable;
+                return self.end_turn(TurnResult::RefusedBeforeWork {
+                    reason,
+                    reset: None,
+                });
+            }
+        };
         self.journal.busy = Some(turn.clone());
         if let Some(t) = self.journal.turn(turn) {
             t.given = true;
@@ -1599,14 +1652,15 @@ impl<B: Backend> Driver<B> {
         }
     }
 
-    /// Everything a prompt needs is there: its text. It begins with who the
-    /// harness is and what came before this session until the harness showed
-    /// that it took a turn, and so has read that: twice is harmless.
+    /// Everything a turn needs is there: its process, and its content (the
+    /// facts of the turn, kept). It begins with who the harness is and what
+    /// came before this session until the harness showed that it took a
+    /// turn, and so has read that: twice is harmless.
     fn ready(
         &mut self,
         inputs: &mut [TurnInput],
         continuity: Option<&str>,
-    ) -> Result<String, String> {
+    ) -> Result<render::Content, String> {
         let pictures = self.name_files(inputs)?;
         self.kit.choose_model()?;
         // What waits left in the stream is the old process's, and so before
@@ -1616,35 +1670,36 @@ impl<B: Backend> Driver<B> {
         self.dispatch_left();
         revived?;
         self.b.attach(&mut self.kit, inputs)?;
-        let owed = !self.journal.taken();
-        let seed = self.seed.as_deref().filter(|_| owed);
-        let identity = (owed && self.b.identity_in_prompt()).then(|| self.standing());
-        // With the entry's base context, each turn says when it is and in
-        // which body, after the standing identity; and a turn that did not
-        // end in order is told to the next one (the old engine's
-        // quota-boundary and interruption context).
-        // A turn ended at rest for a message that came during it (1.11) was
-        // not cut: that message says so itself.
-        let during = inputs
-            .iter()
-            .any(|i| i.text.starts_with(daimon_core::contract::DURING_TURN));
+        let seed = self.seed.clone().filter(|_| !self.journal.taken());
         let previous = self.journal.turns.last().and_then(|t| t.outcome.as_ref());
-        let situation = self.config.base_context.as_ref().map(|base| {
-            let note = previous
-                .and_then(crate::context::after)
-                .filter(|note| !(during && *note == crate::context::INTERRUPTED));
-            let now = daimon_core::ids::Timestamp::now().rfc3339();
-            crate::context::situation(base, self.b.harness(), &now, inputs, note)
-        });
-        let prompt = render::prompt(
-            inputs,
+        let note = crate::context::note(previous, inputs);
+        let (at, continuity) = (Timestamp::now().rfc3339(), continuity.map(String::from));
+        Ok(render::Content::Turn {
             seed,
-            identity.as_deref(),
             continuity,
-            situation.as_deref(),
-        );
-        self.b.show(&prompt, pictures, false)?;
-        Ok(prompt)
+            note,
+            at,
+            pictures,
+        })
+    }
+
+    /// The turn's text for the process that receives it now, its pictures
+    /// shown with it (`first`: the turn's first send, before any steer):
+    /// the identity still owed and the label of that process's offer are
+    /// read here, at the send, never kept (#1879 rumbo).
+    fn composed(&mut self, first: bool) -> Result<String, String> {
+        let a = self.turn.as_ref().ok_or("no turn")?;
+        let identity =
+            (!self.journal.taken() && self.b.identity_in_prompt()).then(|| self.standing());
+        let served = self.kit.served();
+        let to = render::Receiver {
+            harness: self.b.harness(),
+            identity: identity.as_deref(),
+            base: served.as_ref(),
+        };
+        let (text, pictures) = render::compose(&a.content, &a.inputs, &to);
+        self.b.show(&text, pictures, !first)?;
+        Ok(text)
     }
 
     /// Names the files of each message in its text, for a model that opens
@@ -2144,7 +2199,6 @@ impl<B: Backend> Driver<B> {
     fn give(&mut self) {
         let Some(a) = self.turn.as_mut() else { return };
         let Some(due) = a.due.take() else { return };
-        let prompt = a.prompt.clone();
         let goal = &self.goal;
         let current = a.granted.is_none_or(|revision| {
             goal.revision == revision && goal.status == Some(GoalStatus::Active)
@@ -2152,7 +2206,12 @@ impl<B: Backend> Driver<B> {
         let end = match due {
             Due::Hook(token, here) if current && here => {
                 a.echoed = true; // the answer is all that it needs
-                return self.b.answer_stop(&mut self.kit, &token, Some(&prompt));
+                let prompt = self.composed(false);
+                self.b
+                    .answer_stop(&mut self.kit, &token, prompt.as_deref().ok());
+                let Err(e) = prompt else { return };
+                eprintln!("the continuation cannot be composed: {e}");
+                End::Unavailable
             }
             Due::Hook(token, _) => {
                 // The native turn ends; a continuation goes on in a new
@@ -2177,7 +2236,8 @@ impl<B: Backend> Driver<B> {
             Due::Submit if !current => End::Unavailable,
             Due::Submit => {
                 let known = self.record_natives().map_err(|e| format!("lock: {e}"));
-                let Err(e) = known.and_then(|()| self.b.submit(&mut self.kit, &prompt)) else {
+                let prompt = known.and_then(|()| self.composed(false));
+                let Err(e) = prompt.and_then(|p| self.b.submit(&mut self.kit, &p)) else {
                     return;
                 };
                 eprintln!("the turn's new harness is ended: {e}");
@@ -2315,7 +2375,7 @@ impl<B: Backend> Driver<B> {
             }
             End::Quota { reset, .. } => TurnResult::RefusedBeforeWork {
                 reason: RefusalReason::Quota,
-                reset: reset.map(daimon_core::ids::Timestamp),
+                reset: reset.map(Timestamp),
             },
             End::Busy if !worked => TurnResult::RefusedBeforeWork {
                 reason: RefusalReason::Busy,
@@ -2478,7 +2538,8 @@ impl<B: Backend> Driver<B> {
                 let full = continuity.is_some()
                     || self.compacted
                     || self.goal_told != Some(self.goal.revision);
-                a.prompt = render::continuation(&self.goal, full, continuity.as_deref());
+                let text = render::continuation(&self.goal, full, continuity.as_deref());
+                a.content = render::Content::Continuation(text);
                 self.goal_told = Some(self.goal.revision);
                 self.compacted = false;
                 a.granted = Some(revision);
@@ -2586,19 +2647,7 @@ impl<B: Backend> Driver<B> {
     }
 }
 
-/// The standing text: the identity first, the body block, the file rule and
-/// a profile's own rule.
-pub fn compose_standing(identity: &str, body: Option<&str>, rule: Option<&str>) -> String {
-    let mut standing = identity.trim_end().to_string();
-    if let Some(body) = body {
-        standing = format!("{standing}\n\n{body}");
-    }
-    standing = format!("{standing}\n\n{}", crate::files::RULE);
-    if let Some(rule) = rule {
-        standing = format!("{standing}\n\n{rule}");
-    }
-    standing
-}
+pub use crate::context::compose_standing;
 
 #[cfg(test)]
 mod tests {

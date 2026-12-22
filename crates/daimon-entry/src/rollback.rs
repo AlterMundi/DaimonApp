@@ -25,7 +25,19 @@ use crate::ingress::{Item, item};
 use crate::{Config, core_config, media};
 
 /// Settings of this release that an earlier entry refuses.
-const NEW_SETTINGS: [&str; 3] = ["max_file_bytes", "incoming_max_bytes", "adapters"];
+const NEW_SETTINGS: [&str; 10] = [
+    "max_file_bytes",
+    "incoming_max_bytes",
+    "adapters",
+    // The body's base context (#1871, #1873).
+    "body_orientation",
+    "doctrine",
+    "dmk_writer",
+    "display_name",
+    "embodiment_label",
+    "labels_registry",
+    "human_identity",
+];
 
 pub(crate) fn cli(args: &[String]) -> i32 {
     let Some(path) = args.first() else {
@@ -45,16 +57,23 @@ pub(crate) fn cli(args: &[String]) -> i32 {
     }
 }
 
+/// The settings of this release in a configuration, which an earlier entry
+/// refuses: each one a blocker.
+fn refused_settings(raw: &Value) -> Vec<String> {
+    NEW_SETTINGS
+        .iter()
+        .filter(|k| raw.get(**k).is_some())
+        .map(|key| format!("remove `{key}` from the configuration"))
+        .collect()
+}
+
 /// What keeps an earlier entry from taking over now.
 pub(crate) fn check(path: &Path) -> Result<Vec<String>, String> {
     let body = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let raw: Value = serde_json::from_slice(&body).map_err(|e| format!("bad config: {e}"))?;
     let config: Config =
         serde_json::from_value(raw.clone()).map_err(|e| format!("bad config: {e}"))?;
-    let mut blockers = Vec::new();
-    for key in NEW_SETTINGS.iter().filter(|k| raw.get(**k).is_some()) {
-        blockers.push(format!("remove `{key}` from the configuration"));
-    }
+    let mut blockers = refused_settings(&raw);
     // Read in the order an item moves: journal, receipt, core. Before its
     // first receipt, only the journal ties a file (maybe already downloaded)
     // to its message: every media item that waits blocks, unless the core
@@ -361,3 +380,7 @@ fn core_view(config: &Config, keys: &[String]) -> Result<CoreView, String> {
         Ok((kept.collect(), applied.collect::<Result<_, _>>()?, bound))
     })
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/rollback.rs"]
+mod tests;

@@ -789,22 +789,11 @@
           ]
         },
         "dmk_writer": {
-          "description": "The owner's DMK writer (a wrapper of `memoryctl.py`), where one is\nconfigured: shared DMK writes go through it.",
+          "description": "The owner's DMK writer (a wrapper of `memoryctl.py`), where one is\nconfigured. Kept for compatibility: the harness is never told a\nwrapper; its DMK line follows the attributed write route\n(`dmk_curate`) the adapter is given.",
           "type": [
             "string",
             "null"
           ]
-        },
-        "embodiment": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/EmbodimentLabel"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "description": "What this body's embodiment label is made of (daimon-matrix\n`embodiment-labels.md`): the adapter writes `<being>.<harness>@<host>`\nwith the harness it runs, so the label follows a harness switch.\nPresentation and authorship (DMK `source_instance`), never identity\nor authority."
         },
         "engine": {
           "description": "The engine that serves the conversation, as the harness is told it.",
@@ -820,10 +809,41 @@
             }
           ],
           "description": "Who the human paired with this daimon is: one person, whom each\nclient of the gateway knows by an identifier of its own (the owner's\nfile, else the entry's own paired identifier). Absent: nobody is\ntold apart as the paired human."
+        },
+        "labels": {
+          "additionalProperties": {
+            "$ref": "#/$defs/BodyLabel"
+          },
+          "description": "The embodiment label of each harness's body (daimon-matrix\n`embodiment-labels.md`), by the harness's name: `<being>.<harness>@<host>`,\nderived by the entry from the owner's labels registry through the\nbeing of the body's DMK binding, its `body_ref` host and the harness.\nThe adapter tells the one of the harness it runs, so the label follows\na harness switch, and only once it accepted that same DMK binding\n(being and body) for the session; a harness without one, or whose\nbinding the adapter refuses, has none. Presentation and authorship,\nnever identity or authority.",
+          "type": "object"
         }
       },
       "required": [
         "engine"
+      ],
+      "type": "object"
+    },
+    "BodyLabel": {
+      "additionalProperties": false,
+      "description": "A body's embodiment label and the DMK binding it was derived from.",
+      "properties": {
+        "being_ref": {
+          "description": "The binding's being.",
+          "type": "string"
+        },
+        "body_ref": {
+          "description": "The binding's body.",
+          "type": "string"
+        },
+        "label": {
+          "description": "`<being>.<harness>@<host>`.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "label",
+        "being_ref",
+        "body_ref"
       ],
       "type": "object"
     },
@@ -1396,32 +1416,6 @@
       },
       "required": [
         "reason"
-      ],
-      "type": "object"
-    },
-    "EmbodimentLabel": {
-      "additionalProperties": false,
-      "description": "The parts of an embodiment label the owner gives; the harness is the\nadapter's own.",
-      "properties": {
-        "being": {
-          "description": "The being's registry name (`compaii`).",
-          "type": "string"
-        },
-        "harnesses": {
-          "additionalProperties": {
-            "type": "string"
-          },
-          "description": "How an adapter's harness is written in the label where its own name\ndoes not read as the harness (`{\"adapter name\": \"label name\"}`).",
-          "type": "object"
-        },
-        "host": {
-          "description": "The host (`itaca`).",
-          "type": "string"
-        }
-      },
-      "required": [
-        "being",
-        "host"
       ],
       "type": "object"
     },
@@ -2209,8 +2203,12 @@
           "description": "What the door said of the author: carried (authenticated by the\ngateway) or presumed (written by default). Absent: not recorded, and\nso never said to be authenticated."
         },
         "identifier": {
-          "description": "That client's identifier of the writer, as the gateway authenticated it.",
+          "description": "That client's identifier of the writer, as the gateway authenticated\nit; empty where the door recorded nobody (a member of the tribe).",
           "type": "string"
+        },
+        "member": {
+          "description": "An unnamed member of the tribe wrote it (a Tribu mention): who is not\nrecorded, and it is never the paired human.",
+          "type": "boolean"
         },
         "name": {
           "description": "The paired human's name; absent where the identifier is not theirs\nor the owner named nobody.",

@@ -383,3 +383,141 @@ fn matrix_custody_binds_the_grant_to_this_body() {
             .contains("exactly the messaging methods")
     );
 }
+
+/// The label of a body is told only for the DMK binding the start accepted:
+/// the offer names the being and body of each recall binding it took. A
+/// declaration whose binding file is missing, or names another body, or of
+/// another harness, gives none.
+#[test]
+fn the_offer_names_only_the_bodies_it_accepted() {
+    let dir = tempfile::tempdir().expect("dir");
+    let binding = private(
+        dir.path(),
+        "binding.json",
+        &json!({ "schema": "hmk.deep-recall.binding/v1", "being_ref": "b", "body_ref": "codex:host:x",
+                 "pools": [{ "name": "shared" }] })
+        .to_string(),
+    );
+    let bodies = |binding: &Path, body: &str, harness: &str| {
+        let list = json!({ "servers": [{ "name": "dmk", "command": "/bin/sh", "harnesses": [harness],
+            "custody": { "kind": "dmk_recall", "binding": binding, "being_ref": "b", "body_ref": body } }] });
+        let file = dir.path().join(format!("list-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&file);
+        let file = private(
+            dir.path(),
+            file.file_name().and_then(|n| n.to_str()).expect("name"),
+            &list.to_string(),
+        );
+        let args = crate::Args {
+            servers: Some(Servers::load(&file).expect("list")),
+            ..crate::Args::default()
+        };
+        let offer = offer_for(
+            &args,
+            "codex",
+            &["/helper".into()],
+            &ConversationId::new("100:8"),
+        );
+        std::fs::remove_file(&file).expect("cleanup");
+        offer.bodies()
+    };
+    assert_eq!(
+        bodies(&binding, "codex:host:x", "codex"),
+        [("b".to_string(), "codex:host:x".to_string())]
+    );
+    assert!(bodies(&dir.path().join("missing.json"), "codex:host:x", "codex").is_empty());
+    assert!(
+        bodies(&binding, "codex:host:y", "codex").is_empty(),
+        "another body"
+    );
+    assert!(
+        bodies(&binding, "codex:host:x", "claude").is_empty(),
+        "another harness"
+    );
+}
+
+/// The standing text is composed from the offer the harness runs with, once
+/// it took out what it cannot run (Codex leaves out a server its own
+/// configuration also defines): the DMK recall server left out takes its
+/// binding with it, so the label is no longer told; the curation server left
+/// out takes the DMK write line. The same composer for a later start (a
+/// revival, a restart) follows that start's offer.
+#[test]
+fn the_standing_text_follows_the_final_offer() {
+    let dir = tempfile::tempdir().expect("dir");
+    let binding = private(
+        dir.path(),
+        "binding.json",
+        &json!({ "schema": "hmk.deep-recall.binding/v1", "being_ref": "b", "body_ref": "g2:host:x",
+                 "pools": [{ "name": "shared" }] })
+        .to_string(),
+    );
+    let list = json!({ "servers": [
+        { "name": "dmk", "command": "/bin/sh",
+          "custody": { "kind": "dmk_recall", "binding": binding, "being_ref": "b", "body_ref": "g2:host:x" } },
+        { "name": "dmk_curate", "command": "/bin/sh", "tools": ["dmk_remember"] }] });
+    let file = private(dir.path(), "list.json", &list.to_string());
+    let args = crate::Args {
+        servers: Some(Servers::load(&file).expect("list")),
+        ..crate::Args::default()
+    };
+    let offer = || {
+        offer_for(
+            &args,
+            "g2",
+            &["/helper".into()],
+            &ConversationId::new("100:8"),
+        )
+    };
+    let mut base = daimon_core::contract::BaseContext {
+        engine: "the new core".into(),
+        dmk_writer: Some("/opt/dmk".into()),
+        ..Default::default()
+    };
+    base.labels.insert(
+        "g2".into(),
+        daimon_core::contract::BodyLabel {
+            label: "being.g2@host".into(),
+            being_ref: "b".into(),
+            body_ref: "g2:host:x".into(),
+        },
+    );
+    let mut composer = crate::context::Composer {
+        identity: "I am.".into(),
+        base: Some(base),
+        harness: "g2".into(),
+        taken: true,
+        ..crate::context::Composer::default()
+    };
+    let label = "embodiment label is being.g2@host";
+    let full = offer();
+    assert_eq!(full.bodies().len(), 1);
+    assert!(full.curates());
+    let text = composer.standing(&full);
+    assert!(text.contains(label), "{text}");
+    assert!(text.contains("dmk_remember"), "{text}");
+    assert!(!text.contains("cannot write memory"), "{text}");
+    let served = composer.served().expect("base");
+    assert!(crate::context::situation(&served, "g2", "t", &[], None).contains("being.g2@host"));
+
+    let mut recall_taken = offer();
+    recall_taken.leave_out("dmk", "taken");
+    assert!(
+        recall_taken.bodies().is_empty(),
+        "the binding goes with its server"
+    );
+    assert!(recall_taken.curates());
+    let text = composer.standing(&recall_taken);
+    assert!(!text.contains(label), "{text}");
+    let served = composer.served().expect("base");
+    assert!(!crate::context::situation(&served, "g2", "t", &[], None).contains("being.g2@host"));
+
+    let mut curator_taken = offer();
+    curator_taken.leave_out("dmk_curate", "taken");
+    assert!(!curator_taken.curates());
+    assert_eq!(curator_taken.bodies().len(), 1);
+    let text = composer.standing(&curator_taken);
+    assert!(text.contains(label), "{text}");
+    assert!(!text.contains("dmk_remember"), "{text}");
+    assert!(text.contains("cannot write memory"), "{text}");
+}

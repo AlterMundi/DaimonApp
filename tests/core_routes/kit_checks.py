@@ -43,6 +43,19 @@ K11 The production entry reports the servers left out in its health.
 K12 With an owner's list, even an empty one, Codex starts no MCP server of its
     profile, its project or its plugins: at start, resume and workspace change.
     Without a list they start as before.
+K12b A server of the owner's list that Codex leaves out (its own configuration
+    defines the same name) takes with it what the body is told of it: the DMK
+    recall server its embodiment label, the curation server its DMK write
+    line; at start and when a later start of the same session (a workspace
+    change, a revival) gets another offer. Each turn's head names the label
+    of the process it is sent to.
+K73b A later start of the same Claude session (another seat of the pool)
+    whose offer no longer gives the DMK recall and curation servers is not
+    told the embodiment label nor the DMK write line: neither in its standing
+    text nor in the head of the turn sent again to it (the turn is composed
+    at each send; its inputs, time and picture stay). A turn the core sends
+    again after a refusal, and a goal continuation in a new process, are told
+    from the offer of the process they reach.
 K13 A topic gets its own Home grant and never another topic's.
 K14 While one silent tool runs, each adapter keeps telling the core that the
     turn is at work; a turn silent without a tool is not vouched for (#1680).
@@ -876,6 +889,93 @@ def k73():
             p.done()
 
 
+def k73b():
+    from pool_checks import Pool, texts, turn as pool_turn
+    from claude_checks import goal
+    label, write, none = 'embodiment label is being.claude@host', 'dmk_remember', 'cannot write memory'
+    picture = hashlib.sha256(b'a picture').hexdigest()
+    for route in ('claude-sdk', 'claude-agent-sdk'):
+        p = Pool(TARGET, route, seats=('s1', 's2', 's3'))
+        try:
+            (p.root / picture).write_bytes(b'a picture')
+            binding = p.root / 'dmk.json'
+            binding.write_text(json.dumps({'schema': 'hmk.deep-recall.binding/v1', 'being_ref': 'b',
+                                           'body_ref': 'claude:host:being', 'pools': [{'name': 'main'}]}))
+            binding.chmod(0o600)
+            servers = [{'name': 'dmk', 'command': sys.executable, 'args': [MCP_SERVER],
+                        'custody': {'kind': 'dmk_recall', 'binding': str(binding), 'being_ref': 'b',
+                                    'body_ref': 'claude:host:being'}},
+                       {'name': 'dmk_curate', 'command': sys.executable, 'args': [MCP_SERVER], 'tools': ['dmk_remember']}]
+            base = {'engine': 'the new core', 'dmk_writer': '/opt/dmk',
+                    'labels': {'claude': {'label': 'being.claude@host', 'being_ref': 'b', 'body_ref': 'claude:host:being'}}}
+            w = p.worker(options=[*p.options(), f'attachments={p.root}'],
+                         extra=['--mcp-servers', owner_list(p.root, servers)],
+                         config={'routes': [], 'placeholders': [], 'base_context': base})
+            native = w.opened()
+
+            def standing():
+                return [json.loads(r.read_text())['identity'] for r in sorted(w.state.glob('native-*.json'), key=os.path.getmtime)]
+
+            def told(what, text, given):
+                assert (label in text) == given and (write in text) == given and (none in text) != given, \
+                    f'{route}, {what}: {text}'
+            texts(w.run('t1', 'First'))
+            origin = p.pin(native)
+            told('first seat', standing()[-1], True)
+            # The owner takes both back; the seat refuses the next turn before
+            # any work: the same turn goes to a process on another seat.
+            owner_list(p.root, [])
+            p.limit(origin, 600)
+            prepare, commit = pool_turn('t2', 'Second [fixture:reply=Served]')
+            prepare['inputs'][0]['attachments'] = [{'name': 'photo.jpg', 'media_type': 'image/jpeg', 'bytes': 9,
+                                                    'digest': f'sha256:{picture}'}]
+            w.send(prepare, commit)
+            assert texts(w.wait('outcome', 15, turn='t2')['result']) == ['Served']
+            target = p.pin(native)
+            assert target != origin, 'it did not move'
+            told('second seat', standing()[-1], False)
+            # Each send composed for the process that received it.
+            first, second = [h for h in w.history() if 'Second' in h]
+            assert 'This body: being.claude@host.' in first, f'{route}, first send: {first}'
+            assert 'This body: not labelled.' in second and 'being.claude@host' not in second, \
+                f'{route}, the replacement was told the label it lost: {second}'
+            now = [re.search(r'\[Now: (.*?)\.( Place:| This body:)', h).group(1) for h in (first, second)]
+            assert now[0] == now[1], f'{route}: the turn time changed: {now}'
+            assert first.split(']\n\n', 1)[1] == second.split(']\n\n', 1)[1], (first, second)
+            shown = [i for r in w.state.glob('native-*.json') for i in json.loads(r.read_text())['images'].values()]
+            assert shown == [[['image/jpeg', picture]]] * 2, f'{route}: a send lost the picture: {shown}'
+            # The servers given again; no seat takes the next turn, which is
+            # refused to the core, and the one the core sends after the reset
+            # names the label of the process it reaches.
+            owner_list(p.root, servers)
+            resets = [p.limit(s, 3) for s in ('s2', 's3') if s != origin] + [p.limit(origin, 600)]
+            refused = w.run('t3', 'Waits')
+            assert refused['result'] == 'refused_before_work' and refused['reason'] == 'quota', refused
+            time.sleep(max(0, min(resets) - time.time()) + 0.2)
+            texts(w.run('t4', 'Fourth'))
+            sent, = [h for h in w.history() if 'Fourth' in h]
+            labelled = label in standing()[-1]
+            assert ('This body: being.claude@host.' in sent) == labelled, (route, labelled, sent)
+            assert labelled or 'This body: not labelled.' in sent, (route, sent)
+            target = p.pin(native)
+            # A goal continuation in a new process (its seat out meanwhile):
+            # its standing text is told from its own offer, and the
+            # continuation carries no earlier header.
+            w.send(goal(1))
+            assert w.wait('goal_synced', 5)
+            texts(w.run('t3', 'Third'))
+            ask = w.wait('continuation_request', 5)
+            p.old_engine_saw(target, int(time.time()) + 600)
+            w.send({'op': 'continuation', 'request': ask['request'], 'decision': {'decision': 'continue', 'turn': 'tc'}})
+            assert w.wait('outcome', 20, turn='tc')['result']['result'] == 'completed'
+            assert p.pin(native) not in (origin, target), 'the continuation did not move'
+            told('continuation seat', standing()[-1], True)
+            report, = [h for h in w.history() if 'Write the report' in h]
+            assert 'This body:' not in report, f'{route}, continuation: {report}'
+        finally:
+            p.done()
+
+
 def k76():
     for route in ('claude-sdk', 'claude-agent-sdk', 'codex'):
         root = pathlib.Path(tempfile.mkdtemp(prefix='kit-k76-'))
@@ -1119,6 +1219,97 @@ def k12():
                 w.send(open_req(str(ws)))
                 failed = w.wait('open_failed', 30)
                 assert failed and 'daimon' in failed['reason'] and not mark.exists(), failed
+        finally:
+            w.close()
+            shutil.rmtree(root, ignore_errors=True)
+
+
+def native_killed(state):
+    """Kills the fixture harness that runs for this state directory (its
+    arguments name it; the adapter's name it after `--state-dir`)."""
+    for d in pathlib.Path('/proc').iterdir():
+        try:
+            args = (d / 'cmdline').read_bytes().split(b'\0') if d.name.isdigit() else []
+        except OSError:
+            continue
+        if str(state).encode() in args and b'--state-dir' not in args:
+            with contextlib.suppress(OSError):
+                os.kill(int(d.name), signal.SIGKILL)
+
+            def gone(d=d):
+                try:
+                    return (d / 'stat').read_text().rsplit(')', 1)[1].split()[0] in 'ZX'
+                except OSError:
+                    return True
+            end = time.time() + 5
+            while not gone() and time.time() < end:
+                time.sleep(0.02)
+
+
+def k12b():
+    def standing(state):
+        return json.loads(next(pathlib.Path(state).glob('native-*.json')).read_text())['identity']
+    label, write, none = 'embodiment label is being.codex@host', 'dmk_remember', 'cannot write memory'
+    # The ambient name, what the start is told, then after a workspace change
+    # with the other name ambient.
+    cases = [(None, True, True), ('dmk', False, True), ('dmk_curate', True, False)]
+    for taken, labelled, writes in cases:
+        root = pathlib.Path(tempfile.mkdtemp(prefix='kit-k12b-'))
+        state, ws, other = root / 'state', root / 'ws', root / 'other'
+        for d in (state, ws, other):
+            d.mkdir()
+        binding = root / 'dmk.json'
+        binding.write_text(json.dumps({'schema': 'hmk.deep-recall.binding/v1', 'being_ref': 'b',
+                                       'body_ref': 'codex:host:being', 'pools': [{'name': 'main'}]}))
+        binding.chmod(0o600)
+        servers = [{'name': 'dmk', 'command': sys.executable, 'args': [MCP_SERVER],
+                    'custody': {'kind': 'dmk_recall', 'binding': str(binding), 'being_ref': 'b',
+                                'body_ref': 'codex:host:being'}},
+                   {'name': 'dmk_curate', 'command': sys.executable, 'args': [MCP_SERVER], 'tools': ['dmk_remember']}]
+
+        def ambient(name):
+            own = {name: {'command': sys.executable, 'args': [MCP_SERVER]}} if name else {}
+            (state / 'codex-ambient.json').write_text(json.dumps({'user': own}))
+        base = {'engine': 'the new core', 'dmk_writer': '/opt/dmk',
+                'labels': {'codex': {'label': 'being.codex@host', 'being_ref': 'b', 'body_ref': 'codex:host:being'}}}
+        config = {'routes': [], 'placeholders': [], 'base_context': base}
+
+        def told(what, labelled, writes):
+            text = standing(state)
+            assert (label in text) == labelled, f'{what}: label {labelled} expected: {text}'
+            assert (write in text) == writes and (none in text) != writes, f'{what}: write {writes} expected: {text}'
+        def header(what, words, labelled):
+            history = [h['text'] for r in state.glob('native-*.json') for h in json.loads(r.read_text())['history']]
+            sent = [h for h in history if words in h][-1]
+            want = 'This body: being.codex@host.' if labelled else 'This body: not labelled.'
+            assert want in sent and (labelled or 'being.codex@host' not in sent), f'{what}: {sent}'
+        ambient(taken)
+        w = Worker('codex', str(state), 'codex', ['--mcp-servers', owner_list(root, servers)])
+        try:
+            w.send({**open_req(str(ws)), 'config': config})
+            assert w.wait('opened', 30), f'{taken}: did not open'
+            runs(w, 't1')
+            told(f'start, {taken} ambient', labelled, writes)
+            header(f'start, {taken} ambient', 'Hello', labelled)
+            assert states(state) == {'dmk': 'configured' if labelled else 'left_out',
+                                     'dmk_curate': 'configured' if writes else 'left_out'}, states(state)
+            # The same session started again with the other name ambient now.
+            later = {None: 'dmk', 'dmk': None, 'dmk_curate': 'dmk'}[taken]
+            ambient(later)
+            w.send({'op': 'relocate', 'workspace': str(other)})
+            assert w.wait('relocated', 20), 'did not move'
+            runs(w, 't2')
+            told(f'workspace change, {later} ambient', later != 'dmk', later != 'dmk_curate')
+            header(f'workspace change, {later} ambient', 'Hello', later != 'dmk')
+            # Its app-server dies; the next turn revives it with the other
+            # name ambient now.
+            again = None if later == 'dmk' else 'dmk'
+            ambient(again)
+            native_killed(state)
+            time.sleep(0.5)  # the adapter has seen its harness end
+            runs(w, 't3', 'Third')
+            told(f'revival, {again} ambient', again != 'dmk', True)
+            header(f'revival, {again} ambient', 'Third', again != 'dmk')
         finally:
             w.close()
             shutil.rmtree(root, ignore_errors=True)
@@ -4074,6 +4265,7 @@ def main():
                      ('K10 a malformed MCP server list refuses the start', k10),
                      ('K11 the entry\'s health names the MCP servers left out', k11),
                      ('K12 with an owner\'s list Codex starts no MCP server of its own', k12),
+                     ('K12b what Codex leaves out of the owner\'s list is not told to the body', k12b),
                      ('K13 a topic gets its own Home grant only', k13),
                      ('K14 a silent tool keeps its turn alive, silence alone does not', k14),
                      ('K15 text written outside any turn reaches the core once, also if it was away', k15),
@@ -4154,6 +4346,7 @@ def main():
                      ('K79 a damaged journal is kept and refused', k79),
                      ("K72 Claude runs the owner's MCP servers and no other", k72),
                      ("K73 the owner's MCP servers go with Claude to another seat", k73),
+                     ("K73b a later Claude start without the DMK servers is not told of them", k73b),
                      ("K74 Claude loads the owner's plugins and not the seat's", k74),
                      ("K75 the entry reports the owner's plugins", k75),
                      ("K76 the owner's list is the one of now at each native start", k76),

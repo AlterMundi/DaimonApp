@@ -157,7 +157,9 @@ pub struct BaseContext {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub conversation_name: Option<String>,
     /// The owner's DMK writer (a wrapper of `memoryctl.py`), where one is
-    /// configured: shared DMK writes go through it.
+    /// configured. Kept for compatibility: the harness is never told a
+    /// wrapper; its DMK line follows the attributed write route
+    /// (`dmk_curate`) the adapter is given.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dmk_writer: Option<String>,
     /// Who the human paired with this daimon is: one person, whom each
@@ -169,17 +171,34 @@ pub struct BaseContext {
     /// The owner-configured display name of this body.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display_name: Option<String>,
-    /// What this body's embodiment label is made of (daimon-matrix
-    /// `embodiment-labels.md`): the adapter writes `<being>.<harness>@<host>`
-    /// with the harness it runs, so the label follows a harness switch.
-    /// Presentation and authorship (DMK `source_instance`), never identity
-    /// or authority.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub embodiment: Option<EmbodimentLabel>,
+    /// The embodiment label of each harness's body (daimon-matrix
+    /// `embodiment-labels.md`), by the harness's name: `<being>.<harness>@<host>`,
+    /// derived by the entry from the owner's labels registry through the
+    /// being of the body's DMK binding, its `body_ref` host and the harness.
+    /// The adapter tells the one of the harness it runs, so the label follows
+    /// a harness switch, and only once it accepted that same DMK binding
+    /// (being and body) for the session; a harness without one, or whose
+    /// binding the adapter refuses, has none. Presentation and authorship,
+    /// never identity or authority.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub labels: std::collections::BTreeMap<String, BodyLabel>,
 }
 
-/// The parts of an embodiment label the owner gives; the harness is the
-/// adapter's own.
+/// A body's embodiment label and the DMK binding it was derived from.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BodyLabel {
+    /// `<being>.<harness>@<host>`.
+    pub label: String,
+    /// The binding's being.
+    pub being_ref: String,
+    /// The binding's body.
+    pub body_ref: String,
+}
+
+/// The parts of an embodiment label as an owner once wrote them in an entry's
+/// configuration (`embodiment_label`). No longer a name source: the labels
+/// registry is the one; an entry only checks these against what it derives.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct EmbodimentLabel {
@@ -194,7 +213,7 @@ pub struct EmbodimentLabel {
 }
 
 impl EmbodimentLabel {
-    /// The label of the body running `harness`.
+    /// The label these parts make for the body running `harness`.
     #[must_use]
     pub fn of(&self, harness: &str) -> String {
         let harness = self.harnesses.get(harness).map_or(harness, String::as_str);
@@ -236,6 +255,7 @@ impl PairedHuman {
             client: client.into(),
             identifier: id.into(),
             paired,
+            member: false,
             evidence: None,
             name: self.name.clone().filter(|_| paired),
         })
@@ -250,8 +270,13 @@ impl PairedHuman {
 pub struct Speaker {
     /// The client (surface) it came through.
     pub client: String,
-    /// That client's identifier of the writer, as the gateway authenticated it.
+    /// That client's identifier of the writer, as the gateway authenticated
+    /// it; empty where the door recorded nobody (a member of the tribe).
     pub identifier: String,
+    /// An unnamed member of the tribe wrote it (a Tribu mention): who is not
+    /// recorded, and it is never the paired human.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub member: bool,
     /// The identifier is one of the paired human's.
     pub paired: bool,
     /// What the door said of the author: carried (authenticated by the

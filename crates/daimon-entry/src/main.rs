@@ -48,6 +48,7 @@ mod handover;
 mod http;
 mod identity;
 mod ingress;
+mod labels;
 mod ledger;
 mod media;
 mod operator;
@@ -147,8 +148,9 @@ pub(crate) struct Config {
     /// 16 KiB. None: no orientation.
     #[serde(default)]
     pub body_orientation: Option<PathBuf>,
-    /// The owner's DMK writer (a wrapper of `memoryctl.py`), named to the
-    /// harness for shared DMK writes. None: none is named.
+    /// The owner's DMK writer (a wrapper of `memoryctl.py`). Validated when
+    /// given, never named to the harness: its DMK line follows whether a
+    /// `dmk_curate` server is configured (the arbiter's ruling).
     #[serde(default)]
     pub dmk_writer: Option<PathBuf>,
     /// The being's operating doctrine, an owner-held file given to every
@@ -166,11 +168,15 @@ pub(crate) struct Config {
     /// The owner-configured display name of this body, told to the harness.
     #[serde(default)]
     pub display_name: Option<String>,
-    /// The parts of this body's embodiment label, `{"being": ..., "host":
-    /// ..., "harnesses": {adapter name: label name}}`: the adapter writes
-    /// `<being>.<harness>@<host>` (daimon-matrix `embodiment-labels.md`) with
-    /// the harness it runs, so the label follows a harness switch. Told to
-    /// the harness and named for DMK writes' `source_instance`. None: none.
+    /// The owner's labels registry (`dm.labels.registry/v1`, daimon-matrix
+    /// `embodiment-labels.md`): the one source of each body's embodiment
+    /// label, `<being>.<harness>@<host>`, derived with the being and body of
+    /// the harness's DMK binding (`labels`). None: no label, which is said.
+    #[serde(default)]
+    pub labels_registry: Option<PathBuf>,
+    /// An owner's earlier parts of the label. Not a name source: accepted so
+    /// a configuration of before keeps starting, and only checked against
+    /// the labels derived from the registry (a difference is said).
     #[serde(default)]
     pub embodiment_label: Option<daimon_core::contract::EmbodimentLabel>,
     /// Core tunables.

@@ -448,16 +448,26 @@ fn a_heartbeat_batch_is_the_heartbeats_and_shown_in_the_topic() {
 }
 
 #[test]
-fn a_tribe_request_is_the_humans_and_answered_in_the_topic() {
+fn a_tribe_request_is_a_members_and_answered_in_the_topic() {
     let p = json!({"tribe": {"id": "a"}, "dedup": "tribu:a", "text": "@daimon hola"});
     let Item::Original(o) = item(&config(), &entry(EntryPoint::Matrix, IngressKind::Human, p))
     else {
         panic!("not an original")
     };
-    assert_eq!(o.author, human(&config()));
+    // A member of the tribe, unnamed: kept under the member's own
+    // identifier, never the paired human's, with no evidence said (an
+    // earlier release reads it as someone who is not the paired human).
+    assert_eq!(
+        o.author,
+        Author::Human {
+            id: HumanId::new(daimon_core::model::TRIBE_MEMBER)
+        }
+    );
+    assert_ne!(o.author, human(&config()));
     assert_eq!(o.surface, Surface::Matrix);
     assert_eq!(o.return_address.surface, Surface::Telegram);
     assert_eq!(o.dedup.as_deref(), Some("tribu:a"));
+    assert_eq!(evidence_of(&o), None);
 }
 
 #[test]
@@ -786,8 +796,9 @@ const CARRIED: Option<AuthorEvidence> = Some(AuthorEvidence::Carried);
 const PRESUMED: Option<AuthorEvidence> = Some(AuthorEvidence::Presumed);
 
 /// "Authenticated" only where the door carried an id: a web submission
-/// without an author and a Tribu mention are the paired human presumed,
-/// and say so; a web submission with its author does not.
+/// without an author is the paired human presumed, and says so; a web
+/// submission with its author does not; a Tribu mention is a member of the
+/// tribe, never presumed.
 #[test]
 fn an_author_the_door_did_not_carry_is_presumed() {
     let original_as = |entry_point, kind, p: Value| {
@@ -825,8 +836,8 @@ fn an_author_the_door_did_not_carry_is_presumed() {
         EntryPoint::Matrix,
         json!({"tribe": {"id": "a"}, "dedup": "tribu:a", "text": "@daimon hola"}),
     );
-    assert_eq!(tribe.author, human(&config()));
-    assert_eq!(evidence_of(&tribe), PRESUMED);
+    assert_eq!(evidence_of(&tribe), None);
+    assert_ne!(tribe.author, human(&config()));
     // Telegram carries `from`: authenticated; without it, presumed.
     let telegram = original(EntryPoint::Telegram, update("plain"));
     assert_eq!(evidence_of(&telegram), CARRIED);
