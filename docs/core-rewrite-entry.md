@@ -368,9 +368,9 @@ identifier (`TurnInput.speaker`: client, identifier, `paired`, name) and the kit
 writes one frame for all: `Ana (your paired human, through Telegram,
 authenticated by the gateway)`, or `human:ID (through Telegram; not your paired
 human: who wrote it is not known)`. A routed original keeps its attribution.
-Each input also names its place (where its answer goes and who reads it), and
-each turn begins, after the standing identity, with `[Now: TIME. This body:
-LABEL.]` (the display name without a label).
+Each turn begins, after the standing identity, with `[Now: TIME. Place:
+PLACES. This body: LABEL.]`: the time, where its inputs' answers go and who reads
+them, and the label (the display name without one).
 
 Without the entry's base context (a raw open request) only 1 and 4 are given.
 With it, a turn that ended at a quota boundary after work, was stopped or has

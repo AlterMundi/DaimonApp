@@ -238,16 +238,34 @@ fn paired(base: &BaseContext) -> Option<String> {
     ))
 }
 
-/// When and in which body a turn is, at its head: the time it was given and
-/// this body's label (else its display name), with what the previous turn's
-/// end leaves to say.
-pub fn situation(base: &BaseContext, now: &str, note: Option<&str>) -> String {
+/// When, where and in which body a turn is, at its head: the time it was
+/// given, where its inputs' answers go and who reads them, and this body's
+/// label (else its display name), after what the previous turn's end leaves
+/// to say.
+pub fn situation(
+    base: &BaseContext,
+    now: &str,
+    inputs: &[daimon_core::contract::TurnInput],
+    note: Option<&str>,
+) -> String {
     let body = base
         .embodiment_label
         .as_ref()
         .or(base.display_name.as_ref())
         .map_or_else(|| "not labelled".to_string(), |b| fact(b));
-    let head = format!("[Now: {}. This body: {body}.]", fact(now));
+    let mut places: Vec<String> = Vec::new();
+    for place in inputs.iter().filter_map(|i| i.place.as_deref()) {
+        let place = fact(place);
+        if !places.contains(&place) {
+            places.push(place);
+        }
+    }
+    let place = if places.is_empty() {
+        String::new()
+    } else {
+        format!(" Place: {}.", places.join("; "))
+    };
+    let head = format!("[Now: {}.{place} This body: {body}.]", fact(now));
     match note {
         Some(note) => format!("{note}\n\n{head}"),
         None => head,

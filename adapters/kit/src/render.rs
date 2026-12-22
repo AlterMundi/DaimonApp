@@ -38,12 +38,7 @@ pub fn input(i: &TurnInput) -> String {
         ),
         None => format!("{}{from}", i.author),
     };
-    // Where its answer goes and who reads it.
-    let place = i
-        .place
-        .as_ref()
-        .map_or_else(String::new, |p| format!(" [{}]", p.replace('\n', " ")));
-    let mut s = format!("{who}{how}{place}: {}", i.text);
+    let mut s = format!("{who}{how}: {}", i.text);
     for a in &i.attachments {
         let _ = write!(s, "\n[attachment: {a:?}]");
     }

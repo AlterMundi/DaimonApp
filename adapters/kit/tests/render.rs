@@ -182,8 +182,8 @@ fn a_routed_original_keeps_its_attribution() {
     );
 }
 
-/// The situation of a turn (when, which body) comes after the standing
-/// identity and before the inputs, which name where each answer goes.
+/// The situation of a turn (when, where, which body) comes after the
+/// standing identity and before the inputs.
 #[test]
 fn the_turn_is_situated_after_the_identity() {
     let mut one = says("human:1", "And now?", &json!({ "kind": "text" }));
@@ -197,6 +197,6 @@ fn the_turn_is_situated_after_the_identity() {
     );
     assert_eq!(
         given,
-        "[Standing identity]\nI am Kit.\n[end of standing identity]\n\n[Now: 2026-12-21T10:00:00Z. This body: kit.h@host.]\n\nhuman:1 (from Telegram) [telegram conversation 1:2, read by everyone there]: And now?\n".to_string() + WORDS_FIRST
+        "[Standing identity]\nI am Kit.\n[end of standing identity]\n\n[Now: 2026-12-21T10:00:00Z. This body: kit.h@host.]\n\nhuman:1 (from Telegram): And now?\n".to_string() + WORDS_FIRST
     );
 }

@@ -1634,7 +1634,7 @@ impl<B: Backend> Driver<B> {
                 .and_then(crate::context::after)
                 .filter(|note| !(during && *note == crate::context::INTERRUPTED));
             let now = daimon_core::ids::Timestamp::now().rfc3339();
-            crate::context::situation(base, &now, note)
+            crate::context::situation(base, &now, inputs, note)
         });
         let prompt = render::prompt(
             inputs,

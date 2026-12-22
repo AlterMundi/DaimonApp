@@ -399,21 +399,37 @@ fn a_turn_that_did_not_end_in_order_is_told_next() {
     assert!(QUOTA_BOUNDARY.contains("do not repeat prior operations"));
 }
 
-/// Each turn says when it is and in which body: the label, else the display
-/// name; what the previous turn's end leaves to say comes before it.
+/// Each turn says when it is, where its answers go and in which body: the
+/// label, else the display name; what the previous turn's end leaves to say
+/// comes before it.
 #[test]
-fn a_turn_is_situated_in_time_and_body() {
+fn a_turn_is_situated_in_time_place_and_body() {
+    let input = |place: &str| -> daimon_core::contract::TurnInput {
+        serde_json::from_value(serde_json::json!({ "original": "o", "attempt": "a",
+            "author": "human:1", "kind": { "kind": "text" }, "text": "x",
+            "attachments": [], "place": place }))
+        .unwrap_or_else(|e| panic!("{e}"))
+    };
     let mut b = base(None);
     assert_eq!(
-        situation(&b, "2026-12-21T10:00:00Z", None),
+        situation(&b, "2026-12-21T10:00:00Z", &[], None),
         "[Now: 2026-12-21T10:00:00Z. This body: CompAII.]"
     );
     b.embodiment_label = Some("compaii.codex@itaca".into());
+    let one = input("telegram conversation 1:2, read by everyone there");
+    let two = input("web conversation 1:2, read by human:1 only");
     assert_eq!(
-        situation(&b, "2026-12-21T10:00:00Z", Some(INTERRUPTED)),
-        format!("{INTERRUPTED}\n\n[Now: 2026-12-21T10:00:00Z. This body: compaii.codex@itaca.]")
+        situation(
+            &b,
+            "2026-12-21T10:00:00Z",
+            &[one.clone(), one.clone(), two],
+            Some(INTERRUPTED)
+        ),
+        format!(
+            "{INTERRUPTED}\n\n[Now: 2026-12-21T10:00:00Z. Place: telegram conversation 1:2, read by everyone there; web conversation 1:2, read by human:1 only. This body: compaii.codex@itaca.]"
+        )
     );
     b.embodiment_label = None;
     b.display_name = None;
-    assert!(situation(&b, "t", None).contains("This body: not labelled."));
+    assert!(situation(&b, "t", &[one], None).contains("This body: not labelled."));
 }
