@@ -76,10 +76,13 @@ def combined_sequence_stop_hook_form():
 def stop_one_conversation():
     e = Entry(ENTRY, ADAPTER)
     try:
-        e.bot.send(*TOPIC, '/goal Keep working')
         u1, _ = e.bot.send(*TOPIC, 'Long work [fixture:hold]')
         u2, _ = e.bot.send(*OTHER, 'Other work [fixture:slow=1500]')
         e.wait('both running', lambda o: len([t for t in o['turns'] if t['state'] == 'running']) == 2)
+        # Set while a turn runs (set on an idle conversation it would start
+        # at once), so the Stop pauses an active goal.
+        e.bot.send(*TOPIC, '/goal Keep working')
+        e.wait('goal set', lambda o: (goal(o, 'topic') or {}).get('objective') == 'Keep working')
         e.bot.send(*TOPIC, '/stop')
         obs = e.wait_outcome(lambda o: e.telegram_original(o, u1), 'interrupted')
         e.wait('stop visible', lambda o: any(m['text'].startswith('Stopped') for m in e.bot.messages(*TOPIC)))
@@ -98,7 +101,8 @@ def stop_one_conversation():
         assert e.received(e.telegram_original(obs, u1)['id']) == 1, 'the interrupted original was replayed'
         e.bot.send(*TOPIC, '/resume')
         obs = e.wait_outcome(lambda o: e.telegram_original(o, held), 'settled')
-        assert goal(obs, 'topic')['status'] == 'paused', 'resume of the conversation resumed the goal'
+        # The Resume resumes the goal its Stop paused (#1881).
+        assert goal(obs, 'topic')['status'] == 'active', 'the goal the Stop paused stayed paused'
         check_j1_invariants(e, obs)
     finally:
         e.close()

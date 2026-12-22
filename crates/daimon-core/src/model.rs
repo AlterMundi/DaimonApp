@@ -1270,6 +1270,11 @@ pub struct GoalWake {
     /// leaves it to the next one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turn: Option<TurnId>,
+    /// Armed because the goal became eligible to go on (set, replaced or
+    /// resumed), not because a wait ended: its continuation is the plain
+    /// one, and only a harness with a native goal runs it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub eligible: bool,
 }
 
 /// Why and until when a goal waits ([`Goal::waiting`]).
@@ -1530,6 +1535,11 @@ pub struct StopRecord {
     /// the human is told the conversation is stopping, not stopped.
     #[serde(default)]
     pub confirmed_at: Option<Timestamp>,
+    /// The goal revision this Stop paused (it was active when the Stop came):
+    /// the conversation's Resume resumes that goal too, unless it changed
+    /// since. A goal paused apart from the Stop stays paused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paused_goal: Option<u64>,
 }
 
 /// The identity the conversation is served as (a being in one embodiment).

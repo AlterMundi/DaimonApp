@@ -660,6 +660,17 @@ impl Core {
             result,
             at: self.now,
         };
+        // A turn refused before any work leaves no stop hook to wait for:
+        // the refusal's backoff decides when the goal is tried again.
+        if !matches!(
+            turn.state,
+            TurnState::Finished {
+                result: TurnResult::RefusedBeforeWork { .. },
+                ..
+            }
+        ) {
+            self.hook_window.insert(turn.conversation.clone(), self.now);
+        }
         self.put_turn(turn.clone());
         let TurnState::Finished { result, .. } = &turn.state else {
             return;
@@ -1735,6 +1746,8 @@ impl Core {
                 _ => self.finish(&t.id, cut(&t)),
             }
         }
+        // Its stop hook went with it.
+        self.hook_window.remove(&session.conversation);
         if !restart || session.state == SessionState::Archived {
             return;
         }

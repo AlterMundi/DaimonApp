@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use daimon_core::CoreError;
-use daimon_core::engine::Incoming;
+use daimon_core::engine::{GoalChange, GoalReport, HumanGoal, Incoming};
 use daimon_core::host::HostHandle;
 use daimon_core::ids::{ConversationId, HumanId};
 use daimon_core::model::{
@@ -39,13 +39,27 @@ pub(crate) enum Item {
     Read(Box<Option<Incoming>>, Option<String>),
     /// A request of an old-engine conversation (`receive_request`).
     Request(Box<SessionRequest>),
-    /// A conversation control (`stop`, `resume`), applied once.
+    /// A conversation control (`stop`), applied once.
     Control(String),
+    /// The paired human's Resume of the conversation (the author verified at
+    /// ingress), applied once and answered at `reply`, where it was asked.
+    Resume {
+        author: Author,
+        reply: ReturnAddress,
+    },
     /// The paired human's `/renew [REASON]` (the author verified at
     /// ingress), answered once at `reply`, where the command came from.
     Renew {
         author: Author,
         reason: String,
+        reply: ReturnAddress,
+    },
+    /// A person's `/goal` command (`author`: the sender the door carried,
+    /// `None` when it carried none), answered once at `reply`, where it was
+    /// asked. Only the paired human changes the goal ([`goal_command`]).
+    Goal {
+        author: Option<Author>,
+        op: HumanGoal,
         reply: ReturnAddress,
     },
     /// A notice to this address, once; nothing else changes.
@@ -114,8 +128,11 @@ pub(crate) fn run(handle: &HostHandle, config: &Config, flag: &Arc<Flag>, gate: 
                 // A Stop never waits for the file of an earlier message, and
                 // nothing is read while the conversation is stopped.
                 let later = |op: &str| {
-                    let op = Item::Control(op.into());
-                    asked.as_slice().iter().find(|(_, i)| *i == op)
+                    asked.as_slice().iter().find(|(_, i)| match i {
+                        Item::Resume { .. } => op == "resume",
+                        Item::Control(c) => c == op,
+                        _ => false,
+                    })
                 };
                 let got = match now {
                     Some(Ok((true, _))) => {
@@ -292,6 +309,21 @@ fn apply(handle: &HostHandle, config: &Config, e: &JournalEntry, what: Item) -> 
         } => handle.call(move |host: &mut daimon_core::host::Host| {
             host.renew_or_tell(&key, &conv, author, &reason, reply)
         }),
+        Item::Goal { author, op, reply } => {
+            let config = config.clone();
+            call(handle, move |core, now| {
+                core.apply_once(now, &key, |core, now| {
+                    apply_goal(core, now, &config, &conv, op, author, reply)
+                })
+                .map(|_| ())
+            })
+        }
+        Item::Resume { author, reply } => call(handle, move |core, now| {
+            core.apply_once(now, &key, |core, now| {
+                resume_and_tell_goal(core, now, &conv, &author, reply)
+            })
+            .map(|_| ())
+        }),
         Item::Control(op) => {
             let author = human(config);
             call(handle, move |core, now| {
@@ -314,6 +346,19 @@ fn apply(handle: &HostHandle, config: &Config, e: &JournalEntry, what: Item) -> 
         }
     };
     settled(e.seq, result)
+}
+
+/// Where a control item is answered: in the app for the app's, in the
+/// Telegram topic (replying to its message) otherwise.
+fn reply_of(config: &Config, e: &JournalEntry) -> ReturnAddress {
+    let p = &e.payload;
+    if e.entry == EntryPoint::Web {
+        let id = p["client_id"].as_str().filter(|id| !id.is_empty());
+        if let Some(reply) = web_return(config, p, id) {
+            return reply;
+        }
+    }
+    home(config, message_of(p)["message_id"].as_i64())
 }
 
 /// A request of an old-engine conversation, from the door or the journal:
@@ -436,6 +481,205 @@ fn named_author(p: &Value) -> Option<Author> {
     })
 }
 
+/// The longest objective `/goal` sets (the old engine's bound).
+const MAX_OBJECTIVE: usize = 4_000;
+
+/// The `/goal` command's arguments, read as the old engine reads them
+/// (`src/app/goals.rs` and `session_goal.rs`' `human_action`: the arguments
+/// trimmed, the keywords in any case, `stop`, `off`, `reset`, `none` and
+/// `cancel` also clear): none shows the goal; `pause`, `resume`, `clear`;
+/// `edit OBJECTIVE` and any other text set the objective. `edit` alone
+/// opened the old engine's reply editor, which this entry does not have: it
+/// is answered, nothing changes.
+fn goal_op(args: &str) -> Result<HumanGoal, String> {
+    let args = args.trim();
+    if args.chars().count() > MAX_OBJECTIVE {
+        return Err(format!(
+            "A goal's objective is at most {MAX_OBJECTIVE} characters. Nothing was changed."
+        ));
+    }
+    match args.to_lowercase().as_str() {
+        "" => Ok(HumanGoal::Show),
+        "pause" => Ok(HumanGoal::Pause),
+        "resume" => Ok(HumanGoal::Resume),
+        "clear" | "stop" | "off" | "reset" | "none" | "cancel" => Ok(HumanGoal::Clear),
+        "edit" => Err(
+            "The goal editor is not available here. Send /goal edit OBJECTIVE (or /goal OBJECTIVE) to change the objective. Nothing was changed."
+                .into(),
+        ),
+        // Only the keywords are folded: the objective is kept as written.
+        lower if lower.starts_with("edit ") => Ok(HumanGoal::Set(args[5..].trim().to_owned())),
+        _ => Ok(HumanGoal::Set(args.to_owned())),
+    }
+}
+
+/// A `/goal` command from `author` (`None`: no sender the door carried),
+/// answered at `reply`. Showing the goal changes nothing; every other
+/// command changes it only for the paired human, recorded as theirs:
+/// anyone else, or a sender that cannot be verified, is told so there.
+fn goal_command(config: &Config, args: &str, author: Option<Author>, reply: ReturnAddress) -> Item {
+    let op = match goal_op(args) {
+        Ok(op) => op,
+        Err(text) => return Item::Tell(reply, text),
+    };
+    let paired = author.as_ref().is_some_and(|a| *a == human(config));
+    if op != HumanGoal::Show && !paired {
+        return Item::Tell(
+            reply,
+            "Only the paired human can change this conversation's goal. Nothing was changed."
+                .into(),
+        );
+    }
+    Item::Goal { author, op, reply }
+}
+
+/// The conversation's Resume from `author` (`None`: no sender the door
+/// carried), answered at `reply`. Only the paired human resumes it, recorded
+/// as theirs (it may resume the goal the Stop paused too): anyone else, or a
+/// sender that cannot be verified, is told so there, and the Stop and the
+/// goal stay as they are.
+fn resume_command(config: &Config, author: Option<Author>, reply: ReturnAddress) -> Item {
+    match author {
+        Some(author) if author == human(config) => Item::Resume { author, reply },
+        _ => Item::Tell(
+            reply,
+            "Only the paired human can resume this conversation. Nothing was changed.".into(),
+        ),
+    }
+}
+
+/// Who changed the goal, for the person reading the answer.
+fn who(config: &Config, by: &Author) -> String {
+    match by {
+        a if *a == human(config) => "the paired human".into(),
+        Author::Human { id } => format!("human {id}"),
+        Author::Conversation { id } => format!("the conversation {id}"),
+        Author::Session { id, name, .. } => format!("#{}", name.as_deref().unwrap_or(id)),
+        Author::Module { name } => format!("the {name} module"),
+        Author::ExternalWriter { label } => label.clone(),
+        Author::Core => "the core".into(),
+    }
+}
+
+/// The answer to a `/goal` command: what it really did.
+pub(crate) fn goal_answer(config: &Config, r: &GoalReport) -> String {
+    let goal = r.goal.as_ref();
+    let revision = goal.map_or(0, |g| g.revision);
+    let objective = goal.map_or("", |g| g.objective.as_str());
+    let paused_by = goal
+        .and_then(|g| g.paused_by.as_ref())
+        .map(|a| format!(", paused by {}", who(config, a)))
+        .unwrap_or_default();
+    let going = if r.stopped {
+        " The conversation itself is stopped: send /resume too, and the goal goes on after it."
+    } else if r.braked {
+        " The loop brake holds it: /goal resume releases it, or it goes on after your next message."
+    } else if r.running {
+        " It goes on when the current turn ends."
+    } else if r.goes_on {
+        " It goes on now."
+    } else {
+        " It goes on after your next message."
+    };
+    match r.change {
+        GoalChange::NoGoal => {
+            "No goal is set. /goal OBJECTIVE sets one. Nothing was changed.".into()
+        }
+        GoalChange::Shown => {
+            let status = match goal.map(|g| g.status) {
+                Some(daimon_core::model::GoalStatus::Paused) => "paused",
+                _ if r.braked => "active, held by the loop brake",
+                _ => "active",
+            };
+            let waiting = goal
+                .and_then(|g| g.waiting.as_ref())
+                .map(|w| format!("\n{}", w.describe()))
+                .unwrap_or_default();
+            let next = if status == "active" {
+                "/goal pause · /goal clear"
+            } else {
+                "/goal resume · /goal clear"
+            };
+            format!(
+                "Goal: {status} (revision {revision}{paused_by})\n\nObjective: {objective}{waiting}\n\n{next} · /goal OBJECTIVE replaces it"
+            )
+        }
+        GoalChange::Set => format!("Goal set at revision {revision}: {objective}.{going}"),
+        GoalChange::Paused => format!(
+            "Goal paused at revision {revision}. Nothing continues it until /goal resume. A turn already running is not interrupted."
+        ),
+        GoalChange::NotActive => format!(
+            "The goal is already paused (revision {revision}{paused_by}). Nothing was changed."
+        ),
+        GoalChange::Resumed => format!("Goal resumed at revision {revision}.{going}"),
+        GoalChange::NotPaused => format!(
+            "Nothing was paused: the goal is active (revision {revision}). Nothing was changed."
+        ),
+        GoalChange::Cleared => format!("Goal cleared at revision {revision}."),
+    }
+}
+
+/// Applies a `/goal` command and answers it at `reply`, in one write (the
+/// entry runs it once per journal item, [`daimon_core::Core::apply_once`]).
+/// A refusal of the core (no session open yet, say) is answered too; a store
+/// failure is not, and the item is applied again.
+pub(crate) fn apply_goal(
+    core: &mut daimon_core::Core,
+    now: daimon_core::ids::Timestamp,
+    config: &Config,
+    conv: &ConversationId,
+    op: HumanGoal,
+    author: Option<Author>,
+    reply: ReturnAddress,
+) -> Result<(), CoreError> {
+    // Showing needs no sender; a change was checked to be the paired human's.
+    let by = author.unwrap_or_else(|| human(config));
+    let text = match core.human_goal(now, conv, op, by) {
+        Ok(report) => goal_answer(config, &report),
+        Err(err @ (CoreError::Store(_) | CoreError::Io(_))) => return Err(err),
+        Err(CoreError::NoHarness(_)) => {
+            "No session is open in this conversation yet. Nothing was changed.".into()
+        }
+        Err(err) => format!("The goal was not changed: {err}."),
+    };
+    core.notify(now, reply, text).map(|_id| ())
+}
+
+/// The conversation's Resume ([`control`]), answered at `reply` in one line
+/// about its goal: a goal the Stop paused is resumed with it (the core), and
+/// one paused apart from the Stop stays paused, which the answer says,
+/// naming `/goal resume`.
+pub(crate) fn resume_and_tell_goal(
+    core: &mut daimon_core::Core,
+    now: daimon_core::ids::Timestamp,
+    conv: &ConversationId,
+    author: &Author,
+    reply: ReturnAddress,
+) -> Result<(), CoreError> {
+    use daimon_core::model::GoalStatus;
+    let paused_before = core
+        .goal(conv)
+        .is_some_and(|g| g.status == GoalStatus::Paused);
+    control(core, now, conv, "resume", author)?;
+    if core.stopped(conv) {
+        // Still stopping: `resume_or_tell` said why.
+        return Ok(());
+    }
+    let goal = core.goal(conv).map(|g| (g.status, g.revision));
+    let text = match goal {
+        Some((GoalStatus::Active, revision)) if paused_before => format!(
+            "Resumed. The goal the Stop paused goes on too (revision {revision})."
+        ),
+        Some((GoalStatus::Paused, _)) => {
+            "Resumed. The goal stays paused (it was paused apart from the Stop): /goal resume continues it."
+                .to_string()
+        }
+        _ => return Ok(()),
+    };
+    core.notify(now, reply, text)?;
+    Ok(())
+}
+
 /// One control of the conversation. A stop withdraws the conversation's
 /// requests in the ledger first (a failed write refuses the stop, which
 /// stays in the journal and is applied once the ledger recovers).
@@ -450,7 +694,7 @@ pub(crate) fn control(
         "stop" => {
             ledger::withdraw_requested_by(conv.as_str()).and_then(|()| core.stop(now, conv, author))
         }
-        "resume" => core.resume_or_tell(now, conv),
+        "resume" => core.resume_or_tell(now, conv, author.clone()),
         other => Err(CoreError::Rejected(format!("unknown control {other}"))),
     }
 }
@@ -461,7 +705,16 @@ pub(crate) fn item(config: &Config, e: &JournalEntry) -> Item {
     match (e.entry, e.kind) {
         (EntryPoint::Telegram, kind) => telegram(config, p, kind == IngressKind::Control),
         (_, IngressKind::Control) => match p["op"].as_str() {
-            Some(op @ ("stop" | "resume")) => Item::Control(op.into()),
+            Some("stop") => Item::Control("stop".into()),
+            // The human's Resume from the app, from the sender it names; no
+            // other entry point speaks for the human (Telegram's comes as a
+            // command, above).
+            Some("resume") if e.entry == EntryPoint::Web => {
+                resume_command(config, named_author(p), reply_of(config, e))
+            }
+            Some("resume") => {
+                Item::Refused("a resume from an entry point that names no paired human".into())
+            }
             // The human's renewal from the app, as Telegram's /renew: answered
             // where it was asked, from the sender it names. Only the app's own
             // entry point asks it (no other one speaks for the human).
@@ -479,6 +732,25 @@ pub(crate) fn item(config: &Config, e: &JournalEntry) -> Item {
             }
             Some("renew") => Item::Refused(format!(
                 "a renewal from {:?}: only the human's app or Telegram asks it",
+                e.entry
+            )),
+            // The human's /goal from the app's control path, as Telegram's.
+            Some("goal") if e.entry == EntryPoint::Web => {
+                let id = p["client_id"].as_str().filter(|id| !id.is_empty());
+                match web_return(config, p, id) {
+                    Some(reply) => goal_command(
+                        config,
+                        p["args"].as_str().unwrap_or(""),
+                        named_author(p),
+                        reply,
+                    ),
+                    None => {
+                        Item::Refused("a goal command with a return this entry cannot reach".into())
+                    }
+                }
+            }
+            Some("goal") => Item::Refused(format!(
+                "a goal command from {:?}: only the human's app or Telegram asks it",
                 e.entry
             )),
             Some("interrupt") => match p["asked_at"].as_u64() {
@@ -590,6 +862,13 @@ fn web_files(config: &Config, p: &Value) -> (Vec<daimon_core::model::Attachment>
     (kept, lost)
 }
 
+/// The arguments of a `/goal` typed in the app, read as Telegram's command
+/// is (`normalize_command`: the name in any case, the arguments trimmed).
+fn typed_goal(text: &str) -> Option<&str> {
+    let (name, args) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
+    name.eq_ignore_ascii_case("/goal").then(|| args.trim())
+}
+
 /// A DaimonApp submission, text or voice transcript, with its files,
 /// answered in the app.
 fn web(config: &Config, p: &Value) -> Item {
@@ -600,12 +879,27 @@ fn web(config: &Config, p: &Value) -> Item {
     if no_files && p["voice"] != true {
         match text.trim() {
             "/stop" | "/interrupt" => return Item::Control("stop".into()),
-            "/resume" => return Item::Control("resume".into()),
+            "/resume" => {
+                let id = p["client_id"].as_str().filter(|id| !id.is_empty());
+                let reply = web_return(config, p, id).unwrap_or_else(|| home(config, None));
+                return resume_command(config, named_author(p), reply);
+            }
             t if t == "/renew" || t.starts_with("/renew ") => {
                 let id = p["client_id"].as_str().filter(|id| !id.is_empty());
                 return match web_return(config, p, id) {
                     Some(reply) => renew(config, &t["/renew".len()..], named_author(p), reply),
                     None => Item::Refused("a renewal with a return this entry cannot reach".into()),
+                };
+            }
+            t if typed_goal(t).is_some() => {
+                let id = p["client_id"].as_str().filter(|id| !id.is_empty());
+                return match web_return(config, p, id) {
+                    Some(reply) => {
+                        goal_command(config, typed_goal(t).unwrap_or(""), named_author(p), reply)
+                    }
+                    None => {
+                        Item::Refused("a goal command with a return this entry cannot reach".into())
+                    }
                 };
             }
             _ => {}
@@ -816,12 +1110,28 @@ fn telegram(config: &Config, u: &Value, control: bool) -> Item {
         let args = c["args"].as_str().unwrap_or_default().trim();
         return match (name.as_str(), args) {
             ("/stop" | "/interrupt", "") => Item::Control("stop".into()),
-            ("/resume", "") => Item::Control("resume".into()),
+            ("/resume", "") => {
+                let sender = m["from"]["id"].as_i64().map(|id| Author::Human {
+                    id: HumanId::new(id.to_string()),
+                });
+                resume_command(config, sender, self::home(config, m["message_id"].as_i64()))
+            }
             ("/renew", args) => {
                 let sender = m["from"]["id"].as_i64().map(|id| Author::Human {
                     id: HumanId::new(id.to_string()),
                 });
                 renew(
+                    config,
+                    args,
+                    sender,
+                    self::home(config, m["message_id"].as_i64()),
+                )
+            }
+            ("/goal", args) => {
+                let sender = m["from"]["id"].as_i64().map(|id| Author::Human {
+                    id: HumanId::new(id.to_string()),
+                });
+                goal_command(
                     config,
                     args,
                     sender,

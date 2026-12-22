@@ -1123,6 +1123,32 @@
           "type": "object"
         },
         {
+          "description": "Pause the session's goal: no continuation runs until it is resumed\n(by the session itself or the human).",
+          "properties": {
+            "op": {
+              "const": "goal_pause",
+              "type": "string"
+            }
+          },
+          "required": [
+            "op"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Resume the session's goal: a paused, waiting or braked goal goes on,\nand the core continues it once the conversation may run.",
+          "properties": {
+            "op": {
+              "const": "goal_resume",
+              "type": "string"
+            }
+          },
+          "required": [
+            "op"
+          ],
+          "type": "object"
+        },
+        {
           "description": "Read the goal.",
           "properties": {
             "op": {

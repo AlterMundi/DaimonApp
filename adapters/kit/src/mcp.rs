@@ -20,9 +20,13 @@ fn tools() -> Value {
     json!([
         { "name": "goal_get", "description": "Read this conversation's goal (objective, revision, status).", "annotations": reads,
           "inputSchema": obj(json!({}), &[]) },
-        { "name": "goal_set", "description": "Set or replace this conversation's goal.", "annotations": writes,
+        { "name": "goal_set", "description": "Set or replace this conversation's goal, whatever its state (also a paused one, whoever paused it). You manage your own goal: the core continues it once the conversation may run, and the human sees the change in the conversation.", "annotations": writes,
           "inputSchema": obj(json!({ "objective": { "type": "string" } }), &["objective"]) },
-        { "name": "goal_clear", "description": "Mark this conversation's goal complete.", "annotations": writes,
+        { "name": "goal_pause", "description": "Pause this conversation's goal: no continuation runs until goal_resume (yours or the human's /goal resume). The human sees the change.", "annotations": writes,
+          "inputSchema": obj(json!({}), &[]) },
+        { "name": "goal_resume", "description": "Resume this conversation's goal: a paused goal (whoever paused it), a waiting one or one the loop brake stopped goes on, and the core continues it once the conversation may run. The human sees the change. A Stop of the whole conversation is the human's: only their /resume lifts it.", "annotations": writes,
+          "inputSchema": obj(json!({}), &[]) },
+        { "name": "goal_clear", "description": "Mark this conversation's goal complete, whatever its state. The human sees the change.", "annotations": writes,
           "inputSchema": obj(json!({}), &[]) },
         { "name": "goal_wait", "description": "Park this conversation's active goal as waiting, instead of ending turns only to check again or keeping a turn busy in a blocking wait. Then end your turn: no continuation runs while the goal waits. The core wakes you with a new turn that carries the evidence when the condition holds, checked by the core without any model: `seconds` (a time), `unit` (a systemd unit that is no longer active; `user_unit` for the user's manager), or `file` (an absolute path that appears or changes), checked every `every_seconds` (default 30). With no condition only a message wakes it. `deadline_seconds` wakes it anyway. Any human message, session request or consultation result also wakes it. Your harness's own background tasks are tracked by the core already: their end wakes the goal without this tool.", "annotations": writes,
           "inputSchema": obj(json!({

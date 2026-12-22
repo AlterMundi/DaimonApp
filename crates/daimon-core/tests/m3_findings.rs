@@ -189,6 +189,10 @@ fn continuation_audience_fixed_before_first_ack() {
         caps,
     );
     let sid = s.conversation("c1", "alpha");
+    // A turn just served: its stop hook asks for the goal's continuation
+    // (on an idle conversation the core would start its own at once).
+    s.say("c1", "start");
+    s.serve(&sid, "started");
     let t = s.t();
     let goal = s
         .core
@@ -349,6 +353,10 @@ fn continuation_destination_fixed_by_the_first_offer() {
     use daimon_core::model::{Audience, InputKind, Surface};
     let mut s = Sim::new();
     let sid = s.conversation("c1", "alpha");
+    // A turn just served: its stop hook asks for the goal's continuation
+    // (on an idle conversation the core would start its own at once).
+    s.say("c1", "start");
+    s.serve(&sid, "started");
     let t = s.t();
     let goal = s
         .core

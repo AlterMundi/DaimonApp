@@ -817,7 +817,9 @@ pub(crate) fn unanswered_control(
     seed: Option<String>,
 ) -> Result<(), CoreError> {
     if op == "resume" {
-        return crate::flag::stop_settling(id).and_then(|()| core.resume_or_tell(now, id));
+        // The test entry is an operator: no human is named for its resume.
+        return crate::flag::stop_settling(id)
+            .and_then(|()| core.resume_or_tell(now, id, daimon_core::model::Author::Core));
     }
     control_core(core, now, id, op, arg, seed)
 }
