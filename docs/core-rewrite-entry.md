@@ -338,15 +338,17 @@ engine still validate the same file.
 Every harness gets one standing text, composed in the kit
 (`adapters/kit/src/context.rs`), the identity always first:
 
-1. the standing identity, then `body_orientation` (the being's orientation for
+1. the standing identity, then (only with one: a `body_orientation` or
+   `doctrine` without `standing_identity` refuses the start, and never stands in
+   for it) `body_orientation` (the being's orientation for
    this body, for CompAII its `EMBODIMENT.md`) and `doctrine` (an owner-held
    doctrine file), each validated as the identity is (16 KiB, last valid
    revision served, an invalid one at start refuses the start), then a role's
    duties;
 2. `# This body`: the display name (`display_name`), the engine, harness,
-   version and model, the conversation and workspace, the paired human the
-   entry authenticated (`human`, named as `human_name` only where the owner sets
-   one), the routed/peer-data and holds lines, a `daimon_status` hint only where
+   version and model, the conversation and workspace, the configured pairing
+   (`human`, named as `human_name` only where the owner sets one; described as
+   configuration, never as evidence of who wrote a message), the routed/peer-data and holds lines, a `daimon_status` hint only where
    the owner's servers give it, the skills line where there are plugin
    directories, the Telegram style for harnesses other than Claude, where
    earlier sessions are (no history tool yet), the DMK writer (`dmk_writer`);

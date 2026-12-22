@@ -36,6 +36,15 @@ static KEPT: Mutex<Option<HashMap<PathBuf, String>>> = Mutex::new(None);
 /// the owner named them, and a session without them would be told less than
 /// the owner meant without anyone seeing it.
 pub(crate) fn check(config: &Config) -> Result<(), String> {
+    // What follows the identity never stands in for it: without a standing
+    // identity the harness keeps its own base, and the being's name.
+    if config.standing_identity.is_none()
+        && let Some((what, _)) = owner_files(config).next()
+    {
+        return Err(format!(
+            "a {what} is configured without a standing identity: it only follows one"
+        ));
+    }
     for (what, file) in owner_files(config) {
         let text = crate::identity::owned_file(file)
             .map_err(|e| format!("the {what} {} is not valid: {e}", file.display()))?;
@@ -104,10 +113,11 @@ fn served(what: &str, file: &Path) -> Option<String> {
 }
 
 /// The standing identity followed by the body's orientation and the
-/// being's doctrine: the identity always first.
+/// being's doctrine: the identity always first, and nothing without it.
 pub(crate) fn oriented(config: &Config, identity: Option<String>) -> Option<String> {
-    let parts: Vec<String> = identity
-        .into_iter()
+    // No identity, none of what follows it: never composed as identity.
+    let identity = identity?;
+    let parts: Vec<String> = std::iter::once(identity)
         .chain(owner_files(config).filter_map(|(what, file)| served(what, file)))
         .map(|text| text.trim_end().to_string())
         .collect();

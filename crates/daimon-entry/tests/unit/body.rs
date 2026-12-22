@@ -30,7 +30,8 @@ fn config(extra: &serde_json::Value) -> Config {
         "dir": "/tmp/x", "adapter": {"program": "a", "profile": "p"},
         "conversation": {"id": "100:8", "name": "BrainStorm", "harness": "h"},
         "flag_store": "/tmp/f", "telegram": "http://127.0.0.1:1/bot", "status": "127.0.0.1:0",
-        "ready_file": "/tmp/r", "human": "100", "being": "b", "embodiment": "e"
+        "ready_file": "/tmp/r", "human": "100", "being": "b", "embodiment": "e",
+        "standing_identity": "/x/STANDING-IDENTITY.md"
     });
     for (k, v) in extra.as_object().unwrap() {
         c[k] = v.clone();
@@ -96,12 +97,36 @@ fn the_orientation_follows_the_standing_identity() {
     );
     let duties = text.find("interaction_controller").unwrap();
     assert!(text.find("several bodies").unwrap() < duties);
-    // Only the orientation where there is no identity.
+    // Without the identity (not valid now), nothing of what follows it.
     let alone = config(&json!({"body_orientation": d.0.join("EMBODIMENT.md")}));
-    assert_eq!(
-        oriented(&alone, None).as_deref(),
-        Some("# Orientation\n\nOne being, several bodies.")
-    );
+    assert_eq!(oriented(&alone, None), None);
+}
+
+/// An orientation or a doctrine never stands in for the standing identity:
+/// a configuration with one and no identity is refused at start, and what
+/// the session is given, on open as on resume (the same composed text), is
+/// never those files alone.
+#[test]
+fn an_orientation_without_identity_never_stands_in_for_it() {
+    let d = dir("noidentity");
+    let orientation = d.0.join("EMBODIMENT.md");
+    let doctrine = d.0.join("DOCTRINE.md");
+    put(&orientation, "Orientation.", 0o600);
+    put(&doctrine, "Doctrine.", 0o600);
+    for extra in [
+        json!({"standing_identity": null, "body_orientation": orientation}),
+        json!({"standing_identity": null, "doctrine": doctrine}),
+    ] {
+        let c = config(&extra);
+        let err = check(&c).unwrap_err();
+        assert!(err.contains("without a standing identity"), "{err}");
+        // Open and resume take the same composition.
+        assert_eq!(crate::role::compose(&c, None), None);
+    }
+    // The legacy configuration without any of them stays as it was.
+    let legacy = config(&json!({"standing_identity": null}));
+    check(&legacy).unwrap();
+    assert_eq!(crate::role::compose(&legacy, None), None);
 }
 
 /// A start with an orientation or a writer that is not valid is refused; one
@@ -150,7 +175,7 @@ fn the_doctrine_and_the_paired_human_are_configured_per_entry() {
         Some("I am Kit.\n\nOrientation.\n\nDoctrine.")
     );
     let alone = config(&json!({"doctrine": doctrine}));
-    assert_eq!(oriented(&alone, None).as_deref(), Some("Doctrine."));
+    assert_eq!(oriented(&alone, None), None);
     let missing = config(&json!({"doctrine": d.0.join("none.md")}));
     assert!(check(&missing).unwrap_err().contains("doctrine"));
 

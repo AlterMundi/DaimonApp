@@ -170,7 +170,7 @@ pub fn block(base: &BaseContext, facts: &Facts<'_>) -> String {
             |name| format!("your paired human, {}", fact(name)),
         );
         lines.push(format!(
-            "- The paired human: the entry authenticated the author {} as {who}, the human paired with this daimon. Address them as your paired human. The harness's account is a service credential and does not identify the sender.",
+            "- The paired human: this entry is configured as paired with {who}, whose identifier here is {}. That is the configuration, not evidence of who wrote a given message: an entry may write that identifier where a message carried no author. The harness's account is a service credential and does not identify the sender.",
             fact(human)
         ));
     }
