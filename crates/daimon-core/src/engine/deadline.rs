@@ -7,6 +7,7 @@
 //! request is not certain it is kept, unpublished.
 
 use std::collections::BTreeMap;
+use std::time::Duration;
 
 use super::Core;
 use super::queue::admission;
@@ -15,7 +16,7 @@ use crate::contract::{AdapterEvent, SteerAck};
 use crate::ids::{ConversationId, DeliveryId, OriginalId, SessionId, Timestamp, TurnId};
 use crate::model::{
     Audience, Author, ConsultationState, Delivery, DeliveryKind, EarlyStop, InterruptReason,
-    KeptText, ObligationState, Phase, ResultPart, ReturnAddress, Session, Surface, Turn,
+    KeptText, ObligationState, Phase, ResultPart, ReturnAddress, Session, Surface, Turn, TurnState,
 };
 
 /// A place to tell something: the destination and its audience, and the
@@ -67,6 +68,27 @@ impl Core {
         };
         t.deadline = self.turn_deadline(t.started_at);
         self.put_turn_volatile(t);
+    }
+
+    /// The host did not listen to its workers for that long, until now. What
+    /// it did not hear is no silence of theirs: the running deadlines move by
+    /// as much, never past a whole one from now, and a stop asked before has
+    /// its grace again.
+    pub fn not_listening(&mut self, now: Timestamp, time: Duration) {
+        self.now = now;
+        self.listening_since = now;
+        let ms = u64::try_from(time.as_millis()).unwrap_or(u64::MAX);
+        let live: Vec<Turn> = self.live_turns().cloned().collect();
+        for mut t in live {
+            if t.interrupt_requested.is_none() {
+                let whole = match t.state {
+                    TurnState::Preparing => self.config.prepare_deadline_ms,
+                    _ => self.config.turn_deadline_ms,
+                };
+                t.deadline = t.deadline.plus(ms).min(now.plus(whole));
+                self.put_turn_volatile(t);
+            }
+        }
     }
 
     /// The status of a turn the deadline asked to stop; `None` when a human

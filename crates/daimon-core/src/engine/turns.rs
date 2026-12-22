@@ -1964,7 +1964,10 @@ impl Core {
                 // ending it would leave the owner alone with the turn.
                 Some((at, _))
                     if t.state != TurnState::Recovering
-                        && at.plus(self.config.interrupt_grace_ms) <= now =>
+                        && at
+                            .max(self.listening_since)
+                            .plus(self.config.interrupt_grace_ms)
+                            <= now =>
                 {
                     self.end_worker(&t.session);
                 }

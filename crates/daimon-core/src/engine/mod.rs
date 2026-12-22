@@ -449,6 +449,9 @@ pub struct Core {
     events: Vec<CoreEvent>,
     dirty: BTreeSet<(&'static str, String)>,
     pub(crate) now: Timestamp,
+    /// The host listens to the workers without a gap since then
+    /// ([`Core::not_listening`]).
+    pub(crate) listening_since: Timestamp,
     ticks: u64,
     /// Nesting of [`Core::run`]: an operation made of public operations
     /// (as [`Core::apply_once`]) commits once, as one.
@@ -618,6 +621,7 @@ impl Core {
             events: Vec::new(),
             dirty: BTreeSet::new(),
             now,
+            listening_since: now,
             ticks: 0,
             depth: 0,
             meta_writes: Vec::new(),

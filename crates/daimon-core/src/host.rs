@@ -90,6 +90,8 @@ pub struct Host {
     /// Checks that ended and whose end the core has not recorded yet
     /// ([`crate::report`]): only the record is retried, never the check.
     watched: PendingReports<Watched>,
+    /// When the last step looked at its deadlines ([`STALL`]).
+    stepped: Timestamp,
 }
 
 /// The end of one check of a waiting goal's condition, as the host saw it.
@@ -150,6 +152,10 @@ impl HostHandle {
 }
 
 const TRACE_KEEP: usize = 400;
+/// A host that took longer than this between two steps was not listening to
+/// its workers: its disk stalled, or the machine slept. Their silence
+/// meanwhile is its own ([`Core::not_listening`]).
+const STALL: Duration = Duration::from_secs(1);
 const RESTART_DELAY_MS: u64 = 100;
 /// How long the processes below a killed worker may take to end.
 const END: Duration = Duration::from_secs(2);
@@ -166,6 +172,7 @@ impl Host {
     /// A host around a core.
     pub fn new(core: Core, launcher: Box<dyn Launcher>, clock: Box<dyn Clock>) -> Self {
         let (tx, rx) = mpsc::channel();
+        let stepped = clock.now();
         let mut host = Self {
             core,
             launcher,
@@ -183,6 +190,7 @@ impl Host {
             switch_end: SWITCH_END,
             watches: HashMap::new(),
             watched: PendingReports::new(),
+            stepped,
         };
         host.apply();
         host
@@ -679,9 +687,15 @@ impl Host {
                 self.resync.push(session);
             }
         }
+        let since = Duration::from_millis(now.0.saturating_sub(self.stepped.0));
+        if since > wait + STALL {
+            self.note(format!("!! not listening for {} ms", since.as_millis()));
+            self.core.not_listening(now, since);
+        }
         if let Err(e) = self.core.tick(now) {
             self.note(format!("!! tick: {e}"));
         }
+        self.stepped = now;
         self.apply();
         Ok(())
     }

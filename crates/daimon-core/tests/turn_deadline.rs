@@ -7,10 +7,11 @@ use common::{Sim, c, caps, config, human};
 use daimon_core::contract::{
     AdapterEvent, Capabilities, ContinuationDecision, ControllerOp, Request, SteerAck,
 };
-use daimon_core::ids::{HumanId, OriginalId, RequestId, SessionId, TurnId};
+use daimon_core::engine::{Incoming, NewConversation};
+use daimon_core::ids::{Clock, HumanId, OriginalId, RequestId, SessionId, TurnId};
 use daimon_core::model::{
     Audience, Author, ConsultScope, Delivery, DeliveryKind, InputKind, InterruptCause, ResultPart,
-    Spend, Surface, TurnResult, Visibility,
+    ReturnAddress, Spend, Surface, TurnResult, Visibility,
 };
 use daimon_core::{CoreConfig, Store};
 
@@ -739,4 +740,187 @@ fn a_session_request_is_told_of_the_deadline() {
     let answers = s.obs().logical_answers(&o);
     assert_eq!(answers.len(), 1);
     assert!(answers[0].rendered("").contains("no sign of work"));
+}
+
+/// A worker that speaks the contract: it accepts a turn and goes on in
+/// silence, and confirms an interrupt.
+struct Quiet;
+
+impl daimon_core::host::Launcher for Quiet {
+    fn command(
+        &self,
+        _: &SessionId,
+        _: &daimon_core::ids::HarnessName,
+    ) -> Option<std::process::Command> {
+        let event = |e: AdapterEvent| serde_json::to_string(&e).unwrap();
+        let descriptor = event(AdapterEvent::Descriptor {
+            descriptor: daimon_core::contract::Descriptor {
+                contract: daimon_core::contract::CONTRACT_VERSION,
+                harness: "alpha".into(),
+                version: "v1".into(),
+                profile: "quiet".into(),
+                capabilities: caps(),
+            },
+        });
+        let turn = TurnId::new("TURN");
+        let prepared = event(AdapterEvent::Prepared { turn: turn.clone() });
+        let stopped = event(AdapterEvent::Outcome {
+            turn,
+            result: interrupted(""),
+            ran_tool: None,
+            stopped_early: None,
+        });
+        let script = r#"
+say() { printf '%s\n' "$1" | sed "s/TURN/$turn/"; }
+say "$DESCRIPTOR"
+while read -r line; do
+  turn=$(printf '%s' "$line" | sed -n 's/.*"turn":"\([^"]*\)".*/\1/p')
+  identity=$(printf '%s' "$line" | sed -n 's/.*"identity":"\([^"]*\)".*/\1/p')
+  case "$line" in
+    *'"op":"open"'*) say '{"event":"opened","native_session":"n1","identity":{"kind":"attestation","identity":"'"$identity"'"},"recovered":[]}' ;;
+    *'"op":"prepare"'*) say "$PREPARED" ;;
+    *'"op":"interrupt"'*) say "$STOPPED" ;;
+  esac
+done"#;
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args(["-c", script])
+            .env("DESCRIPTOR", descriptor)
+            .env("PREPARED", prepared)
+            .env("STOPPED", stopped);
+        Some(cmd)
+    }
+}
+
+/// A host clock the test moves.
+#[derive(Clone)]
+struct TestClock(std::sync::Arc<std::sync::atomic::AtomicU64>);
+
+impl daimon_core::ids::Clock for TestClock {
+    fn now(&self) -> daimon_core::ids::Timestamp {
+        daimon_core::ids::Timestamp(self.0.load(std::sync::atomic::Ordering::Relaxed))
+    }
+}
+
+impl TestClock {
+    fn advance(&self, ms: u64) {
+        self.0.fetch_add(ms, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// A host whose worker was just given a turn.
+fn host_at_work() -> (daimon_core::host::Host, TestClock) {
+    let clock = TestClock(std::sync::Arc::new(std::sync::atomic::AtomicU64::new(
+        1_000,
+    )));
+    let core = daimon_core::Core::open(Store::memory().unwrap(), config(), clock.now()).unwrap();
+    let mut host = daimon_core::host::Host::new(core, Box::new(Quiet), Box::new(clock.clone()));
+    let now = host.now();
+    host.core
+        .create_conversation(
+            now,
+            NewConversation {
+                id: c("c1"),
+                owner: "test".into(),
+                participants: vec![HumanId::new("100")],
+                workspace: "/w/c1".into(),
+                embodiment: daimon_core::model::Embodiment {
+                    being: "b".into(),
+                    embodiment: "e".into(),
+                },
+                arbiter: false,
+            },
+        )
+        .unwrap();
+    host.core
+        .select_harness(
+            now,
+            &c("c1"),
+            daimon_core::ids::HarnessName::new("alpha"),
+            Some(human()),
+            None,
+        )
+        .unwrap();
+    host.core
+        .receive(
+            now,
+            Incoming {
+                conversation: c("c1"),
+                author: human(),
+                surface: Surface::Telegram,
+                kind: InputKind::Text,
+                text: "Work on it".into(),
+                attachments: Vec::new(),
+                return_address: ReturnAddress {
+                    surface: Surface::Telegram,
+                    conversation: "c1".into(),
+                    message: None,
+                },
+                audience: Audience::Everyone,
+                dedup: None,
+                envelope: None,
+                wake: daimon_core::model::WakeClass::Evidence,
+            },
+        )
+        .unwrap();
+    host.apply();
+    for _ in 0..2_000 {
+        if has(&host, r#""op":"commit""#) {
+            return (host, clock);
+        }
+        host.step(std::time::Duration::from_millis(5)).unwrap();
+    }
+    panic!("the turn did not begin: {:#?}", host.trace);
+}
+
+fn has(host: &daimon_core::host::Host, frame: &str) -> bool {
+    host.trace.iter().any(|l| l.contains(frame))
+}
+
+const INTERRUPT: &str = r#""op":"interrupt""#;
+
+/// CI, 2026-12-22 (`uncertain_on_missing_outcome`): the host's disk stalled
+/// for four seconds as a turn began, and its first look at the clock after
+/// it interrupted a worker that had been given the turn a moment before. A
+/// machine that slept would do the same to every turn. The time the host did
+/// not listen is not the worker's silence; silence it did listen to still is.
+#[test]
+fn a_host_that_did_not_listen_does_not_call_it_silence() {
+    let (mut host, clock) = host_at_work();
+    for _ in 0..3 {
+        clock.advance(3_600_000);
+        host.step(std::time::Duration::ZERO).unwrap();
+        assert!(!has(&host, INTERRUPT), "{:#?}", host.trace);
+    }
+    // The deadline of `config()`, 10 s, heard in full.
+    for _ in 0..19 {
+        clock.advance(500);
+        host.step(std::time::Duration::ZERO).unwrap();
+    }
+    assert!(!has(&host, INTERRUPT), "too early: {:#?}", host.trace);
+    clock.advance(500);
+    host.step(std::time::Duration::ZERO).unwrap();
+    assert!(has(&host, INTERRUPT), "never: {:#?}", host.trace);
+}
+
+/// The same for the grace of a stop: the worker asked just before is not
+/// ended for what the host did not hear.
+#[test]
+fn a_host_that_did_not_listen_gives_a_stop_its_grace() {
+    let mut s = Sim::new();
+    let sid = s.conversation("c1", "alpha");
+    s.say("c1", "Work on it");
+    let _ = s.start(&sid);
+    let t = s.t();
+    s.core.stop(t, &c("c1"), &human()).unwrap();
+    s.drain();
+    assert!(asked_to_stop(&mut s, &sid));
+    s.now += 3_600_000;
+    s.core.not_listening(
+        daimon_core::ids::Timestamp(s.now),
+        std::time::Duration::from_secs(3_600),
+    );
+    s.advance(500);
+    assert_eq!(s.ended, [], "ended for time nobody listened");
+    s.advance(1_000);
+    assert_eq!(s.ended, [sid], "the grace, heard in full");
 }
