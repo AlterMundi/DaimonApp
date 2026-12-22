@@ -368,8 +368,8 @@ impl FlagStore {
 
     /// Emits a result of the executor for an obligation, registered with it.
     /// A notice that there was no answer ([`FlagStore::emit_notice`]) never
-    /// closes the way to one: it is emitted all the same, once, and says that
-    /// it corrects the notice. True when new; the same id with another kind
+    /// closes the way to one: it is emitted all the same, once, and a final
+    /// one says that it corrects the notice. True when new; the same id with another kind
     /// or parts is a visible conflict.
     pub fn emit_answer(
         &mut self,
@@ -396,12 +396,13 @@ impl FlagStore {
                 return Err(FlagError::ObligationConflict(event_id.into()));
             }
         } else {
-            let noticed: bool = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM obligation_events WHERE obligation = ?1
-                    AND kind != 'progress' AND json_extract(body, '$.notice') = 1)",
-                params![o.id],
-                |r| r.get(0),
-            )?;
+            let noticed = kind != EventKind::Progress
+                && tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM obligation_events WHERE obligation = ?1
+                        AND kind != 'progress' AND json_extract(body, '$.notice') = 1)",
+                    params![o.id],
+                    |r| r.get(0),
+                )?;
             let mut body = body.clone();
             if noticed {
                 let text = body["text"].as_str().unwrap_or_default();
@@ -619,6 +620,22 @@ impl FlagStore {
                 })
             })
             .collect()
+    }
+
+    /// Whether nothing of an obligation is work any more: it is withdrawn, or
+    /// its consultation's request (#1728) is withdrawn, refused or closed,
+    /// also when the obligation returned before the Stop, or an earlier
+    /// version left it open for a request it had refused. It is not handed,
+    /// and an event of it is only evidence.
+    pub fn revoked(&self, obligation: &str) -> Result<bool, FlagError> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM obligations o WHERE o.id = ?1 AND (o.state = 'withdrawn'
+                OR EXISTS(SELECT 1 FROM requests r WHERE r.requester = o.requester
+                    AND r.consultation = json_extract(o.author, '$.consultation')
+                    AND r.state IN ('withdrawn', 'refused', 'closed'))))",
+            params![obligation],
+            |r| r.get(0),
+        )?)
     }
 
     /// One obligation by its id (review r11: a receiver reads exactly the

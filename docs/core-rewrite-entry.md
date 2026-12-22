@@ -1452,7 +1452,8 @@ decided in one ledger transaction:
   request that has no obligation; `register_obligation` opens an obligation
   only while the request is not refused, closed, withdrawn or another
   obligation's, and otherwise records it `withdrawn`. Every dispatch (the first
-  one, a door, the recovery of a stalled queue) needs the obligation `open`.
+  one, a door, the recovery of a stalled queue) needs the obligation `open` and the
+  request not refused, closed or withdrawn, whatever an earlier version left.
   The target is the one of the admission: a pass that finds the request
   admitted in the old store reads no selector again and refuses nothing.
 - **A notice is never the last word.** `emit_notice` writes only while there is
@@ -1467,7 +1468,7 @@ decided in one ledger transaction:
 | Asked | `pending` | none | nothing | The next pass takes it. |
 | Admitted | `pending` | none | request and queued instruction | Nothing can run. The next pass finds the admission and registers its target. After ten minutes of failures (counted by one process) it is refused. |
 | Refused | `refused`, then `closed` once read | none, or `withdrawn` if it had been admitted | nothing, or `withdrawn` | Final. The entry reads the refusal again until it is receipted. |
-| Withdrawn (a Stop of the asker) | `withdrawn` | none or `withdrawn` | nothing, or `withdrawn` | Final. A result is receipted as suppressed. |
+| Withdrawn (a Stop of the asker) | `withdrawn` | none or `withdrawn`; `returned` if it was answered before | nothing, or `withdrawn` | Final. A result written later, also by the recovery, is receipted as suppressed. |
 | Taken, queued | `taken` | `open` | queued | Sent again by the next start or the stalled-queue recovery, under the open obligation. Ten minutes after it was taken, told once. |
 | Running | `taken` | `open` | accepted, its turn running | The old engine's own recovery decides the turn; it is never sent twice. |
 | Answered | `taken` | `open`; `returned` once a completed one is delivered | the result | Before the event is written: the recovery writes it. After: the entry delivers it under the event's id, once. A ledger that keeps refusing it: told once that the answer is kept. |

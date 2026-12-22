@@ -543,11 +543,10 @@ fn deliver(handle: &HostHandle, config: &Config, flag: &Flag) {
 }
 
 fn apply_event(handle: &HostHandle, flag: &Flag, e: &ObligationEvent) -> Applied {
-    // The ledger's current state of the obligation (a stop may have
-    // withdrawn it after the event was listed).
-    let withdrawn = match flag.with(|s| s.obligation(&e.obligation.id)) {
-        Some(Ok(Some(o))) => o.state == "withdrawn",
-        Some(Ok(None)) => return Applied::Pending("unknown obligation".into()),
+    // What the ledger says now (a stop may have come after the event was
+    // listed, or after the obligation returned).
+    let withdrawn = match flag.with(|s| s.revoked(&e.obligation.id)) {
+        Some(Ok(revoked)) => revoked,
         Some(Err(err)) => return Applied::Pending(err.to_string()),
         None => return Applied::Pending("engine flag store poisoned".into()),
     };
