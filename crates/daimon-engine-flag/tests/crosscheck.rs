@@ -168,7 +168,17 @@ fn an_open_obligation_an_earlier_version_left_for_a_refused_request_is_never_han
             .unwrap();
         s.register_obligation(&o, 3).unwrap();
         assert!(!s.on_behalf(&alpha(), "req-1").unwrap());
+        let why = s.revoked(&o.id).unwrap();
+        assert_eq!(why.as_deref(), Some("request refused"));
     }
+    // A Stop is named as what it is, and nothing revokes an open one.
+    let mut s = FlagStore::memory().unwrap();
+    let (_, o) = consulted(&mut s);
+    s.register_obligation(&o, 3).unwrap();
+    assert_eq!(s.revoked(&o.id).unwrap(), None);
+    s.withdraw(&alpha(), None, 4).unwrap();
+    let why = s.revoked(&o.id).unwrap();
+    assert_eq!(why.as_deref(), Some("request withdrawn"));
 }
 
 /// A notice that there is no answer is never the last word: the answer is

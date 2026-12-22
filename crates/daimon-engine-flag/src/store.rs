@@ -647,7 +647,9 @@ impl FlagStore {
         let open = self
             .obligation(obligation)?
             .is_some_and(|o| o.state == "open");
-        Ok(open && !self.revoked(obligation)? && quiet_in(&tx, key, owner_in(&tx, key)?.engine)?)
+        Ok(open
+            && self.revoked(obligation)?.is_none()
+            && quiet_in(&tx, key, owner_in(&tx, key)?.engine)?)
     }
 
     /// A human stop received by `receiving`, in one transaction: a handover
