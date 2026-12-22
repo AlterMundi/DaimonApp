@@ -305,7 +305,14 @@ class Topics(unittest.TestCase):
         return wait('the harness', lambda: next((c for a in below(self.pid(name)) for c in below(a)), None))
 
     def all_on(self, release, names=NAMES, seconds=40):
-        wait(f'{names} on {release}', lambda: all(self.runs(n) == release for n in names), seconds)
+        try:
+            wait(f'{names} on {release}', lambda: all(self.runs(n) == release for n in names), seconds)
+        except AssertionError as e:
+            tool = next(self.releases.glob('*/scripts/core_topics.py'))
+            said = subprocess.run(['/usr/bin/python3', '-I', tool, 'status'], env=self.host.env, capture_output=True,
+                                  text=True)
+            units = self.host.systemctl('status', '--no-pager', '--full', '--lines=30', 'daimon-*')
+            raise AssertionError(f'{e}\n{said.stdout}{said.stderr}\n{units.stdout}') from None
 
     def settled(self, release='two', code=0):
         wait('every crossing to end', lambda: 'active' not in self.host.systemctl(
