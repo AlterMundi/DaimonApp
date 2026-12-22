@@ -11,9 +11,9 @@ use crate::error::CoreError;
 use crate::events::EventKind;
 use crate::ids::{ConversationId, OriginalId, SessionId, Timestamp, TurnId};
 use crate::model::{
-    Attempt, Author, Consultation, Delivery, DeliveryKind, DeliveryState, EarlyStop, Goal, Hold,
-    InputKind, KeptText, LoopPause, Obligation, Phase, Receipts, SessionState, Shown, Surface,
-    TurnKind, TurnResult, TurnState,
+    Attempt, Author, Commission, Consultation, Delivery, DeliveryKind, DeliveryState, EarlyStop,
+    Goal, Hold, InputKind, KeptText, LoopPause, Obligation, Phase, Receipts, SessionState, Shown,
+    Surface, TurnKind, TurnResult, TurnState,
 };
 
 /// Everything observable about the core's state.
@@ -112,6 +112,9 @@ pub struct OriginalView {
     pub receipts: Receipts,
     /// Surface dedup key.
     pub dedup: Option<String>,
+    /// The commission of a request of another entry served here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commission: Option<Commission>,
 }
 
 /// One turn's answer to one original, as authored: its parts in order, all
@@ -655,6 +658,7 @@ impl Core {
                     answers: answers.len(),
                     receipts: o.receipts.clone(),
                     dedup: o.dedup.clone(),
+                    commission: o.commission.clone(),
                 }
             })
             .collect();

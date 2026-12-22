@@ -213,7 +213,8 @@ fn import_refuses_an_id_that_belongs_to_another_conversation() {
                 &daimon_core::ids::ConsultationId::new("none"),
                 "r".into(),
                 None,
-                None
+                None,
+                daimon_core::model::CommissionState::Done,
             )
             .unwrap()
             .is_none()

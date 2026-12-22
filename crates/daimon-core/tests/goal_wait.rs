@@ -75,7 +75,13 @@ fn ask(s: &mut Sim, sid: &SessionId) -> Result<TurnId, ContinuationRefusal> {
 
 fn background(s: &mut Sim, sid: &SessionId, tasks: &[&str]) {
     let tasks = tasks.iter().map(|t| (*t).to_string()).collect();
-    s.event(sid, AdapterEvent::Background { tasks });
+    s.event(
+        sid,
+        AdapterEvent::Background {
+            tasks,
+            ended: Vec::new(),
+        },
+    );
 }
 
 fn wait(s: &mut Sim, on: WaitCondition, deadline_ms: Option<u64>) -> ControllerReply {
@@ -608,9 +614,9 @@ fn a_waiting_goal_stays_waiting_after_a_restart() {
 }
 
 /// Background work ends with the worker that ran it: after a restart nothing
-/// would report its end, so the wait becomes a timed re-check.
+/// would report its end, so the core tells it, and the goal goes on.
 #[test]
-fn a_background_wait_becomes_a_timed_recheck_after_a_restart() {
+fn a_background_wait_ends_with_the_worker_that_ran_it() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("core.db");
     let (mut s, sid) = with_goal_in(Store::open(&path).unwrap(), caps());
@@ -619,11 +625,13 @@ fn a_background_wait_becomes_a_timed_recheck_after_a_restart() {
     let mut s = restart(s, &path, &sid);
     assert!(waiting(&s).unwrap().contains("background"));
     s.advance(1_000);
-    let w = s.obs().goals[0].waiting.clone().expect("still waiting");
-    assert!(matches!(w.on, WakeOn::Time { .. }), "{w:?}");
-    assert!(w.reason.contains("ended with the worker"), "{}", w.reason);
-    s.advance(BACKOFF);
-    assert!(woken(&mut s, &sid).is_some(), "checked again");
+    assert_eq!(waiting(&s), None);
+    let (_, input) = woken(&mut s, &sid).expect("told at once");
+    assert!(
+        input.text.contains("«agent»") && input.text.contains("is gone"),
+        "{}",
+        input.text
+    );
 }
 
 // ---- review round 3 (#1798): the wake is durable and bound to its revision ----

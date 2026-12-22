@@ -27,8 +27,8 @@ use crate::error::CoreError;
 use crate::events::EventKind;
 use crate::ids::{ConsultationId, ConversationId, HoldId, OriginalId, Timestamp};
 use crate::model::{
-    Author, Consultation, ConsultationState, Delivery, DeliveryState, Hold, HoldScope,
-    ModuleRecord, Phase, SessionState,
+    Author, CommissionState, Consultation, ConsultationState, Delivery, DeliveryState, Hold,
+    HoldScope, ModuleRecord, Phase, SessionState,
 };
 
 use super::Core;
@@ -74,16 +74,6 @@ impl ConversationBundle {
     /// Recomputes the digest; a bundle is intact when it matches.
     pub fn intact(&self) -> bool {
         digest(&self.docs) == self.digest
-    }
-}
-
-/// The return original of a closed consultation.
-fn return_of(state: &ConsultationState) -> Option<&OriginalId> {
-    match state {
-        ConsultationState::Open => None,
-        ConsultationState::Returned { original } | ConsultationState::Expired { original } => {
-            Some(original)
-        }
     }
 }
 
@@ -153,6 +143,8 @@ pub struct OutboundReturn {
     /// when two copies of the consultation meet).
     #[serde(default)]
     pub answer: Option<String>,
+    /// Where the commission stands after it.
+    pub state: CommissionState,
     /// The return original left in the retired copy (never run here).
     pub original: OriginalId,
 }
@@ -652,14 +644,16 @@ impl Core {
                 if core.requester_here("consultation", id, &conv).is_some() {
                     // Another conversation here requested it: its copy stays,
                     // and the consulted side's answer only moves it forward.
-                    if here.state == ConsultationState::Open
-                        && matches!(theirs.state, ConsultationState::Returned { .. })
+                    if here.last_return().is_none()
+                        && !matches!(theirs.state, ConsultationState::Expired { .. })
+                        && theirs.last_return().is_some()
                     {
-                        forward.push((here.id.clone(), theirs.result, theirs.stopped_early));
+                        let state = theirs.stand();
+                        forward.push((here.id.clone(), theirs.result, theirs.stopped_early, state));
                     }
                 } else if !ahead {
                     continue;
-                } else if let Some(ret) = return_of(&here.state) {
+                } else if let Some(ret) = here.last_return() {
                     // Answered here after the bundle was taken: the answer and
                     // its pending return stay.
                     keep.push(("original", ret.0.clone()));
@@ -683,8 +677,8 @@ impl Core {
             }
             // The consulted side answered on the other engine: the return
             // is queued here for its owner, exactly as a local answer.
-            for (cid, result, stopped) in forward {
-                core.consultation_return(&cid, &result, stopped);
+            for (cid, result, stopped, state) in forward {
+                core.consultation_return(&cid, &result, stopped, state, &[]);
             }
             for cid in revoked {
                 if let Some(mut c) = core.state.consultations.get(&cid).cloned() {
@@ -715,20 +709,25 @@ impl Core {
         theirs: &Consultation,
         docs: &Docs,
     ) -> Result<bool, CoreError> {
-        use ConsultationState::{Expired, Open, Returned};
+        // Closed goes before open, and more answers before fewer.
+        let rank = |c: &Consultation| {
+            let given = c.commission.as_ref().map_or(0, |m| m.returns.len());
+            let closed = c.state != ConsultationState::Open;
+            (closed, given.max(usize::from(c.last_return().is_some())))
+        };
+        let expired = |c: &Consultation| matches!(c.state, ConsultationState::Expired { .. });
+        let (ours, other) = (rank(here), rank(theirs));
         let same = (&here.from, &here.to, &here.original, &here.request)
             == (&theirs.from, &theirs.to, &theirs.original, &theirs.request);
-        let agree = match (&here.state, &theirs.state) {
-            (Open, _) | (_, Open) => true,
-            (Returned { .. }, Returned { .. }) | (Expired { .. }, Expired { .. }) => {
-                self.answer_text(here, &Docs::new()) == self.answer_text(theirs, docs)
-            }
-            _ => false,
-        };
+        let agree = ours.1 == 0
+            || other.1 == 0
+            || ours.1 != other.1
+            || (expired(here) == expired(theirs)
+                && self.answer_text(here, &Docs::new()) == self.answer_text(theirs, docs));
         if !(same && agree) {
             return Err(CoreError::ConsultationConflict(here.id.clone()));
         }
-        Ok(here.state != Open && theirs.state == Open)
+        Ok(ours > other)
     }
 
     /// The answer a closed consultation returned, as authored: the one
@@ -742,7 +741,7 @@ impl Core {
         if !c.result.is_empty() {
             return Some(self.rendered(c, &c.result));
         }
-        let rid = return_of(&c.state)?;
+        let rid = c.last_return()?;
         docs.get("original")
             .and_then(|m| m.get(&rid.0))
             .and_then(|o| o["text"].as_str().map(str::to_string))
@@ -797,7 +796,11 @@ impl Core {
                 .remove(&crate::ids::DeliveryId::new(id))
                 .inspect(|d| s.idx.delivery(d, false))
                 .is_some(),
-            "consultation" => s.consultations.remove(&ConsultationId::new(id)).is_some(),
+            "consultation" => s
+                .consultations
+                .remove(&ConsultationId::new(id))
+                .inspect(|c| s.idx.consultation(c, false))
+                .is_some(),
             "goal" => s.goals.remove(&ConversationId::new(id)).is_some(),
             "module" => s.modules.remove(id).is_some(),
             _ => false,
@@ -900,7 +903,7 @@ impl Core {
             .flatten()
             .filter(|(id, body)| self.ahead("consultation", id, body, &bundle.docs, true))
             .filter_map(|(id, _)| self.state.consultations.get(&ConsultationId::new(id)))
-            .filter_map(|c| return_of(&c.state).map(|o| o.0.clone()))
+            .filter_map(|c| c.last_return().map(|o| o.0.clone()))
             .collect();
         for (kind, ids) in &here {
             for id in ids.keys() {
@@ -922,7 +925,7 @@ impl Core {
         let theirs = serde_json::from_value::<Consultation>(body.clone()).ok();
         kind == "consultation"
             && here.zip(theirs).is_some_and(|(here, theirs)| {
-                let open = |c: &Consultation| c.state == ConsultationState::Open;
+                let open = |c: &Consultation| c.last_return().is_none();
                 // A revocation the bundle carries is never missing here.
                 (here.chain_revoked || !theirs.chain_revoked)
                     && self
@@ -1036,6 +1039,11 @@ impl Core {
                         .consultations
                         .get(&consultation)
                         .and_then(|c| c.answer.clone()),
+                    state: self
+                        .state
+                        .consultations
+                        .get(&consultation)
+                        .map_or(CommissionState::Done, Consultation::stand),
                     consultation,
                     text: o.text.clone(),
                     original: o.id.clone(),
@@ -1049,7 +1057,9 @@ impl Core {
     /// local answer would, and keeps the answer as authored (`answer`,
     /// carried with it) on the consultation. A second delivery changes
     /// nothing. `dedup` keys the return in the same step (#1728): the
-    /// event it came from finds it again.
+    /// event it came from finds it again. `state`: what it says of the
+    /// commission; only one that closes it closes the consultation, and any
+    /// other is given to its owner and leaves it open.
     pub fn receive_consultation_return(
         &mut self,
         now: Timestamp,
@@ -1057,6 +1067,7 @@ impl Core {
         text: String,
         answer: Option<String>,
         dedup: Option<String>,
+        state: CommissionState,
     ) -> Result<Option<OriginalId>, CoreError> {
         self.run(now, |core| {
             let Some(mut c) = core.state.consultations.get(consultation).cloned() else {
@@ -1065,26 +1076,9 @@ impl Core {
             if c.state != ConsultationState::Open {
                 return Ok(None);
             }
-            let rid = core.queue_return(&c, text);
-            if let Some(mut o) = core
-                .state
-                .originals
-                .get(&rid)
-                .cloned()
-                .filter(|_| dedup.is_some())
-            {
-                o.dedup = dedup;
-                core.put_original(o);
-            }
             c.answer = answer;
-            c.state = ConsultationState::Returned {
-                original: rid.clone(),
-            };
             core.put_consultation(c);
-            core.emit(EventKind::ConsultationClosed {
-                consultation: consultation.clone(),
-            });
-            Ok(Some(rid))
+            Ok(core.give_result(consultation, text, state, dedup))
         })
     }
 

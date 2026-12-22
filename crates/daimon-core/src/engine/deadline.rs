@@ -136,15 +136,12 @@ impl Core {
                 .state
                 .originals
                 .get(oid)
-                .and_then(|o| o.consultation.clone())
-                .filter(|cid| {
-                    self.state
-                        .consultations
-                        .get(cid)
-                        .is_some_and(|c| &c.request == oid)
-                });
+                .and_then(|o| self.requested(o));
             match request {
-                Some(cid) => self.consultation_return(&cid, parts, Some(stopped.clone())),
+                Some(cid) => {
+                    let (state, lines) = self.said_of(&cid, oid, turn, parts);
+                    self.consultation_return(&cid, parts, Some(stopped.clone()), state, &lines);
+                }
                 None => own.push(oid.clone()),
             }
             // The human original a return stands for ends with it.

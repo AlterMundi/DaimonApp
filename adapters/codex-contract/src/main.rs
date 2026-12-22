@@ -18,7 +18,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
@@ -27,7 +27,10 @@ use daimon_adapter_kit::{
     Args, Backend, CONTROLLER, End, Kit, Native, Offer, OpenReq, Picture, Proc, SteerAnswer,
     Transport, bridge,
 };
-use daimon_core::contract::{Capabilities, ControllerOp, GoalView, InterruptSupport, NativeGoal};
+use daimon_core::contract::{
+    BackgroundSupport, Capabilities, ControllerOp, GoalView, InterruptSupport, NativeGoal,
+    TaskEnded,
+};
 use daimon_core::ids::{AttemptId, ConversationId};
 use daimon_core::model::GoalStatus;
 use daimon_core::model::Spend;
@@ -90,6 +93,27 @@ struct Codex {
     standing: String,
     /// The pictures of this turn's messages, by the text they go with.
     pictures: HashMap<String, Vec<Picture>>,
+    /// The subagents' threads: how each is called, where it is kept and
+    /// whether a turn of it runs. Codex reopens nothing when one ends, so the
+    /// core tells the session of one that outlived the turn that started it.
+    subagents: BTreeMap<String, Subagent>,
+}
+
+/// A thread of the app-server that is not the session's.
+#[derive(Default)]
+struct Subagent {
+    name: Option<String>,
+    path: Option<String>,
+    runs: bool,
+}
+
+impl Subagent {
+    fn called(&self, id: &str) -> String {
+        match &self.name {
+            Some(name) => format!("subagent {name} ({id})"),
+            None => format!("subagent {id}"),
+        }
+    }
 }
 
 struct OpenParams {
@@ -325,6 +349,42 @@ impl Codex {
                 .is_some_and(|t| t != self.thread)
     }
 
+    /// A subagent's turn began or ended.
+    fn subagent(&mut self, method: &str, p: &Value) -> Option<Native> {
+        let id = p["threadId"].as_str()?;
+        let runs = match method {
+            "turn/started" => true,
+            "turn/completed" => false,
+            _ => return None,
+        };
+        let s = self.subagents.entry(id.to_string()).or_default();
+        if std::mem::replace(&mut s.runs, runs) == runs {
+            return None;
+        }
+        if runs {
+            return Some(Native::Background(self.running()));
+        }
+        let ended = TaskEnded {
+            task: s.called(id),
+            status: p["turn"]["status"].as_str().map(String::from),
+            exit_code: None,
+            path: s.path.clone(),
+        };
+        Some(Native::TaskEnded {
+            ended,
+            tasks: self.running(),
+        })
+    }
+
+    /// The subagents at work, as the core is told of them.
+    fn running(&self) -> Vec<String> {
+        self.subagents
+            .iter()
+            .filter(|(_, s)| s.runs)
+            .map(|(id, s)| s.called(id))
+            .collect()
+    }
+
     /// What one frame of the app-server of this generation says.
     fn frame(&mut self, v: &Value) -> Vec<Native> {
         let mut out = Vec::new();
@@ -401,6 +461,16 @@ impl Codex {
             return out;
         }
         let p = &v["params"];
+        if method == "thread/started"
+            && let Some(id) = p["thread"]["id"].as_str()
+            && !self.thread.is_empty()
+            && id != self.thread
+        {
+            let given = |k: &str| p["thread"][k].as_str().map(String::from);
+            let s = self.subagents.entry(id.to_string()).or_default();
+            (s.name, s.path) = (given("agentNickname").or(given("name")), given("path"));
+            return vec![Native::Busy];
+        }
         if self.another_thread(p) {
             // A subagent's thread (`spawn_agent`, `followup_task`): its
             // messages, drafts, turns and status are told to the parent
@@ -408,7 +478,9 @@ impl Codex {
             // turn. Only that the session is at work, as Claude's subagent
             // frames (the parent's own `collabAgentToolCall` and
             // `subAgentActivity` items are its tools).
-            return vec![Native::Busy];
+            out.push(Native::Busy);
+            out.extend(self.subagent(method, p));
+            return out;
         }
         match method {
             "turn/started" => {
@@ -813,6 +885,7 @@ impl Backend for Codex {
             work_receipt: true,
             controller_tools: true,
             attachments: vec!["image/*".into()],
+            background: Some(BackgroundSupport { wakes: false }),
             ..Capabilities::default()
         })
     }
@@ -999,7 +1072,15 @@ impl Backend for Codex {
             .is_some_and(|p| p.generation == generation)
         {
             self.proc = None;
-            return vec![Native::Gone];
+            // Its subagents ended with it.
+            let ran = !self.running().is_empty();
+            self.subagents.clear();
+            let mut out = Vec::new();
+            if ran {
+                out.push(Native::Background(Vec::new()));
+            }
+            out.push(Native::Gone);
+            return out;
         }
         Vec::new()
     }
@@ -1392,6 +1473,23 @@ mod tests {
         assert!(c.pending.is_empty(), "nothing was sent to Codex");
         // Its activity keeps the turn at work, as Claude's subagent frames.
         assert!(out.iter().any(|n| matches!(n, Native::Busy)));
+        // Each of its turns is work the core knows of, and so is its end.
+        let work: Vec<(Vec<String>, Option<TaskEnded>)> = out
+            .iter()
+            .filter_map(|n| match n {
+                Native::Background(tasks) => Some((tasks.clone(), None)),
+                Native::TaskEnded { ended, tasks } => Some((tasks.clone(), Some(ended.clone()))),
+                _ => None,
+            })
+            .collect();
+        let name = format!("subagent {sub}");
+        let ended = TaskEnded {
+            task: name.clone(),
+            status: Some("completed".into()),
+            ..TaskEnded::default()
+        };
+        let once = [(vec![name], None), (Vec::new(), Some(ended))];
+        assert_eq!(work, [once.clone(), once].concat());
     }
 
     /// The account's notifications name no thread, and a notification before

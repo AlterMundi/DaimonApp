@@ -325,7 +325,14 @@ fn a_return_of_an_own_consultation_takes_a_person_steer() {
     let t = a.t();
     let ret = a
         .core
-        .receive_consultation_return(t, &cid, "audit done".into(), None, None)
+        .receive_consultation_return(
+            t,
+            &cid,
+            "audit done".into(),
+            None,
+            None,
+            daimon_core::model::CommissionState::Done,
+        )
         .unwrap()
         .expect("a return");
     a.drain();

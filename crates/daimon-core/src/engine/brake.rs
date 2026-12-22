@@ -54,6 +54,8 @@ impl Core {
             .originals
             .values()
             .filter(|o| &o.conversation == conversation && is_return(o) && &o.id != id)
+            // A check of a commission is no answer.
+            .filter(|o| o.author != Author::Core)
             .max_by(|a, b| super::queue::admission(a).cmp(&super::queue::admission(b)))
             .is_some_and(|previous| previous.text == new.text);
         let Some(conv) = self.state.conversations.get(conversation) else {

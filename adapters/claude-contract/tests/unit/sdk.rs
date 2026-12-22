@@ -68,7 +68,7 @@ fn what_a_move_cut_is_kept_and_told_by_its_own_ids() {
 fn background(n: &[Native]) -> Vec<Vec<String>> {
     n.iter()
         .filter_map(|n| match n {
-            Native::Background(t) => Some(t.clone()),
+            Native::Background(t) | Native::TaskEnded { tasks: t, .. } => Some(t.clone()),
             _ => None,
         })
         .collect()
@@ -99,6 +99,33 @@ fn background_tasks_are_reported_and_a_notification_ends_its_task() {
     }));
     assert!(matches!(woke.first(), Some(Native::Woken(Some(t))) if t == "toolu_1"));
     assert_eq!(background(&woke), vec![vec!["local_bash t2".to_string()]]);
+    // Its end is told with its status, exit code and output file, also when
+    // it left the list just before.
+    sdk.background_frame(&json!({
+        "type": "system", "subtype": "background_tasks_changed", "tasks": [],
+    }));
+    let ended = sdk.background_frame(&json!({
+        "type": "system", "subtype": "task_notification", "task_id": "t2", "status": "failed",
+        "summary": "Background command \"x\" failed with exit code 3", "output_file": "/tmp/t2.output",
+    }));
+    let Some(Native::TaskEnded { ended, tasks }) = ended.last() else {
+        panic!("{ended:?}");
+    };
+    assert!(tasks.is_empty());
+    assert_eq!(
+        (
+            ended.task.as_str(),
+            ended.status.as_deref(),
+            ended.exit_code,
+            ended.path.as_deref()
+        ),
+        (
+            "local_bash t2",
+            Some("failed"),
+            Some(3),
+            Some("/tmp/t2.output")
+        )
+    );
     // A notification of a task not listed changes nothing.
     let other = sdk.background_frame(&json!({
         "type": "system", "subtype": "task_notification", "task_id": "t9",

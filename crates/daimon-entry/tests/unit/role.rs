@@ -19,6 +19,20 @@ fn the_general_role_is_configured_per_entry() {
     );
 }
 
+/// Every conversation gets the common text, after its identity and before the
+/// duties of its role; with neither there is no standing text at all.
+#[test]
+fn every_conversation_is_told_what_to_do_with_its_commissions() {
+    let plain = join(Some("I am.".into()), None).unwrap();
+    assert!(plain.starts_with("I am.\n\n## Commissions"), "{plain}");
+    let general = join(Some("I am.".into()), Some("Duties".into())).unwrap();
+    assert!(general.starts_with(&plain) && general.ends_with("\n\nDuties"));
+    assert_eq!(join(None, None), None);
+    for tool in ["report", "register_worker", "goal_wait", "consult"] {
+        assert!(COMMON.contains(tool), "{tool}");
+    }
+}
+
 #[test]
 fn an_owner_duties_file_must_be_valid() {
     let dir = std::env::temp_dir().join(format!("daimon-entry-role-{}", std::process::id()));

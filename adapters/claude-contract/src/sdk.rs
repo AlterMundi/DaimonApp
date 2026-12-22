@@ -10,6 +10,7 @@ use base64::engine::general_purpose::STANDARD;
 use daimon_adapter_kit::{
     End, Kit, Msg, Native, OpenReq, Picture, Proc, SteerAnswer, Waited, bridge,
 };
+use daimon_core::contract::TaskEnded;
 use daimon_core::ids::{AttemptId, ConversationId};
 use daimon_core::model::Spend;
 use serde_json::{Value, json};
@@ -75,6 +76,29 @@ fn background_tasks(tasks: &Value) -> Vec<Task> {
         .collect()
 }
 
+/// How many ended tasks wait for Claude's word of how they ended.
+const OVER: usize = 50;
+
+/// How a task ended, by Claude's notification: its status, the exit code its
+/// summary gives ("... completed (exit code 0)") and its output file.
+fn task_ended(task: String, v: &Value) -> TaskEnded {
+    let given = |k: &str| v[k].as_str().filter(|s| !s.is_empty()).map(String::from);
+    let exit_code = given("summary").and_then(|s| {
+        let (_, after) = s.rsplit_once("exit code ")?;
+        let n: String = after
+            .chars()
+            .take_while(|c| c.is_ascii_digit() || *c == '-')
+            .collect();
+        n.parse().ok()
+    });
+    TaskEnded {
+        task,
+        status: given("status"),
+        exit_code,
+        path: given("output_file"),
+    }
+}
+
 #[derive(Default)]
 pub struct Sdk {
     proc: Option<Proc>,
@@ -125,6 +149,8 @@ pub struct Sdk {
     /// Work Claude keeps in the background, as Claude lists it; it ends
     /// with its process. A move that cuts it keeps this list (#1794).
     background: Vec<Task>,
+    /// The last ones that left that list, until Claude says how they ended.
+    over: Vec<Task>,
     /// The process a move cut: its end tells the core that its background
     /// work is over, unless a newer Claude already listed work of its own.
     cut_generation: Option<u64>,
@@ -179,6 +205,7 @@ impl Sdk {
         self.proc = None; // nothing of the process before it is left
         self.cancels = false;
         self.background.clear();
+        self.over.clear();
         self.working = false;
         self.held = None;
         let mut extra = vec![
@@ -496,16 +523,30 @@ impl Sdk {
     fn background_frame(&mut self, v: &Value) -> Vec<Native> {
         let mut out = Vec::new();
         if v["subtype"] == "background_tasks_changed" {
-            self.background = background_tasks(&v["tasks"]);
+            let now = background_tasks(&v["tasks"]);
+            let left = std::mem::replace(&mut self.background, now);
+            self.over.extend(
+                left.into_iter()
+                    .filter(|t| !self.background.iter().any(|n| n.id == t.id)),
+            );
+            let old = self.over.len().saturating_sub(OVER);
+            self.over.drain(..old);
             out.push(Native::Background(self.tasks()));
             return out;
         }
         out.push(Native::Woken(v["tool_use_id"].as_str().map(Into::into)));
+        // It may have left the list just before.
         let id = v["task_id"].as_str().unwrap_or_default();
-        let before = self.background.len();
-        self.background.retain(|task| task.id != id);
-        if self.background.len() != before {
-            out.push(Native::Background(self.tasks()));
+        let at = self.background.iter().position(|task| task.id == id);
+        let task = at.map(|i| self.background.remove(i)).or_else(|| {
+            let i = self.over.iter().position(|task| task.id == id)?;
+            Some(self.over.remove(i))
+        });
+        if let Some(task) = task {
+            out.push(Native::TaskEnded {
+                ended: task_ended(task.described, v),
+                tasks: self.tasks(),
+            });
         }
         out
     }

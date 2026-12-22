@@ -1,6 +1,9 @@
-//! Waiting goals: determinism before inference. A goal whose model has
+//! Waits: determinism before inference. A goal whose model has
 //! nothing to do until something happens waits, as a state of its own,
 //! instead of being continued over and over to say that nothing changed.
+//! A conversation waits too with no goal, for work it started outside
+//! (a commission to a worker of its own, `engine::commission`): the same
+//! record ([`Wait`]), the same conditions and the same checker, here.
 //! A continuation request is not turned into a turn while the goal waits;
 //! something deterministic wakes it:
 //!
@@ -41,9 +44,10 @@ use crate::contract::{
 };
 use crate::error::CoreError;
 use crate::events::EventKind;
-use crate::ids::{ConversationId, SessionId, Timestamp, TurnId};
+use crate::ids::{ConsultationId, ConversationId, SessionId, Timestamp, TurnId};
 use crate::model::{
-    Goal, GoalStatus, GoalWait, GoalWake, Turn, TurnKind, TurnResult, WaitBy, WakeOn,
+    CommissionState, Consultation, ConsultationState, Goal, GoalStatus, GoalWake, Turn, TurnKind,
+    TurnResult, Wait, WaitBy, WakeOn,
 };
 
 /// How often a polled condition is checked when the call does not say.
@@ -52,22 +56,43 @@ const EVERY: u64 = 30_000;
 const EVERY_MIN: u64 = 10_000;
 const EVERY_MAX: u64 = 60 * 60 * 1000;
 /// The longest wait or deadline one call may ask for.
-const LONGEST: u64 = 7 * 24 * 60 * 60 * 1000;
+pub(crate) const LONGEST: u64 = 7 * 24 * 60 * 60 * 1000;
 /// The longest reason kept.
 const REASON_MAX: usize = 300;
+/// The most conditions one wait has.
+const CONDITIONS_MAX: usize = 16;
 /// How long one unit check may take.
 const CHECK_TIME: Duration = Duration::from_secs(10);
 /// How much of a check's output is kept as evidence.
 const EVIDENCE_MAX: usize = 400;
 
-/// The condition checks of waiting goals (not stored).
+/// Whose wait it is.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Waiter {
+    /// The conversation's goal.
+    Goal(ConversationId),
+    /// The conversation itself, by the commission that records it.
+    Commission(ConsultationId),
+}
+
+/// What a wait needs now ([`Core::step`]).
+enum Step {
+    /// Its conditions held: the evidence.
+    Over(String),
+    /// This condition is to be checked by the host.
+    Check(usize, Watch),
+    /// Nothing yet.
+    Rest,
+}
+
+/// The condition checks of the waits (not stored).
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Waits {
     /// Checks the host runs, by number: one per conversation at a time,
     /// cancelled or not, until the host reports its end.
     pub flights: BTreeMap<u64, Flight>,
-    /// When each conversation's condition is checked next.
-    pub next: BTreeMap<ConversationId, Timestamp>,
+    /// When each wait's condition is checked next, by its place.
+    pub next: BTreeMap<(Waiter, usize), Timestamp>,
     /// The last check's number.
     pub seq: u64,
 }
@@ -75,15 +100,19 @@ pub(crate) struct Waits {
 /// A check out on the host.
 #[derive(Debug, Clone)]
 pub(crate) struct Flight {
-    /// Whose goal it checks.
+    /// The conversation it is for.
     pub conversation: ConversationId,
+    /// Whose wait it checks.
+    pub waiter: Waiter,
+    /// Which of its conditions.
+    pub condition: usize,
     /// The wait it checks (its start): a report for another is not taken.
     pub since: Timestamp,
     /// Cancelled: its report is not taken.
     pub cancelled: bool,
 }
 
-/// What the host checks for a waiting goal ([`Effect::Watch`]).
+/// What the host checks for a wait ([`Effect::Watch`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Watch {
     /// A systemd unit is no longer active.
@@ -114,6 +143,35 @@ enum Then {
     Core,
 }
 
+/// What a wait waits for: one condition or several.
+pub(crate) struct Conditions {
+    /// The first.
+    pub on: WakeOn,
+    /// The others.
+    pub also: Vec<WakeOn>,
+    /// All of them, not any.
+    pub all: bool,
+}
+
+impl From<WakeOn> for Conditions {
+    fn from(on: WakeOn) -> Self {
+        Self {
+            on,
+            also: Vec::new(),
+            all: false,
+        }
+    }
+}
+
+impl Conditions {
+    /// Whether the host checks any of them.
+    pub(crate) fn polled(&self) -> bool {
+        std::iter::once(&self.on)
+            .chain(&self.also)
+            .any(|on| matches!(on, WakeOn::Unit { .. } | WakeOn::File { .. }))
+    }
+}
+
 /// A wake that still binds: the goal is active, waits no more, and the wake
 /// is of its current revision.
 fn binding(g: &Goal) -> Option<&GoalWake> {
@@ -138,7 +196,7 @@ impl Core {
         &mut self,
         conversation: &ConversationId,
         reason: String,
-        on: WakeOn,
+        on: impl Into<Conditions>,
         deadline: Option<Timestamp>,
         every_ms: Option<u64>,
         by: WaitBy,
@@ -153,10 +211,16 @@ impl Core {
             return false;
         };
         // A wait it replaces is checked no more.
-        self.cancel_checks(conversation);
-        let wait = GoalWait {
+        let waiter = Waiter::Goal(conversation.clone());
+        self.drop_waiter(&waiter);
+        let Conditions { on, also, all } = on.into();
+        let wait = Wait {
             reason,
             on,
+            also,
+            all,
+            met: Vec::new(),
+            existing: false,
             deadline,
             every_ms,
             by,
@@ -172,7 +236,6 @@ impl Core {
         self.put_goal(g);
         // Nothing continues a waiting goal: not the core's own resume either.
         self.resume.remove(conversation);
-        self.waits.next.remove(conversation);
         self.emit(EventKind::ContinuationDecided {
             conversation: conversation.clone(),
             decision: line,
@@ -189,8 +252,7 @@ impl Core {
             return;
         };
         self.put_goal(g);
-        self.cancel_checks(conversation);
-        self.waits.next.remove(conversation);
+        self.drop_waiter(&Waiter::Goal(conversation.clone()));
         self.emit(EventKind::ContinuationDecided {
             conversation: conversation.clone(),
             decision: format!("woke: {evidence}"),
@@ -203,6 +265,15 @@ impl Core {
             }
             Then::Core => self.oblige(conversation, evidence, &wait.reason, self.now, false),
         }
+    }
+
+    /// The conversation's goal was woken and no turn took that wake yet.
+    pub(crate) fn goal_woken(&self, conversation: &ConversationId) -> bool {
+        self.state
+            .goals
+            .get(conversation)
+            .and_then(binding)
+            .is_some()
     }
 
     /// Stores what woke the goal, at its current revision, until a turn takes
@@ -368,8 +439,11 @@ impl Core {
     /// harness's background work pending the goal waits for its end, for
     /// `wait_background_max_ms` at most.
     pub(crate) fn background_check(&mut self, sid: &SessionId) -> Result<(), ContinuationRefusal> {
-        let tasks = self.link(sid).background.unwrap_or_default();
-        if tasks.is_empty() {
+        let link = self.link(sid);
+        let tasks = link.background.clone().unwrap_or_default();
+        // Where nothing of the harness wakes it at their end, it goes on
+        // beside them as before; their end is told by the core.
+        if tasks.is_empty() || link.caps().background.is_some_and(|b| !b.wakes) {
             return Ok(());
         }
         let Some(conversation) = self.state.sessions.get(sid).map(|s| s.conversation.clone())
@@ -398,7 +472,12 @@ impl Core {
 
     /// The harness reported its background work. Its end wakes a goal that
     /// waits for it: that is a new result, as late text is.
-    pub(crate) fn on_background(&mut self, sid: &SessionId, tasks: Vec<String>) {
+    pub(crate) fn on_background(
+        &mut self,
+        sid: &SessionId,
+        tasks: Vec<String>,
+        ended: &[crate::contract::TaskEnded],
+    ) {
         if let Some(link) = self.links.get_mut(sid) {
             link.background = Some(tasks.clone());
         }
@@ -406,6 +485,7 @@ impl Core {
         else {
             return;
         };
+        self.harness_tasks(&conversation, &tasks, ended);
         let Some(mut g) = self
             .state
             .goals
@@ -506,14 +586,24 @@ impl Core {
         );
     }
 
-    /// Cancels the checks out for a conversation: their reports are not
-    /// taken, and the host is told to stop them.
+    /// Cancels the checks out for a conversation, whoever waits there: their
+    /// reports are not taken, and the host is told to stop them.
     pub(crate) fn cancel_checks(&mut self, conversation: &ConversationId) {
+        self.cancel_where(|f| &f.conversation == conversation);
+    }
+
+    /// A wait that is over, or was replaced: it is checked no more.
+    pub(crate) fn drop_waiter(&mut self, waiter: &Waiter) {
+        self.cancel_where(|f| &f.waiter == waiter);
+        self.waits.next.retain(|(w, _), _| w != waiter);
+    }
+
+    fn cancel_where(&mut self, of: impl Fn(&Flight) -> bool) {
         let out: Vec<u64> = self
             .waits
             .flights
             .iter_mut()
-            .filter(|(_, f)| &f.conversation == conversation && !f.cancelled)
+            .filter(|(_, f)| !f.cancelled && of(f))
             .map(|(check, f)| {
                 f.cancelled = true;
                 *check
@@ -524,7 +614,116 @@ impl Core {
         }
     }
 
-    /// A check of the conversation's goal is out on the host: a stop is not
+    /// The wait of a waiter, while it waits.
+    fn wait_of(&self, waiter: &Waiter) -> Option<Wait> {
+        match waiter {
+            Waiter::Goal(conversation) => self
+                .state
+                .goals
+                .get(conversation)
+                .filter(|g| g.status == GoalStatus::Active)?
+                .waiting
+                .clone(),
+            Waiter::Commission(cid) => self
+                .state
+                .consultations
+                .get(cid)
+                .filter(|c| c.state == ConsultationState::Open)?
+                .wait()
+                .cloned(),
+        }
+    }
+
+    /// A condition of a wait held: kept with it, so it is not asked again.
+    fn condition_met(&mut self, waiter: &Waiter, condition: usize, evidence: &str) {
+        let note = |w: &mut Wait| w.met.push((condition, evidence.to_string()));
+        match waiter {
+            Waiter::Goal(conversation) => {
+                if let Some(mut g) = self.state.goals.get(conversation).cloned() {
+                    g.waiting.iter_mut().for_each(note);
+                    self.put_goal(g);
+                }
+            }
+            Waiter::Commission(cid) => {
+                if let Some(mut c) = self.state.consultations.get(cid).cloned() {
+                    c.commission
+                        .iter_mut()
+                        .filter_map(|m| m.wait.as_mut())
+                        .for_each(note);
+                    self.put_consultation(c);
+                }
+            }
+        }
+    }
+
+    /// What a wait needs now: the one reading of every wait.
+    fn step(&self, waiter: &Waiter, wait: &Wait) -> Step {
+        let now = self.now;
+        if wait.deadline.is_some_and(|d| d <= now) {
+            return Step::Over(format!(
+                "its deadline was reached ({} did not happen)",
+                wait.awaited()
+            ));
+        }
+        let mut held: Vec<(usize, String)> = wait.met.clone();
+        for (i, on) in wait.conditions() {
+            if matches!(on, WakeOn::Time { at } if *at <= now) && held.iter().all(|(n, _)| *n != i)
+            {
+                let seconds = now.0.saturating_sub(wait.since.0) / 1000;
+                held.push((i, format!("its time came, after {seconds} s")));
+            }
+        }
+        let enough = if wait.all { 1 + wait.also.len() } else { 1 };
+        if held.len() >= enough {
+            let each: Vec<String> = held.into_iter().map(|(_, e)| e).collect();
+            return Step::Over(each.join("; then "));
+        }
+        for (i, on) in wait.conditions() {
+            let due = |at: &Timestamp| *at <= now;
+            if held.iter().any(|(n, _)| *n == i)
+                || !self.waits.next.get(&(waiter.clone(), i)).is_none_or(due)
+            {
+                continue;
+            }
+            let watch = match on {
+                WakeOn::Unit { unit, user } => Watch::Unit {
+                    unit: unit.clone(),
+                    user: *user,
+                },
+                WakeOn::File { path } => Watch::File {
+                    path: path.clone(),
+                    since: if wait.existing {
+                        Timestamp(0)
+                    } else {
+                        wait.since
+                    },
+                },
+                _ => continue,
+            };
+            return Step::Check(i, watch);
+        }
+        Step::Rest
+    }
+
+    /// Reads a wait and acts on it: it is over, or a check goes out.
+    fn advance_wait(&mut self, conversation: &ConversationId, waiter: &Waiter, wait: &Wait) {
+        match self.step(waiter, wait) {
+            Step::Over(evidence) => self.wait_over(waiter, &evidence),
+            Step::Check(condition, watch) => {
+                self.poll(conversation, waiter, condition, wait.since, watch);
+            }
+            Step::Rest => {}
+        }
+    }
+
+    fn wait_over(&mut self, waiter: &Waiter, evidence: &str) {
+        match waiter {
+            Waiter::Goal(conversation) => self.wake_goal(conversation, evidence, Then::Core),
+            Waiter::Commission(cid) => self.work_ended(cid, evidence),
+        }
+    }
+
+    /// A check for the conversation is out on the host: a stop is not
     /// confirmed before it ends.
     pub(crate) fn checks_out(&self, conversation: &ConversationId) -> bool {
         self.waits
@@ -540,7 +739,7 @@ impl Core {
     /// turn took is continued.
     pub(crate) fn wait_tick(&mut self) {
         let now = self.now;
-        let stale: Vec<ConversationId> = self
+        let stale: Vec<Waiter> = self
             .waits
             .flights
             .values()
@@ -551,16 +750,12 @@ impl Core {
                     .conversations
                     .get(&f.conversation)
                     .is_none_or(|c| c.stop.is_some());
-                let serves = self.state.goals.get(&f.conversation).is_some_and(|g| {
-                    g.status == GoalStatus::Active
-                        && g.waiting.as_ref().is_some_and(|w| w.since == f.since)
-                });
-                stopped || !serves
+                stopped || self.wait_of(&f.waiter).is_none_or(|w| w.since != f.since)
             })
-            .map(|f| f.conversation.clone())
+            .map(|f| f.waiter.clone())
             .collect();
-        for conversation in stale {
-            self.cancel_checks(&conversation);
+        for waiter in stale {
+            self.cancel_where(|f| f.waiter == waiter);
         }
         let void: Vec<Goal> = self
             .state
@@ -587,7 +782,7 @@ impl Core {
         for conversation in woken {
             self.arm_wake(&conversation);
         }
-        let waiting: Vec<(ConversationId, SessionId, GoalWait)> = self
+        let waiting: Vec<(ConversationId, SessionId, Wait)> = self
             .state
             .goals
             .values()
@@ -601,78 +796,84 @@ impl Core {
             })
             .collect();
         for (conversation, sid, wait) in waiting {
-            if wait.deadline.is_some_and(|d| d <= now) {
-                let evidence = format!(
-                    "its deadline was reached ({} did not happen)",
-                    wait.on.describe()
-                );
-                self.wake_goal(&conversation, &evidence, Then::Core);
+            // Its background work has no check: the harness reports it.
+            if matches!(wait.on, WakeOn::Background { .. }) && wait.deadline.is_none_or(|d| d > now)
+            {
+                self.background_wait(&conversation, &sid, &wait);
                 continue;
             }
-            match &wait.on {
-                WakeOn::Message => {}
-                WakeOn::Time { at } => {
-                    if *at <= now {
-                        let waited = now.0.saturating_sub(wait.since.0) / 1000;
-                        let evidence = format!("its time came, after {waited} s");
-                        self.wake_goal(&conversation, &evidence, Then::Core);
-                    }
-                }
-                WakeOn::Background { .. } => {
-                    let link = self.link(&sid);
-                    if !link.opened {
-                        continue;
-                    }
-                    match link.background {
-                        // A worker that never reported it: what ran it is gone.
-                        None => {
-                            let reason = format!(
-                                "{}; it ended with the worker that ran it, so it is checked again",
-                                wait.reason
-                            );
-                            let at = now.plus(self.config.wait_backoff_ms.max(1_000));
-                            self.park(
-                                &conversation,
-                                reason,
-                                WakeOn::Time { at },
-                                wait.deadline,
-                                None,
-                                WaitBy::Core,
-                            );
-                        }
-                        Some(tasks) if tasks.is_empty() => self.wake_goal(
-                            &conversation,
-                            "the harness reports no background work left",
-                            Then::Harness,
-                        ),
-                        Some(_) => {}
-                    }
-                }
-                WakeOn::Unit { unit, user } => {
-                    let watch = Watch::Unit {
-                        unit: unit.clone(),
-                        user: *user,
-                    };
-                    self.poll(&conversation, wait.since, watch);
-                }
-                WakeOn::File { path } => {
-                    let watch = Watch::File {
-                        path: path.clone(),
-                        since: wait.since,
-                    };
-                    self.poll(&conversation, wait.since, watch);
-                }
+            self.advance_wait(&conversation, &Waiter::Goal(conversation.clone()), &wait);
+        }
+        self.commission_waits();
+    }
+
+    /// The waits of the conversations themselves, by the same reading.
+    fn commission_waits(&mut self) {
+        let now = self.now;
+        let open: Vec<ConsultationId> = self.state.idx.asked.iter().cloned().collect();
+        for cid in open {
+            let Some(c) = self.state.consultations.get(&cid).cloned() else {
+                continue;
+            };
+            let Some(wait) = c.wait().filter(|_| self.commission_runs(&c.from)) else {
+                continue;
+            };
+            if let WakeOn::Background { .. } = wait.on {
+                self.background_commission(&c);
+                continue;
             }
+            // Its owner was told until when: a mark is not watched for ever.
+            if wait.since.plus(LONGEST) <= now && c.stand() == CommissionState::Blocked {
+                continue;
+            }
+            self.advance_wait(&c.from, &Waiter::Commission(cid), wait);
         }
     }
 
-    /// Hands a polled condition to the host when it is due and no check of
-    /// the conversation is out, cancelled or not.
-    fn poll(&mut self, conversation: &ConversationId, since: Timestamp, watch: Watch) {
-        let now = self.now;
-        if self.checks_out(conversation)
-            || self.waits.next.get(conversation).is_some_and(|n| *n > now)
-        {
+    /// A goal that waits for the harness's background work: a worker that is
+    /// gone reports nothing more.
+    fn background_wait(&mut self, conversation: &ConversationId, sid: &SessionId, wait: &Wait) {
+        let link = self.link(sid);
+        if !link.opened {
+            return;
+        }
+        match link.background {
+            // A worker that never reported it: what ran it is gone.
+            None => {
+                let reason = format!(
+                    "{}; it ended with the worker that ran it, so it is checked again",
+                    wait.reason
+                );
+                let at = self.now.plus(self.config.wait_backoff_ms.max(1_000));
+                self.park(
+                    conversation,
+                    reason,
+                    WakeOn::Time { at },
+                    wait.deadline,
+                    None,
+                    WaitBy::Core,
+                );
+            }
+            Some(tasks) if tasks.is_empty() => self.wake_goal(
+                conversation,
+                "the harness reports no background work left",
+                Then::Harness,
+            ),
+            Some(_) => {}
+        }
+    }
+
+    /// Hands a condition that is due to the host, when no check of the
+    /// conversation is out, cancelled or not.
+    fn poll(
+        &mut self,
+        conversation: &ConversationId,
+        waiter: &Waiter,
+        condition: usize,
+        since: Timestamp,
+        watch: Watch,
+    ) {
+        if self.checks_out(conversation) {
             return;
         }
         self.waits.seq += 1;
@@ -681,6 +882,8 @@ impl Core {
             check,
             Flight {
                 conversation: conversation.clone(),
+                waiter: waiter.clone(),
+                condition,
                 since,
                 cancelled: false,
             },
@@ -692,7 +895,7 @@ impl Core {
         });
     }
 
-    /// The host checked a waiting goal's condition: held, with its evidence;
+    /// The host checked a wait's condition: held, with its evidence;
     /// not held; or not checked, and why (also: cancelled, or no thread to
     /// run it). Only the check out is taken, for the wait it was made for.
     pub fn watched(
@@ -712,31 +915,36 @@ impl Core {
                 return Ok(());
             };
             let Some(wait) = core
-                .state
-                .goals
-                .get(conversation)
-                .filter(|g| g.status == GoalStatus::Active)
-                .and_then(|g| g.waiting.clone())
+                .wait_of(&flight.waiter)
                 .filter(|w| w.since == flight.since && !flight.cancelled)
             else {
                 return Ok(());
             };
-            let every = wait.every_ms.unwrap_or(EVERY);
+            let every = match &flight.waiter {
+                // Past its checks a worker is looked at seldom, not never.
+                Waiter::Commission(cid)
+                    if core.state.consultations.get(cid).map(Consultation::stand)
+                        == Some(CommissionState::Blocked) =>
+                {
+                    EVERY_MAX
+                }
+                _ => wait.every_ms.unwrap_or(EVERY),
+            };
+            let next = (flight.waiter.clone(), flight.condition);
             match outcome {
                 Ok(Some(evidence)) => {
                     // A condition that holds is a new result from outside.
                     core.background_ended(conversation);
-                    core.wake_goal(conversation, &evidence, Then::Core);
+                    core.condition_met(&flight.waiter, flight.condition, &evidence);
+                    if let Some(wait) = core.wait_of(&flight.waiter) {
+                        core.advance_wait(conversation, &flight.waiter, &wait);
+                    }
                 }
                 Ok(None) => {
-                    core.waits
-                        .next
-                        .insert(conversation.clone(), now.plus(every));
+                    core.waits.next.insert(next, now.plus(every));
                 }
                 Err(why) => {
-                    core.waits
-                        .next
-                        .insert(conversation.clone(), now.plus(every));
+                    core.waits.next.insert(next, now.plus(every));
                     core.emit(EventKind::ContinuationDecided {
                         conversation: conversation.clone(),
                         decision: format!("wait not checked: {why}"),
@@ -748,7 +956,8 @@ impl Core {
     }
 
     /// The model's `goal_wait`: parks the active goal until the condition,
-    /// the deadline or any inbound item.
+    /// the deadline or any inbound item. With no active goal the conversation
+    /// itself waits, by the same record.
     pub(crate) fn goal_wait(
         &mut self,
         conversation: &ConversationId,
@@ -763,19 +972,33 @@ impl Core {
             .goals
             .get(conversation)
             .is_some_and(|g| g.status == GoalStatus::Active);
-        if !active {
-            return refused(ControllerRefusal::NoGoal);
-        }
         if let Some(why) = self.wait_refusal(reason, &on, deadline_ms) {
             return refused(why);
         }
         let reason = reason.trim();
-        let Some(on) = self.wake_on(on) else {
+        let Some(on) = self.conditions(on) else {
             return refused(ControllerRefusal::InvalidArguments);
         };
-        let polled = matches!(on, WakeOn::Unit { .. } | WakeOn::File { .. });
-        let every = polled.then(|| every_ms.unwrap_or(EVERY).clamp(EVERY_MIN, EVERY_MAX));
+        let every = every(&on, every_ms);
         let deadline = deadline_ms.map(|d| self.now.plus(d));
+        if !active {
+            // Any message wakes a conversation at rest: with no condition
+            // and no time there is nothing to keep.
+            if matches!(on.on, WakeOn::Message) && deadline.is_none() {
+                return refused(ControllerRefusal::NoGoal);
+            }
+            let wait = self.new_wait(reason, on, deadline, every);
+            let cid = self.open_wait(conversation, None, None, wait);
+            return ControllerReply::Ok {
+                goal: None,
+                consultation: Some(cid),
+                topic: None,
+                note: Some(
+                    "There is no active goal: the conversation itself waits. End your turn; the end of the wait comes back as a message of the core."
+                        .into(),
+                ),
+            };
+        }
         self.park(
             conversation,
             reason.to_string(),
@@ -790,6 +1013,7 @@ impl Core {
             )),
             consultation: None,
             topic: None,
+            note: None,
         }
     }
 
@@ -806,8 +1030,53 @@ impl Core {
             || reason.chars().count() > REASON_MAX
             || reason.chars().any(char::is_control)
             || deadline_ms.is_some_and(|d| !(1_000..=LONGEST).contains(&d))
-            || self.wake_on(on.clone()).is_none();
+            || self.conditions(on.clone()).is_none();
         bad.then_some(ControllerRefusal::InvalidArguments)
+    }
+
+    /// A wait the model asked for, from now.
+    pub(crate) fn new_wait(
+        &self,
+        reason: &str,
+        on: Conditions,
+        deadline: Option<Timestamp>,
+        every_ms: Option<u64>,
+    ) -> Wait {
+        Wait {
+            reason: reason.to_string(),
+            on: on.on,
+            also: on.also,
+            all: on.all,
+            met: Vec::new(),
+            existing: false,
+            deadline,
+            every_ms,
+            by: WaitBy::Model,
+            since: self.now,
+        }
+    }
+
+    /// A call's conditions, made absolute: one, or several of which any or
+    /// all must hold; `None` when they are not acceptable.
+    pub(crate) fn conditions(&self, on: WaitCondition) -> Option<Conditions> {
+        let (of, all) = match on {
+            WaitCondition::Any { of } => (of, false),
+            WaitCondition::All { of } => (of, true),
+            one => return self.wake_on(one).map(Conditions::from),
+        };
+        if of.is_empty() || of.len() > CONDITIONS_MAX {
+            return None;
+        }
+        let mut each = of
+            .into_iter()
+            .map(|on| self.wake_on(on).filter(|on| !matches!(on, WakeOn::Message)))
+            .collect::<Option<Vec<WakeOn>>>()?;
+        let on = each.remove(0);
+        Some(Conditions {
+            on,
+            all: all && !each.is_empty(),
+            also: each,
+        })
     }
 
     /// A call's condition, made absolute; `None` when it is not acceptable.
@@ -827,6 +1096,12 @@ impl Core {
             _ => return None,
         })
     }
+}
+
+/// How often the conditions are checked; none of them polled: never.
+pub(crate) fn every(on: &Conditions, every_ms: Option<u64>) -> Option<u64> {
+    on.polled()
+        .then(|| every_ms.unwrap_or(EVERY).clamp(EVERY_MIN, EVERY_MAX))
 }
 
 /// A systemd unit name: no option, no path, no space.
@@ -869,7 +1144,10 @@ fn look_unit(unit: &str, user: bool, cancel: &AtomicBool) -> Result<Option<Strin
         "show",
         "--property=LoadState",
         "--property=ActiveState",
+        "--property=SubState",
         "--property=Result",
+        "--property=ExecMainStatus",
+        "--property=ExecMainExitTimestamp",
         "--",
         unit,
     ]);
@@ -916,7 +1194,8 @@ fn look_unit(unit: &str, user: bool, cancel: &AtomicBool) -> Result<Option<Strin
     Ok(unit_held(unit, &text))
 }
 
-/// Whether `systemctl show` says the unit is no longer active.
+/// Whether `systemctl show` says the unit's work ended: it is no longer
+/// active, or is kept active (`RemainAfterExit`) after its process exited.
 fn unit_held(unit: &str, text: &str) -> Option<String> {
     let field = |name: &str| {
         text.lines()
@@ -930,9 +1209,25 @@ fn unit_held(unit: &str, text: &str) -> Option<String> {
             "unit {unit} is gone (not found: ended, or never existed)"
         ));
     }
-    matches!(active.as_str(), "inactive" | "failed")
-        .then(|| clip(&format!("unit {unit} is {active} (result {result})")))
+    let exited = active == "active" && field("SubState") == "exited";
+    if !exited && !matches!(active.as_str(), "inactive" | "failed") {
+        return None;
+    }
+    // A status is one only once its process ran and exited.
+    let ran = !field("ExecMainExitTimestamp").is_empty();
+    let code = Some(field("ExecMainStatus"))
+        .filter(|c| ran && !c.is_empty())
+        .map_or_else(String::new, |c| format!(", exit code {c}"));
+    let state = if exited { "exited" } else { &active };
+    Some(clip(&format!(
+        "unit {unit} is {state} (result {result}{code})"
+    )))
 }
+
+/// The longest file read for an exit code, and how young an empty one may be
+/// that its writer has not filled yet.
+const CODE_BYTES: u64 = 64;
+const FILLING_MS: u64 = 5_000;
 
 fn look_file(path: &str, since: Timestamp) -> Result<Option<String>, String> {
     let meta = match std::fs::metadata(path) {
@@ -946,14 +1241,33 @@ fn look_file(path: &str, since: Timestamp) -> Result<Option<String>, String> {
         .and_then(|m| m.duration_since(UNIX_EPOCH).ok())
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
     // File times are coarser than the clock: a second's slack.
-    if modified.saturating_add(1_000) >= since.0 {
-        Ok(Some(format!(
-            "file {path} is there, modified at {}",
-            Timestamp(modified).rfc3339()
-        )))
-    } else {
-        Ok(None)
+    if modified.saturating_add(1_000) < since.0 {
+        return Ok(None);
     }
+    // `echo $? > file` makes it first and writes it after.
+    let worker = since == Timestamp(0);
+    if worker && meta.len() == 0 && modified.saturating_add(FILLING_MS) > Timestamp::now().0 {
+        return Ok(None);
+    }
+    let code = exit_code(path, &meta).map_or_else(String::new, |c| format!(", exit code {c}"));
+    Ok(Some(format!(
+        "file {path} is there, modified at {}{code}",
+        Timestamp(modified).rfc3339()
+    )))
+}
+
+/// The exit code a small regular file holds, as `echo $? > file` writes it.
+fn exit_code(path: &str, meta: &std::fs::Metadata) -> Option<u8> {
+    if !meta.is_file() || meta.len() > CODE_BYTES {
+        return None;
+    }
+    let mut text = String::new();
+    std::fs::File::open(path)
+        .ok()?
+        .take(CODE_BYTES)
+        .read_to_string(&mut text)
+        .ok()?;
+    text.trim().parse().ok()
 }
 
 #[cfg(test)]
@@ -984,6 +1298,48 @@ mod tests {
             Some("unit u is inactive (result success)".into())
         );
         assert!(unit_held("u", "LoadState=not-found\n").is_some());
+    }
+
+    #[test]
+    fn a_units_exit_code_is_told_and_one_kept_after_its_exit_ended() {
+        let show = |active: &str, sub: &str| {
+            format!(
+                "LoadState=loaded\nActiveState={active}\nSubState={sub}\nResult=exit-code\nExecMainStatus=3\nExecMainExitTimestamp=Tue 2026-12-22\n"
+            )
+        };
+        assert_eq!(
+            unit_held("u", &show("failed", "failed")),
+            Some("unit u is failed (result exit-code, exit code 3)".into())
+        );
+        assert_eq!(
+            unit_held("u", &show("active", "exited")),
+            Some("unit u is exited (result exit-code, exit code 3)".into())
+        );
+        assert_eq!(unit_held("u", &show("active", "running")), None);
+    }
+
+    #[test]
+    fn a_file_that_marks_an_end_gives_its_exit_code() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("exit").display().to_string();
+        let go = AtomicBool::new(false);
+        let watch = Watch::File {
+            path: path.clone(),
+            since: Timestamp(0),
+        };
+        // Made and not written yet: not the end.
+        std::fs::write(&path, "")?;
+        assert_eq!(look(&watch, &go), Ok(None));
+        std::fs::write(&path, "7\n")?;
+        let held = look(&watch, &go).ok().flatten().unwrap_or_default();
+        assert!(held.ends_with(", exit code 7"), "{held}");
+        std::fs::write(&path, "all good\n")?;
+        let held = look(&watch, &go).ok().flatten().unwrap_or_default();
+        assert!(
+            held.contains("is there") && !held.contains("exit code"),
+            "{held}"
+        );
+        Ok(())
     }
 
     #[test]
