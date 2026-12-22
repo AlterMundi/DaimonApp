@@ -1153,3 +1153,38 @@ fn an_import_keeps_a_goal_wait_and_fresh_evidence_wakes_it_once() {
     assert_eq!(inputs[0].text, "CI is green");
     b.complete(&sid, &turn, "merging");
 }
+
+/// Review of #1881, round 2 (follow-up): a goal the session sets during a
+/// turn that leaves background work pending, the hook silent: the core's own
+/// continuation parks it as a hook's request would, and the work's end wakes
+/// it, once.
+#[test]
+fn the_cores_continuation_parks_behind_background_work() {
+    let (mut s, sid) = with_goal();
+    let first = ask(&mut s, &sid).unwrap();
+    s.complete(&sid, &first, "step");
+    s.say("c1", "build it");
+    let (turn, _) = s.start(&sid);
+    s.event(
+        &sid,
+        AdapterEvent::ControllerCall {
+            call: RequestId::new("k"),
+            turn: Some(turn.clone()),
+            op: ControllerOp::GoalSet {
+                objective: "ship the build".into(),
+            },
+        },
+    );
+    let _ = s.take_request(&sid, |r| matches!(r, Request::Controller { .. }));
+    background(&mut s, &sid, &["build"]);
+    s.complete(&sid, &turn, "building");
+    s.advance(10_000);
+    assert!(s.take_prepare(&sid).is_none(), "not beside the build");
+    assert!(waiting(&s).is_some(), "parked behind the build");
+    background(&mut s, &sid, &[]);
+    // After the harness's grace for its own notification (as above).
+    s.advance(121_000);
+    assert!(woken(&mut s, &sid).is_some(), "its end wakes it");
+    s.advance(60_000);
+    assert!(s.take_prepare(&sid).is_none(), "once");
+}

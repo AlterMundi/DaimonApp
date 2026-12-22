@@ -1486,15 +1486,18 @@ turn's end before it starts its own, so the goal goes on exactly once either
 way. On an idle conversation, or after a restart, no hook is to come and it
 goes on at once. The pre-continuation check still applies (a spent brake, an
 uncertain step, a refusal's backoff, a hold). Only harnesses with a native
-goal are continued this way. Tests: `human_goal.rs` (also property tests
-over arbitrary human and session sequences), `loop_brake.rs`.
+goal are continued this way. With the harness's background work pending,
+the core's continuation parks the goal until it ends, as a stop hook's
+request does. Tests: `human_goal.rs` (also property tests over arbitrary
+human and session sequences), `loop_brake.rs` (every holder × every actor and
+operation, each row with its way out).
 
 | State | From the session | From the human |
 |---|---|---|
 | None, or complete (cleared) | `goal_set` | `/goal OBJECTIVE` |
 | Active | `goal_pause`, `goal_set` (replace), `goal_clear`, `goal_wait` | `/goal pause`, `/goal OBJECTIVE`, `/goal clear` |
 | Active, waiting (`goal_wait`) | `goal_resume` (ends the wait and goes on), `goal_set`, `goal_clear`, `goal_pause`; any message, request or result wakes it | any message, `/goal resume` |
-| Active, braked (the loop brake) | `goal_resume` from any turn lifts this revision's brake, `goal_set`, `goal_clear`, `goal_pause`. The session never resets the brake's counters (the arbiter's rule): while they are spent, continuations stay refused until the next message, request or consultation result, which starts the count again | any message, `/goal resume` (resets the counters) |
+| Active, braked (the loop brake) | `goal_resume` from any turn lifts this revision's brake, `goal_set`, `goal_clear`, `goal_pause`. The session never resets the brake's counters (the arbiter's rule): while they are spent, continuations stay refused until the next message, request or consultation result, which starts the count again | any message; `/goal resume`, also after the session resumed or replaced it (the human's resume releases whatever holds the goal: pause, brake or both, and starts the count again; it answers "nothing was paused" only when nothing holds it). `/goal` shows a braked goal as "held by the loop brake". The session's own ways forward are results it set up: a consultation's new answer, or its background work ending (for a stall) |
 | Paused (by anyone, also by a Stop) | `goal_resume`, `goal_set`, `goal_clear`, `goal_wait` (resumes it to wait) | `/goal resume`, `/resume` when the Stop paused it |
 | Any state, the conversation stopped by the human | refused (`paused`): only the human lifts a Stop | `/resume` |
 | A continuation turn whose goal changed meanwhile (`goal_changed` for set, clear, pause, wait) | `goal_get` reads the current goal; `goal_resume` (never refused for this) adopts it for the turn, then every call acts on it | — |

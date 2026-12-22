@@ -1174,6 +1174,7 @@ fn the_goal_answers_say_what_happened() {
         goal: Some(g),
         stopped,
         running,
+        braked: false,
         goes_on,
     };
     let a = |r| goal_answer(&c, &r);

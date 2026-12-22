@@ -1277,3 +1277,245 @@ fn a_session_resume_of_a_braked_goal_keeps_the_brake() {
     s.complete(&sid, &turn, "ok");
     assert!(ask(&mut s, &sid).is_ok());
 }
+
+// ---- what holds a goal, and every way out (review of #1881, round 2) ----
+
+/// What holds the goal before the operation.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Holder {
+    Nothing,
+    SessionPause,
+    HumanPause,
+    Stop,
+    Brake,
+    BrakeAndPause,
+    Waiting,
+}
+
+/// Who does what.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Act {
+    HumanResume,
+    HumanSet,
+    HumanPause,
+    ConversationResume,
+    SessionResume,
+    SessionSet,
+    SessionPause,
+}
+
+const HOLDERS: [Holder; 7] = [
+    Holder::Nothing,
+    Holder::SessionPause,
+    Holder::HumanPause,
+    Holder::Stop,
+    Holder::Brake,
+    Holder::BrakeAndPause,
+    Holder::Waiting,
+];
+
+const ACTS: [Act; 7] = [
+    Act::HumanResume,
+    Act::HumanSet,
+    Act::HumanPause,
+    Act::ConversationResume,
+    Act::SessionResume,
+    Act::SessionSet,
+    Act::SessionPause,
+];
+
+/// An idle conversation whose goal `holder` holds; the hook stays silent
+/// from here on.
+fn held(holder: Holder) -> (Sim, SessionId) {
+    use daimon_core::contract::WaitCondition;
+    use daimon_core::engine::HumanGoal;
+    let mut s = sim(caps());
+    let sid = with_goal(&mut s);
+    let human_goal = |s: &mut Sim, op| {
+        let t = s.t();
+        s.core.human_goal(t, &c("c1"), op, human()).unwrap();
+        s.drain();
+    };
+    if matches!(holder, Holder::Brake | Holder::BrakeAndPause) {
+        continue_times(&mut s, &sid, LIMIT);
+        assert_eq!(ask(&mut s, &sid), Err(ContinuationRefusal::Braked));
+    } else {
+        continue_times(&mut s, &sid, 1);
+    }
+    s.advance(60_000);
+    assert!(s.take_prepare(&sid).is_none(), "{holder:?}: idle");
+    match holder {
+        Holder::Nothing | Holder::Brake => {}
+        Holder::SessionPause => {
+            by_token(&mut s, ControllerOp::GoalPause);
+        }
+        Holder::HumanPause | Holder::BrakeAndPause => human_goal(&mut s, HumanGoal::Pause),
+        Holder::Stop => {
+            let t = s.t();
+            s.core.stop(t, &c("c1"), &human()).unwrap();
+            s.drain();
+        }
+        Holder::Waiting => {
+            let reply = by_token(
+                &mut s,
+                ControllerOp::GoalWait {
+                    reason: "the reply".into(),
+                    on: WaitCondition::Message,
+                    deadline_ms: None,
+                    every_ms: None,
+                },
+            );
+            assert!(matches!(reply, ControllerReply::Ok { .. }), "{reply:?}");
+        }
+    }
+    (s, sid)
+}
+
+/// The operation; for the human's, what they were told.
+fn act(s: &mut Sim, a: Act) -> Option<daimon_core::engine::GoalChange> {
+    use daimon_core::engine::HumanGoal;
+    let human_goal = |s: &mut Sim, op| {
+        let t = s.t();
+        let r = s.core.human_goal(t, &c("c1"), op, human()).unwrap();
+        s.drain();
+        Some(r.change)
+    };
+    match a {
+        Act::HumanResume => human_goal(s, HumanGoal::Resume),
+        Act::HumanSet => human_goal(s, HumanGoal::Set("a new objective".into())),
+        Act::HumanPause => human_goal(s, HumanGoal::Pause),
+        Act::ConversationResume => {
+            let t = s.t();
+            s.core.resume_as(t, &c("c1"), human()).unwrap();
+            s.drain();
+            None
+        }
+        Act::SessionResume => {
+            by_token(s, ControllerOp::GoalResume);
+            None
+        }
+        Act::SessionSet => {
+            by_token(
+                s,
+                ControllerOp::GoalSet {
+                    objective: "my own new objective".into(),
+                },
+            );
+            None
+        }
+        Act::SessionPause => {
+            by_token(s, ControllerOp::GoalPause);
+            None
+        }
+    }
+}
+
+/// The core's continuations from now on, the hook silent: each committed
+/// and completed, then a minute for any duplicate.
+fn goes_on(s: &mut Sim, sid: &SessionId) -> usize {
+    s.advance(5_000);
+    let mut n = 0;
+    while let Some(turn) = s.take_core_continuation(sid) {
+        n += 1;
+        s.complete(sid, &turn, "a step");
+        s.advance(60_000);
+    }
+    n
+}
+
+/// What the table expects: whether the goal goes on (once) after `a`.
+#[allow(clippy::match_same_arms)] // a table: one row per rule
+fn expected(h: Holder, a: Act) -> usize {
+    use Act as A;
+    use Holder as H;
+    usize::from(match (h, a) {
+        // Only the human's Resume lifts a Stop; it resumes what it paused.
+        (H::Stop, A::ConversationResume) => true,
+        (H::Stop, _) => false,
+        // The human releases whatever holds it; nothing to release, nothing new.
+        (H::Nothing, A::HumanResume) => false,
+        (_, A::HumanResume | A::HumanSet) => true,
+        (_, A::HumanPause | A::SessionPause | A::ConversationResume) => false,
+        // The session never clears the brake's counters.
+        (H::Brake | H::BrakeAndPause, A::SessionResume | A::SessionSet) => false,
+        (H::Nothing, A::SessionResume) => false,
+        (_, A::SessionResume | A::SessionSet) => true,
+    })
+}
+
+/// Every holder × every actor and operation: the final state goes on exactly
+/// once or not at all, as the table says, the human is told what really
+/// happened, and every row has a way out the human can take.
+#[test]
+fn every_holder_and_every_operation_has_a_way_out() {
+    use daimon_core::engine::GoalChange;
+    for h in HOLDERS {
+        for a in ACTS {
+            let (mut s, sid) = held(h);
+            let told = act(&mut s, a);
+            if a == Act::HumanResume {
+                let want = if h == Holder::Nothing {
+                    GoalChange::NotPaused
+                } else {
+                    GoalChange::Resumed
+                };
+                assert_eq!(told, Some(want), "{h:?} × {a:?}");
+            }
+            let n = goes_on(&mut s, &sid);
+            assert_eq!(n, expected(h, a), "{h:?} × {a:?}");
+            if n == 1 {
+                continue;
+            }
+            // The way out: the human's Resume of a stopped conversation, then
+            // /goal resume; a goal nothing holds goes on at their message.
+            if s.core.stopped(&c("c1")) {
+                let t = s.t();
+                s.core.resume_as(t, &c("c1"), human()).unwrap();
+                s.drain();
+                // A goal resumed or set during the Stop goes on after it.
+                if goes_on(&mut s, &sid) == 1 {
+                    continue;
+                }
+            }
+            let resumed = act(&mut s, Act::HumanResume);
+            let n = goes_on(&mut s, &sid);
+            if resumed == Some(GoalChange::NotPaused) {
+                assert_eq!(n, 0, "{h:?} × {a:?}: nothing held it");
+                s.say("c1", "go on");
+                let (turn, _) = s.start(&sid);
+                s.complete(&sid, &turn, "ok");
+            } else {
+                assert_eq!(resumed, Some(GoalChange::Resumed), "{h:?} × {a:?}: exit");
+                assert_eq!(n, 1, "{h:?} × {a:?}: the way out goes on once");
+            }
+        }
+    }
+}
+
+/// `SabioAstra`'s sequence: the session resumes or replaces a braked goal (it
+/// keeps the counters, nothing starts), then the human sends the command the
+/// notice names: one committed step, no duplicate, the hook silent.
+#[test]
+fn the_human_resume_after_the_sessions_releases_the_brake() {
+    use daimon_core::engine::{GoalChange, HumanGoal};
+    for a in [Act::SessionResume, Act::SessionSet] {
+        let (mut s, sid) = held(Holder::Brake);
+        act(&mut s, a);
+        assert_eq!(goes_on(&mut s, &sid), 0, "{a:?}: the brake binds");
+        let t = s.t();
+        let r = s
+            .core
+            .human_goal(t, &c("c1"), HumanGoal::Show, human())
+            .unwrap();
+        assert!(r.braked && !r.goes_on, "{a:?}: told it is braked: {r:?}");
+        let t = s.t();
+        let r = s
+            .core
+            .human_goal(t, &c("c1"), HumanGoal::Resume, human())
+            .unwrap();
+        s.drain();
+        assert_eq!(r.change, GoalChange::Resumed, "{a:?}");
+        assert!(!r.braked, "{a:?}");
+        assert_eq!(goes_on(&mut s, &sid), 1, "{a:?}: one step, no duplicate");
+    }
+}

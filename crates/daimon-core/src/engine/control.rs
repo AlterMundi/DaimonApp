@@ -953,7 +953,11 @@ impl Core {
         let Some(mut g) = self.state.goals.get(conversation).cloned() else {
             return false;
         };
-        let braked = g.braked.take().is_some();
+        // The conversation's brake holds the goal too, marked on it or not
+        // (a session's resume or replacement takes the marker and keeps the
+        // spent counters).
+        let brake = self.brake_holds(conversation);
+        let braked = g.braked.take().is_some() || brake;
         let waited = g.waiting.take();
         let paused = g.status == GoalStatus::Paused;
         if !(paused || (g.status == GoalStatus::Active && (braked || waited.is_some()))) {
@@ -1083,11 +1087,16 @@ impl Core {
                     }
                     _ => GoalChange::NoGoal,
                 },
+                // The human's resume releases whatever holds the goal: a
+                // pause, the brake (its counters are started again) or a
+                // wait, whatever the goal's status says. Only a goal nothing
+                // holds is not paused.
                 HumanGoal::Resume => {
+                    let brake = core.brake_holds(conversation);
                     let lifted = before.as_ref().is_some_and(|g| {
                         g.status == GoalStatus::Paused
                             || (g.status == GoalStatus::Active
-                                && (g.braked.is_some() || g.waiting.is_some()))
+                                && (brake || g.braked.is_some() || g.waiting.is_some()))
                     });
                     match status {
                         Some(GoalStatus::Active | GoalStatus::Paused) if lifted => {
@@ -1115,9 +1124,14 @@ impl Core {
                 .get(conversation)
                 .is_some_and(|c| c.stop.is_some());
             let running = core.live_turn_of(conversation).is_some();
-            let goes_on = goal
+            let braked = goal
                 .as_ref()
-                .is_some_and(|g| g.status == GoalStatus::Active && g.waiting.is_none())
+                .is_some_and(|g| g.status == GoalStatus::Active)
+                && core.brake_holds(conversation);
+            let goes_on = !braked
+                && goal
+                    .as_ref()
+                    .is_some_and(|g| g.status == GoalStatus::Active && g.waiting.is_none())
                 && (core.resume.contains_key(conversation)
                     || goal.as_ref().and_then(|g| g.woken.as_ref()).is_some());
             Ok(GoalReport {
@@ -1125,6 +1139,7 @@ impl Core {
                 goal,
                 stopped,
                 running,
+                braked,
                 goes_on,
             })
         })
@@ -1578,6 +1593,12 @@ impl Core {
                 }
                 return;
             }
+        }
+        // As at a stop hook's request: with the harness's background work
+        // pending the goal parks until it ends (its end wakes it). A wait
+        // that just ended (its deadline, say) is not parked again.
+        if wake.is_none() && self.background_check(sid).is_err() {
+            return;
         }
         let turn = TurnId::new(self.next_id("t"));
         let place = self.home_address(conversation).map(|home| {
@@ -2828,6 +2849,9 @@ pub struct GoalReport {
     pub stopped: bool,
     /// A turn runs now.
     pub running: bool,
+    /// The loop brake holds the active goal: it goes on after the next
+    /// message, request or result, or the human's `/goal resume`.
+    pub braked: bool,
     /// The core will continue the goal (now, after the running turn, or
     /// after the conversation's Resume).
     pub goes_on: bool,

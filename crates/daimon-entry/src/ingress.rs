@@ -572,6 +572,8 @@ pub(crate) fn goal_answer(config: &Config, r: &GoalReport) -> String {
         .unwrap_or_default();
     let going = if r.stopped {
         " The conversation itself is stopped: send /resume too, and the goal goes on after it."
+    } else if r.braked {
+        " The loop brake holds it: /goal resume releases it, or it goes on after your next message."
     } else if r.running {
         " It goes on when the current turn ends."
     } else if r.goes_on {
@@ -586,16 +588,17 @@ pub(crate) fn goal_answer(config: &Config, r: &GoalReport) -> String {
         GoalChange::Shown => {
             let status = match goal.map(|g| g.status) {
                 Some(daimon_core::model::GoalStatus::Paused) => "paused",
+                _ if r.braked => "active, held by the loop brake",
                 _ => "active",
             };
             let waiting = goal
                 .and_then(|g| g.waiting.as_ref())
                 .map(|w| format!("\n{}", w.describe()))
                 .unwrap_or_default();
-            let next = if status == "paused" {
-                "/goal resume · /goal clear"
-            } else {
+            let next = if status == "active" {
                 "/goal pause · /goal clear"
+            } else {
+                "/goal resume · /goal clear"
             };
             format!(
                 "Goal: {status} (revision {revision}{paused_by})\n\nObjective: {objective}{waiting}\n\n{next} · /goal OBJECTIVE replaces it"

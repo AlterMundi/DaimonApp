@@ -1205,9 +1205,15 @@ fn stale_or_paused_goal(a: &AdapterSpec, p: &str, c: &Capabilities) -> Outcome {
         .events_after(0, 100_000)
         .map_err(|e| e.to_string())?;
     let refused_stale = events.iter().any(|(_, e)| matches!(&e.kind, daimon_core::events::EventKind::ContinuationDecided { decision, .. } if decision == "StaleRevision"));
+    // The new revision may go on first (a goal set goes on): then the old
+    // hook's request finds the conversation busy, or never comes.
+    let new_went_on = o
+        .turns
+        .iter()
+        .any(|t| t.continuation && t.conversation.as_str() == "c1" && t.goal_revision != old);
     ensure!(
-        refused_stale && stale == 0,
-        "a stale continuation was not refused ({stale} continuation turns)"
+        (refused_stale || new_went_on) && stale == 0,
+        "a stale continuation was not refused ({stale} continuation turns of the old revision)"
     );
     x.core()
         .pause_goal(Timestamp::now(), &ConversationId::new("c1"), &human)
