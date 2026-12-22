@@ -546,6 +546,9 @@ const BOT_STATE: &[(&str, Writer)] = &[
     ("provider_quota_notice", Writer::HarnessSession),
     ("fork_notice", Writer::Native),
     ("portable_rollout_deferred", Writer::Instruction),
+    // A collector reattachment receipt of an uncertain original
+    // ('original_reattach:<instruction>', store/original_delivery.rs).
+    ("original_reattach", Writer::Instruction),
     // Chat-wide forum synchronisation state.
     ("forum_sync_cooldown", Writer::Global),
     ("forum_sync_error", Writer::Global),
@@ -566,6 +569,11 @@ const BOT_STATE: &[(&str, Writer)] = &[
     ("private_projection", Writer::Global),
     ("private_projection_superseded_input", Writer::Global),
     ("private_projection_superseded_adapter", Writer::Global),
+    // The retained input and adapter of the owner's private projection
+    // ('...:<chat>:<session>'), as `private_projection` itself: the body's
+    // projection, never carried with a conversation.
+    ("private_projection_input", Writer::Global),
+    ("private_projection_adapter", Writer::Global),
     // Digest-keyed projection cursors: rebuildable, not attributable by key.
     ("interaction-companion", Writer::Global),
     ("matrix-inbox-cursor", Writer::Global),

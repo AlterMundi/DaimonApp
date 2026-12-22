@@ -39,6 +39,12 @@ use daimon_core::model::{
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
+mod closing;
+mod inventory;
+pub use closing::{Closing, closing_message};
+use inventory::recorded_human;
+pub use inventory::{CLOSED_BY_MOVE, Entry, Inventory, Label, Row, inventory};
+
 /// The M1 bundle format.
 pub const M1_FORMAT: &str = "daimon-continuity/1";
 
@@ -143,6 +149,240 @@ fn outcome(state: &str) -> &'static str {
     }
 }
 
+/// What the old store proves about the inputs of one conversation, read once:
+/// which turns completed, and which inputs became an instruction. "Settled"
+/// (answered) is given only with such a proof; without it an input arrives
+/// uncertain (told once, never replayed) or open, never silently closed.
+pub(crate) struct Proofs {
+    completed_turns: std::collections::HashSet<i64>,
+    /// The source of each Telegram update, and of each app input (`event_id`
+    /// of a `conversation` source). The old store writes a source and its
+    /// instruction in one transaction (`interaction.rs`, the instruction
+    /// insert), so a source proves its instruction exists, in this topic or
+    /// in the one it was routed to.
+    source_of_update: BTreeMap<i64, String>,
+    source_of_input: BTreeMap<String, String>,
+}
+
+impl Proofs {
+    pub(crate) fn of(m1: &Value) -> Self {
+        let completed_turns = table_rows(m1, "turns")
+            .into_iter()
+            .filter(|t| text(t.get("status")) == "completed")
+            .filter_map(|t| t.get("id").and_then(Value::as_i64))
+            .collect();
+        let mut source_of_update = BTreeMap::new();
+        let mut source_of_input = BTreeMap::new();
+        for src in table_rows(m1, "interaction_sources") {
+            let id = text(src.get("id"));
+            if let Some(update) = src.get("update_id").and_then(Value::as_i64) {
+                source_of_update.insert(update, id.clone());
+            }
+            if text(src.get("channel")).split(':').next() == Some("conversation") {
+                source_of_input.insert(text(src.get("event_id")), id);
+            }
+        }
+        Self {
+            completed_turns,
+            source_of_update,
+            source_of_input,
+        }
+    }
+
+    fn completed(&self, turn: Option<&Value>) -> bool {
+        turn.and_then(Value::as_i64)
+            .is_some_and(|t| self.completed_turns.contains(&t))
+    }
+}
+
+/// Settled with its proof, uncertain without.
+fn proven(proof: bool) -> &'static str {
+    if proof { "settled" } else { "uncertain" }
+}
+
+/// The outcome of an old-engine interaction instruction (`TransportPhase`).
+/// - `accepted`: the native session took it; answered only if its turn
+///   (`local_turn`) completed, else uncertain.
+/// - `cancelled` with `new_core_journal` (#1785): handed to the new core's
+///   journal, which owns it and delivers it under its key: `journaled`, not
+///   imported. `cancelled` with the closing act's `owner_retirement`
+///   (kind `closed_by_move`): closed by the move, not processed. Any other
+///   `cancelled` (an interrupt the native session
+///   confirmed, or a withdrawal before the submission fence) ended without
+///   an answer and is never run again: interrupted.
+/// - `rejected`: refused by the native side before work: refused.
+/// - `submitting`, `steering`, `uncertain`: may have reached the native
+///   session: uncertain, never replayed (C4).
+fn instruction_outcome(i: &Map<String, Value>, proofs: &Proofs) -> &'static str {
+    let doc = parsed(i.get("doc"));
+    match i.get("phase").and_then(Value::as_str).unwrap_or_default() {
+        "accepted" => proven(proofs.completed(doc.get("local_turn"))),
+        // The closing act's form: the old engine's own owner retirement,
+        // with the move's kind (scripts/continuity_close.py).
+        "cancelled" if doc["owner_retirement"]["kind"] == CLOSED_BY_MOVE => "closed",
+        "cancelled" if !doc["new_core_journal"].is_null() => "journaled",
+        "cancelled" => "interrupted",
+        "rejected" => "refused",
+        "submitting" | "steering" | "uncertain" => "uncertain",
+        "queued" => "queued",
+        "retained_unsent" => "retained_unsent",
+        _ => "unrepresented",
+    }
+}
+
+/// The outcome of a Telegram update (`incoming_updates.status`).
+/// - `settled`: its turn completed with an answer; checked against the turn.
+/// - `handled`: dispatched as an instruction, whose own phase carries the
+///   answer (a restart consults it): settled here only if its source row is
+///   in the bundle (written with that instruction), else uncertain.
+/// - `journaled`: the engine flag's journal owns it (not imported).
+/// - `stop_held`: held by a stop.
+fn update_outcome(u: &Map<String, Value>, proofs: &Proofs) -> &'static str {
+    let update = u.get("update_id").and_then(Value::as_i64).unwrap_or(0);
+    match u.get("status").and_then(Value::as_str).unwrap_or_default() {
+        "settled" => proven(proofs.completed(u.get("turn_id"))),
+        "handled" => proven(proofs.source_of_update.contains_key(&update)),
+        "journaled" => "journaled",
+        "stop_held" => "held",
+        "received" | "queued" => "queued",
+        "processing" | "answering" | "started" | "steering" | "undetermined" => "uncertain",
+        _ => "unrepresented",
+    }
+}
+
+/// The outcome of a DaimonApp input (`conversation_inputs.phase`).
+/// - `claude_replied`, `matrix_replied`, `answered`: an answer was recorded.
+/// - `accepted`, `foreground`, `settled`: answered only if its turn
+///   (`local_turn`) completed, else uncertain.
+/// - `routed`: now another topic's instruction; settled here only if its
+///   source row (written with that instruction) is in the bundle, else
+///   uncertain.
+/// - `journaled`: the new core's journal owns it (not imported).
+fn input_outcome(input: &Map<String, Value>, proofs: &Proofs) -> &'static str {
+    let id = text(input.get("id"));
+    match input
+        .get("phase")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+    {
+        "claude_replied" | "matrix_replied" | "answered" => "settled",
+        "accepted" | "foreground" | "settled" => proven(proofs.completed(input.get("local_turn"))),
+        "routed" => proven(proofs.source_of_input.contains_key(&id)),
+        "journaled" => "journaled",
+        "received" | "queued" | "pending" | "retained" => "queued",
+        "retained_unsent" => "retained_unsent",
+        "claude_rejected" => "refused",
+        "interruption" => "interrupted",
+        "uncertain"
+        | "preparation_unconfirmed"
+        | "foreground_captured"
+        | "matrix_received"
+        | "matrix_requested"
+        | "claude_unconfirmed"
+        | "sending"
+        | "steering"
+        | "general_delivery" => "uncertain",
+        _ => "unrepresented",
+    }
+}
+
+/// The outcome of a retained return (`engine_flag_returns.phase`).
+/// - `routed`: now an attributed input of the topic's route, carried as that
+///   instruction: settled here only if that instruction is in the bundle
+///   (`interaction_session_authors.flag_return`), else uncertain.
+/// - `submitted`: handed to a native turn whose outcome this row does not
+///   record: uncertain (a return the new engine wrote keeps its own phase
+///   from `engine_flag_return_meta`).
+/// - `refused` by the route before any work: kept unsent, retried (#1576).
+fn return_outcome(phase: &str, routed: bool) -> &'static str {
+    match phase {
+        "retained" | "handing" | "queued" => "queued",
+        "submitting" | "uncertain" | "submitted" => "uncertain",
+        "routed" => proven(routed),
+        "refused" => "retained_unsent",
+        _ => "unrepresented",
+    }
+}
+
+/// How the import maps every input of an M1 bundle, by origin, old state,
+/// the state it arrives in and its author label, and how many of each, with
+/// the count per label and what is still pending: the operator's read-only
+/// check before a move (`examples/census.rs`). It reads the one
+/// classification ([`inventory`]); nothing is written.
+#[must_use]
+pub fn census(m1: &Value) -> BTreeMap<String, usize> {
+    let inv = inventory(m1);
+    let mut out = BTreeMap::new();
+    for e in inv.entries.values() {
+        *out.entry(format!(
+            "{} | {} -> {} | {}",
+            e.origin,
+            e.old_state,
+            e.state,
+            e.label.kind()
+        ))
+        .or_insert(0) += 1;
+        *out.entry(format!("label | {}", e.label.kind()))
+            .or_insert(0) += 1;
+        if e.pending() {
+            *out.entry(format!("PENDING | {}", e.origin)).or_insert(0) += 1;
+        }
+    }
+    *out.entry("originals".into()).or_insert(0) += inv.entries.len();
+    for (_, status) in &inv.running {
+        *out.entry(format!("PENDING | turn {status}")).or_insert(0) += 1;
+    }
+    out
+}
+
+/// What is still to be done in the old store, by original id (and the turns
+/// still running): the move refuses while any is left, and names them. The
+/// closing act closes exactly these rows.
+#[must_use]
+pub fn pending(m1: &Value) -> Vec<Value> {
+    let inv = inventory(m1);
+    let instructions = table_rows(m1, "interaction_instructions");
+    let mut out: Vec<Value> = inv
+        .pending()
+        .into_iter()
+        .map(|(id, e)| {
+            // The row as exported, so the closing act closes exactly it: its
+            // session and the SHA-256 of its document.
+            let row = (e.row.table == "interaction_instructions")
+                .then(|| instructions.iter().find(|i| i.get("id") == Some(&e.row.key)))
+                .flatten();
+            let session = row.and_then(|i| i.get("session_id")).cloned().unwrap_or(Value::Null);
+            let doc = row.and_then(|i| i.get("doc")).and_then(Value::as_str).map_or(Value::Null, |d| {
+                Value::String(format!("{:x}", Sha256::digest(d.as_bytes())))
+            });
+            json!({"original": id, "origin": e.origin, "table": e.row.table,
+                   "key_column": e.row.key_column, "key": e.row.key, "column": e.row.column,
+                   "state": e.old_state, "session": session, "doc_sha256": doc,
+                   "label": e.label.kind(), "written": e.written,
+                   "line": e.text.lines().next().unwrap_or_default().chars().take(100).collect::<String>()})
+        })
+        .collect();
+    out.extend(inv.running.iter().map(|(r, status)| {
+        json!({"original": null, "origin": "turn", "table": r.table, "key_column": r.key_column,
+               "key": r.key, "column": r.column, "state": status, "session": null, "doc_sha256": null,
+               "label": null, "written": 0, "line": ""})
+    }));
+    out
+}
+
+/// The outcome of a delivery to the general (`general_deliveries.phase`):
+/// `delivered` into a turn is incorporated only if that turn
+/// (`local_turn`) completed, else uncertain.
+fn general_outcome(g: &Map<String, Value>, proofs: &Proofs) -> &'static str {
+    match g.get("phase").and_then(Value::as_str).unwrap_or_default() {
+        "delivered" => proven(proofs.completed(g.get("local_turn"))),
+        "retained_unsent" => "retained_unsent",
+        "received" | "queued" | "pending" | "retained" => "queued",
+        "uncertain" | "sending" | "submitting" => "uncertain",
+        _ => "unrepresented",
+    }
+}
+
 /// The one conversion of every time the old engine writes (crosscheck 7b),
 /// as milliseconds: an integer is Unix seconds (`requested_at`,
 /// `answered_at`), a text RFC 3339 (`updated_at`, `completed_at`); 0 when
@@ -198,14 +438,21 @@ fn uuid_millis(id: &str) -> u64 {
         .unwrap_or(0)
 }
 
-/// The human of a row (its id), or the conversation's.
-fn human_author(h: Option<&Value>, human: &str) -> Author {
-    Author::Human {
-        id: HumanId::new(
-            h.and_then(Value::as_i64)
-                .map_or_else(|| human.to_string(), |i| i.to_string()),
-        ),
-    }
+/// Who wrote an original whose author the old store did not record. An
+/// author is never inferred (not the conversation's human, not the target's):
+/// what the export does not prove stays unknown, and an unknown author has no
+/// human's authority.
+pub const UNKNOWN_AUTHOR: &str = "author unknown (the old engine recorded none)";
+
+/// The author a row recorded (a stop's, a consultation's): its human, or
+/// unknown. Never presumed.
+fn human_author(h: Option<&Value>) -> Author {
+    recorded_human(h).map_or_else(
+        || Label::Unknown.author(),
+        |id| Author::Human {
+            id: HumanId::new(id.to_string()),
+        },
+    )
 }
 
 /// The conversation's own internal return address.
@@ -229,46 +476,19 @@ fn put<T: serde::Serialize>(
     Ok(())
 }
 
-/// The author the old store recorded for an instruction's input, when it is
-/// not the human: `session_request from <chat:thread>`.
-fn instruction_author(bundle: &Value, input_id: &str) -> Option<String> {
-    let author = table_rows(bundle, "interaction_session_authors")
-        .into_iter()
-        .find(|a| text(a.get("input_id")) == input_id)
-        .map(|a| parsed(a.get("doc")))?;
-    let kind = author["kind"].as_str()?;
-    let session = &author["session"];
-    Some(
-        match (session["chat_id"].as_i64(), session["thread_id"].as_i64()) {
-            (Some(chat), Some(thread)) => format!("{kind} from {chat}:{thread}"),
-            _ => kind.to_string(),
-        },
-    )
-}
-
-/// The author of a turn: the instruction bound to it (`local_turn`) and the
-/// authorship of that instruction's input.
-fn turn_author(bundle: &Value, turn: Option<&Value>) -> Option<String> {
-    let turn = turn?.as_i64()?;
-    let i = table_rows(bundle, "interaction_instructions")
-        .into_iter()
-        .find(|i| parsed(i.get("doc"))["local_turn"].as_i64() == Some(turn))?;
-    instruction_author(bundle, &text(i.get("input_id")))
-}
-
 /// The continuity seed of the new native session: what the daimon was doing,
 /// from the conversation's history (C3).
-fn seed(bundle: &Value, archived: &str) -> String {
+fn seed(bundle: &Value, inv: &Inventory, archived: &str) -> String {
     let turns = table_rows(bundle, "turns");
     let mut out = format!(
         "Continuity seed: this conversation moved from the previous engine; its native session {archived} is archived read-only. {} earlier turns.",
         turns.len()
     );
     for t in turns.iter().rev().take(6).rev() {
-        // A turn a session request asked for keeps its author: the
-        // instruction bound to the turn and its recorded authorship. The
-        // words stay as written.
-        let who = turn_author(bundle, t.get("id")).unwrap_or_else(|| "human".into());
+        // The author label of the original bound to the turn (unknown
+        // when none is): never "human" without a proof. The words stay as
+        // written.
+        let who = inv.turn_label(t.get("id")).seed_name();
         let _ = write!(
             out,
             "\n- {who}: {}\n  answer: {}",
@@ -288,6 +508,7 @@ pub fn old_to_core(m1: &Value, target: &Target) -> Result<ConversationBundle, Br
         .as_i64()
         .ok_or_else(|| BridgeError::Missing("conversation.chat".into()))?;
     let thread = m1["conversation"]["thread"].as_i64().unwrap_or(0);
+    let inv = inventory(m1);
     let human = m1["conversation"]["human"]
         .as_i64()
         .map(|h| h.to_string())
@@ -344,7 +565,7 @@ pub fn old_to_core(m1: &Value, target: &Target) -> Result<ConversationBundle, Br
             native_session: None,
             revision: 1,
             state: SessionState::Opening,
-            seed: Some(seed(m1, old_native.as_deref().unwrap_or("(none)"))),
+            seed: Some(seed(m1, &inv, old_native.as_deref().unwrap_or("(none)"))),
             harness_version: None,
             identity: None,
             external_writes: false,
@@ -391,29 +612,14 @@ pub fn old_to_core(m1: &Value, target: &Target) -> Result<ConversationBundle, Br
     for u in table_rows(m1, "incoming_updates") {
         let payload = parsed(u.get("payload_json"));
         let m = &payload["message"];
-        // A journaled update belongs to the engine flag's journal, which the
-        // incoming engine takes from; importing it too would be a copy.
-        if m.is_null()
-            || m["from"]["is_bot"] == json!(true)
-            || u.get("status") == Some(&json!("journaled"))
-        {
-            continue;
-        }
-        let body = m["text"]
-            .as_str()
-            .or_else(|| m["caption"].as_str())
-            .unwrap_or_default()
-            .to_string();
-        if body.starts_with('/') {
-            continue;
-        }
         let update = u.get("update_id").and_then(Value::as_i64).unwrap_or(0);
+        // Only what the inventory counts: a person's message, not a command,
+        // not one the journal owns (the incoming engine takes it from there).
+        let Some(entry) = inv.entries.get(&format!("o-tg{update}")) else {
+            continue;
+        };
+        let body = entry.text.clone();
         // A voice clip's attributed transcript is its text (F13).
-        let transcript = table_rows(m1, "interaction_voice_inputs")
-            .into_iter()
-            .find(|v| v.get("update_id").and_then(Value::as_i64) == Some(update))
-            .and_then(|v| v.get("text").and_then(Value::as_str).map(str::to_owned));
-        let body = transcript.unwrap_or(body);
         let kind = if !m["voice"].is_null() {
             InputKind::VoiceTranscript
         } else if !m["document"].is_null() || m["photo"].as_array().is_some_and(|p| !p.is_empty()) {
@@ -424,7 +630,7 @@ pub fn old_to_core(m1: &Value, target: &Target) -> Result<ConversationBundle, Br
             InputKind::Text
         };
         let status = u.get("status").and_then(Value::as_str).unwrap_or_default();
-        let state_name = match outcome(status) {
+        let state_name = match entry.state {
             "held" if stop_op.is_none() => "interrupted",
             other => other,
         };
@@ -459,67 +665,60 @@ pub fn old_to_core(m1: &Value, target: &Target) -> Result<ConversationBundle, Br
         };
         // A private chat's answer is for its human only.
         let audience = if m["chat"]["type"] == "private" {
+            // A private chat is one person's: its id is theirs.
             Audience::Human {
                 id: HumanId::new(
                     m["from"]["id"]
                         .as_i64()
-                        .map_or_else(|| human.clone(), |i| i.to_string()),
+                        .or_else(|| m["chat"]["id"].as_i64())
+                        .unwrap_or_default()
+                        .to_string(),
                 ),
             }
         } else {
             Audience::Everyone
         };
         let id = OriginalId::new(format!("o-tg{update}"));
-        put(
-            &mut docs,
-            "original",
-            &id.0,
-            &Original {
-                id: id.clone(),
-                conversation: conv.clone(),
-                author: Author::Human {
-                    id: HumanId::new(
-                        m["from"]["id"]
-                            .as_i64()
-                            .map_or_else(|| human.clone(), |i| i.to_string()),
-                    ),
-                },
+        let o = Original {
+            id: id.clone(),
+            conversation: conv.clone(),
+            author: entry.label.author(),
+            surface: Surface::Telegram,
+            kind,
+            text: body,
+            attachments: Vec::new(),
+            return_address: ReturnAddress {
                 surface: Surface::Telegram,
-                kind,
-                text: body,
-                attachments: Vec::new(),
-                return_address: ReturnAddress {
-                    surface: Surface::Telegram,
-                    conversation: format!("{chat}:{thread}"),
-                    message: m["message_id"].as_i64().map(|i| i.to_string()),
-                },
-                audience: audience.clone(),
-                receipts: receipts.clone(),
-                obligation: Some(Obligation {
-                    owner: conv.clone(),
-                    state,
-                }),
-                refers_to: None,
-                consultation: None,
-                phase,
-                attempts: Vec::new(),
-                declined_by: Vec::new(),
-                wake: daimon_core::model::WakeClass::Evidence,
-                dedup: Some(format!("tg:{update}")),
-                envelope: Some(SurfaceEnvelope::telegram(&payload)),
-                commission: None,
+                conversation: format!("{chat}:{thread}"),
+                message: m["message_id"].as_i64().map(|i| i.to_string()),
             },
-        )?;
+            audience: audience.clone(),
+            receipts: receipts.clone(),
+            obligation: Some(Obligation {
+                owner: conv.clone(),
+                state,
+            }),
+            refers_to: None,
+            consultation: None,
+            phase,
+            attempts: Vec::new(),
+            declined_by: Vec::new(),
+            wake: daimon_core::model::WakeClass::Evidence,
+            dedup: Some(format!("tg:{update}")),
+            envelope: Some(SurfaceEnvelope::telegram(&payload)),
+            commission: None,
+        };
+        put(&mut docs, "original", &id.0, &o)?;
     }
     let address = format!("{chat}:{thread}");
-    carry_more(m1, &conv, &address, &human, &mut docs)?;
+    carry_more(m1, &conv, &address, &inv, &mut docs)?;
     // Stopped, also with nothing queued, confirmed as the old engine saw
     // it: nothing runs until the human resumes it (C8).
     let stop = stop_op.map(|s| {
         let at = Timestamp(uuid_millis(&text(s.get("id"))));
         StopRecord {
             confirmed_at: (text(s.get("phase")) == "stopped").then_some(at),
-            by: human_author(s.get("human"), &human),
+            by: human_author(s.get("human")),
             at,
             paused_goal: None,
         }
@@ -1205,7 +1404,8 @@ fn phase_of(outcome: &str, turn: &str) -> Result<(Phase, ObligationState), Bridg
             },
             ObligationState::Open,
         ),
-        "interrupted" | "refused" => (Phase::Interrupted, ObligationState::Released),
+        // Closed by the move, not processed (the closing act): history.
+        "interrupted" | "refused" | "closed" => (Phase::Interrupted, ObligationState::Released),
         // Held by a stop: queued, and the conversation carries the stop.
         "queued" | "held" => (Phase::Queued, ObligationState::Open),
         other => return Err(BridgeError::Unrepresented(format!("state {other}"))),
@@ -1273,10 +1473,9 @@ fn carry_more(
     m1: &Value,
     conv: &ConversationId,
     address: &str,
-    human: &str,
+    inv: &Inventory,
     docs: &mut BTreeMap<String, BTreeMap<String, Value>>,
 ) -> Result<(), BridgeError> {
-    let human_author = |h: Option<&Value>| human_author(h, human);
     for input in table_rows(m1, "conversation_inputs") {
         let id = text(input.get("id"));
         let doc = parsed(input.get("doc"));
@@ -1289,10 +1488,14 @@ fn carry_more(
         } else {
             InputKind::File
         };
+        // Journaled for the new core: its journal owns it (not imported).
+        let Some(entry) = inv.entries.get(&format!("o-web-{id}")) else {
+            continue;
+        };
         let o = original(
             conv,
             format!("o-web-{id}"),
-            human_author(input.get("human_id")),
+            entry.label.author(),
             Surface::Web,
             kind,
             text(doc.get("text")),
@@ -1302,44 +1505,18 @@ fn carry_more(
                 conversation: conv.0.clone(),
                 message: Some(id.clone()),
             },
-            outcome(
-                input
-                    .get("phase")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default(),
-            ),
+            entry.state,
             format!("web:{id}"),
         )?;
         put(docs, "original", &o.id.0.clone(), &o)?;
     }
     for i in table_rows(m1, "interaction_instructions") {
         let id = text(i.get("id"));
-        let doc = parsed(i.get("doc"));
-        let body = ["text", "instruction", "body", "prompt"]
-            .iter()
-            .find_map(|k| doc.get(*k).and_then(Value::as_str))
-            .unwrap_or_default()
-            .to_string();
-        // Its author as the old store recorded it (the requesting session),
-        // whenever the request was made (review r7).
-        // A session request it executes names its request (the obligation's
-        // id, review r8) and the requesting session.
-        let request = table_rows(m1, "interaction_session_requests")
-            .into_iter()
-            .find(|r| text(r.get("target_instruction")) == id);
-        // One with neither is the human's (crosscheck 7e: never a session's).
-        let name = match request {
-            Some(r) => Some(format!(
-                "session_request {} from {}:{}",
-                text(r.get("id")),
-                r.get("caller_chat")
-                    .and_then(Value::as_i64)
-                    .unwrap_or_default(),
-                r.get("caller_topic")
-                    .and_then(Value::as_i64)
-                    .unwrap_or_default()
-            )),
-            None => instruction_author(m1, &text(i.get("input_id"))),
+        // Handed to the new core's journal (#1785): the journal owns it and
+        // delivers it under its key; importing it too would be a copy that
+        // takes that key as already answered.
+        let Some(entry) = inv.entries.get(&format!("o-instr-{id}")) else {
+            continue;
         };
         // A return of a cross-session event (review r9) keeps the key the
         // live receiver uses, so a retry of the event finds it here.
@@ -1351,19 +1528,22 @@ fn carry_more(
                     .as_str()
                     .map(str::to_string)
             });
+        // Answered where a person wrote it only where the record proves it
+        // (the inventory's return); everything else stays internal.
+        let (surface, address) = entry
+            .ret
+            .clone()
+            .unwrap_or_else(|| (Surface::Internal, internal(conv)));
         let o = original(
             conv,
             format!("o-instr-{id}"),
-            name.map_or_else(
-                || human_author(i.get("human_id")),
-                |name| Author::Module { name },
-            ),
-            Surface::Internal,
+            entry.label.author(),
+            surface,
             InputKind::Text,
-            body,
+            entry.text.clone(),
             Vec::new(),
-            internal(conv),
-            outcome(i.get("phase").and_then(Value::as_str).unwrap_or_default()),
+            address,
+            entry.state,
             event.map_or_else(|| format!("instruction:{id}"), |e| format!("event:{e}")),
         )?;
         put(docs, "original", &o.id.0.clone(), &o)?;
@@ -1375,57 +1555,44 @@ fn carry_more(
         .into_iter()
         .map(|m| (text(m.get("dedup")), m))
         .collect();
-    let authors = table_rows(m1, "interaction_session_authors");
     for r in table_rows(m1, "engine_flag_returns") {
         let dedup = text(r.get("dedup"));
         let phase = text(r.get("phase"));
-        // Every phase the old engine writes, by name (review round 2): one
-        // not yet handed to a turn (`handing`, `queued` live only in the
-        // memory of the old process, which is at rest) is pending, as its own
-        // restart recovery makes it; `submitting` may have reached a turn:
-        // uncertain, never replayed (C4); any other phase stops the move.
-        let state = match phase.as_str() {
-            "retained" | "handing" | "queued" => "queued",
-            "submitting" | "uncertain" => "uncertain",
-            // `routed`: now an attributed input of the topic's route, carried
-            // as that instruction. `refused` by that route before any work:
-            // kept unsent, retried (#1576).
-            "submitted" | "routed" => "settled",
-            "refused" => "retained_unsent",
-            other => {
-                return Err(BridgeError::Unrepresented(format!(
-                    "return {dedup} in phase {other}"
-                )));
-            }
+        let m = meta.get(&dedup);
+        let id = m.map_or_else(
+            || format!("o-ret-{}", dedup.replace(':', "-")),
+            |m| text(m.get("id")),
+        );
+        let Some(entry) = inv.entries.get(&id) else {
+            continue;
         };
+        // Every phase the old engine writes, by name (review round 2); any
+        // other phase stops the move.
+        if entry.state == "unrepresented" {
+            return Err(BridgeError::Unrepresented(format!(
+                "return {dedup} in phase {phase}"
+            )));
+        }
         // Already admitted as a portable instruction (its own original)
         // while the row is still pending: a snapshot taken mid-way.
-        if state == "queued"
-            && authors
-                .iter()
-                .any(|a| parsed(a.get("doc"))["flag_return"] == dedup.as_str())
-        {
+        let routed = table_rows(m1, "interaction_session_authors")
+            .iter()
+            .any(|a| parsed(a.get("doc"))["flag_return"] == dedup.as_str());
+        if entry.state == "queued" && routed {
             return Err(BridgeError::Unsettled(format!(
                 "return {dedup} handed to its route"
             )));
         }
-        let m = meta.get(&dedup);
         let mut o = original(
             conv,
-            m.map_or_else(
-                || format!("o-ret-{}", dedup.replace(':', "-")),
-                |m| text(m.get("id")),
-            ),
-            m.and_then(|m| serde_json::from_value(parsed(m.get("producer"))).ok())
-                .unwrap_or_else(|| Author::Module {
-                    name: "return".into(),
-                }),
+            id,
+            entry.label.author(),
             Surface::Internal,
             InputKind::Text,
-            text(r.get("text")),
+            entry.text.clone(),
             Vec::new(),
             internal(conv),
-            state,
+            entry.state,
             dedup,
         )?;
         if let Some(m) = m.filter(|m| text(m.get("written")) == phase) {
@@ -1437,18 +1604,19 @@ fn carry_more(
     }
     for g in table_rows(m1, "general_deliveries") {
         let id = text(g.get("id"));
+        let Some(entry) = inv.entries.get(&format!("o-general-{id}")) else {
+            continue;
+        };
         let o = original(
             conv,
             format!("o-general-{id}"),
-            Author::Module {
-                name: text(g.get("kind")),
-            },
+            entry.label.author(),
             Surface::Internal,
             InputKind::Text,
-            text(g.get("body")),
+            entry.text.clone(),
             Vec::new(),
             internal(conv),
-            outcome(g.get("phase").and_then(Value::as_str).unwrap_or_default()),
+            entry.state,
             format!("general:{id}"),
         )?;
         put(docs, "original", &o.id.0.clone(), &o)?;
@@ -1716,7 +1884,8 @@ fn carry_back(
                 Back::Held => "stop_held",
                 Back::Carry => "retained",
             };
-            let doc = json!({"binding": "core-m4", "id": id, "text": o["text"]}).to_string();
+            let doc =
+                json!({"binding": "core-m4", "id": id, "text": o["text"].clone()}).to_string();
             let mut row = inputs.get(id).cloned().unwrap_or_else(|| {
                 obj(
                     &json!({"id": id, "human_id": human, "session_id": session, "native_thread": "",
@@ -1734,7 +1903,7 @@ fn carry_back(
             }
             if status == "retained" {
                 let doc = parsed(row.get("doc"));
-                let submit = json!({"binding": doc.get("binding").cloned().unwrap_or(json!("core-m4")), "id": id, "text": o["text"]});
+                let submit = json!({"binding": doc.get("binding").cloned().unwrap_or(json!("core-m4")), "id": id, "text": o["text"].clone()});
                 carry_web.push(json!({"id": id, "submit": submit.to_string()}));
             }
         } else if let Some(id) = dedup.strip_prefix("instruction:") {
@@ -1748,11 +1917,30 @@ fn carry_back(
             // too, with the topic's stop (`stop_back`); the old engine keeps
             // it unsent while that stop holds the topic and runs it once the
             // human lifts it.
+            // Accepted in the old store with no proof of its answer, so
+            // imported uncertain, and not touched here since (never offered
+            // to the harness, never answered): the old store's row stays as
+            // it is, with no outcome to reconcile.
+            let untouched = phase == "uncertain"
+                && o["attempts"].as_array().is_none_or(Vec::is_empty)
+                && answer_of(core, o["id"].as_str().unwrap_or_default()).is_empty();
+            if untouched
+                && table_rows(base, "interaction_instructions")
+                    .iter()
+                    .any(|r| text(r.get("id")) == id && text(r.get("phase")) == "accepted")
+            {
+                continue;
+            }
             let (back, turn) = back_of_instruction(core, bundle, o, &session, human, now)?;
             if let Some(back) = back {
                 let mut outcome = json!({"id": id, "phase": back, "turn": turn});
-                if turn.is_string() {
+                // An author the old engine never recorded goes back as none,
+                // never as a session's name (the old import matches it with
+                // the row's requester).
+                if turn.is_string() && o["author"]["name"] != UNKNOWN_AUTHOR {
                     outcome["author"] = o["author"]["name"].clone();
+                } else if turn.is_string() {
+                    outcome["author"] = Value::Null;
                 }
                 outcomes.push(outcome);
             } else {
@@ -1770,7 +1958,7 @@ fn carry_back(
             let back = back.unwrap_or("retained_unsent");
             cross.push(json!({"event": event, "request": event.split(':').next(),
                 "completed": event.split(':').nth(1) == Some("completed"), "executor": o["author"]["name"],
-                "text": o["text"], "phase": back, "turn": turn}));
+                "text": o["text"].clone(), "phase": back, "turn": turn}));
             if back == "retained_unsent" {
                 carry_instructions.push(json!(format!("cross:{event}")));
             }
@@ -1782,7 +1970,7 @@ fn carry_back(
             let state = ["submitted", "retained"][usize::from(retained)];
             let row = obj(
                 &json!({"dedup": dedup, "chat_id": chat, "thread_id": thread,
-                "human_id": human, "text": o["text"], "phase": state, "updated_at": old_time(now)}),
+                "human_id": human, "text": o["text"].clone(), "phase": state, "updated_at": old_time(now)}),
             );
             if bundle["tables"]["engine_flag_returns"].is_null() {
                 bundle["tables"]["engine_flag_returns"] = json!({
