@@ -622,20 +622,23 @@ impl FlagStore {
             .collect()
     }
 
-    /// Whether nothing of an obligation is work any more: it is withdrawn, or
+    /// Why nothing of an obligation is work any more, if so: it is withdrawn, or
     /// its consultation's request (#1728) is withdrawn, refused or closed,
     /// also when the obligation returned before the Stop, or an earlier
     /// version left it open for a request it had refused. It is not handed,
-    /// and an event of it is only evidence.
-    pub fn revoked(&self, obligation: &str) -> Result<bool, FlagError> {
-        Ok(self.conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM obligations o WHERE o.id = ?1 AND (o.state = 'withdrawn'
-                OR EXISTS(SELECT 1 FROM requests r WHERE r.requester = o.requester
-                    AND r.consultation = json_extract(o.author, '$.consultation')
-                    AND r.state IN ('withdrawn', 'refused', 'closed'))))",
+    /// and an event of it is only evidence. A refusal is named also once it
+    /// is read (`closed`) and when it withdrew the obligation.
+    pub fn revoked(&self, obligation: &str) -> Result<Option<String>, FlagError> {
+        let why = self.conn.query_row(
+            "SELECT CASE WHEN r.state IN ('refused', 'closed') THEN 'request refused'
+                WHEN 'withdrawn' IN (o.state, r.state) THEN 'request withdrawn' END
+             FROM obligations o LEFT JOIN requests r ON r.requester = o.requester
+                AND r.consultation = json_extract(o.author, '$.consultation')
+             WHERE o.id = ?1",
             params![obligation],
             |r| r.get(0),
-        )?)
+        );
+        Ok(why.optional()?.flatten())
     }
 
     /// One obligation by its id (review r11: a receiver reads exactly the
