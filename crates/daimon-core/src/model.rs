@@ -1530,6 +1530,11 @@ pub struct StopRecord {
     /// the human is told the conversation is stopping, not stopped.
     #[serde(default)]
     pub confirmed_at: Option<Timestamp>,
+    /// The goal revision this Stop paused (it was active when the Stop came):
+    /// the conversation's Resume resumes that goal too, unless it changed
+    /// since. A goal paused apart from the Stop stays paused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paused_goal: Option<u64>,
 }
 
 /// The identity the conversation is served as (a being in one embodiment).

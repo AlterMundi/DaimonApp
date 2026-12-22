@@ -679,6 +679,7 @@ impl Core {
                     by: by.clone(),
                     at: core.now,
                     confirmed_at: None,
+                    paused_goal: None,
                 });
                 core.put_conversation(conv.clone());
                 core.emit(EventKind::StopChanged {
@@ -686,7 +687,21 @@ impl Core {
                     stopped: true,
                 });
             }
+            let active = core
+                .state
+                .goals
+                .get(conversation)
+                .is_some_and(|g| g.status == GoalStatus::Active);
             core.pause_goal_inner(conversation, by);
+            if active {
+                // The goal this Stop paused: its Resume resumes it too.
+                let mut conv = core.conversation(conversation)?;
+                let revision = core.state.goals.get(conversation).map(|g| g.revision);
+                if let Some(stop) = conv.stop.as_mut() {
+                    stop.paused_goal = revision;
+                    core.put_conversation(conv);
+                }
+            }
             // What it asked for and was not started yet never starts.
             core.withdraw_topics(conversation);
             // A check out for its goal's wait is part of what may still run.
@@ -722,9 +737,11 @@ impl Core {
         Ok(())
     }
 
-    /// The human resumes a stopped conversation. The goal stays paused until
-    /// the human resumes it too. Refused until the stop is confirmed: what was
-    /// stopped may still run.
+    /// The human resumes a stopped conversation. A goal this Stop paused is
+    /// resumed with it (it goes on as a resumed goal does), recorded as the
+    /// Stop's author's, who decided both; a goal paused apart from the Stop,
+    /// or changed since, stays as it is. Refused until the stop is confirmed:
+    /// what was stopped may still run.
     pub fn resume(
         &mut self,
         now: Timestamp,
@@ -733,13 +750,19 @@ impl Core {
         self.run(now, |core| {
             let mut conv = core.conversation(conversation)?;
             core.still_stopping(&conv)?;
-            if conv.stop.take().is_some() {
+            if let Some(stop) = conv.stop.take() {
                 conv.automatic = crate::model::Automatic::default();
                 core.put_conversation(conv);
                 core.emit(EventKind::StopChanged {
                     conversation: conversation.clone(),
                     stopped: false,
                 });
+                let ours = core.state.goals.get(conversation).is_some_and(|g| {
+                    g.status == GoalStatus::Paused && Some(g.revision) == stop.paused_goal
+                });
+                if ours {
+                    core.resume_goal_inner(conversation, stop.by, true);
+                }
             }
             Ok(())
         })
@@ -889,41 +912,179 @@ impl Core {
         by: Author,
     ) -> Result<(), CoreError> {
         self.run(now, |core| {
-            if let Some(mut g) = core.state.goals.get(conversation).cloned() {
-                let braked = g.braked.take().is_some();
-                // A human's resume of a waiting goal ends the wait: go on now.
-                let waited = g.waiting.take();
-                core.outside_input(conversation, &by);
-                if g.status == GoalStatus::Paused
-                    || (g.status == GoalStatus::Active && (braked || waited.is_some()))
-                {
-                    g.status = GoalStatus::Active;
-                    g.paused_by = None;
-                    g.revision += 1;
-                    g.updated_by = by;
-                    g.updated_at = core.now;
-                    let (session, revision) = (g.session.clone(), g.revision);
-                    core.put_goal(g);
-                    core.emit(EventKind::GoalChanged {
-                        conversation: conversation.clone(),
-                        revision,
+            // The brake is read before the human's input lifts it.
+            let input = by.clone();
+            core.resume_goal_inner(conversation, by, true);
+            core.outside_input(conversation, &input);
+            Ok(())
+        })
+    }
+
+    /// A goal that is paused, waits or was braked goes on, at a new
+    /// revision; true when it changed. Whoever resumes it (the human, or the
+    /// session itself, which manages its own goal: Nicolás, 2026-12-22).
+    /// `beside_turn`: continue it also when a turn runs (the human's resume:
+    /// that turn's stop hook, if it asks, takes it). The session's own call
+    /// comes from a turn whose stop hook continues the goal: only an idle
+    /// conversation needs the core's continuation then.
+    fn resume_goal_inner(
+        &mut self,
+        conversation: &ConversationId,
+        by: Author,
+        beside_turn: bool,
+    ) -> bool {
+        let Some(mut g) = self.state.goals.get(conversation).cloned() else {
+            return false;
+        };
+        let braked = g.braked.take().is_some();
+        // A resume of a waiting goal ends the wait: go on now.
+        let waited = g.waiting.take();
+        let paused = g.status == GoalStatus::Paused;
+        if !(paused || (g.status == GoalStatus::Active && (braked || waited.is_some()))) {
+            return false;
+        }
+        g.status = GoalStatus::Active;
+        g.paused_by = None;
+        g.revision += 1;
+        g.updated_by = by;
+        g.updated_at = self.now;
+        let (session, revision) = (g.session.clone(), g.revision);
+        self.put_goal(g);
+        self.emit(EventKind::GoalChanged {
+            conversation: conversation.clone(),
+            revision,
+        });
+        self.sync_goal(&session);
+        if let Some(wait) = waited {
+            // The goal goes on now, on every harness: no stop hook of an
+            // idle one would ask for it.
+            self.cancel_checks(conversation);
+            self.oblige(
+                conversation,
+                "a person resumed the goal",
+                &wait.reason,
+                self.now,
+                false,
+            );
+        } else if paused && (beside_turn || self.live_turn_of(conversation).is_none()) {
+            // A paused goal goes on too, on every harness: an idle one has no
+            // stop hook left to ask for it, so the core continues it once the
+            // conversation may run (after a Resume of a stopped one, after
+            // the running turn, after a restart: the wake is stored). With a
+            // turn running, the stop hook's own continuation takes the wake,
+            // so it never runs twice.
+            self.go_on(conversation, "the goal was resumed", "it was paused");
+        }
+        true
+    }
+
+    /// The core continues the conversation's active goal once it may run
+    /// (a stored wake): with a turn running, that turn's stop hook takes it.
+    fn go_on(&mut self, conversation: &ConversationId, evidence: &str, reason: &str) {
+        let live = self.live_turn_of(conversation).is_some();
+        self.oblige(conversation, evidence, reason, self.now, live);
+    }
+
+    /// Shows a change the session made to its own goal in the conversation,
+    /// once, in the change's own write: visibility is the control.
+    fn show_goal_change(&mut self, conversation: &ConversationId, what: &str) {
+        let Some(g) = self.state.goals.get(conversation) else {
+            return;
+        };
+        let text = format!(
+            "The session {what} the goal (revision {}). Objective: {}",
+            g.revision, g.objective
+        );
+        self.notice_home(conversation, Vec::new(), text);
+    }
+
+    /// The conversation's goal, as stored (also a paused or completed one).
+    pub fn goal(&self, conversation: &ConversationId) -> Option<&Goal> {
+        self.state.goals.get(conversation)
+    }
+
+    /// A person's goal command from a surface (`/goal`, `/goal pause|resume|clear`,
+    /// `/goal OBJECTIVE`), applied as that person (`by`, verified by the
+    /// entry). Setting a goal starts it, as resuming one does: the core
+    /// continues it once the conversation may run. Returns what it did and
+    /// what the person needs to know about it, for the answer.
+    pub fn human_goal(
+        &mut self,
+        now: Timestamp,
+        conversation: &ConversationId,
+        op: HumanGoal,
+        by: Author,
+    ) -> Result<GoalReport, CoreError> {
+        self.run(now, |core| {
+            core.conversation(conversation)?;
+            let before = core.state.goals.get(conversation).cloned();
+            let status = before.as_ref().map(|g| g.status);
+            let change = match op {
+                HumanGoal::Show => match status {
+                    Some(GoalStatus::Active | GoalStatus::Paused) => GoalChange::Shown,
+                    _ => GoalChange::NoGoal,
+                },
+                HumanGoal::Set(objective) => {
+                    core.set_goal(now, conversation, objective, by.clone())?;
+                    core.go_on(
+                        conversation,
+                        "a person set this goal",
+                        "it was not started yet",
+                    );
+                    GoalChange::Set
+                }
+                HumanGoal::Pause => match status {
+                    Some(GoalStatus::Active) => {
+                        core.pause_goal(now, conversation, &by)?;
+                        GoalChange::Paused
+                    }
+                    Some(GoalStatus::Paused) => GoalChange::NotActive,
+                    _ => GoalChange::NoGoal,
+                },
+                HumanGoal::Resume => {
+                    let lifted = before.as_ref().is_some_and(|g| {
+                        g.status == GoalStatus::Paused
+                            || (g.status == GoalStatus::Active
+                                && (g.braked.is_some() || g.waiting.is_some()))
                     });
-                    core.sync_goal(&session);
-                    // The goal goes on now, on every harness: no stop hook
-                    // of an idle one would ask for it.
-                    if let Some(wait) = waited {
-                        core.cancel_checks(conversation);
-                        core.oblige(
-                            conversation,
-                            "a person resumed the goal",
-                            &wait.reason,
-                            core.now,
-                            false,
-                        );
+                    match status {
+                        Some(GoalStatus::Active | GoalStatus::Paused) if lifted => {
+                            core.resume_goal(now, conversation, by)?;
+                            GoalChange::Resumed
+                        }
+                        Some(GoalStatus::Active) => GoalChange::NotPaused,
+                        _ => GoalChange::NoGoal,
                     }
                 }
-            }
-            Ok(())
+                HumanGoal::Clear => match status {
+                    Some(GoalStatus::Active | GoalStatus::Paused) => {
+                        core.outside_input(conversation, &by);
+                        core.cancel_checks(conversation);
+                        core.clear_goal_inner(conversation, by);
+                        GoalChange::Cleared
+                    }
+                    _ => GoalChange::NoGoal,
+                },
+            };
+            let goal = core.state.goals.get(conversation).cloned();
+            let stopped = core
+                .state
+                .conversations
+                .get(conversation)
+                .is_some_and(|c| c.stop.is_some());
+            let running = core.live_turn_of(conversation).is_some();
+            let goes_on = goal
+                .as_ref()
+                .is_some_and(|g| g.status == GoalStatus::Active && g.waiting.is_none())
+                && (core.resume.contains_key(conversation)
+                    || goal.as_ref().and_then(|g| g.woken.as_ref()).is_some());
+            Ok(GoalReport {
+                change,
+                goal,
+                stopped,
+                running,
+                goes_on,
+            })
         })
     }
 
@@ -1554,9 +1715,10 @@ impl Core {
         }
         // A continuation works for the goal revision it was opened for, as
         // Prepared checks (review of #1798, round 4): once the goal was
-        // replaced or cleared while it ran, none of its calls sets, clears or
-        // parks the goal. The turn that runs decides, whatever turn the call
-        // names. Its own change of the goal is its revision from then on.
+        // replaced or cleared while it ran, none of its calls sets, clears,
+        // pauses or parks the goal by mistake. Its way out: `goal_get` reads
+        // the current goal and `goal_resume` adopts it for this turn (it is
+        // never refused), after which every call acts on it.
         let stale_goal = live.as_ref().and_then(|t| match t.kind {
             TurnKind::Continuation { goal_revision } => {
                 let current = self.state.goals.get(&conv.id).map(|g| g.revision);
@@ -1570,17 +1732,19 @@ impl Core {
                 ControllerOp::GoalSet { .. }
                     | ControllerOp::GoalWait { .. }
                     | ControllerOp::GoalClear
+                    | ControllerOp::GoalPause
             )
         {
             return refused(ControllerRefusal::GoalChanged);
         }
-        // A pause is the human's: the session neither replaces nor closes a
-        // paused goal, it waits for the decision to resume it.
-        let goal_paused = self
-            .state
-            .goals
-            .get(&conv.id)
-            .is_some_and(|g| g.status == GoalStatus::Paused);
+        // The session manages its own goal with full independence, whatever
+        // its state and whoever paused or changed it, from any turn of this
+        // conversation (Nicolás, 2026-12-22): every change records its real
+        // author and is shown to the human once. Only the human's Stop of the
+        // conversation (above) holds it.
+        let session_author = Author::Conversation {
+            id: conv.id.clone(),
+        };
         let ok =
             |goal: Option<GoalView>, consultation: Option<ConsultationId>| ControllerReply::Ok {
                 goal,
@@ -1590,21 +1754,43 @@ impl Core {
         match op {
             ControllerOp::GoalGet => ok(Some(goal_view(self.state.goals.get(&conv.id))), None),
             ControllerOp::GoalSet { objective } => {
-                if goal_paused {
-                    return refused(ControllerRefusal::Paused);
-                }
-                match self.set_goal_inner(
-                    &conv.id,
-                    objective,
-                    Author::Conversation {
-                        id: conv.id.clone(),
-                    },
-                ) {
-                    Ok(view) => {
+                match self.set_goal_inner(&conv.id, objective, session_author) {
+                    Ok(_) => {
                         self.continuation_follows(live.as_ref(), &conv.id);
-                        ok(Some(view), None)
+                        if live.is_none() {
+                            // From outside any turn: nothing else would
+                            // continue it (a turn's own stop hook does).
+                            self.go_on(&conv.id, "the session set this goal", "it was just set");
+                        }
+                        self.show_goal_change(&conv.id, "set");
+                        ok(Some(goal_view(self.state.goals.get(&conv.id))), None)
                     }
                     Err(_) => refused(ControllerRefusal::StaleCapability),
+                }
+            }
+            ControllerOp::GoalPause => {
+                let active = self
+                    .state
+                    .goals
+                    .get(&conv.id)
+                    .is_some_and(|g| g.status == GoalStatus::Active);
+                if !active {
+                    return refused(ControllerRefusal::NoGoal);
+                }
+                self.pause_goal_inner(&conv.id, &session_author);
+                self.continuation_follows(live.as_ref(), &conv.id);
+                self.show_goal_change(&conv.id, "paused");
+                ok(Some(goal_view(self.state.goals.get(&conv.id))), None)
+            }
+            ControllerOp::GoalResume => {
+                if self.resume_goal_inner(&conv.id, session_author, false) {
+                    self.show_goal_change(&conv.id, "resumed");
+                }
+                // The turn works for the current goal from now on.
+                self.continuation_follows(live.as_ref(), &conv.id);
+                match self.state.goals.get(&conv.id) {
+                    Some(g) if g.status == GoalStatus::Active => ok(Some(goal_view(Some(g))), None),
+                    _ => refused(ControllerRefusal::NoGoal),
                 }
             }
             ControllerOp::GoalWait {
@@ -1613,22 +1799,46 @@ impl Core {
                 deadline_ms,
                 every_ms,
             } => {
-                if goal_paused {
-                    return refused(ControllerRefusal::Paused);
+                // A paused goal is resumed to wait: waiting is an active
+                // goal's state.
+                let paused = self
+                    .state
+                    .goals
+                    .get(&conv.id)
+                    .is_some_and(|g| g.status == GoalStatus::Paused);
+                if paused {
+                    let mut g = self.state.goals[&conv.id].clone();
+                    g.status = GoalStatus::Active;
+                    g.paused_by = None;
+                    g.revision += 1;
+                    g.updated_by = session_author;
+                    g.updated_at = self.now;
+                    let (session, revision) = (g.session.clone(), g.revision);
+                    self.put_goal(g);
+                    self.emit(EventKind::GoalChanged {
+                        conversation: conv.id.clone(),
+                        revision,
+                    });
+                    self.sync_goal(&session);
+                    self.continuation_follows(live.as_ref(), &conv.id);
                 }
-                self.goal_wait(&conv.id, &reason, on, deadline_ms, every_ms)
+                let reply = self.goal_wait(&conv.id, &reason, on, deadline_ms, every_ms);
+                if paused && matches!(reply, ControllerReply::Ok { .. }) {
+                    self.show_goal_change(&conv.id, "resumed, to wait,");
+                }
+                reply
             }
             ControllerOp::GoalClear => {
-                if goal_paused {
-                    return refused(ControllerRefusal::Paused);
-                }
-                let view = self.clear_goal_inner(
-                    &conv.id,
-                    Author::Conversation {
-                        id: conv.id.clone(),
-                    },
-                );
+                let live_goal = self
+                    .state
+                    .goals
+                    .get(&conv.id)
+                    .is_some_and(|g| g.status != GoalStatus::Complete);
+                let view = self.clear_goal_inner(&conv.id, session_author);
                 self.continuation_follows(live.as_ref(), &conv.id);
+                if live_goal {
+                    self.show_goal_change(&conv.id, "cleared");
+                }
                 ok(Some(view), None)
             }
             ControllerOp::Consult {
@@ -2498,4 +2708,56 @@ fn return_of(state: &ConsultationState) -> Option<&OriginalId> {
             Some(original)
         }
     }
+}
+
+/// A person's goal command ([`Core::human_goal`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HumanGoal {
+    /// `/goal`: what the goal is.
+    Show,
+    /// `/goal OBJECTIVE`: sets (or replaces) the goal and starts it.
+    Set(String),
+    /// `/goal pause`.
+    Pause,
+    /// `/goal resume`: a paused goal, or one that waits or was braked, goes on.
+    Resume,
+    /// `/goal clear`.
+    Clear,
+}
+
+/// What a person's goal command did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GoalChange {
+    /// Shown; nothing changed.
+    Shown,
+    /// Set, at a new revision.
+    Set,
+    /// Paused, at a new revision.
+    Paused,
+    /// Not paused: it was not active (already paused).
+    NotActive,
+    /// Resumed, at a new revision.
+    Resumed,
+    /// Not resumed: nothing was paused, waiting or braked.
+    NotPaused,
+    /// Cleared, at a new revision.
+    Cleared,
+    /// There is no goal (none, or a completed one); nothing changed.
+    NoGoal,
+}
+
+/// The outcome of [`Core::human_goal`], for the answer to the person.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GoalReport {
+    /// What it did.
+    pub change: GoalChange,
+    /// The goal after it.
+    pub goal: Option<Goal>,
+    /// The conversation itself is stopped: nothing runs until its Resume.
+    pub stopped: bool,
+    /// A turn runs now.
+    pub running: bool,
+    /// The core will continue the goal (now, after the running turn, or
+    /// after the conversation's Resume).
+    pub goes_on: bool,
 }

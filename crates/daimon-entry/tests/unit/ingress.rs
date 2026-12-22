@@ -209,7 +209,7 @@ fn the_old_engines_recognition_is_applied_as_it_is() {
 #[test]
 fn unknown_commands_are_answered_and_never_stop() {
     let c = config();
-    for text in ["/status", "/pause@bot", "/goal ship it"] {
+    for text in ["/status", "/pause@bot", "/fork"] {
         for kind in [IngressKind::Human, IngressKind::Control] {
             let got = item(&c, &entry(EntryPoint::Telegram, kind, update(text)));
             assert!(
@@ -930,4 +930,257 @@ fn a_harvest_question_is_the_harvests_routine_and_internal() {
         }
     );
     assert_eq!(o.wake, WakeClass::Evidence);
+}
+
+fn telegram_goal(args: &str, from: Option<i64>) -> Item {
+    let mut u = recognized_update(
+        &format!("/goal {args}"),
+        json!({"command": "/goal", "args": args}),
+    );
+    match from {
+        Some(id) => u["message"]["from"]["id"] = json!(id),
+        None => {
+            u["message"].as_object_mut().map(|m| m.remove("from"));
+        }
+    }
+    item(
+        &config(),
+        &entry(EntryPoint::Telegram, IngressKind::Control, u),
+    )
+}
+
+/// `/goal` reads its arguments as the old engine does: trimmed, keywords in
+/// any case, the old clear aliases, `edit OBJECTIVE`; `edit` alone is told.
+#[test]
+fn goal_arguments_are_read_as_the_old_engine_reads_them() {
+    let goal = |args: &str| match telegram_goal(args, Some(100)) {
+        Item::Goal { op, author, .. } => {
+            assert_eq!(author, Some(crate::human(&config())));
+            Ok(op)
+        }
+        Item::Tell(_, text) => Err(text),
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(goal(""), Ok(HumanGoal::Show));
+    assert_eq!(goal("pause"), Ok(HumanGoal::Pause));
+    assert_eq!(goal("Resume"), Ok(HumanGoal::Resume));
+    for clear in ["clear", "stop", "off", "reset", "none", "CANCEL"] {
+        assert_eq!(goal(clear), Ok(HumanGoal::Clear), "{clear}");
+    }
+    assert_eq!(goal("ship it"), Ok(HumanGoal::Set("ship it".into())));
+    assert_eq!(goal("edit  ship it "), Ok(HumanGoal::Set("ship it".into())));
+    assert!(goal("edit").is_err_and(|t| t.contains("Nothing was changed")));
+    assert!(goal(&"x".repeat(4_001)).is_err());
+}
+
+/// Only the paired human changes the goal; another person, or a sender the
+/// door did not carry, is told where they asked and nothing changes. Anyone
+/// may see it. From the app: the sender the item names, never a default.
+#[test]
+fn only_the_paired_human_changes_the_goal() {
+    let c = config();
+    let topic = home(&c, Some(41));
+    for other in [Some(999), None] {
+        for args in ["resume", "pause", "clear", "ship it"] {
+            let got = telegram_goal(args, other);
+            assert!(
+                matches!(&got, Item::Tell(at, text) if *at == topic && text.starts_with("Only the paired human")),
+                "{other:?} {args}: {got:?}"
+            );
+        }
+        assert!(matches!(
+            telegram_goal("", other),
+            Item::Goal {
+                op: HumanGoal::Show,
+                ..
+            }
+        ));
+    }
+    let web = |kind, payload: Value| item(&c, &entry(EntryPoint::Web, kind, payload));
+    for (kind, payload) in [
+        (
+            IngressKind::Control,
+            json!({"op": "goal", "args": "resume", "author": "100", "client_id": "w1"}),
+        ),
+        (
+            IngressKind::Human,
+            json!({"text": "/goal resume", "author": 100, "client_id": "w2"}),
+        ),
+        (
+            IngressKind::Human,
+            json!({"text": "/GOAL   resume ", "author": 100, "client_id": "w3"}),
+        ),
+    ] {
+        let got = web(kind, payload.clone());
+        assert!(
+            matches!(&got, Item::Goal { op: HumanGoal::Resume, reply, .. } if reply.surface == Surface::Web),
+            "{payload}: {got:?}"
+        );
+    }
+    for (kind, payload) in [
+        (
+            IngressKind::Control,
+            json!({"op": "goal", "args": "resume", "author": "999", "client_id": "w4"}),
+        ),
+        (
+            IngressKind::Control,
+            json!({"op": "goal", "args": "resume", "client_id": "w5"}),
+        ),
+        (
+            IngressKind::Human,
+            json!({"text": "/goal resume", "client_id": "w6"}),
+        ),
+    ] {
+        let got = web(kind, payload.clone());
+        assert!(matches!(&got, Item::Tell(..)), "{payload}: {got:?}");
+    }
+    // Another entry point does not speak for the human.
+    assert!(matches!(
+        item(
+            &c,
+            &entry(
+                EntryPoint::Matrix,
+                IngressKind::Control,
+                json!({"op": "goal", "args": "resume", "author": "100", "client_id": "m1"})
+            )
+        ),
+        Item::Refused(_)
+    ));
+}
+
+/// Applied as the entry applies it (once per journal item, also when the
+/// item is applied again after a crash): the real result, answered where it
+/// was asked; the conversation's Resume says what became of its goal.
+#[test]
+fn goal_commands_are_answered_once_with_what_they_did() {
+    let c = config();
+    let store = daimon_core::store::Store::memory().unwrap_or_else(|e| panic!("{e}"));
+    let mut core = daimon_core::engine::Core::open(
+        store,
+        crate::core_config(&c),
+        daimon_core::ids::Timestamp(1_000),
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+    crate::prepare(&mut core, &c, None).unwrap_or_else(|e| panic!("{e}"));
+    let conv = ConversationId::new(&c.conversation.id);
+    let mut at = 2_000;
+    let mut run = |core: &mut daimon_core::engine::Core, key: &str, what: Item| -> Vec<String> {
+        at += 1_000;
+        let before = core.observe().deliveries.len();
+        let now = daimon_core::ids::Timestamp(at);
+        match what {
+            Item::Goal { author, op, reply } => core.apply_once(now, key, |core, now| {
+                apply_goal(core, now, &c, &conv, op, author, reply)
+            }),
+            Item::Control(op) if op == "resume" => core.apply_once(now, key, |core, now| {
+                resume_and_tell_goal(core, now, &conv, &crate::human(&c), home(&c, Some(41)))
+            }),
+            Item::Control(op) => core.apply_once(now, key, |core, now| {
+                control(core, now, &conv, &op, &crate::human(&c))
+            }),
+            other => panic!("{other:?}"),
+        }
+        .unwrap_or_else(|e| panic!("{e}"));
+        core.observe().deliveries[before..]
+            .iter()
+            .map(|d| d.text.clone())
+            .collect()
+    };
+    let told = run(&mut core, "j1", telegram_goal("", Some(100)));
+    assert!(
+        told == ["No goal is set. /goal OBJECTIVE sets one. Nothing was changed."],
+        "{told:?}"
+    );
+    let told = run(&mut core, "j2", telegram_goal("resume", Some(100)));
+    assert!(told[0].starts_with("No goal is set"), "{told:?}");
+    // No session is open in this unit core: told, nothing set.
+    let told = run(&mut core, "j3", telegram_goal("ship it", Some(100)));
+    assert!(told.len() == 1, "{told:?}");
+    // The same journal item again (a crash after it was applied): nothing more.
+    let told = run(&mut core, "j3", telegram_goal("ship it", Some(100)));
+    assert!(told.is_empty(), "{told:?}");
+}
+
+/// The answer names the revision, who paused it, and what holds the goal.
+#[test]
+fn the_goal_answers_say_what_happened() {
+    use daimon_core::engine::{GoalChange, GoalReport};
+    use daimon_core::model::{Goal, GoalStatus, Spend};
+    let c = config();
+    let goal = |status, paused_by: Option<Author>| Goal {
+        conversation: ConversationId::new("100:8"),
+        session: daimon_core::ids::SessionId::new("s"),
+        objective: "ship it".into(),
+        revision: 7,
+        status,
+        paused_by,
+        budget: None,
+        accounting: Spend::default(),
+        native_goal_ref: None,
+        updated_by: crate::human(&c),
+        updated_at: daimon_core::ids::Timestamp(1),
+        braked: None,
+        waiting: None,
+        woken: None,
+    };
+    let report = |change, g, stopped, running, goes_on| GoalReport {
+        change,
+        goal: Some(g),
+        stopped,
+        running,
+        goes_on,
+    };
+    let a = |r| goal_answer(&c, &r);
+    let shown = a(report(
+        GoalChange::Shown,
+        goal(GoalStatus::Paused, Some(crate::human(&c))),
+        false,
+        false,
+        false,
+    ));
+    assert!(
+        shown.contains("paused (revision 7, paused by the paired human)")
+            && shown.contains("/goal resume"),
+        "{shown}"
+    );
+    assert_eq!(
+        a(report(
+            GoalChange::Resumed,
+            goal(GoalStatus::Active, None),
+            false,
+            false,
+            true
+        )),
+        "Goal resumed at revision 7. It goes on now."
+    );
+    assert!(
+        a(report(
+            GoalChange::Resumed,
+            goal(GoalStatus::Active, None),
+            true,
+            false,
+            true
+        ))
+        .contains("send /resume too")
+    );
+    assert!(
+        a(report(
+            GoalChange::Resumed,
+            goal(GoalStatus::Active, None),
+            false,
+            true,
+            true
+        ))
+        .contains("when the current turn ends")
+    );
+    assert!(
+        a(report(
+            GoalChange::NotPaused,
+            goal(GoalStatus::Active, None),
+            false,
+            false,
+            false
+        ))
+        .starts_with("Nothing was paused")
+    );
 }

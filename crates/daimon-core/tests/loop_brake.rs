@@ -155,11 +155,34 @@ fn paced(s: &mut Sim, sid: &SessionId, n: u32, ran_tool: Option<bool>, ms: u64) 
     }
 }
 
-/// The session replaces its goal from outside any turn.
+/// The session replaces its goal from outside any turn. The core continues
+/// it at once on the idle conversation (nothing else would): that first
+/// step runs here, as work, so the counts that follow are the test's.
 fn set_own_goal(s: &mut Sim) {
     let objective = "my own idea".into();
     let reply = by_token(s, ControllerOp::GoalSet { objective });
     assert!(matches!(reply, ControllerReply::Ok { .. }), "{reply:?}");
+    let sid = s.obs().conversations[0].session.clone().unwrap();
+    let Some((turn, _)) = s.take_prepare(&sid) else {
+        return;
+    };
+    s.event(&sid, AdapterEvent::Prepared { turn: turn.clone() });
+    let _ = s.take_request(&sid, |r| matches!(r, Request::Commit { .. }));
+    s.event(
+        &sid,
+        AdapterEvent::Outcome {
+            turn,
+            result: TurnResult::Completed {
+                parts: vec![ResultPart {
+                    text: "started on my own idea".into(),
+                    audience: None,
+                }],
+                files: Vec::new(),
+            },
+            ran_tool: Some(true),
+            stopped_early: None,
+        },
+    );
 }
 
 fn paused(s: &Sim) -> Option<String> {
@@ -759,11 +782,11 @@ fn a_pause_with_no_home_is_told_at_the_first_message() {
     }
 }
 
-/// The human stopped a braked goal: the session can neither replace it nor
-/// close it and set another, and it runs again only once the human resumes
-/// the goal itself.
+/// The human stopped a braked goal: while stopped the session changes
+/// nothing; the human's Resume resumes the goal its Stop paused (and starts
+/// the count again), and the session manages it again.
 #[test]
-fn a_session_does_not_undo_the_humans_pause() {
+fn a_stop_holds_the_session_until_the_human_resumes() {
     let mut s = sim(caps());
     let sid = with_goal(&mut s);
     continue_times(&mut s, &sid, LIMIT);
@@ -774,26 +797,20 @@ fn a_session_does_not_undo_the_humans_pause() {
     let refused = ControllerReply::Refused {
         reason: ControllerRefusal::Paused,
     };
-    for stopped in [true, false] {
-        let objective = "my own idea".into();
-        assert_eq!(
-            by_token(&mut s, ControllerOp::GoalSet { objective }),
-            refused
-        );
-        assert_eq!(by_token(&mut s, ControllerOp::GoalClear), refused);
-        if stopped {
-            let t = s.t();
-            s.core.resume(t, &c("c1")).unwrap();
-            s.drain();
-        }
-    }
+    let objective = "my own idea".into();
+    assert_eq!(
+        by_token(&mut s, ControllerOp::GoalSet { objective }),
+        refused
+    );
+    assert_eq!(by_token(&mut s, ControllerOp::GoalClear), refused);
+    assert_eq!(by_token(&mut s, ControllerOp::GoalResume), refused);
     assert_eq!(s.obs().goals[0].objective, "write");
-    assert_eq!(ask(&mut s, &sid), Err(ContinuationRefusal::NotActive));
     let t = s.t();
-    s.core.resume_goal(t, &c("c1"), human()).unwrap();
+    s.core.resume(t, &c("c1")).unwrap();
     s.drain();
-    continue_times(&mut s, &sid, 1);
+    assert_eq!(s.obs().goals[0].status, GoalStatus::Active);
     set_own_goal(&mut s);
+    assert_eq!(s.obs().goals[0].objective, "my own idea");
 }
 
 /// A stopped conversation starts nothing and sets no goal by itself, with or
@@ -1053,7 +1070,9 @@ fn a_goal_the_session_set_itself_is_paused_at_fifty() {
     let mut s = brake_only();
     let sid = with_goal(&mut s);
     work_times(&mut s, &sid, 60, Some(true));
-    for _ in 0..50 {
+    // Each replacement from outside any turn starts its own continuation
+    // (counted), then the stop hook's: two of the fifty per round.
+    for _ in 0..25 {
         set_own_goal(&mut s);
         work_times(&mut s, &sid, 1, Some(true));
     }

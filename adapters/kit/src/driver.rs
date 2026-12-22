@@ -1330,7 +1330,7 @@ impl<B: Backend> Driver<B> {
                             (true, serde_json::to_string(&reply).unwrap_or_default())
                         }
                         ControllerReply::Refused { reason } => {
-                            (false, format!("refused: {reason:?}"))
+                            (false, format!("refused: {reason:?}. {}", way_out(*reason)))
                         }
                     };
                     let _ = tx.send(json!({ "ok": ok, "text": text }));
@@ -2601,6 +2601,8 @@ impl<B: Backend> Driver<B> {
                 objective: s("objective"),
             },
             "goal_clear" => ControllerOp::GoalClear,
+            "goal_pause" => ControllerOp::GoalPause,
+            "goal_resume" => ControllerOp::GoalResume,
             "goal_wait" => match goal_wait(args) {
                 Ok(op) => op,
                 Err(why) => {
@@ -2648,6 +2650,39 @@ impl<B: Backend> Driver<B> {
 }
 
 pub use crate::context::compose_standing;
+
+/// What resolves a controller refusal: every refusal names the call (or
+/// whose decision) that gets out of it, so no goal is left without a way out.
+pub(crate) fn way_out(reason: daimon_core::contract::ControllerRefusal) -> &'static str {
+    use daimon_core::contract::ControllerRefusal as R;
+    match reason {
+        R::StaleCapability => {
+            "The call named a turn that already ended or an older session: call again from the turn that runs now (or outside any turn)."
+        }
+        R::NotDeclared => "This harness's adapter does not offer controller tools.",
+        R::OutOfScope => {
+            "An arbiter answers once, with no goal and no forwarding: answer in this turn; the goal tools work in this conversation's other turns."
+        }
+        R::Unreachable => {
+            "That conversation is not reachable from this one: consult one it can reach."
+        }
+        R::NoOriginal => "Consult from a turn that answers a message.",
+        R::ChainRevoked => {
+            "The human stopped this chain: answer with what you have; a new human message authorizes consulting again."
+        }
+        R::Paused => {
+            "The human stopped this conversation (or the loop brake is spent for calls made while no turn runs): nothing runs until the human sends /resume, or until the next message or result; goal_resume lifts a braked goal from any turn."
+        }
+        R::ConsultationChainTooLong => "Answer this question yourself, without forwarding it.",
+        R::InvalidArguments => "Fix the arguments and call again.",
+        R::NoGoal => {
+            "There is no active goal: goal_set sets one (goal_resume resumes a paused one)."
+        }
+        R::GoalChanged => {
+            "The goal changed while this turn ran: goal_get reads the current goal; goal_resume adopts it for this turn, then the other goal tools act on it."
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests {

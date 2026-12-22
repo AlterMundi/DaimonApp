@@ -356,7 +356,9 @@ fn a_deadline_wakes_a_wait_anyway() {
     );
 }
 
-/// No active goal, a paused one, or arguments out of bounds: refused.
+/// No goal, or arguments out of bounds: refused. A paused goal waits too:
+/// the session manages its own goal whatever its state (Nicolás,
+/// 2026-12-22), so `goal_wait` resumes it to wait.
 #[test]
 fn goal_wait_needs_an_active_goal_and_sane_arguments() {
     let mut s = Sim::with(cfg(), Store::memory().unwrap(), caps());
@@ -389,10 +391,10 @@ fn goal_wait_needs_an_active_goal_and_sane_arguments() {
     let t = s.t();
     s.core.pause_goal(t, &c("c1"), &human()).unwrap();
     s.drain();
-    assert_eq!(
-        refused(wait(&mut s, WaitCondition::Message, None)),
-        ControllerRefusal::Paused
-    );
+    let reply = wait(&mut s, WaitCondition::Message, None);
+    assert!(matches!(reply, ControllerReply::Ok { .. }), "{reply:?}");
+    assert!(waiting(&s).is_some());
+    assert_eq!(s.obs().goals[0].paused_by, None);
 }
 
 /// A pause ends the wait (the human decides what comes next); so does the
@@ -407,6 +409,16 @@ fn a_pause_or_a_human_resume_ends_the_wait() {
     assert!(s.obs().goals[0].waiting.is_none());
     let t = s.t();
     s.core.resume_goal(t, &c("c1"), human()).unwrap();
+    s.drain();
+    // The resumed goal goes on at once, in the core's own turn.
+    let (turn, input) = woken(&mut s, &sid).expect("continued after the resume");
+    assert!(
+        input.text.contains("the goal was resumed"),
+        "{}",
+        input.text
+    );
+    prepared_and_committed(&mut s, &sid, &turn);
+    idle_outcome(&mut s, &sid, &turn);
     s.drain();
     wait(&mut s, WaitCondition::Message, None);
     assert_eq!(ask(&mut s, &sid), Err(ContinuationRefusal::Waiting));

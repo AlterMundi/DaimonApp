@@ -163,11 +163,17 @@ fn a_paused_goal_is_not_resumed() {
     s.core.pause_goal(t, &c("c1"), &human()).unwrap();
     let mut s = restart(s, &path, &sid);
     assert!(resumed(&mut s, &sid).is_none());
-    // Resumed by its human, the goal goes on through its stop hook.
+    // Resumed by its human, the goal goes on at once, in the core's own
+    // turn: an idle harness has no stop hook left to ask for it.
     let t = s.t();
     s.core.resume_goal(t, &c("c1"), human()).unwrap();
     s.drain();
-    assert!(resumed(&mut s, &sid).is_none());
+    let (_, input) = resumed(&mut s, &sid).expect("the human's resume continues it");
+    assert!(
+        input.text.contains("the goal was resumed"),
+        "{}",
+        input.text
+    );
 }
 
 #[test]
@@ -266,10 +272,16 @@ fn a_stopped_conversation_is_not_resumed() {
     s.drain();
     let mut s = restart(s, &path, &sid);
     assert!(resumed(&mut s, &sid).is_none());
+    // The human's Resume resumes the goal the Stop paused: it goes on.
     let t = s.t();
     s.core.resume(t, &c("c1")).unwrap();
     s.drain();
-    assert!(resumed(&mut s, &sid).is_none(), "a stop ended the loop");
+    let (_, input) = resumed(&mut s, &sid).expect("the Resume resumes the goal the Stop paused");
+    assert!(
+        input.text.contains("the goal was resumed"),
+        "{}",
+        input.text
+    );
 }
 
 /// A human original pending at the restart goes first; the stop hook at the
