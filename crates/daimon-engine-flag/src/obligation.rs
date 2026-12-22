@@ -454,6 +454,28 @@ impl FlagStore {
         self.obligations_where("state = ?1", state)
     }
 
+    /// The open obligations with no answer yet, and the ids of the events
+    /// their executor emitted so far (progress). One answered without its
+    /// executor's confirmation stays open, but waits for nothing.
+    pub fn unanswered(&self) -> Result<Vec<(Obligation, Vec<String>)>, FlagError> {
+        let open = self.obligations_where(
+            "state = ?1 AND NOT EXISTS(SELECT 1 FROM obligation_events e
+                WHERE e.obligation = obligations.id AND e.kind != 'progress')",
+            "open",
+        )?;
+        let mut q = self
+            .conn
+            .prepare("SELECT event_id FROM obligation_events WHERE obligation = ?1")?;
+        open.into_iter()
+            .map(|o| {
+                let events = q
+                    .query_map(params![o.id], |r| r.get(0))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok((o, events))
+            })
+            .collect()
+    }
+
     /// One obligation by its id (review r11: a receiver reads exactly the
     /// one it applies).
     pub fn obligation(&self, id: &str) -> Result<Option<Obligation>, FlagError> {

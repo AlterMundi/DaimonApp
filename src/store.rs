@@ -115,8 +115,9 @@ mod session_requests;
 mod team_board;
 pub(crate) use session_requests::acknowledgements::ClarificationReceipt;
 pub(crate) use session_requests::{
-    CrossReturn, MAX_CONTINUATION_BYTES, MAX_LOCAL_SESSION_DEPENDENCIES, SessionDependencyLimit,
-    cross_instruction_on, cross_return_on, open_requests_on, reconcile_requests_on,
+    CrossReturn, MAX_CONTINUATION_BYTES, MAX_LOCAL_SESSION_DEPENDENCIES, NewEngineState,
+    SessionDependencyLimit, cross_instruction_on, cross_return_on, open_requests_on,
+    reconcile_requests_on,
 };
 mod workflows;
 pub(crate) use workflows::{

@@ -2872,6 +2872,167 @@ async fn a_refusal_whose_cause_write_fails_leaves_the_return_retained_and_retrie
     assert!(refused[0].3.contains("8192"), "{refused:?}");
 }
 
+/// A conversation of the new engine asks with no message of the human. Every
+/// request it makes ends: a refusal says why and what to do, one that waits
+/// says so once, one a Stop cut is over; a topic on a portable route answers.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_request_of_the_new_engine_with_no_human_message_never_waits_in_silence() {
+    use super::session_requests::{Patience, answer_new_engine_within, of_new_engine};
+    use daimon_engine_flag::{Engine, FlagStore, Request};
+    let mut fixture = Fixture::new(false, false).with_portable_topics();
+    let (app, work) = flagged_claude_topic(&mut fixture, "an ordinary return").await;
+    let mut ledger = FlagStore::open(&fixture.state.join("flag.sqlite")).unwrap();
+    let asker = crate::engine_flag::key(SessionKey::new(HUMAN, Some(77)));
+    ledger.assign(&asker, Engine::New, 1).unwrap();
+    let request = |consultation: &str, to: &str, text: &str| Request {
+        requester: asker.clone(),
+        consultation: consultation.into(),
+        body: json!({"selector": to, "text": text, "parent": null, "private": true}),
+        reason: None,
+    };
+    let state = |ledger: &FlagStore, consultation: &str, state: &str| {
+        let held = ledger
+            .requests(Some(state), Some((&asker, consultation)))
+            .unwrap();
+        held.into_iter().next()
+    };
+
+    // Refused at once, with the names there are.
+    for (consultation, to, says) in [
+        ("c-none", "Nobody", "(t5)"),
+        ("c-shaped", "t9999", "Nothing was sent"),
+    ] {
+        ledger.request(&request(consultation, to, "?"), 1).unwrap();
+        of_new_engine(&app).await;
+        let why = state(&ledger, consultation, "refused")
+            .unwrap()
+            .reason
+            .unwrap();
+        assert!(why.contains(says), "{why}");
+    }
+
+    // Answered, on the portable route: asked by a topic, and by the
+    // integrating one once the new engine serves it.
+    std::fs::write(fixture.path("declare"), b"").unwrap();
+    let entry = crate::engine_flag::key(fixture.entry);
+    ledger.assign(&entry, Engine::New, 1).unwrap();
+    for (consultation, from) in [("c-1", &asker), ("c-entry", &entry)] {
+        let question = format!("What did {consultation} miss?");
+        let asked = Request {
+            requester: from.clone(),
+            ..request(consultation, "work", &question)
+        };
+        ledger.request(&asked, 1).unwrap();
+        of_new_engine(&app).await;
+        let [held] = &ledger.requests(None, Some((from, consultation))).unwrap()[..] else {
+            panic!("no request {consultation}")
+        };
+        assert_eq!(held.reason, None);
+        let answer = wait_for("the answer", || {
+            let mut events = ledger.obligation_events(from).unwrap();
+            events.retain(|e| e.obligation.author["consultation"] == consultation);
+            events.pop()
+        })
+        .await;
+        assert_eq!(answer.kind, daimon_engine_flag::EventKind::Completed);
+        let starts = fixture.starts();
+        let start = starts
+            .iter()
+            .find(|s| s["text"].as_str().unwrap().contains(&question))
+            .unwrap();
+        assert_eq!(start["humanOriginal"], false, "{start}");
+        let text = start["text"].as_str().unwrap();
+        assert!(
+            text.contains("asked_by") && text.contains(from.as_str()),
+            "{start}"
+        );
+    }
+
+    // One nobody starts.
+    let store = &app.shared.store;
+    let human = app.shared.config.interaction.as_ref().unwrap().human_id;
+    let profile = store
+        .interaction_profile(app.shared.config.interaction.as_ref().unwrap())
+        .unwrap();
+    let caller = SessionKey::new(HUMAN, Some(77));
+    let parent = store
+        .new_engine_parent(
+            caller,
+            None,
+            human,
+            None,
+            1,
+            Some(&app.shared.session_defaults),
+        )
+        .unwrap()
+        .unwrap();
+    let (call, helper, _) = store
+        .session_request_admission(
+            caller,
+            human,
+            crate::engine_flag::NEW_ENGINE,
+            "c-2",
+            &parent,
+            "c-2",
+            work,
+            "Kept.",
+            &Default::default(),
+            None,
+            Some(&profile),
+            Some(false),
+            None,
+            false,
+            None,
+            false,
+            Some(&[]),
+        )
+        .unwrap();
+    ledger
+        .register_obligation(&call.obligation(helper.target, &helper.id), 1)
+        .unwrap();
+    let events = |ledger: &FlagStore| -> Vec<(daimon_engine_flag::EventKind, String)> {
+        let events = ledger.obligation_events(&asker).unwrap();
+        events
+            .into_iter()
+            .filter(|e| e.obligation.id == call.id)
+            .map(|e| (e.kind, e.body["text"].as_str().unwrap().to_owned()))
+            .collect()
+    };
+    let hour = std::time::Duration::from_secs(3600);
+    let patient = Patience {
+        look: hour,
+        ended: hour,
+        queued: hour,
+    };
+    answer_new_engine_within(&app, patient).unwrap();
+    assert!(events(&ledger).is_empty());
+    let none = std::time::Duration::ZERO;
+    let now = Patience {
+        look: none,
+        ended: none,
+        queued: none,
+    };
+    for _ in 0..3 {
+        answer_new_engine_within(&app, now).unwrap();
+    }
+    let told = events(&ledger);
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert_eq!(told[0].0, daimon_engine_flag::EventKind::Progress);
+    // A Stop of this engine's topics: over, and told once.
+    store
+        .save_bot_state(&format!("stop_admission_epoch:{human}"), "later")
+        .unwrap();
+    app.shared.engine_flag.reconcile_withdrawals(store).unwrap();
+    for _ in 0..3 {
+        answer_new_engine_within(&app, now).unwrap();
+    }
+    let told = events(&ledger);
+    assert_eq!(told.len(), 2, "{told:?}");
+    assert_eq!(told[1].0, daimon_engine_flag::EventKind::FinalUnconfirmed);
+    assert!(told[1].1.contains("nothing ran"), "{told:?}");
+}
+
 /// Rewrite entry (#1582) on #1576's portable route: a consultation to a
 /// Claude topic is refused with one ledger event and closed, never routed
 /// (its answer has no obligation -> instruction -> turn link on that route).

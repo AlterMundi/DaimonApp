@@ -61,6 +61,29 @@ fn step(name: &str, event: Option<&str>) -> (String, Option<String>) {
     (name.into(), event.map(str::to_owned))
 }
 
+/// A request waits until an event other than progress answers it, also one
+/// its executor did not confirm; a withdrawn one waits for nothing.
+#[test]
+fn a_request_waits_until_it_is_answered() {
+    let waits = |s: &FlagStore| -> Vec<Vec<String>> {
+        let waiting = s.unanswered().unwrap();
+        waiting.into_iter().map(|(_, events)| events).collect()
+    };
+    let mut s = FlagStore::memory().unwrap();
+    ledger(&mut s, &[]);
+    assert_eq!(waits(&s), [Vec::<String>::new()]);
+    ledger(&mut s, &[("p1", EventKind::Progress)]);
+    assert_eq!(waits(&s), [["p1"]]);
+    ledger(&mut s, &[("f1", EventKind::FinalUnconfirmed)]);
+    assert!(waits(&s).is_empty());
+    assert_eq!(s.obligations_in("open").unwrap().len(), 1);
+
+    let mut s = FlagStore::memory().unwrap();
+    ledger(&mut s, &[]);
+    s.withdraw(&alpha(), Some("req-1"), 3).unwrap();
+    assert!(waits(&s).is_empty());
+}
+
 // ---- item 3 ----------------------------------------------------------------
 
 /// A claimed item whose effect is still pending survives compaction and a

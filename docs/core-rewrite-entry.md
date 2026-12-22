@@ -1342,9 +1342,9 @@ items wait (order kept).
   asks, with or without a human original behind it (the gate was removed on
   2026-12-19); the chain-length limit and the loop brake bound a chain across
   engines, and a human Stop still revokes it. The turn's human original, when
-  it has one, is the request's parent, fixed when it opens; without one the
-  request has no parent (the old Gateway, which is to be switched off, still
-  refuses a request with no human message behind it). Once the core committed it, the entry
+  it has one, is the request's parent, fixed when it opens; without one (a
+  goal's continuation, a heartbeat, a worker's end, another conversation) the
+  request has no parent and stands on the asking conversation itself. Once the core committed it, the entry
   publishes it on the core's thread, when the outbox moved, as a pending
   request in the ledger keyed by the requester and the consultation id:
   only a committed consultation is published, and one a Stop revoked never
@@ -1365,20 +1365,37 @@ items wait (order kept).
   session. A selector is the profile's own (a stable `tID` or a one-token
   name) or, when none matches, a target's whole display title, without case
   and with runs of spaces as one ("Wiggle Stash"); several targets with that
-  title are a clarification, never a pick. A requester born on the new
+  title are a clarification, never a pick. `general` names the integrating
+  entry's topic, and so does that topic's own title. The request's author is always the asking
+  conversation, whatever opened its turn. With no human message of its topic
+  behind it, its record names that conversation (`asked_by`), says it asks on
+  nobody's behalf (`on_behalf_of: null`) and gives the target no human
+  authority. Either way the target works with the access its own topic
+  has, as for the handoff of a goal round, and gains no other. The
+  request stands on one inert parent of the asking conversation (one per
+  admission epoch), or on the human's message. A requester born on the new
   engine (a topic the new core created) has no session in the old store:
-  the human message its request stands on is retained against an inert
+  that parent is retained against an inert
   anchor session made for it then (no native thread, a fresh start forced,
   no title), only while the flag says the new engine owns it; no worker of
   the old engine runs it. The limit of local dependencies of one original
   counts, for a requester of the new engine, only the requests the ledger
-  still holds open (a returned or withdrawn one frees its place): the core
+  still waits on (one answered, also without confirmation, or withdrawn frees its place): the core
   bounds its own chains (depth, loop brake, budget), and one human message
   may drive a long goal of sequential rounds (Ratios, 2026-12-20). The old
   engine's own turns keep the lifetime bound of 16. What it decides (no such topic, a topic with no session,
-  itself, an arbiter, the limit) is final: the request is `refused` in the ledger. An admitted request's
+  itself, an arbiter, an archived one, the limit) is final: the request is
+  `refused` in the ledger at once, with why and what the asker can do (the names
+  there are, for a name no topic has). An admitted request's
   obligation (`author.consultation`) takes the request in the same ledger
-  transaction; a store failure leaves it pending. A Stop withdraws the
+  transaction; a store failure leaves it pending, for ten minutes at most, and then it is
+  refused. A taken request never waits in silence (`answer_new_engine` in
+  `src/app/session_requests.rs`, every two seconds): an answer the ledger
+  missed is emitted again; one whose turn ended with no answer, or that the
+  old engine's quota, hold or global Stop ended, returns `final_unconfirmed`
+  with why; one held for a quota reset, not taken by a door, or not started
+  after ten minutes says so once, as progress. A real answer that comes
+  later is a late session result. A Stop withdraws the
   requester's requests (pending, taken, or refused and not read) with its
   obligations: one taken after the Stop is withdrawn from the start, and the
   Gateway dispatches such a request (first handoff, door resend, queue
@@ -1443,6 +1460,12 @@ the consultation; an unwritten publication not holding a door answer; a
 Stop of a moved requester journaled while its entry is down, with either
 entry back first, and a Stop whose withdrawal fails, each holding the
 handoff and a waiting refusal behind it.
+`tests/core_journeys/j_unattended_asks.py` (CI): requests born in the
+continuation of a goal, with no human message, to a native topic and to one on
+each portable route (synthetic Claude and `agy` workers): the author the target
+reads, one answer, the Gateway down as it asks, an answer the ledger missed
+across a Gateway restart, a late answer, a refusal with the names there are, and
+a turn or a worker that ends with no answer.
 `tests/core_journeys/j_rewrite_entry.py` (CI, with the release build of the
 old engine): the door (rows D1-D6: once across retries and each side down,
 forgeries, Stop and the human first, a private request, a Stop still in the
@@ -1458,12 +1481,13 @@ Results in the receipt `rewrite-entry-20261213.md`.
    cancelled** (its card shows it); the human writes to #Rewrite in its
    Telegram thread. Answering at the origin needs an old-engine path that
    records a foreign answer as the routed instruction's delivery.
-2. **Coordination on** needs review item 5 first (see above). Consulting
-   an old topic served on a portable route (Claude and the other foreground
-   engines) is refused with a ledger event and closed, never routed: #1576
-   carries ordinary retained returns on that route, but the consultation's
-   answer is found only as a local Codex turn that names the obligation, and
-   the portable route has no durable obligation → instruction → turn link
-   yet (item 5).
+2. **Coordination on** (`cross_engine`, never switched on) needs review item 5
+   first (see above). Only that earlier half refuses to consult an old topic
+   served on a portable route. A request of `ask_outside` (#1728) is an
+   ordinary session request of the old engine: a topic on Codex, Claude or
+   Antigravity (`agy_cli`) takes it and its answer returns. Still refused, at
+   once: a topic served by the Antigravity SDK worker (`agy_cli` off), which
+   takes no session request from anyone. A topic of the old engine that works
+   on such a request cannot hand it on to a third one from there.
 3. P2: drafts (reactions and "typing": #1776); media are answered with a note
    and not read (later: read, #1554).

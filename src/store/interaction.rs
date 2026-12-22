@@ -223,6 +223,7 @@ fn admit_selected_with_origin_on(
                     | "local-rollout-continuation"
                     | super::FLAG_RETURN_CHANNEL
                     | super::session_requests::GENERAL_DELIVERY_CHANNEL
+                    | super::session_requests::NEW_ENGINE_CHANNEL
             ))
         || source.update_id.is_some_and(|id| id < 0)
         || relation.requests().len() > 64

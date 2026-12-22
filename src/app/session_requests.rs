@@ -891,15 +891,24 @@ fn selected(
         .or_else(|| selector.strip_prefix('#'))
         .unwrap_or(selector);
     if selector == "general" {
-        Ok(vec![cfg.entry()])
-    } else {
-        store.interaction_select(cfg, selector)
+        return Ok(vec![cfg.entry()]);
     }
+    let mut named = store.interaction_select(cfg, selector)?;
+    // The entry is no target, but its topic has a title too.
+    if cfg.resolve(selector).is_empty() && store.interaction_entry_titled(cfg, selector)? {
+        named.push(cfg.entry());
+    }
+    Ok(named)
 }
 
+/// How long a request of the new engine waits for a store that fails before
+/// its asker is told to ask again.
+const STORE_PATIENCE: std::time::Duration = std::time::Duration::from_secs(600);
+
 /// The requests conversations of the new engine asked (#1728), taken from
-/// the ledger on every pass: a refusal is final there; a store failure
-/// leaves the request pending for the next pass.
+/// the ledger on every pass. A store that fails leaves the request for the
+/// next pass, for [`STORE_PATIENCE`]; anything else that keeps it from being
+/// taken refuses it at once, with why, so the asker never waits in silence.
 pub(super) async fn of_new_engine(app: &App) {
     let flag = &app.shared.engine_flag;
     let Ok(pending) = flag.new_engine_requests() else {
@@ -908,7 +917,18 @@ pub(super) async fn of_new_engine(app: &App) {
     for r in pending {
         let taken = match take(app, &r).await {
             Ok(Some(reason)) => flag.refuse(&r, &reason),
-            other => other.map(|_| ()),
+            Ok(None) => Ok(()),
+            Err(error) if !store_failed(&error) => {
+                flag.refuse(&r, &format!("{error:#}. Nothing was sent."))
+            }
+            Err(error) if flag.untaken_for(&r) >= STORE_PATIENCE => flag.refuse(
+                &r,
+                &format!(
+                    "This Gateway cannot write its store ({error:#}). Nothing was sent; ask \
+                     again later, or ask a conversation of the new core."
+                ),
+            ),
+            Err(error) => Err(error),
         };
         if let Err(error) = taken {
             tracing::warn!(consultation = %r.consultation, "A request of the new engine waits: {error:#}");
@@ -916,12 +936,43 @@ pub(super) async fn of_new_engine(app: &App) {
     }
 }
 
+/// Whether the error is a store's (this engine's or the flag's), which
+/// decides nothing about the request.
+fn store_failed(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        matches!(
+            cause.downcast_ref::<rusqlite::Error>(),
+            Some(rusqlite::Error::SqliteFailure(..))
+        )
+    })
+}
+
+/// The names a request can use, for one that named no topic or several.
+fn names(store: &Store, cfg: &crate::interaction::InteractionConfig) -> Result<String> {
+    let mut names = vec!["general".to_string()];
+    for label in store.interaction_target_labels(cfg)? {
+        let shown = label["display_name"].as_str().unwrap_or_default();
+        let id = label["stable_selector"].as_str().unwrap_or_default();
+        names.push(format!("{shown} ({id})"));
+    }
+    let (total, shown) = (names.len(), names.len().min(60));
+    names.truncate(shown);
+    let more = if total > shown {
+        format!(" and {} more", total - shown)
+    } else {
+        String::new()
+    };
+    Ok(format!("{}{more}", names.join(", ")))
+}
+
 /// One request of the new engine: the same selector and admission as this
-/// engine's own, under the human original it stands on, with the core's
-/// consultation as its request id and its audience. Its obligation is
-/// registered in the ledger, which orders it against the requester's Stop
-/// (a withdrawn request is taken withdrawn, and never sent). `Some`: why
-/// it is refused.
+/// engine's own, with the core's consultation as its request id and its
+/// audience. It stands on the message of the human its turn serves, else on
+/// the asking conversation itself, whatever opened its turn
+/// ([`Store::new_engine_parent`]); its author is that conversation either
+/// way. Its obligation is registered in the ledger, which orders it against
+/// the requester's Stop (a withdrawn request is taken withdrawn, and never
+/// sent). `Some`: why it is refused, and what the asker can do.
 async fn take(app: &App, r: &daimon_engine_flag::Request) -> Result<Option<String>> {
     #[derive(serde::Deserialize)]
     #[serde(deny_unknown_fields)]
@@ -931,58 +982,122 @@ async fn take(app: &App, r: &daimon_engine_flag::Request) -> Result<Option<Strin
         parent: Option<String>,
         private: bool,
     }
-    let refused = |reason: &str| Ok(Some(reason.to_string()));
+    let refused = |reason: String| Ok(Some(reason));
     let Ok(asked) = serde_json::from_value::<Asked>(r.body.clone()) else {
-        return refused("Invalid request of the new engine.");
+        return refused(
+            "This Gateway does not read the shape of the request: the asking entry and the \
+             Gateway are of different versions. Nothing was sent; ask a conversation of the \
+             new core instead."
+                .into(),
+        );
     };
     let flag = &app.shared.engine_flag;
+    let store = &app.shared.store;
     let (Some(caller), Some(config)) = (
         super::telegram_ingress::conversation_key(r.requester.as_str()),
         app.shared.config.interaction.as_ref(),
     ) else {
-        return refused("No such conversation, or interaction is off.");
+        return refused(
+            "This Gateway serves no topics to ask (no [interaction] section, or the asking \
+             conversation is no topic). Nothing was sent; ask a conversation of the new core \
+             instead."
+                .into(),
+        );
     };
     let human = config.human_id;
-    let cfg = app.shared.store.interaction_profile(config)?;
-    let targets = selected(&app.shared.store, &cfg, &asked.selector)?;
+    let cfg = store.interaction_profile(config)?;
+    let targets = selected(store, &cfg, &asked.selector)?;
     let [target] = targets[..] else {
-        return refused(&format!(
-            "{} topics match {:?}.",
-            targets.len(),
-            asked.selector
-        ));
+        return refused(if targets.is_empty() {
+            format!(
+                "No topic is named {:?}. Nothing was sent. Ask again with one of these names: {}.",
+                asked.selector,
+                names(store, &cfg)?
+            )
+        } else {
+            let ids: Vec<_> = targets
+                .iter()
+                .map(|t| {
+                    if *t == cfg.entry() {
+                        "general".into()
+                    } else {
+                        format!("t{}", t.thread_id)
+                    }
+                })
+                .collect();
+            format!(
+                "{} topics are named {:?}. Nothing was sent. Ask again with one of: {}.",
+                targets.len(),
+                asked.selector,
+                ids.join(", ")
+            )
+        });
     };
-    if flag.refuses_cross_engine(target)? || cfg.arbiter(target).is_some() {
-        return refused("The selected topic takes no request from the new engine.");
+    if target == caller {
+        return refused(
+            "The request names the asking conversation itself. Nothing was sent; ask another \
+             topic."
+                .into(),
+        );
+    }
+    if cfg.arbiter(target).is_some() {
+        return refused(
+            "That topic is an arbiter: it answers only this engine's bounded arbiter \
+             consultations. Nothing was sent; ask another topic."
+                .into(),
+        );
+    }
+    if flag.refuses_cross_engine(target)? {
+        return refused(
+            "That topic runs on the new engine and this Gateway has no door to it. Nothing was \
+             sent. Ask it by the name its own entry gives it, which needs no Gateway; the \
+             operator can add its door to [engine_flag.doors]."
+                .into(),
+        );
+    }
+    if target != cfg.entry() && store.session_archived(target)? {
+        return refused(
+            "That topic is archived. Nothing was sent; ask another topic, or the human to \
+             restore it."
+                .into(),
+        );
     }
     let update = asked
         .parent
         .as_deref()
         .and_then(|p| p.strip_prefix("tg:")?.parse().ok());
-    let store = &app.shared.store;
     // A conversation born on the new engine has no session here: its parent
     // gets an inert anchor (`new_engine_parent`), only while the flag says
     // the new engine owns it.
     let anchor = flag
         .foreign(caller)?
         .then_some(&app.shared.session_defaults);
-    let parent =
-        update.map(|u| store.new_engine_parent(caller, human, u, app.shared.bot_id, anchor));
-    let Some(parent) = parent.transpose()?.flatten() else {
+    let name = flag.conversation_name(caller)?;
+    let Some(parent) = store.new_engine_parent(
+        caller,
+        name.as_deref(),
+        human,
+        update,
+        app.shared.bot_id,
+        anchor,
+    )?
+    else {
         return refused(
-            "The request stands on no message of the paired human in the asking topic.",
+            "The ledger does not say that the new engine owns the asking conversation (it may \
+             be moving). Nothing was sent; ask again once the move is over."
+                .into(),
         );
     };
     let across = flag.door(target)?.is_some();
-    // The requests of the requester the ledger still holds open: the limit of
-    // its original counts those (`session_request_admission`).
+    // The requests of the requester still waiting for an answer: its limit
+    // counts those (`session_request_admission`).
     let open: Vec<String> = flag
         .open_obligations_of(caller)?
         .into_iter()
         .map(|o| o.id)
         .collect();
     // Its native turn is the consultation.
-    let admitted = app.shared.store.session_request_admission(
+    let admitted = store.session_request_admission(
         caller,
         human,
         crate::engine_flag::NEW_ENGINE,
@@ -1003,20 +1118,168 @@ async fn take(app: &App, r: &daimon_engine_flag::Request) -> Result<Option<Strin
     );
     // Decided unless the store failed; no row: the topic has no session.
     let (call, i, fresh) = match admitted {
+        Err(e) if store_failed(&e) => return Err(e),
+        Err(e) if e.is::<crate::store::SessionDependencyLimit>() => {
+            return refused(format!(
+                "{} requests of this conversation are still waiting for an answer, which is the \
+                 limit. Nothing was sent; ask again once one of them is answered, or withdraw one.",
+                crate::store::MAX_LOCAL_SESSION_DEPENDENCIES
+            ));
+        }
         Err(e) => {
-            return match e.chain().find_map(|c| c.downcast_ref::<rusqlite::Error>()) {
-                Some(rusqlite::Error::QueryReturnedNoRows) => refused("No session in that topic."),
-                Some(_) => Err(e),
-                None => refused(&e.to_string()),
-            };
+            let no_session = e.chain().any(|c| {
+                matches!(
+                    c.downcast_ref::<rusqlite::Error>(),
+                    Some(rusqlite::Error::QueryReturnedNoRows)
+                )
+            });
+            return refused(if no_session {
+                "That topic has no session here yet. Nothing was sent; ask another topic, or the \
+                 human to write in it once."
+                    .into()
+            } else {
+                format!("{e:#}. Nothing was sent.")
+            });
         }
         Ok(admitted) => admitted,
     };
-    flag.register_obligation(&call.obligation(i.target, &i.id))?;
+    // Admitted: whatever fails from here on is tried again, never refused.
+    if let Err(error) = flag.register_obligation(&call.obligation(i.target, &i.id)) {
+        tracing::warn!(request = %call.id, "A request of the new engine waits for the ledger: {error:#}");
+        return Ok(None);
+    }
     if fresh && let Err(error) = super::routing::dispatch(app, &i.id, human).await {
         tracing::warn!(request = %call.id, "A request of the new engine waits for its dispatch: {error:#}");
     }
     Ok(None)
+}
+
+/// How long the requests of the new engine are left to this engine's own
+/// recovery before their asker is told.
+#[derive(Clone, Copy)]
+pub(super) struct Patience {
+    /// Between two looks.
+    pub(super) look: std::time::Duration,
+    /// For one that ended with no answer (recovery may take it up again).
+    pub(super) ended: std::time::Duration,
+    /// For one that has not started.
+    pub(super) queued: std::time::Duration,
+}
+
+const PATIENCE: Patience = Patience {
+    look: std::time::Duration::from_secs(2),
+    ended: std::time::Duration::from_secs(30),
+    queued: std::time::Duration::from_secs(600),
+};
+
+/// Tells the conversations of the new engine what becomes of the requests
+/// this engine took and has not answered: an answer the ledger missed (a
+/// crash between the two stores) goes now; one that ended with none is over,
+/// with why; one that waits says so once. An answer that comes after that
+/// still returns, as a late result.
+pub(super) fn answer_new_engine(app: &App) {
+    if app.shared.engine_flag.look_due(PATIENCE.look)
+        && let Err(error) = answer_new_engine_within(app, PATIENCE)
+    {
+        tracing::warn!("The unanswered requests of the new engine cannot be read: {error:#}");
+    }
+}
+
+pub(super) fn answer_new_engine_within(app: &App, patience: Patience) -> Result<()> {
+    use crate::store::NewEngineState as State;
+    let flag = &app.shared.engine_flag;
+    let mut waiting = Vec::new();
+    for (o, events) in flag.unanswered()? {
+        let Some(caller) = super::telegram_ingress::conversation_key(o.requester.as_str()) else {
+            continue;
+        };
+        if !flag.foreign(caller)? {
+            continue;
+        }
+        let Some(standing) = app.shared.store.new_engine_standing(&o.id)? else {
+            continue;
+        };
+        for result in &standing.results {
+            if let Err(error) = returned(app.clone(), result, standing.call.human) {
+                tracing::warn!(request = %o.id, "An answer to the new engine waits: {error:#}");
+            }
+        }
+        waiting.push((o, events, standing));
+    }
+    let states = waiting
+        .iter()
+        .map(|(o, _, s)| (o.id.clone(), format!("{}:{:?}", s.target.id, s.state)));
+    let since = flag.waits_since(states.collect());
+    for (o, events, standing) in waiting {
+        let waited = since.get(&o.id).copied().unwrap_or_default();
+        let door = match flag.handed(&standing.target.id) {
+            // Its answer comes from the other engine's own event.
+            Some(crate::engine_flag::Handed::Accepted(_)) => continue,
+            Some(crate::engine_flag::Handed::Waiting(reason)) => Some(reason),
+            None => None,
+        };
+        let told = match (standing.state, door) {
+            (State::Decided(why), _) => Some((true, "decided".to_string(), why)),
+            (State::Ended(why), _) if waited >= patience.ended => {
+                let wrote = standing.results.last().map_or_else(String::new, |d| {
+                    format!(
+                        "\n\nThe last it wrote, which it did not declare as the answer:\n{}",
+                        d.body
+                    )
+                });
+                Some((true, "ended".to_string(), format!("{why}{wrote}")))
+            }
+            (State::Held(until), _) => Some((
+                false,
+                format!("held:{}", until.timestamp()),
+                format!(
+                    "It has not started: it is kept until {} (its start condition, or the quota \
+                     of the topic's provider) and then starts by itself. Do not send it again.",
+                    until.to_rfc3339()
+                ),
+            )),
+            (State::Queued, Some(reason)) if waited >= patience.ended => Some((
+                false,
+                "door".to_string(),
+                format!(
+                    "The entry of that topic does not take it yet ({reason}). It is kept and sent \
+                     again by itself. Do not send it again."
+                ),
+            )),
+            (State::Queued, None) if waited >= patience.queued => Some((
+                false,
+                "queued".to_string(),
+                "It has not started: the topic is busy or its worker is not available. It is kept \
+                 and starts by itself. Do not send it again."
+                    .to_string(),
+            )),
+            _ => None,
+        };
+        let Some((last, what, why)) = told else {
+            continue;
+        };
+        let event = format!("{}:gateway:{what}:{}", o.id, standing.target.id);
+        if events.contains(&event) {
+            continue;
+        }
+        let (kind, text) = if last {
+            (
+                daimon_engine_flag::EventKind::FinalUnconfirmed,
+                format!("[Gateway] The request got no answer. {why}"),
+            )
+        } else {
+            (
+                daimon_engine_flag::EventKind::Progress,
+                format!("[Gateway] The request waits. {why}"),
+            )
+        };
+        // Another answer may have come since it was read.
+        if last && !flag.waits_for_answer(&o.id)? {
+            continue;
+        }
+        flag.emit_obligation_event(&o, &event, kind, &json!({"text": text, "parts": []}))?;
+    }
+    Ok(())
 }
 
 /// What the new engine's door did with a request sent to it (#1694).

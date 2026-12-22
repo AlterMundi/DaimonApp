@@ -10,8 +10,11 @@ import sys
 
 BEING = "dm:being:v1:" + "A" * 43
 BODY = "embodiment:fixture"
+# The harnesses whose topics are served through a foreground worker, as the
+# journeys that name none go through them.
+ROUTES = ("claude", "antigravity")
 WORKER = r'''
-import json, pathlib, sys
+import json, pathlib, sys, uuid
 log = pathlib.Path(sys.argv[1])
 if "--observe-models" in sys.argv:
     print(json.dumps([{"value": "opus", "resolved": "claude-opus-5-5"}]))
@@ -21,27 +24,43 @@ if "--observe-runtime" in sys.argv:
     sys.exit(0)
 packet = json.loads(sys.stdin.readline())
 ids = {key: packet[key] for key in ("schema", "inputId", "sessionId")}
-resume = packet.get("resume")
-native = resume["sessionId"] if resume else packet.get("freshNativeSessionId", packet["sessionId"])
+text = packet["text"]
+if "resumeNativeSessionId" in packet:  # agy's shape
+    resumed = packet["resumeNativeSessionId"]
+    native, own = resumed or str(uuid.uuid4()), {}
+else:
+    resumed = packet.get("resume")
+    native = resumed["sessionId"] if resumed else packet.get("freshNativeSessionId", packet["sessionId"])
+    own = {"sessionScope": "a" * 64}
 def send(kind, **fields):
     print(json.dumps(dict(ids, type=kind, **fields)), flush=True)
-scope = {"workspace": packet["workspace"]} if "workspace" in packet else {}
-send("prepare_submission", nativeSessionId=native, sessionScope="a" * 64, inputAcceptance=True, **scope)
+if "workspace" in packet:
+    own["workspace"] = packet["workspace"]
+send("prepare_submission", nativeSessionId=native, inputAcceptance=True, **own)
 decision = json.loads(sys.stdin.readline())
 assert decision["committed"], decision
 if decision.get("observeAcceptance"):
     send("input_accepted", nativeSessionId=native)
 with log.open("a") as out:
     seed = (packet.get("continuitySeed") or {}).get("text")
-    out.write(json.dumps({"input": packet["inputId"], "text": packet["text"], "seed": seed,
-                          "native": native, "resumed": bool(resume)}) + "\n")
-send("outcome", outcome={"phase": "completed", "sessionId": native, "text": "Alpha read the return."})
+    out.write(json.dumps({"input": packet["inputId"], "text": text, "seed": seed,
+                          "native": native, "resumed": bool(resumed)}) + "\n")
+if "fixture-worker-dies" in text:
+    sys.exit(3)
+answer = "Alpha read the return."
+if "fixture-worker-answers:" in text:
+    word = text.split("fixture-worker-answers:")[1].split()[0]
+    line = next(line for line in text.splitlines() if line.startswith("Addressed requests: "))
+    requests = json.loads(line.split(": ", 1)[1])
+    claim = {"requests": requests, "covered": [packet["inputId"]], "completed": requests}
+    answer = f"The answer is {word}.\n<daimon-result>{json.dumps(claim)}</daimon-result>"
+send("outcome", outcome={"phase": "completed", "sessionId": native, "text": answer})
 '''
 
 
-def make_portable(journey, name, topic, root):
+def make_portable(journey, name, topic, root, harness="claude"):
     """Rewrites the stopped old engine's profile and store so the topic is a
-    portable Claude session; returns the worker's log."""
+    portable session of the harness; returns the worker's log."""
     log = root / f"portable-{topic}.jsonl"
     worker = root / "portable-worker.py"
     worker.write_text(WORKER)
@@ -51,17 +70,18 @@ def make_portable(journey, name, topic, root):
          "local_origin": {"embodiment_id": BODY, "incarnation_id": "fixture"}})) + ")\n")
     args = [sys.executable, str(worker), str(log)]
     config = journey.config.read_text().replace(
-        f'name="{name}"\ntopic_id={topic}\n', f'name="{name}"\ntopic_id={topic}\nharness="claude"\n', 1)
+        f'name="{name}"\ntopic_id={topic}\n', f'name="{name}"\ntopic_id={topic}\nharness="{harness}"\n', 1)
+    own = "agy_cli=true\n" if harness == "antigravity" else ""
     config += f"""
-[interaction.claude_foreground]
-worker_command={json.dumps(args)}
+[interaction.{harness}_foreground]
+{own}worker_command={json.dumps(args)}
 interaction_direct=true
-[interaction.claude_foreground.transport]
+[interaction.{harness}_foreground.transport]
 command={json.dumps([sys.executable, str(host)])}
 source={{kind="body",being_ref="{BEING}",embodiment_id="{BODY}"}}
 timeout_seconds=5
 """
     journey.config.write_text(config)
     with sqlite3.connect(str(journey.root / "state.sqlite")) as db:
-        db.execute("UPDATE sessions SET selection_harness='claude', codex_thread_id=NULL WHERE thread_id=?", (topic,))
+        db.execute("UPDATE sessions SET selection_harness=?, codex_thread_id=NULL WHERE thread_id=?", (harness, topic))
     return log

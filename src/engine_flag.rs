@@ -20,7 +20,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use daimon_engine_flag::{
@@ -126,6 +126,13 @@ pub(crate) struct EngineFlag {
     /// The instructions this process sent through a door. A restart sends
     /// the open ones once more, and the door finds the same originals.
     handed: Mutex<BTreeMap<String, (Handed, Instant)>>,
+    /// Since when this process sees each request of the new engine wait as
+    /// it does ([`EngineFlag::waits_since`]).
+    waits: Mutex<BTreeMap<String, (String, Instant)>>,
+    /// Since when this process fails to take each request of the new engine.
+    untaken: Mutex<BTreeMap<String, Instant>>,
+    /// When the waits were looked at last.
+    looked: Mutex<Option<Instant>>,
 }
 
 /// The flag's name for a topic.
@@ -171,6 +178,9 @@ impl EngineFlag {
             doors: BTreeMap::new(),
             path: None,
             handed: Mutex::default(),
+            waits: Mutex::default(),
+            untaken: Mutex::default(),
+            looked: Mutex::default(),
         }
     }
 
@@ -192,6 +202,9 @@ impl EngineFlag {
             doors: config.doors.clone(),
             path: Some(config.store.clone()),
             handed: Mutex::default(),
+            waits: Mutex::default(),
+            untaken: Mutex::default(),
+            looked: Mutex::default(),
         })
     }
 
@@ -549,11 +562,77 @@ impl EngineFlag {
             .unwrap_or_default())
     }
 
-    /// The open obligations a conversation asked (none without a flag).
-    pub(crate) fn open_obligations_of(&self, requester: SessionKey) -> Result<Vec<Obligation>> {
-        let mut open = self.with(|s| s.obligations_in("open"))?.unwrap_or_default();
-        open.retain(|o| o.requester == key(requester));
+    /// How long this process has failed to take the request (from its first
+    /// failure, now if this is it).
+    pub(crate) fn untaken_for(&self, r: &daimon_engine_flag::Request) -> Duration {
+        self.untaken.lock().map_or(Duration::ZERO, |mut untaken| {
+            untaken
+                .entry(format!("{}/{}", r.requester, r.consultation))
+                .or_insert_with(Instant::now)
+                .elapsed()
+        })
+    }
+
+    /// The consultations of the new engine's conversations that wait for an
+    /// answer of this engine, with the ids of the events emitted so far.
+    pub(crate) fn unanswered(&self) -> Result<Vec<(Obligation, Vec<String>)>> {
+        let mut open = self.with(|s| s.unanswered())?.unwrap_or_default();
+        open.retain(|(o, _)| o.author["consultation"].is_string());
         Ok(open)
+    }
+
+    /// Whether that one still waits.
+    pub(crate) fn waits_for_answer(&self, obligation: &str) -> Result<bool> {
+        Ok(self.unanswered()?.iter().any(|(o, _)| o.id == obligation))
+    }
+
+    /// Whether `every` passed since the last time this said so.
+    pub(crate) fn look_due(&self, every: Duration) -> bool {
+        self.store.is_some()
+            && self.looked.lock().is_ok_and(|mut looked| {
+                let due = looked.is_none_or(|at| at.elapsed() >= every);
+                if due {
+                    *looked = Some(Instant::now());
+                }
+                due
+            })
+    }
+
+    /// How long this process has seen each of these waits as it is now
+    /// (`state`); every other wait is forgotten.
+    pub(crate) fn waits_since(&self, now: Vec<(String, String)>) -> BTreeMap<String, Duration> {
+        let Ok(mut waits) = self.waits.lock() else {
+            return BTreeMap::new();
+        };
+        let before = std::mem::take(&mut *waits);
+        for (id, state) in now {
+            let since = before
+                .get(&id)
+                .filter(|(was, _)| *was == state)
+                .map_or_else(Instant::now, |(_, since)| *since);
+            waits.insert(id, (state, since));
+        }
+        waits
+            .iter()
+            .map(|(id, (_, since))| (id.clone(), since.elapsed()))
+            .collect()
+    }
+
+    /// The requests of a conversation still waiting for an answer (none
+    /// without a flag): one answered without confirmation is over for it.
+    pub(crate) fn open_obligations_of(&self, requester: SessionKey) -> Result<Vec<Obligation>> {
+        let open = self.with(|s| s.unanswered())?.unwrap_or_default();
+        Ok(open
+            .into_iter()
+            .map(|(o, _)| o)
+            .filter(|o| o.requester == key(requester))
+            .collect())
+    }
+
+    /// The name a conversation of the new engine gave itself.
+    pub(crate) fn conversation_name(&self, k: SessionKey) -> Result<Option<String>> {
+        let named = self.with(|s| s.conversation_named(key(k).as_str()))?;
+        Ok(named.flatten().map(|(_, name)| name))
     }
 
     pub(crate) fn refuse(&self, r: &daimon_engine_flag::Request, reason: &str) -> Result<()> {

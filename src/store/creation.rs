@@ -37,6 +37,12 @@ pub(super) fn empty_topic_profile_on(
 
 /// A title as a selector compares it: trimmed, runs of whitespace as one
 /// space, without case.
+/// The title a topic of this human shows (its catalog's, else its session's).
+const TOPIC_TITLE: &str = "SELECT COALESCE(json_extract(b.value,'$.name.value'), s.session_title)
+     FROM sessions s JOIN users u ON u.tg_user_id=s.creator_user_id
+     LEFT JOIN bot_state b ON b.key='topic_catalog:'||s.chat_id||':'||s.thread_id
+     WHERE s.chat_id=?1 AND s.thread_id=?2 AND s.creator_user_id=?3 AND u.allowed=1";
+
 fn title_key(title: &str) -> String {
     title
         .split_whitespace()
@@ -183,14 +189,34 @@ impl Store {
             .collect())
     }
 
+    /// Whether the selector is the own title of the integrating entry's
+    /// topic, compared as [`Store::interaction_select`] compares the
+    /// targets'. Its stable name stays `general`.
+    pub(crate) fn interaction_entry_titled(
+        &self,
+        cfg: &InteractionConfig,
+        selector: &str,
+    ) -> Result<bool> {
+        let wanted = title_key(selector);
+        if !selectable_whole_title(&wanted) {
+            return Ok(false);
+        }
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let entry = cfg.entry();
+        let title: Option<String> = conn
+            .query_row(
+                TOPIC_TITLE,
+                params![entry.chat_id, entry.thread_id, cfg.human_id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .flatten();
+        Ok(title.is_some_and(|title| title_key(&title) == wanted))
+    }
+
     pub fn interaction_target_labels(&self, cfg: &InteractionConfig) -> Result<Vec<Value>> {
         let conn = self.conn.lock().expect("store mutex poisoned");
-        let mut title = conn.prepare_cached(
-            "SELECT COALESCE(json_extract(b.value,'$.name.value'), s.session_title)
-             FROM sessions s JOIN users u ON u.tg_user_id=s.creator_user_id
-             LEFT JOIN bot_state b ON b.key='topic_catalog:'||s.chat_id||':'||s.thread_id
-             WHERE s.chat_id=?1 AND s.thread_id=?2 AND s.creator_user_id=?3 AND u.allowed=1",
-        )?;
+        let mut title = conn.prepare_cached(TOPIC_TITLE)?;
         // Archived sessions stay routable for human input but are not offered.
         let archived = super::session_archive::archived_threads_on(&conn, cfg.chat_id)?;
         cfg.targets
