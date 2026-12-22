@@ -711,7 +711,7 @@ fn listing(wakes: bool) -> Capabilities {
     }
 }
 
-fn tasks(s: &mut Sim, sid: &SessionId, left: &[&str], ended: Vec<TaskEnded>) {
+fn tasks(s: &mut Sim, sid: &SessionId, left: &[&str], ended: &[TaskEnded]) {
     background(s, sid, json!({ "tasks": left, "ended": ended }));
 }
 
@@ -741,13 +741,13 @@ fn a_task_of_the_harness_comes_back_as_a_worker_does() {
         let sid = s.conversation("c1", "alpha");
         s.say("c1", "review it");
         let (turn, _) = s.start(&sid);
-        tasks(&mut s, &sid, &["short", "review"], Vec::new());
+        tasks(&mut s, &sid, &["short", "review"], &[]);
         // One that ended inside its turn is the turn's own affair.
-        tasks(&mut s, &sid, &["review"], vec![failed("short")]);
+        tasks(&mut s, &sid, &["review"], &[failed("short")]);
         s.complete(&sid, &turn, "a subagent reviews it");
         let open = s.obs().consultations;
         assert_eq!(open.len(), 1, "{open:?}");
-        tasks(&mut s, &sid, &[], vec![failed("review")]);
+        tasks(&mut s, &sid, &[], &[failed("review")]);
         s.advance(0);
         if wakes {
             assert!(next(&mut s, &sid).is_none(), "the harness tells it first");
@@ -808,11 +808,11 @@ fn an_unrelated_turn_does_not_consume_the_end_of_a_task() {
     let sid = s.conversation("c1", "alpha");
     s.say("c1", "review it");
     let (turn, _) = s.start(&sid);
-    tasks(&mut s, &sid, &["review"], Vec::new());
+    tasks(&mut s, &sid, &["review"], &[]);
     s.complete(&sid, &turn, "a subagent reviews it");
     s.say("c1", "what time is it?");
     let (turn, _) = s.start(&sid);
-    tasks(&mut s, &sid, &[], vec![failed("review")]);
+    tasks(&mut s, &sid, &[], &[failed("review")]);
     s.complete(&sid, &turn, "ten past three");
     let open = s.obs().consultations;
     assert_eq!(open[0].state, ConsultationState::Open, "{open:?}");
@@ -848,7 +848,7 @@ fn two_tasks_described_alike_keep_their_own_results() {
         background(&mut s, &sid, first);
         let second = json!({ "tasks": [], "ended": [ended("t2", "second")] });
         background(&mut s, &sid, second);
-        let mut said = Vec::new();
+        let mut texts = Vec::new();
         for _ in 0..4 {
             s.advance(1);
             while s
@@ -857,18 +857,18 @@ fn two_tasks_described_alike_keep_their_own_results() {
                 .any(|(_, r)| matches!(r, Request::Prepare { .. }))
             {
                 let (turn, inputs) = s.start(&sid);
-                said.extend(inputs.into_iter().map(|i| i.text));
+                texts.extend(inputs.into_iter().map(|i| i.text));
                 s.complete(&sid, &turn, "read");
             }
         }
         let count = |status: &str| {
             let status = format!("status {status}");
-            said.iter().filter(|t| t.contains(&status)).count()
+            texts.iter().filter(|t| t.contains(&status)).count()
         };
         assert_eq!(
             (count("first"), count("second")),
             (1, 1),
-            "ids {ids}: {said:?}"
+            "ids {ids}: {texts:?}"
         );
     }
 }
@@ -880,7 +880,7 @@ fn a_task_lost_with_its_process_is_told() {
     let sid = s.conversation("c1", "alpha");
     s.say("c1", "review it");
     let (turn, _) = s.start(&sid);
-    tasks(&mut s, &sid, &["review"], Vec::new());
+    tasks(&mut s, &sid, &["review"], &[]);
     s.complete(&sid, &turn, "a subagent reviews it");
     s.exit(&sid);
     s.advance(2_000);
