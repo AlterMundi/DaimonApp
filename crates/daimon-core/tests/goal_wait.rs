@@ -188,13 +188,25 @@ fn background_work_parks_the_goal_and_its_end_wakes_it() {
     assert_eq!(waiting(&s), None);
     let turn = ask(&mut s, &sid).expect("the woken turn's request goes on");
     s.complete(&sid, &turn, "merged");
-    // That continuation took the place of the core's fallback.
+    // That continuation took the place of the core's own. The harness did not
+    // say that it told the model of either task: the core does, once each.
+    s.advance(200_000);
+    let mut read = Vec::new();
+    while read.len() < 2 {
+        let (turn, inputs) = s.start(&sid);
+        read.extend(inputs.into_iter().map(|i| i.text));
+        s.complete(&sid, &turn, "read");
+        s.advance(1);
+    }
+    assert_eq!(read.len(), 2, "{read:?}");
+    assert!(read.iter().all(|t| t.contains("Your worker «")), "{read:?}");
     s.advance(200_000);
     assert!(s.take_prepare(&sid).is_none());
 }
 
 /// If nothing reopens the turn after the background work ended, the core
-/// continues the goal itself once the grace is over.
+/// tells the end itself once the grace is over, and the goal goes on with that
+/// one turn.
 #[test]
 fn the_core_continues_when_no_notification_reopens_the_turn() {
     let (mut s, sid) = with_goal();
@@ -204,13 +216,12 @@ fn the_core_continues_when_no_notification_reopens_the_turn() {
     s.advance(60_000);
     assert!(s.take_prepare(&sid).is_none(), "the harness has its grace");
     s.advance(61_000);
-    let (_, input) = woken(&mut s, &sid).expect("the core continues");
-    assert!(
-        input.text.contains("no background work left"),
-        "{}",
-        input.text
-    );
-    assert!(input.text.contains("Continue working on the goal: ship it"));
+    let (turn, inputs) = s.start(&sid);
+    assert!(inputs[0].text.contains("«build»"), "{inputs:?}");
+    s.complete(&sid, &turn, "it is built");
+    s.advance(200_000);
+    assert!(s.take_prepare(&sid).is_none(), "one turn, not two");
+    assert!(ask(&mut s, &sid).is_ok(), "the goal goes on");
 }
 
 /// Any inbound item wakes a waiting goal: its own turn comes first.

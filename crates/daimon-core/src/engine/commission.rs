@@ -1006,6 +1006,12 @@ impl Core {
             if end.due > self.now {
                 return;
             }
+            // A goal that waited for it wakes with this result, which says
+            // more than that nothing runs any more: one turn, not two.
+            let revision = self.state.goals.get(&c.from).map(|g| g.revision);
+            if let Some(revision) = revision {
+                self.native_took_wake(&c.from, revision);
+            }
             return self.work_ended(&c.id, &end.evidence);
         }
         let link = self
