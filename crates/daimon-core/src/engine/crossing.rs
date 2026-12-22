@@ -11,7 +11,9 @@
 //! waits in the store and is served by whoever comes next, a person's first.
 //! A goal's continuation the harness asks for meanwhile is refused and kept
 //! as the goal's one stored wake, so exactly one turn continues it: here if
-//! the adapter stays, or in the next process. Nothing of the crossing itself
+//! the adapter stays, or in the next process. In both the entry first accounts
+//! again for what its journal took meanwhile ([`crate::CoreConfig::ingress_gate`]).
+//! Nothing of the crossing itself
 //! is stored: a new process starts with none.
 
 use std::collections::BTreeMap;
@@ -101,6 +103,9 @@ impl Core {
             }
             let asks = core.crossing.take().map(|c| c.asks).unwrap_or_default();
             for (id, ask) in asks {
+                if ask.state != Asked::Not {
+                    core.owe_ingress(&id);
+                }
                 let conv = core.state.conversations.get(&id);
                 if let Some(sid) = conv.and_then(|c| c.session.clone())
                     && ask.state == Asked::Closed
@@ -111,6 +116,15 @@ impl Core {
             }
             Ok(())
         })
+    }
+
+    /// The process stays and gives this session something again: what the
+    /// journal took meanwhile (a voice still being written down, a Stop) goes
+    /// before the goal's stored wake, as after a restart.
+    pub(crate) fn owe_ingress(&mut self, id: &ConversationId) {
+        if self.config.ingress_gate {
+            self.ingress_owed.insert(id.clone());
+        }
     }
 
     /// The update that waits, for a person.
@@ -172,12 +186,14 @@ impl Core {
             Asked::Out(_) => {
                 ask.stays("the adapter did not say whether it is at rest".into(), now);
                 ask.next = now.plus(AGAIN);
+                self.owe_ingress(id);
                 false
             }
             Asked::Closing(_) => {
                 // It takes nothing more, and is not leaving: another one.
                 ask.stays("the worker did not end".into(), now);
                 ask.next = now.plus(AGAIN);
+                self.owe_ingress(id);
                 self.end_closing(id);
                 true
             }
@@ -213,6 +229,12 @@ impl Core {
         else {
             return Ok(None);
         };
+        // This version cannot open it (its adapter is gone, say): nothing of
+        // it runs under this process, and waiting would keep it here for ever.
+        let failed = self.failures.get(&sid).is_some_and(|f| f.count > 1);
+        if failed && !self.links.contains_key(&sid) {
+            return Ok(None);
+        }
         if let Some(t) = self.live_turn(&sid) {
             return Err(match t.state {
                 TurnState::Recovering => "an earlier turn is being recovered".into(),
@@ -288,6 +310,7 @@ impl Core {
             CloseAnswer::Stays { why } => {
                 ask.stays(why, now);
                 ask.next = now.plus(AGAIN);
+                self.owe_ingress(&id);
             }
             CloseAnswer::Closing => ask.state = Asked::Closing(now.plus(SILENT)),
             CloseAnswer::Closed => ask.state = Asked::Closed,
@@ -311,6 +334,7 @@ impl Core {
         }
         if ask.state != Asked::Not {
             ask.stays("its worker went away".into(), now);
+            self.owe_ingress(id);
         }
         false
     }

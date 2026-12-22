@@ -990,7 +990,9 @@ background are not rest; neither is what an adapter cannot tell, nor no answer
 in 30 s. While the question is out the session is given nothing, and a
 continuation its stop hook asks for is refused and stored as the goal's one
 wake in the same write: exactly one turn takes it, here or in the next process,
-after a person's messages. The entry ends once every session closed and
+after a person's messages, and only once the entry accounted again for what
+its journal took meanwhile. A session that this process cannot open keeps
+nothing. The entry ends once every session closed and
 nothing is being sent: [One update for every Topic](core-topics-update.md).
 
 ### A.4 Minimal reference harness and conformance suite

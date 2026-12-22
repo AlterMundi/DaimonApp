@@ -1364,6 +1364,7 @@ impl Core {
         // Its hook has asked: none is to come, and nothing waits for one.
         self.hook_window.remove(&conversation);
         self.became_eligible(&conversation, "its next step was held for a moment", None);
+        self.owe_ingress(&conversation);
         self.ask_soon(&conversation);
         Err(ContinuationRefusal::Held)
     }

@@ -200,6 +200,23 @@ fn a_worker_that_accepted_and_went_silent_is_ended() {
     assert!(asked(&mut s, &sid), "the next one is asked");
 }
 
+/// A version whose adapter does not start any more is left all the same,
+/// also with a message that waits.
+#[test]
+fn a_session_that_does_not_open_here_does_not_keep_it() {
+    let (mut s, sid) = idle();
+    s.exit(&sid);
+    let waits = s.say("c1", "hi");
+    update(&mut s, Some("v2"));
+    assert!(!s.core.crossed(), "the first time may be chance");
+    for _ in 0..4 {
+        s.exit(&sid);
+        s.advance(1_000);
+    }
+    assert!(s.core.crossed(), "{}", why(&s));
+    assert_eq!(s.original(&waits).phase, Phase::Queued);
+}
+
 // ---- the continuation refused while the adapter is asked -----------------
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -217,6 +234,9 @@ enum Message {
     Before,
     During,
     After,
+    /// A voice that comes during the question: the journal has it at once,
+    /// the core only once it is written down, long after any answer.
+    Voice,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -259,6 +279,8 @@ struct Run {
     ending: Option<TurnId>,
     held: bool,
     accounted: bool,
+    /// Seconds until the voice in the journal is written down.
+    voice: Option<u32>,
     continued: usize,
     wrong: Vec<String>,
 }
@@ -297,6 +319,7 @@ impl Run {
             ending: None,
             held: false,
             accounted: true,
+            voice: None,
             continued: 0,
             wrong: Vec::new(),
         };
@@ -473,8 +496,10 @@ impl Run {
     fn question(&mut self) {
         self.questions += 1;
         if self.questions == 1 {
-            if self.message == Message::During {
-                self.say();
+            match self.message {
+                Message::During => self.say(),
+                Message::Voice => (self.voice, self.unserved) = (Some(45), true),
+                _ => {}
             }
             match self.control {
                 Control::Stop => {
@@ -557,7 +582,16 @@ impl Run {
                     _ => {}
                 }
             }
-            if !self.accounted && !self.s.core.crossed() {
+            if let Some(left) = self.voice {
+                self.voice = left.checked_sub(1);
+                if self.voice.is_none() {
+                    self.say();
+                    continue;
+                }
+            }
+            // The entry accounts only for a journal where nothing waits.
+            let owed = !self.accounted || self.s.core.ingress_owed(&c("c1"));
+            if owed && self.voice.is_none() && !self.s.core.crossed() {
                 self.entry(|s, t| s.core.ingress_accounted(t, &c("c1")));
                 self.accounted = true;
                 continue;
@@ -600,7 +634,8 @@ impl Run {
     }
 }
 
-/// Every answer of the adapter, with a person's message at every moment, a
+/// Every answer of the adapter, with a person's message at every moment (also
+/// a voice that the journal has and the core does not yet), a
 /// Stop or a pause during the question (a wait and the brake from before),
 /// and each single write failing once.
 #[test]
@@ -618,6 +653,7 @@ fn a_continuation_refused_for_the_question_goes_on_exactly_once() {
             Message::Before,
             Message::During,
             Message::After,
+            Message::Voice,
         ] {
             for control in [
                 Control::Nothing,
@@ -626,7 +662,7 @@ fn a_continuation_refused_for_the_question_goes_on_exactly_once() {
                 Control::Wait,
                 Control::Brake,
             ] {
-                for fails in (0..14).map(Some).chain([None]) {
+                for fails in (0..18).map(Some).chain([None]) {
                     runs += 1;
                     let run = Run::new(dir.path(), adapter, message, control, fails);
                     if let Some(what) = run.check() {
