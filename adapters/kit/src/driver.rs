@@ -68,6 +68,10 @@ pub enum Msg {
 }
 
 /// How a wait outside the main loop ended ([`Kit::wait_msg`]).
+#[expect(
+    clippy::large_enum_variant,
+    reason = "one message at a time, moved once: boxing it gains nothing"
+)]
 pub enum Waited {
     /// The message the caller takes.
     Took(Msg),
@@ -1615,23 +1619,30 @@ impl<B: Backend> Driver<B> {
         let owed = !self.journal.taken();
         let seed = self.seed.as_deref().filter(|_| owed);
         let identity = (owed && self.b.identity_in_prompt()).then(|| self.standing());
-        let mut prompt = render::prompt(inputs, seed, identity.as_deref(), continuity);
-        // With the entry's base context, a turn that did not end in order is
-        // told to the next one (the old engine's quota-boundary and
-        // interruption context).
+        // With the entry's base context, each turn says when it is and in
+        // which body, after the standing identity; and a turn that did not
+        // end in order is told to the next one (the old engine's
+        // quota-boundary and interruption context).
         // A turn ended at rest for a message that came during it (1.11) was
         // not cut: that message says so itself.
         let during = inputs
             .iter()
             .any(|i| i.text.starts_with(daimon_core::contract::DURING_TURN));
         let previous = self.journal.turns.last().and_then(|t| t.outcome.as_ref());
-        if let Some(note) = previous
-            .filter(|_| self.config.base_context.is_some())
-            .and_then(crate::context::after)
-            .filter(|note| !(during && *note == crate::context::INTERRUPTED))
-        {
-            prompt = format!("{note}\n\n{prompt}");
-        }
+        let situation = self.config.base_context.as_ref().map(|base| {
+            let note = previous
+                .and_then(crate::context::after)
+                .filter(|note| !(during && *note == crate::context::INTERRUPTED));
+            let now = daimon_core::ids::Timestamp::now().rfc3339();
+            crate::context::situation(base, self.b.harness(), &now, inputs, note)
+        });
+        let prompt = render::prompt(
+            inputs,
+            seed,
+            identity.as_deref(),
+            continuity,
+            situation.as_deref(),
+        );
         self.b.show(&prompt, pictures, false)?;
         Ok(prompt)
     }

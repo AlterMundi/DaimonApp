@@ -1,4 +1,5 @@
 use super::*;
+use daimon_core::model::AuthorEvidence;
 use serde_json::json;
 
 fn config() -> Config {
@@ -607,4 +608,72 @@ fn attention_returns_are_routine_and_answers_and_humans_evidence() {
         panic!("not an original")
     };
     assert_eq!(o.wake, WakeClass::Evidence);
+}
+
+fn evidence_of(o: &Incoming) -> Option<AuthorEvidence> {
+    o.envelope.as_ref().and_then(|e| e.author)
+}
+
+const CARRIED: Option<AuthorEvidence> = Some(AuthorEvidence::Carried);
+const PRESUMED: Option<AuthorEvidence> = Some(AuthorEvidence::Presumed);
+
+/// "Authenticated" only where the door carried an id: a web submission
+/// without an author and a Tribu mention are the paired human presumed,
+/// and say so; a web submission with its author does not.
+#[test]
+fn an_author_the_door_did_not_carry_is_presumed() {
+    let original_as = |entry_point, kind, p: Value| {
+        let Item::Original(o) = item(&config(), &entry(entry_point, kind, p)) else {
+            panic!("not an original")
+        };
+        o
+    };
+    let original = |entry_point, p: Value| original_as(entry_point, IngressKind::Human, p);
+    let without = original(
+        EntryPoint::Web,
+        json!({"text": "hola", "client_id": "in-1"}),
+    );
+    assert_eq!(without.author, human(&config()));
+    assert_eq!(evidence_of(&without), PRESUMED);
+    assert!(without.envelope.as_ref().is_some_and(|e| e.raw.is_null()));
+    let routed = |author: Value| {
+        original_as(
+            EntryPoint::SessionRequest,
+            IngressKind::Return,
+            json!({"instruction": "i3", "dedup": "instruction:i3", "text": "para Rewrite",
+                   "author": author, "return": {"surface": "web", "conversation": "100:1"}}),
+        )
+    };
+    assert_eq!(evidence_of(&routed(Value::Null)), PRESUMED);
+    assert_eq!(evidence_of(&routed(json!(100))), CARRIED);
+    let with = original(
+        EntryPoint::Web,
+        json!({"text": "hola", "client_id": "in-2", "author": 100}),
+    );
+    assert_eq!(with.author, human(&config()));
+    assert_eq!(evidence_of(&with), CARRIED);
+    assert!(with.envelope.as_ref().is_some_and(|e| e.raw.is_null()));
+    let tribe = original(
+        EntryPoint::Matrix,
+        json!({"tribe": {"id": "a"}, "dedup": "tribu:a", "text": "@daimon hola"}),
+    );
+    assert_eq!(tribe.author, human(&config()));
+    assert_eq!(evidence_of(&tribe), PRESUMED);
+    // Telegram carries `from`: authenticated; without it, presumed.
+    let telegram = original(EntryPoint::Telegram, update("plain"));
+    assert_eq!(evidence_of(&telegram), CARRIED);
+    // A stranger the door carried: carried, and their own id.
+    let mut u = update("plain");
+    u["message"]["from"]["id"] = json!(999);
+    let stranger = original(EntryPoint::Telegram, u);
+    assert_eq!(evidence_of(&stranger), CARRIED);
+    assert_eq!(
+        stranger.author,
+        Author::Human {
+            id: HumanId::new("999")
+        }
+    );
+    let mut u = update("plain");
+    u["message"]["from"] = Value::Null;
+    assert_eq!(evidence_of(&original(EntryPoint::Telegram, u)), PRESUMED);
 }

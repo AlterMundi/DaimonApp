@@ -88,6 +88,7 @@ fn an_asker_is_one_author_in_one_place() {
             author: (*author).into(),
             place: place.map(Into::into),
             surface: None,
+            speaker: None,
             kind: InputKind::Text,
             text: String::new(),
             attachments: Vec::new(),

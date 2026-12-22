@@ -15,7 +15,9 @@ use daimon_core::CoreError;
 use daimon_core::engine::Incoming;
 use daimon_core::host::HostHandle;
 use daimon_core::ids::{ConversationId, HumanId};
-use daimon_core::model::{Audience, Author, InputKind, ReturnAddress, Surface, WakeClass};
+use daimon_core::model::{
+    Audience, Author, AuthorEvidence, InputKind, ReturnAddress, Surface, WakeClass,
+};
 use daimon_engine_flag::{
     ConversationKey, Engine, EntryPoint, FlagError, FlagStore, IngressKind, JournalEntry,
 };
@@ -399,19 +401,31 @@ fn web_return(config: &Config, p: &Value, input: Option<&str>) -> Option<ReturnA
     })
 }
 
-/// The human who wrote in the app: the id the Gateway gives, or the paired one.
-fn app_author(config: &Config, p: &Value) -> Author {
+/// The human who wrote in the app: the id the Gateway gives (carried), or
+/// the paired one (presumed).
+fn app_author(config: &Config, p: &Value) -> (Author, AuthorEvidence) {
     let id = match &p["author"] {
         Value::Number(n) => Some(n.to_string()),
         Value::String(s) if !s.is_empty() => Some(s.clone()),
         _ => None,
     };
     id.map_or_else(
-        || human(config),
-        |id| Author::Human {
-            id: HumanId::new(id),
+        || (human(config), AuthorEvidence::Presumed),
+        |id| {
+            (
+                Author::Human {
+                    id: HumanId::new(id),
+                },
+                AuthorEvidence::Carried,
+            )
         },
     )
+}
+
+/// An original that says what its door said of its author.
+fn evidenced(mut incoming: Incoming, evidence: AuthorEvidence) -> Incoming {
+    incoming.envelope = Some(daimon_core::model::SurfaceEnvelope::author(evidence));
+    incoming
 }
 
 /// The most a file of an app original may weigh, as a Telegram file.
@@ -486,13 +500,17 @@ fn web(config: &Config, p: &Value) -> Item {
     let Some(address) = web_return(config, p, Some(id)) else {
         return Item::Refused("a web submission with a return this entry cannot reach".into());
     };
-    let mut incoming = incoming(
-        config,
-        app_author(config, p),
-        Surface::Web,
-        &text,
-        address,
-        format!("web:{id}"),
+    let (author, evidence) = app_author(config, p);
+    let mut incoming = evidenced(
+        incoming(
+            config,
+            author,
+            Surface::Web,
+            &text,
+            address,
+            format!("web:{id}"),
+        ),
+        evidence,
     );
     if p["voice"] == true {
         incoming.kind = InputKind::VoiceTranscript;
@@ -514,13 +532,18 @@ fn tribe(config: &Config, p: &Value) -> Item {
     let Some(dedup) = p["dedup"].as_str().filter(|d| !d.is_empty()) else {
         return Item::Refused("a Tribu request without its source id".into());
     };
-    Item::Original(Box::new(incoming(
-        config,
-        human(config),
-        Surface::Matrix,
-        text,
-        home(config, None),
-        dedup.into(),
+    // The Gateway's Tribu request names no author: the paired human is
+    // presumed.
+    Item::Original(Box::new(evidenced(
+        incoming(
+            config,
+            human(config),
+            Surface::Matrix,
+            text,
+            home(config, None),
+            dedup.into(),
+        ),
+        AuthorEvidence::Presumed,
     )))
 }
 
@@ -597,14 +620,13 @@ fn returned(config: &Config, entry: EntryPoint, p: &Value, dedup: &str) -> Item 
         // The human's message routed to this topic from DaimonApp (#1785):
         // answered in the app, through the Gateway, at the origin it names.
         _ if p["return"]["surface"] == "web" => match web_return(config, p, None) {
-            Some(address) => Item::Original(Box::new(incoming(
-                config,
-                app_author(config, p),
-                Surface::Web,
-                text,
-                address,
-                dedup,
-            ))),
+            Some(address) => {
+                let (author, evidence) = app_author(config, p);
+                Item::Original(Box::new(evidenced(
+                    incoming(config, author, Surface::Web, text, address, dedup),
+                    evidence,
+                )))
+            }
             None => Item::Refused(format!("a routed instruction {dedup} with no return")),
         },
         // The human's message routed to this topic from another Telegram
@@ -662,7 +684,8 @@ fn telegram(config: &Config, u: &Value, control: bool) -> Item {
     if control && !album(u) {
         return unavailable("This control");
     }
-    let author = m["from"]["id"].as_i64().map_or_else(
+    let from = m["from"]["id"].as_i64();
+    let author = from.map_or_else(
         || human(config),
         |id| Author::Human {
             id: HumanId::new(id.to_string()),
@@ -688,7 +711,13 @@ fn telegram(config: &Config, u: &Value, control: bool) -> Item {
     );
     incoming.kind = kind;
     // The surface's envelope (crosscheck 7f, #1580), as the test entry keeps it.
-    incoming.envelope = Some(daimon_core::model::SurfaceEnvelope::telegram(u));
+    let mut envelope = daimon_core::model::SurfaceEnvelope::telegram(u);
+    envelope.author = Some(if from.is_some() {
+        AuthorEvidence::Carried
+    } else {
+        AuthorEvidence::Presumed
+    });
+    incoming.envelope = Some(envelope);
     match brought {
         // What anyone sends in this conversation's own chat and thread is
         // read (Nicolás, 2026-12-19); the old engine read only its human's.

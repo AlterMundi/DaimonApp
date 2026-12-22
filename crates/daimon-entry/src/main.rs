@@ -156,13 +156,23 @@ pub(crate) struct Config {
     /// None: no doctrine.
     #[serde(default)]
     pub doctrine: Option<PathBuf>,
-    /// How the paired human is named to the harness. None: only "your
-    /// paired human" (the owner decides whether a name is stated).
+    /// Who the paired human is: an owner-held JSON file (body.rs) with
+    /// their name and each client's identifier of them,
+    /// `{"name": ..., "identifiers": [{"client": "telegram", "id": ...}]}`.
+    /// None: the entry's `human` is the paired human's identifier on every
+    /// client, as before, and no name is told.
     #[serde(default)]
-    pub human_name: Option<String>,
+    pub human_identity: Option<PathBuf>,
     /// The owner-configured display name of this body, told to the harness.
     #[serde(default)]
     pub display_name: Option<String>,
+    /// The parts of this body's embodiment label, `{"being": ..., "host":
+    /// ..., "harnesses": {adapter name: label name}}`: the adapter writes
+    /// `<being>.<harness>@<host>` (daimon-matrix `embodiment-labels.md`) with
+    /// the harness it runs, so the label follows a harness switch. Told to
+    /// the harness and named for DMK writes' `source_instance`. None: none.
+    #[serde(default)]
+    pub embodiment_label: Option<daimon_core::contract::EmbodimentLabel>,
     /// Core tunables.
     #[serde(default)]
     pub core: Tunables,

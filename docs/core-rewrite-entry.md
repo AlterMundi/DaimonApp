@@ -346,16 +346,47 @@ Every harness gets one standing text, composed in the kit
    doctrine file), each validated as the identity is (16 KiB, last valid
    revision served, an invalid one at start refuses the start), then a role's
    duties;
-2. `# This body`: the display name (`display_name`), the engine, harness,
-   version and model, the conversation and workspace, the configured pairing
-   (`human`, named as `human_name` only where the owner sets one; described as
-   configuration, never as evidence of who wrote a message), the routed/peer-data and holds lines, a `daimon_status` hint only where
+2. `# This body`: the display name (`display_name`), the embodiment label
+   (`embodiment_label: {"being", "host", "harnesses"}`: the adapter writes
+   `<being>.<harness>@<host>` as daimon-matrix `embodiment-labels.md` does with
+   the harness it runs, so a harness switch changes it; also named as
+   `source_instance` for DMK writes), the engine, harness, version and model, the conversation and
+   workspace, who the paired human is (below), the routed/peer-data and holds lines, a `daimon_status` hint only where
    the owner's servers give it, the skills line where there are plugin
    directories, the Telegram style for harnesses other than Claude, where
    earlier sessions are (no history tool yet), the DMK writer (`dmk_writer`);
 3. the workspace's `CONTINUITY.md` (8 KiB, a regular file, framed as a
    possibly stale project checkpoint);
 4. the file rule and a profile's own rule.
+
+The paired human is one person, whom each client knows by an identifier of
+its own. `human_identity` names an owner-held JSON file (a regular file only its
+owner can write; an invalid one refuses the start), `{"name": "...",
+"identifiers": [{"client": "telegram", "id": "..."}, {"client": "web", "id":
+"..."}]}`, clients being the surfaces' names (`telegram`, `web`, `matrix`).
+Without it the entry's `human` is the paired identifier on every client, unnamed,
+as before. The file is read once, at start, and that same description is given
+to every session. The core resolves each person's original by its surface and
+identifier (`TurnInput.speaker`: client, identifier, `paired`, `evidence`, name) and the kit
+writes one frame for all: `Ana (your paired human, through Telegram,
+authenticated by the gateway)`, or `human:ID (through Telegram; not your paired
+human: who wrote it is not known)`. "Authenticated" is said only on positive evidence:
+the entry records on every person's original what its door said of the author,
+`SurfaceEnvelope.author` (the one envelope field the core reads): `carried`
+where the door carried the identifier, `presumed` where it carried none and the
+entry wrote its paired human by default (a DaimonApp submission without an
+author, a Tribu mention, a Telegram update without `from`). Presumed reads
+`human:ID (presumed to be Ana, your paired human: this DaimonApp web door
+carried no author, and nothing authenticated who wrote it)`. An original kept
+before the field (no envelope, or one without it) is not recorded, and reads
+neutrally (`whether the door carried it was not recorded, so it is not known to
+be authenticated`): absence is never taken as carried. A routed original keeps its attribution. Inputs of
+one turn from different places each name their own.
+Each submitted turn (not a native goal continuation, nor a steer, which
+carries its speaker but no situation) begins, after the standing identity, with
+`[Now: TIME. Place: PLACE. This body: LABEL.]`: the time it was prepared, where
+its inputs' answers go and who reads them (or "each message names its own"),
+and the label of the harness it runs (the display name without one).
 
 Without the entry's base context (a raw open request) only 1 and 4 are given.
 With it, a turn that ended at a quota boundary after work, was stopped or has

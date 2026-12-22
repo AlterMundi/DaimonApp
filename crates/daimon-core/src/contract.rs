@@ -160,17 +160,109 @@ pub struct BaseContext {
     /// configured: shared DMK writes go through it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dmk_writer: Option<String>,
-    /// The author label of the human paired with this daimon, as prompts
-    /// name it (`human:ID`), whom the entry authenticated.
+    /// Who the human paired with this daimon is: one person, whom each
+    /// client of the gateway knows by an identifier of its own (the owner's
+    /// file, else the entry's own paired identifier). Absent: nobody is
+    /// told apart as the paired human.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub paired_human: Option<String>,
-    /// How that human is named to the harness, where the owner chose a
-    /// name; else only "your paired human".
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub human_name: Option<String>,
+    pub human: Option<Box<PairedHuman>>,
     /// The owner-configured display name of this body.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display_name: Option<String>,
+    /// What this body's embodiment label is made of (daimon-matrix
+    /// `embodiment-labels.md`): the adapter writes `<being>.<harness>@<host>`
+    /// with the harness it runs, so the label follows a harness switch.
+    /// Presentation and authorship (DMK `source_instance`), never identity
+    /// or authority.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub embodiment: Option<EmbodimentLabel>,
+}
+
+/// The parts of an embodiment label the owner gives; the harness is the
+/// adapter's own.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct EmbodimentLabel {
+    /// The being's registry name (`compaii`).
+    pub being: String,
+    /// The host (`itaca`).
+    pub host: String,
+    /// How an adapter's harness is written in the label where its own name
+    /// does not read as the harness (`{"adapter name": "label name"}`).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub harnesses: std::collections::BTreeMap<String, String>,
+}
+
+impl EmbodimentLabel {
+    /// The label of the body running `harness`.
+    #[must_use]
+    pub fn of(&self, harness: &str) -> String {
+        let harness = self.harnesses.get(harness).map_or(harness, String::as_str);
+        format!("{}.{harness}@{}", self.being, self.host)
+    }
+}
+
+/// The human paired with a daimon, as its owner describes them: a name and
+/// the identifier each client knows them by.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PairedHuman {
+    /// How the harness names them. Absent: the owner named nobody, and
+    /// they are only "your paired human".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Each client's identifier of them.
+    pub identifiers: Vec<ClientIdentifier>,
+}
+
+/// One client's identifier of a person.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ClientIdentifier {
+    /// The client (`telegram`, `web`, `matrix`, ...: a surface's name).
+    pub client: String,
+    /// Its identifier of the person.
+    pub id: String,
+}
+
+impl PairedHuman {
+    /// Who wrote through `client` as `id`: this person, or somebody else.
+    pub fn resolve(&self, client: &str, id: &str) -> Box<Speaker> {
+        let paired = self
+            .identifiers
+            .iter()
+            .any(|c| c.client == client && c.id == id);
+        Box::new(Speaker {
+            client: client.into(),
+            identifier: id.into(),
+            paired,
+            evidence: None,
+            name: self.name.clone().filter(|_| paired),
+        })
+    }
+}
+
+/// Who wrote a person's original, resolved by the core against the
+/// description of the paired human: the client it came through, that
+/// client's identifier, whether that identifier is the paired human's, and
+/// their name where it is and the owner named them (never guessed).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Speaker {
+    /// The client (surface) it came through.
+    pub client: String,
+    /// That client's identifier of the writer, as the gateway authenticated it.
+    pub identifier: String,
+    /// The identifier is one of the paired human's.
+    pub paired: bool,
+    /// What the door said of the author: carried (authenticated by the
+    /// gateway) or presumed (written by default). Absent: not recorded, and
+    /// so never said to be authenticated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence: Option<crate::model::AuthorEvidence>,
+    /// The paired human's name; absent where the identifier is not theirs
+    /// or the owner named nobody.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
 }
 
 /// One original as handed to the harness.
@@ -189,6 +281,10 @@ pub struct TurnInput {
     /// Where a person wrote it (1.10, #1611). Absent: no person did.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub surface: Option<crate::model::Surface>,
+    /// Who that person is, where the owner described the paired human
+    /// ([`BaseContext::human`]). Absent: not described, or no person wrote it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speaker: Option<Box<Speaker>>,
     /// Input kind.
     pub kind: InputKind,
     /// Text.

@@ -944,7 +944,11 @@ pub fn core_to_old(
         // else the envelope the new engine kept from ingress; either is
         // checked against the other, and anything missing or different is
         // reported before the import.
-        let envelope: Option<SurfaceEnvelope> = serde_json::from_value(o["envelope"].clone())?;
+        // An envelope that keeps no payload (only a presumed author) is none
+        // to hand back.
+        let envelope: Option<SurfaceEnvelope> =
+            serde_json::from_value::<Option<SurfaceEnvelope>>(o["envelope"].clone())?
+                .filter(|e| !e.raw.is_null());
         let payload = match (existing.get(&update), &envelope) {
             (Some(u), _) => parsed(u.get("payload_json")),
             (None, Some(e)) => e.raw.clone(),
