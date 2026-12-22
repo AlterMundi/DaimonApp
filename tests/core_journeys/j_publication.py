@@ -28,6 +28,8 @@ P5. a durable publication hold (#1829 rollback, review of #1862), placed
     knows nothing of the hold) the journal itself refuses the fresh part and
     adds no row. Released at rest, the check passes and the earlier entry
     commits again.
+P6. an entry whose journal cannot be read yet refuses a new publication and
+    keeps nothing of it; once it is read, the same request is committed.
 
 usage: j_publication.py <daimon-entry> <daimon-reference-adapter>
 (daimon-engine-flag is taken from beside daimon-entry)
@@ -115,8 +117,19 @@ def verify(receipt, descriptor, sent):
         sent['surface_ref'], sent['audience'], sent['publication_id']), body
 
 
+def serving(x):
+    """The entry answers a message. It listens on the socket, and says that it is
+    ready, before it knows that its journal holds no Stop; until then it refuses
+    new publications, and answers nobody (P6)."""
+    word = f'Served {x.n + 1}'
+    x.say(f'Hello [fixture:reply={word}]')
+    wait('an answer', lambda: x.texts(word))
+    wait('its receipt', lambda: all(d['state']['state'] == 'published' for d in x.observe()['deliveries']))
+
+
 def committed():
     with rig() as x:
+        serving(x)
         descriptor = ok(x, 'matrix publication status')
         assert descriptor == RESOURCE, descriptor
         assert ok(x, 'matrix publication completion-status')['requires'] == 'pinned-unacknowledged-multipart'
@@ -139,8 +152,7 @@ def committed():
 
 def paused():
     with rig() as x:
-        x.say('Hello [fixture:reply=Hi]')
-        wait('the answer', lambda: x.texts('Hi'))
+        serving(x)
         first = request()
         receipt = ok(x, 'matrix publication commit ' + canonical(first))
         x.say('/stop', control={'command': '/stop', 'args': ''})
@@ -156,12 +168,14 @@ def paused():
 
 def restarted():
     with rig() as x:
+        serving(x)
         sent = request()
         receipt = ok(x, 'matrix publication commit ' + canonical(sent))
         x.restart()
         assert ok(x, 'matrix publication inspect ' + sent['publication_id']) == receipt
+        serving(x)
         conflict = exchange(x, 'matrix publication commit ' + canonical({**sent, 'text': 'Other words'}))
-        assert conflict['ok'] is False, conflict
+        assert conflict['ok'] is False and conflict['error'].startswith('Existing publication belongs to another'), conflict
         assert len(ok(x, 'matrix publication list 0')['items']) == 1
 
 
@@ -194,6 +208,7 @@ def held_across_releases():
     previous = os.environ.get('DAIMON_PREVIOUS_ENTRY')
     with rig() as x:
         config = str(x.root / 'entry.json')
+        serving(x)
         first = request()
         receipt = ok(x, 'matrix publication commit ' + canonical(first))
         stopped(x)
@@ -204,6 +219,7 @@ def held_across_releases():
         fresh = request(obligation=b'under the hold')
         for program in [previous, None] if previous else [None]:
             x.start(program)
+            serving(x)
             refused = exchange(x, 'matrix publication commit ' + canonical(fresh))
             assert refused['ok'] is False and 'publication hold' in refused['error'], (program, refused)
             assert ok(x, 'matrix publication commit ' + canonical(first)) == receipt, program
@@ -216,8 +232,32 @@ def held_across_releases():
         code, got = cli('rollback-check', config)
         assert code == 0, got
         x.start(previous)
+        serving(x)
         verify(ok(x, 'matrix publication commit ' + canonical(fresh)), RESOURCE, fresh)
         assert rows(x) == 2
+
+
+def before_the_journal_is_read():
+    def journal(sql):
+        with sqlite3.connect(x.root / 'flag.sqlite', timeout=20) as db:
+            db.execute(sql)
+
+    with rig() as x:
+        serving(x)
+        x.entry.kill()
+        x.entry.wait(10)
+        # The entry cannot take what waits in its journal, as at a slow start.
+        journal('CREATE TRIGGER held BEFORE UPDATE ON journal'
+                " BEGIN SELECT RAISE(ABORT, 'held for the test'); END")
+        x.say('Hello [fixture:reply=Late]')
+        x.start()
+        sent = request()
+        refused = exchange(x, 'matrix publication commit ' + canonical(sent))
+        assert refused['ok'] is False and 'a Stop the journal held at start' in refused['error'], refused
+        assert ok(x, 'matrix publication list 0')['items'] == [] and not x.texts('Late')
+        journal('DROP TRIGGER held')
+        wait('the answer', lambda: x.texts('Late'))
+        verify(ok(x, 'matrix publication commit ' + canonical(sent)), RESOURCE, sent)
 
 
 if __name__ == '__main__':
@@ -225,4 +265,5 @@ if __name__ == '__main__':
          ('P2 a Stop pauses new publications, not repeats', paused),
          ('P3 a restart keeps the journal; a conflict is refused', restarted),
          ('P4 only publication commands, only from this user', owner_only),
-         ('P5 a publication hold holds across releases until its cutover releases it', held_across_releases)])
+         ('P5 a publication hold holds across releases until its cutover releases it', held_across_releases),
+         ('P6 nothing new is published before the journal is read', before_the_journal_is_read)])
