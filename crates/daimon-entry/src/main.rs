@@ -285,22 +285,35 @@ fn reap(handle: &HostHandle, config: &Config) {
 /// The longest a rest file may ask for: who asks renews it while it waits.
 const REST_MS: u64 = 120_000;
 
-/// The end of the rest a `goal-rest.json` asks for, and why. None: no file,
-/// not one, over, or longer than it may be.
-fn rest(body: &[u8], now: u64) -> Option<(u64, String)> {
+/// The end of the rest a `goal-rest.json` written at `written` asks for, and
+/// why. None: not one, over, or longer than it may be, which it stays however
+/// late it is read.
+fn rest(body: &[u8], written: u64, now: u64) -> Option<(u64, String)> {
     let asked: serde_json::Value = serde_json::from_slice(body).ok()?;
     let until = asked["until_ms"].as_u64()?;
     let why = asked["why"].as_str()?.to_string();
-    (until > now && until <= now + REST_MS).then_some((until, why))
+    (until > now && until <= written.min(now) + REST_MS).then_some((until, why))
+}
+
+fn read_rest(file: &std::path::Path) -> Option<(u64, String)> {
+    let mut open = std::fs::File::open(file).ok()?;
+    let written = open.metadata().ok()?.modified().ok()?;
+    let written = written.duration_since(std::time::UNIX_EPOCH).ok()?;
+    let mut body = Vec::new();
+    std::io::Read::read_to_end(&mut open, &mut body).ok()?;
+    rest(&body, u64::try_from(written.as_millis()).ok()?, now())
 }
 
 /// Lets the goal rest while `DIR/goal-rest.json` asks for it, so that an
-/// update of this entry finds an idle moment ([`Core::rest_goal`]).
+/// update of this entry finds an idle moment ([`Core::rest_goal`]). It runs
+/// beside the ingress and needs no order with it: a goal recovered at the start
+/// waits for the journal whichever reads first, and a file left there (its
+/// writer died) is read at once or after one continuation at most.
 fn rest_goal(handle: &HostHandle, config: &Config) {
     let file = config.dir.join("goal-rest.json");
     let mut told = None;
     loop {
-        let asked = std::fs::read(&file).ok().and_then(|b| rest(&b, now()));
+        let asked = read_rest(&file);
         if asked != told {
             let home = ConversationId::new(&config.conversation.id);
             let (until, why) = asked.clone().unzip();
@@ -1089,12 +1102,15 @@ mod tests {
     #[test]
     fn a_goal_rest_is_short_and_ends() {
         let ask = |until: u64| json!({ "until_ms": until, "why": "an update" }).to_string();
-        let asked = |until| super::rest(ask(until).as_bytes(), 1_000);
+        let asked = |until| super::rest(ask(until).as_bytes(), 1_000, 1_000);
         assert_eq!(asked(31_000), Some((31_000, "an update".into())));
         assert_eq!(asked(1_000), None);
         assert_eq!(asked(1_001 + super::REST_MS), None);
-        assert_eq!(super::rest(b"{}", 1_000), None);
-        assert_eq!(super::rest(b"half", 1_000), None);
+        assert_eq!(super::rest(b"{}", 1_000, 1_000), None);
+        assert_eq!(super::rest(b"half", 1_000, 1_000), None);
+        // Refused for its length, it does not become valid as time passes.
+        let long = ask(1_001 + super::REST_MS);
+        assert_eq!(super::rest(long.as_bytes(), 1_000, 100_000), None);
     }
 
     /// A session runs the adapter of its own harness; `adapters` may not

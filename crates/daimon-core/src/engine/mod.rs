@@ -709,6 +709,7 @@ impl Core {
         let resume = self.resume.clone();
         let waits = self.waits.clone();
         let owed = self.ingress_owed.clone();
+        let resting = self.resting.clone();
         self.depth = 1;
         let outcome = f(self).and_then(|value| {
             self.pump();
@@ -741,6 +742,7 @@ impl Core {
             self.resume = resume;
             self.waits = waits;
             self.ingress_owed = owed;
+            self.resting = resting;
             self.state = State::load(&self.store)?;
         }
         outcome

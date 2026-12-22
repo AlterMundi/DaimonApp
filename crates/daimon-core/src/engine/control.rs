@@ -407,8 +407,8 @@ impl Core {
         })
     }
 
-    /// Whether the goal a session change carried, or a restart recovered,
-    /// waits for the entry to account for what its journal holds
+    /// Whether the goal a session change carried, a restart recovered or a
+    /// rest held waits for the entry to account for what its journal holds
     /// ([`CoreConfig::ingress_gate`]).
     pub fn ingress_owed(&self, conversation: &ConversationId) -> bool {
         self.ingress_owed.contains(conversation)
@@ -967,9 +967,18 @@ impl Core {
         })
     }
 
+    /// What the goal was refused meanwhile, or the core already owed it, goes
+    /// on after what the entry's journal holds, as after a restart.
     fn end_rest(&mut self, conversation: &ConversationId) {
-        if self.resting.remove(conversation).is_some_and(|r| r.refused) {
+        let Some(rest) = self.resting.remove(conversation) else {
+            return;
+        };
+        if rest.refused {
             self.arm_resume(conversation);
+        }
+        let owed = self.resume.get(conversation);
+        if self.config.ingress_gate && owed.is_some_and(|r| r.turn.is_none()) {
+            self.ingress_owed.insert(conversation.clone());
         }
     }
 
