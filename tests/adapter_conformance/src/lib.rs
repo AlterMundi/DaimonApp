@@ -153,9 +153,9 @@ impl Ctx {
                 now,
                 &ConversationId::new(id),
                 HarnessName::new("reference"),
-                Author::Human {
+                Some(Author::Human {
                     id: HumanId::new(HUMAN),
-                },
+                }),
                 None,
             )
             .map_err(|e| e.to_string())?;

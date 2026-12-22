@@ -1,0 +1,166 @@
+#!/usr/bin/env python3
+"""Export, read-only, an archived native session's transcript into a readable
+Markdown file in the conversation's own workspace, so the harness it moved to
+(`daimon-entry switch-harness`) can read it when a detail is missing.
+
+Sources (the format is told from the lines):
+- the JSONL transcript the Antigravity SDK adapter keeps for a native session
+  (`<brain>/<native>/.system_generated/logs/transcript_full.jsonl`), one
+  object per step: `step_index`, `source`, `type`, `status`, `created_at`,
+  `content`;
+- a Codex rollout (`~/.codex/sessions/YYYY/MM/DD/rollout-*-<thread>.jsonl`):
+  its user and assistant messages are the turn inputs and answers, its tool
+  calls and developer messages the condensed steps (reasoning is left out).
+
+In the export, in order:
+- every `USER_INPUT` (what the session was given: a person's message, another
+  conversation's request, a seed) in full, as `### Turn input N`;
+- every `PLANNER_RESPONSE` (what the model said) in full, as `### Answer N`;
+- every other step (tools, system messages, compaction checkpoints) condensed
+  to one line: its type and the first line of what it did.
+
+`export SOURCE OUT` writes OUT with mode 0600 (refusing a symlink) and prints
+the counts. `verify SOURCE OUT` checks, from both files, that the turn inputs
+and answers are as many in the export as in the source and that the first and
+last of each match the source word for word; exit 0 when they do.
+"""
+import json
+import os
+import pathlib
+import sys
+
+KEPT = {'USER_INPUT': 'Turn input', 'PLANNER_RESPONSE': 'Answer'}
+FENCE = '`````'
+
+
+def codex_step(i, r):
+    """A Codex rollout line as a step, or None when it is not one."""
+    p = r.get('payload') or {}
+    if r.get('type') != 'response_item':
+        return None
+    kind = p.get('type')
+    if kind == 'message':
+        text = '\n'.join(c.get('text', '') for c in p.get('content') or [] if isinstance(c, dict))
+        role = p.get('role')
+        step_type = {'user': 'USER_INPUT', 'assistant': 'PLANNER_RESPONSE'}.get(role, 'SYSTEM_MESSAGE')
+        return {'step_index': i, 'type': step_type, 'status': role, 'created_at': r.get('timestamp'), 'content': text}
+    if kind in ('custom_tool_call', 'function_call', 'local_shell_call', 'web_search_call'):
+        detail = p.get('input') or p.get('arguments') or json.dumps(p.get('action') or {})
+        return {'step_index': i, 'type': 'TOOL ' + str(p.get('name') or kind), 'status': p.get('status') or 'call',
+                'created_at': r.get('timestamp'), 'content': str(detail)}
+    if kind in ('custom_tool_call_output', 'function_call_output'):
+        out = p.get('output')
+        return {'step_index': i, 'type': 'TOOL OUTPUT', 'status': 'done', 'created_at': r.get('timestamp'),
+                'content': out if isinstance(out, str) else json.dumps(out)}
+    return None
+
+
+def steps(source):
+    rows = []
+    with open(source, encoding='utf-8') as f:
+        for line in f:
+            line = line.strip()
+            if line:
+                rows.append(json.loads(line))
+    if any('payload' in r for r in rows[:5]):
+        found = (codex_step(i, r) for i, r in enumerate(rows))
+        return [s for s in found if s]
+    return sorted(rows, key=lambda r: r.get('step_index', 0))
+
+
+def condensed(step):
+    """One line of a tool or system step: its first line that says something."""
+    for line in (step.get('content') or '').splitlines():
+        line = line.strip()
+        if line and not line.startswith(('Created At:', 'Completed At:')):
+            return line[:200] + ('...' if len(line) > 200 else '')
+    return ''
+
+
+def export(source, out):
+    rows = steps(source)
+    counts = {kind: 0 for kind in KEPT}
+    tools = 0
+    lines = [
+        '# Archived native transcript',
+        '',
+        f'Exported read-only from `{source}`. Turn inputs and answers are complete and in order; tool',
+        'and system steps are condensed to one line each (the source has them in full). Each block',
+        'is fenced with five backticks; its text is quoted as it was.',
+        '',
+    ]
+    if rows:
+        lines += [f"Steps {rows[0].get('step_index')} to {rows[-1].get('step_index')}, "
+                  f"{rows[0].get('created_at')} to {rows[-1].get('created_at')}.", '']
+    for r in rows:
+        kind = r.get('type')
+        if kind in KEPT:
+            counts[kind] += 1
+            lines += [f"### {KEPT[kind]} {counts[kind]} (step {r.get('step_index')}, {r.get('created_at')})", '',
+                      FENCE, (r.get('content') or '').replace(FENCE, "'''''"), FENCE, '']
+        else:
+            tools += 1
+            lines.append(f"- step {r.get('step_index')} {kind} ({r.get('status')}): {condensed(r)}")
+            lines.append('')
+    text = '\n'.join(lines) + '\n'
+    fd = os.open(out, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, 'w', encoding='utf-8') as f:
+        f.write(text)
+    os.chmod(out, 0o600)
+    return {'out': str(out), 'bytes': len(text.encode()), 'turn_inputs': counts['USER_INPUT'],
+            'answers': counts['PLANNER_RESPONSE'], 'condensed_steps': tools}
+
+
+def blocks(out):
+    """The kept blocks of an export, by kind, in order."""
+    found = {kind: [] for kind in KEPT}
+    names = {v: k for k, v in KEPT.items()}
+    lines = pathlib.Path(out).read_text(encoding='utf-8').split('\n')
+    i = 0
+    while i < len(lines):
+        head = lines[i]
+        if head.startswith('### '):
+            label = head[4:].split(' (step')[0].rsplit(' ', 1)[0]
+            if label in names and i + 2 < len(lines) and lines[i + 2] == FENCE:
+                j = i + 3
+                while lines[j] != FENCE:
+                    j += 1
+                found[names[label]].append('\n'.join(lines[i + 3:j]))
+                i = j
+        i += 1
+    return found
+
+
+def verify(source, out):
+    rows = steps(source)
+    got = blocks(out)
+    report, ok = {}, True
+    for kind in KEPT:
+        want = [(r.get('content') or '').replace(FENCE, "'''''") for r in rows if r.get('type') == kind]
+        have = got[kind]
+        same = len(want) == len(have) and (not want or (want[0] == have[0] and want[-1] == have[-1]))
+        ok &= same
+        report[kind] = {'source': len(want), 'export': len(have), 'first_and_last_match': same}
+    mode = os.stat(out).st_mode & 0o777
+    ok &= mode == 0o600
+    report['mode'] = oct(mode)
+    report['ok'] = ok
+    return report
+
+
+def main(argv):
+    if len(argv) != 3 or argv[0] not in ('export', 'verify'):
+        print(__doc__.split('\n\n')[0], file=sys.stderr)
+        print('usage: core_native_transcript.py export|verify SOURCE.jsonl OUT.md', file=sys.stderr)
+        return 2
+    command, source, out = argv
+    if command == 'export':
+        print(json.dumps(export(source, out)))
+        return 0
+    report = verify(source, out)
+    print(json.dumps(report))
+    return 0 if report['ok'] else 1
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv[1:]))

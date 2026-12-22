@@ -116,15 +116,17 @@ impl Core {
         })
     }
 
-    /// Selects the harness by an explicit, attributed decision. A change
-    /// opens a new session at a new revision, seeded, and archives the old
-    /// one read-only. Needs the conversation at rest.
+    /// Selects the harness by an explicit decision. A change opens a new
+    /// session at a new revision, seeded, and archives the old one
+    /// read-only. Needs the conversation at rest. `by`: who decided, when a
+    /// person did; `None` for a selection from configuration (an entry's
+    /// first binding), which is nobody's decision and is recorded as none.
     pub fn select_harness(
         &mut self,
         now: Timestamp,
         conversation: &ConversationId,
         harness: HarnessName,
-        _by: Author,
+        by: Option<Author>,
         seed: Option<String>,
     ) -> Result<SessionId, CoreError> {
         self.run(now, |core| {
@@ -135,13 +137,184 @@ impl Core {
                 }
             }
             core.at_rest(&conv)?;
+            let previous = conv.session.clone();
             let sid = core.open_session(conv, harness, seed);
             core.emit(EventKind::HarnessSelected {
                 conversation: conversation.clone(),
                 session: sid.clone(),
+                previous,
+                by,
+                reason: None,
+                sent_again: Vec::new(),
             });
             Ok(sid)
         })
+    }
+
+    /// Switches a bound conversation to another harness by an explicit,
+    /// attributed decision with its reason: a new session of that harness at
+    /// a new revision, seeded (the continuity seed when none is given), the
+    /// old one archived read-only and the goal moved, as any harness change.
+    /// Switching back later is the same operation: the archived session stays
+    /// archived and another new one is opened. Refused, never queued, unless
+    /// the conversation is wholly at rest (see [`Core::check_switch`]) and
+    /// the previous session's worker was seen to end: the core then knows no
+    /// worker of it (the host ends it first, `Host::switch_harness`).
+    /// Refused for the harness it is on (a new native session on the same
+    /// harness is `renew_session`). Messages the previous harness refused
+    /// before work (kept until its reset) are offered to the new session at
+    /// once. The human is told why at the conversation's home. The caller
+    /// makes sure a worker for `harness` can start (the entry refuses a
+    /// harness it has no adapter for).
+    /// `send_again`: originals of this conversation whose outcome on the
+    /// previous harness is unknown (uncertain, kept for reconciliation or
+    /// unanswered) that the decider asks to be sent again to the new session,
+    /// as `resolve(.., SendAgain)` does, in the same operation; each must be
+    /// one of those, or nothing changes. Nothing else of unknown outcome is
+    /// sent again: what may have had effects is never replayed on its own.
+    #[allow(clippy::too_many_arguments)]
+    pub fn switch_harness(
+        &mut self,
+        now: Timestamp,
+        conversation: &ConversationId,
+        harness: HarnessName,
+        by: Author,
+        reason: String,
+        seed: Option<String>,
+        send_again: Vec<OriginalId>,
+    ) -> Result<SessionId, CoreError> {
+        self.run(now, |core| {
+            let previous = core.check_switch(conversation, &harness, &reason, &send_again)?;
+            // No work goes to the new session, nothing is sent again, while
+            // the previous worker may still run: its end is observed first.
+            if core.links.contains_key(&previous) {
+                return Err(CoreError::Rejected(format!(
+                    "the worker of {previous} has not been seen to end: nothing was switched"
+                )));
+            }
+            let conv = core.conversation(conversation)?;
+            let from = conv.harness.clone().unwrap_or_else(|| HarnessName::new("none"));
+            let notice = format!(
+                "Harness switched from {from} to {harness}: this conversation continues in a new native session; the previous one is archived read-only. Reason: {reason}"
+            );
+            let sid = core.open_session(conv, harness, seed);
+            // What the previous harness refused before work (its quota, its
+            // load) waits for that harness's reset no more: it is offered to
+            // the new session now, in order (no handover hold is in place:
+            // `check_switch`).
+            let retained: Vec<OriginalId> = core
+                .state
+                .originals
+                .values()
+                .filter(|o| {
+                    &o.conversation == conversation
+                        && matches!(o.phase, Phase::RetainedUnsent { .. })
+                })
+                .map(|o| o.id.clone())
+                .collect();
+            for id in retained {
+                core.force_phase(&id, Phase::Queued);
+            }
+            for id in &send_again {
+                core.force_phase(id, Phase::Queued);
+            }
+            core.notice_home(conversation, Vec::new(), notice);
+            core.emit(EventKind::HarnessSelected {
+                conversation: conversation.clone(),
+                session: sid.clone(),
+                previous: Some(previous),
+                by: Some(by),
+                reason: Some(reason),
+                sent_again: send_again,
+            });
+            Ok(sid)
+        })
+    }
+
+    /// Whether [`Core::switch_harness`] would take this switch now, apart
+    /// from the previous worker's end (which the host observes next):
+    /// the previous session when it would. Changes nothing. Refused while
+    /// the conversation is not wholly at rest: a turn live, a stop settling,
+    /// a worker told to end and not seen to, a turn a lost worker left, an
+    /// exposure no worker answered for, a check out, background work the
+    /// harness reported; while a handover holds it (its copy is frozen:
+    /// nothing it holds is sent again or offered); while its goal is active (a switch does not carry
+    /// the goal's next continuation yet: it is paused first); for an empty
+    /// reason, the harness it is on, or a `send_again` original that is not
+    /// of this conversation and of unknown outcome.
+    pub fn check_switch(
+        &self,
+        conversation: &ConversationId,
+        harness: &HarnessName,
+        reason: &str,
+        send_again: &[OriginalId],
+    ) -> Result<SessionId, CoreError> {
+        let conv = self.conversation(conversation)?;
+        for id in send_again {
+            let o = self.original(id)?;
+            if &o.conversation != conversation {
+                return Err(CoreError::Rejected(format!(
+                    "{id} is not of this conversation: nothing was switched"
+                )));
+            }
+            if !matches!(
+                o.phase,
+                Phase::Uncertain { .. } | Phase::Reconciliation { .. } | Phase::Unanswered { .. }
+            ) {
+                return Err(CoreError::Rejected(format!(
+                    "{id} is {}, not of unknown outcome: nothing was switched",
+                    o.phase.name()
+                )));
+            }
+        }
+        let (Some(from), Some(previous)) = (conv.harness.clone(), conv.session.clone()) else {
+            return Err(CoreError::NoHarness(conversation.clone()));
+        };
+        if reason.trim().is_empty() {
+            return Err(CoreError::Rejected(
+                "a harness switch names its reason".into(),
+            ));
+        }
+        if &from == harness {
+            return Err(CoreError::Rejected(format!(
+                "the conversation is already on harness {from}: nothing was switched (a new session on the same harness is a renewal)"
+            )));
+        }
+        if !self.handover_holds(conversation).is_empty() {
+            return Err(CoreError::Rejected(
+                "a handover holds the conversation (its copy is frozen): nothing was switched"
+                    .into(),
+            ));
+        }
+        self.at_rest(&conv)?;
+        if self.may_run(conversation) {
+            return Err(CoreError::Rejected(format!(
+                "{}: nothing was switched",
+                self.waits_for(conversation)
+            )));
+        }
+        if let Some(work) = self
+            .links
+            .get(&previous)
+            .and_then(|l| l.background.as_ref())
+            .filter(|b| !b.is_empty())
+        {
+            return Err(CoreError::Rejected(format!(
+                "the {from} harness reports background work still running ({}): nothing was switched",
+                work.join(", ")
+            )));
+        }
+        if self
+            .state
+            .goals
+            .get(conversation)
+            .is_some_and(|g| g.status == GoalStatus::Active)
+        {
+            return Err(CoreError::Rejected(
+                "the conversation's goal is active: pause it first (a switch does not carry its next continuation yet); nothing was switched".into(),
+            ));
+        }
+        Ok(previous)
     }
 
     /// Renews the conversation's native session on the same harness, by an

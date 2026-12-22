@@ -54,10 +54,10 @@ impl Core {
     /// The host tried to end a session's worker, and did not see that this
     /// process and all it started have ended. [`Core::on_adapter_exit`] says
     /// when it did.
+    /// Also for a worker that never sent its descriptor: what may still run
+    /// is accounted for until its end is observed (#1870 review).
     pub fn on_adapter_unended(&mut self, now: Timestamp, session: &SessionId, process: u32) {
-        if let Some(link) = self.links.get_mut(session) {
-            link.unended = Some((process, now));
-        }
+        self.links.entry(session.clone()).or_default().unended = Some((process, now));
     }
 
     #[allow(clippy::too_many_lines)]

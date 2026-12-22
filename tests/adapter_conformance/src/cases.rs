@@ -945,9 +945,9 @@ fn stale_capability(a: &AdapterSpec, p: &str, c: &Capabilities) -> Outcome {
             Timestamp::now(),
             &c1,
             HarnessName::new("reference-b"),
-            Author::Human {
+            Some(Author::Human {
                 id: HumanId::new(HUMAN),
-            },
+            }),
             None,
         )
         .map_err(|e| e.to_string())?;

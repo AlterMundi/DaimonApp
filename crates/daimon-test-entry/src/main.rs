@@ -291,9 +291,9 @@ fn run(config: &Config) -> Result<(), String> {
             now,
             &id,
             HarnessName::new(&conv.harness),
-            Author::Human {
+            Some(Author::Human {
                 id: HumanId::new(HUMAN),
-            },
+            }),
             None,
         )
         .map_err(|e| e.to_string())?;
@@ -837,7 +837,7 @@ pub(crate) fn control_core(
         "set_goal" | "goal" => core.set_goal(now, id, arg, human()).map(|_| ()),
         "relocate" => core.relocate(now, id, arg),
         "select_harness" => core
-            .select_harness(now, id, HarnessName::new(&arg), human(), seed)
+            .select_harness(now, id, HarnessName::new(&arg), Some(human()), seed)
             .map(|_| ()),
         "renew_session" => core.renew_session(now, id, human(), arg, seed).map(|_| ()),
         "resolve" => telegram_command_core(core, now, id, &format!("resolve {arg}")),

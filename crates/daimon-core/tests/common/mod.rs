@@ -28,6 +28,8 @@ pub struct Sim {
     pub started: Vec<(SessionId, HarnessName)>,
     /// The seed of every `open` the worker took, in order.
     pub seeds: Vec<(SessionId, Option<String>)>,
+    /// The native session every `open` the worker took asked to resume.
+    pub resumed: Vec<(SessionId, Option<String>)>,
     pub caps: BTreeMap<SessionId, Capabilities>,
     pub default_caps: Capabilities,
     pub version: String,
@@ -89,6 +91,7 @@ impl Sim {
             ended: Vec::new(),
             started: Vec::new(),
             seeds: Vec::new(),
+            resumed: Vec::new(),
             caps: BTreeMap::new(),
             default_caps: caps,
             version: "v1".into(),
@@ -109,6 +112,7 @@ impl Sim {
             ended: Vec::new(),
             started: Vec::new(),
             seeds: Vec::new(),
+            resumed: Vec::new(),
             caps: BTreeMap::new(),
             default_caps: caps,
             version: "v1".into(),
@@ -178,7 +182,7 @@ impl Sim {
         let t = self.t();
         let sid = self
             .core
-            .select_harness(t, &c(id), HarnessName::new(harness), human(), None)
+            .select_harness(t, &c(id), HarnessName::new(harness), Some(human()), None)
             .unwrap();
         self.drain();
         self.boot(&sid);
@@ -230,10 +234,19 @@ impl Sim {
             .sent
             .iter()
             .position(|(s, r)| s == sid && matches!(r, Request::Open { .. }));
-        let Some((_, Request::Open { seed, .. })) = pos.map(|p| self.sent.remove(p)) else {
+        let Some((
+            _,
+            Request::Open {
+                seed,
+                native_session,
+                ..
+            },
+        )) = pos.map(|p| self.sent.remove(p))
+        else {
             return false;
         };
         self.seeds.push((sid.clone(), seed));
+        self.resumed.push((sid.clone(), native_session));
         true
     }
 

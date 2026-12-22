@@ -86,12 +86,29 @@ pub enum EventKind {
         /// Stopped now.
         stopped: bool,
     },
-    /// A harness was selected: a new session at a new revision.
+    /// A harness was selected: a new session at a new revision. The first
+    /// selection binds the conversation; a switch of a bound conversation to
+    /// another harness (`Core::switch_harness`) also names the archived
+    /// session and why. The fields after `session` are optional so that an
+    /// earlier release reads the event as it always did.
     HarnessSelected {
         /// Conversation.
         conversation: ConversationId,
         /// New session.
         session: SessionId,
+        /// The archived session, when a bound conversation switched.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        previous: Option<SessionId>,
+        /// Who decided it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        by: Option<crate::model::Author>,
+        /// Why (a switch always names its reason).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+        /// Originals of unknown outcome the decider sent again to the new
+        /// session with the switch.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        sent_again: Vec<OriginalId>,
     },
     /// A conversation's native session was renewed on the same harness: a
     /// new session at a new revision, the old one archived read-only.
@@ -144,4 +161,50 @@ pub enum EventKind {
         /// Placed, renewed, released or expired.
         change: String,
     },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A harness selection journaled by an earlier release reads as one
+    /// without a previous session, author or reason; a first selection is
+    /// written with no previous session and no reason; a switch is read back
+    /// with all three. An earlier release ignores the fields it does not know
+    /// (the variant does not deny them), so the outbox stays readable after a
+    /// rollback.
+    #[test]
+    fn harness_selected_reads_across_releases() {
+        let earlier = r#"{"event":"harness_selected","conversation":"c","session":"c~1"}"#;
+        let read: EventKind = serde_json::from_str(earlier).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(
+            read,
+            EventKind::HarnessSelected {
+                conversation: ConversationId::new("c"),
+                session: SessionId::new("c~1"),
+                previous: None,
+                by: None,
+                reason: None,
+                sent_again: Vec::new(),
+            }
+        );
+        assert_eq!(
+            serde_json::to_string(&read).unwrap_or_default(),
+            earlier,
+            "unchanged when there is nothing more to say"
+        );
+        let switched = EventKind::HarnessSelected {
+            conversation: ConversationId::new("c"),
+            session: SessionId::new("c~2"),
+            previous: Some(SessionId::new("c~1")),
+            by: Some(crate::model::Author::Module {
+                name: "operator".into(),
+            }),
+            reason: Some("quota".into()),
+            sent_again: vec![OriginalId::new("o-1")],
+        };
+        let text = serde_json::to_string(&switched).unwrap_or_default();
+        let back: EventKind = serde_json::from_str(&text).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(back, switched);
+    }
 }

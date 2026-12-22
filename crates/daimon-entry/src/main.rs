@@ -34,7 +34,9 @@
 //! `{"status": "127.0.0.1:PORT", "pid": N}` to `ready_file`.
 //! Status (loopback): `GET /v1/health`, `GET /v1/observe`; with a
 //! `control_secret`, the operator's controls (`POST /v1/renew`, also
-//! `daimon-entry renew <config.json> --reason TEXT`; see [`operator`]).
+//! `daimon-entry renew <config.json> --reason TEXT`; see [`operator`]; and
+//! `POST /v1/switch-harness`, also `daimon-entry switch-harness <config.json>
+//! --harness NAME --reason TEXT`, to a harness of `adapters`; see [`switch`]).
 
 #![forbid(unsafe_code)]
 
@@ -52,8 +54,10 @@ mod publication;
 mod role;
 mod rollback;
 mod stream;
+mod switch;
 mod telegram;
 
+use std::collections::BTreeMap;
 use std::io::Write as _;
 use std::net::TcpListener;
 use std::path::PathBuf;
@@ -81,8 +85,15 @@ pub(crate) const LOCAL: &str = "daimon-entry";
 pub(crate) struct Config {
     /// Core store, adapter state and the conversation's workspace.
     pub dir: PathBuf,
-    /// The adapter executable and profile.
+    /// The adapter executable and profile of `conversation.harness`.
     pub adapter: AdapterFile,
+    /// More adapters, by the harness each serves: the harnesses the operator
+    /// may switch the conversation to (`switch-harness`) and back, with no
+    /// restart. Empty (the default): only `conversation.harness` is served.
+    /// A conversation bound to a harness with no adapter here refuses the
+    /// start; nothing switches it silently.
+    #[serde(default)]
+    pub adapters: BTreeMap<String, AdapterFile>,
     /// The conversation this entry serves.
     pub conversation: Home,
     /// The engine flag store shared with the old engine.
@@ -190,6 +201,21 @@ impl Config {
     pub fn attachments(&self) -> PathBuf {
         self.dir.join("attachments")
     }
+
+    /// Every adapter by the harness it serves: `adapter` for
+    /// `conversation.harness`, and `adapters`. Naming `conversation.harness`
+    /// in `adapters` too is refused: one adapter per harness.
+    pub fn harness_adapters(&self) -> Result<BTreeMap<String, AdapterFile>, String> {
+        let home = &self.conversation.harness;
+        if self.adapters.contains_key(home) {
+            return Err(format!(
+                "`adapters` names {home}, the harness `adapter` serves: one adapter per harness"
+            ));
+        }
+        let mut all = self.adapters.clone();
+        all.insert(home.clone(), self.adapter.clone());
+        Ok(all)
+    }
 }
 
 fn incoming_max_bytes() -> u64 {
@@ -288,28 +314,32 @@ pub(crate) struct Tunables {
 }
 
 struct EntryLauncher {
-    adapter: AdapterFile,
+    /// Every adapter by the harness it serves (`Config::harness_adapters`):
+    /// a session runs the adapter of its own harness, so a harness switch
+    /// starts the other adapter with no restart.
+    adapters: BTreeMap<String, AdapterFile>,
     state_dir: PathBuf,
     attachments: PathBuf,
 }
 
 impl Launcher for EntryLauncher {
     fn command(&self, _session: &SessionId, harness: &HarnessName) -> Option<Command> {
-        let mut cmd = Command::new(&self.adapter.program);
+        let adapter = self.adapters.get(harness.as_str())?;
+        let mut cmd = Command::new(&adapter.program);
         cmd.arg("--harness")
             .arg(harness.as_str())
             .arg("--profile")
-            .arg(&self.adapter.profile)
+            .arg(&adapter.profile)
             .arg("--state-dir")
             .arg(&self.state_dir)
             .arg("--option")
             .arg(format!("attachments={}", self.attachments.display()))
-            .args(&self.adapter.args)
+            .args(&adapter.args)
             .env_clear();
-        if let Some(list) = &self.adapter.mcp_servers {
+        if let Some(list) = &adapter.mcp_servers {
             cmd.arg("--mcp-servers").arg(list);
         }
-        for directory in &self.adapter.plugins {
+        for directory in &adapter.plugins {
             cmd.arg("--plugin-dir").arg(directory);
         }
         Some(cmd)
@@ -317,40 +347,75 @@ impl Launcher for EntryLauncher {
 }
 
 impl EntryLauncher {
-    /// With an owner's MCP list or plugins, the adapter checks its configuration
-    /// before anything starts: a malformed one refuses the start.
-    fn check(&self, harness: &str) -> Result<(), String> {
-        if self.adapter.mcp_servers.is_none() && self.adapter.plugins.is_empty() {
-            return Ok(());
+    /// With an owner's MCP list or plugins, every adapter checks its
+    /// configuration before anything starts: a malformed one refuses the
+    /// start (also one for a harness the conversation is not on now, which
+    /// a switch could otherwise only find out by refusing every worker).
+    fn check(&self) -> Result<(), String> {
+        for (harness, adapter) in &self.adapters {
+            if adapter.mcp_servers.is_none() && adapter.plugins.is_empty() {
+                continue;
+            }
+            let out = self
+                .command(&SessionId::new("check"), &HarnessName::new(harness))
+                .ok_or("no adapter")?
+                .arg("--check-config")
+                .stdin(std::process::Stdio::null())
+                .output()
+                .map_err(|e| format!("adapter {}: {e}", adapter.program.display()))?;
+            if !out.status.success() {
+                return Err(format!(
+                    "adapter configuration ({harness}): {}",
+                    String::from_utf8_lossy(&out.stderr).trim()
+                ));
+            }
         }
-        let out = self
-            .command(&SessionId::new("check"), &HarnessName::new(harness))
-            .ok_or("no adapter")?
-            .arg("--check-config")
-            .stdin(std::process::Stdio::null())
-            .output()
-            .map_err(|e| format!("adapter {}: {e}", self.adapter.program.display()))?;
-        if out.status.success() {
-            return Ok(());
-        }
-        Err(format!(
-            "adapter configuration: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        ))
+        Ok(())
+    }
+
+    /// The harnesses a worker can start for.
+    fn harnesses(&self) -> Vec<String> {
+        self.adapters.keys().cloned().collect()
     }
 
     /// Where the adapter reports, at each native start, which of the owner's
     /// MCP servers and plugins it configured and why it left others out, by
-    /// their name in the health.
+    /// their name in the health (the adapter of the session that started
+    /// last writes them).
     fn reports(&self) -> Reports {
         let mut reports = Vec::new();
-        if self.adapter.mcp_servers.is_some() {
+        if self.adapters.values().any(|a| a.mcp_servers.is_some()) {
             reports.push(("mcp_servers", self.state_dir.join("mcp-servers.json")));
         }
-        if !self.adapter.plugins.is_empty() {
+        if self.adapters.values().any(|a| !a.plugins.is_empty()) {
             reports.push(("plugins", self.state_dir.join("plugins.json")));
         }
         reports
+    }
+}
+
+/// The served conversation must be on a harness this entry has an adapter
+/// for: otherwise every worker would be refused (or never start) and the
+/// conversation would wait forever. Refused at the start, never switched
+/// silently: a switch is the operator's attributed decision
+/// (`switch-harness`), taken while the entry runs.
+fn bound_harness_served(core: &Core, config: &Config, harnesses: &[String]) -> Result<(), String> {
+    let home = ConversationId::new(&config.conversation.id);
+    let Some(view) = core
+        .observe()
+        .conversations
+        .into_iter()
+        .find(|c| c.id == home)
+    else {
+        return Ok(());
+    };
+    match view.harness {
+        Some(bound) if !harnesses.contains(&bound) => Err(format!(
+            "{home} is on harness {bound} (session {}), and this configuration has adapters for {} only: give {bound} its adapter (`adapter` with `conversation.harness`, or `adapters`) and start again; to move the conversation to another harness, switch it while the entry runs (`daimon-entry switch-harness`). Nothing was switched",
+            view.session.map_or_else(|| "none".into(), |s| s.0),
+            harnesses.join(", ")
+        )),
+        _ => Ok(()),
     }
 }
 
@@ -464,6 +529,9 @@ fn main() {
     if args.first().map(String::as_str) == Some("renew") {
         std::process::exit(operator::cli(&args[1..]));
     }
+    if args.first().map(String::as_str) == Some("switch-harness") {
+        std::process::exit(switch::cli(&args[1..]));
+    }
     if args.first().map(String::as_str) == Some("rollback-check") {
         std::process::exit(rollback::cli(&args[1..]));
     }
@@ -472,7 +540,7 @@ fn main() {
     }
     let path = args.first().cloned().unwrap_or_else(|| {
         eprintln!(
-            "usage: daimon-entry <config.json> | renew <config.json> --reason TEXT | rollback-check <config.json> | publication-hold <config.json> ..."
+            "usage: daimon-entry <config.json> | renew <config.json> --reason TEXT | switch-harness <config.json> --harness NAME --reason TEXT | rollback-check <config.json> | publication-hold <config.json> ..."
         );
         std::process::exit(2);
     });
@@ -570,11 +638,13 @@ fn bind_home(
         .iter()
         .any(|c| c.id == home && c.harness.is_none());
     if unbound {
+        // From configuration: nobody's decision, recorded as none (#1870
+        // review).
         core.select_harness(
             now,
             &home,
             HarnessName::new(&config.conversation.harness),
-            human(config),
+            None,
             seed,
         )?;
     }
@@ -622,11 +692,11 @@ fn writer_lock(
 fn run(config: Config) -> Result<(), String> {
     std::fs::create_dir_all(&config.dir).map_err(|e| e.to_string())?;
     let launcher = EntryLauncher {
-        adapter: config.adapter.clone(),
+        adapters: config.harness_adapters()?,
         state_dir: adapter_state(&config),
         attachments: config.attachments(),
     };
-    launcher.check(&config.conversation.harness)?;
+    launcher.check()?;
     if let Some(file) = &config.relay_secret {
         media::secret(file)?;
     }
@@ -714,6 +784,8 @@ fn run(config: Config) -> Result<(), String> {
         core.set_standing_identity(text);
     }
     prepare(&mut core, &config, seed_text(&config)?).map_err(|e| e.to_string())?;
+    let harnesses = launcher.harnesses();
+    bound_harness_served(&core, &config, &harnesses)?;
     let reports = launcher.reports();
     for (_, stale) in &reports {
         let _ = std::fs::remove_file(stale);
@@ -801,18 +873,24 @@ fn run(config: Config) -> Result<(), String> {
         let (handle, state) = (handle.clone(), adapter_state(&config));
         let home = config.conversation.id.clone();
         let role = config.role.clone();
+        let switching = switch::Switching {
+            home: home.clone(),
+            harnesses,
+        };
         std::thread::spawn(move || {
             http::serve(&listener, move |req| {
-                operator::serve(&handle, &home, control.as_deref(), req).unwrap_or_else(|| {
-                    status(
-                        &handle,
-                        &state,
-                        &reports,
-                        standing.as_deref(),
-                        role.as_ref(),
-                        req,
-                    )
-                })
+                operator::serve(&handle, &home, control.as_deref(), req)
+                    .or_else(|| switch::serve(&handle, &switching, control.as_deref(), req))
+                    .unwrap_or_else(|| {
+                        status(
+                            &handle,
+                            &state,
+                            &reports,
+                            standing.as_deref(),
+                            role.as_ref(),
+                            req,
+                        )
+                    })
             });
         });
     }
@@ -917,6 +995,98 @@ mod tests {
             .into_iter()
             .filter(|e| matches!(e, Effect::Start { .. }))
             .count()
+    }
+
+    /// A session runs the adapter of its own harness; `adapters` may not
+    /// name the harness `adapter` serves; a harness with no adapter has no
+    /// worker command.
+    #[test]
+    fn each_harness_runs_its_own_adapter() {
+        let mut c = config();
+        c.adapters.insert(
+            "other".into(),
+            serde_json::from_value(json!({"program": "other-adapter", "profile": "app-server",
+                "args": ["--option", "model=openai:sol"], "mcp_servers": "/m.json"}))
+            .unwrap_or_else(|e| panic!("{e}")),
+        );
+        let launcher = EntryLauncher {
+            adapters: c.harness_adapters().unwrap_or_else(|e| panic!("{e}")),
+            state_dir: "/s".into(),
+            attachments: "/a".into(),
+        };
+        assert_eq!(launcher.harnesses(), ["h", "other"]);
+        let argv = |harness: &str| {
+            launcher
+                .command(&SessionId::new("x"), &HarnessName::new(harness))
+                .map(|cmd| {
+                    std::iter::once(cmd.get_program())
+                        .chain(cmd.get_args())
+                        .map(|a| a.to_string_lossy().into_owned())
+                        .collect::<Vec<_>>()
+                })
+        };
+        let other = argv("other").unwrap_or_default();
+        assert_eq!(other[0], "other-adapter");
+        assert!(
+            other.windows(2).any(|w| w == ["--harness", "other"]),
+            "{other:?}"
+        );
+        assert!(
+            other.windows(2).any(|w| w == ["--mcp-servers", "/m.json"]),
+            "{other:?}"
+        );
+        let home = argv("h").unwrap_or_default();
+        assert_eq!(home[0], "a");
+        assert!(!home.iter().any(|a| a == "--mcp-servers"), "{home:?}");
+        assert!(argv("unknown").is_none());
+        assert_eq!(launcher.reports().len(), 1);
+        c.adapters.insert("h".into(), c.adapter.clone());
+        assert!(
+            c.harness_adapters().is_err(),
+            "two adapters for one harness"
+        );
+    }
+
+    /// A start whose configuration has no adapter for the harness the
+    /// conversation is bound to is refused, and switches nothing: this is
+    /// what a changed `conversation.harness` on an existing conversation
+    /// meets (the store keeps its harness).
+    #[test]
+    fn a_start_without_an_adapter_for_the_bound_harness_is_refused() {
+        let c = config();
+        let mut core = Core::open(
+            Store::memory().unwrap_or_else(|e| panic!("{e}")),
+            core_config(&c),
+            Timestamp(1_000),
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+        bind_home(&mut core, &c, None, Timestamp(1_001), new_home(&c))
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert!(bound_harness_served(&core, &c, &["h".into()]).is_ok());
+        // The operator edited the configuration to another harness only.
+        let mut edited = c.clone();
+        edited.conversation.harness = "other".into();
+        bind_home(
+            &mut core,
+            &edited,
+            None,
+            Timestamp(1_002),
+            new_home(&edited),
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+        let refused = bound_harness_served(&core, &edited, &["other".into()]).unwrap_err();
+        assert!(
+            refused.contains("is on harness h") && refused.contains("Nothing was switched"),
+            "{refused}"
+        );
+        let view = core.observe().conversations.remove(0);
+        assert_eq!(
+            (view.harness.as_deref(), view.revision),
+            (Some("h"), 1),
+            "switched at the start"
+        );
+        // With the bound harness's adapter kept (in `adapters`), it starts.
+        assert!(bound_harness_served(&core, &edited, &["other".into(), "h".into()]).is_ok());
     }
 
     /// Review r4, P1: the process died between creating the conversation
