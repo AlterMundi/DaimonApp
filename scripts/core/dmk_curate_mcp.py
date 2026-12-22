@@ -80,17 +80,51 @@ def private_file(path, what, limit=64 * 1024):
         return json.loads(f.read(limit))
 
 
-def registry_name(path, being_ref):
-    """The owner's name for `being_ref` in the labels registry, or why there is none."""
-    value = private_file(path, 'the labels registry')
-    if (not isinstance(value, dict) or value.get('schema') != LABELS_SCHEMA
-            or set(value) - {'schema', 'beings', 'overrides'} or not isinstance(value.get('beings'), dict)):
+BEING_REF = re.compile(r'dm:being:v1:[A-Za-z0-9_-]{43}')
+DISCRIMINATOR = re.compile(r'[a-z0-9]{2,8}')
+EMBODIMENT_ID = re.compile(r'embodiment:[A-Za-z0-9:._-]{1,180}')
+OVERRIDE_FIELDS = frozenset({'discriminator', 'harness', 'host'})
+
+
+def validate_registry(value):
+    """daimon-matrix `labels.validate_registry`, mirrored rule for rule (rule 7.2): exactly the
+    keys schema, beings and overrides; valid being refs and names, no shared name; overrides
+    keyed by embodiment ID with only discriminator, harness and host. Patterns match whole
+    strings (a trailing newline is refused)."""
+    if not isinstance(value, dict) or set(value) != {'beings', 'overrides', 'schema'} \
+            or value['schema'] != LABELS_SCHEMA:
         raise ValueError('labels_registry_invalid')
+    beings, overrides = value['beings'], value['overrides']
+    if not isinstance(beings, dict) or not isinstance(overrides, dict):
+        raise ValueError('labels_registry_invalid')
+    for ref, name in beings.items():
+        if not BEING_REF.fullmatch(ref) or not isinstance(name, str) or not BEING_NAME.fullmatch(name):
+            raise ValueError('labels_registry_invalid')
+    if len(set(beings.values())) != len(beings):
+        raise ValueError('labels_being_name_duplicated')
+    for key, row in overrides.items():
+        if not EMBODIMENT_ID.fullmatch(key) or not isinstance(row, dict) or not row or set(row) - OVERRIDE_FIELDS:
+            raise ValueError('labels_registry_invalid')
+        for field, text in row.items():
+            pattern = DISCRIMINATOR if field == 'discriminator' else LABEL_PART
+            if not isinstance(text, str) or not pattern.fullmatch(text):
+                raise ValueError('labels_registry_invalid')
+    return value
+
+
+def registry_name(path, being_ref):
+    """The owner's name for `being_ref` in the labels registry, or why there is none.
+
+    A binding names a body (`body_ref`), not an embodiment ID, so an owner override
+    (keyed by embodiment ID) cannot be matched to it: while the registry holds any
+    override, no label is derived here rather than one that may differ from the owner's."""
+    value = validate_registry(private_file(path, 'the labels registry'))
+    if value['overrides']:
+        raise ValueError('labels_override_unresolved: the registry has embodiment overrides and a binding '
+                         'names no embodiment; no label is derived')
     name = value['beings'].get(being_ref)
-    if not isinstance(name, str) or not BEING_NAME.fullmatch(name):
+    if name is None:
         raise ValueError(f'labels_being_name_missing: the registry names no being for {being_ref}')
-    if list(value['beings'].values()).count(name) != 1:
-        raise ValueError('labels_registry_invalid: two beings share one name')
     return name
 
 

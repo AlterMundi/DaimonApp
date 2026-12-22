@@ -895,7 +895,12 @@ owner-only, outside every repository) for the `being_ref` of the binding of
 the pool written; harness and host come from that binding's `body_ref`. The
 server reads both at every start, so the label always follows the custody a
 `select` set, of this being or another. Nothing on the command line names the
-being. A binding whose being the registry does not name starts no server, and
+being. The registry is validated by daimon-matrix `labels.validate_registry`'s
+rules, mirrored: exactly `schema`, `beings` and `overrides` (`"overrides": {}`
+when there are none), valid being refs and names, no shared name. A binding
+names a body, not an embodiment ID, so while the registry holds any override no
+label is derived (`labels_override_unresolved`). A binding whose being the
+registry does not name starts no server, and
 `select` refuses it before changing the list (it reads the writer's options
 with the writer's own parser). The label is the form CompAII's DMK records
 already use for body-attributed experience;

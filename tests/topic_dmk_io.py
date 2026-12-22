@@ -12,7 +12,7 @@ import tempfile
 import unittest
 
 TOOL = pathlib.Path(__file__).resolve().parents[1] / 'scripts' / 'core' / 'topic_dmk.py'
-BEING = 'dm:being:v1:fixture'
+BEING, BETA, GAMMA = ('dm:being:v1:' + c * 43 for c in 'abc')
 POOLS = [{'name': 'main', 'database': '/srv/fixture/library.db'}]
 
 
@@ -29,7 +29,8 @@ class TopicDmk(unittest.TestCase):
                                                  'body_ref': 'antigravity:host:being', 'pools': POOLS,
                                                  'retrieval': 'hybrid'})
         self.labels = self.private('labels.json', {'schema': 'dm.labels.registry/v1',
-                                                   'beings': {BEING: 'alpha', 'dm:being:v1:beta': 'beta'}})
+                                                   'beings': {BEING: 'alpha', BETA: 'beta'},
+                                                   'overrides': {}})
         self.curate_args = ('--script', '/rel/scripts/dmk_curate_mcp.py', '--labels', self.labels)
 
     def tearDown(self):
@@ -148,7 +149,8 @@ class TopicDmk(unittest.TestCase):
         listing = self.reader_list()
         run('select', '--list', listing, '--harness', 'codex', '--binding', codex)
         before = listing.read_text()
-        nameless = self.private('nameless.json', {'schema': 'dm.labels.registry/v1', 'beings': {}})
+        nameless = self.private('nameless.json', {'schema': 'dm.labels.registry/v1', 'beings': {},
+                                                  'overrides': {}})
         shared = self.private('shared-labels.json', json.loads(self.labels.read_text()), mode=0o666)
         for registry, reason in ((nameless, 'labels_being_name_missing'), (shared, 'not writable by others')):
             r = run('curate', '--list', listing, '--script', '/rel/scripts/dmk_curate_mcp.py', '--labels', registry)
@@ -168,7 +170,7 @@ class TopicDmk(unittest.TestCase):
         listing = self.reader_list()
         run('select', '--list', listing, '--harness', 'codex', '--binding', codex)
         self.assertEqual(run('curate', '--list', listing, *self.curate_args).returncode, 0)
-        beta = self.private('beta.json', {'schema': 'hmk.deep-recall.binding/v1', 'being_ref': 'dm:being:v1:beta',
+        beta = self.private('beta.json', {'schema': 'hmk.deep-recall.binding/v1', 'being_ref': BETA,
                                           'body_ref': 'codex:host:beta', 'pools': POOLS})
         r = run('select', '--list', listing, '--harness', 'codex', '--binding', beta)
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -177,7 +179,7 @@ class TopicDmk(unittest.TestCase):
         self.assertEqual(writer['custody'], reader['custody'])
         self.assertNotIn('alpha', json.dumps(writer))
         # A being the writer's registry does not name: refused, the list unchanged.
-        gamma = self.private('gamma.json', {**json.loads(beta.read_text()), 'being_ref': 'dm:being:v1:gamma'})
+        gamma = self.private('gamma.json', {**json.loads(beta.read_text()), 'being_ref': GAMMA})
         before = listing.read_text()
         r = run('select', '--list', listing, '--harness', 'codex', '--binding', gamma)
         self.assertNotEqual(r.returncode, 0)
