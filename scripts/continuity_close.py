@@ -42,6 +42,13 @@ carry its id and the document it wrote (by SHA-256) are put back as they
 were; any other row is left alone (a later act, or a row the old engine
 changed since, is never touched).
 
+A late packet and the originals packed into it are one linked set (the
+record names it per row): every row is checked before any is written, and a
+set is reopened whole or left whole, with the reason, never split (an
+original put back while its packet stays closed would be retried by
+neither). The late packet's row must list the original among its
+originals, and the pending list's key must be its own chat and thread.
+
 Lock order, the same in `close` and `reopen`: the flag store's write lock
 (`BEGIN IMMEDIATE`) first, held from reading the owner until the old store
 commits or rolls back; then the old store's (`BEGIN IMMEDIATE`). The old
@@ -131,10 +138,16 @@ def late_packet(conn, key, doc, session, closing):
         return
     if not isinstance(late, dict) or late.get('state') != 'delivered_as_late_context':
         raise Refused(f'{key}: carries exposure evidence (late_context {late!r:.80})')
-    packet = conn.execute('SELECT session_id FROM late_original_packets WHERE id=? AND instruction=?',
+    packet = conn.execute('SELECT session_id, originals FROM late_original_packets WHERE id=? AND instruction=?',
                           (late.get('packet'), late.get('instruction'))).fetchone()
     if packet is None or packet[0] != session:
         raise Refused(f'{key}: its late packet {late.get("packet")} is not of this session')
+    try:
+        originals = json.loads(packet[1] or 'null')
+    except ValueError:
+        originals = None
+    if not isinstance(originals, list) or key not in originals:
+        raise Refused(f'{key}: its late packet {late.get("packet")} does not list it among its originals')
     if late.get('instruction') not in closing:
         raise Refused(f'{key}: packed into the late packet {late.get("packet")}, whose instruction '
                       f'{late.get("instruction")} is not closed by this act: export again, or the move waits')
@@ -193,6 +206,9 @@ def close(store, pending_path, record_path, flag_path, dry):
     items = pending.get('pending') or []
     if not key or chat is None or thread is None:
         fail('the pending list names no conversation (key, chat, thread): take it from a fresh export')
+    if key != f'{chat}:{thread}':
+        fail(f'the pending list names the conversation {key} but the chat and thread {chat}:{thread}: '
+             'take it from a fresh export')
     if os.path.exists(record_path) and not dry:
         fail(f'{record_path} exists: a closing act is recorded there already')
     for item in items:
@@ -220,8 +236,10 @@ def close(store, pending_path, record_path, flag_path, dry):
                 doc['phase'] = 'cancelled'
                 doc['owner_retirement'] = receipt
                 after = json.dumps(doc, ensure_ascii=False, separators=(',', ':'))
+                late = doc.get('late_context') if isinstance(doc.get('late_context'), dict) else {}
                 rows.append({'table': 'interaction_instructions', 'key': item['key'], 'previous': phase,
                              'previous_doc': before, 'closed_doc_sha256': sha(after),
+                             'packet_of': late.get('instruction'),
                              'original': item.get('original'), 'label': item.get('label'), 'line': item.get('line')})
                 if not dry:
                     changed = conn.execute(
@@ -229,6 +247,10 @@ def close(store, pending_path, record_path, flag_path, dry):
                         (after, item['key'], phase, before)).rowcount
                     if changed != 1:
                         raise Refused(f'{item["key"]}: changed while it was being closed')
+            for r in rows:   # a late packet and its originals: one linked set, reopened whole or not at all
+                r['linked'] = sorted({r['key']} | {o['key'] for o in rows
+                                                   if o['packet_of'] in (r['key'], r['packet_of']) and o['packet_of']}
+                                     | ({r['packet_of']} if r['packet_of'] else set()))
             record = {'act': act, 'key': key, 'store': os.path.realpath(store), 'reason': REASON, 'at': at,
                       'handover': handover[0], 'rows': rows}
             if dry:
@@ -266,29 +288,50 @@ def reopen(store, record_path, flag_path, dry):
             fail(f'a handover of {key} is in progress ({handover[1]}): abort it first; nothing is reopened')
         conn.execute('BEGIN IMMEDIATE')
         try:
-            for row in record['rows']:
+            # Check every row, then every linked set whole, before writing any.
+            rows = {row['key']: row for row in record['rows']}
+            why = {}
+            current = {}
+            for k, row in rows.items():
                 if row['table'] not in CLOSABLE:
                     fail(f"the closing act does not reopen rows of {row['table']!r}")
-                now = conn.execute('SELECT phase, doc FROM interaction_instructions WHERE id=?', (row['key'],)).fetchone()
-                mine = (now and now[0] == 'cancelled' and sha(now[1]) == row['closed_doc_sha256']
-                        and (json.loads(now[1]).get('owner_retirement') or {}).get('act') == act)
-                if not mine:
-                    left.append(row['key'])
+                now = conn.execute('SELECT phase, doc FROM interaction_instructions WHERE id=?', (k,)).fetchone()
+                current[k] = now
+                if not now:
+                    why[k] = 'no longer in the store'
+                elif now[0] != 'cancelled' or (json.loads(now[1]).get('owner_retirement') or {}).get('act') != act:
+                    why[k] = f'no longer closed by this act (now {now[0]})'
+                elif sha(now[1]) != row['closed_doc_sha256']:
+                    why[k] = 'changed since this act closed it'
+            for k, row in rows.items():
+                if k in why:
                     continue
-                reopened.append(row['key'])
+                broken = [o for o in row.get('linked', [k]) if o != k and (o not in rows or o in why)]
+                if broken:
+                    why[k] = ('kept closed with its linked set (a late packet and its originals): '
+                              + ', '.join(f'{o} {why.get(o, "not in this act")}' for o in broken))
+            for k, row in rows.items():
+                if k in why:
+                    left.append(k)
+                    continue
+                reopened.append(k)
                 if not dry:
-                    conn.execute('UPDATE interaction_instructions SET phase=?, doc=? WHERE id=? AND doc=?',
-                                 (row['previous'], row['previous_doc'], row['key'], now[1]))
+                    changed = conn.execute('UPDATE interaction_instructions SET phase=?, doc=? WHERE id=? AND doc=?',
+                                           (row['previous'], row['previous_doc'], k, current[k][1])).rowcount
+                    if changed != 1:
+                        raise Refused(f'{k}: changed while it was being reopened')
             conn.execute('ROLLBACK' if dry else 'COMMIT')
         except BaseException:
             if conn.in_transaction:
                 conn.execute('ROLLBACK')
             raise
+    except Refused as e:
+        fail(f'nothing reopened: {e}')
     finally:
         if flag.in_transaction:
             flag.execute('ROLLBACK')
     print(json.dumps({'ok': True, 'dry_run': dry, 'act': act, 'reopened': len(reopened), 'rows': reopened,
-                      'left_alone': left}, ensure_ascii=False, indent=1))
+                      'left_alone': left, 'why': {k: why[k] for k in left}}, ensure_ascii=False, indent=1))
 
 
 def main(argv):

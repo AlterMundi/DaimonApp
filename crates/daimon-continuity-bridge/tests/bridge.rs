@@ -2602,6 +2602,8 @@ mod mapping {
         let mut b = base();
         let mut doc = told(100, 100, None);
         doc["text"] = json!("are you there?\nsecond line");
+        doc["late_context"] = json!({"packet": "lp", "instruction": "p",
+            "state": "delivered_as_late_context"});
         push(
             &mut b,
             "interaction_sources",
@@ -2664,8 +2666,11 @@ mod mapping {
             "incoming_updates",
             json!([ID + 2, update(ID + 2, "fine"), "settled", "i", "t", 1]),
         );
-        // The late packet that carried the message told first: it repeats
-        // it, and is not counted.
+        // The late packet the old engine packed the message told first
+        // into: counted, and said to carry it (by the recorded link).
+        b["tables"]["late_original_packets"] = json!({"columns": ["id", "human_id", "session_id",
+            "instruction", "originals", "mode", "created_at"],
+            "rows": [["lp", 100, 1, "p", "[\"h\"]", "m", "t"]]});
         push(
             &mut b,
             "interaction_sources",
@@ -2727,10 +2732,10 @@ mod mapping {
             "{t}"
         );
         assert!(!t.contains("(un audio)"), "{t}");
-        assert!(t.contains("Pedidos de sesiones y módulos que no terminaron con una respuesta: 1 (1 cerrados por la mudanza, sin procesar). Si querés, te paso la lista."), "{t}");
+        assert!(t.contains("Pedidos de sesiones y módulos que no terminaron con una respuesta: 2 (2 cerrados por la mudanza, sin procesar; uno de ellos lleva el mensaje de arriba). Si querés, te paso la lista."), "{t}");
         assert!(!t.contains(".txt"), "no path: {t}");
         assert!(
-            t.contains("de 6 registros: 1 cerrados con respuesta registrada en el motor viejo, 3 que no sé si se hicieron, 0 que se cortaron y 2 cerrados por la mudanza"),
+            t.contains("de 7 registros: 1 cerrados con respuesta registrada en el motor viejo, 3 que no sé si se hicieron, 0 que se cortaron y 3 cerrados por la mudanza"),
             "{t}"
         );
         assert!(!t.contains("entregad"), "{t}");
@@ -2738,7 +2743,7 @@ mod mapping {
         assert_eq!(c.internal.lines().count(), 2, "{}", c.internal);
         assert!(
             c.internal
-                .contains("| repite el mensaje de arriba | [late packet]"),
+                .contains("| lleva el mensaje de arriba; se cortó: cerrado por la mudanza, sin procesar | [late packet]"),
             "{}",
             c.internal
         );
@@ -2749,5 +2754,112 @@ mod mapping {
             "{}",
             c.internal
         );
+    }
+
+    /// `SabioAstra`'s r4 (1): words never make a repeat. A person's "ok"
+    /// closed unanswered and an internal result whose words contain it,
+    /// with no late packet: both counted, nothing said to carry anything.
+    /// A packet row that lists another original, or an original whose
+    /// `late_context` names a packet that does not list it: no link.
+    #[test]
+    fn only_a_recorded_late_packet_link_carries_a_message() {
+        let build = |packets: Value, late: Value| {
+            let mut b = base();
+            let mut doc = told(100, 100, None);
+            doc["text"] = json!("ok");
+            doc["late_context"] = late;
+            push(
+                &mut b,
+                "interaction_sources",
+                json!([
+                    "s1",
+                    100,
+                    null,
+                    "telegram:1",
+                    "e",
+                    100,
+                    7,
+                    ID,
+                    "{}",
+                    "2026-12-21T23:45:56Z"
+                ]),
+            );
+            push(
+                &mut b,
+                "interaction_instructions",
+                json!(["h", "s1", 1, 1, "cancelled", closed_doc(doc), "i"]),
+            );
+            push(
+                &mut b,
+                "interaction_sources",
+                json!([
+                    "s2",
+                    100,
+                    null,
+                    "local-session-result",
+                    "e",
+                    100,
+                    7,
+                    null,
+                    "{}",
+                    "2026-12-19T23:45:00Z"
+                ]),
+            );
+            push(
+                &mut b,
+                "interaction_instructions",
+                json!([
+                    "p",
+                    "s2",
+                    1,
+                    2,
+                    "cancelled",
+                    closed_doc(json!({"text": "token pendiente: ok"})),
+                    "i"
+                ]),
+            );
+            b["tables"]["late_original_packets"] = json!({"columns": ["id", "human_id", "session_id",
+                "instruction", "originals", "mode", "created_at"], "rows": packets});
+            stamp(&mut b);
+            daimon_continuity_bridge::closing_message(&b)
+        };
+        let linked =
+            json!({"packet": "lp", "instruction": "p", "state": "delivered_as_late_context"});
+        for (packets, late) in [
+            (json!([]), Value::Null),
+            (json!([]), linked.clone()),
+            (
+                json!([["lp", 100, 1, "p", "[\"x\"]", "m", "t"]]),
+                linked.clone(),
+            ),
+            (
+                json!([["lp", 100, 1, "p", "[\"h\"]", "m", "t"]]),
+                json!({"packet": "other", "instruction": "p"}),
+            ),
+            (
+                json!([["lp", 100, 2, "p", "[\"h\"]", "m", "t"]]),
+                linked.clone(),
+            ),
+        ] {
+            let c = build(packets.clone(), late.clone());
+            let t = &c.text;
+            assert!(
+                t.contains("respuesta: 1 (1 cerrados por la mudanza, sin procesar). Si querés"),
+                "{packets} {late}: {t}"
+            );
+            assert!(!t.contains("lleva"), "{t}");
+            assert!(
+                !c.internal.contains("lleva") && !c.internal.contains("repite"),
+                "{}",
+                c.internal
+            );
+            assert!(
+                t.contains("de 2 registros:") && t.contains(" y 2 cerrados por la mudanza"),
+                "{t}"
+            );
+        }
+        let c = build(json!([["lp", 100, 1, "p", "[\"h\"]", "m", "t"]]), linked);
+        assert!(c.text.contains("respuesta: 1 (1 cerrados por la mudanza, sin procesar; uno de ellos lleva el mensaje de arriba)"), "{}", c.text);
+        assert!(c.text.contains("de 2 registros:"), "{}", c.text);
     }
 }

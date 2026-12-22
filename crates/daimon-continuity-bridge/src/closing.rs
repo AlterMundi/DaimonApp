@@ -13,8 +13,10 @@
 //!   their own (a voice note, a photo, a file) share one line with a count.
 //! - Requests of sessions and modules as a count; their list goes apart
 //!   and is offered, never named by a path (the person is on another host).
-//!   One that only repeats the message told first (the late packet that
-//!   carried it) is not counted; the list says so.
+//!   Every one is counted. One that carries a message told first (the
+//!   late packet the old engine packed it into) is said to carry it, only
+//!   by the recorded link between the packet and its originals (never by
+//!   matching words): with no recorded link, nothing carries anything.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -22,6 +24,57 @@ use std::fmt::Write as _;
 use serde_json::Value;
 
 use super::inventory::{Entry, Label, inventory};
+use super::{parsed, table_rows, text};
+
+/// The recorded links of late packets: (packet instruction, original
+/// instruction), where the packet's row lists the original among its
+/// originals, of the same session, and the original's `late_context`
+/// names that packet and its instruction. Anything less is no link.
+fn late_links(m1: &Value) -> Vec<(String, String)> {
+    let docs: BTreeMap<String, (Value, Value)> = table_rows(m1, "interaction_instructions")
+        .into_iter()
+        .map(|i| {
+            (
+                text(i.get("id")),
+                (
+                    parsed(i.get("doc")),
+                    i.get("session_id").cloned().unwrap_or(Value::Null),
+                ),
+            )
+        })
+        .collect();
+    let mut out = Vec::new();
+    for p in table_rows(m1, "late_original_packets") {
+        let (packet, carrier) = (text(p.get("id")), text(p.get("instruction")));
+        let session = p.get("session_id").cloned().unwrap_or(Value::Null);
+        let originals = parsed(p.get("originals"));
+        for o in originals
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+        {
+            let Some((doc, own)) = docs.get(o) else {
+                continue;
+            };
+            let late = &doc["late_context"];
+            if *own == session
+                && docs.get(&carrier).is_some_and(|(_, s)| *s == session)
+                && late["packet"].as_str() == Some(packet.as_str())
+                && late["instruction"].as_str() == Some(carrier.as_str())
+            {
+                out.push((carrier.clone(), o.to_string()));
+            }
+        }
+    }
+    out
+}
+
+fn instruction_key(e: &Entry) -> Option<&str> {
+    (e.row.table == "interaction_instructions")
+        .then(|| e.row.key.as_str())
+        .flatten()
+}
 
 /// The closing message and the list that goes apart.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -200,29 +253,24 @@ pub fn closing_message(m1: &Value) -> Closing {
         .filter(open)
         .filter(|e| matches!(e.label, Label::Record { .. } | Label::Producer(_)))
         .collect();
-    // A session's or module's request that only carries a message told
-    // above (the late packet that held it) repeats it: not counted.
+    // A session's or module's request that carries a message told above:
+    // only by the recorded link of a late packet to its originals.
+    let links = late_links(m1);
     let told: Vec<&str> = unanswered
         .iter()
-        .map(|e| e.text.trim())
-        .filter(|t| !t.is_empty())
+        .filter_map(|e| instruction_key(e))
         .collect();
-    let repeats = |e: &Entry| told.iter().any(|t| e.text.contains(t));
-    let repeated: Vec<&str> = internal
-        .iter()
-        .filter(|e| repeats(e))
-        .map(|e| e.state)
-        .collect();
+    let carries = |e: &Entry| {
+        instruction_key(e).is_some_and(|k| {
+            links
+                .iter()
+                .any(|(c, o)| c == k && told.contains(&o.as_str()))
+        })
+    };
     let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
     for e in inv.entries.values() {
         *counts.entry(e.state).or_insert(0) += 1;
     }
-    for state in &repeated {
-        if let Some(n) = counts.get_mut(state) {
-            *n -= 1;
-        }
-    }
-    let counted: Vec<&&&Entry> = internal.iter().filter(|e| !repeats(e)).collect();
     let mut text = String::from(
         "Este tema ya funciona en el motor nuevo. Antes de mudarlo cerré en el motor viejo lo que había quedado pendiente, sin procesarlo. No rehago nada por mi cuenta: decime qué querés retomar.",
     );
@@ -242,16 +290,26 @@ pub fn closing_message(m1: &Value) -> Closing {
             text.push_str(&l);
         }
     }
-    if !counted.is_empty() {
-        let closed = counted.iter().filter(|e| e.state == "closed").count();
+    if !internal.is_empty() {
+        let closed = internal.iter().filter(|e| e.state == "closed").count();
+        let carrying = internal.iter().filter(|e| carries(e)).count();
+        let mut notes = Vec::new();
+        if closed > 0 {
+            notes.push(format!("{closed} cerrados por la mudanza, sin procesar"));
+        }
+        match carrying {
+            0 => {}
+            1 => notes.push("uno de ellos lleva el mensaje de arriba".into()),
+            n => notes.push(format!("{n} de ellos llevan mensajes de arriba")),
+        }
         let _ = write!(
             text,
             "\n\nPedidos de sesiones y módulos que no terminaron con una respuesta: {}{}. Si querés, te paso la lista.",
-            counted.len(),
-            if closed > 0 {
-                format!(" ({closed} cerrados por la mudanza, sin procesar)")
-            } else {
+            internal.len(),
+            if notes.is_empty() {
                 String::new()
+            } else {
+                format!(" ({})", notes.join("; "))
             }
         );
     }
@@ -268,7 +326,7 @@ pub fn closing_message(m1: &Value) -> Closing {
     let _ = write!(
         text,
         "\n\nEn total, de {} registros: {} cerrados con respuesta registrada en el motor viejo, {}{} que no sé si se hicieron, {} que se cortaron y {} cerrados por la mudanza sin procesar.",
-        inv.entries.len() - repeated.len(),
+        inv.entries.len(),
         answered,
         if routed > 0 {
             format!("{routed} cerrados, ")
@@ -286,10 +344,10 @@ pub fn closing_message(m1: &Value) -> Closing {
             "{} | {} | {} | {}",
             when(e),
             who(&e.label),
-            if repeats(e) {
-                "repite el mensaje de arriba"
+            if carries(e) {
+                format!("lleva el mensaje de arriba; {}", said(e.state))
             } else {
-                said(e.state)
+                said(e.state).to_string()
             },
             line(e)
         );

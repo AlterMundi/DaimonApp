@@ -182,6 +182,52 @@ def main():
         c.commit()
         assert rows(c) == before
 
+        # r4 follow-up: the packet's row must list the original.
+        c.execute("INSERT INTO late_original_packets VALUES('p1',1,15,'b','[\"x\"]','m','t')")
+        c.execute('UPDATE interaction_instructions SET doc=? WHERE id=?', (packed, 'a'))
+        c.commit()
+        out = run('close', db, pending(d, item('a', packed), item('b', DOC_B), name='l.json'), rec(0), fl, ok=False)
+        assert 'does not list it' in out['error'], out
+        # r4 follow-up: the key must be the pending list's own chat and thread.
+        wrong = os.path.join(d, 'k.json')
+        pathlib.Path(wrong).write_text(json.dumps({'key': KEY, 'chat': 100, 'thread': 8,
+                                                   'pending': [item('b', DOC_B)]}))
+        out = run('close', db, wrong, rec(0), fl, ok=False)
+        assert 'chat and thread 100:8' in out['error'], out
+
+        # r4 2: a late packet and its original are reopened whole or not at
+        # all. Close both; the packet changes after the act; reopen puts
+        # back neither, and says why; once the packet is as the act left
+        # it, both come back together.
+        c.execute("UPDATE late_original_packets SET originals='[\"a\"]'")
+        c.commit()
+        out = run('close', db, pending(d, item('a', packed), item('b', DOC_B), name='l.json'), rec('L'), fl)
+        assert out['closed'] == 2, out
+        closed_l = rows(c)
+        linked = {r['key']: r['linked'] for r in json.loads(pathlib.Path(rec('L')).read_text())['rows']}
+        assert linked == {'a': ['a', 'b'], 'b': ['a', 'b']}, linked
+        c.execute("UPDATE interaction_instructions SET doc=json_set(doc,'$.text','tocado') WHERE id='b'")
+        c.commit()
+        touched = rows(c)
+        f.execute('DELETE FROM handovers')
+        f.commit()
+        out = run('reopen', db, rec('L'), fl)
+        assert out['reopened'] == 0 and sorted(out['left_alone']) == ['a', 'b'], out
+        assert 'changed since' in out['why']['b'] and 'linked set' in out['why']['a'], out
+        assert rows(c) == touched
+        c.execute('UPDATE interaction_instructions SET doc=? WHERE id=?', (closed_l['b'][1], 'b'))
+        c.commit()
+        out = run('reopen', db, rec('L'), fl)
+        assert out['reopened'] == 2, out
+        now = rows(c)
+        assert now['a'] == ('retained_unsent', packed) and now['b'] == ('retained_unsent', DOC_B), now
+        c.execute('UPDATE interaction_instructions SET doc=? WHERE id=?', (DOC_A, 'a'))
+        c.execute('DELETE FROM late_original_packets')
+        c.commit()
+        f.execute("INSERT INTO handovers VALUES('h1',?,'old','new',0,'writer_yielded',NULL,NULL,NULL,?,0)", (KEY, FAR))
+        f.commit()
+        assert rows(c) == before
+
         # Only under a handover at rest, while the old engine owns it.
         for engine, step, why in [('old', None, 'no handover'), ('old', 'exported', 'no handover'),
                                   ('new', None, 'new engine owns')]:

@@ -98,14 +98,16 @@ in `src/store/original_delivery.rs`). Inside its transaction every row must
 still have the exported state, session, chat and thread and document
 (SHA-256), with no exposure evidence, no running turn and no session request
 still requested; else nothing is closed. An original the old engine packed
-into a late packet is closed only together with that packet's instruction,
+into a late packet (whose row lists it) is closed only together with that packet's instruction,
 of the same session, in the same act (the packet was never sent, so neither
 was the original; the old engine's own `retire-unsent` refuses such an
 original alone). Anything else pending (another
 table, a turn still queued, running or observing) is refused by name. Each
 act has an id and a 0600 record with every row's previous phase and
 document; `reopen STORE RECORD.json FLAG_STORE` restores exactly the rows
-that still carry that act's id and the document it wrote. Lock order, in
+that still carry that act's id and the document it wrote; a late packet
+and its originals are one linked set, checked whole before any row is
+written and reopened whole or left whole with the reason. Lock order, in
 both: the flag store's write lock first, held from reading the owner until
 the old store commits, then the old store's; `close` needs the old engine
 owning the conversation and a handover at `at_rest` or `writer_yielded`,
@@ -192,10 +194,12 @@ author and state with no words of their own share one line with a count:
 offered ("Si querés, te paso la lista") and never named by a path, since
 the person is on another host. The list is kept in
 `handover/ID.closed-from-sessions.txt` (0600) and the moved session's seed
-names it, so the conversation can give it when asked. A session's or
-module's request that only repeats the message told first (the late packet
-that carried it) is not counted; the list marks it "repite el mensaje de
-arriba". Answered ones are counted as "cerrados", never "entregados";
+names it, so the conversation can give it when asked. Every session's or
+module's request is counted; the one that carries the message told first
+(the late packet the old engine packed it into) is marked "lleva el mensaje
+de arriba", only by the recorded link (the packet's row lists the original,
+of the same session, and the original's `late_context` names the packet):
+with no recorded link nothing is marked, whatever the words. Answered ones are counted as "cerrados", never "entregados";
 nothing is redone on its own.
 `cargo run -p daimon-continuity-bridge --example census -- BUNDLE.json.gz`
 prints how many of each row an export holds, read only.
