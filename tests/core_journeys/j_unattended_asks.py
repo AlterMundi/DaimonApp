@@ -24,6 +24,7 @@ import pathlib
 import sqlite3
 import sys
 import time
+import traceback
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import j_rewrite_entry as base  # noqa: E402
@@ -75,6 +76,12 @@ def exposed(x, marker):
     return ['\n'.join(p.get('text', '') for p in t['input']) for t in turns if marker in json.dumps(t)][0]
 
 
+def posted(x, marker):
+    """Posts that show the question; the goal's own replies in #Rewrite repeat
+    its objective, which is the question here."""
+    return len([p for p in door.shown(x, marker) if not p.startswith('Continuing goal: ')])
+
+
 def native(x):
     m = f'unattended-{time.time_ns()}'
     c = ask(x, m)
@@ -83,7 +90,7 @@ def native(x):
     time.sleep(2)
     counts = {'requests_in_alpha': x.old_read(m), 'obligations': [s for _, s in door.obligations(x, c['id'])],
               'returned': len(door.returned(x, m)), 'read': x.harness_read(f'Alpha answers {m}'),
-              'question_posted': len(door.shown(x, m)), **authorship(x, exposed(x, m))}
+              'question_posted': posted(x, m), **authorship(x, exposed(x, m))}
     assert counts == {'requests_in_alpha': 1, 'obligations': ['returned'], 'returned': 1, 'read': 1,
                       'question_posted': 0, **NOBODY}, counts
     report('U1 a goal turn asks a native topic: one request, its own; one answer', counts)
@@ -207,6 +214,7 @@ def main():
     rows = [('native', native, None), ('late', late, 8000)]
     rows += [(route, lambda x, route=route: portable(x, route), None) for route in ROUTES]
     wanted = os.environ.get('ROWS')
+    failed = []
     for name, row, deadline in rows:
         if wanted and name not in wanted.split(','):
             continue
@@ -214,11 +222,14 @@ def main():
         try:
             door.gateway_on(x, deadline)
             row(x)
-        except BaseException:
+        except Exception:  # the other routes are still checked
             print(x.tail())
-            raise
+            traceback.print_exc()
+            failed.append(name)
         finally:
             x.close()
+    if failed:
+        sys.exit(f'j_unattended_asks: failed: {", ".join(failed)}')
     print('j_unattended_asks: all rows passed')
 
 
