@@ -1060,7 +1060,7 @@ fn a_failed_write_when_a_rest_expires_loses_no_continuation() {
     let dir = tempfile::tempdir().unwrap();
     let (mut s, sid) = refused_at_rest(&dir.path().join("core.db"), limited());
     s.now += 60_001;
-    s.core.fail_next_commits(1);
+    s.core.inject_commit_failures(1);
     assert!(s.core.tick(Timestamp(s.now)).is_err());
     s.drain();
     assert!(s.take_core_continuation(&sid).is_none());
@@ -1077,7 +1077,7 @@ fn a_failed_write_when_a_rest_is_ended_loses_no_continuation() {
         let t = s.t();
         s.core.rest_goal(t, &c("c1"), None, String::new())
     };
-    s.core.fail_next_commits(1);
+    s.core.inject_commit_failures(1);
     assert!(end(&mut s).is_err());
     end(&mut s).unwrap();
     s.drain();
