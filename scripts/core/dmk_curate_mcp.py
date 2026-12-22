@@ -3,19 +3,24 @@
 authorized write route of a new-core topic, for every harness.
 
   dmk_curate_mcp.py --memoryctl RUNTIME/scripts/memoryctl.py --binding FILE [--pool NAME]
-                    [--being-name NAME]
+                    --labels REGISTRY
 
 The binding is the topic's DMK recall binding (`hmk.deep-recall.binding/v1`,
 the kit's `dmk_recall` custody adds `--binding`): the same being, body and pool
 the reader uses. Every write goes through DMK's own `memoryctl.py` (its
 revisions, history, secret scan and projection guards) on that pool, and
-carries the body as `source_instance`: the record says which body of the
-being wrote it, whatever the model asks. With `--being-name NAME` (the
-owner's name of the being, as in daimon-matrix `docs/embodiment-labels.md`)
-that is the body's presentation label `NAME.<harness>@<host>`, derived from
-the binding's `body_ref` (`<harness>:<host>:<name>`); without it, the
-`body_ref` itself. (DMK's native metadata has no field for both; the answer
-reports both.)
+carries the body's label as `source_instance`: the record says which body of
+the being wrote it, whatever the model asks.
+
+The label follows one invariant (shared with the DMK session harvest):
+`<being>.<harness>@<host>`, where `being` is the owner labels registry's name
+(`dm.labels.registry/v1`, daimon-matrix `docs/embodiment-labels.md`) for the
+binding's own `being_ref`, and harness and host are the binding's `body_ref`
+(`<harness>:<host>:<name>`): the body running this server. All of it is read
+from the binding of the pool written, each time the server starts; nothing on
+the command line names the being. A being the registry does not name, or a
+registry that is not the owner's private file, starts no server. The answer
+reports the label and the `body_ref`.
 
 Two tools, both writes and neither destructive:
 
@@ -61,16 +66,36 @@ MAX_TAGS = 16
 TIMEOUT = 120
 UID = re.compile(r'^[A-Za-z0-9:_-]{1,128}$')
 BEING_NAME = re.compile(r'[a-z0-9][a-z0-9-]{0,30}')
+LABELS_SCHEMA = 'dm.labels.registry/v1'
 LABEL_PART = re.compile(r'[a-z0-9][a-z0-9-]{0,62}')
 TAG = re.compile(r'^[^,\s][^,]{0,63}$')
 
 
+def private_file(path, what, limit=64 * 1024):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    with os.fdopen(fd, 'rb') as f:
+        info = os.fstat(f.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o022:
+            raise ValueError(f'{what} must be a regular file of this user, not writable by others')
+        return json.loads(f.read(limit))
+
+
+def registry_name(path, being_ref):
+    """The owner's name for `being_ref` in the labels registry, or why there is none."""
+    value = private_file(path, 'the labels registry')
+    if (not isinstance(value, dict) or value.get('schema') != LABELS_SCHEMA
+            or set(value) - {'schema', 'beings', 'overrides'} or not isinstance(value.get('beings'), dict)):
+        raise ValueError('labels_registry_invalid')
+    name = value['beings'].get(being_ref)
+    if not isinstance(name, str) or not BEING_NAME.fullmatch(name):
+        raise ValueError(f'labels_being_name_missing: the registry names no being for {being_ref}')
+    if list(value['beings'].values()).count(name) != 1:
+        raise ValueError('labels_registry_invalid: two beings share one name')
+    return name
+
+
 def label_of(body_ref, being_name):
-    """The body's presentation label `<being>.<harness>@<host>`
-    (daimon-matrix docs/embodiment-labels.md): harness and host from the
-    body reference `<kind>:<host>:<name>`, the being's name from the owner."""
-    if not BEING_NAME.fullmatch(being_name):
-        raise ValueError('--being-name must match ^[a-z0-9][a-z0-9-]{0,30}$')
+    """`<being>.<harness>@<host>`: harness and host from `<kind>:<host>:<name>`."""
     parts = body_ref.split(':')
     if len(parts) != 3 or not all(LABEL_PART.fullmatch(p) for p in parts[:2]) or not parts[2]:
         raise ValueError('a labelled body needs a body_ref of the form <harness>:<host>:<name>')
@@ -80,14 +105,26 @@ def label_of(body_ref, being_name):
     return label
 
 
-def load_binding(path, pool_name, being_name=None):
-    """The binding as DMK's reader checks it, and the one pool written."""
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
-    with os.fdopen(fd, 'rb') as f:
-        info = os.fstat(f.fileno())
-        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o022:
-            raise ValueError('binding must be a regular file of this user, not writable by others')
-        value = json.loads(f.read(64 * 1024))
+class Options(argparse.ArgumentParser):
+    def error(self, message):
+        raise ValueError(message)
+
+
+def options():
+    """The server's options. topic_dmk.py reads a configured server's words with this same
+    parser, so both read `--pool X` and `--pool=X` alike and refuse anything else."""
+    p = Options(prog='dmk_curate_mcp.py', allow_abbrev=False)
+    p.add_argument('--memoryctl', required=True)
+    p.add_argument('--binding', required=True)
+    p.add_argument('--pool', default='')
+    p.add_argument('--labels', required=True,
+                   help="the owner's labels registry (dm.labels.registry/v1): names the binding's being")
+    return p
+
+
+def load_binding(path, pool_name, labels):
+    """The binding as DMK's reader checks it, the one pool written, and its body's label."""
+    value = private_file(path, 'binding')
     if (not isinstance(value, dict) or value.get('schema') != SCHEMA
             or not all(isinstance(value.get(k), str) and value[k] for k in ('being_ref', 'body_ref'))
             or not isinstance(value.get('pools'), list) or not 1 <= len(value['pools']) <= 8):
@@ -102,7 +139,7 @@ def load_binding(path, pool_name, being_name=None):
         raise ValueError('the pool needs an absolute database path')
     body = value['body_ref']
     return {'being_ref': value['being_ref'], 'body_ref': body,
-            'source_instance': label_of(body, being_name) if being_name else body,
+            'source_instance': label_of(body, registry_name(labels, value['being_ref'])),
             'pool': pools[0].get('name'), 'database': database}
 
 
@@ -402,19 +439,17 @@ def respond(curator, msg):
 
 
 def main():
-    p = argparse.ArgumentParser()
-    p.add_argument('--memoryctl', required=True)
-    p.add_argument('--binding', required=True)
-    p.add_argument('--pool', default='')
-    p.add_argument('--being-name', default='',
-                   help="the owner's name of the being: source_instance becomes the body label NAME.<harness>@<host>")
-    a = p.parse_args()
-    if not os.path.isabs(a.memoryctl) or not os.path.isfile(a.memoryctl):
-        p.error('--memoryctl must be the absolute path of DMK runtime memoryctl.py')
+    p = options()
     try:
-        binding = load_binding(a.binding, a.pool, a.being_name or None)
+        a = p.parse_args()
     except ValueError as e:
-        p.error(str(e))
+        sys.exit(f'dmk_curate_mcp.py: {e}')
+    if not os.path.isabs(a.memoryctl) or not os.path.isfile(a.memoryctl):
+        sys.exit('dmk_curate_mcp.py: --memoryctl must be the absolute path of DMK runtime memoryctl.py')
+    try:
+        binding = load_binding(a.binding, a.pool, a.labels)
+    except (OSError, ValueError) as e:
+        sys.exit(f'dmk_curate_mcp.py: {e}')
     curator = Curator(a.memoryctl, binding)
     for line in sys.stdin:
         if not line.strip():

@@ -28,6 +28,9 @@ class TopicDmk(unittest.TestCase):
         self.agy = self.private('agy-dmk.json', {'schema': 'hmk.deep-recall.binding/v1', 'being_ref': BEING,
                                                  'body_ref': 'antigravity:host:being', 'pools': POOLS,
                                                  'retrieval': 'hybrid'})
+        self.labels = self.private('labels.json', {'schema': 'dm.labels.registry/v1',
+                                                   'beings': {BEING: 'alpha', 'dm:being:v1:beta': 'beta'}})
+        self.curate_args = ('--script', '/rel/scripts/dmk_curate_mcp.py', '--labels', self.labels)
 
     def tearDown(self):
         self.tmp.cleanup()
@@ -94,25 +97,26 @@ class TopicDmk(unittest.TestCase):
                'args': ['HMK_DB_PATH=/srv/fixture/library.db', 'HMK_ENV_FILE=/srv/fixture/.env', '/venv/bin/python',
                         '/dmk/runtime/v3/scripts/dmk_mcp.py']}
         listing = self.private('mcp-servers.json', {'servers': [dmk, {'name': 'other', 'command': '/x'}]})
-        r = run('curate', '--list', listing, '--script', '/rel/scripts/dmk_curate_mcp.py')
+        r = run('curate', '--list', listing, *self.curate_args)
         self.assertNotEqual(r.returncode, 0, 'the reader must be selected for its harness first')
         self.assertIn('run select first', r.stderr)
         run('select', '--list', listing, '--harness', 'codex', '--binding', codex)
-        r = run('curate', '--list', listing, '--script', '/rel/scripts/dmk_curate_mcp.py', '--backup', '.before')
+        r = run('curate', '--list', listing, *self.curate_args, '--backup', '.before')
         self.assertEqual(r.returncode, 0, r.stderr)
         servers = json.loads(listing.read_text())['servers']
         self.assertEqual([s['name'] for s in servers], ['dmk', 'dmk_curate', 'other'])
         writer = servers[1]
         self.assertEqual(writer['args'], ['HMK_DB_PATH=/srv/fixture/library.db', 'HMK_ENV_FILE=/srv/fixture/.env',
                                           '/venv/bin/python', '-B', '/rel/scripts/dmk_curate_mcp.py',
-                                          '--memoryctl', '/dmk/runtime/v3/scripts/memoryctl.py'])
+                                          '--memoryctl', '/dmk/runtime/v3/scripts/memoryctl.py',
+                                          '--labels', str(self.labels)])
         self.assertEqual((writer['harnesses'], writer['custody']), (servers[0]['harnesses'], servers[0]['custody']))
         self.assertEqual(writer['custody']['body_ref'], 'codex:host:being')
         self.assertTrue((self.root / 'mcp-servers.json.before').exists())
-        r = run('curate', '--list', listing, '--script', '/rel/scripts/dmk_curate_mcp.py')
+        r = run('curate', '--list', listing, *self.curate_args)
         self.assertEqual(r.returncode, 0)
         self.assertIn('already', r.stdout)
-        r = run('curate', '--list', listing, '--script', '/elsewhere/dmk_curate_mcp.py')
+        r = run('curate', '--list', listing, '--script', '/elsewhere/dmk_curate_mcp.py', '--labels', self.labels)
         self.assertNotEqual(r.returncode, 0, 'another writer is not replaced')
 
     def reader_list(self):
@@ -129,64 +133,66 @@ class TopicDmk(unittest.TestCase):
         self.assertEqual(run('select', '--list', listing, '--harness', 'codex', '--binding', codex).returncode, 0)
         before = listing.read_text()
         for extra, reason in (((), '2 pools'), (('--pool', 'absent'), "no single pool named 'absent'")):
-            r = run('curate', '--list', listing, '--script', '/rel/scripts/dmk_curate_mcp.py', *extra)
+            r = run('curate', '--list', listing, *self.curate_args, *extra)
             self.assertNotEqual(r.returncode, 0)
             self.assertIn(reason, r.stderr)
             self.assertEqual(listing.read_text(), before, 'nothing is added')
-        r = run('curate', '--list', listing, '--script', '/rel/scripts/dmk_curate_mcp.py', '--pool', 'main')
+        r = run('curate', '--list', listing, *self.curate_args, '--pool', 'main')
         self.assertEqual(r.returncode, 0, r.stderr)
         writer = json.loads(listing.read_text())['servers'][1]
-        self.assertEqual(writer['args'][-2:], ['--pool', 'main'])
+        self.assertEqual(writer['args'][-4:], ['--pool', 'main', '--labels', str(self.labels)])
 
-    def test_curate_with_a_being_name_stamps_the_body_label(self):
+    def test_curate_needs_a_registry_that_names_the_binding_being(self):
         codex = self.root / 'codex-dmk.json'
         run('bind', '--from', self.agy, '--harness', 'codex', '--out', codex)
         listing = self.reader_list()
         run('select', '--list', listing, '--harness', 'codex', '--binding', codex)
         before = listing.read_text()
-        r = run('curate', '--list', listing, '--script', '/rel/scripts/dmk_curate_mcp.py', '--being-name', 'Comp AII')
-        self.assertNotEqual(r.returncode, 0)
-        self.assertIn('--being-name', r.stderr)
-        self.assertEqual(listing.read_text(), before, 'nothing is added')
-        r = run('curate', '--list', listing, '--script', '/rel/scripts/dmk_curate_mcp.py', '--being-name', 'compaii')
-        self.assertEqual(r.returncode, 0, r.stderr)
-        writer = json.loads(listing.read_text())['servers'][1]
-        self.assertEqual(writer['args'][-2:], ['--being-name', 'compaii'])
-        self.assertNotIn('--binding', writer['args'], 'custody still gives the binding')
+        nameless = self.private('nameless.json', {'schema': 'dm.labels.registry/v1', 'beings': {}})
+        shared = self.private('shared-labels.json', json.loads(self.labels.read_text()), mode=0o666)
+        for registry, reason in ((nameless, 'labels_being_name_missing'), (shared, 'not writable by others')):
+            r = run('curate', '--list', listing, '--script', '/rel/scripts/dmk_curate_mcp.py', '--labels', registry)
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn(reason, r.stderr)
+            self.assertEqual(listing.read_text(), before, 'nothing is added')
+        r = run('curate', '--list', listing, '--script', '/rel/scripts/dmk_curate_mcp.py')
+        self.assertNotEqual(r.returncode, 0, 'no command-line being name exists any more')
+        self.assertEqual(listing.read_text(), before)
 
-    def test_a_labelled_writer_never_carries_its_being_name_to_another_being(self):
-        """SabioAstra on #1874: select Beta after Alpha kept --being-name alpha in Beta's pool."""
-        codex, claude = self.root / 'codex-dmk.json', self.root / 'claude-dmk.json'
+    def test_the_label_follows_the_binding_being_across_selects(self):
+        """SabioAstra #1874 r2: `--being-name=alpha` (one token) carried Alpha's label into Beta's pool.
+        There is no being name in the list now: the writer reads the being from its binding, and a
+        select reads the writer's words with the writer's own parser."""
+        codex = self.root / 'codex-dmk.json'
         run('bind', '--from', self.agy, '--harness', 'codex', '--out', codex)
-        run('bind', '--from', self.agy, '--harness', 'claude', '--out', claude)
         listing = self.reader_list()
         run('select', '--list', listing, '--harness', 'codex', '--binding', codex)
-        self.assertEqual(run('curate', '--list', listing, '--script', '/rel/scripts/dmk_curate_mcp.py',
-                             '--being-name', 'alpha').returncode, 0)
-        # The same being on another harness keeps its name.
-        r = run('select', '--list', listing, '--harness', 'claude', '--binding', claude)
-        self.assertEqual(r.returncode, 0, r.stderr)
-        writer = json.loads(listing.read_text())['servers'][1]
-        self.assertEqual((writer['args'][-1], writer['custody']['body_ref']), ('alpha', 'claude:host:being'))
-        # Another being: refused, the list unchanged.
+        self.assertEqual(run('curate', '--list', listing, *self.curate_args).returncode, 0)
         beta = self.private('beta.json', {'schema': 'hmk.deep-recall.binding/v1', 'being_ref': 'dm:being:v1:beta',
                                           'body_ref': 'codex:host:beta', 'pools': POOLS})
-        before = listing.read_text()
         r = run('select', '--list', listing, '--harness', 'codex', '--binding', beta)
-        self.assertNotEqual(r.returncode, 0)
-        self.assertIn('another being', r.stderr)
-        self.assertEqual(listing.read_text(), before)
-        for bad in ('Beta', 'beta\n'):
-            r = run('select', '--list', listing, '--harness', 'codex', '--binding', beta, '--being-name', bad)
-            self.assertNotEqual(r.returncode, 0)
-            self.assertEqual(listing.read_text(), before)
-        # An explicit remap in the same call relabels the writer with the move.
-        r = run('select', '--list', listing, '--harness', 'codex', '--binding', beta, '--being-name', 'beta')
         self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn('labelled beta.codex@host', r.stdout)
         reader, writer = json.loads(listing.read_text())['servers']
-        self.assertEqual(writer['args'][-2:], ['--being-name', 'beta'])
         self.assertEqual(writer['custody'], reader['custody'])
-        self.assertEqual(writer['custody']['being_ref'], 'dm:being:v1:beta')
+        self.assertNotIn('alpha', json.dumps(writer))
+        # A being the writer's registry does not name: refused, the list unchanged.
+        gamma = self.private('gamma.json', {**json.loads(beta.read_text()), 'being_ref': 'dm:being:v1:gamma'})
+        before = listing.read_text()
+        r = run('select', '--list', listing, '--harness', 'codex', '--binding', gamma)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn('labels_being_name_missing', r.stderr)
+        self.assertEqual(listing.read_text(), before)
+        # Any old or extra option, in either spelling, is one the writer would refuse: so is the select.
+        for words in (['--being-name', 'alpha'], ['--being-name=alpha'], ['--pool=main', '--pool=other'],
+                      ['--binding=/x.json'], ['--labels']):
+            listing.write_text(before.replace('"' + str(self.labels) + '"', json.dumps(str(self.labels)) + ', '
+                                              + ', '.join(json.dumps(w) for w in words), 1))
+            listing.chmod(0o600)
+            changed = listing.read_text()
+            r = run('select', '--list', listing, '--harness', 'codex', '--binding', beta)
+            self.assertNotEqual(r.returncode, 0, words)
+            self.assertEqual(listing.read_text(), changed, words)
 
     def test_select_after_curate_moves_the_writer_with_the_reader_or_changes_nothing(self):
         codex, claude = self.root / 'codex-dmk.json', self.root / 'claude-dmk.json'
@@ -194,10 +200,10 @@ class TopicDmk(unittest.TestCase):
         run('bind', '--from', self.agy, '--harness', 'claude', '--out', claude)
         listing = self.reader_list()
         run('select', '--list', listing, '--harness', 'codex', '--binding', codex)
-        self.assertEqual(run('curate', '--list', listing, '--script', '/rel/scripts/dmk_curate_mcp.py').returncode, 0)
+        self.assertEqual(run('curate', '--list', listing, *self.curate_args).returncode, 0)
         r = run('select', '--list', listing, '--harness', 'claude', '--binding', claude)
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn('dmk_curate writes as it', r.stdout)
+        self.assertIn('dmk_curate writes as it, labelled alpha.claude@host', r.stdout)
         reader, writer = json.loads(listing.read_text())['servers']
         self.assertEqual(reader['custody']['body_ref'], 'claude:host:being')
         self.assertEqual((writer['harnesses'], writer['custody']), (['claude'], reader['custody']))
