@@ -302,7 +302,7 @@ fn the_old_engines_lines_are_in_the_block() {
     assert!(!plain.contains("Skill"));
     assert!(!plain.contains("Project checkpoint"));
     let mut named = base(None);
-    named.embodiment_label = Some("compaii.claude@itaca".into());
+    named.embodiment = Some(parts());
     named.dmk_writer = Some("/opt/dmk/bin/dmk".into());
     named.human = Some(Box::new(daimon_core::contract::PairedHuman {
         name: Some("Ana".into()),
@@ -331,7 +331,7 @@ fn the_old_engines_lines_are_in_the_block() {
     assert!(claude.contains("- Your paired human is Ana. They are one person, whom each client of the gateway knows by an identifier of its own (known for: Telegram, DaimonApp web)."));
     assert!(claude.contains("do not guess"));
     assert!(claude.contains(
-        "- This body's embodiment label is compaii.claude@itaca (<being>.<harness>@<host>)"
+        "- This body's embodiment label is compaii.claude@itaca (<being>.<harness>@<host>, the harness this session runs)"
     ));
     assert!(claude.contains(r#"Give each write --metadata-json with "source_instance": "compaii.claude@itaca", this body's label."#));
     assert!(!plain.contains("embodiment label"));
@@ -412,24 +412,65 @@ fn a_turn_is_situated_in_time_place_and_body() {
     };
     let mut b = base(None);
     assert_eq!(
-        situation(&b, "2026-12-21T10:00:00Z", &[], None),
+        situation(&b, "codex", "2026-12-21T10:00:00Z", &[], None),
         "[Now: 2026-12-21T10:00:00Z. This body: CompAII.]"
     );
-    b.embodiment_label = Some("compaii.codex@itaca".into());
+    b.embodiment = Some(parts());
     let one = input("telegram conversation 1:2, read by everyone there");
     let two = input("web conversation 1:2, read by human:1 only");
     assert_eq!(
         situation(
             &b,
+            "codex",
             "2026-12-21T10:00:00Z",
             &[one.clone(), one.clone(), two],
             Some(INTERRUPTED)
         ),
         format!(
-            "{INTERRUPTED}\n\n[Now: 2026-12-21T10:00:00Z. Place: telegram conversation 1:2, read by everyone there; web conversation 1:2, read by human:1 only. This body: compaii.codex@itaca.]"
+            "{INTERRUPTED}\n\n[Now: 2026-12-21T10:00:00Z. Place: each message names its own. This body: compaii.codex@itaca.]"
         )
     );
-    b.embodiment_label = None;
+    b.embodiment = None;
     b.display_name = None;
-    assert!(situation(&b, "t", &[one], None).contains("This body: not labelled."));
+    assert_eq!(
+        situation(&b, "codex", "t", &[one.clone(), one], None),
+        "[Now: t. Place: telegram conversation 1:2, read by everyone there. This body: not labelled.]"
+    );
+}
+
+fn parts() -> daimon_core::contract::EmbodimentLabel {
+    daimon_core::contract::EmbodimentLabel {
+        being: "compaii".into(),
+        host: "itaca".into(),
+        harnesses: [("acp".to_string(), "antigravity".to_string())].into(),
+    }
+}
+
+/// The label follows the harness this session runs: an entry switched from
+/// one harness to another and back is told, and attributes DMK writes to,
+/// the body it runs on each time, never the other direction's.
+#[test]
+fn the_label_follows_the_effective_harness() {
+    let mut b = base(Some("/opt/dmk/bin/dmk"));
+    b.embodiment = Some(parts());
+    for (harness, label) in [
+        ("antigravity", "compaii.antigravity@itaca"),
+        ("codex", "compaii.codex@itaca"),
+        ("antigravity", "compaii.antigravity@itaca"),
+        ("acp", "compaii.antigravity@itaca"),
+    ] {
+        let text = block(&b, &facts(harness, harness, "1", None));
+        assert!(
+            text.contains(&format!("- This body's embodiment label is {label} (")),
+            "{text}"
+        );
+        assert!(text.contains(&format!("\"source_instance\": \"{label}\"")));
+        let other = if label.contains("codex") {
+            "antigravity@"
+        } else {
+            "codex@"
+        };
+        assert!(!text.contains(other), "{text}");
+        assert!(situation(&b, harness, "t", &[], None).contains(&format!("This body: {label}.")));
+    }
 }

@@ -169,11 +169,37 @@ pub struct BaseContext {
     /// The owner-configured display name of this body.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display_name: Option<String>,
-    /// This body's embodiment label, `<being>.<harness>@<host>`
-    /// (daimon-matrix `embodiment-labels.md`): presentation and authorship
-    /// (DMK `source_instance`), never identity or authority.
+    /// What this body's embodiment label is made of (daimon-matrix
+    /// `embodiment-labels.md`): the adapter writes `<being>.<harness>@<host>`
+    /// with the harness it runs, so the label follows a harness switch.
+    /// Presentation and authorship (DMK `source_instance`), never identity
+    /// or authority.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub embodiment_label: Option<String>,
+    pub embodiment: Option<EmbodimentLabel>,
+}
+
+/// The parts of an embodiment label the owner gives; the harness is the
+/// adapter's own.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct EmbodimentLabel {
+    /// The being's registry name (`compaii`).
+    pub being: String,
+    /// The host (`itaca`).
+    pub host: String,
+    /// How an adapter's harness is written in the label where its own name
+    /// does not read as the harness (`{"adapter name": "label name"}`).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub harnesses: std::collections::BTreeMap<String, String>,
+}
+
+impl EmbodimentLabel {
+    /// The label of the body running `harness`.
+    #[must_use]
+    pub fn of(&self, harness: &str) -> String {
+        let harness = self.harnesses.get(harness).map_or(harness, String::as_str);
+        format!("{}.{harness}@{}", self.being, self.host)
+    }
 }
 
 /// The human paired with a daimon, as its owner describes them: a name and
@@ -210,6 +236,7 @@ impl PairedHuman {
             client: client.into(),
             identifier: id.into(),
             paired,
+            evidence: None,
             name: self.name.clone().filter(|_| paired),
         })
     }
@@ -227,6 +254,11 @@ pub struct Speaker {
     pub identifier: String,
     /// The identifier is one of the paired human's.
     pub paired: bool,
+    /// What the door said of the author: carried (authenticated by the
+    /// gateway) or presumed (written by default). Absent: not recorded, and
+    /// so never said to be authenticated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence: Option<crate::model::AuthorEvidence>,
     /// The paired human's name; absent where the identifier is not theirs
     /// or the owner named nobody.
     #[serde(default, skip_serializing_if = "Option::is_none")]

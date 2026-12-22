@@ -503,7 +503,10 @@ impl Core {
             return None;
         };
         let human = self.config.adapter.base_context.as_ref()?.human.as_ref()?;
-        Some(human.resolve(o.surface.client(), id.as_str()))
+        let mut speaker = human.resolve(o.surface.client(), id.as_str());
+        // Carried only where the door said so: absence is never evidence.
+        speaker.evidence = o.envelope.as_ref().and_then(|e| e.author);
+        Some(speaker)
     }
 
     pub(crate) fn input_for(o: &Original, attempt: &AttemptId) -> TurnInput {

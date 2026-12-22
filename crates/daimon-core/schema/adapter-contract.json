@@ -756,6 +756,21 @@
         }
       ]
     },
+    "AuthorEvidence": {
+      "description": "What a door said of an original's author.",
+      "oneOf": [
+        {
+          "const": "carried",
+          "description": "The door carried the author's identifier, as the gateway authenticated\nit.",
+          "type": "string"
+        },
+        {
+          "const": "presumed",
+          "description": "The door carried none: the entry wrote its paired human by default.",
+          "type": "string"
+        }
+      ]
+    },
     "BaseContext": {
       "description": "What the entry tells the adapter of the body a session serves, beside\nwhat the adapter knows itself (its harness, model and workspace and the\nconversation it opens). The adapter composes from it a short block after\nthe standing identity, on open and on resume.",
       "properties": {
@@ -780,12 +795,16 @@
             "null"
           ]
         },
-        "embodiment_label": {
-          "description": "This body's embodiment label, `<being>.<harness>@<host>`\n(daimon-matrix `embodiment-labels.md`): presentation and authorship\n(DMK `source_instance`), never identity or authority.",
-          "type": [
-            "string",
-            "null"
-          ]
+        "embodiment": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/EmbodimentLabel"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "What this body's embodiment label is made of (daimon-matrix\n`embodiment-labels.md`): the adapter writes `<being>.<harness>@<host>`\nwith the harness it runs, so the label follows a harness switch.\nPresentation and authorship (DMK `source_instance`), never identity\nor authority."
         },
         "engine": {
           "description": "The engine that serves the conversation, as the harness is told it.",
@@ -1377,6 +1396,32 @@
       },
       "required": [
         "reason"
+      ],
+      "type": "object"
+    },
+    "EmbodimentLabel": {
+      "additionalProperties": false,
+      "description": "The parts of an embodiment label the owner gives; the harness is the\nadapter's own.",
+      "properties": {
+        "being": {
+          "description": "The being's registry name (`compaii`).",
+          "type": "string"
+        },
+        "harnesses": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "How an adapter's harness is written in the label where its own name\ndoes not read as the harness (`{\"adapter name\": \"label name\"}`).",
+          "type": "object"
+        },
+        "host": {
+          "description": "The host (`itaca`).",
+          "type": "string"
+        }
+      },
+      "required": [
+        "being",
+        "host"
       ],
       "type": "object"
     },
@@ -2151,6 +2196,17 @@
         "client": {
           "description": "The client (surface) it came through.",
           "type": "string"
+        },
+        "evidence": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AuthorEvidence"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "What the door said of the author: carried (authenticated by the\ngateway) or presumed (written by default). Absent: not recorded, and\nso never said to be authenticated."
         },
         "identifier": {
           "description": "That client's identifier of the writer, as the gateway authenticated it.",

@@ -120,7 +120,9 @@ fn spoken(surface: &str, speaker: Option<Value>) -> TurnInput {
 fn the_paired_human_is_named_through_whichever_client() {
     let telegram = spoken(
         "telegram",
-        Some(json!({ "client": "telegram", "identifier": "100", "paired": true, "name": "Ana" })),
+        Some(
+            json!({ "client": "telegram", "identifier": "100", "paired": true, "evidence": "carried", "name": "Ana" }),
+        ),
     );
     assert_eq!(
         input(&telegram),
@@ -129,7 +131,7 @@ fn the_paired_human_is_named_through_whichever_client() {
     let web = spoken(
         "web",
         Some(
-            json!({ "client": "web", "identifier": "ana@example.org", "paired": true, "name": "Ana" }),
+            json!({ "client": "web", "identifier": "ana@example.org", "paired": true, "evidence": "carried", "name": "Ana" }),
         ),
     );
     assert_eq!(
@@ -143,7 +145,9 @@ fn the_paired_human_is_named_through_whichever_client() {
 fn an_unknown_identifier_is_said_not_guessed() {
     let other = spoken(
         "telegram",
-        Some(json!({ "client": "telegram", "identifier": "200", "paired": false })),
+        Some(
+            json!({ "client": "telegram", "identifier": "200", "paired": false, "evidence": "carried" }),
+        ),
     );
     let text = input(&other);
     assert!(
@@ -156,7 +160,9 @@ fn an_unknown_identifier_is_said_not_guessed() {
     // Paired, but not named by the owner.
     let unnamed = spoken(
         "web",
-        Some(json!({ "client": "web", "identifier": "100", "paired": true })),
+        Some(
+            json!({ "client": "web", "identifier": "100", "paired": true, "evidence": "carried" }),
+        ),
     );
     assert_eq!(
         input(&unnamed),
@@ -199,4 +205,94 @@ fn the_turn_is_situated_after_the_identity() {
         given,
         "[Standing identity]\nI am Kit.\n[end of standing identity]\n\n[Now: 2026-12-21T10:00:00Z. This body: kit.h@host.]\n\nhuman:1 (from Telegram): And now?\n".to_string() + WORDS_FIRST
     );
+}
+
+/// "Authenticated" only where the door carried an id: a presumed author
+/// says so, named or not, and is never said to be authenticated.
+#[test]
+fn a_presumed_author_is_never_said_to_be_authenticated() {
+    let web = spoken(
+        "web",
+        Some(
+            json!({ "client": "web", "identifier": "100", "paired": true, "evidence": "presumed", "name": "Ana" }),
+        ),
+    );
+    assert_eq!(
+        input(&web),
+        "human:100 (presumed to be Ana, your paired human: this DaimonApp web door carried no author, and nothing authenticated who wrote it): Hola"
+    );
+    let tribe = spoken(
+        "matrix",
+        Some(
+            json!({ "client": "matrix", "identifier": "100", "paired": true, "evidence": "presumed" }),
+        ),
+    );
+    assert!(input(&tribe).starts_with(
+        "human:100 (presumed to be your paired human: this Matrix door carried no author"
+    ));
+    assert!(!input(&tribe).contains("authenticated by"));
+    let unknown = spoken(
+        "matrix",
+        Some(
+            json!({ "client": "matrix", "identifier": "100", "paired": false, "evidence": "presumed" }),
+        ),
+    );
+    assert!(input(&unknown).contains("presumed to be nobody known"));
+    // With the author the door carried: authenticated.
+    let carried = spoken(
+        "web",
+        Some(
+            json!({ "client": "web", "identifier": "100", "paired": true, "evidence": "carried", "name": "Ana" }),
+        ),
+    );
+    assert!(input(&carried).contains("authenticated by the gateway"));
+}
+
+/// Inputs merged into one turn from different places each keep their own;
+/// from one place, none is repeated.
+#[test]
+fn inputs_from_different_places_each_keep_their_own() {
+    let at = |text: &str, place: &str| {
+        let mut i = says("human:1", text, &json!({ "kind": "text" }));
+        i.place = Some(place.into());
+        i
+    };
+    let mixed = daimon_adapter_kit::render::inputs(&[
+        at("one", "telegram conversation 1:2, read by everyone there"),
+        at("two", "web conversation 1:9, read by human:1 only"),
+    ]);
+    assert_eq!(
+        mixed[0],
+        "human:1 (from Telegram) [telegram conversation 1:2, read by everyone there]: one"
+    );
+    assert!(
+        mixed[1].starts_with(
+            "human:1 (from Telegram) [web conversation 1:9, read by human:1 only]: two"
+        )
+    );
+    let same = daimon_adapter_kit::render::inputs(&[at("one", "p"), at("two", "p")]);
+    assert_eq!(same[0], "human:1 (from Telegram): one");
+}
+
+/// An original kept before its door said anything of the author is never
+/// said to be authenticated: neutral, with or without the paired identifier.
+#[test]
+fn an_unrecorded_author_is_not_said_to_be_authenticated() {
+    let legacy = spoken(
+        "web",
+        Some(json!({ "client": "web", "identifier": "100", "paired": true, "name": "Ana" })),
+    );
+    assert_eq!(
+        input(&legacy),
+        "human:100 (through DaimonApp web, with your paired human's identifier, Ana's; whether the door carried it was not recorded, so it is not known to be authenticated): Hola"
+    );
+    let other = spoken(
+        "telegram",
+        Some(json!({ "client": "telegram", "identifier": "999", "paired": false })),
+    );
+    assert_eq!(
+        input(&other),
+        "human:100 (through Telegram; not your paired human's identifier, and who wrote it is not known): Hola"
+    );
+    assert!(!input(&legacy).contains("authenticated by"));
 }

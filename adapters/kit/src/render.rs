@@ -11,6 +11,12 @@ use serde_json::json;
 /// One input as the harness reads it: its author, where a person wrote it
 /// (#1611), its kind and its text.
 pub fn input(i: &TurnInput) -> String {
+    framed(i, None)
+}
+
+/// One input, with its place where it is told.
+fn framed(i: &TurnInput, place: Option<&str>) -> String {
+    let place = place.map_or_else(String::new, |p| format!(" [{}]", p.replace('\n', " ")));
     let from = match i.surface {
         Some(Surface::Telegram) => " (from Telegram)",
         Some(Surface::Web) => " (from DaimonApp web)",
@@ -24,21 +30,13 @@ pub fn input(i: &TurnInput) -> String {
         InputKind::File => " (file)".into(),
     };
     // Who wrote it, where the core resolved the person: by the client's
-    // identifier the gateway authenticated, never guessed.
+    // identifier, never guessed; "authenticated" only where the door said it
+    // carried that identifier, never from the absence of a word.
     let who = match &i.speaker {
-        Some(speaker) if speaker.paired => format!(
-            "{} (your paired human, through {}, authenticated by the gateway)",
-            speaker.name.as_deref().unwrap_or(&i.author),
-            client(&speaker.client)
-        ),
-        Some(speaker) => format!(
-            "{} (through {}; not your paired human: who wrote it is not known)",
-            i.author,
-            client(&speaker.client)
-        ),
+        Some(speaker) => speaker_frame(&i.author, speaker),
         None => format!("{}{from}", i.author),
     };
-    let mut s = format!("{who}{how}: {}", i.text);
+    let mut s = format!("{who}{how}{place}: {}", i.text);
     for a in &i.attachments {
         let _ = write!(s, "\n[attachment: {a:?}]");
     }
@@ -49,6 +47,41 @@ pub fn input(i: &TurnInput) -> String {
             "\n",
         )
         .replace('\n', "\n    ")
+}
+
+/// Who wrote an original, by what its door said of the author.
+fn speaker_frame(author: &str, speaker: &daimon_core::contract::Speaker) -> String {
+    use daimon_core::model::AuthorEvidence;
+    let through = client(&speaker.client);
+    let name = speaker.name.as_deref().unwrap_or(author);
+    match (speaker.evidence, speaker.paired) {
+        (Some(AuthorEvidence::Carried), true) => {
+            format!("{name} (your paired human, through {through}, authenticated by the gateway)")
+        }
+        (Some(AuthorEvidence::Carried), false) => {
+            format!(
+                "{author} (through {through}; not your paired human: who wrote it is not known)"
+            )
+        }
+        (Some(AuthorEvidence::Presumed), paired) => format!(
+            "{author} (presumed to be {}: this {through} door carried no author, and nothing authenticated who wrote it)",
+            match (&speaker.name, paired) {
+                (Some(name), true) => format!("{name}, your paired human"),
+                (None, true) => "your paired human".to_string(),
+                _ => "nobody known: not your paired human's identifier".to_string(),
+            }
+        ),
+        (None, true) => format!(
+            "{author} (through {through}, with your paired human's identifier{}; whether the door carried it was not recorded, so it is not known to be authenticated)",
+            speaker
+                .name
+                .as_deref()
+                .map_or_else(String::new, |n| format!(", {n}'s"))
+        ),
+        (None, false) => format!(
+            "{author} (through {through}; not your paired human's identifier, and who wrote it is not known)"
+        ),
+    }
 }
 
 /// How a client is named to the harness.
@@ -80,7 +113,12 @@ pub fn from_person(i: &TurnInput) -> bool {
 /// told apart, and after the last one of a person the rule of the first words
 /// (#1687).
 pub fn inputs(inputs: &[TurnInput]) -> Vec<String> {
-    let mut out: Vec<String> = inputs.iter().map(input).collect();
+    // Inputs from more than one place each keep their own.
+    let places = distinct_places(inputs);
+    let mut out: Vec<String> = inputs
+        .iter()
+        .map(|i| framed(i, i.place.as_deref().filter(|_| places.len() > 1)))
+        .collect();
     let framed = out.iter().any(|s| s.contains('\n'));
     if let Some(last) = inputs.iter().rposition(from_person) {
         let _ = write!(out[last], "\n{WORDS_FIRST}");
@@ -89,6 +127,17 @@ pub fn inputs(inputs: &[TurnInput]) -> Vec<String> {
         out[0].insert_str(0, &format!("{FRAMING}\n"));
     }
     out
+}
+
+/// The places of these inputs, each once, in order.
+pub fn distinct_places(inputs: &[TurnInput]) -> Vec<&str> {
+    let mut places: Vec<&str> = Vec::new();
+    for place in inputs.iter().filter_map(|i| i.place.as_deref()) {
+        if !places.contains(&place) {
+            places.push(place);
+        }
+    }
+    places
 }
 
 /// A steer as the harness reads it.

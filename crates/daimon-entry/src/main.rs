@@ -155,12 +155,13 @@ pub(crate) struct Config {
     /// The owner-configured display name of this body, told to the harness.
     #[serde(default)]
     pub display_name: Option<String>,
-    /// This body's embodiment label, `<being>.<harness>@<host>` as
-    /// daimon-matrix `embodiment-labels.md` derives it (`being.body@host`),
-    /// told to the harness and named for DMK writes' `source_instance`.
-    /// None: none is told.
+    /// The parts of this body's embodiment label, `{"being": ..., "host":
+    /// ..., "harnesses": {adapter name: label name}}`: the adapter writes
+    /// `<being>.<harness>@<host>` (daimon-matrix `embodiment-labels.md`) with
+    /// the harness it runs, so the label follows a harness switch. Told to
+    /// the harness and named for DMK writes' `source_instance`. None: none.
     #[serde(default)]
-    pub embodiment_label: Option<String>,
+    pub embodiment_label: Option<daimon_core::contract::EmbodimentLabel>,
     /// Core tunables.
     #[serde(default)]
     pub core: Tunables,

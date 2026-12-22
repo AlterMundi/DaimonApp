@@ -188,7 +188,7 @@ pub struct Attachment {
 /// What a surface gave with an original beyond its text and files (review
 /// crosscheck 7f), kept from ingress as received: the original can then be
 /// handed back to another engine whole, and a move that cannot do so says
-/// what it would lose. The core never reads it.
+/// what it would lose. The core reads only `author`.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
 pub struct SurfaceEnvelope {
     /// The surface's kind of conversation (Telegram: `private`, `group`,
@@ -203,9 +203,38 @@ pub struct SurfaceEnvelope {
     pub files: Vec<serde_json::Value>,
     /// The surface's own payload, as received (Telegram: the update).
     pub raw: serde_json::Value,
+    /// Whether the door carried the author's identifier (`carried`) or the
+    /// entry wrote its paired human by default (`presumed`: a DaimonApp
+    /// submission without an author, a Tribu mention, a Telegram update
+    /// without `from`). Absent: not recorded (an original kept before this
+    /// field, or a door that does not say), never taken as carried. The one
+    /// field the core reads.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author: Option<AuthorEvidence>,
+}
+
+/// What a door said of an original's author.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum AuthorEvidence {
+    /// The door carried the author's identifier, as the gateway authenticated
+    /// it.
+    Carried,
+    /// The door carried none: the entry wrote its paired human by default.
+    Presumed,
 }
 
 impl SurfaceEnvelope {
+    /// The envelope of an original whose door keeps no payload of its own:
+    /// only what it said of the author.
+    #[must_use]
+    pub fn author(evidence: AuthorEvidence) -> Self {
+        Self {
+            author: Some(evidence),
+            ..Self::default()
+        }
+    }
+
     /// A Telegram update's envelope: its chat type, whether it is a forum
     /// topic's message, and every file it refers to.
     #[must_use]
@@ -238,6 +267,7 @@ impl SurfaceEnvelope {
             forum_topic: m["is_topic_message"] == true || m["chat"]["is_forum"] == true,
             files,
             raw: update.clone(),
+            author: None,
         }
     }
 }

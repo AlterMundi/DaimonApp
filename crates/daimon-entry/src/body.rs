@@ -22,7 +22,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use daimon_core::contract::{BaseContext, ClientIdentifier, PairedHuman};
+use daimon_core::contract::{BaseContext, ClientIdentifier, EmbodimentLabel, PairedHuman};
 
 use crate::Config;
 
@@ -58,7 +58,7 @@ pub(crate) fn check(config: &Config) -> Result<(), String> {
         label_valid(label)?;
     }
     if let Some(file) = &config.human_identity {
-        let human = human(file)?;
+        let human = described(file)?;
         let telegram = human
             .identifiers
             .iter()
@@ -74,11 +74,12 @@ pub(crate) fn check(config: &Config) -> Result<(), String> {
     Ok(())
 }
 
-/// An embodiment label as daimon-matrix `embodiment-labels.md` writes one:
-/// `<being>.<harness>@<host>`, the being's registry name first, at most 128
-/// bytes and no whitespace.
-fn label_valid(label: &str) -> Result<(), String> {
-    let being_ok = |b: &str| {
+/// The parts of an embodiment label as daimon-matrix `embodiment-labels.md`
+/// writes one, `<being>.<harness>@<host>`: the being's registry name, a host
+/// and harness names without whitespace, `.` or `@`, at most 128 bytes.
+fn label_valid(label: &EmbodimentLabel) -> Result<(), String> {
+    let being_ok = {
+        let b = &label.being;
         let mut chars = b.chars();
         chars
             .next()
@@ -86,20 +87,27 @@ fn label_valid(label: &str) -> Result<(), String> {
             && b.len() <= 31
             && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
     };
-    let valid = label.len() <= 128
-        && !label.chars().any(char::is_whitespace)
-        && label.split_once('@').is_some_and(|(body, host)| {
-            !host.is_empty()
-                && !host.contains('@')
-                && body
-                    .split_once('.')
-                    .is_some_and(|(being, harness)| being_ok(being) && !harness.is_empty())
-        });
+    let part_ok = |p: &str| !p.is_empty() && !p.chars().any(|c| c.is_whitespace() || c == '@');
+    let harness_ok = |h: &str| part_ok(h) && !h.contains('.');
+    let longest = label
+        .harnesses
+        .values()
+        .map(String::len)
+        .max()
+        .unwrap_or(0)
+        .max(16);
+    let valid = being_ok
+        && part_ok(&label.host)
+        && label
+            .harnesses
+            .iter()
+            .all(|(k, v)| harness_ok(k) && harness_ok(v))
+        && label.being.len() + longest + label.host.len() + 2 <= 128;
     if valid {
         Ok(())
     } else {
         Err(format!(
-            "the embodiment label {label:?} is not <being>.<harness>@<host>"
+            "the embodiment label {label:?} does not make <being>.<harness>@<host>"
         ))
     }
 }
@@ -121,11 +129,29 @@ fn paired(config: &Config) -> Option<Box<PairedHuman>> {
             identifiers,
         }));
     };
-    // Read at start, after check refused an invalid one.
-    human(file)
-        .inspect_err(|e| eprintln!("daimon-entry: {e}; nobody is told apart as the paired human"))
-        .ok()
-        .map(Box::new)
+    // The description check validated, read once: never read again to a
+    // different answer.
+    match described(file) {
+        Ok(human) => Some(Box::new(human)),
+        Err(e) => {
+            eprintln!("daimon-entry: {e}; nobody is told apart as the paired human");
+            None
+        }
+    }
+}
+
+/// Each described human, read once and kept: the start validates it, and
+/// every session is told that same description.
+static DESCRIBED: Mutex<Option<HashMap<PathBuf, Result<PairedHuman, String>>>> = Mutex::new(None);
+
+fn described(file: &Path) -> Result<PairedHuman, String> {
+    let Ok(mut kept) = DESCRIBED.lock() else {
+        return human(file);
+    };
+    kept.get_or_insert_default()
+        .entry(file.into())
+        .or_insert_with(|| human(file))
+        .clone()
 }
 
 /// The owner's description of the paired human: a regular file only its
@@ -221,7 +247,7 @@ pub(crate) fn base_context(config: &Config) -> BaseContext {
         dmk_writer: config.dmk_writer.as_ref().map(|w| w.display().to_string()),
         human: paired(config),
         display_name: config.display_name.clone(),
-        embodiment_label: config.embodiment_label.clone(),
+        embodiment: config.embodiment_label.clone(),
     }
 }
 
