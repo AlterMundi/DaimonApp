@@ -1392,10 +1392,11 @@ items wait (order kept).
   refused. A taken request never waits in silence (`answer_new_engine` in
   `src/app/session_requests.rs`, every two seconds): an answer the ledger
   missed is emitted again; one whose turn ended with no answer, or that the
-  old engine's quota, hold or global Stop ended, returns `final_unconfirmed`
-  with why; one held for a quota reset, not taken by a door, or not started
+  provider's quota or the old engine's global Stop ended, returns `final_unconfirmed`
+  with why; one whose answer the ledger does not take, not taken by a door, or not started
   after ten minutes says so once, as progress. A real answer that comes
-  later is a late session result. A Stop withdraws the
+  later is a late session result ("A request of the new core in the old
+  Gateway", below, has every state). A Stop withdraws the
   requester's requests (pending, taken, or refused and not read) with its
   obligations: one taken after the Stop is withdrawn from the start, and the
   Gateway dispatches such a request (first handoff, door resend, queue
@@ -1440,6 +1441,44 @@ items wait (order kept).
   later answer is receipted `suppressed:request withdrawn` and never read,
   also after resume.
 
+### A request of the new core in the old Gateway: its states
+
+Three records hold it: the ledger (its row in `requests`, its obligation and
+that obligation's events), the old store (the admitted request, its queued
+instruction and the topic's results) and the asking core. Two rules, each
+decided in one ledger transaction:
+
+- **Refused or run, never both.** `settle_request` refuses only a `pending`
+  request that has no obligation; `register_obligation` opens an obligation
+  only while the request is not refused, closed, withdrawn or another
+  obligation's, and otherwise records it `withdrawn`. Every dispatch (the first
+  one, a door, the recovery of a stalled queue) needs the obligation `open`.
+  The target is the one of the admission: a pass that finds the request
+  admitted in the old store reads no selector again and refuses nothing.
+- **A notice is never the last word.** `emit_notice` writes only while there is
+  no final event. `emit_answer` writes the topic's own answer whatever was told
+  before, once per result, and says that it corrects the notice. The recovery
+  looks at every open request, answered or not, and at the returned ones too
+  when the Gateway starts or a write failed. While the old store has an answer
+  the ledger did not take, no notice says there is none.
+
+| State | `requests` | Obligation | Old store | If the Gateway dies, or a store fails, here |
+|---|---|---|---|---|
+| Asked | `pending` | none | nothing | The next pass takes it. |
+| Admitted | `pending` | none | request and queued instruction | Nothing can run. The next pass finds the admission and registers its target. After ten minutes of failures (counted by one process) it is refused. |
+| Refused | `refused`, then `closed` once read | none, or `withdrawn` if it had been admitted | nothing, or `withdrawn` | Final. The entry reads the refusal again until it is receipted. |
+| Withdrawn (a Stop of the asker) | `withdrawn` | none or `withdrawn` | nothing, or `withdrawn` | Final. A result is receipted as suppressed. |
+| Taken, queued | `taken` | `open` | queued | Sent again by the next start or the stalled-queue recovery, under the open obligation. Ten minutes after it was taken, told once. |
+| Running | `taken` | `open` | accepted, its turn running | The old engine's own recovery decides the turn; it is never sent twice. |
+| Answered | `taken` | `open`; `returned` once a completed one is delivered | the result | Before the event is written: the recovery writes it. After: the entry delivers it under the event's id, once. A ledger that keeps refusing it: told once that the answer is kept. |
+| Ended with no answer | `taken` | `open` | the turn over, or decided (quota, Stop) | After thirty seconds (none for a decision; counted again by a new process) the notice is written. |
+| Notified | `taken` | `open`, with the notice | as above | The notice is delivered once and closes the consultation. An answer is still looked for. |
+| Late answer | `taken` | `open`, with the notice; then `returned` | the result | Written as any answer, with the correction, and delivered as a late session result. |
+
+The provider's quota ends such a request: resuming one by itself at the reset
+needs a caller with a turn of the old engine, which a conversation of the new
+core has not. It is told so and asks again.
+
 ## Evidence
 
 `tests/core_journeys/j_reverse_door.py` (CI, #1728): a moved topic asks a native
@@ -1465,7 +1504,13 @@ continuation of a goal, with no human message, to a native topic and to one on
 each portable route (synthetic Claude and `agy` workers): the author the target
 reads, one answer, the Gateway down as it asks, an answer the ledger missed
 across a Gateway restart, a late answer, a refusal with the names there are, and
-a turn or a worker that ends with no answer.
+a turn or a worker that ends with no answer; the author as the target's own tools
+give it; a final answer the ledger refuses past every grace, and one that follows a
+notice, each lost across a restart, on every route; a request admitted before the
+ledger had it, with its name made ambiguous, and one refused meanwhile; a turn
+the provider's quota refuses. The exclusive decisions are also in
+`crates/daimon-engine-flag/tests/crosscheck.rs` and
+`src/app/general_fixtures_tests.rs`.
 `tests/core_journeys/j_rewrite_entry.py` (CI, with the release build of the
 old engine): the door (rows D1-D6: once across retries and each side down,
 forgeries, Stop and the human first, a private request, a Stop still in the

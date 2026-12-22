@@ -2292,9 +2292,12 @@ impl Store {
         }
         if original.channel == NEW_ENGINE_CHANNEL {
             // The conversation asks on its own (a goal round, a heartbeat, a
-            // worker's end, another conversation): no human is named.
+            // worker's end, another conversation): no human is named, in the
+            // one record every surface reads. Whose topics these are is the
+            // source's `human_id`, which only this store reads.
             if let Some(author) = author.as_object_mut() {
                 author.remove("human_parent");
+                author.remove("authorized_human");
             }
             let name = author_on(&tx, &p.input_id)?.map(|a| a["name"].clone());
             author["asked_by"] = json!({
@@ -3203,9 +3206,38 @@ impl Store {
         Ok(Some(parent.id))
     }
 
-    /// How a request of a conversation of the new engine stands here while
-    /// the ledger has no answer for it: its helper's results, and why it has
-    /// none. None once it is no longer requested.
+    /// The request already admitted for a consultation of a conversation of
+    /// the new engine, with its target's instruction: the target it is bound
+    /// to, whatever its selector names now.
+    pub(crate) fn new_engine_admitted(
+        &self,
+        caller: SessionKey,
+        consultation: &str,
+    ) -> Result<Option<(SessionRequest, Instruction)>> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT doc FROM interaction_session_requests
+                 WHERE caller_chat=?1 AND caller_topic=?2
+                   AND json_extract(doc,'$.caller_native')=?3 AND json_extract(doc,'$.caller_turn')=?4",
+                params![
+                    caller.chat_id,
+                    caller.thread_id,
+                    crate::engine_flag::NEW_ENGINE,
+                    consultation
+                ],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(raw) = raw else { return Ok(None) };
+        let call: SessionRequest = serde_json::from_str(&raw)?;
+        let target = instruction_on(&conn, &call.target_instruction, call.human)?;
+        Ok(Some((call, target)))
+    }
+
+    /// How a request of a conversation of the new engine stands here: its
+    /// helper's results, and why it has none. None once it is no longer
+    /// requested.
     pub(crate) fn new_engine_standing(&self, id: &str) -> Result<Option<NewEngineStanding>> {
         use crate::interaction::TransportPhase as Phase;
         let conn = self.conn.lock().expect("store mutex poisoned");
@@ -3229,8 +3261,6 @@ impl Store {
             [target.local_turn],
             |r| r.get::<_, bool>(0),
         )?;
-        let hold = call.hold.as_ref();
-        let held = hold.filter(|hold| hold.phase == HoldPhase::Held);
         let started = target.local_turn.is_some();
         use NewEngineState as S;
         let state = if let Some((_, _, detail, _)) = holds::gateway_result(&call) {
@@ -3246,13 +3276,10 @@ impl Store {
                 }
                 .into(),
             )
-        } else if let Some(hold) = held {
-            let until = hold
-                .quota
-                .as_ref()
-                .map_or(hold.spec.expires_at, |q| q.reset);
-            S::Held(until)
         } else {
+            // It carries no hold: it asks for none, and the hold of a quota
+            // refusal needs a parent bound to a turn of this engine, so that
+            // refusal decides it (above).
             match target.phase {
                 Phase::Queued => S::Queued,
                 Phase::Submitting | Phase::Steering | Phase::Accepted if running => S::Working,
@@ -3311,8 +3338,6 @@ pub(crate) struct NewEngineStanding {
 pub(crate) enum NewEngineState {
     /// Admitted, not started yet.
     Queued,
-    /// Kept for the reset of its target's provider quota, or its hold's end.
-    Held(chrono::DateTime<Utc>),
     Working,
     /// Over with no answer; recovery may still take it up again.
     Ended(String),
@@ -6212,8 +6237,12 @@ mod tests {
         );
         assert_eq!(author["on_behalf_of"], Value::Null);
         assert!(author.get("human_parent").is_none(), "{author}");
-        let shown = crate::interaction::shown_author(&author);
-        assert!(shown.get("authorized_human").is_none(), "{shown}");
+        assert!(author.get("authorized_human").is_none(), "{author}");
+        // The one a pass that failed after the admission finds again.
+        let admitted = |consultation| store.new_engine_admitted(born, consultation).unwrap();
+        let (again, input) = admitted("c-1").unwrap();
+        assert_eq!((again.id, input.id), (call.id.clone(), helper.id.clone()));
+        assert!(admitted("c-2").is_none());
         // Through a door it stands on no human original either.
         assert_eq!(
             store.engine_flag_human_parent(&call.id).unwrap(),

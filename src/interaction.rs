@@ -1686,20 +1686,6 @@ impl SubscriptionLimit {
     }
 }
 
-/// A request's author as its target reads it. One a conversation of the new
-/// engine asked on nobody's behalf names no human: `authorized_human` is only
-/// whose topics these are, for this store.
-pub(crate) fn shown_author(author: &serde_json::Value) -> serde_json::Value {
-    let mut author = author.clone();
-    if author.get("asked_by").is_some()
-        && author["on_behalf_of"].is_null()
-        && let Some(author) = author.as_object_mut()
-    {
-        author.remove("authorized_human");
-    }
-    author
-}
-
 /// Render the selected session-authored payload without importing unrelated
 /// creation context. Admission and dispatch use these same immutable fields.
 pub(crate) fn portable_handoff_packet(
@@ -1712,7 +1698,7 @@ pub(crate) fn portable_handoff_packet(
          Transport provenance: {}\nCurrent instruction: {}\nRelation: {}\nAddressed requests: {}\n\
          Current attributed input:\n{}\n\
          Return your answer followed by <daimon-result>{{\"requests\":[addressed request IDs],\"covered\":[instruction IDs incorporated],\"completed\":[finished request IDs],\"deferred\":[unaddressed instruction IDs]}}</daimon-result>. Use actual IDs only. Unfinished work is not completion.",
-        serde_json::to_string(&shown_author(author))?,
+        serde_json::to_string(author)?,
         instruction.id,
         serde_json::to_string(&instruction.relation)?,
         serde_json::to_string(&instruction.requests)?,

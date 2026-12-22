@@ -13,8 +13,18 @@ U3. Alpha answers and the ledger does not take the answer; the Gateway is
 U4. A name no topic has: the refusal comes at once, with names it can use.
 U5. Alpha's turn ends with no answer: #Rewrite is told so, with what to do.
 U6. The answer comes after the consultation's deadline: read once.
-P1-P3, on each portable route: the answer returns; it does also when the
-   Gateway is down as it asks; a worker that dies with no answer is told.
+U7. A request behind a message of the human keeps its paired source.
+U8. The ledger refuses only final answers, past the grace of a request that
+   ended: nothing says there is none; a restart later it returns, once.
+U9. A notice that there was none came first, and the ledger misses the answer
+   that follows, across a restart: it returns, once, and corrects the notice.
+U10. The ledger does not take a request already admitted, and the name it
+   used comes to name two topics: it runs once, where it was admitted.
+U11. The same, and the request is refused meanwhile: it never runs, also
+   after a restart.
+P1-P6, on each portable route: the answer returns; it does also when the
+   Gateway is down as it asks; a worker that dies with no answer is told; U8;
+   U9; a turn its provider's quota refuses is told.
 
 usage: j_unattended_asks.py <daimon-entry> <daimon-reference-adapter> <telecodex> <daimon-engine-flag>
 """
@@ -82,9 +92,154 @@ def posted(x, marker):
     return len([p for p in door.shown(x, marker) if not p.startswith('Continuing goal: ')])
 
 
+def inputs(x, op, topic=7):
+    """What the target's own tool says of the request it works on."""
+    def read():
+        ok, reply = x.j.tool(topic, op, {})
+        assert ok, reply
+        return [i for i in reply['inputs'] if (i['author'] or {}).get('kind') == 'session_request']
+    return wait(f'{op} shows the request', read, 20)[-1]
+
+
+def events_of(x, c):
+    """The ledger's events for a consultation: (kind, id, text)."""
+    return [(e['kind'], e['event_id'], e['body']['text']) for e in x.events(x.rewrite)
+            if e['obligation']['author'].get('consultation') == c['id']]
+
+
+FINALS = "BEFORE INSERT ON obligation_events WHEN NEW.kind = 'completed'"
+
+
+def answered_in_the_old_store(x, c):
+    """The answer is recorded there; the ledger did not take it."""
+    def deliveries():
+        with sqlite3.connect(x.j.root / 'state.sqlite', timeout=20) as db:
+            return db.execute('SELECT d.id FROM interaction_deliveries d JOIN interaction_session_requests r'
+                              ' ON r.target_instruction = d.request_id WHERE r.doc LIKE ?',
+                              (f'%"{c["id"]}"%',)).fetchall()
+    wait('the answer is in the old store', deliveries, 60)
+
+
+def restored(x, m, answer):
+    """The Gateway is killed, the ledger takes answers again, it starts."""
+    stop_gateway(x)
+    door.trigger(x.store, 'unanswered')
+    x.j.start()
+    wait('#Rewrite read the answer', lambda: x.harness_read(answer), 60)
+    time.sleep(5)  # more passes of the recovery, and none repeats it
+    return {'read': x.harness_read(answer), 'returned': len(door.returned(x, m)),
+            'corrects_a_notice': any('corrects the earlier notice' in o['text']
+                                     for o in x.originals(lambda o: answer in o['text']))}
+
+
+def lost_past_the_grace(x, row, m, ask_it, answers, answer, taken):
+    door.trigger(x.store, 'unanswered', FINALS)
+    c = ask_it()
+    answers(c)
+    answered_in_the_old_store(x, c)
+    wait('the asker is told that the answer is kept',
+         lambda: any(':gateway:kept:' in i for _, i, _ in events_of(x, c)), 90)
+    before = [k for k, _, _ in events_of(x, c)]
+    counts = {'before': before, **restored(x, m, answer), 'requests_in_alpha': taken(m),
+              'after': [k for k, _, _ in events_of(x, c)]}
+    assert counts == {'before': ['progress'], 'read': 1, 'returned': 1, 'corrects_a_notice': False,
+                      'requests_in_alpha': 1, 'after': ['progress', 'completed']}, counts
+    report(f'{row}: a final answer the ledger refuses past the grace: kept, never denied, returned once', counts)
+
+
+def noticed_first(x, row, m, ask_it, answers, answer, taken):
+    c = ask_it()
+    wait('Alpha took the request', lambda: taken(m) >= 1, 60)
+    # The notice of a turn that seemed over, written as the Gateway writes it.
+    with sqlite3.connect(x.store, timeout=20) as db:
+        [(oid, instruction)] = db.execute("SELECT id, instruction FROM obligations"
+                                          " WHERE json_extract(author, '$.consultation') = ?", (c['id'],)).fetchall()
+        db.execute('INSERT INTO obligation_events(event_id, obligation, kind, body, emitted_by, emitted_at)'
+                   " VALUES(?, ?, 'final_unconfirmed', ?, 'old', ?)",
+                   (f'{oid}:gateway:ended:{instruction}', oid,
+                    json.dumps({'text': '[Gateway] The request got no answer. Its turn was cut.', 'parts': [],
+                                'notice': True}), int(time.time() * 1000)))
+    assert 'got no answer' in told(x, m)
+    door.trigger(x.store, 'unanswered', FINALS)
+    answers(c)
+    answered_in_the_old_store(x, c)
+    time.sleep(3)
+    before = [k for k, _, _ in events_of(x, c)]
+    counts = {'before': before, **restored(x, m, answer), 'requests_in_alpha': taken(m),
+              'after': [k for k, _, _ in events_of(x, c)]}
+    assert counts == {'before': ['final_unconfirmed'], 'read': 1, 'returned': 1, 'corrects_a_notice': True,
+                      'requests_in_alpha': 1, 'after': ['final_unconfirmed', 'completed']}, counts
+    report(f'{row}: the answer after a notice, lost across a restart: returned once, correcting it', counts)
+
+
+def titled(x, topic, title):
+    """The topic's title, as a rename in the app leaves it."""
+    with sqlite3.connect(x.j.root / 'state.sqlite', timeout=20) as db:
+        done = db.execute('UPDATE sessions SET session_title = ? WHERE thread_id = ?', (title, topic)).rowcount
+        db.execute("UPDATE bot_state SET value = json_set(value, '$.name.value', ?)"
+                   " WHERE CASE WHEN key LIKE 'topic_catalog:%:' || ? THEN json_type(value, '$.name') = 'object' END",
+                   (title, topic))
+    assert done == 1, (topic, done)
+
+
+def admitted_unregistered(x, m, to):
+    """The old store admitted the request and the ledger does not know it."""
+    door.trigger(x.store, 'unregistered', 'BEFORE INSERT ON obligations')
+    c = ask(x, m, to=to)
+    wait('the old store admitted it', lambda: door.old_requests(x, c['id']), 40)
+    time.sleep(2)
+    assert door.requests(x, c['id']) == ['pending'] and not door.obligations(x, c['id'])
+    return c
+
+
+def one_decision(x):
+    """U10, U11: refused or run, never both."""
+    m = f'unattended-bound-{time.time_ns()}'
+    titled(x, 7, 'Front Desk')
+    titled(x, 8, 'Elsewhere')
+    c = admitted_unregistered(x, m, 'Front Desk')
+    titled(x, 8, 'Front Desk')
+    time.sleep(2)
+    door.trigger(x.store, 'unregistered')
+    door.alpha_answers(x, c['id'], m, f'Alpha answers {m}')
+    wait('#Rewrite read the answer', lambda: x.harness_read(f'Alpha answers {m}'), 60)
+    time.sleep(3)
+    counts = {'requests_in_alpha': x.old_read(m), 'read': x.harness_read(f'Alpha answers {m}'),
+              'request': door.requests(x, c['id']), 'obligations': [s for _, s in door.obligations(x, c['id'])]}
+    assert counts == {'requests_in_alpha': 1, 'read': 1, 'request': ['taken'], 'obligations': ['returned']}, counts
+    report('U10 the name became ambiguous after the admission: one run, no refusal', counts)
+
+    titled(x, 8, 'Elsewhere')
+    m = f'unattended-refused-{time.time_ns()}'
+    c = admitted_unregistered(x, m, 'Front Desk')
+    with sqlite3.connect(x.store, timeout=20) as db:  # as the Gateway once its patience ends
+        db.execute("UPDATE requests SET state = 'refused', reason = 'It did not run and will not.'"
+                   " WHERE consultation = ? AND state = 'pending'", (c['id'],))
+    assert 'It did not run and will not.' in told(x, m)
+    door.trigger(x.store, 'unregistered')
+    time.sleep(3)
+    stop_gateway(x)
+    x.j.start()
+    time.sleep(6)
+    counts = {'requests_in_alpha': x.old_read(m), 'request': door.requests(x, c['id']),
+              'obligations': [s for _, s in door.obligations(x, c['id'])],
+              'in_the_old_store': [p for p, _ in door.old_requests(x, c['id'])]}
+    assert counts == {'requests_in_alpha': 0, 'request': ['closed'], 'obligations': ['withdrawn'],
+                      'in_the_old_store': ['withdrawn']}, counts
+    report('U11 refused after its admission: it never runs, also after a restart', counts)
+
+
 def native(x):
     m = f'unattended-{time.time_ns()}'
     c = ask(x, m)
+    wait('Alpha took the request', lambda: x.old_read(m) >= 1, 60)
+    # Its tools say the same of the author as its first message.
+    for op in ('inputs', 'coordination_inputs'):
+        seen = inputs(x, op)
+        author = seen['author']
+        assert author['asked_by']['conversation'] == x.rewrite and author['on_behalf_of'] is None, seen
+        assert 'authorized_human' not in json.dumps(seen) and 'human_parent' not in author, seen
+        assert not seen['eligible_human_parent'], seen
     door.alpha_answers(x, c['id'], m, f'Alpha answers {m}')
     wait('#Rewrite read the answer', lambda: x.harness_read(f'Alpha answers {m}'), 60)
     time.sleep(2)
@@ -151,6 +306,30 @@ def native(x):
     assert counts == {'told': True, 'advice': True, 'obligations': 1}, (counts, text)
     report('U5 the turn ended with no answer: the asker is told', counts)
 
+    # U7. Behind a message of the human: that message is its source.
+    m = f'attended-{time.time_ns()}'
+    c = door.ask(x, m)
+    wait('Alpha took the request', lambda: x.old_read(m) >= 1, 60)
+    counts = {}
+    for op in ('inputs', 'coordination_inputs'):
+        author = inputs(x, op)['author']
+        counts[op] = {'authority': author['authorized_human'], 'of_the_human': 'input_ref' in author['human_parent'],
+                      'asks': f"{author['session']['chat_id']}:{author['session']['thread_id']}" == x.rewrite,
+                      'on_its_own': 'asked_by' in author}
+    paired = {'authority': 100, 'of_the_human': True, 'asks': True, 'on_its_own': False}
+    assert counts == {'inputs': paired, 'coordination_inputs': paired}, counts
+    door.alpha_answers(x, c['id'], m, f'Alpha answers {m}')
+    wait('#Rewrite read the answer', lambda: x.harness_read(f'Alpha answers {m}'), 60)
+    report('U7 behind a message of the human: its paired source is kept', counts)
+
+
+def lost(x):
+    for row, case in (('U8', lost_past_the_grace), ('U9', noticed_first)):
+        m = f'unattended-{row.lower()}-{time.time_ns()}'
+        answer = f'Alpha answers {m}'
+        case(x, f'{row} native', m, lambda: ask(x, m), lambda c: door.alpha_answers(x, c['id'], m, answer),
+             answer, x.old_read)
+
 
 def late(x):
     m = f'unattended-late-{time.time_ns()}'
@@ -207,11 +386,29 @@ def portable(x, route):
     assert counts == {'told': True, 'advice': True, 'requests_in_alpha': 1}, (counts, text)
     report(f'P3 {route}: the worker dies with no answer: the asker is told', counts)
 
+    m = f'unattended-p4-{time.time_ns()}'
+    lost_past_the_grace(x, f'P4 {route}', m, lambda: ask(x, f'{m} fixture-worker-answers:A{m}'), lambda c: None,
+                        f'The answer is A{m}', lambda m: len(given(m)))
+    m = f'unattended-p5-{time.time_ns()}'
+    noticed_first(x, f'P5 {route}', m, lambda: ask(x, f'{m} fixture-worker-waits fixture-worker-answers:A{m}'),
+                  lambda c: pathlib.Path(f'{log}.go').touch(), f'The answer is A{m}', lambda m: len(given(m)))
+
+    m = f'unattended-quota-{time.time_ns()}'
+    c = ask(x, f'{m} fixture-worker-quota')
+    text = told(x, m)
+    time.sleep(3)
+    counts = {'told': '[Gateway] The request got no answer.' in text, 'quota': 'provider' in text and 'quota' in text,
+              'advice': 'again' in text, 'requests_in_alpha': len(given(m)),
+              'events': [k for k, _, _ in events_of(x, c)]}
+    assert counts == {'told': True, 'quota': True, 'advice': True, 'requests_in_alpha': 1,
+                      'events': ['final_unconfirmed']}, (counts, text)
+    report(f"P6 {route}: the provider's quota refuses the turn: the asker is told, once", counts)
+
 
 def main():
     sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
     from portable_session_fixture import ROUTES
-    rows = [('native', native, None), ('late', late, 8000)]
+    rows = [('native', native, None), ('late', late, 8000), ('lost', lost, None), ('one_decision', one_decision, None)]
     rows += [(route, lambda x, route=route: portable(x, route), None) for route in ROUTES]
     wanted = os.environ.get('ROWS')
     failed = []

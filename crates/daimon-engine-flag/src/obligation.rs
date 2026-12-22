@@ -204,15 +204,18 @@ fn register_in(tx: &rusqlite::Transaction<'_>, o: &Obligation, now: u64) -> Resu
     if known.as_ref().is_some_and(|k| *k != mine) {
         return Err(FlagError::ObligationConflict(o.id.clone()));
     }
-    // The request of a consultation (#1728) its requester withdrew first
-    // is withdrawn as it is taken: the ledger orders the two.
+    // A consultation's request (#1728) has one outcome, decided here: once
+    // its requester withdrew it, this engine refused it or another obligation
+    // took it, an obligation for it is withdrawn from the start and nothing
+    // runs it.
     let author = o.author.to_string();
     if known.is_none() {
         let state: String = tx.query_row(
             "INSERT INTO obligations(id, requester, executor, instruction, author, state, created_at, epoch, withdrawn_at)
              SELECT ?1, ?2, ?3, ?4, ?5, CASE WHEN w THEN 'withdrawn' ELSE 'open' END, ?6, ?7, CASE WHEN w THEN ?6 END
-             FROM (SELECT EXISTS(SELECT 1 FROM requests WHERE requester = ?2 AND state = 'withdrawn'
-                 AND consultation = json_extract(?5, '$.consultation')) AS w)
+             FROM (SELECT EXISTS(SELECT 1 FROM requests WHERE requester = ?2
+                 AND consultation = json_extract(?5, '$.consultation')
+                 AND (state IN ('withdrawn', 'refused', 'closed') OR (state = 'taken' AND obligation IS NOT ?1))) AS w)
              RETURNING state",
             params![o.id, o.requester.as_str(), o.executor.as_str(), o.instruction, author, i(now), o.epoch],
             |r| r.get(0),
@@ -227,6 +230,49 @@ fn register_in(tx: &rusqlite::Transaction<'_>, o: &Obligation, now: u64) -> Resu
         params![o.requester.as_str(), author, o.id],
     )?;
     Ok(())
+}
+
+/// [`FlagStore::emit`] inside a transaction, for an event not known yet.
+fn insert_event(
+    tx: &rusqlite::Transaction<'_>,
+    obligation: &str,
+    event_id: &str,
+    kind: EventKind,
+    body: &Value,
+    by: Engine,
+    now: u64,
+) -> Result<(), FlagError> {
+    tx.execute(
+        "INSERT INTO obligation_events(event_id, obligation, kind, body, emitted_by, emitted_at)
+         VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
+        params![
+            event_id,
+            obligation,
+            kind.as_str(),
+            body.to_string(),
+            by.as_str(),
+            i(now)
+        ],
+    )?;
+    Ok(())
+}
+
+/// What an answer says when the requester was told before that there was none.
+const CORRECTS_NOTICE: &str = "[Gateway] This is the topic's own answer. It corrects the earlier \
+                               notice that the request got no answer.\n\n";
+
+/// A consultation the old engine took, as its recovery reads it
+/// ([`FlagStore::consultations`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TakenConsultation {
+    /// Its obligation.
+    pub obligation: Obligation,
+    /// The ids of the events emitted so far.
+    pub events: Vec<String>,
+    /// One of them is final: an answer, or a notice that there is none.
+    pub ended: bool,
+    /// When it was taken (ms).
+    pub taken_at: u64,
 }
 
 impl FlagStore {
@@ -313,15 +359,88 @@ impl FlagStore {
             }
             false
         } else {
-            tx.execute(
-                "INSERT INTO obligation_events(event_id, obligation, kind, body, emitted_by, emitted_at)
-                 VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
-                params![event_id, obligation, kind.as_str(), body.to_string(), by.as_str(), i(now)],
-            )?;
+            insert_event(&tx, obligation, event_id, kind, body, by, now)?;
             true
         };
         tx.commit()?;
         Ok(fresh)
+    }
+
+    /// Emits a result of the executor for an obligation, registered with it.
+    /// A notice that there was no answer ([`FlagStore::emit_notice`]) never
+    /// closes the way to one: it is emitted all the same, once, and says that
+    /// it corrects the notice. True when new; the same id with another kind
+    /// or parts is a visible conflict.
+    pub fn emit_answer(
+        &mut self,
+        o: &Obligation,
+        event_id: &str,
+        kind: EventKind,
+        body: &Value,
+        by: Engine,
+        now: u64,
+    ) -> Result<bool, FlagError> {
+        let tx = self.tx()?;
+        register_in(&tx, o, now)?;
+        let known: Option<(String, String, String)> = tx
+            .query_row(
+                "SELECT obligation, kind, body FROM obligation_events WHERE event_id = ?1",
+                params![event_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        let fresh = known.is_none();
+        if let Some((of, k, b)) = known {
+            let b = serde_json::from_str::<Value>(&b)?;
+            if of != o.id || k != kind.as_str() || b["parts"] != body["parts"] {
+                return Err(FlagError::ObligationConflict(event_id.into()));
+            }
+        } else {
+            let noticed: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM obligation_events WHERE obligation = ?1
+                    AND kind != 'progress' AND json_extract(body, '$.notice') = 1)",
+                params![o.id],
+                |r| r.get(0),
+            )?;
+            let mut body = body.clone();
+            if noticed {
+                let text = body["text"].as_str().unwrap_or_default();
+                body["text"] = format!("{CORRECTS_NOTICE}{text}").into();
+                body["corrects_notice"] = true.into();
+            }
+            insert_event(&tx, &o.id, event_id, kind, &body, by, now)?;
+        }
+        tx.commit()?;
+        Ok(fresh)
+    }
+
+    /// Emits the executor's engine's own word on a request (it waits, or it
+    /// got no answer), marked as a `notice`: only while the obligation is open
+    /// with no answer, decided in the transaction that writes it, and once
+    /// per `event_id`. True when new.
+    pub fn emit_notice(
+        &mut self,
+        obligation: &str,
+        event_id: &str,
+        kind: EventKind,
+        text: &str,
+        by: Engine,
+        now: u64,
+    ) -> Result<bool, FlagError> {
+        let tx = self.tx()?;
+        let due: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM obligations WHERE id = ?1 AND state = 'open')
+                AND NOT EXISTS(SELECT 1 FROM obligation_events
+                    WHERE event_id = ?2 OR (obligation = ?1 AND kind != 'progress'))",
+            params![obligation, event_id],
+            |r| r.get(0),
+        )?;
+        if due {
+            let body = serde_json::json!({"text": text, "parts": [], "notice": true});
+            insert_event(&tx, obligation, event_id, kind, &body, by, now)?;
+        }
+        tx.commit()?;
+        Ok(due)
     }
 
     /// Events not yet delivered whose requester `engine` owns now, with no
@@ -454,24 +573,50 @@ impl FlagStore {
         self.obligations_where("state = ?1", state)
     }
 
-    /// The open obligations with no answer yet, and the ids of the events
-    /// their executor emitted so far (progress). One answered without its
-    /// executor's confirmation stays open, but waits for nothing.
-    pub fn unanswered(&self) -> Result<Vec<(Obligation, Vec<String>)>, FlagError> {
-        let open = self.obligations_where(
+    /// The open obligations with no answer yet: what a requester still waits
+    /// for. One answered without its executor's confirmation stays open, but
+    /// waits for nothing.
+    pub fn unanswered(&self) -> Result<Vec<Obligation>, FlagError> {
+        self.obligations_where(
             "state = ?1 AND NOT EXISTS(SELECT 1 FROM obligation_events e
                 WHERE e.obligation = obligations.id AND e.kind != 'progress')",
             "open",
+        )
+    }
+
+    /// The consultations taken as obligations (`author.consultation`) that
+    /// are open, with a final event or not, since an answer of theirs may
+    /// still be missing here; with `returned`, also those that returned.
+    pub fn consultations(&self, returned: bool) -> Result<Vec<TakenConsultation>, FlagError> {
+        let found = self.obligations_where(
+            "json_extract(author, '$.consultation') IS NOT NULL
+                AND (state = 'open' OR (state = 'returned' AND ?1 = 'returned'))",
+            if returned { "returned" } else { "open" },
         )?;
-        let mut q = self
+        let mut events = self
             .conn
-            .prepare("SELECT event_id FROM obligation_events WHERE obligation = ?1")?;
-        open.into_iter()
-            .map(|o| {
-                let events = q
-                    .query_map(params![o.id], |r| r.get(0))?
+            .prepare("SELECT event_id, kind FROM obligation_events WHERE obligation = ?1")?;
+        let mut taken = self
+            .conn
+            .prepare("SELECT created_at FROM obligations WHERE id = ?1")?;
+        found
+            .into_iter()
+            .map(|obligation| {
+                let known = events
+                    .query_map(params![obligation.id], |r| {
+                        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                    })?
                     .collect::<Result<Vec<_>, _>>()?;
-                Ok((o, events))
+                Ok(TakenConsultation {
+                    ended: known
+                        .iter()
+                        .any(|(_, kind)| kind != EventKind::Progress.as_str()),
+                    events: known.into_iter().map(|(id, _)| id).collect(),
+                    taken_at: crate::store::u(
+                        taken.query_row(params![obligation.id], |r| r.get(0))?,
+                    ),
+                    obligation,
+                })
             })
             .collect()
     }
@@ -559,7 +704,9 @@ impl FlagStore {
 
     /// The old engine refuses a pending request (`refused`, with why); its
     /// requester closes it against the receipt of the refusal (`closed`).
-    /// False when it was not in the state before.
+    /// False when it was not in the state before. A refusal and an open
+    /// obligation exclude each other: whichever this ledger wrote first
+    /// stands (see [`FlagStore::register_obligation`]).
     pub fn settle_request(
         &mut self,
         r: &Request,
@@ -570,7 +717,9 @@ impl FlagStore {
         let n = self.conn.execute(
             "UPDATE requests SET state = ?4, reason = CASE WHEN ?4 = 'refused' THEN ?5 ELSE reason END,
                 receipt = CASE WHEN ?4 = 'closed' THEN ?5 END
-             WHERE requester = ?1 AND consultation = ?2 AND state = ?3",
+             WHERE requester = ?1 AND consultation = ?2 AND state = ?3
+                AND (?4 <> 'refused' OR NOT EXISTS(SELECT 1 FROM obligations o WHERE o.requester = ?1
+                    AND json_extract(o.author, '$.consultation') = ?2))",
             params![r.requester.as_str(), r.consultation, from, to, note],
         )?;
         Ok(n == 1)

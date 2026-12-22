@@ -114,8 +114,12 @@ if os.path.exists(os.path.join(state, "declare")):
         requests = json.loads(addressed.group(1))
         answer += "\n<daimon-result>" + json.dumps(dict(requests=requests, covered=[current.group(1)],
                                                          completed=requests, deferred=[])) + "</daimon-result>"
-print(json.dumps(dict(ids, type="outcome", outcome=dict(phase="completed", sessionId=native,
-                      text=answer))), flush=True)
+outcome = dict(phase="completed", sessionId=native, text=answer)
+# While `quota` exists, the provider refuses the turn before any work.
+if os.path.exists(os.path.join(state, "quota")):
+    outcome = dict(phase="subscription_limited", sessionId=native, workObserved=False, terminalObserved=True,
+                   limit=dict(window="five_hour", resets_at=int(time.time()) + 3600))
+print(json.dumps(dict(ids, type="outcome", outcome=outcome)), flush=True)
 "#;
 
 struct Fixture {
@@ -2989,7 +2993,10 @@ async fn a_request_of_the_new_engine_with_no_human_message_never_waits_in_silenc
         )
         .unwrap();
     ledger
-        .register_obligation(&call.obligation(helper.target, &helper.id), 1)
+        .register_obligation(
+            &call.obligation(helper.target, &helper.id),
+            crate::engine_flag::now(),
+        )
         .unwrap();
     let events = |ledger: &FlagStore| -> Vec<(daimon_engine_flag::EventKind, String)> {
         let events = ledger.obligation_events(&asker).unwrap();
@@ -3031,6 +3038,316 @@ async fn a_request_of_the_new_engine_with_no_human_message_never_waits_in_silenc
     assert_eq!(told.len(), 2, "{told:?}");
     assert_eq!(told[1].0, daimon_engine_flag::EventKind::FinalUnconfirmed);
     assert!(told[1].1.contains("nothing ran"), "{told:?}");
+}
+
+/// A Claude topic ("Front Desk", topic 5) that a conversation of the new
+/// engine (topic 77) asks with no message of the human.
+#[cfg(unix)]
+struct Asked {
+    fixture: Fixture,
+    app: App,
+    work: SessionKey,
+    asker: SessionKey,
+    ledger: daimon_engine_flag::FlagStore,
+}
+
+#[cfg(unix)]
+impl Asked {
+    async fn new() -> Self {
+        let mut fixture = Fixture::new(false, false).with_portable_topics();
+        let (app, work) = flagged_claude_topic(&mut fixture, "an ordinary return").await;
+        let asker = SessionKey::new(HUMAN, Some(77));
+        let path = fixture.state.join("flag.sqlite");
+        let mut ledger = daimon_engine_flag::FlagStore::open(&path).unwrap();
+        let key = crate::engine_flag::key(asker);
+        ledger
+            .assign(&key, daimon_engine_flag::Engine::New, 1)
+            .unwrap();
+        let store = &app.shared.store;
+        store.set_session_title(work, Some("Front Desk")).unwrap();
+        app.ensure_session(SessionKey::new(HUMAN, Some(6)), HUMAN)
+            .unwrap();
+        std::fs::write(fixture.path("declare"), b"").unwrap();
+        Self {
+            fixture,
+            app,
+            work,
+            asker,
+            ledger,
+        }
+    }
+
+    /// The other topic's title.
+    fn other_is(&self, title: &str) {
+        let other = SessionKey::new(HUMAN, Some(6));
+        let store = &self.app.shared.store;
+        store.set_session_title(other, Some(title)).unwrap();
+    }
+
+    async fn asks(&mut self, consultation: &str) {
+        let request = daimon_engine_flag::Request {
+            requester: crate::engine_flag::key(self.asker),
+            consultation: consultation.into(),
+            body: json!({"selector": "Front Desk", "text": format!("What of {consultation}?"),
+                "parent": null, "private": true}),
+            reason: None,
+        };
+        self.ledger.request(&request, 1).unwrap();
+        super::session_requests::of_new_engine(&self.app).await;
+    }
+
+    /// The ledger refuses the writes `on` names, or takes all again.
+    fn fault(&self, on: Option<&str>) {
+        let db = rusqlite::Connection::open(self.fixture.state.join("flag.sqlite")).unwrap();
+        db.busy_timeout(std::time::Duration::from_secs(5)).unwrap();
+        db.execute_batch("DROP TRIGGER IF EXISTS fault").unwrap();
+        if let Some(on) = on {
+            db.execute_batch(&format!(
+                "CREATE TRIGGER fault BEFORE INSERT ON {on} BEGIN SELECT RAISE(ABORT, 'held'); END"
+            ))
+            .unwrap();
+        }
+    }
+
+    fn request_in(&self, state: &str, consultation: &str) -> Option<daimon_engine_flag::Request> {
+        let key = crate::engine_flag::key(self.asker);
+        let held = self
+            .ledger
+            .requests(Some(state), Some((&key, consultation)))
+            .unwrap();
+        held.into_iter().next()
+    }
+
+    fn admitted(&self, consultation: &str) -> (String, String) {
+        let store = &self.app.shared.store;
+        let (call, helper) = store
+            .new_engine_admitted(self.asker, consultation)
+            .unwrap()
+            .unwrap();
+        (call.id, helper.id)
+    }
+
+    /// The events of a consultation in the ledger: kind and text.
+    fn events(&self, consultation: &str) -> Vec<(daimon_engine_flag::EventKind, String)> {
+        let key = crate::engine_flag::key(self.asker);
+        let mut events = self.ledger.obligation_events(&key).unwrap();
+        events.retain(|e| e.obligation.author["consultation"] == consultation);
+        events
+            .into_iter()
+            .map(|e| (e.kind, e.body["text"].as_str().unwrap().to_owned()))
+            .collect()
+    }
+
+    fn kinds(&self, consultation: &str) -> Vec<daimon_engine_flag::EventKind> {
+        let events = self.events(consultation);
+        events.into_iter().map(|(kind, _)| kind).collect()
+    }
+
+    /// The starts of the topic's worker that carry the question.
+    fn runs(&self, consultation: &str) -> usize {
+        let question = format!("What of {consultation}?");
+        let starts = self.fixture.starts();
+        let asked = |s: &&Value| s["text"].as_str().unwrap_or("").contains(&question);
+        starts.iter().filter(asked).count()
+    }
+
+    /// Several looks of the recovery, `patience` for every wait.
+    fn looks(&self, patience: std::time::Duration) {
+        for _ in 0..3 {
+            let patience = super::session_requests::Patience {
+                look: patience,
+                ended: patience,
+                queued: patience,
+            };
+            super::session_requests::answer_new_engine_within(&self.app, patience).unwrap();
+        }
+    }
+
+    async fn standing(&self, consultation: &str, ready: fn(&NewEngineStanding) -> bool) {
+        let (id, _) = self.admitted(consultation);
+        let store = &self.app.shared.store;
+        wait_for("the request's state", || {
+            let standing = store.new_engine_standing(&id).unwrap().unwrap();
+            ready(&standing).then_some(())
+        })
+        .await;
+    }
+}
+
+#[cfg(unix)]
+use crate::store::NewEngineStanding;
+
+/// Review of #1882, blocker 3: a request admitted here that the ledger did
+/// not take is bound to its target, whatever its selector names later; and
+/// one refused meanwhile never runs, through no recovery and no restart.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_request_of_the_new_engine_is_refused_or_run_never_both() {
+    use super::session_requests::{of_new_engine, of_new_engine_within};
+    let mut x = Asked::new().await;
+
+    x.fault(Some("obligations"));
+    x.asks("c-bound").await;
+    let (_, helper) = x.admitted("c-bound");
+    // Two topics have the name now: neither a pick nor a refusal.
+    x.other_is("Front Desk");
+    for _ in 0..2 {
+        of_new_engine(&x.app).await;
+        let _ = x
+            .app
+            .shared
+            .engine_flag
+            .reconcile_withdrawals(&x.app.shared.store);
+    }
+    assert!(x.request_in("pending", "c-bound").is_some());
+    let _ = routing::dispatch(&x.app, &helper, HUMAN).await;
+    assert_eq!(
+        x.runs("c-bound"),
+        0,
+        "nothing runs before the ledger has it"
+    );
+    x.fault(None);
+    of_new_engine(&x.app).await;
+    assert!(x.request_in("taken", "c-bound").is_some());
+    wait_for("the answer", || {
+        (!x.events("c-bound").is_empty()).then_some(())
+    })
+    .await;
+    x.looks(std::time::Duration::ZERO);
+    assert_eq!(
+        x.kinds("c-bound"),
+        [daimon_engine_flag::EventKind::Completed]
+    );
+    assert_eq!(x.runs("c-bound"), 1);
+
+    // Refused once the patience with the ledger ends.
+    x.other_is("Elsewhere");
+    x.fault(Some("obligations"));
+    x.asks("c-refused").await;
+    let (id, helper) = x.admitted("c-refused");
+    of_new_engine_within(&x.app, std::time::Duration::ZERO).await;
+    let why = x
+        .request_in("refused", "c-refused")
+        .unwrap()
+        .reason
+        .unwrap();
+    assert!(why.contains("did not run and will not"), "{why}");
+    x.fault(None);
+    let database = x.fixture._root.path().join("general.sqlite");
+    for restarted in [false, true] {
+        if restarted {
+            x.app = App::bootstrap(x.fixture.config.clone()).await.unwrap();
+        }
+        let app = &x.app;
+        of_new_engine(app).await;
+        let flag = &app.shared.engine_flag;
+        flag.reconcile_withdrawals(&app.shared.store).unwrap();
+        assert_eq!(flag.obligation(&id).unwrap().unwrap().state, "withdrawn");
+        // The recovery of a queue stalled in an idle topic, and its dispatch.
+        rusqlite::Connection::open(&database)
+            .unwrap()
+            .execute(
+                "UPDATE interaction_sources SET created_at='2026-01-01T00:00:00Z'
+                 WHERE id=(SELECT input_id FROM interaction_instructions WHERE id=?1)",
+                [&helper],
+            )
+            .unwrap();
+        routing::recover_stalled_queue(app).await;
+        let _ = routing::dispatch(app, &helper, HUMAN).await;
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        x.looks(std::time::Duration::ZERO);
+        assert_eq!(x.runs("c-refused"), 0);
+        assert!(x.request_in("refused", "c-refused").is_some());
+        assert!(x.events("c-refused").is_empty());
+    }
+    assert_eq!(x.work, SessionKey::new(HUMAN, Some(5)));
+}
+
+/// Review of #1882, blockers 1 and 2: the target's tools name no human for a
+/// request nobody's message is behind; an answer the ledger did not take is
+/// never denied, and one that follows a notice still returns, once, and says
+/// that it corrects it; a refusal of the provider's quota is told.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_answer_to_the_new_engine_is_never_lost_behind_a_notice() {
+    use daimon_engine_flag::EventKind::{Completed, FinalUnconfirmed, Progress};
+    const FINALS: &str = "obligation_events WHEN NEW.kind='completed'";
+    let hour = std::time::Duration::from_secs(3600);
+    let none = std::time::Duration::ZERO;
+    let mut x = Asked::new().await;
+
+    // What the target reads of the author through its own tools.
+    x.fixture.script(json!({"when": "What of c-own?", "calls": [
+        ["inputs", {}], ["coordination_inputs", {}]
+    ]}));
+    x.asks("c-own").await;
+    wait_for("the answer", || {
+        (!x.events("c-own").is_empty()).then_some(())
+    })
+    .await;
+    let replies = x.fixture.replies();
+    for operation in ["inputs", "coordination_inputs"] {
+        let [reply] = reply_named(&replies, operation)[..] else {
+            panic!("no {operation}: {replies:?}")
+        };
+        assert_eq!(reply["success"], true, "{reply}");
+        let body: Value = serde_json::from_str(reply["text"].as_str().unwrap()).unwrap();
+        let author = &body["inputs"][0]["author"];
+        assert_eq!(author["asked_by"]["conversation"], format!("{HUMAN}:77"));
+        assert_eq!(author["on_behalf_of"], Value::Null);
+        assert!(!body.to_string().contains("authorized_human"), "{body}");
+    }
+
+    // The ledger refuses the answer past every grace: it is kept, and said so.
+    x.fault(Some(FINALS));
+    x.asks("c-kept").await;
+    x.standing("c-kept", |s| !s.results.is_empty()).await;
+    x.looks(none);
+    assert_eq!(x.kinds("c-kept"), [Progress]);
+    x.fault(None);
+    x.looks(hour);
+    let told = x.events("c-kept");
+    assert_eq!(x.kinds("c-kept"), [Progress, Completed]);
+    assert!(!told[1].1.contains("corrects"), "{told:?}");
+    assert_eq!(x.runs("c-kept"), 1);
+
+    // A notice first; then the answer, which the ledger does not take.
+    std::fs::write(x.fixture.path("hang"), b"").unwrap();
+    x.asks("c-noticed").await;
+    wait_for("the turn", || (x.runs("c-noticed") == 1).then_some(())).await;
+    let (id, helper) = x.admitted("c-noticed");
+    let event = format!("{id}:gateway:ended:{helper}");
+    let flag = &x.app.shared.engine_flag;
+    flag.emit_notice(&id, &event, FinalUnconfirmed, "None.")
+        .unwrap();
+    x.fault(Some(FINALS));
+    std::fs::remove_file(x.fixture.path("hang")).unwrap();
+    x.standing("c-noticed", |s| !s.results.is_empty()).await;
+    x.looks(none);
+    assert_eq!(x.kinds("c-noticed"), [FinalUnconfirmed]);
+    x.fault(None);
+    x.looks(none);
+    let told = x.events("c-noticed");
+    assert_eq!(x.kinds("c-noticed"), [FinalUnconfirmed, Completed]);
+    assert!(
+        told[1].1.contains("corrects the earlier notice"),
+        "{told:?}"
+    );
+    assert_eq!(x.runs("c-noticed"), 1);
+
+    // The provider's quota refuses the turn: over, told at once, once.
+    std::fs::write(x.fixture.path("quota"), b"").unwrap();
+    x.asks("c-quota").await;
+    x.standing("c-quota", |s| {
+        matches!(s.state, crate::store::NewEngineState::Decided(_))
+    })
+    .await;
+    x.looks(hour);
+    let told = x.events("c-quota");
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert_eq!(told[0].0, FinalUnconfirmed);
+    assert!(told[0].1.contains("Provider quota reached"), "{told:?}");
+    assert_eq!(x.runs("c-quota"), 1);
 }
 
 /// Rewrite entry (#1582) on #1576's portable route: a consultation to a

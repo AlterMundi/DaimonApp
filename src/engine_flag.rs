@@ -20,6 +20,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -133,6 +134,9 @@ pub(crate) struct EngineFlag {
     untaken: Mutex<BTreeMap<String, Instant>>,
     /// When the waits were looked at last.
     looked: Mutex<Option<Instant>>,
+    /// Whether an answer to the new engine may be missing in the ledger that
+    /// this process has not looked for: at its start, and after a write failed.
+    answers_missing: AtomicBool,
 }
 
 /// The flag's name for a topic.
@@ -181,6 +185,7 @@ impl EngineFlag {
             waits: Mutex::default(),
             untaken: Mutex::default(),
             looked: Mutex::default(),
+            answers_missing: AtomicBool::new(true),
         }
     }
 
@@ -205,6 +210,7 @@ impl EngineFlag {
             waits: Mutex::default(),
             untaken: Mutex::default(),
             looked: Mutex::default(),
+            answers_missing: AtomicBool::new(true),
         })
     }
 
@@ -573,17 +579,50 @@ impl EngineFlag {
         })
     }
 
-    /// The consultations of the new engine's conversations that wait for an
-    /// answer of this engine, with the ids of the events emitted so far.
-    pub(crate) fn unanswered(&self) -> Result<Vec<(Obligation, Vec<String>)>> {
-        let mut open = self.with(|s| s.unanswered())?.unwrap_or_default();
-        open.retain(|(o, _)| o.author["consultation"].is_string());
-        Ok(open)
+    /// The consultations this engine took whose answer may not be in the
+    /// ledger: every open one, and also those that returned when an answer
+    /// may be missing ([`EngineFlag::answers_missing`]), which this clears.
+    pub(crate) fn consultations(&self) -> Result<Vec<daimon_engine_flag::TakenConsultation>> {
+        let all = self.answers_missing.swap(false, Ordering::SeqCst);
+        let found = self.with(|s| s.consultations(all));
+        if found.is_err() && all {
+            self.answers_missing();
+        }
+        Ok(found?.unwrap_or_default())
     }
 
-    /// Whether that one still waits.
-    pub(crate) fn waits_for_answer(&self, obligation: &str) -> Result<bool> {
-        Ok(self.unanswered()?.iter().any(|(o, _)| o.id == obligation))
+    /// An answer could not be written: the next look covers every one.
+    pub(crate) fn answers_missing(&self) {
+        self.answers_missing.store(true, Ordering::SeqCst);
+    }
+
+    /// An answer of this engine to a request of the new one: written once,
+    /// also after a notice that there was none, which it corrects.
+    pub(crate) fn emit_answer(
+        &self,
+        obligation: &Obligation,
+        event_id: &str,
+        kind: EventKind,
+        body: &Value,
+    ) -> Result<()> {
+        if !self.obligation_engaged(obligation)? {
+            return Ok(());
+        }
+        self.with(|s| s.emit_answer(obligation, event_id, kind, body, Engine::Old, now()))?;
+        Ok(())
+    }
+
+    /// This engine's own word on a request that waits or got no answer: only
+    /// while the ledger has no answer for it, and once.
+    pub(crate) fn emit_notice(
+        &self,
+        obligation: &str,
+        event_id: &str,
+        kind: EventKind,
+        text: &str,
+    ) -> Result<()> {
+        self.with(|s| s.emit_notice(obligation, event_id, kind, text, Engine::Old, now()))?;
+        Ok(())
     }
 
     /// Whether `every` passed since the last time this said so.
@@ -624,7 +663,6 @@ impl EngineFlag {
         let open = self.with(|s| s.unanswered())?.unwrap_or_default();
         Ok(open
             .into_iter()
-            .map(|(o, _)| o)
             .filter(|o| o.requester == key(requester))
             .collect())
     }
@@ -635,6 +673,9 @@ impl EngineFlag {
         Ok(named.flatten().map(|(_, name)| name))
     }
 
+    /// Refuses a pending request. The ledger decides between this and its
+    /// obligation: nothing is written for one already taken, and one refused
+    /// is never run.
     pub(crate) fn refuse(&self, r: &daimon_engine_flag::Request, reason: &str) -> Result<()> {
         self.with(|s| s.settle_request(r, true, reason))?;
         Ok(())

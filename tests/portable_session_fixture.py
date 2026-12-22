@@ -14,7 +14,7 @@ BODY = "embodiment:fixture"
 # journeys that name none go through them.
 ROUTES = ("claude", "antigravity")
 WORKER = r'''
-import json, pathlib, sys, uuid
+import json, pathlib, sys, time, uuid
 log = pathlib.Path(sys.argv[1])
 if "--observe-models" in sys.argv:
     print(json.dumps([{"value": "opus", "resolved": "claude-opus-5-5"}]))
@@ -47,6 +47,17 @@ with log.open("a") as out:
                           "native": native, "resumed": bool(resumed)}) + "\n")
 if "fixture-worker-dies" in text:
     sys.exit(3)
+if "fixture-worker-quota" in text:  # its provider's quota refuses the turn
+    limited = {"phase": "subscription_limited", "sessionId": native, "terminalObserved": True,
+               "limit": {"window": "five_hour", "resets_at": int(time.time()) + 3600}}
+    if "resumeNativeSessionId" not in packet:  # agy does not say whether it worked
+        limited["workObserved"] = False
+    send("outcome", outcome=limited)
+    sys.exit(0)
+if "fixture-worker-waits" in text:  # until the journey says so
+    until = time.time() + 90
+    while not pathlib.Path(str(log) + ".go").exists() and time.time() < until:
+        time.sleep(0.1)
 answer = "Alpha read the return."
 if "fixture-worker-answers:" in text:
     word = text.split("fixture-worker-answers:")[1].split()[0]

@@ -1954,7 +1954,6 @@ fn packet(shared: &AppShared, i: &Instruction, preparing_local: Option<i64>) -> 
         .map(|value| value.rendered())
         .unwrap_or_default();
     let media_context = format!("{visual_context}{file_context}");
-    let author = author.as_ref().map(crate::interaction::shown_author);
     let own_initiative = author
         .as_ref()
         .is_some_and(|a| a.get("asked_by").is_some() && a.get("authorized_human").is_none());
