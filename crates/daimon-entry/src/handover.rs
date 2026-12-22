@@ -51,6 +51,16 @@ pub(crate) struct HandoverConfig {
     /// The old engine's continuity bundle (M1, gzip JSON) exported at R2
     /// step 5 for the handover in progress (`telecodex continuity export`).
     pub bundle: PathBuf,
+    /// A continuity seed the operator prepared for the conversation's new
+    /// native session (who and what the conversation is for, the human's
+    /// decisions, open work, where the full history is). Read as a seed file
+    /// is (absolute, a regular file of this user, owner-only, UTF-8, at most
+    /// 4 MiB). It goes first in the seed of the session the translation opens,
+    /// before the bridge's own (the latest turns), so the first turn of the
+    /// moved conversation, also one the import carried queued, starts from
+    /// it. Without it the bridge's seed alone is given.
+    #[serde(default)]
+    pub seed_file: Option<PathBuf>,
 }
 
 /// How a held start ended.
@@ -147,13 +157,47 @@ pub(crate) fn translated(config: &Config, h: &Handover) -> Result<ConversationBu
             embodiment: config.embodiment.clone(),
         },
     };
-    let bundle = old_to_core(&m1, &target).map_err(|e| e.to_string())?;
+    let mut bundle = old_to_core(&m1, &target).map_err(|e| e.to_string())?;
+    if let Some(path) = &source.seed_file {
+        let prepared = crate::operator::seed_file(&path.display().to_string())?;
+        bundle = with_prepared_seed(bundle, &prepared)?;
+    }
     write_carried_files(&m1, &config.attachments())?;
     write_whole(
         &kept,
         &serde_json::to_vec(&bundle).map_err(|e| e.to_string())?,
     )?;
     Ok(bundle)
+}
+
+/// The bundle with the operator's prepared seed first in the seed of the
+/// session the translation opened (the one session that carries a seed):
+/// the prepared text, then the bridge's seed. The digest is computed again.
+pub(crate) fn with_prepared_seed(
+    bundle: ConversationBundle,
+    prepared: &str,
+) -> Result<ConversationBundle, String> {
+    let ConversationBundle {
+        conversation,
+        mut docs,
+        ..
+    } = bundle;
+    let seeded: Vec<&mut serde_json::Value> = docs
+        .get_mut("session")
+        .into_iter()
+        .flat_map(|sessions| sessions.values_mut())
+        .filter(|s| s["seed"].is_string())
+        .collect();
+    let [session] = <[_; 1]>::try_from(seeded).map_err(|s| {
+        format!(
+            "the translation has {} seeded sessions: the prepared seed needs exactly one",
+            s.len()
+        )
+    })?;
+    let bridge = session["seed"].as_str().unwrap_or_default().to_string();
+    session["seed"] =
+        serde_json::Value::String(format!("{}\n\n---\n\n{bridge}", prepared.trim_end()));
+    Ok(ConversationBundle::new(conversation, docs))
 }
 
 /// A journey's crash point (debug builds only): the process dies once right
@@ -452,6 +496,35 @@ mod tests {
             );
             assert!(!events.iter().any(|e| e == "aborted"), "{events:?}");
         }
+    }
+
+    /// The operator's prepared seed goes first in the one seeded session,
+    /// with the bridge's after it, and the bundle stays intact; a bundle
+    /// with no seeded session, or more than one, is refused.
+    #[test]
+    fn a_prepared_seed_goes_first_in_the_seeded_session() {
+        let r = rig("seed");
+        let mut docs = r.bundle.docs.clone();
+        let sessions = docs.entry("session".into()).or_default();
+        sessions.insert(
+            "a".into(),
+            serde_json::json!({"id": "a", "seed": null, "state": {"state": "archived"}}),
+        );
+        sessions.insert(
+            "b".into(),
+            serde_json::json!({"id": "b", "seed": "Continuity seed: latest turns", "state": {"state": "open"}}),
+        );
+        let bundle = ConversationBundle::new(r.bundle.conversation.clone(), docs.clone());
+        let given = ok(with_prepared_seed(bundle, "# Who you are here\n\n"));
+        assert!(given.intact());
+        assert_eq!(
+            given.docs["session"]["b"]["seed"],
+            "# Who you are here\n\n---\n\nContinuity seed: latest turns"
+        );
+        assert!(given.docs["session"]["a"]["seed"].is_null());
+        docs.get_mut("session").unwrap().remove("b");
+        let none = ConversationBundle::new(r.bundle.conversation.clone(), docs);
+        assert!(with_prepared_seed(none, "x").is_err());
     }
 
     #[test]

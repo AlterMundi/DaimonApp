@@ -1446,3 +1446,97 @@ fn a_return_caught_mid_hand_off_is_refused_retryably() {
     stamp(&mut b);
     old_to_core(&b, &target()).unwrap();
 }
+
+/// The live store holds instructions `cancelled` (an interrupt the native
+/// session confirmed, a withdrawal before the submission fence, or a hand-off
+/// to the new core's journal) and `submitting`: each has its representation,
+/// so the move of a topic with them is not refused (Wiggle Stash, 2026-12-22).
+#[test]
+fn cancelled_and_submitting_instructions_have_a_representation() {
+    let mut base = rich();
+    {
+        let rows = base["tables"]["interaction_instructions"]["rows"]
+            .as_array_mut()
+            .unwrap();
+        let doc = |extra: Value| {
+            let mut d = json!({"text": "words"});
+            d.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            d.to_string()
+        };
+        for (id, phase, extra) in [
+            (
+                "in-int",
+                "cancelled",
+                json!({"native_interrupt_confirmed": true}),
+            ),
+            ("in-wd", "cancelled", json!({})),
+            (
+                "in-jr",
+                "cancelled",
+                json!({"new_core_journal": {"seq": 3}}),
+            ),
+            ("in-sub", "submitting", json!({})),
+        ] {
+            rows.push(json!([
+                id,
+                format!("s-{id}"),
+                1,
+                rows.len() + 1,
+                phase,
+                doc(extra),
+                "i"
+            ]));
+        }
+    }
+    stamp(&mut base);
+    let core_bundle = old_to_core(&base, &target()).unwrap();
+    let o = &core_bundle.docs["original"];
+    let phase = |id: &str| o[&format!("o-instr-{id}")]["phase"]["phase"].clone();
+    assert_eq!(phase("in-int"), phase("in-wd"));
+    assert_ne!(phase("in-int"), json!(null));
+    assert_ne!(phase("in-jr"), json!(null));
+    assert_ne!(phase("in-sub"), json!(null));
+    assert_eq!(phase("in1"), json!("queued"));
+}
+
+/// A human message the old engine retained (captured in this topic, never
+/// answered) is answered where the human wrote it, its Telegram message, as
+/// the old engine would have; a session's instruction stays internal.
+#[test]
+fn a_retained_human_message_is_answered_in_its_topic() {
+    let mut base = rich();
+    {
+        let rows = base["tables"]["interaction_instructions"]["rows"]
+            .as_array_mut()
+            .unwrap();
+        let doc = json!({"text": "are you there?", "origin": {"chat_id": 100, "thread_id": 7, "message_id": 4242}});
+        rows.push(json!([
+            "in-h",
+            "s-h",
+            1,
+            rows.len() + 1,
+            "retained_unsent",
+            doc.to_string(),
+            "i"
+        ]));
+        let other = json!({"text": "elsewhere", "origin": {"chat_id": 100, "thread_id": 9, "message_id": 5}});
+        rows.push(json!([
+            "in-x",
+            "s-x",
+            1,
+            rows.len() + 1,
+            "retained_unsent",
+            other.to_string(),
+            "i"
+        ]));
+    }
+    stamp(&mut base);
+    let core_bundle = old_to_core(&base, &target()).unwrap();
+    let o = &core_bundle.docs["original"];
+    assert_eq!(o["o-instr-in-h"]["return_address"]["surface"], "telegram");
+    assert_eq!(o["o-instr-in-h"]["return_address"]["message"], "4242");
+    assert_eq!(o["o-instr-in-x"]["return_address"]["surface"], "internal");
+    assert_eq!(o["o-instr-in1"]["return_address"]["surface"], "internal");
+}

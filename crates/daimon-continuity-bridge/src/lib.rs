@@ -143,6 +143,25 @@ fn outcome(state: &str) -> &'static str {
     }
 }
 
+/// The outcome of an old-engine interaction instruction. Its phase is read
+/// with `outcome`, except `cancelled`, which the old engine writes for three
+/// different ends, told apart by the instruction's document: handed to the
+/// new core's journal (`new_core_journal`, #1785) is settled here (the
+/// original lives on there, under its journal key); an
+/// interrupt the native session confirmed, or a withdrawal before it crossed
+/// the native submission fence (`interaction_cancel_unsent`), is interrupted:
+/// it ended without an answer and is never run again. `submitting` crossed
+/// the fence or may have: uncertain, never replayed (C4).
+fn instruction_outcome(i: &Map<String, Value>) -> &'static str {
+    let phase = i.get("phase").and_then(Value::as_str).unwrap_or_default();
+    match phase {
+        "cancelled" if !parsed(i.get("doc"))["new_core_journal"].is_null() => "settled",
+        "cancelled" => "interrupted",
+        "submitting" => "uncertain",
+        other => outcome(other),
+    }
+}
+
 /// The one conversion of every time the old engine writes (crosscheck 7b),
 /// as milliseconds: an integer is Unix seconds (`requested_at`,
 /// `answered_at`), a text RFC 3339 (`updated_at`, `completed_at`); 0 when
@@ -1348,6 +1367,27 @@ fn carry_more(
                     .as_str()
                     .map(str::to_string)
             });
+        // The human's own message, captured in this topic, is answered where
+        // the human wrote it (its Telegram message), as the old engine did;
+        // a session's or a module's stays internal.
+        let origin = &doc["origin"];
+        let (surface, address) = match origin["message_id"].as_i64() {
+            Some(message)
+                if name.is_none()
+                    && origin["thread_id"].as_i64().map(|t| t.to_string())
+                        == conv.0.rsplit_once(':').map(|(_, t)| t.to_string()) =>
+            {
+                (
+                    Surface::Telegram,
+                    ReturnAddress {
+                        surface: Surface::Telegram,
+                        conversation: conv.0.clone(),
+                        message: Some(message.to_string()),
+                    },
+                )
+            }
+            _ => (Surface::Internal, internal(conv)),
+        };
         let o = original(
             conv,
             format!("o-instr-{id}"),
@@ -1355,12 +1395,12 @@ fn carry_more(
                 || human_author(i.get("human_id")),
                 |name| Author::Module { name },
             ),
-            Surface::Internal,
+            surface,
             InputKind::Text,
             body,
             Vec::new(),
-            internal(conv),
-            outcome(i.get("phase").and_then(Value::as_str).unwrap_or_default()),
+            address,
+            instruction_outcome(&i),
             event.map_or_else(|| format!("instruction:{id}"), |e| format!("event:{e}")),
         )?;
         put(docs, "original", &o.id.0.clone(), &o)?;

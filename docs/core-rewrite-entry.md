@@ -70,7 +70,12 @@ history, goal, consultations, stop and workspace path. The old native
 session is carried archived, read-only: a native session of another engine
 (and, for the Integradora, another harness) is not resumed here (C3). The new
 native session starts from the bridge's continuity seed, built from the
-conversation's history (its latest turns), given once.
+conversation's history (its latest turns), given once. With `handover.seed_file` (a
+seed file the operator prepared, read as `/v1/renew-file` reads one:
+owner-only, UTF-8, at most 4 MiB) that text goes first in that seed, before
+the bridge's latest turns, so the first turn of the moved conversation, also
+one the import carried queued, starts from it. `conversation.seed_file` is
+not used for a moved conversation: the import binds its session.
 
 There is no way back (R3) from this entry: the migration is one-way
 (Nicolás, 2026-12-13). After the flip, recovery is a forward fix on the new
