@@ -1183,7 +1183,7 @@ mod tests {
             epoch: String::new(),
         };
         let done = flag.with(|s| s.register_obligation(&o, 2));
-        assert!(matches!(done, Some(Ok(_))), "{done:?}");
+        assert!(matches!(done, Some(Ok(()))), "{done:?}");
     }
 
     fn pending_for_the_old_engine(flag: &Flag) -> Vec<Request> {
@@ -1616,7 +1616,7 @@ mod tests {
         assert!(renamed);
         s.advance(sim::config().consultation_deadline_ms + 20);
         let again = format!("{cid}~1");
-        assert_eq!(pass(&mut s), [again.clone()]);
+        assert_eq!(pass(&mut s), std::slice::from_ref(&again));
         assert_eq!(pass(&mut s).len(), 1, "once for each check");
         let asked = pending_for_the_old_engine(&ledger).remove(0);
         assert_eq!(asked.body["selector"], "t9", "whoever took the question");
