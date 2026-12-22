@@ -19,6 +19,13 @@ R4. the human goes first (review of #1877): an active goal carried by the
 R5. a Stop journaled after the renewal, with that voice still pending,
     wins: no continuation is committed for the carried goal, which stays
     paused, and the renewal is answered once.
+R6. a restart keeps the human first (review r2 of #1877): the entry stops
+    after such a renewal, before it accounted for that voice, and another
+    voice is journaled while it is down; after the restart the goal waits
+    for the journal and a voice is the new session's first work.
+R7. a Stop journaled after that restart, while the second voice is still
+    being written down, wins: no continuation in the new session, the goal
+    paused, and the renewal answered once.
 
 usage: j_human_renew.py <daimon-test-entry> <daimon-reference-adapter>
 (daimon-entry and daimon-engine-flag are taken from beside them)
@@ -170,7 +177,48 @@ def stop_goes_first():
         assert len(x.texts('Session renewed')) == 1, x.texts('Session renewed')
 
 
+def restarted_after_the_renewal(x):
+    """R4's renewal, the entry stopped before it accounted for the voice,
+    another voice journaled while it is down, and the entry started again
+    and writing that one down."""
+    new = renewed_with_a_voice_pending(x)
+    x.entry.kill()
+    x.entry.wait(10)
+    x.send('v2', b'what I said while it was down|4')
+    x.start()
+    wait('the second voice asked', lambda: 'what I said while it was down' in x.asked())
+    assert topic(x)['session'] == new['session'], topic(x)
+    return new
+
+
+def human_first_after_restart():
+    from j_files_in import In
+    with In() as x:
+        new = restarted_after_the_renewal(x)
+        wait('the second voice answered', lambda: x.texts('what I said while it was down'), 30)
+        turns = wait('work in the new session', lambda: on(x, new['session']))
+        assert not turns[0]['continuation'] and turns[0]['originals'], turns
+        assert len(x.texts('Session renewed')) == 1, x.texts('Session renewed')
+
+
+def stop_first_after_restart():
+    from j_files_in import In
+    with In() as x:
+        new = restarted_after_the_renewal(x)
+        x.say('/stop', control={'command': '/stop', 'args': ''})
+        wait('the stop confirmed', lambda: topic(x)['stop_state'] == 'stopped', 30)
+        time.sleep(1.5)
+        assert x.observe()['goals'][0]['status'] == 'paused', x.observe()['goals']
+        assert not [t for t in x.observe()['turns'] if t['continuation'] and t['session'] == new['session']], \
+            on(x, new['session'])
+        assert len(x.texts('Session renewed')) == 1, x.texts('Session renewed')
+
+
 if __name__ == '__main__':
     run([('R0-R3 the paired human renews the native session at rest, answered where asked', human_renews),
          ('R4 a voice still being written down after /renew goes before the carried goal', human_goes_first),
-         ('R5 a Stop after /renew, with that voice pending, leaves the carried goal paused', stop_goes_first)])
+         ('R5 a Stop after /renew, with that voice pending, leaves the carried goal paused', stop_goes_first),
+         ('R6 after /renew and a restart, a voice still being written down goes before the goal',
+          human_first_after_restart),
+         ('R7 after /renew and a restart, a Stop with that voice pending leaves the goal paused',
+          stop_first_after_restart)])
