@@ -14,7 +14,7 @@ use daimon_core::contract::{
     RecoveredTurn, Request, WaitCondition,
 };
 use daimon_core::ids::{RequestId, SessionId, Timestamp, TurnId};
-use daimon_core::model::{Phase, ResultPart, TurnResult};
+use daimon_core::model::{Phase, ResolveAction, ResultPart, TurnResult};
 use daimon_core::{CoreConfig, CoreError, Store};
 
 const LIMIT: u32 = 3;
@@ -118,6 +118,19 @@ fn only_a_delivery_on_its_way_keeps_it() {
     let t = s.t();
     s.core.delivery_unacknowledged(t, &delivery).unwrap();
     assert!(s.core.crossed());
+    // Nor one that a person resolved, sent again or dismissed.
+    for action in [ResolveAction::SendAgain, ResolveAction::Dismissed] {
+        let t = s.t();
+        s.core.resolve_delivery(t, &delivery, action).unwrap();
+        assert!(s.core.crossed());
+        if action == ResolveAction::SendAgain {
+            let t = s.t();
+            s.core.delivery_sending(t, &delivery).unwrap();
+            assert!(!s.core.crossed(), "on its way again");
+            let t = s.t();
+            s.core.delivery_unacknowledged(t, &delivery).unwrap();
+        }
+    }
 }
 
 #[test]
