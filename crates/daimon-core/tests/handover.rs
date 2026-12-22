@@ -6,12 +6,14 @@
 mod common;
 
 use common::{Sim, c, caps, config, human};
-use daimon_core::contract::{AdapterEvent, ControllerOp, IdentityCheck, ProbeResult, Request};
-use daimon_core::engine::ConversationBundle;
-use daimon_core::engine::WriterYield;
-use daimon_core::ids::{RequestId, SessionId, Timestamp};
+use daimon_core::contract::{
+    AdapterEvent, ControllerOp, IdentityCheck, ProbeResult, Request, SteerAck,
+};
+use daimon_core::engine::{ConversationBundle, ReturnKey, WriterYield};
+use daimon_core::ids::{RequestId, SessionId, Timestamp, TurnId};
 use daimon_core::model::{
-    CommissionState, ConsultScope, GoalStatus, Phase, RefusalReason, ReportState, Visibility,
+    CommissionState, ConsultScope, ConsultationState, GoalStatus, Phase, RefusalReason,
+    ReportState, Visibility,
 };
 use daimon_core::{CoreConfig, CoreError, Store};
 
@@ -415,6 +417,8 @@ fn moves(from: &mut Sim, to: &mut Sim, conversation: &str, sid: &SessionId) {
     let of = c(conversation);
     let t = from.t();
     from.core.hold_for_handover(t, &of, "move").unwrap();
+    let rest = from.core.rest(&of).unwrap();
+    assert!(!rest.running_turn && !rest.in_flight, "{rest:?}");
     let bundle = from.core.export_conversation(&of).unwrap();
     let t = to.t();
     to.core.import_conversation(t, &bundle).unwrap();
@@ -463,7 +467,7 @@ fn journal_brings(s: &mut Sim, r: &daimon_core::engine::OutboundReturn) {
             &r.consultation,
             r.text.clone(),
             r.answer.clone(),
-            Some(format!("return:{}", r.original)),
+            Some(ReturnKey::Given(r.original.clone())),
             r.state,
         )
         .unwrap();
@@ -552,4 +556,284 @@ fn a_lost_return_is_a_discrepancy() {
     let found = b.core.verify_conversation(&bundle).unwrap();
     let missing = format!("return {lost} of consultation {cid} lost");
     assert!(found.contains(&missing), "{found:?}");
+}
+
+/// One step of what can happen to a commission whose two sides move.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Step {
+    /// The asker moves to the other core.
+    Asker,
+    /// The executor does.
+    Executor,
+    /// The executor gives another result, which leaves it open.
+    Result,
+    /// The journal carries what is owed, and the asker reads what it has.
+    Read,
+    /// The asker closes it by its own word.
+    Close,
+}
+
+/// Two cores, the two sides of one commission, and what each was told.
+struct Moves {
+    cores: [Sim; 2],
+    sids: [SessionId; 2],
+    cid: String,
+    /// Where the asker and the executor live.
+    at: [usize; 2],
+    given: usize,
+    /// Where its last result leaves it.
+    stands: CommissionState,
+    /// How many results were given before the asker closed it.
+    owed: Option<usize>,
+    read: Vec<String>,
+}
+
+impl Moves {
+    fn new(dir: &std::path::Path) -> Self {
+        let (a, asker, executor, cid) = asked(&dir.join("core.sqlite"), true);
+        let b = Sim::with(spaced("b"), Store::memory().unwrap(), caps());
+        Self {
+            cores: [a, b],
+            sids: [asker, executor],
+            cid,
+            at: [0, 0],
+            given: 0,
+            stands: CommissionState::Asked,
+            owed: None,
+            read: Vec::new(),
+        }
+    }
+
+    /// A side moves at rest: what it has in hand is read or answered first.
+    fn go(&mut self, side: usize) {
+        if side == 0 {
+            self.read_all();
+        } else if let Some(turn) = self.cores[self.at[1]].take_prepare(&self.sids[1]) {
+            self.given += 1;
+            let text = format!("<result {}>", self.given);
+            self.answer(&turn.0, &text);
+        }
+        let conversation = ["t", "u"][side];
+        let [a, b] = &mut self.cores;
+        let (from, to) = if self.at[side] == 0 { (a, b) } else { (b, a) };
+        moves(from, to, conversation, &self.sids[side]);
+        self.at[side] = 1 - self.at[side];
+    }
+
+    fn answer(&mut self, turn: &TurnId, text: &str) {
+        let s = &mut self.cores[self.at[1]];
+        s.event(&self.sids[1], AdapterEvent::Prepared { turn: turn.clone() });
+        s.complete(&self.sids[1], turn, text);
+        self.stands = CommissionState::Answered;
+    }
+
+    /// What a side says: in the turn that has the question, else by a report.
+    fn report(&mut self, side: usize, state: ReportState, text: String) {
+        let s = &mut self.cores[self.at[side]];
+        if side == 1 {
+            // It did not take the question before the first step.
+            let t = s.t();
+            s.core.release_handover(t, &c("u")).unwrap();
+            s.drain();
+            if let Some((turn, _)) = s.take_prepare(&self.sids[1]) {
+                return self.answer(&turn, &text);
+            }
+        }
+        let op = ControllerOp::Report {
+            commission: self.cid.clone(),
+            state,
+            text,
+        };
+        let call = RequestId::new("r");
+        let turn = None;
+        s.event(
+            &self.sids[side],
+            AdapterEvent::ControllerCall { call, turn, op },
+        );
+        self.stands = state.into();
+    }
+
+    fn take(&mut self, step: Step) {
+        match step {
+            Step::Asker => self.go(0),
+            Step::Executor => self.go(1),
+            Step::Result => {
+                self.given += 1;
+                let text = format!("<result {}>", self.given);
+                self.report(1, ReportState::Progress, text);
+            }
+            Step::Read => {
+                for from in [0, 1] {
+                    for r in self.cores[from].core.outbound_returns("core") {
+                        let home = &mut self.cores[self.at[0]];
+                        journal_brings(home, &r);
+                    }
+                }
+                self.read_all();
+            }
+            Step::Close => {
+                self.owed.get_or_insert(self.given);
+                self.read_all();
+                self.report(0, ReportState::Done, "I have what I need.".into());
+            }
+        }
+    }
+
+    fn read_all(&mut self) {
+        let s = &mut self.cores[self.at[0]];
+        while let Some((turn, inputs)) = s.take_prepare(&self.sids[0]) {
+            s.event(&self.sids[0], AdapterEvent::Prepared { turn: turn.clone() });
+            self.read.extend(inputs.into_iter().map(|i| i.text));
+            // What came next enters the turn that runs.
+            while let Some(Request::Steer { input, .. }) =
+                s.take_request(&self.sids[0], |r| matches!(r, Request::Steer { .. }))
+            {
+                self.read.push(input.text);
+                let ack = SteerAck::Incorporated;
+                let attempt = input.attempt;
+                let read = AdapterEvent::Steered {
+                    attempt,
+                    ack,
+                    unread: false,
+                };
+                s.event(&self.sids[0], read);
+            }
+            s.complete(&self.sids[0], &turn, "read");
+        }
+    }
+
+    /// Each result is there once at most, and read once at most.
+    fn check(&self, steps: &[Step]) {
+        let all = self.cores[self.at[0]].obs().originals;
+        for n in 1..=self.given {
+            let text = format!("<result {n}>");
+            let ours = all.iter().filter(|o| o.conversation == c("t"));
+            let held = ours.filter(|o| o.text.contains(&text)).count();
+            let read = self.read.iter().filter(|r| r.contains(&text)).count();
+            assert!(
+                held <= 1 && read <= 1,
+                "{steps:?}: {text} {held}, read {read}"
+            );
+        }
+    }
+
+    /// Both sides on one core and nothing under way: each result was read
+    /// once, in the order it was given, and is one of the commission's.
+    fn settle(&mut self, steps: &[Step]) {
+        if self.at[0] != self.at[1] {
+            self.take(Step::Executor);
+        }
+        self.take(Step::Read);
+        self.check(steps);
+        let obs = self.cores[self.at[0]].obs();
+        let [record] = &obs.consultations[..] else {
+            panic!("{steps:?}: {:?}", obs.consultations);
+        };
+        let m = record.commission.clone().unwrap();
+        let read: Vec<usize> = (1..=self.given)
+            .filter(|n| {
+                self.read
+                    .iter()
+                    .any(|r| r.contains(&format!("<result {n}>")))
+            })
+            .collect();
+        // What was given before the asker closed it is never lost.
+        let owed = self.owed.unwrap_or(self.given);
+        assert!(
+            (1..=owed).all(|n| read.contains(&n)),
+            "{steps:?}: {read:?} {record:?} {:?}",
+            obs.originals
+        );
+        assert_eq!(m.returns.len(), read.len(), "{steps:?}: {m:?}");
+        let mut ids = m.returns.clone();
+        ids.sort();
+        ids.dedup();
+        assert_eq!(ids.len(), m.returns.len(), "{steps:?}: {m:?}");
+        let closed = record.state != ConsultationState::Open;
+        assert_eq!(closed, self.owed.is_some(), "{steps:?}: {record:?}");
+        let stands = if closed {
+            CommissionState::Done
+        } else {
+            self.stands
+        };
+        assert_eq!(m.state, stands, "{steps:?}");
+        for sim in &self.cores {
+            for r in sim.core.outbound_returns("core") {
+                assert!(ids.contains(&r.original), "{steps:?}: {r:?}");
+            }
+        }
+    }
+}
+
+fn run(steps: &[Step]) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut m = Moves::new(dir.path());
+    for step in steps {
+        m.take(*step);
+        m.check(steps);
+    }
+    m.settle(steps);
+}
+
+/// Every order of moves of either side, results, reads and the asker's own
+/// closing, five steps deep: each result reaches the asker once.
+#[test]
+fn every_order_of_moves_gives_each_result_once() {
+    use Step::{Asker, Close, Executor, Read, Result};
+    let mut all: Vec<Vec<Step>> = vec![Vec::new()];
+    for _ in 0..5 {
+        let longer = all.iter().flat_map(|w| {
+            [Asker, Executor, Result, Read, Close].map(|s| [w.as_slice(), &[s]].concat())
+        });
+        all = longer.collect();
+    }
+    // Shorter ones are the beginnings of these, each checked on the way.
+    for steps in all.iter().filter(|w| w.contains(&Result)) {
+        run(steps);
+    }
+}
+
+/// Two results given and read, or not read yet, and then every order of six
+/// moves of the two sides.
+#[test]
+fn results_given_once_stay_one_through_every_move() {
+    use Step::{Asker, Executor, Read, Result};
+    let begun = [
+        vec![Asker, Result, Result, Read],
+        vec![Asker, Result, Result],
+        vec![Executor, Result, Result],
+        vec![Result, Read, Result],
+    ];
+    for start in begun {
+        for word in 0..64_u32 {
+            let moves = (0..6).map(|n| if word >> n & 1 == 0 { Asker } else { Executor });
+            run(&start.iter().copied().chain(moves).collect::<Vec<_>>());
+        }
+    }
+}
+
+/// A result nobody read yet, for a commission its asker closed while it was
+/// away: it is kept and read, and the commission stays closed.
+#[test]
+fn a_pending_result_of_a_closed_commission_is_kept_as_evidence() {
+    use Step::{Asker, Close, Result};
+    let dir = tempfile::tempdir().unwrap();
+    let mut m = Moves::new(dir.path());
+    for step in [Asker, Result, Close, Asker] {
+        m.take(step);
+    }
+    let home = &m.cores[0];
+    let record = home.obs().consultations[0].clone();
+    assert!(matches!(record.state, ConsultationState::Returned { .. }));
+    assert_eq!(record.stand(), CommissionState::Done);
+    assert_eq!(record.commission.unwrap().returns.len(), 1);
+    m.read_all();
+    assert_eq!(
+        m.read.iter().filter(|r| r.contains("<result 1>")).count(),
+        1
+    );
+    assert_ne!(
+        m.cores[0].obs().consultations[0].state,
+        ConsultationState::Open
+    );
 }

@@ -48,8 +48,9 @@ ledger's `final_unconfirmed`, and words). The human found out by asking.
    consultation's; a goal that changed meanwhile does not.
 
 9. **Each execution and each result has an identity.** A task of the harness
-   is its id, not its description; a result is the id it was first given
-   under, on every engine and through the ledger; the executor is the
+   is its id, not its description; a result is one id for good, given at its
+   birth and carried by every package, and it is taken in only where it is not
+   there yet; an answer is tied to the question it answers; the executor is the
    conversation that took the question. A result counts as delivered only on
    evidence that names it.
 

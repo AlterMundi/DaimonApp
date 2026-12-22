@@ -25,7 +25,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use daimon_core::engine::{ConversationBundle, Incoming, return_key};
+use daimon_core::engine::{ConversationBundle, Incoming, ReturnKey};
 use daimon_core::host::HostHandle;
 use daimon_core::ids::{ConsultationId, ConversationId, OriginalId, Timestamp};
 use daimon_core::model::{Audience, Author, CommissionState, InputKind, ReturnAddress, Surface};
@@ -352,7 +352,7 @@ pub(crate) fn apply_return(
         // The same answer may have come along in a handover meanwhile.
         let key = body["original"]
             .as_str()
-            .map(|o| return_key(&OriginalId::new(o)));
+            .map(|o| ReturnKey::Given(OriginalId::new(o)));
         return call(handle, move |core, now| {
             core.receive_consultation_return(now, &cid, text, answer, key, state)
         })

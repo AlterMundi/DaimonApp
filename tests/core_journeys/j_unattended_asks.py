@@ -169,6 +169,8 @@ def noticed_first(x, row, m, ask_it, answers, answer, taken):
                     json.dumps({'text': '[Gateway] The request got no answer. Its turn was cut.', 'parts': [],
                                 'notice': True}), int(time.time() * 1000)))
     assert 'got no answer' in told(x, m)
+    [now] = [v for v in x.observe()['consultations'] if v['id'] == c['id']]
+    assert now['state']['state'] == 'open' and now['commission']['state'] == 'answered', now
     door.trigger(x.store, 'unanswered', FINALS)
     answers(c)
     answered_in_the_old_store(x, c)

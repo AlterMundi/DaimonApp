@@ -1589,11 +1589,19 @@ somebody closes it.
   check date it is asked once more under its own key (`<consultation>~<n>`).
   That reminder goes to the conversation that took the question, by its topic
   id, never to whoever has the title now; if the ledger does not name one,
-  nothing is sent and the checks run out.
+  nothing is sent and the checks run out. It is sent only once the last
+  question was answered: by the last event of that question's own obligation,
+  and never by the old Gateway's notice that the request or its answer still
+  waits there. The asker reads such a notice, and it is no return of the
+  commission.
 - **A handover** carries every result still to be read, not only the last one.
-  A return keeps the id it was first given under on both engines, so one that
-  the journal brings too is received once. The check of an import reports a
-  return its record lists and no document holds.
+  A return has one id for good, that of the original it was born as: every
+  copy of it is an original with that id, and the package of either side names
+  the id with its text. Taking one in, from a package or from the journal, is an
+  insertion where it is not there yet, so no order of moves gives it twice. One
+  that comes for a commission its asker closed meanwhile is read as evidence and
+  opens nothing. The check of an import reports a return its record lists and no
+  document holds.
 - **Rollback.** The records are optional fields of the consultation, the
   goal's wait and the original, so the earlier release opens the same store.
   There: an open commission ends at its next date with the earlier notice

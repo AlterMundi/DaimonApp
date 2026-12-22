@@ -73,6 +73,17 @@ fn ask(s: &mut Sim, sid: &SessionId) -> Result<TurnId, ContinuationRefusal> {
     }
 }
 
+/// The goal of [`with_goal`], as it was set, at work and waiting for nothing.
+fn same_goal(s: &Sim) {
+    let goals = s.obs().goals;
+    let [g] = &goals[..] else {
+        panic!("not one goal: {goals:?}");
+    };
+    let is = (g.objective.as_str(), g.revision, g.status);
+    assert_eq!(is, ("ship it", 1, GoalStatus::Active));
+    assert!(g.waiting.is_none(), "{g:?}");
+}
+
 fn background(s: &mut Sim, sid: &SessionId, tasks: &[&str]) {
     let tasks = tasks.iter().map(|t| (*t).to_string()).collect();
     s.event(
@@ -199,7 +210,12 @@ fn background_work_parks_the_goal_and_its_end_wakes_it() {
         s.advance(1);
     }
     assert_eq!(read.len(), 2, "{read:?}");
-    assert!(read.iter().all(|t| t.contains("Your worker «")), "{read:?}");
+    for task in ["Review the PR (local_agent)", "Run the tests (local_bash)"] {
+        let named = format!("Your worker «{task}»");
+        let told = read.iter().filter(|t| t.contains(&named)).count();
+        assert_eq!(told, 1, "each task's own end, once: {read:?}");
+    }
+    same_goal(&s);
     s.advance(200_000);
     assert!(s.take_prepare(&sid).is_none());
 }
@@ -221,6 +237,7 @@ fn the_core_continues_when_no_notification_reopens_the_turn() {
     s.complete(&sid, &turn, "it is built");
     s.advance(200_000);
     assert!(s.take_prepare(&sid).is_none(), "one turn, not two");
+    same_goal(&s);
     assert!(ask(&mut s, &sid).is_ok(), "the goal goes on");
 }
 
@@ -645,6 +662,7 @@ fn a_background_wait_ends_with_the_worker_that_ran_it() {
         "{}",
         input.text
     );
+    same_goal(&s);
 }
 
 // ---- review round 3 (#1798): the wake is durable and bound to its revision ----

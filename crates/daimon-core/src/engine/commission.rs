@@ -19,6 +19,7 @@
 //! the limit it is `blocked` and shown to the human, and is not checked
 //! again. None of it resets the loop brake.
 
+use super::handover::ReturnKey;
 use super::wait::{Conditions, LONGEST, Waiter, every};
 use super::{Core, turns::CORRECTIONS};
 use crate::contract::{ControllerRefusal, ControllerReply, TaskEnded, WaitCondition};
@@ -494,7 +495,7 @@ impl Core {
         cid: &ConsultationId,
         text: String,
         state: CommissionState,
-        dedup: Option<String>,
+        key: Option<ReturnKey>,
     ) -> Option<OriginalId> {
         let c = self
             .state
@@ -508,7 +509,7 @@ impl Core {
             other => other,
         };
         let why = text.clone();
-        let rid = self.queue_return(&c, text, dedup);
+        let rid = self.queue_return(&c, text, key);
         let mut c = self.state.consultations.get(cid).cloned()?;
         let mut m = c.commission.take().unwrap_or_default();
         // Shown once: both sides' checks may run out.
@@ -544,11 +545,11 @@ impl Core {
     /// Only between originals of the paired human (`human_authority`): a
     /// member of the tribe's question has no corrections, and a mention is
     /// never taken for one, even kept under the same identifier.
-    fn queue_return(
+    pub(crate) fn queue_return(
         &mut self,
         c: &Consultation,
         mut text: String,
-        dedup: Option<String>,
+        key: Option<ReturnKey>,
     ) -> OriginalId {
         let before = c.last_return().and_then(|r| self.state.originals.get(r));
         let first = before.is_none();
@@ -581,7 +582,12 @@ impl Core {
             text = format!("{text}{CORRECTIONS}{}", since.join(" "));
         }
         let author = Author::Conversation { id: c.to.clone() };
-        let rid = self.queue_message(c, text, author, WakeClass::Evidence, dedup);
+        let (id, dedup) = match key {
+            Some(ReturnKey::Given(id)) => (id, None),
+            Some(ReturnKey::Event(event)) => (OriginalId::new(self.next_id("o")), Some(event)),
+            None => (OriginalId::new(self.next_id("o")), None),
+        };
+        let rid = self.queue_as(id, c, text, author, WakeClass::Evidence, dedup);
         if first {
             self.returned(&c.from, &rid);
         } else {
@@ -602,6 +608,19 @@ impl Core {
         wake: WakeClass,
         dedup: Option<String>,
     ) -> OriginalId {
+        let id = OriginalId::new(self.next_id("o"));
+        self.queue_as(id, c, text, author, wake, dedup)
+    }
+
+    fn queue_as(
+        &mut self,
+        rid: OriginalId,
+        c: &Consultation,
+        text: String,
+        author: Author,
+        wake: WakeClass,
+        dedup: Option<String>,
+    ) -> OriginalId {
         let human = c
             .original
             .as_ref()
@@ -615,7 +634,6 @@ impl Core {
                 conversation: c.from.0.clone(),
                 message: None,
             });
-        let rid = OriginalId::new(self.next_id("o"));
         self.put_original(Original {
             id: rid.clone(),
             conversation: c.from.clone(),

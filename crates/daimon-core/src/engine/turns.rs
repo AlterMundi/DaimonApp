@@ -1057,7 +1057,7 @@ impl Core {
                     let parts = self.naming_files(turn, parts, files);
                     let (state, lines) = self.said_of(&cid, &o.id, turn, &parts);
                     let stopped = turn.stopped_early.clone();
-                    self.consultation_return(&cid, &parts, stopped, state, &lines, None);
+                    self.consultation_return(&cid, &parts, stopped, state, &lines);
                     given.push(cid);
                 }
                 self.answered(oid, &turn.id);
@@ -1424,7 +1424,6 @@ impl Core {
         stopped: Option<EarlyStop>,
         state: CommissionState,
         lines: &[String],
-        dedup: Option<String>,
     ) {
         let Some(mut c) = self.state.consultations.get(cid).cloned() else {
             return;
@@ -1432,25 +1431,36 @@ impl Core {
         if c.state != ConsultationState::Open {
             return;
         }
-        let text = self.rendered(&c, parts);
-        c.answer = Some(text.clone());
+        c.answer = Some(self.rendered(&c, parts));
+        let returned = self.returned_text(&c, parts, stopped.as_ref(), lines);
+        c.stopped_early = stopped;
+        c.result = parts.to_vec();
+        self.put_consultation(c);
+        self.give_result(cid, returned, state, None);
+    }
+
+    /// What a result says to whoever asked.
+    pub(crate) fn returned_text(
+        &self,
+        c: &crate::model::Consultation,
+        parts: &[ResultPart],
+        stopped: Option<&EarlyStop>,
+        lines: &[String],
+    ) -> String {
+        let text = self.rendered(c, parts);
         // The status goes to the requester beside the authored answer, and
         // with a result it may not see any part of, not at all.
-        let shown = parts.is_empty() || parts.iter().any(|p| self.shown(&c, p));
-        let returned = match stopped.as_ref().filter(|_| shown) {
+        let shown = parts.is_empty() || parts.iter().any(|p| self.shown(c, p));
+        let returned = match stopped.filter(|_| shown) {
             Some(s) if parts.is_empty() => s.notice(false),
             Some(s) => format!("{text}\n\n{}", s.notice(true)),
             None => text,
         };
-        let returned = std::iter::once(returned)
+        std::iter::once(returned)
             .chain(lines.iter().cloned())
             .filter(|t| !t.trim().is_empty())
             .collect::<Vec<_>>()
-            .join("\n\n");
-        c.stopped_early = stopped;
-        c.result = parts.to_vec();
-        self.put_consultation(c);
-        self.give_result(cid, returned, state, dedup);
+            .join("\n\n")
     }
 
     /// Whether a part of a consulted result may go into its return.
