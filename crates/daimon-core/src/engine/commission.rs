@@ -36,6 +36,8 @@ use crate::model::{
 const CHECK_MAX: u64 = 24 * 60 * 60 * 1000;
 /// The longest name of a worker.
 const LABEL_MAX: usize = 120;
+/// The end of a task the harness only stopped listing.
+const UNTOLD: &str = "the harness no longer lists it, and did not say how it ended";
 /// The longest text of a report.
 const REPORT_MAX: usize = 16 * 1024;
 /// How much of a question a reminder repeats.
@@ -701,7 +703,7 @@ impl Core {
         let awaited = wait.awaited();
         let serves = live.and_then(|t| self.served_by(t));
         let cid = self.open_work(&conv.id, Some(label), serves, link, wait, check_ms);
-        self.count_worker(&conv.id, live);
+        self.count_work(&conv.id, live);
         let own = match conv
             .session
             .as_ref()
@@ -854,51 +856,63 @@ impl Core {
 
     /// The tasks of the harness that outlived a turn are external work of the
     /// conversation: each one is recorded, and its end comes back the same
-    /// way unless the harness told the model first.
+    /// way unless the harness told the model first. A task is known by its
+    /// id; where the harness gives none, one of a description stands for one
+    /// record, never for two.
     pub(crate) fn harness_tasks(
         &mut self,
         conversation: &ConversationId,
         tasks: &[String],
+        ids: &[String],
         ended: &[TaskEnded],
     ) {
-        let live = self.live_turn_of(conversation).is_some();
-        let mut left = tasks.to_vec();
+        let id = |n: usize| ids.get(n).filter(|id| !id.is_empty()).cloned();
+        let mut left: Vec<(Option<String>, String)> = tasks
+            .iter()
+            .enumerate()
+            .map(|(n, task)| (id(n), task.clone()))
+            .collect();
+        let mut ended: Vec<&TaskEnded> = ended.iter().collect();
         for mut c in self.harness_work(conversation) {
             let Some(m) = c.commission.as_mut() else {
                 continue;
             };
             let label = m.label.clone().unwrap_or_default();
-            let told = ended.iter().rev().find(|e| e.task == label);
+            let task = m.task.clone();
+            let same = |id: Option<&String>, described: &str| match (&task, id) {
+                (Some(ours), Some(id)) => ours == id,
+                _ => described == label,
+            };
+            // How it ended is known already: another end is another task's.
+            if m.ended.as_ref().is_some_and(|e| e.evidence != UNTOLD) {
+                continue;
+            }
             if m.ended.is_none()
-                && let Some(at) = left.iter().position(|t| *t == label)
+                && let Some(at) = left.iter().position(|(id, t)| same(id.as_ref(), t))
             {
                 left.remove(at);
                 continue;
             }
-            let evidence = match (told, &m.ended) {
+            let at = ended.iter().position(|e| same(e.id.as_ref(), &e.task));
+            let evidence = match (at.map(|at| ended.remove(at)), &m.ended) {
                 (Some(e), _) => task_evidence(e),
                 (None, Some(_)) => continue,
-                (None, None) => {
-                    "the harness no longer lists it, and did not say how it ended".to_string()
-                }
+                (None, None) => UNTOLD.to_string(),
             };
             let due = m.ended.as_ref().map_or_else(
                 || {
                     // Where the harness reopens its session at the end, the
                     // model hears of it there first.
                     let wakes = self.task_support(conversation).is_none_or(|b| b.wakes);
-                    if wakes && !live {
-                        self.now.plus(self.config.wait_background_grace_ms)
-                    } else {
-                        self.now
-                    }
+                    let grace = self.config.wait_background_grace_ms;
+                    self.now.plus(if wakes { grace } else { 0 })
                 },
                 |e| e.due,
             );
             m.ended = Some(TaskEnd { evidence, due });
             self.put_consultation(c);
         }
-        if !live {
+        if self.live_turn_of(conversation).is_none() {
             self.record_tasks(conversation, left);
         }
     }
@@ -916,20 +930,31 @@ impl Core {
         self.link(sid).caps().background
     }
 
-    fn record_tasks(&mut self, conversation: &ConversationId, tasks: Vec<String>) {
-        for task in tasks {
+    fn record_tasks(
+        &mut self,
+        conversation: &ConversationId,
+        tasks: Vec<(Option<String>, String)>,
+    ) {
+        for (id, task) in tasks {
             let on = Conditions::from(WakeOn::Background {
                 tasks: vec![task.clone()],
             });
             let mut wait = self.new_wait("a task of the harness", on, None, None);
             wait.by = WaitBy::Harness;
-            self.open_wait(conversation, Some(&task), None, wait);
+            let cid = self.open_wait(conversation, Some(&task), None, wait);
+            if let Some(mut c) = self.state.consultations.get(&cid).cloned() {
+                if let Some(m) = c.commission.as_mut() {
+                    m.task = id;
+                }
+                self.put_consultation(c);
+            }
         }
     }
 
-    /// The open records of the harness's own tasks.
+    /// The open records of the harness's own tasks, oldest first.
     fn harness_work(&self, conversation: &ConversationId) -> Vec<Consultation> {
-        self.state
+        let mut all: Vec<Consultation> = self
+            .state
             .idx
             .asked
             .iter()
@@ -940,11 +965,39 @@ impl Core {
                     .is_some_and(|w| matches!(w.on, WakeOn::Background { .. }))
             })
             .cloned()
-            .collect()
+            .collect();
+        all.sort_by_key(|c| c.opened_at);
+        all
+    }
+
+    /// A message arrived: what the conversation itself waited for, when it
+    /// waited for one. The message is the result; nothing else is said, and
+    /// above all not later that none came. The core's own words, and the
+    /// end of a worker or of another wait, are no such message.
+    pub(crate) fn message_came(&mut self, o: &Original) {
+        let of = o.consultation.as_ref();
+        let of = of.and_then(|cid| self.state.consultations.get(cid));
+        if o.author == Author::Core || of.is_some_and(|c| c.wait().is_some()) {
+            return;
+        }
+        let waits: Vec<Consultation> = self
+            .state
+            .idx
+            .asked
+            .iter()
+            .filter_map(|cid| self.state.consultations.get(cid))
+            .filter(|c| c.from == o.conversation)
+            .filter(|c| c.wait().is_some_and(|w| matches!(w.on, WakeOn::Message)))
+            .cloned()
+            .collect();
+        for c in waits {
+            self.close(told(c), o.id.clone());
+        }
     }
 
     /// The clock, for one task of the harness: its owner is told of its end
-    /// unless the harness did, and one whose process is gone has ended.
+    /// unless the harness did ([`Core::tasks_told`]), and one whose process is
+    /// gone has ended.
     pub(crate) fn background_commission(&mut self, c: &Consultation) {
         if self.live_turn_of(&c.from).is_some() {
             return;
@@ -952,10 +1005,6 @@ impl Core {
         if let Some(end) = c.commission.as_ref().and_then(|m| m.ended.clone()) {
             if end.due > self.now {
                 return;
-            }
-            // A goal that waited for it goes on with that wake.
-            if self.goal_woken(&c.from) {
-                return self.close(told(c.clone()), c.request.clone());
             }
             return self.work_ended(&c.id, &end.evidence);
         }
@@ -974,13 +1023,35 @@ impl Core {
         }
     }
 
-    /// The native session worked after a task ended (a turn completed, or it
-    /// wrote by itself): the harness told the model of it there.
-    pub(crate) fn tasks_heard(&mut self, conversation: &ConversationId) {
+    /// The harness told the model itself of the end of these tasks, by their
+    /// ids: the only thing that stands for the core's own message. That a turn
+    /// completed meanwhile says nothing of them.
+    pub(crate) fn tasks_told(&mut self, conversation: &ConversationId, ids: &[String]) {
         for c in self.harness_work(conversation) {
-            if c.commission.as_ref().is_some_and(|m| m.ended.is_some()) {
+            let task = c.commission.as_ref().and_then(|m| m.task.as_ref());
+            if task.is_some_and(|t| ids.contains(t)) {
                 let request = c.request.clone();
                 self.close(told(c), request);
+            }
+        }
+    }
+
+    /// A turn ended during which a task did: where the harness wakes its
+    /// session it may tell of it only now, so the grace starts here, once.
+    fn tasks_after(&mut self, turn: &Turn) {
+        if !self
+            .task_support(&turn.conversation)
+            .is_none_or(|b| b.wakes)
+        {
+            return;
+        }
+        let grace = self.config.wait_background_grace_ms;
+        for mut c in self.harness_work(&turn.conversation) {
+            if let Some(end) = c.commission.as_mut().and_then(|m| m.ended.as_mut())
+                && end.due > turn.started_at.plus(grace)
+            {
+                end.due = self.now.plus(grace);
+                self.put_consultation(c);
             }
         }
     }
@@ -1092,11 +1163,10 @@ impl Core {
     /// is written on them, and the tasks it left behind are recorded.
     pub(crate) fn commissions_after(&mut self, turn: &Turn, result: &TurnResult) {
         let completed = matches!(result, TurnResult::Completed { .. });
-        if completed {
-            self.tasks_heard(&turn.conversation);
-        }
-        if let Some(tasks) = self.link(&turn.session).background {
-            self.harness_tasks(&turn.conversation, &tasks, &[]);
+        self.tasks_after(turn);
+        let link = self.link(&turn.session);
+        if let Some(tasks) = link.background {
+            self.harness_tasks(&turn.conversation, &tasks, &link.task_ids, &[]);
         }
         if matches!(result, TurnResult::RefusedBeforeWork { .. }) {
             return; // It is sent again.
@@ -1330,6 +1400,8 @@ impl Core {
             return closed_note(&cid.0);
         };
         let mut m = c.commission.take().unwrap_or_default();
+        // Shown once for as long as it stays blocked.
+        let shown = m.state == CommissionState::Blocked;
         m.state = state.into();
         m.reports.push(Report {
             state,
@@ -1352,7 +1424,9 @@ impl Core {
             }
             ReportState::Blocked => {
                 self.put_consultation(c.clone());
-                self.show(&c, text);
+                if !shown {
+                    self.show(&c, text);
+                }
                 format!(
                     "Commission {cid} is blocked and was shown to the human. An answer or the end of the work reopens it; report closes it."
                 )
@@ -1405,10 +1479,10 @@ impl Core {
         ))
     }
 
-    /// A worker registered by the turn that took the end of another one: work
-    /// that feeds itself, with nothing from outside. It counts as a goal's
+    /// A worker registered, or a wait opened, by the turn that took the end of
+    /// another one: work that feeds itself, with nothing from outside. It counts as a goal's
     /// continuation does, with the far backstop.
-    fn count_worker(&mut self, conversation: &ConversationId, live: Option<&Turn>) {
+    pub(crate) fn count_work(&mut self, conversation: &ConversationId, live: Option<&Turn>) {
         let feeds = live.is_some_and(|t| {
             t.kind == TurnKind::Originals
                 && !t.originals.is_empty()

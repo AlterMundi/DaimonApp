@@ -123,6 +123,9 @@ pub struct BackgroundSupport {
 pub struct TaskEnded {
     /// The task, as it was described among the pending ones.
     pub task: String,
+    /// Its id, as among the pending ones.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
     /// Its status, in the harness's word.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status: Option<String>,
@@ -972,10 +975,18 @@ pub enum AdapterEvent {
     Background {
         /// The pending tasks, as the harness describes them.
         tasks: Vec<String>,
+        /// The id of each of `tasks`, in the same order (1.14): two tasks may
+        /// be described alike. Empty where the harness gives none.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        ids: Vec<String>,
         /// Those that ended since the last report, where the harness says
         /// how (1.14).
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         ended: Vec<TaskEnded>,
+        /// The ids of those whose end the harness itself told the model, in a
+        /// native turn that then completed (1.14). The core tells the others.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        told: Vec<String>,
     },
     /// The harness compacted the native session's context by itself: earlier
     /// messages are now its own summary (1.13, #1802). The core gives the

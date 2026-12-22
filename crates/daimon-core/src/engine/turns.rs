@@ -186,7 +186,6 @@ impl Core {
                 }
             }
             AdapterEvent::LateText { id, turn, text } => {
-                self.tasks_heard(&session.conversation);
                 self.late_text(&session, &id, turn.as_ref(), &text);
             }
             AdapterEvent::ControllerCall { call, turn, op } => {
@@ -231,7 +230,12 @@ impl Core {
             AdapterEvent::ExternalOriginal { id, label, text } => {
                 self.external_original(sid, id, label, text);
             }
-            AdapterEvent::Background { tasks, ended } => self.on_background(sid, tasks, &ended),
+            AdapterEvent::Background {
+                tasks,
+                ids,
+                ended,
+                told,
+            } => self.on_background(sid, tasks, ids, &ended, &told),
             AdapterEvent::Compacted { .. } => self.on_compacted(sid),
         }
     }
@@ -1037,7 +1041,7 @@ impl Core {
                     let parts = self.naming_files(turn, parts, files);
                     let (state, lines) = self.said_of(&cid, &o.id, turn, &parts);
                     let stopped = turn.stopped_early.clone();
-                    self.consultation_return(&cid, &parts, stopped, state, &lines);
+                    self.consultation_return(&cid, &parts, stopped, state, &lines, None);
                     given.push(cid);
                 }
                 self.answered(oid, &turn.id);
@@ -1404,6 +1408,7 @@ impl Core {
         stopped: Option<EarlyStop>,
         state: CommissionState,
         lines: &[String],
+        dedup: Option<String>,
     ) {
         let Some(mut c) = self.state.consultations.get(cid).cloned() else {
             return;
@@ -1429,7 +1434,7 @@ impl Core {
         c.stopped_early = stopped;
         c.result = parts.to_vec();
         self.put_consultation(c);
-        self.give_result(cid, returned, state, None);
+        self.give_result(cid, returned, state, dedup);
     }
 
     /// Whether a part of a consulted result may go into its return.

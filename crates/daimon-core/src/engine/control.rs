@@ -1920,7 +1920,8 @@ impl Core {
                     self.sync_goal(&session);
                     self.continuation_follows(live.as_ref(), &conv.id);
                 }
-                let reply = self.goal_wait(&conv.id, &reason, on, deadline_ms, every_ms);
+                let reply =
+                    self.goal_wait(&conv.id, live.as_ref(), &reason, on, deadline_ms, every_ms);
                 if paused && matches!(reply, ControllerReply::Ok { .. }) {
                     self.show_goal_change(&conv.id, "resumed, to wait,");
                 }

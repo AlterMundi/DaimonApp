@@ -476,16 +476,20 @@ impl Core {
         &mut self,
         sid: &SessionId,
         tasks: Vec<String>,
+        ids: Vec<String>,
         ended: &[crate::contract::TaskEnded],
+        told: &[String],
     ) {
         if let Some(link) = self.links.get_mut(sid) {
             link.background = Some(tasks.clone());
+            link.task_ids.clone_from(&ids);
         }
         let Some(conversation) = self.state.sessions.get(sid).map(|s| s.conversation.clone())
         else {
             return;
         };
-        self.harness_tasks(&conversation, &tasks, ended);
+        self.harness_tasks(&conversation, &tasks, &ids, ended);
+        self.tasks_told(&conversation, told);
         let Some(mut g) = self
             .state
             .goals
@@ -961,6 +965,7 @@ impl Core {
     pub(crate) fn goal_wait(
         &mut self,
         conversation: &ConversationId,
+        live: Option<&Turn>,
         reason: &str,
         on: WaitCondition,
         deadline_ms: Option<u64>,
@@ -989,6 +994,7 @@ impl Core {
             }
             let wait = self.new_wait(reason, on, deadline, every);
             let cid = self.open_wait(conversation, None, None, wait);
+            self.count_work(conversation, live);
             return ControllerReply::Ok {
                 goal: None,
                 consultation: Some(cid),

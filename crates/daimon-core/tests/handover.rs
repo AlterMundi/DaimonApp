@@ -6,11 +6,13 @@
 mod common;
 
 use common::{Sim, c, caps, config, human};
-use daimon_core::contract::{AdapterEvent, IdentityCheck, ProbeResult, Request};
+use daimon_core::contract::{AdapterEvent, ControllerOp, IdentityCheck, ProbeResult, Request};
 use daimon_core::engine::ConversationBundle;
 use daimon_core::engine::WriterYield;
-use daimon_core::ids::Timestamp;
-use daimon_core::model::{GoalStatus, Phase, RefusalReason};
+use daimon_core::ids::{RequestId, SessionId, Timestamp};
+use daimon_core::model::{
+    CommissionState, ConsultScope, GoalStatus, Phase, RefusalReason, ReportState, Visibility,
+};
 use daimon_core::{CoreConfig, CoreError, Store};
 
 fn spaced(space: &str) -> CoreConfig {
@@ -372,4 +374,176 @@ fn an_imported_retained_original_stays_as_imported_until_activation_and_then_run
     b.boot(&sid);
     let (_, inputs) = b.start(&sid);
     assert_eq!(inputs.iter().filter(|i| i.original == kept).count(), 1);
+}
+
+/// Asker `t` and executor `u` on core A (its store at `path`), with the open
+/// commission `u` was asked for.
+fn asked(path: &std::path::Path) -> (Sim, SessionId, SessionId, String) {
+    let mut a = Sim::with(spaced("a"), Store::open(path).unwrap(), caps());
+    let asker = a.conversation("t", "alpha");
+    let executor = a.conversation("u", "beta");
+    let t = a.t();
+    a.core.set_reachable(t, &c("t"), vec![c("u")]).unwrap();
+    a.say("t", "get a verdict");
+    let (turn, _) = a.start(&asker);
+    let op = ControllerOp::Consult {
+        to: c("u"),
+        question: "is it ready?".into(),
+        scope: ConsultScope::Conversation,
+        visibility: Visibility::Shared,
+    };
+    a.event(
+        &asker,
+        AdapterEvent::ControllerCall {
+            call: RequestId::new("k"),
+            turn: Some(turn.clone()),
+            op,
+        },
+    );
+    a.complete(&asker, &turn, "asked");
+    let cid = a.obs().consultations[0].id.0.clone();
+    (a, asker, executor, cid)
+}
+
+/// Moves a conversation from one core to another, whose worker comes up.
+fn moves(from: &mut Sim, to: &mut Sim, conversation: &str, sid: &SessionId) {
+    let of = c(conversation);
+    let t = from.t();
+    from.core.hold_for_handover(t, &of, "move").unwrap();
+    let bundle = from.core.export_conversation(&of).unwrap();
+    let t = to.t();
+    to.core.import_conversation(t, &bundle).unwrap();
+    assert_eq!(to.core.verify_conversation(&bundle).unwrap(), [""; 0]);
+    let t = from.t();
+    from.core.retire_conversation(t, &of, "moved").unwrap();
+    let t = to.t();
+    to.core.activate_conversation(t, &of, "core").unwrap();
+    to.drain();
+    to.boot(sid);
+}
+
+/// Two answers of the executor, neither of which closes the commission.
+fn two_answers(s: &mut Sim, executor: &SessionId, cid: &str) {
+    s.serve(executor, "The first half is ready.");
+    let op = ControllerOp::Report {
+        commission: cid.into(),
+        state: ReportState::Progress,
+        text: "The second half runs.".into(),
+    };
+    s.event(
+        executor,
+        AdapterEvent::ControllerCall {
+            call: RequestId::new("r"),
+            turn: None,
+            op,
+        },
+    );
+}
+
+/// How often the asker holds each of the two answers.
+fn held(s: &Sim) -> (usize, usize) {
+    let all = s.obs().originals;
+    let of = |text: &str| {
+        let ours = all.iter().filter(|o| o.conversation == c("t"));
+        ours.filter(|o| o.text.contains(text)).count()
+    };
+    (of("The first half is ready."), of("The second half runs."))
+}
+
+fn journal_brings(s: &mut Sim, r: &daimon_core::engine::OutboundReturn) {
+    let t = s.t();
+    s.core
+        .receive_consultation_return(
+            t,
+            &r.consultation,
+            r.text.clone(),
+            r.answer.clone(),
+            Some(format!("return:{}", r.original)),
+            r.state,
+        )
+        .unwrap();
+    s.drain();
+}
+
+/// The asker comes back to the core where its executor answered twice while
+/// it was away: both answers wait for it, also after a restart, and each one
+/// is there once, also when the journal carried the first one before or
+/// brings both again.
+#[test]
+fn a_handover_of_the_asker_keeps_every_pending_return() {
+    for carried in [0, 1] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("core.sqlite");
+        let (mut a, asker, executor, cid) = asked(&path);
+        let mut b = Sim::with(spaced("b"), Store::memory().unwrap(), caps());
+        moves(&mut a, &mut b, "t", &asker);
+        two_answers(&mut a, &executor, &cid);
+        let journal = a.core.outbound_returns("core");
+        assert_eq!(journal.len(), 2);
+        assert!(journal[0].text.contains("first half"), "in order");
+        assert_eq!(journal[1].state, CommissionState::Progress);
+        for r in &journal[..carried] {
+            journal_brings(&mut b, r);
+            b.serve(&asker, "Half of it is ready.");
+        }
+        moves(&mut b, &mut a, "t", &asker);
+        assert_eq!(held(&a), (1, 1), "carried {carried}");
+        let now = a.now + 10;
+        drop(a);
+        let mut a = Sim::reopen(&path, spaced("a"), caps(), now);
+        a.boot(&asker);
+        assert_eq!(held(&a), (1, 1), "carried {carried}, restarted");
+        for r in &journal {
+            journal_brings(&mut a, r);
+        }
+        assert_eq!(held(&a), (1, 1), "carried {carried}, brought again");
+        let m = a.obs().consultations[0].commission.clone().unwrap();
+        assert_eq!(m.returns.len(), 2, "{m:?}");
+    }
+}
+
+/// The executor comes back to the core of its asker with two answers given
+/// elsewhere: the asker gets both, in order and once, also when the journal
+/// brought the first one before.
+#[test]
+fn a_handover_of_the_executor_brings_every_answer() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut a, _, executor, cid) = asked(&dir.path().join("core.sqlite"));
+    let mut b = Sim::with(spaced("b"), Store::memory().unwrap(), caps());
+    moves(&mut a, &mut b, "u", &executor);
+    two_answers(&mut b, &executor, &cid);
+    moves(&mut b, &mut a, "u", &executor);
+    assert_eq!(held(&a), (1, 1));
+    let all = a.obs();
+    let m = all.consultations[0].commission.clone().unwrap();
+    let texts: Vec<&str> = m
+        .returns
+        .iter()
+        .filter_map(|id| all.originals.iter().find(|o| &o.id == id))
+        .map(|o| o.text.as_str())
+        .collect();
+    assert!(texts[0].contains("first half") && texts[1].contains("second half"));
+    assert_eq!(m.state, CommissionState::Progress);
+    // And away and back again: nothing is given twice.
+    moves(&mut a, &mut b, "u", &executor);
+    moves(&mut b, &mut a, "u", &executor);
+    assert_eq!(held(&a), (1, 1));
+}
+
+/// A return its record lists and no document holds is a discrepancy.
+#[test]
+fn a_lost_return_is_a_discrepancy() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut a, _, executor, cid) = asked(&dir.path().join("core.sqlite"));
+    two_answers(&mut a, &executor, &cid);
+    let whole = a.core.export_conversation(&c("t")).unwrap();
+    let mut docs = whole.docs;
+    let lost = a.obs().consultations[0].commission.clone().unwrap().returns[0].clone();
+    docs.get_mut("original").unwrap().remove(&lost.0).unwrap();
+    let bundle = ConversationBundle::new(c("t"), docs);
+    let mut b = Sim::with(spaced("b"), Store::memory().unwrap(), caps());
+    let t = b.t();
+    b.core.import_conversation(t, &bundle).unwrap();
+    let found = b.core.verify_conversation(&bundle).unwrap();
+    assert_eq!(found, [format!("return {lost} of consultation {cid} lost")]);
 }

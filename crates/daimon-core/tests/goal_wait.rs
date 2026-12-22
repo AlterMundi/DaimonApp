@@ -79,7 +79,9 @@ fn background(s: &mut Sim, sid: &SessionId, tasks: &[&str]) {
         sid,
         AdapterEvent::Background {
             tasks,
+            ids: Vec::new(),
             ended: Vec::new(),
+            told: Vec::new(),
         },
     );
 }

@@ -25,9 +25,9 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use daimon_core::engine::{ConversationBundle, Incoming};
+use daimon_core::engine::{ConversationBundle, Incoming, return_key};
 use daimon_core::host::HostHandle;
-use daimon_core::ids::{ConsultationId, ConversationId, Timestamp};
+use daimon_core::ids::{ConsultationId, ConversationId, OriginalId, Timestamp};
 use daimon_core::model::{Audience, Author, CommissionState, InputKind, ReturnAddress, Surface};
 use daimon_core::observe::Observation;
 use daimon_engine_flag::{Admission, ConversationKey, Engine, FlagStore, JournalEntry};
@@ -349,8 +349,12 @@ pub(crate) fn apply_return(
         let answer = body["answer"].as_str().map(str::to_string);
         // One carried without a state (an earlier release) was the end.
         let state = serde_json::from_value(body["state"].clone()).unwrap_or(CommissionState::Done);
+        // The same answer may have come along in a handover meanwhile.
+        let key = body["original"]
+            .as_str()
+            .map(|o| return_key(&OriginalId::new(o)));
         return call(handle, move |core, now| {
-            core.receive_consultation_return(now, &cid, text, answer, None, state)
+            core.receive_consultation_return(now, &cid, text, answer, key, state)
         })
         .unwrap_or_else(|| Err(CoreError::Rejected("host gone".into())))
         .map(|r| r.map(|o| o.0));
@@ -871,7 +875,7 @@ pub(crate) fn run(handle: &HostHandle, config: &Config, flag: &Flag) {
             if forwarded.contains(&dedup) {
                 continue;
             }
-            let payload = json!({ "consultation": r.consultation, "text": r.text, "answer": r.answer, "state": r.state, "dedup": dedup });
+            let payload = json!({ "consultation": r.consultation, "text": r.text, "answer": r.answer, "state": r.state, "original": r.original, "dedup": dedup });
             match flag.try_admit(
                 r.conversation.as_str(),
                 EntryPoint::SessionRequest,

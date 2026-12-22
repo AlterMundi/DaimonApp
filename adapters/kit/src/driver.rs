@@ -119,6 +119,15 @@ pub enum SteerAnswer {
     Declined,
 }
 
+/// One task the harness runs in the background.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BackgroundTask {
+    /// The harness's id of it; empty where it gives none.
+    pub id: String,
+    /// How the harness describes it.
+    pub what: String,
+}
+
 /// Normalized native events.
 #[derive(Debug, Clone)]
 pub enum Native {
@@ -185,16 +194,19 @@ pub enum Native {
     /// Background work woke the native session: the tool that started it,
     /// where the harness names it.
     Woken(Option<String>),
+    /// The harness gave the model the end of this background task to read, by
+    /// its id. The core is told once the native turn that read it completed.
+    Told(String),
     /// The harness's own background work now, as it describes each task;
     /// empty when none is left. The core parks a goal that would continue
     /// while some is pending, and its end wakes the goal.
-    Background(Vec<String>),
+    Background(Vec<BackgroundTask>),
     /// One of those tasks ended, as the harness said it, and the ones left.
     TaskEnded {
         /// How it ended, named as it was described.
         ended: TaskEnded,
         /// What is left.
-        tasks: Vec<String>,
+        tasks: Vec<BackgroundTask>,
     },
     /// The native turn ended.
     Ended(End),
@@ -807,7 +819,9 @@ pub(crate) struct Driver<B: Backend> {
     /// or its stop hook).
     result_due: bool,
     /// The harness's background work as the core was last told.
-    background: Vec<String>,
+    background: Vec<BackgroundTask>,
+    /// The ended tasks the model read of in the native turn that runs.
+    told: Vec<String>,
 }
 
 /// Runs an adapter (or one of its helpers) with this backend; returns the
@@ -952,6 +966,7 @@ fn run<B: Backend>(b: B, args: Args) -> i32 {
         woken: Vec::new(),
         result_due: false,
         background: Vec::new(),
+        told: Vec::new(),
     };
     d.run()
 }
@@ -2080,19 +2095,18 @@ impl<B: Backend> Driver<B> {
             Native::Busy => self.busy = true,
             Native::Background(tasks) => {
                 if tasks != self.background {
-                    self.background.clone_from(&tasks);
-                    Kit::emit(&AdapterEvent::Background {
-                        tasks,
-                        ended: Vec::new(),
-                    });
+                    self.background = tasks;
+                    self.tell_background(Vec::new(), Vec::new());
                 }
             }
             Native::TaskEnded { ended, tasks } => {
-                self.background.clone_from(&tasks);
-                Kit::emit(&AdapterEvent::Background {
-                    tasks,
-                    ended: vec![ended],
-                });
+                self.background = tasks;
+                self.tell_background(vec![ended], Vec::new());
+            }
+            Native::Told(id) => {
+                if !self.told.contains(&id) {
+                    self.told.push(id);
+                }
             }
             Native::Woken(tool) => {
                 let turn = tool.and_then(|t| self.started_by.get(&t).cloned());
@@ -2171,6 +2185,12 @@ impl<B: Backend> Driver<B> {
                 }
             }
             Native::Ended(end) => {
+                // A turn that was cut may not have taken what it read: the
+                // core tells it then.
+                let told = std::mem::take(&mut self.told);
+                if matches!(end, End::Completed) && !told.is_empty() {
+                    self.tell_background(Vec::new(), told);
+                }
                 let of_a_turn = self.in_turn() || self.result_due;
                 self.ended(&end);
                 self.result_due = false;
@@ -2189,6 +2209,7 @@ impl<B: Backend> Driver<B> {
                 self.tools.clear();
                 self.outside_over();
                 self.woken.clear();
+                self.told.clear();
                 self.result_due = false;
             }
             // An answer for another revision than the current goal's says
@@ -2214,6 +2235,17 @@ impl<B: Backend> Driver<B> {
                 Kit::emit(&AdapterEvent::ControllerCall { call, turn, op });
             }
         }
+    }
+
+    /// The background work as it is now, and what changed of it.
+    fn tell_background(&self, ended: Vec<TaskEnded>, told: Vec<String>) {
+        let ids: Vec<String> = self.background.iter().map(|t| t.id.clone()).collect();
+        Kit::emit(&AdapterEvent::Background {
+            tasks: self.background.iter().map(|t| t.what.clone()).collect(),
+            ids,
+            ended,
+            told,
+        });
     }
 
     /// The turn's account refused its prompt before any work.

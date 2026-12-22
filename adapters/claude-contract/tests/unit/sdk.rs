@@ -60,7 +60,8 @@ fn what_a_move_cut_is_kept_and_told_by_its_own_ids() {
     assert!(text.contains("the reply you were writing"), "{text}");
     let woke: Vec<Native> = woken_by(&text).collect();
     assert!(
-        matches!(&woke[..], [Native::Woken(Some(t)), Native::Woken(None), Native::Woken(None)] if t == "toolu_1"),
+        matches!(&woke[..], [Native::Woken(Some(t)), Native::Told(a), Native::Woken(None), Native::Told(b), Native::Woken(None)]
+            if t == "toolu_1" && a == "t1" && b != a),
         "{woke:?}"
     );
 }
@@ -68,7 +69,9 @@ fn what_a_move_cut_is_kept_and_told_by_its_own_ids() {
 fn background(n: &[Native]) -> Vec<Vec<String>> {
     n.iter()
         .filter_map(|n| match n {
-            Native::Background(t) | Native::TaskEnded { tasks: t, .. } => Some(t.clone()),
+            Native::Background(t) | Native::TaskEnded { tasks: t, .. } => {
+                Some(t.iter().map(|t| t.what.clone()).collect())
+            }
             _ => None,
         })
         .collect()
@@ -369,7 +372,7 @@ fn a_tool_id_first_given_by_the_notification_is_kept() {
         "{told}"
     );
     assert!(
-        matches!(&woken_by(&told).collect::<Vec<_>>()[..], [Native::Woken(Some(t))] if t == "toolu_1")
+        matches!(&woken_by(&told).collect::<Vec<_>>()[..], [Native::Woken(Some(t)), Native::Told(id)] if t == "toolu_1" && id == "t1")
     );
     // A notification of another tool call under that id does not settle it.
     let mut other = settling_one("t2", Some("toolu_x"));
@@ -410,4 +413,28 @@ fn spaces_that_mean_something_make_another_text() {
     assert!(!echo(&["if x:\n    y()\nz()"], "if x:\n    y()\n    z()"));
     assert!(!echo(&["x()"], "    x()"));
     assert!(!echo(&["Same", "Same"], "Same"));
+}
+
+/// Two tasks described alike keep their ids, listed and ended.
+#[test]
+fn tasks_described_alike_keep_their_ids() {
+    let mut sdk = Sdk::default();
+    let task =
+        |id: &str| json!({ "task_id": id, "task_type": "local_agent", "description": "Review" });
+    let listed = sdk.background_frame(&json!({
+        "subtype": "background_tasks_changed", "tasks": [task("t1"), task("t2")],
+    }));
+    let Some(Native::Background(tasks)) = listed.last() else {
+        panic!("{listed:?}");
+    };
+    let ids: Vec<&str> = tasks.iter().map(|t| t.id.as_str()).collect();
+    assert_eq!(ids, ["t1", "t2"]);
+    let ended = sdk.background_frame(&json!({
+        "subtype": "task_notification", "task_id": "t2", "status": "completed",
+    }));
+    let Some(Native::TaskEnded { ended, tasks }) = ended.last() else {
+        panic!("{ended:?}");
+    };
+    assert_eq!(ended.id.as_deref(), Some("t2"));
+    assert_eq!(tasks[0].id, "t1");
 }

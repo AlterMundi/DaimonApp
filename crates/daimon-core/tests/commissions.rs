@@ -17,6 +17,7 @@ use daimon_core::model::{
     ReportState, Visibility,
 };
 use daimon_core::{Core, Store};
+use serde_json::json;
 
 /// The first check, in these tests.
 const CHECK: u64 = 60_000;
@@ -711,8 +712,13 @@ fn listing(wakes: bool) -> Capabilities {
 }
 
 fn tasks(s: &mut Sim, sid: &SessionId, left: &[&str], ended: Vec<TaskEnded>) {
-    let tasks = left.iter().map(|t| (*t).to_string()).collect();
-    s.event(sid, AdapterEvent::Background { tasks, ended });
+    background(s, sid, json!({ "tasks": left, "ended": ended }));
+}
+
+/// The adapter's report as it travels.
+fn background(s: &mut Sim, sid: &SessionId, mut report: serde_json::Value) {
+    report["event"] = json!("background");
+    s.event(sid, serde_json::from_value(report).unwrap());
 }
 
 fn failed(task: &str) -> TaskEnded {
@@ -721,6 +727,7 @@ fn failed(task: &str) -> TaskEnded {
         status: Some("failed".into()),
         exit_code: Some(3),
         path: Some("/tmp/out".into()),
+        ..TaskEnded::default()
     }
 }
 
@@ -760,33 +767,110 @@ fn a_task_of_the_harness_comes_back_as_a_worker_does() {
     }
 }
 
-/// The harness reopened its session for the task's end: the core does not say
-/// it again.
+/// The harness told the model of the end itself, by the task's id: the core
+/// does not say it again. A text or a turn that says nothing of it is no
+/// evidence that the model knows.
 #[test]
 fn what_the_harness_told_is_not_told_again() {
+    for told in [true, false] {
+        let mut s = with(listing(true));
+        let sid = s.conversation("c1", "alpha");
+        s.say("c1", "review it");
+        let (turn, _) = s.start(&sid);
+        let one = json!({ "tasks": ["review"], "ids": ["t1"] });
+        background(&mut s, &sid, one);
+        s.complete(&sid, &turn, "a subagent reviews it");
+        let end = json!({ "task": "review", "id": "t1", "status": "failed" });
+        background(&mut s, &sid, json!({ "tasks": [], "ended": [end] }));
+        if told {
+            background(&mut s, &sid, json!({ "tasks": [], "told": ["t1"] }));
+        }
+        s.event(
+            &sid,
+            AdapterEvent::LateText {
+                id: "l1".into(),
+                turn: Some(turn),
+                text: "Something the session wrote by itself.".into(),
+            },
+        );
+        s.advance(config().wait_background_grace_ms + 1);
+        assert_eq!(next(&mut s, &sid).is_none(), told);
+        let open = s.obs().consultations;
+        assert!(open.iter().all(|c| c.state != ConsultationState::Open));
+    }
+}
+
+/// A task that fails while a turn of the human runs that has nothing to do
+/// with it: that turn completes, and the task's result is still delivered.
+#[test]
+fn an_unrelated_turn_does_not_consume_the_end_of_a_task() {
     let mut s = with(listing(true));
     let sid = s.conversation("c1", "alpha");
     s.say("c1", "review it");
     let (turn, _) = s.start(&sid);
     tasks(&mut s, &sid, &["review"], Vec::new());
     s.complete(&sid, &turn, "a subagent reviews it");
+    s.say("c1", "what time is it?");
+    let (turn, _) = s.start(&sid);
     tasks(&mut s, &sid, &[], vec![failed("review")]);
-    s.event(
-        &sid,
-        AdapterEvent::LateText {
-            id: "l1".into(),
-            turn: Some(turn),
-            text: "The review failed.".into(),
-        },
-    );
+    s.complete(&sid, &turn, "ten past three");
+    let open = s.obs().consultations;
+    assert_eq!(open[0].state, ConsultationState::Open, "{open:?}");
     s.advance(config().wait_background_grace_ms + 1);
-    assert!(next(&mut s, &sid).is_none());
-    assert!(
-        s.obs()
-            .consultations
-            .iter()
-            .all(|c| c.state != ConsultationState::Open)
-    );
+    let (turn, input) = next(&mut s, &sid).expect("its end wakes its owner");
+    assert!(input.text.contains("exit code 3"), "{}", input.text);
+    s.complete(&sid, &turn, "it failed");
+    s.advance(config().wait_background_grace_ms + 1);
+    assert!(next(&mut s, &sid).is_none(), "once");
+}
+
+/// Two tasks described alike are two: each result is delivered once, with
+/// the harness's ids and without them.
+#[test]
+fn two_tasks_described_alike_keep_their_own_results() {
+    for ids in [true, false] {
+        let mut s = with(listing(false));
+        let sid = s.conversation("c1", "alpha");
+        s.say("c1", "two reviews");
+        let (turn, _) = s.start(&sid);
+        let id = |n: &str| if ids { json!(n) } else { json!(null) };
+        let of = |all: &[&str]| if ids { json!(all) } else { json!([]) };
+        let two = json!({ "tasks": ["review", "review"], "ids": of(&["t1", "t2"]) });
+        background(&mut s, &sid, two);
+        s.complete(&sid, &turn, "both run");
+        let ended =
+            |n: &str, status: &str| json!({ "task": "review", "id": id(n), "status": status });
+        // The first list leaves one out before the harness says how it ended.
+        let one = json!({ "tasks": ["review"], "ids": of(&["t2"]) });
+        background(&mut s, &sid, one);
+        let first =
+            json!({ "tasks": ["review"], "ids": of(&["t2"]), "ended": [ended("t1", "first")] });
+        background(&mut s, &sid, first);
+        let second = json!({ "tasks": [], "ended": [ended("t2", "second")] });
+        background(&mut s, &sid, second);
+        let mut said = Vec::new();
+        for _ in 0..4 {
+            s.advance(1);
+            while s
+                .sent
+                .iter()
+                .any(|(_, r)| matches!(r, Request::Prepare { .. }))
+            {
+                let (turn, inputs) = s.start(&sid);
+                said.extend(inputs.into_iter().map(|i| i.text));
+                s.complete(&sid, &turn, "read");
+            }
+        }
+        let count = |status: &str| {
+            let status = format!("status {status}");
+            said.iter().filter(|t| t.contains(&status)).count()
+        };
+        assert_eq!(
+            (count("first"), count("second")),
+            (1, 1),
+            "ids {ids}: {said:?}"
+        );
+    }
 }
 
 /// The harness's process went away with its task: its owner is told that too.
@@ -876,6 +960,114 @@ fn a_chain_of_workers_is_braked() {
     read.extend(next(&mut s, &sid).map(|(_, input)| input));
     let kept = read.iter().any(|i| i.text.contains("«step 4»"));
     assert!(kept, "nothing was lost: {read:?}");
+}
+
+fn goalless(on: WaitCondition, deadline_ms: Option<u64>) -> ControllerOp {
+    ControllerOp::GoalWait {
+        reason: "the answer".into(),
+        on,
+        deadline_ms,
+        every_ms: None,
+    }
+}
+
+/// So is a chain of waits: each one opened by the turn that took the end of
+/// the one before counts as an automatic turn does.
+#[test]
+fn a_chain_of_waits_without_a_goal_is_braked() {
+    let config = daimon_core::CoreConfig {
+        human_goal_limit: 4,
+        automatic_limit: 4,
+        ..config()
+    };
+    let mut s = Sim::with(config, Store::memory().unwrap(), caps());
+    let sid = s.conversation("c1", "alpha");
+    s.say("c1", "go");
+    let (mut turn, _) = s.start(&sid);
+    let mut waits = 0;
+    while waits < 9 {
+        let time = WaitCondition::Time { after_ms: 1_000 };
+        let reply = call(&mut s, &sid, Some(&turn), goalless(time, None));
+        assert!(matches!(reply, ControllerReply::Ok { .. }), "{reply:?}");
+        s.complete(&sid, &turn, "again");
+        s.advance(1_001);
+        s.advance(1);
+        match next(&mut s, &sid) {
+            Some((t, _)) => turn = t,
+            None => break,
+        }
+        waits += 1;
+    }
+    assert_eq!(waits, 4, "the limit");
+    assert!(s.obs().conversations[0].loop_paused.is_some());
+}
+
+/// A wait for a message ends with the message: at its deadline nothing says
+/// that none came.
+#[test]
+fn a_message_ends_the_wait_for_one() {
+    for comes in [true, false] {
+        let mut s = with(caps());
+        let sid = s.conversation("c1", "alpha");
+        s.say("c1", "wait for Ana");
+        let (turn, _) = s.start(&sid);
+        let op = goalless(WaitCondition::Message, Some(5_000));
+        let reply = call(&mut s, &sid, Some(&turn), op);
+        assert!(matches!(reply, ControllerReply::Ok { .. }), "{reply:?}");
+        s.complete(&sid, &turn, "waiting");
+        if comes {
+            s.say("c1", "here it is");
+            let (turn, input) = next(&mut s, &sid).unwrap();
+            assert!(input.text.contains("here it is"));
+            s.complete(&sid, &turn, "thank you");
+        }
+        s.advance(5_001);
+        s.advance(1);
+        assert_eq!(next(&mut s, &sid).is_none(), comes);
+        let all = s.obs().consultations;
+        assert!(all.iter().all(|c| c.state != ConsultationState::Open));
+    }
+}
+
+/// The end of a worker is not the message a wait is for: the wait goes on.
+#[test]
+fn a_workers_end_does_not_end_a_wait_for_a_message() {
+    let mut s = with(caps());
+    let sid = s.conversation("c1", "alpha");
+    s.say("c1", "build, and wait for Ana");
+    let (turn, _) = s.start(&sid);
+    worker(&mut s, &sid, &turn, "build", "/w/1");
+    let op = goalless(WaitCondition::Message, Some(3_600_000));
+    let reply = call(&mut s, &sid, Some(&turn), op);
+    let ControllerReply::Ok {
+        consultation: Some(wait),
+        ..
+    } = reply
+    else {
+        panic!("{reply:?}");
+    };
+    s.complete(&sid, &turn, "waiting");
+    look(&mut s, &[("/w/1", "0")]);
+    let (turn, _) = next(&mut s, &sid).expect("the build ended");
+    s.complete(&sid, &turn, "built");
+    assert!(stand(&s, wait.as_str()).1, "still open");
+}
+
+/// A commission its owner reports blocked twice is shown once; one that went
+/// on in between is shown again.
+#[test]
+fn a_blocked_commission_is_shown_once() {
+    let (mut s, asker, _, id) = asked();
+    let blocked = |s: &mut Sim| {
+        let reply = report(s, &asker, None, &id, ReportState::Blocked, "no access");
+        assert!(matches!(reply, ControllerReply::Ok { .. }), "{reply:?}");
+    };
+    blocked(&mut s);
+    blocked(&mut s);
+    assert_eq!(shown(&s, "Blocked: commission"), 1);
+    report(&mut s, &asker, None, &id, ReportState::Progress, "access");
+    blocked(&mut s);
+    assert_eq!(shown(&s, "Blocked: commission"), 2);
 }
 
 /// The documents of an earlier release open as they are, and are rewritten as

@@ -50,7 +50,7 @@ pub use control::{
 };
 pub use handover::{
     BUNDLE_FORMAT, ConversationBundle, DORMANT_HOLD, HANDOVER_HOLD, OutboundReturn, Rest,
-    WriterYield,
+    WriterYield, return_key,
 };
 pub use module::{
     BudgetCharge, MODULE_RECORD_MAX_BYTES, ModuleCommit, ModuleCommitted, ModuleExpect,
@@ -391,6 +391,8 @@ pub(crate) struct Link {
     /// The harness's own background work, as this worker last reported it
     /// (`None`: it never did).
     pub background: Option<Vec<String>>,
+    /// The harness's id of each of them, where it gives them.
+    pub task_ids: Vec<String>,
     /// The prepared turn that carries a continuity block, and the compaction
     /// it repairs (1.13): given once that turn is committed.
     pub reseed: Option<(TurnId, Timestamp)>,
@@ -874,6 +876,7 @@ impl Core {
             // Any inbound item wakes a waiting goal, except routine
             // attention (#1823): its own turn runs, and the goal still waits.
             self.inbound_arrived(&v.conversation);
+            self.message_came(&v);
         }
         self.store_original(v);
     }

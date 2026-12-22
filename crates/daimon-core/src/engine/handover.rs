@@ -28,10 +28,10 @@ use crate::events::EventKind;
 use crate::ids::{ConsultationId, ConversationId, HoldId, OriginalId, Timestamp};
 use crate::model::{
     Author, CommissionState, Consultation, ConsultationState, Delivery, DeliveryState, Hold,
-    HoldScope, ModuleRecord, Phase, SessionState,
+    HoldScope, ModuleRecord, Original, Phase, SessionState,
 };
 
-use super::Core;
+use super::{Core, turns::CORRECTIONS};
 
 /// The format name of a conversation bundle of the core.
 pub const BUNDLE_FORMAT: &str = "daimon-core-conversation/1";
@@ -145,11 +145,29 @@ pub struct OutboundReturn {
     pub answer: Option<String>,
     /// Where the commission stands after it.
     pub state: CommissionState,
-    /// The return original left in the retired copy (never run here).
+    /// The id it was first given under ([`return_key`]); the original left
+    /// in the retired copy never runs here.
     pub original: OriginalId,
 }
 
 const FOREVER_MS: u64 = u64::MAX / 4;
+
+/// What the key of a return carried from another engine starts with.
+const RETURN: &str = "return:";
+
+/// The key of a return given first under `original`, here or elsewhere.
+pub fn return_key(original: &OriginalId) -> String {
+    format!("{RETURN}{original}")
+}
+
+/// The answers a consultation gave whoever asked, oldest first.
+fn returns_of(c: &Consultation) -> Vec<OriginalId> {
+    match (&c.commission, &c.state) {
+        (Some(m), _) => m.returns.clone(),
+        (None, ConsultationState::Returned { original }) => vec![original.clone()],
+        (None, _) => Vec::new(),
+    }
+}
 
 impl Core {
     pub(crate) fn holds_owned(
@@ -543,7 +561,18 @@ impl Core {
             .values()
             .filter(|c| &c.from == conversation || &c.to == conversation)
         {
-            put("consultation", &c.id.0, serde_json::to_value(c)?);
+            let mut c = c.clone();
+            if &c.from != conversation
+                && let Some(m) = c.commission.as_mut()
+            {
+                for id in &m.returns {
+                    if let Some(o) = self.state.originals.get(id) {
+                        let text = o.text.split(CORRECTIONS).next().unwrap_or_default();
+                        m.texts.insert(id.clone(), text.to_string());
+                    }
+                }
+            }
+            put("consultation", &c.id.0, serde_json::to_value(&c)?);
         }
         if let Some(g) = self.state.goals.get(conversation) {
             put("goal", &conversation.0, serde_json::to_value(g)?);
@@ -627,6 +656,7 @@ impl Core {
             // two copies that disagree refuse the import, nothing written.
             let mut keep: Vec<(&str, String)> = Vec::new();
             let mut forward = Vec::new();
+            let mut merged = Vec::new();
             // A chain revoked by a stop on either side stays revoked whatever
             // copy is adopted (#1634).
             let mut revoked = Vec::new();
@@ -643,20 +673,24 @@ impl Core {
                 let ahead = core.reconcile(here, &theirs, &bundle.docs)?;
                 if core.requester_here("consultation", id, &conv).is_some() {
                     // Another conversation here requested it: its copy stays,
-                    // and the consulted side's answer only moves it forward.
-                    if here.last_return().is_none()
-                        && !matches!(theirs.state, ConsultationState::Expired { .. })
-                        && theirs.last_return().is_some()
-                    {
-                        let state = theirs.stand();
-                        forward.push((here.id.clone(), theirs.result, theirs.stopped_early, state));
+                    // and the consulted side's answers only move it forward:
+                    // each one it was not given yet.
+                    let fresh = core.unmatched(&theirs, &bundle.docs, here, &Docs::new());
+                    if here.state == ConsultationState::Open && !fresh.is_empty() {
+                        forward.push((theirs, fresh));
                     }
                 } else if !ahead {
                     continue;
-                } else if let Some(ret) = here.last_return() {
-                    // Answered here after the bundle was taken: the answer and
-                    // its pending return stay.
-                    keep.push(("original", ret.0.clone()));
+                } else {
+                    // Answered here after the bundle was taken: every answer
+                    // the bundle does not have stays, with its return.
+                    let extra = core.unmatched(here, &Docs::new(), &theirs, &bundle.docs);
+                    let last = here.last_return().filter(|_| here.commission.is_none());
+                    for ret in extra.iter().chain(last) {
+                        keep.push(("original", ret.0.clone()));
+                    }
+                    let earlier = theirs.commission.map_or_else(Vec::new, |m| m.returns);
+                    merged.push((here.id.clone(), [earlier, extra].concat()));
                 }
                 keep.push(("consultation", id.clone()));
             }
@@ -677,8 +711,16 @@ impl Core {
             }
             // The consulted side answered on the other engine: the return
             // is queued here for its owner, exactly as a local answer.
-            for (cid, result, stopped, state) in forward {
-                core.consultation_return(&cid, &result, stopped, state, &[]);
+            for (theirs, fresh) in forward {
+                core.forward_returns(&theirs, &fresh, &bundle.docs);
+            }
+            for (cid, returns) in merged {
+                if let Some(mut c) = core.state.consultations.get(&cid).cloned()
+                    && let Some(m) = c.commission.as_mut()
+                {
+                    m.returns = returns;
+                    core.put_consultation(c);
+                }
             }
             for cid in revoked {
                 if let Some(mut c) = core.state.consultations.get(&cid).cloned() {
@@ -709,25 +751,105 @@ impl Core {
         theirs: &Consultation,
         docs: &Docs,
     ) -> Result<bool, CoreError> {
-        // Closed goes before open, and more answers before fewer.
-        let rank = |c: &Consultation| {
+        let given = |c: &Consultation| {
             let given = c.commission.as_ref().map_or(0, |m| m.returns.len());
-            let closed = c.state != ConsultationState::Open;
-            (closed, given.max(usize::from(c.last_return().is_some())))
+            given.max(usize::from(c.last_return().is_some()))
         };
+        let closed = |c: &Consultation| c.state != ConsultationState::Open;
         let expired = |c: &Consultation| matches!(c.state, ConsultationState::Expired { .. });
-        let (ours, other) = (rank(here), rank(theirs));
+        let (ours, other) = (given(here), given(theirs));
         let same = (&here.from, &here.to, &here.original, &here.request)
             == (&theirs.from, &theirs.to, &theirs.original, &theirs.request);
-        let agree = ours.1 == 0
-            || other.1 == 0
-            || ours.1 != other.1
+        let agree = !(closed(here) && closed(theirs))
+            || ours == 0
+            || other == 0
+            || ours != other
             || (expired(here) == expired(theirs)
                 && self.answer_text(here, &Docs::new()) == self.answer_text(theirs, docs));
         if !(same && agree) {
             return Err(CoreError::ConsultationConflict(here.id.clone()));
         }
-        Ok(ours > other)
+        // Closed goes before open; of two open copies, the one with an answer
+        // the other does not have.
+        Ok(match (closed(here), closed(theirs)) {
+            (true, true) => ours > other,
+            (false, false) => !self.unmatched(here, &Docs::new(), theirs, docs).is_empty(),
+            (here, _) => here,
+        })
+    }
+
+    /// The identity a return keeps on every engine: the id it was first given
+    /// under. A copy given elsewhere is keyed by it ([`return_key`]).
+    fn first_id(&self, id: &OriginalId, docs: &Docs) -> OriginalId {
+        let there = docs.get("original").and_then(|m| m.get(&id.0));
+        let key = match there {
+            Some(o) => o["dedup"].as_str(),
+            None => self
+                .state
+                .originals
+                .get(id)
+                .and_then(|o| o.dedup.as_deref()),
+        };
+        key.and_then(|k| k.strip_prefix(RETURN))
+            .map_or_else(|| id.clone(), OriginalId::new)
+    }
+
+    /// The returns of `a` that `b` does not have, oldest first.
+    fn unmatched(
+        &self,
+        a: &Consultation,
+        a_docs: &Docs,
+        b: &Consultation,
+        b_docs: &Docs,
+    ) -> Vec<OriginalId> {
+        let had: Vec<OriginalId> = returns_of(b)
+            .iter()
+            .map(|id| self.first_id(id, b_docs))
+            .collect();
+        returns_of(a)
+            .into_iter()
+            .filter(|id| !had.contains(&self.first_id(id, a_docs)))
+            .collect()
+    }
+
+    /// The consulted side comes from the other engine with answers its owner
+    /// here was not given: each one is queued as a local answer is, in order,
+    /// and only the last one says where the commission stands.
+    fn forward_returns(&mut self, theirs: &Consultation, fresh: &[OriginalId], docs: &Docs) {
+        let cid = &theirs.id;
+        let all = returns_of(theirs);
+        for id in fresh {
+            let key = Some(return_key(&self.first_id(id, docs)));
+            let text = theirs
+                .commission
+                .as_ref()
+                .and_then(|m| m.texts.get(id).cloned());
+            if all.last() != Some(id) {
+                let text = text.unwrap_or_else(|| {
+                    "(An answer was given here, and its text did not come along.)".into()
+                });
+                self.give_result(cid, text, CommissionState::Answered, key);
+                continue;
+            }
+            let state = theirs.stand();
+            // What the turn reported goes after its answer.
+            let answer = theirs.answer.as_deref().unwrap_or_default();
+            let lines = text.as_deref().map(|t| t.strip_prefix(answer));
+            if let (Some(None), Some(text)) = (lines, &text) {
+                self.give_result(cid, text.clone(), state, key);
+                continue;
+            }
+            let stopped = theirs.stopped_early.clone();
+            let notice = stopped
+                .as_ref()
+                .map(|s| s.notice(!theirs.result.is_empty()));
+            let rest = lines.flatten().unwrap_or_default().trim();
+            let rest = notice
+                .and_then(|n| rest.strip_prefix(n.as_str()).map(str::trim))
+                .unwrap_or(rest);
+            let lines = [rest.to_string()];
+            self.consultation_return(cid, &theirs.result, stopped, state, &lines, key);
+        }
     }
 
     /// The answer a closed consultation returned, as authored: the one
@@ -894,16 +1016,36 @@ impl Core {
                 }
             }
         }
-        // The pending return of a consultation answered here after the
-        // bundle was taken stays with it.
+        // A return the record lists and nobody holds is a lost result.
+        for c in self.state.consultations.values() {
+            let listed = c.commission.as_ref().map_or(&[][..], |m| &m.returns);
+            for id in listed.iter().filter(|_| c.from == bundle.conversation) {
+                if !self.state.originals.contains_key(id) {
+                    out.push(format!("return {id} of consultation {} lost", c.id));
+                }
+            }
+        }
+        // The pending returns of a consultation answered here after the
+        // bundle was taken stay with it.
         let returns: Vec<String> = bundle
             .docs
             .get("consultation")
             .into_iter()
             .flatten()
             .filter(|(id, body)| self.ahead("consultation", id, body, &bundle.docs, true))
-            .filter_map(|(id, _)| self.state.consultations.get(&ConsultationId::new(id)))
-            .filter_map(|c| c.last_return().map(|o| o.0.clone()))
+            .filter_map(|(id, body)| {
+                let here = self.state.consultations.get(&ConsultationId::new(id))?;
+                let theirs = serde_json::from_value::<Consultation>(body.clone()).ok()?;
+                let mut kept = self.unmatched(here, &Docs::new(), &theirs, &bundle.docs);
+                kept.extend(
+                    here.last_return()
+                        .filter(|_| here.commission.is_none())
+                        .cloned(),
+                );
+                Some(kept)
+            })
+            .flatten()
+            .map(|o| o.0)
             .collect();
         for (kind, ids) in &here {
             for id in ids.keys() {
@@ -928,6 +1070,9 @@ impl Core {
                 let open = |c: &Consultation| c.last_return().is_none();
                 // A revocation the bundle carries is never missing here.
                 (here.chain_revoked || !theirs.chain_revoked)
+                    // Neither is an answer the bundle carries.
+                    && (here.state != ConsultationState::Open
+                        || self.unmatched(&theirs, docs, here, &Docs::new()).is_empty())
                     && self
                         .reconcile(here, &theirs, docs)
                         .is_ok_and(|a| a || (!strictly && (!open(here) || open(&theirs))))
@@ -1026,30 +1171,37 @@ impl Core {
     /// Returns queued here for conversations this core gave away: their
     /// owner must receive them through the ingress journal.
     pub fn outbound_returns(&self, local_owner: &str) -> Vec<OutboundReturn> {
-        self.state
+        let mut out: Vec<(&Original, OutboundReturn)> = self
+            .state
             .originals
             .values()
             .filter(|o| o.phase == Phase::Queued && self.is_retired(&o.conversation, local_owner))
             .filter(|o| matches!(o.author, Author::Conversation { .. }))
             .filter_map(|o| {
-                o.consultation.clone().map(|consultation| OutboundReturn {
+                let consultation = o.consultation.clone()?;
+                let c = self.state.consultations.get(&consultation);
+                // Only the last one says where the commission stands: an
+                // earlier one left it open.
+                let last = c.is_none_or(|c| c.last_return().is_none_or(|r| *r == o.id));
+                let state = match c {
+                    _ if !last => CommissionState::Answered,
+                    Some(c) => c.stand(),
+                    None => CommissionState::Done,
+                };
+                let ret = OutboundReturn {
                     conversation: o.conversation.clone(),
-                    answer: self
-                        .state
-                        .consultations
-                        .get(&consultation)
-                        .and_then(|c| c.answer.clone()),
-                    state: self
-                        .state
-                        .consultations
-                        .get(&consultation)
-                        .map_or(CommissionState::Done, Consultation::stand),
+                    answer: c.filter(|_| last).and_then(|c| c.answer.clone()),
+                    state,
                     consultation,
                     text: o.text.clone(),
-                    original: o.id.clone(),
-                })
+                    original: self.first_id(&o.id, &Docs::new()),
+                };
+                Some((o, ret))
             })
-            .collect()
+            .collect();
+        // Oldest first: the one that closes it comes last.
+        out.sort_by_key(|(o, _)| (o.receipts.reception, o.id.clone()));
+        out.into_iter().map(|(_, r)| r).collect()
     }
 
     /// A consultation return carried from the other engine: closes the
@@ -1057,7 +1209,8 @@ impl Core {
     /// local answer would, and keeps the answer as authored (`answer`,
     /// carried with it) on the consultation. A second delivery changes
     /// nothing. `dedup` keys the return in the same step (#1728): the
-    /// event it came from finds it again. `state`: what it says of the
+    /// event it came from finds it again, and one keyed by its first id
+    /// ([`return_key`]) is known also where it was given first. `state`: what it says of the
     /// commission; only one that closes it closes the consultation, and any
     /// other is given to its owner and leaves it open.
     pub fn receive_consultation_return(
@@ -1073,7 +1226,18 @@ impl Core {
             let Some(mut c) = core.state.consultations.get(consultation).cloned() else {
                 return Ok(None);
             };
-            if c.state != ConsultationState::Open {
+            let first = dedup.as_deref().and_then(|k| k.strip_prefix(RETURN));
+            let known = dedup
+                .as_ref()
+                .is_some_and(|k| core.state.dedup.contains_key(&(c.from.clone(), k.clone())))
+                || first.is_some_and(|id| {
+                    let id = OriginalId::new(id);
+                    core.state
+                        .originals
+                        .get(&id)
+                        .is_some_and(|o| o.conversation == c.from)
+                });
+            if c.state != ConsultationState::Open || known {
                 return Ok(None);
             }
             c.answer = answer;

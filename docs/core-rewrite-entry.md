@@ -1501,10 +1501,13 @@ somebody closes it.
   restart. Past its checks the mark is looked at once an hour, for seven days
   from the registration.
 - **The harness's own tasks** become the same record when they outlive a
-  turn. Claude reports them with status, exit code and output file, and tells
-  the model first (the core speaks only if nothing did within the grace).
-  Codex reports its subagents' turns, with their status and thread; it has
-  no exit code for them. The ACP and Antigravity adapters report nothing: the
+  turn, each one under the harness's own id, so two described alike stay two.
+  Claude reports them with status, exit code and output file, and tells the
+  model first: the core stays silent only where the notification Claude gave
+  the model names that task and the native turn that read it completed. Any
+  other turn or text is no evidence, and the core tells the end after the
+  grace. Codex reports its subagents' turns, with their status and thread; it
+  has no exit code for them, and a replaced app-server leaves none behind. The ACP and Antigravity adapters report nothing: the
   answer of `register_worker` says so, and a file mark works there.
 - **Between entries.** A report travels in the obligation ledger as an event
   of a kind both engines know (`completed` for done and declined, `progress`
@@ -1512,6 +1515,13 @@ somebody closes it.
   the old engine has no `report`: its `<daimon-result>`, or
   `final_unconfirmed` without one, is read as `done` or `answered`, and at a
   check date it is asked once more under its own key (`<consultation>~<n>`).
+  That reminder goes to the conversation that took the question, by its topic
+  id, never to whoever has the title now; if the ledger does not name one,
+  nothing is sent and the checks run out.
+- **A handover** carries every result still to be read, not only the last one.
+  A return keeps the id it was first given under on both engines, so one that
+  the journal brings too is received once. The check of an import reports a
+  return its record lists and no document holds.
 - **Rollback.** The records are optional fields of the consultation, the
   goal's wait and the original, so the earlier release opens the same store.
   There: an open commission ends at its next date with the earlier notice
@@ -1519,7 +1529,9 @@ somebody closes it.
   several conditions uses only the first, answers to reminders are not
   returned, and a record that release rewrites loses the new fields. Before
   a rollback, list the open ones (`/v1/observe`, `consultations` in state
-  `open`).
+  `open`). An answer keeps the event id the earlier release computes for it,
+  whatever its report says, so after a rollback no answer is given a second
+  time.
 
 ## Goal states and their ways out
 

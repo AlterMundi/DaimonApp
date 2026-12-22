@@ -35,8 +35,9 @@ ledger's `final_unconfirmed`, and words). The human found out by asking.
    for the commission's life; at the limit it is `blocked`, shown to the
    human and left. An unread check, or a worker of the executor for the same
    commission, puts the check off without counting it.
-6. **Workers count for the brake.** A worker registered by the turn that takes
-   the end of another counts as a continuation does. Nothing here resets the
+6. **Workers count for the brake.** A worker registered, or a wait opened with
+   no goal, by the turn that takes the end of another counts as a continuation
+   does. Nothing here resets the
    brake's counts.
 7. **The human sees, and is not asked.** Blocked commissions are shown at the
    owner's home by the notice path there is today; `tell_human` (#1867)
@@ -45,6 +46,12 @@ ledger's `final_unconfirmed`, and words). The human found out by asking.
 8. **Authority.** Registering work needs none. Its end carries what the turn
    that registered it had. A Stop of the human revokes it as it does a
    consultation's; a goal that changed meanwhile does not.
+
+9. **Each execution and each result has an identity.** A task of the harness
+   is its id, not its description; a result is the id it was first given
+   under, on every engine and through the ledger; the executor is the
+   conversation that took the question. A result counts as delivered only on
+   evidence that names it.
 
 ## Consequences
 

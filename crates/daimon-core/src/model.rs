@@ -1230,6 +1230,9 @@ pub struct Commission {
     /// harness), or what the conversation waits for.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wait: Option<Wait>,
+    /// The harness's id of its task, when this is one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task: Option<String>,
     /// The commission the worker was registered for: its end is told with it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub serves: Option<String>,
@@ -1240,6 +1243,10 @@ pub struct Commission {
     /// The results given to whoever asked, oldest first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub returns: Vec<OriginalId>,
+    /// What they said, on the copy whoever served it takes along in a
+    /// handover: the originals belong to whoever asked, who may be elsewhere.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub texts: BTreeMap<OriginalId, String>,
     /// The checks made since it was asked. Never set back: the limit holds
     /// over its whole life.
     #[serde(default, skip_serializing_if = "is_zero")]

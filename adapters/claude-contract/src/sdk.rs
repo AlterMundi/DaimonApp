@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use daimon_adapter_kit::{
-    End, Kit, Msg, Native, OpenReq, Picture, Proc, SteerAnswer, Waited, bridge,
+    BackgroundTask, End, Kit, Msg, Native, OpenReq, Picture, Proc, SteerAnswer, Waited, bridge,
 };
 use daimon_core::contract::TaskEnded;
 use daimon_core::ids::{AttemptId, ConversationId};
@@ -19,19 +19,23 @@ use crate::pool::{Cut, Pool, Refusal, Session, Taken};
 use crate::transcript;
 
 /// The background work a prompt of the harness's own reports: one wake for
-/// each `<task-notification>`, by its tool call where it names one.
+/// each `<task-notification>`, by its tool call where it names one, and the
+/// task the model reads there that it ended.
 fn woken_by(prompt: &str) -> impl Iterator<Item = Native> {
     const TAG: &str = "<task-notification>";
+    fn named(one: &str, (open, close): (&str, &str)) -> Option<String> {
+        let (id, _) = one.split_once(open)?.1.split_once(close)?;
+        Some(id.trim().to_string()).filter(|id| !id.is_empty())
+    }
     prompt
         .trim_start()
         .strip_prefix(TAG)
         .into_iter()
         .flat_map(|all| all.split(TAG))
-        .map(|one| {
-            let tool = one
-                .split_once("<tool-use-id>")
-                .and_then(|(_, rest)| rest.split_once("</tool-use-id>"));
-            Native::Woken(tool.map(|(id, _)| id.trim().to_string()))
+        .flat_map(|one| {
+            let tool = named(one, ("<tool-use-id>", "</tool-use-id>"));
+            let task = named(one, ("<task-id>", "</task-id>"));
+            std::iter::once(Native::Woken(tool)).chain(task.map(Native::Told))
         })
 }
 
@@ -81,7 +85,7 @@ const OVER: usize = 50;
 
 /// How a task ended, by Claude's notification: its status, the exit code its
 /// summary gives ("... completed (exit code 0)") and its output file.
-fn task_ended(task: String, v: &Value) -> TaskEnded {
+fn task_ended(task: Task, v: &Value) -> TaskEnded {
     let given = |k: &str| v[k].as_str().filter(|s| !s.is_empty()).map(String::from);
     let exit_code = given("summary").and_then(|s| {
         let (_, after) = s.rsplit_once("exit code ")?;
@@ -92,7 +96,8 @@ fn task_ended(task: String, v: &Value) -> TaskEnded {
         n.parse().ok()
     });
     TaskEnded {
-        task,
+        task: task.described,
+        id: Some(task.id),
         status: given("status"),
         exit_code,
         path: given("output_file"),
@@ -544,7 +549,7 @@ impl Sdk {
         });
         if let Some(task) = task {
             out.push(Native::TaskEnded {
-                ended: task_ended(task.described, v),
+                ended: task_ended(task, v),
                 tasks: self.tasks(),
             });
         }
@@ -552,10 +557,17 @@ impl Sdk {
     }
 
     /// The background tasks, as the core is told of them.
-    fn tasks(&self) -> Vec<String> {
+    fn tasks(&self) -> Vec<BackgroundTask> {
         self.background
             .iter()
-            .map(|t| t.described.clone())
+            .map(|t| BackgroundTask {
+                // One Claude gave no id is known by its place in one list only.
+                id: Some(&t.id)
+                    .filter(|id| !id.starts_with('#'))
+                    .cloned()
+                    .unwrap_or_default(),
+                what: t.described.clone(),
+            })
             .collect()
     }
 

@@ -24,8 +24,8 @@ use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
 
 use daimon_adapter_kit::{
-    Args, Backend, CONTROLLER, End, Kit, Native, Offer, OpenReq, Picture, Proc, SteerAnswer,
-    Transport, bridge,
+    Args, Backend, BackgroundTask, CONTROLLER, End, Kit, Native, Offer, OpenReq, Picture, Proc,
+    SteerAnswer, Transport, bridge,
 };
 use daimon_core::contract::{
     BackgroundSupport, Capabilities, ControllerOp, GoalView, InterruptSupport, NativeGoal,
@@ -366,6 +366,7 @@ impl Codex {
         }
         let ended = TaskEnded {
             task: s.called(id),
+            id: Some(id.to_string()),
             status: p["turn"]["status"].as_str().map(String::from),
             exit_code: None,
             path: s.path.clone(),
@@ -377,12 +378,46 @@ impl Codex {
     }
 
     /// The subagents at work, as the core is told of them.
-    fn running(&self) -> Vec<String> {
+    fn running(&self) -> Vec<BackgroundTask> {
         self.subagents
             .iter()
             .filter(|(_, s)| s.runs)
-            .map(|(id, s)| s.called(id))
+            .map(|(id, s)| BackgroundTask {
+                id: id.clone(),
+                what: s.called(id),
+            })
             .collect()
+    }
+
+    /// The app-server is this process from now on. The subagents of an earlier
+    /// one ended with it; the core is told when its exit is read
+    /// ([`Codex::process_ended`]), which may be after this.
+    fn runs_on(&mut self, proc: Option<Proc>) {
+        self.proc = proc;
+        self.subagents.clear();
+    }
+
+    /// The exit of a process of the app-server was read.
+    fn process_ended(&mut self, generation: u64) -> Vec<Native> {
+        if self
+            .proc
+            .as_ref()
+            .is_some_and(|p| p.generation == generation)
+        {
+            self.proc = None;
+            // Its subagents ended with it.
+            let ran = !self.running().is_empty();
+            self.subagents.clear();
+            let mut out = Vec::new();
+            if ran {
+                out.push(Native::Background(Vec::new()));
+            }
+            out.push(Native::Gone);
+            return out;
+        }
+        // One that was replaced before its exit was read: what runs is what
+        // the new process runs.
+        vec![Native::Background(self.running())]
     }
 
     /// What one frame of the app-server of this generation says.
@@ -817,7 +852,7 @@ impl Codex {
         kit.rpc(&mut p, "initialize", &json!({ "clientInfo": { "name": "daimon-core", "version": env!("CARGO_PKG_VERSION") }, "capabilities": { "experimentalApi": true } }), START)
             .map_err(|e| format!("initialize: {e}"))?;
         p.send(&json!({ "jsonrpc": "2.0", "method": "initialized" }));
-        self.proc = Some(p);
+        self.runs_on(Some(p));
         // A goal write to an earlier process will never be answered.
         self.goal_inflight = false;
         self.trust_hook(kit, cwd);
@@ -1066,23 +1101,7 @@ impl Backend for Codex {
     }
 
     fn exited(&mut self, _kit: &mut Kit, generation: u64) -> Vec<Native> {
-        if self
-            .proc
-            .as_ref()
-            .is_some_and(|p| p.generation == generation)
-        {
-            self.proc = None;
-            // Its subagents ended with it.
-            let ran = !self.running().is_empty();
-            self.subagents.clear();
-            let mut out = Vec::new();
-            if ran {
-                out.push(Native::Background(Vec::new()));
-            }
-            out.push(Native::Gone);
-            return out;
-        }
-        Vec::new()
+        self.process_ended(generation)
     }
 
     fn relocate(&mut self, kit: &mut Kit, workspace: &str) -> Result<(), String> {
@@ -1474,7 +1493,7 @@ mod tests {
         // Its activity keeps the turn at work, as Claude's subagent frames.
         assert!(out.iter().any(|n| matches!(n, Native::Busy)));
         // Each of its turns is work the core knows of, and so is its end.
-        let work: Vec<(Vec<String>, Option<TaskEnded>)> = out
+        let work: Vec<(Vec<BackgroundTask>, Option<TaskEnded>)> = out
             .iter()
             .filter_map(|n| match n {
                 Native::Background(tasks) => Some((tasks.clone(), None)),
@@ -1485,11 +1504,38 @@ mod tests {
         let name = format!("subagent {sub}");
         let ended = TaskEnded {
             task: name.clone(),
+            id: Some(sub.into()),
             status: Some("completed".into()),
             ..TaskEnded::default()
         };
-        let once = [(vec![name], None), (Vec::new(), Some(ended))];
+        let task = BackgroundTask {
+            id: sub.into(),
+            what: name,
+        };
+        let once = [(vec![task], None), (Vec::new(), Some(ended))];
         assert_eq!(work, [once.clone(), once].concat());
+    }
+
+    /// The dead process was replaced before its exit was read: its subagents
+    /// are gone, and the core is told once that exit comes.
+    #[test]
+    fn a_replaced_process_leaves_no_subagent_behind() {
+        let mut c = Codex {
+            thread: "root".into(),
+            ..Codex::default()
+        };
+        let started = json!({ "method": "turn/started", "params": {
+            "threadId": "sub", "turn": { "id": "s1", "status": "inProgress", "items": [] } } });
+        c.frame(&started);
+        assert_eq!(c.running().len(), 1);
+        c.runs_on(None);
+        let told = c.process_ended(1);
+        assert!(
+            told.iter()
+                .any(|n| matches!(n, Native::Background(t) if t.is_empty())),
+            "{told:?}"
+        );
+        assert!(c.running().is_empty());
     }
 
     /// The account's notifications name no thread, and a notification before

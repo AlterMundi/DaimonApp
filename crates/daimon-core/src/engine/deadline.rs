@@ -140,7 +140,14 @@ impl Core {
             match request {
                 Some(cid) => {
                     let (state, lines) = self.said_of(&cid, oid, turn, parts);
-                    self.consultation_return(&cid, parts, Some(stopped.clone()), state, &lines);
+                    self.consultation_return(
+                        &cid,
+                        parts,
+                        Some(stopped.clone()),
+                        state,
+                        &lines,
+                        None,
+                    );
                 }
                 None => own.push(oid.clone()),
             }

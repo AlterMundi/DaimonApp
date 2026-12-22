@@ -598,8 +598,22 @@
               "const": "background",
               "type": "string"
             },
+            "ids": {
+              "description": "The id of each of `tasks`, in the same order (1.14): two tasks may\nbe described alike. Empty where the harness gives none.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
             "tasks": {
               "description": "The pending tasks, as the harness describes them.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "told": {
+              "description": "The ids of those whose end the harness itself told the model, in a\nnative turn that then completed (1.14). The core tells the others.",
               "items": {
                 "type": "string"
               },
@@ -2462,6 +2476,13 @@
           "format": "int32",
           "type": [
             "integer",
+            "null"
+          ]
+        },
+        "id": {
+          "description": "Its id, as among the pending ones.",
+          "type": [
+            "string",
             "null"
           ]
         },
