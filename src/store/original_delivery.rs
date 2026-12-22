@@ -1313,6 +1313,139 @@ mod tests {
         Ok(())
     }
 
+    /// The move's closing act (scripts/continuity_close.py, #1883) writes the
+    /// owner retirement form on a kept-unsent original. This engine's own
+    /// reader and every path of it treat the closed row as finished, unsent
+    /// and not retried, also after the store is opened again (a restart), and
+    /// a reader listing the topic's instructions reads it. The act is run as
+    /// the operator runs it, on this store file, under a flag store whose
+    /// handover is at `writer_yielded`.
+    #[test]
+    fn the_moves_closing_act_leaves_a_row_this_engine_reads_and_never_runs() -> Result<()> {
+        use super::super::late_originals::LateWindow;
+        use sha2::{Digest, Sha256};
+        let (file, store, key, session) = fixture_store()?;
+        let cutoff = store.original_delivery_cutoff(None)?;
+        let later = (Utc::now() + Duration::hours(1)).to_rfc3339();
+        let late = || LateWindow {
+            since: None,
+            before: &later,
+        };
+        let (held, local) = routed_original(&store, key, session, 81)?;
+        store.finish_routed_portable(
+            &held,
+            local,
+            &json!({"phase":"not_submitted","contextUnavailable":true}),
+            None,
+            None,
+        )?;
+        // Also the carrier of a late packet (as Wiggle's packet is): due for
+        // redelivery until the act closes it.
+        store.conn.lock().unwrap().execute(
+            "INSERT INTO late_original_packets(id,human_id,session_id,instruction,originals,mode,created_at)
+             VALUES('p1',100,?1,?2,'[]','m','t')",
+            params![session, held.id],
+        )?;
+        assert!(
+            store
+                .late_packets_unsent(100)?
+                .iter()
+                .any(|(id, _)| *id == held.id)
+        );
+        let (doc, phase): (String, String) = store.conn.lock().unwrap().query_row(
+            "SELECT doc, phase FROM interaction_instructions WHERE id=?1",
+            [&held.id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        assert_eq!(phase, "retained_unsent");
+        assert!(
+            store
+                .original_delivery_candidates(100, &cutoff, None, 16)?
+                .iter()
+                .any(|c| c.id == held.id)
+        );
+
+        let dir = tempfile::tempdir()?;
+        let flag = dir.path().join("flag.sqlite");
+        drop(daimon_engine_flag::FlagStore::open(&flag)?);
+        rusqlite::Connection::open(&flag)?.execute(
+            "INSERT INTO handovers(id,conversation,from_engine,to_engine,expected_revision,step,lease_until,started_at)
+             VALUES('h1','100:7','old','new',0,'writer_yielded',?1,0)",
+            [i64::MAX],
+        )?;
+        let pending = dir.path().join("pending.json");
+        std::fs::write(
+            &pending,
+            json!({"key":"100:7","chat":100,"thread":7,"pending":[{
+                "table":"interaction_instructions","key_column":"id","key":held.id,"column":"phase",
+                "state":"retained_unsent","session":session,
+                "doc_sha256":format!("{:x}", Sha256::digest(doc.as_bytes()))}]})
+            .to_string(),
+        )?;
+        let record = dir.path().join("closed.json");
+        let script =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/continuity_close.py");
+        let out = std::process::Command::new("python3")
+            .arg("-I")
+            .arg(&script)
+            .arg("close")
+            .arg(file.path())
+            .arg(&pending)
+            .arg(&record)
+            .arg(&flag)
+            .output()?;
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+
+        let check = |store: &Store| -> Result<()> {
+            // The deserializer reads it: terminal, with the move's receipt.
+            let kept = store.interaction_instruction(&held.id, 100)?.unwrap();
+            assert_eq!(kept.phase, TransportPhase::Cancelled);
+            assert_eq!(kept.text, held.text);
+            let receipt = kept.owner_retirement.as_ref().unwrap();
+            assert_eq!(receipt["kind"], "closed_by_move");
+            assert_eq!(receipt["previous_phase"], "retained_unsent");
+            // A reader of the topic's instructions reads every row.
+            assert!(
+                store
+                    .interaction_recent(100, key)?
+                    .iter()
+                    .any(|i| i.id == held.id)
+            );
+            assert!(store.interaction_for_update(81, key, 100)?.is_some());
+            // No delivery, recovery or late-packet path selects it.
+            assert!(
+                store
+                    .original_delivery_candidates(100, &cutoff, None, 16)?
+                    .iter()
+                    .all(|c| c.id != held.id)
+            );
+            assert!(store.late_original_sessions(100, late())?.is_empty());
+            assert!(store.late_originals(100, session, late())?.is_empty());
+            assert!(!store.original_delivery_requeue_conversation(&held.id, 100)?);
+            assert!(store.late_packets_unsent(100)?.is_empty());
+            assert!(!store.late_packet_requeue(&held.id, 100)?);
+            assert!(!store.interaction_recover(&held.id, 100, None)?);
+            assert!(!store.interaction_recover_telegram_owner(&held.id, 100)?);
+            assert!(!store.interaction_cancel_unsent(&held.id, 100)?);
+            let status = store.original_delivery_status(&held.id, 100)?;
+            assert_eq!(status["incorporation"]["state"], "cancelled");
+            assert_eq!(status["next_action"], "none");
+            // The owner's own retirement does not take it over.
+            assert!(store.original_owner_retire_unsent(&held.id, 100).is_err());
+            Ok(())
+        };
+        check(&store)?;
+        // A restart: the store opened again by the next instance.
+        drop(store);
+        let again = Store::open(file.path(), &[100, 101], &super::super::tests::defaults())?;
+        check(&again)?;
+        Ok(())
+    }
+
     #[test]
     fn backfill_selects_the_earlier_of_activation_and_the_owner_instant() -> Result<()> {
         let file = tempfile::NamedTempFile::new()?;

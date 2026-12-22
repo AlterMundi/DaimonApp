@@ -4,7 +4,15 @@
 //! ```text
 //! daimon-continuity-bridge to-core M1.json.gz KEY HARNESS BEING EMBODIMENT [FILES_DIR] > core.json
 //! daimon-continuity-bridge to-old CORE.json BASE_M1.json.gz OUT_M1.json.gz  > carry.json
+//! daimon-continuity-bridge pending M1.json.gz             > pending.json
+//! daimon-continuity-bridge closing-message M1.json.gz          > closing.json
 //! ```
+//!
+//! `pending` lists what is still to be done in the old store (the move
+//! refuses while any is left); the closing act (`scripts/continuity_close.py`)
+//! closes exactly those rows. `closing-message` gives the message the moved
+//! conversation gets and the sessions' and modules' list (`text`,
+//! `internal`).
 
 #![forbid(unsafe_code)]
 
@@ -67,6 +75,19 @@ fn run(args: &[String]) -> Result<Value, String> {
                 json!({ "carry": rollback.carry, "carry_web": rollback.carry_web,
                 "carry_instructions": rollback.carry_instructions }),
             )
+        }
+        "pending" => {
+            let m1 = read_m1(arg(args, 1)?)?;
+            Ok(
+                json!({"key": format!("{}:{}", m1["conversation"]["chat"], m1["conversation"]["thread"]),
+                      "chat": m1["conversation"]["chat"], "thread": m1["conversation"]["thread"],
+                      "pending": daimon_continuity_bridge::pending(&m1)}),
+            )
+        }
+        "closing-message" => {
+            let m1 = read_m1(arg(args, 1)?)?;
+            let c = daimon_continuity_bridge::closing_message(&m1);
+            Ok(json!({"text": c.text, "internal": c.internal}))
         }
         other => Err(format!("unknown command {other}")),
     }

@@ -1,0 +1,359 @@
+//! The one message a moved conversation gets when the move ends
+//! (`SabioFable`'s ruling on #1883, B): what did not end well in the old
+//! engine, from the same classification as the import ([`inventory`]). In
+//! Spanish, plain, without promising more than the record says: answered
+//! ones are "cerrados", never "entregados"; nothing is redone on its own.
+//!
+//! - First, a person's Telegram message the closing act closed unanswered,
+//!   with its words, as old and not run.
+//! - Then each request of a person (or of an unknown author) that did not
+//!   end with an answer: its date in Córdoba time, who by its label, one
+//!   line of what it was, and "no sé si se hizo" or "se cortó".
+//!   Consecutive ones of the same day, author and state with no text of
+//!   their own (a voice note, a photo, a file) share one line with a count.
+//! - Requests of sessions and modules as a count; their list goes apart
+//!   and is offered, never named by a path (the person is on another host).
+//!   Every one is counted. One that carries a message told first (the
+//!   late packet the old engine packed it into) is said to carry it, only
+//!   by the recorded link between the packet and its originals (never by
+//!   matching words): with no recorded link, nothing carries anything.
+
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
+
+use serde_json::Value;
+
+use super::inventory::{Entry, Label, inventory};
+use super::{parsed, table_rows, text};
+
+/// The recorded links of late packets: (packet instruction, original
+/// instruction), where the packet's row lists the original among its
+/// originals, of the same session, and the original's `late_context`
+/// names that packet and its instruction. Anything less is no link.
+fn late_links(m1: &Value) -> Vec<(String, String)> {
+    let docs: BTreeMap<String, (Value, Value)> = table_rows(m1, "interaction_instructions")
+        .into_iter()
+        .map(|i| {
+            (
+                text(i.get("id")),
+                (
+                    parsed(i.get("doc")),
+                    i.get("session_id").cloned().unwrap_or(Value::Null),
+                ),
+            )
+        })
+        .collect();
+    let mut out = Vec::new();
+    for p in table_rows(m1, "late_original_packets") {
+        let (packet, carrier) = (text(p.get("id")), text(p.get("instruction")));
+        let session = p.get("session_id").cloned().unwrap_or(Value::Null);
+        let originals = parsed(p.get("originals"));
+        for o in originals
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+        {
+            let Some((doc, own)) = docs.get(o) else {
+                continue;
+            };
+            let late = &doc["late_context"];
+            if *own == session
+                && docs.get(&carrier).is_some_and(|(_, s)| *s == session)
+                && late["packet"].as_str() == Some(packet.as_str())
+                && late["instruction"].as_str() == Some(carrier.as_str())
+            {
+                out.push((carrier.clone(), o.to_string()));
+            }
+        }
+    }
+    out
+}
+
+fn instruction_key(e: &Entry) -> Option<&str> {
+    (e.row.table == "interaction_instructions")
+        .then(|| e.row.key.as_str())
+        .flatten()
+}
+
+/// The closing message and the list that goes apart.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Closing {
+    /// The message, in Spanish.
+    pub text: String,
+    /// Sessions' and modules' requests that did not end with an answer, one
+    /// per line (date | who | state | what).
+    pub internal: String,
+}
+
+/// Córdoba is UTC-3 all year.
+const CORDOBA: i64 = -3 * 3600;
+
+/// A Unix time in milliseconds as `DD/MM/YYYY HH:MM` in Córdoba (H.
+/// Hinnant's civil date from days); None for 0, "not recorded".
+fn cordoba(ms: u64) -> Option<String> {
+    if ms == 0 {
+        return None;
+    }
+    let secs = i64::try_from(ms / 1000).ok()? + CORDOBA;
+    let (days, rem) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    Some(format!(
+        "{d:02}/{m:02}/{y:04} {:02}:{:02}",
+        rem / 3600,
+        rem % 3600 / 60
+    ))
+}
+
+fn when(e: &Entry) -> String {
+    cordoba(e.written).unwrap_or_else(|| "fecha no registrada".into())
+}
+
+fn who(label: &Label) -> String {
+    match label {
+        Label::Paired { .. } => "vos".into(),
+        Label::Person { human } => format!("otra persona ({human})"),
+        Label::Unknown => "autor desconocido".into(),
+        other => other.seed_name(),
+    }
+}
+
+/// The state said plainly.
+fn said(state: &str) -> &'static str {
+    match state {
+        "uncertain" => "no sé si se hizo",
+        "closed" => "se cortó: cerrado por la mudanza, sin procesar",
+        _ => "se cortó",
+    }
+}
+
+/// What a request with no text of its own was, singular and plural.
+fn wordless(e: &Entry) -> (&'static str, &'static str) {
+    match e.carried {
+        Some("voice") => ("un audio", "audios"),
+        Some("photo") => ("una foto", "fotos"),
+        Some("document") => ("un archivo", "archivos"),
+        _ => ("sin texto", "mensajes sin texto"),
+    }
+}
+
+/// The first line of its own text, if it has any.
+fn own_line(e: &Entry) -> Option<&str> {
+    e.text.lines().map(str::trim).find(|l| !l.is_empty())
+}
+
+fn line(e: &Entry) -> String {
+    let none = format!("({})", wordless(e).0);
+    let first = own_line(e).unwrap_or(&none);
+    let mut out: String = first.chars().take(100).collect();
+    if first.chars().count() > 100 {
+        out.push('…');
+    }
+    out
+}
+
+/// The day of a request (`DD/MM/YYYY`), for grouping.
+fn day(e: &Entry) -> Option<String> {
+    cordoba(e.written).map(|w| w[..10].to_string())
+}
+
+/// The people's lines: one per request, except consecutive ones of the
+/// same day, author and state with no text of their own and of the same
+/// kind, which share one line with a count.
+fn people_lines(people: &[&&Entry]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < people.len() {
+        let e = people[i];
+        let mut j = i + 1;
+        if own_line(e).is_none() && day(e).is_some() {
+            while j < people.len() {
+                let f = people[j];
+                let same = own_line(f).is_none()
+                    && day(f) == day(e)
+                    && f.label == e.label
+                    && f.state == e.state
+                    && wordless(f) == wordless(e);
+                if !same {
+                    break;
+                }
+                j += 1;
+            }
+        }
+        if j - i > 1 {
+            let last = when(people[j - 1]);
+            out.push(format!(
+                "- {} a {}, {}: {} {} — {}.",
+                when(e),
+                &last[11..],
+                who(&e.label),
+                j - i,
+                wordless(e).1,
+                said(e.state)
+            ));
+        } else {
+            out.push(format!(
+                "- {}, {}: {} — {}.",
+                when(e),
+                who(&e.label),
+                line(e),
+                said(e.state)
+            ));
+        }
+        i = j;
+    }
+    out
+}
+
+/// The closing message of a bundle exported after the closing act.
+#[must_use]
+pub fn closing_message(m1: &Value) -> Closing {
+    let inv = inventory(m1);
+    // A Telegram update the old engine turned into an instruction is told
+    // once, as that instruction.
+    let dispatched: Vec<i64> = inv
+        .entries
+        .values()
+        .filter(|e| e.origin == "instruction")
+        .filter_map(|e| e.update)
+        .collect();
+    let mut entries: Vec<&Entry> = inv
+        .entries
+        .values()
+        .filter(|e| {
+            e.origin != "telegram update" || !e.update.is_some_and(|u| dispatched.contains(&u))
+        })
+        .collect();
+    entries.sort_by_key(|e| e.written);
+    let open = |e: &&&Entry| e.state != "settled";
+    let unanswered: Vec<&&Entry> = entries
+        .iter()
+        .filter(|e| {
+            e.state == "closed"
+                && e.telegram
+                && !matches!(e.label, Label::Record { .. } | Label::Producer(_))
+        })
+        .collect();
+    let people: Vec<&&Entry> = entries
+        .iter()
+        .filter(open)
+        .filter(|e| !matches!(e.label, Label::Record { .. } | Label::Producer(_)))
+        .filter(|e| !(e.state == "closed" && e.telegram))
+        .collect();
+    let internal: Vec<&&Entry> = entries
+        .iter()
+        .filter(open)
+        .filter(|e| matches!(e.label, Label::Record { .. } | Label::Producer(_)))
+        .collect();
+    // A session's or module's request that carries a message told above:
+    // only by the recorded link of a late packet to its originals.
+    let links = late_links(m1);
+    let told: Vec<&str> = unanswered
+        .iter()
+        .filter_map(|e| instruction_key(e))
+        .collect();
+    let carries = |e: &Entry| {
+        instruction_key(e).is_some_and(|k| {
+            links
+                .iter()
+                .any(|(c, o)| c == k && told.contains(&o.as_str()))
+        })
+    };
+    let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+    for e in inv.entries.values() {
+        *counts.entry(e.state).or_insert(0) += 1;
+    }
+    let mut text = String::from(
+        "Este tema ya funciona en el motor nuevo. Antes de mudarlo cerré en el motor viejo lo que había quedado pendiente, sin procesarlo. No rehago nada por mi cuenta: decime qué querés retomar.",
+    );
+    for e in &unanswered {
+        let _ = write!(
+            text,
+            "\n\nMensaje que quedó sin responder ({}, {}). Es anterior a la mudanza y no lo ejecuté:\n«{}»",
+            when(e),
+            who(&e.label),
+            e.text.trim()
+        );
+    }
+    if !people.is_empty() {
+        text.push_str("\n\nPedidos de personas que no terminaron con una respuesta:");
+        for l in people_lines(&people) {
+            text.push('\n');
+            text.push_str(&l);
+        }
+    }
+    if !internal.is_empty() {
+        let closed = internal.iter().filter(|e| e.state == "closed").count();
+        let carrying = internal.iter().filter(|e| carries(e)).count();
+        let mut notes = Vec::new();
+        if closed > 0 {
+            notes.push(format!("{closed} cerrados por la mudanza, sin procesar"));
+        }
+        match carrying {
+            0 => {}
+            1 => notes.push("uno de ellos lleva el mensaje de arriba".into()),
+            n => notes.push(format!("{n} de ellos llevan mensajes de arriba")),
+        }
+        let _ = write!(
+            text,
+            "\n\nPedidos de sesiones y módulos que no terminaron con una respuesta: {}{}. Si querés, te paso la lista.",
+            internal.len(),
+            if notes.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", notes.join("; "))
+            }
+        );
+    }
+    let n = |k: &str| counts.get(k).copied().unwrap_or(0);
+    // Closed with its answer recorded, or only closed: an update the old
+    // engine `handled` (dispatched) or an input or return it `routed` has
+    // no answer of its own recorded here (`SabioAstra`'s r3).
+    let routed = inv
+        .entries
+        .values()
+        .filter(|e| e.state == "settled" && matches!(e.old_state.as_str(), "handled" | "routed"))
+        .count();
+    let answered = n("settled") - routed;
+    let _ = write!(
+        text,
+        "\n\nEn total, de {} registros: {} cerrados con respuesta registrada en el motor viejo, {}{} que no sé si se hicieron, {} que se cortaron y {} cerrados por la mudanza sin procesar.",
+        inv.entries.len(),
+        answered,
+        if routed > 0 {
+            format!("{routed} cerrados, ")
+        } else {
+            String::new()
+        },
+        n("uncertain"),
+        n("interrupted") + n("refused"),
+        n("closed")
+    );
+    let mut list_text = String::new();
+    for e in &internal {
+        let _ = writeln!(
+            list_text,
+            "{} | {} | {} | {}",
+            when(e),
+            who(&e.label),
+            if carries(e) {
+                format!("lleva el mensaje de arriba; {}", said(e.state))
+            } else {
+                said(e.state).to_string()
+            },
+            line(e)
+        );
+    }
+    Closing {
+        text,
+        internal: list_text,
+    }
+}
