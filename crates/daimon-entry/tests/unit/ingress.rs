@@ -677,3 +677,78 @@ fn an_author_the_door_did_not_carry_is_presumed() {
     u["message"]["from"] = Value::Null;
     assert_eq!(evidence_of(&original(EntryPoint::Telegram, u)), PRESUMED);
 }
+
+/// The owner's sleep harvest (DMK session harvest): a closed-list module,
+/// accepted only through the owner socket entry point. Its question is
+/// routine attention (it never lifts a goal's brake) and its answer is
+/// internal: no person's surface is addressed, so nothing is published as
+/// if someone had asked.
+#[test]
+fn a_harvest_question_is_the_harvests_routine_and_internal() {
+    let payload =
+        json!({"module": "harvest", "text": "What did you learn?", "dedup": "harvest:r1"});
+    let Item::Original(o) = item(
+        &config(),
+        &entry(
+            EntryPoint::OwnerSocket,
+            IngressKind::Return,
+            payload.clone(),
+        ),
+    ) else {
+        panic!("not an original")
+    };
+    assert_eq!(
+        o.author,
+        Author::Module {
+            name: "harvest".into()
+        }
+    );
+    assert_eq!(o.wake, WakeClass::Routine);
+    assert_eq!(o.surface, Surface::Internal);
+    assert_eq!(o.return_address.surface, Surface::Internal);
+    assert_eq!(o.return_address.message, None);
+    assert_eq!(o.dedup.as_deref(), Some("harvest:r1"));
+    // The name is not taken from any other entry point: there it is an
+    // ordinary return, never the harvest's.
+    for other in [
+        EntryPoint::Alert,
+        EntryPoint::Mailbox,
+        EntryPoint::Heartbeat,
+        EntryPoint::Web,
+        EntryPoint::SessionRequest,
+        EntryPoint::A2a,
+    ] {
+        let Item::Original(o) = item(
+            &config(),
+            &entry(other, IngressKind::Return, payload.clone()),
+        ) else {
+            panic!("not an original")
+        };
+        assert_eq!(
+            o.author,
+            Author::Module {
+                name: "return".into()
+            },
+            "{other:?}"
+        );
+        assert_eq!(o.return_address.surface, Surface::Internal, "{other:?}");
+    }
+    // Any other name through the owner socket is a plain return, not routine.
+    let Item::Original(o) = item(
+        &config(),
+        &entry(
+            EntryPoint::OwnerSocket,
+            IngressKind::Return,
+            json!({"module": "Harvest", "text": "x", "dedup": "x:1"}),
+        ),
+    ) else {
+        panic!("not an original")
+    };
+    assert_eq!(
+        o.author,
+        Author::Module {
+            name: "return".into()
+        }
+    );
+    assert_eq!(o.wake, WakeClass::Evidence);
+}
