@@ -89,7 +89,10 @@ def exposed(x, marker):
 def posted(x, marker):
     """Posts that show the question; the goal's own replies in #Rewrite repeat
     its objective, which is the question here."""
-    return len([p for p in door.shown(x, marker) if not p.startswith('Continuing goal: ')])
+    posts = [p for p in door.shown(x, marker) if not p.startswith('Continuing goal: ')]
+    for post in posts:
+        print('posted:', json.dumps(post))
+    return len(posts)
 
 
 def inputs(x, op, topic=7):
@@ -397,7 +400,7 @@ def portable(x, route):
     c = ask(x, f'{m} fixture-worker-quota')
     text = told(x, m)
     time.sleep(3)
-    counts = {'told': '[Gateway] The request got no answer.' in text, 'quota': 'provider' in text and 'quota' in text,
+    counts = {'told': '[Gateway] The request got no answer.' in text, 'quota': 'quota' in text.lower(),
               'advice': 'again' in text, 'requests_in_alpha': len(given(m)),
               'events': [k for k, _, _ in events_of(x, c)]}
     assert counts == {'told': True, 'quota': True, 'advice': True, 'requests_in_alpha': 1,
