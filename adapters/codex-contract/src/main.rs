@@ -196,12 +196,17 @@ fn same(read: &Value, server: &Server) -> bool {
 }
 
 /// The report of Codex's own answer to `skills/list`. With the owner's list
-/// the plugins are off, and their skills with them.
+/// the plugins are off, and their skills with them. A failure is named by its
+/// code alone: Codex's words and data may hold anything.
 fn skills(listed: Result<Value, Value>, plugins: bool) -> Value {
     let listed = match listed {
         Ok(listed) if listed["data"].is_array() => listed,
-        Ok(_) => return json!({ "harness": "codex", "error": "skills/list: no list" }),
-        Err(e) => return json!({ "harness": "codex", "error": format!("skills/list: {e}") }),
+        Ok(_) => return json!({ "harness": "codex", "error": "skills/list gave no list" }),
+        Err(e) => {
+            let code = e["code"].as_i64().map(|c| format!(" (code {c})"));
+            let error = format!("skills/list failed{}", code.unwrap_or_default());
+            return json!({ "harness": "codex", "error": error });
+        }
     };
     let all = |field: &str| -> Vec<Value> {
         let data = listed["data"].as_array().into_iter().flatten();
@@ -215,8 +220,7 @@ fn skills(listed: Result<Value, Value>, plugins: bool) -> Value {
         .filter(|s| plugins || s["pluginId"].is_null())
         .map(|s| json!({ "name": s["name"], "scope": s["scope"], "enabled": s["enabled"] }))
         .collect::<Vec<_>>();
-    let unread: Vec<Value> = all("errors").iter().map(|e| e["path"].clone()).collect();
-    json!({ "harness": "codex", "skills": given, "not_read": unread })
+    json!({ "harness": "codex", "skills": given, "not_read": all("errors").len() })
 }
 
 /// Places the standing text in a thread's parameters: as its base
@@ -1215,18 +1219,29 @@ mod tests {
         let report = skills(Ok(answer.clone()), false);
         assert_eq!(
             report,
-            json!({ "harness": "codex", "not_read": ["/w/bad"], "skills": [
+            json!({ "harness": "codex", "not_read": 1, "skills": [
                 { "name": "pdf", "scope": "user", "enabled": true },
                 { "name": "off", "scope": "system", "enabled": false }] })
         );
         assert_eq!(skills(Ok(answer), true)["skills"][2]["name"], "extra");
-        let refused = skills(Err(json!({ "message": "unknown method" })), false);
-        assert!(
-            refused["error"]
-                .as_str()
-                .is_some_and(|e| e.contains("unknown method"))
+        // A failure is named by its code alone: Codex's own words and data
+        // may hold anything.
+        let said = "SYNTHETIC-MARKER".repeat(100);
+        let failed = json!({ "code": -32601, "message": said, "data": { "token": said } });
+        assert_eq!(
+            skills(Err(failed), false),
+            json!({ "harness": "codex", "error": "skills/list failed (code -32601)" })
         );
-        assert!(refused.get("skills").is_none());
+        for odd in [
+            json!({ "message": said }),
+            json!({ "code": said }),
+            json!(said),
+        ] {
+            assert_eq!(
+                skills(Err(odd), false),
+                json!({ "harness": "codex", "error": "skills/list failed" })
+            );
+        }
     }
 
     /// Codex's own server is the owner's only when nothing differs, in any

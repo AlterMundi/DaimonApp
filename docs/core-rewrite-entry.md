@@ -673,11 +673,13 @@ to `mcp-servers.json` in its state directory): `configured`, `left_out` with
 its `reason`, or `not_selected` for this harness or conversation. `configured`
 means the harness was given the server, not that it loaded it; with
 `provided_by: harness` it is the harness's own definition of that same server
-that runs (Codex, below). The entry reads the reports of the adapter it started
-last, in the state directory that adapter's arguments give it, and looks for
-processes in those of all its adapters. For Codex `skills` is what the harness
+that runs (Codex, below). The entry reads the reports and the processes of the
+adapter it started last, in the state directory that adapter's arguments give
+it; each report names its harness, and one of another harness or of an earlier
+entry is not shown. For Codex `skills` is what the harness
 itself listed (`skills/list`) for the thread's workspace at its latest start:
-name, scope and whether it is enabled, or the `error` it answered.
+name, scope and whether it is enabled, or that the question failed (`error`,
+with its code and none of Codex's words).
 
 **Codex** merges a thread's servers into those of its profile and project. With
 a list, even an empty one, the adapter reads that configuration before it

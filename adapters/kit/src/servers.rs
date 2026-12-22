@@ -61,6 +61,9 @@ pub struct Server {
 pub struct Offer {
     /// The controller first, then the owner's servers that can run now.
     pub servers: Vec<Server>,
+    /// Those the harness runs by its own very same definition
+    /// ([`Offer::leave_to_harness`]).
+    theirs: Vec<Server>,
     /// The DMK recall bindings among them, accepted (custody checked against
     /// the binding file): the server's name, its being and body.
     bound: Vec<(String, String, String)>,
@@ -82,9 +85,10 @@ impl Offer {
     }
 
     /// It gives the attributed DMK write route: a `dmk_curate` server that
-    /// gives `dmk_remember`, accepted for this harness.
+    /// gives `dmk_remember`, accepted for this harness, also where the
+    /// harness runs it by its own definition.
     pub fn curates(&self) -> bool {
-        self.servers.iter().any(|s| {
+        self.servers.iter().chain(&self.theirs).any(|s| {
             s.name.contains("dmk_curate")
                 && (s.tools.is_empty() || s.tools.iter().any(|t| t == "dmk_remember"))
         })
@@ -159,7 +163,8 @@ impl Offer {
     /// Leaves a server to the harness, whose own configuration defines the
     /// very same one: it is not given again, and the report says whose it is.
     pub fn leave_to_harness(&mut self, name: &str) {
-        self.servers.retain(|s| s.name != name);
+        let left = self.servers.iter().position(|s| s.name == name);
+        self.theirs.extend(left.map(|at| self.servers.remove(at)));
         for entry in self.report.iter_mut().filter(|e| e["name"] == name) {
             entry["provided_by"] = json!("harness");
         }
@@ -477,6 +482,7 @@ pub(crate) fn offer_for(
                 },
                 tools: Vec::new(),
             }],
+            theirs: Vec::new(),
             bound: Vec::new(),
             harness: harness.into(),
             report: Vec::new(),
@@ -555,8 +561,13 @@ impl Kit {
         self.report(REPORT, &report);
     }
 
-    /// Writes a report of the running harness, whole or not at all.
+    /// Writes a report of the running harness, whole or not at all, under the
+    /// name the entry started this adapter for.
     pub fn report(&self, name: &str, report: &Value) {
+        let mut report = report.clone();
+        if let Some(harness) = &self.args.harness {
+            report["harness"] = json!(harness);
+        }
         let path = self.args.state_dir.join(name);
         let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
         if let Err(e) =

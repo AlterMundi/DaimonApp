@@ -500,6 +500,16 @@ fn the_standing_text_follows_the_final_offer() {
     let served = composer.served().expect("base");
     assert!(crate::context::situation(&served, "g2", "t", &[], None).contains("being.g2@host"));
 
+    // Left to the harness, whose own definition is the very same, both still
+    // are what the session has.
+    let mut theirs = offer();
+    theirs.leave_to_harness("dmk");
+    theirs.leave_to_harness("dmk_curate");
+    assert_eq!(theirs.selected(), []);
+    assert_eq!(theirs.bodies(), full.bodies());
+    assert!(theirs.curates());
+    assert_eq!(composer.standing(&theirs), text);
+
     let mut recall_taken = offer();
     recall_taken.leave_out("dmk", "taken");
     assert!(

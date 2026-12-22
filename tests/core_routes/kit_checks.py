@@ -1105,6 +1105,7 @@ def k75():
         health = entry_health(root, entry_config(root, [], 'claude-sdk', plugins=[str(d) for d in plugins]), 'plugins')
         assert health['ok'] and health['mcp_servers']['servers'] == [], health
         check_plugins(health['plugins'])
+        assert health['plugins']['harness'] == 'claude', health
     finally:
         shutil.rmtree(root, ignore_errors=True)
 
