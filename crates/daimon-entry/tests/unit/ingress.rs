@@ -692,12 +692,32 @@ fn a_renewal_is_answered_once_where_it_was_asked() {
     let told = notices(&core);
     assert_eq!(told.len(), before + 1, "{told:?}");
     assert_eq!(told[before].0, web_reply("w2"));
-    // ...and after app input a Telegram command is answered in its topic.
+    // ...and after app input (the latest human original is the app's) a
+    // Telegram command is answered in its topic.
+    let p = json!({"text": "desde la app", "client_id": "in-9", "author": 100,
+                   "audience": null, "submit": "{}", "private_host_access": false});
+    let Item::Original(o) = item(&c, &entry(EntryPoint::Web, IngressKind::Human, p)) else {
+        panic!("not an original")
+    };
+    core.receive(daimon_core::ids::Timestamp(4_500), *o)
+        .unwrap_or_else(|e| panic!("{e}"));
     let before = notices(&core).len();
     apply(&mut core, "j3", telegram_renew("", Some(100)), 5_000);
     let told = notices(&core);
     assert_eq!(told.len(), before + 1, "{told:?}");
     assert_eq!(told[before].0, home(&c, Some(41)));
+    // A renewal another entry point journals is not the human's.
+    assert!(matches!(
+        item(
+            &c,
+            &entry(
+                EntryPoint::Matrix,
+                IngressKind::Control,
+                json!({"op": "renew", "reason": "stuck", "author": "100", "client_id": "m1"}),
+            ),
+        ),
+        Item::Refused(_)
+    ));
 }
 
 /// Review r4, item 1: no answer from the host leaves the item pending

@@ -463,8 +463,9 @@ pub(crate) fn item(config: &Config, e: &JournalEntry) -> Item {
         (_, IngressKind::Control) => match p["op"].as_str() {
             Some(op @ ("stop" | "resume")) => Item::Control(op.into()),
             // The human's renewal from the app, as Telegram's /renew: answered
-            // where it was asked, from the sender it names.
-            Some("renew") => {
+            // where it was asked, from the sender it names. Only the app's own
+            // entry point asks it (no other one speaks for the human).
+            Some("renew") if e.entry == EntryPoint::Web => {
                 let id = p["client_id"].as_str().filter(|id| !id.is_empty());
                 match web_return(config, p, id) {
                     Some(reply) => renew(
@@ -476,6 +477,10 @@ pub(crate) fn item(config: &Config, e: &JournalEntry) -> Item {
                     None => Item::Refused("a renewal with a return this entry cannot reach".into()),
                 }
             }
+            Some("renew") => Item::Refused(format!(
+                "a renewal from {:?}: only the human's app or Telegram asks it",
+                e.entry
+            )),
             Some("interrupt") => match p["asked_at"].as_u64() {
                 Some(at) => Item::Interrupt(at),
                 None => Item::Refused("an interruption without its instant".into()),
