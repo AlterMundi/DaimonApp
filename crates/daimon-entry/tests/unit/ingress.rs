@@ -562,6 +562,174 @@ fn reserved_items_come_before_fresh_ones() {
     assert_eq!(item(&config(), &items[1]), Item::Control("stop".into()));
 }
 
+fn telegram_renew(args: &str, from: Option<i64>) -> Item {
+    let mut u = recognized_update(
+        &format!("/renew {args}"),
+        json!({"command": "/renew", "args": args}),
+    );
+    match from {
+        Some(id) => u["message"]["from"]["id"] = json!(id),
+        None => {
+            u["message"].as_object_mut().map(|m| m.remove("from"));
+        }
+    }
+    item(
+        &config(),
+        &entry(EntryPoint::Telegram, IngressKind::Control, u),
+    )
+}
+
+/// Review of #1872, item 1: only the paired human's own command renews,
+/// recorded as his; another participant of the topic, or a sender that
+/// cannot be verified, is told so where they wrote and nothing changes.
+#[test]
+fn only_the_paired_humans_renew_counts_as_his() {
+    let c = config();
+    let topic = home(&c, Some(41));
+    assert_eq!(
+        telegram_renew("the thread is stuck", Some(100)),
+        Item::Renew {
+            author: crate::human(&c),
+            reason: "the thread is stuck".into(),
+            reply: topic.clone(),
+        }
+    );
+    for other in [Some(999), None] {
+        let got = telegram_renew("", other);
+        assert!(
+            matches!(&got, Item::Tell(at, text) if *at == topic && text.starts_with("Only the paired human")),
+            "{other:?}: {got:?}"
+        );
+    }
+    // From the app: the sender the item names, never a default.
+    let web = |payload: Value| item(&c, &entry(EntryPoint::Web, IngressKind::Control, payload));
+    let paired = web(json!({"op": "renew", "reason": "stuck", "author": "100", "client_id": "w1"}));
+    assert!(
+        matches!(&paired, Item::Renew { author, reason, .. } if *author == crate::human(&c) && reason == "stuck"),
+        "{paired:?}"
+    );
+    for payload in [
+        json!({"op": "renew", "author": "999", "client_id": "w2"}),
+        json!({"op": "renew", "client_id": "w3"}),
+        json!({"text": "/renew", "author": "999", "client_id": "w4"}),
+    ] {
+        let kind = if payload["op"].is_string() {
+            IngressKind::Control
+        } else {
+            IngressKind::Human
+        };
+        let got = item(&c, &entry(EntryPoint::Web, kind, payload.clone()));
+        assert!(matches!(&got, Item::Tell(..)), "{payload}: {got:?}");
+    }
+}
+
+/// Review of #1872, item 2: the reply goes where the command came from,
+/// once, with the effect or the refusal: an app command is answered in the
+/// app even after Telegram input, a Telegram one in its topic even after app
+/// input, and the first command of a conversation is answered too.
+#[test]
+fn a_renewal_is_answered_once_where_it_was_asked() {
+    use daimon_core::model::Surface;
+    let c = config();
+    let web_reply = |id: &str| ReturnAddress {
+        surface: Surface::Web,
+        conversation: c.conversation.id.clone(),
+        message: Some(id.to_string()),
+    };
+    let open = || {
+        let store = daimon_core::store::Store::memory().unwrap_or_else(|e| panic!("{e}"));
+        let mut core = daimon_core::engine::Core::open(
+            store,
+            crate::core_config(&c),
+            daimon_core::ids::Timestamp(1_000),
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+        crate::prepare(&mut core, &c, None).unwrap_or_else(|e| panic!("{e}"));
+        core
+    };
+    let conv = ConversationId::new(&c.conversation.id);
+    let notices = |core: &daimon_core::engine::Core| {
+        core.observe()
+            .deliveries
+            .into_iter()
+            .map(|d| (d.destination, d.text))
+            .collect::<Vec<_>>()
+    };
+    // Applied as the entry applies it: once per journal item.
+    let apply = |core: &mut daimon_core::engine::Core, key: &str, what: Item, at: u64| {
+        let Item::Renew {
+            author,
+            reason,
+            reply,
+        } = what
+        else {
+            panic!("{what:?}")
+        };
+        core.apply_once(daimon_core::ids::Timestamp(at), key, |core, now| {
+            core.renew_or_tell(now, &conv, author, &reason, reply)
+        })
+        .unwrap_or_else(|e| panic!("{e}"));
+    };
+    let web_renew = |id: &str| {
+        item(
+            &c,
+            &entry(
+                EntryPoint::Web,
+                IngressKind::Control,
+                json!({"op": "renew", "reason": "stuck", "author": "100", "client_id": id}),
+            ),
+        )
+    };
+    // The first command of a conversation, from the app: one reply, there.
+    let mut core = open();
+    apply(&mut core, "j1", web_renew("w1"), 2_000);
+    apply(&mut core, "j1", web_renew("w1"), 2_001);
+    let told = notices(&core);
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert_eq!(told[0].0, web_reply("w1"));
+    assert!(told[0].1.starts_with("Session renewed") && told[0].1.ends_with("Reason: stuck"));
+    // After Telegram input, an app command is still answered in the app...
+    let Item::Original(o) = item(
+        &c,
+        &entry(EntryPoint::Telegram, IngressKind::Human, update("hola")),
+    ) else {
+        panic!("not an original")
+    };
+    core.receive(daimon_core::ids::Timestamp(3_000), *o)
+        .unwrap_or_else(|e| panic!("{e}"));
+    let before = notices(&core).len();
+    apply(&mut core, "j2", web_renew("w2"), 4_000);
+    let told = notices(&core);
+    assert_eq!(told.len(), before + 1, "{told:?}");
+    assert_eq!(told[before].0, web_reply("w2"));
+    // ...and after app input (the latest human original is the app's) a
+    // Telegram command is answered in its topic.
+    let p = json!({"text": "desde la app", "client_id": "in-9", "author": 100,
+                   "audience": null, "submit": "{}", "private_host_access": false});
+    let Item::Original(o) = item(&c, &entry(EntryPoint::Web, IngressKind::Human, p)) else {
+        panic!("not an original")
+    };
+    core.receive(daimon_core::ids::Timestamp(4_500), *o)
+        .unwrap_or_else(|e| panic!("{e}"));
+    let before = notices(&core).len();
+    apply(&mut core, "j3", telegram_renew("", Some(100)), 5_000);
+    let told = notices(&core);
+    assert_eq!(told.len(), before + 1, "{told:?}");
+    assert_eq!(told[before].0, home(&c, Some(41)));
+    // A renewal another entry point journals is not the human's.
+    assert!(matches!(
+        item(
+            &c,
+            &entry(
+                EntryPoint::Matrix,
+                IngressKind::Control,
+                json!({"op": "renew", "reason": "stuck", "author": "100", "client_id": "m1"}),
+            ),
+        ),
+        Item::Refused(_)
+    ));
+}
+
 /// Review r4, item 1: no answer from the host leaves the item pending
 /// (applied again later), never a permanent refusal; a refusal by the
 /// core settles it.

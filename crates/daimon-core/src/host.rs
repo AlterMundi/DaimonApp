@@ -17,7 +17,7 @@ use crate::contract::AdapterEvent;
 use crate::engine::{Core, Effect, Watch, look};
 use crate::error::CoreError;
 use crate::ids::{Clock, ConversationId, HarnessName, OriginalId, SessionId, Timestamp};
-use crate::model::{Author, SessionState, TurnState};
+use crate::model::{Author, ReturnAddress, SessionState, TurnState};
 use crate::process::ProcessId;
 use crate::report::{PendingReports, Report};
 
@@ -78,8 +78,8 @@ pub struct Host {
     unreaped: Vec<Killed>,
     /// Fault injection: reaping attempts that fail.
     fail_waits: u32,
-    /// How long a switch waits for the previous worker's end ([`SWITCH_END`];
-    /// shorter in tests).
+    /// How long a session change waits for the previous worker's end
+    /// ([`SWITCH_END`]; shorter in tests).
     switch_end: Duration,
     /// Checks of waiting goals running on their threads, with the flag that
     /// cancels each.
@@ -150,8 +150,9 @@ const TRACE_KEEP: usize = 400;
 const RESTART_DELAY_MS: u64 = 100;
 /// How long the processes below a killed worker may take to end.
 const END: Duration = Duration::from_secs(2);
-/// How long a harness switch waits, on the host's thread, for the previous
-/// worker and everything it started to be seen to end. A harness that is a
+/// How long a session change (a harness switch, a renewal) waits, on the
+/// host's thread, for the previous worker and everything it started to be
+/// seen to end. A harness that is a
 /// tree of processes (an adapter, its supervisor, a relay and the native
 /// server) can take longer than [`END`] on a loaded host; nothing
 /// restarts it meanwhile, since nothing else runs on this thread. Below the
@@ -462,12 +463,10 @@ impl Host {
 
     /// [`Core::switch_harness`] once the previous session's worker is seen
     /// to end (#1870 review): the switch is checked first
-    /// ([`Core::check_switch`]), then that worker, with the harness it runs,
-    /// is ended and reaped, and only then is the new session opened and
-    /// anything offered or sent again. When its end is not observed nothing
-    /// is switched: the worker is reaped later, the core told then, and the
-    /// session goes on where it was (a new worker for it). In one operation
-    /// of the host's thread: nothing else happens between.
+    /// ([`Core::check_switch`]), then that worker is ended
+    /// ([`Host::end_previous`]), and only then is the new session opened
+    /// and anything offered or sent again. In one operation of the host's
+    /// thread: nothing else happens between.
     #[allow(clippy::too_many_arguments)]
     pub fn switch_harness(
         &mut self,
@@ -481,17 +480,7 @@ impl Host {
         let previous = self
             .core
             .check_switch(conversation, &harness, &reason, &send_again)?;
-        let unreaped = self.unreaped.iter().any(|k| k.session == previous);
-        if unreaped || self.workers.contains_key(&previous) {
-            if !self.end_for_switch(&previous) {
-                self.apply();
-                return Err(CoreError::Rejected(format!(
-                    "the worker of {previous} was told to end and its end was not observed within {} s: nothing was switched (the session goes on once it has ended)",
-                    self.switch_end.as_secs()
-                )));
-            }
-            self.report_end(&previous);
-        }
+        self.end_previous(&previous, "switched")?;
         let now = self.now();
         let switched =
             self.core
@@ -500,15 +489,103 @@ impl Host {
         switched
     }
 
-    /// Ends a session's worker for a switch, with all it started, and waits
-    /// until that end is observed (reaped), for at most `switch_end`: true
+    /// [`Core::renew_session`] once the previous session's worker is seen
+    /// to end, as [`Host::switch_harness`] does: checked first
+    /// ([`Core::check_renew`]), that worker ended ([`Host::end_previous`]),
+    /// and only then the new session opened. In one operation of the
+    /// host's thread.
+    pub fn renew_session(
+        &mut self,
+        conversation: &ConversationId,
+        by: Author,
+        reason: String,
+        seed: Option<String>,
+    ) -> Result<SessionId, CoreError> {
+        let previous = self.core.check_renew(conversation, &reason)?;
+        self.end_previous(&previous, "renewed")?;
+        let now = self.now();
+        let renewed = self.core.renew_session(now, conversation, by, reason, seed);
+        self.apply();
+        renewed
+    }
+
+    /// The paired human's `/renew` through the session-change path, applied
+    /// once under `key` (the entry's item): the previous session's worker
+    /// is ended and seen to end first ([`Host::end_previous`]), then
+    /// [`Core::renew_or_tell`]. When that end is not observed nothing is
+    /// renewed and the human is told so where they asked. A renewal the
+    /// core would refuse anyway ends nothing: the core tells why.
+    pub fn renew_or_tell(
+        &mut self,
+        key: &str,
+        conversation: &ConversationId,
+        by: Author,
+        reason: &str,
+        reply: ReturnAddress,
+    ) -> Result<(), CoreError> {
+        if self.core.applied(key)? {
+            return Ok(());
+        }
+        let now = self.now();
+        let checked = self
+            .core
+            .check_renew(conversation, &crate::engine::human_renew_reason(reason));
+        if let Ok(previous) = checked
+            && let Err(e) = self.end_previous(&previous, "renewed")
+        {
+            return self
+                .core
+                .apply_once(now, key, |core, now| {
+                    core.tell_not_renewed(now, conversation, reply, e)
+                })
+                .map(|_| ());
+        }
+        let now = self.now();
+        let told = self
+            .core
+            .apply_once(now, key, |core, now| {
+                core.renew_or_tell(now, conversation, by, reason, reply)
+            })
+            .map(|_| ());
+        self.apply();
+        told
+    }
+
+    /// The first step of every session change: the previous session's
+    /// worker, with the harness it runs, is ended and reaped
+    /// ([`Host::end_for_change`], waiting up to `switch_end`), and the core
+    /// told, before the new session opens or anything is offered or sent
+    /// again. Fails closed: when its end is not observed nothing changes
+    /// (an error saying so), the worker stays accounted for, is reaped
+    /// later and the core told then, and the session goes on where it was
+    /// (a new worker for it). Call it after the change was checked and
+    /// before the core makes it, in the same operation of the host's
+    /// thread. `verb`: what was not done, in words.
+    pub fn end_previous(&mut self, previous: &SessionId, verb: &str) -> Result<(), CoreError> {
+        let unreaped = self.unreaped.iter().any(|k| &k.session == previous);
+        if unreaped || self.workers.contains_key(previous) {
+            if !self.end_for_change(previous) {
+                self.apply();
+                return Err(CoreError::Rejected(format!(
+                    "the worker of {previous} was told to end and its end was not observed within {} s: nothing was {verb} (the session goes on once it has ended)",
+                    self.switch_end.as_secs()
+                )));
+            }
+            self.report_end(previous);
+        }
+        Ok(())
+    }
+
+    /// Ends a session's worker for a session change (a switch, a renewal),
+    /// with all it started, and waits until that end is observed (reaped),
+    /// for at most `switch_end`: true
     /// once it is. One already told to end and not reaped yet is waited for
     /// the same way. The wait is on the host's thread, so nothing restarts
     /// the worker meanwhile (#1870, live: a harness tree took longer
     /// than [`END`], the refused switch restarted it, and every retry met the
     /// same). When the time runs out it is kept, reaped later and reported
     /// then, as any worker whose end was not observed.
-    fn end_for_switch(&mut self, session: &SessionId) -> bool {
+    fn end_for_change(&mut self, session: &SessionId) -> bool {
         let mut worker = if let Some(w) = self.workers.remove(session) {
             w
         } else {
@@ -543,7 +620,8 @@ impl Host {
         }
     }
 
-    /// How long a switch waits for the previous worker's end (for tests).
+    /// How long a session change waits for the previous worker's end (for
+    /// tests).
     pub fn set_switch_end_wait(&mut self, wait: Duration) {
         self.switch_end = wait;
     }

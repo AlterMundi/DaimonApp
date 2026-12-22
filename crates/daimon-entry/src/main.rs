@@ -621,12 +621,19 @@ pub(crate) fn core_config(config: &Config) -> CoreConfig {
         },
         // Ids never collide with the old engine's or a test entry's.
         id_space: "e".into(),
+        // Its journal holds what the core has not seen yet (a voice being
+        // written down, a Stop): a carried goal waits for it.
+        ingress_gate: true,
         ..d
     }
 }
 
 /// The served conversation, created once with its seed.
-fn prepare(core: &mut Core, config: &Config, seed: Option<String>) -> Result<(), CoreError> {
+pub(crate) fn prepare(
+    core: &mut Core,
+    config: &Config,
+    seed: Option<String>,
+) -> Result<(), CoreError> {
     let workspace = config.dir.join("workspace");
     let _ = std::fs::create_dir_all(&workspace);
     bind_home(

@@ -1836,6 +1836,18 @@ impl Core {
         // No stop hook outlives the process: every active goal is resumed by
         // the core once its conversation is idle (`resume_goal_turn`).
         let goals: Vec<ConversationId> = self.state.goals.keys().cloned().collect();
+        // The entry's journal may hold what this core has not seen yet (a
+        // human's voice still being written down, a Stop), and it is
+        // replayed beside the recovered workers: with the gate, an active
+        // goal waits for the entry to account for it first, as after a
+        // session change (`ingress_accounted`). Not stored: rebuilt here.
+        if self.config.ingress_gate {
+            for (conversation, goal) in &self.state.goals {
+                if goal.status == crate::model::GoalStatus::Active {
+                    self.ingress_owed.insert(conversation.clone());
+                }
+            }
+        }
         for conversation in goals {
             self.arm_resume(&conversation);
         }

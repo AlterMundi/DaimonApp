@@ -645,9 +645,12 @@ fn web(
                 }
             }
             let id = ConversationId::new(*id);
-            let r = call(handle, move |core, now| {
-                control_core(core, now, &id, &op, arg, seed).map_err(|e| e.to_string())
+            let r = handle.call(move |host: &mut Host| {
+                end_before(host, &id, &op, &arg)?;
+                let now = host.now();
+                control_core(&mut host.core, now, &id, &op, arg, seed)
             });
+            let r = r.map(|r| r.map_err(|e| e.to_string()));
             if let Some(f) = flag {
                 f.confirm(&admitted);
             }
@@ -685,8 +688,10 @@ fn web(
                 || {
                     let id = ConversationId::new(&conv);
                     let (op, arg, seed) = control_request(&control);
-                    match call(handle, move |core, now| {
-                        control_core(core, now, &id, &op, arg, seed)
+                    match handle.call(move |host: &mut Host| {
+                        end_before(host, &id, &op, &arg)?;
+                        let now = host.now();
+                        control_core(&mut host.core, now, &id, &op, arg, seed)
                     }) {
                         Some(Ok(())) => ok(&json!({ "ok": true })),
                         Some(Err(e)) => bad(e),
@@ -815,6 +820,35 @@ pub(crate) fn unanswered_control(
         return crate::flag::stop_settling(id).and_then(|()| core.resume_or_tell(now, id));
     }
     control_core(core, now, id, op, arg, seed)
+}
+
+/// Before a control that changes the session (a renewal): its previous
+/// worker is ended and seen to end, as `Host::renew_session` does, so the
+/// core never opens the new session beside it. A change the core would
+/// refuse anyway is left to it (it says why); nothing is ended for it.
+/// Test hook (journeys): while the file `DAIMON_TEST_END_UNOBSERVED` names
+/// exists, it is removed, the host waits only briefly for that end, and
+/// fails as many reaping attempts as the file says, as a failed `wait`
+/// would: that end is not observed now (later attempts reap it).
+pub(crate) fn end_before(
+    host: &mut Host,
+    id: &ConversationId,
+    op: &str,
+    arg: &str,
+) -> Result<(), CoreError> {
+    if op == "renew_session"
+        && let Ok(previous) = host.core.check_renew(id, arg)
+    {
+        if let Some(marker) = std::env::var_os("DAIMON_TEST_END_UNOBSERVED")
+            && let Ok(n) = std::fs::read_to_string(&marker)
+        {
+            let _ = std::fs::remove_file(&marker);
+            host.set_switch_end_wait(Duration::from_millis(200));
+            host.inject_wait_failures(n.trim().parse().unwrap_or(1));
+        }
+        host.end_previous(&previous, "renewed")?;
+    }
+    Ok(())
 }
 
 /// One implementation of a conversation control, for a request accepted

@@ -9,6 +9,7 @@
 //! a transient failure the conversation's later items wait: two human
 //! decisions are never inverted by a retry.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use daimon_core::CoreError;
@@ -40,6 +41,15 @@ pub(crate) enum Item {
     Request(Box<SessionRequest>),
     /// A conversation control (`stop`, `resume`), applied once.
     Control(String),
+    /// The paired human's `/renew [REASON]` (the author verified at
+    /// ingress), answered once at `reply`, where the command came from.
+    Renew {
+        author: Author,
+        reason: String,
+        reply: ReturnAddress,
+    },
+    /// A notice to this address, once; nothing else changes.
+    Tell(ReturnAddress, String),
     /// The person's interruption of the turn that ran when they asked (at
     /// this instant, ms): that turn alone, applied once (`SabioAstra` r6
     /// #1797-2).
@@ -53,14 +63,18 @@ pub(crate) enum Item {
 
 /// The answer to a command this entry does not offer.
 fn unavailable(command: &str) -> Item {
-    Item::Unavailable(format!(
+    Item::Unavailable(unavailable_text(command))
+}
+
+fn unavailable_text(command: &str) -> String {
+    format!(
         "{command} is not available in this conversation yet (it runs on the new engine). Nothing was changed; the conversation keeps serving."
-    ))
+    )
 }
 
 /// The loop: unapplied items first (a crash after the reservation), then
 /// new ones; the ledger's work after each pass.
-pub(crate) fn run(handle: &HostHandle, config: &Config, flag: &Flag, gate: &StartGate) {
+pub(crate) fn run(handle: &HostHandle, config: &Config, flag: &Arc<Flag>, gate: &StartGate) {
     let mut media = Media::new(handle, config);
     let mut read = None;
     loop {
@@ -87,6 +101,9 @@ pub(crate) fn run(handle: &HostHandle, config: &Config, flag: &Flag, gate: &Star
             .map(|(e, _)| e.seq)
             .collect();
         let mut asked = asked.into_iter();
+        // Whether every item of the pass was applied (none waits, as a
+        // voice being written down does).
+        let mut whole = true;
         while let Some((e, mut what)) = asked.next() {
             if let Item::Media(message, brought) = what {
                 let conv = ConversationId::new(&config.conversation.id);
@@ -120,12 +137,16 @@ pub(crate) fn run(handle: &HostHandle, config: &Config, flag: &Flag, gate: &Star
                     Some(Ok((_, false))) => media.take(e.seq, &brought),
                     _ => None,
                 };
-                let Some(got) = got else { break };
+                let Some(got) = got else {
+                    whole = false;
+                    break;
+                };
                 let (message, told) = media::finish(*message, &brought, got);
                 what = Item::Read(Box::new(message), told);
             }
             // The items after one that waits do too.
             if !apply(handle, config, e, what) {
+                whole = false;
                 break;
             }
             settle(flag, &media, e.seq);
@@ -136,9 +157,36 @@ pub(crate) fn run(handle: &HostHandle, config: &Config, flag: &Flag, gate: &Star
         if drained && stops.is_empty() && !gate.is_open() {
             gate.open();
         }
+        if drained && whole {
+            accounted(handle, config, flag);
+        }
         ledger::pass(handle, config, flag, &mut read);
         std::thread::sleep(Duration::from_millis(100));
     }
+}
+
+/// Lets the goal a session change carried, or a restart recovered, go on
+/// once nothing of the conversation waits in the journal
+/// ([`daimon_core::Core::ingress_accounted`]): the journal is read on the
+/// host's thread, in the same operation, so a human message (also one whose
+/// voice is still being written down) or a Stop journaled before it is
+/// never overtaken by that continuation.
+fn accounted(handle: &HostHandle, config: &Config, flag: &Arc<Flag>) {
+    let conv = ConversationId::new(&config.conversation.id);
+    let key = ConversationKey::new(&config.conversation.id);
+    let flag = flag.clone();
+    let _ = handle.call(move |host: &mut daimon_core::host::Host| {
+        if !host.core.ingress_owed(&conv) {
+            return;
+        }
+        let quiet = flag.with(|s| s.waiting_conversation(Engine::New, &key));
+        if matches!(quiet, Some(Ok(waiting)) if waiting.is_empty()) {
+            let now = host.now();
+            if let Err(e) = host.core.ingress_accounted(now, &conv) {
+                eprintln!("daimon-entry: the carried goal stays held: {e}");
+            }
+        }
+    });
 }
 
 /// Marks an applied item as done in the journal. Until it is, the receipt of its
@@ -232,6 +280,17 @@ fn apply(handle: &HostHandle, config: &Config, e: &JournalEntry, what: Item) -> 
         Item::Request(request) => receive_request(handle, config, &request).map(|r| r.map(|_| ())),
         Item::Original(incoming) => call(handle, move |core, now| {
             core.receive(now, *incoming).map(|_| ())
+        }),
+        Item::Tell(address, text) => call(handle, move |core, now| {
+            core.apply_once(now, &key, |core, now| core.notify(now, address, text))
+                .map(|_| ())
+        }),
+        Item::Renew {
+            author,
+            reason,
+            reply,
+        } => handle.call(move |host: &mut daimon_core::host::Host| {
+            host.renew_or_tell(&key, &conv, author, &reason, reply)
         }),
         Item::Control(op) => {
             let author = human(config);
@@ -336,6 +395,47 @@ fn message_of(update: &Value) -> &Value {
     }
 }
 
+/// The human's `/renew [REASON]` from `author` (`None`: no sender it could
+/// verify), answered at `reply`, where it came from: a renewal of the native
+/// session now, at rest. Only the paired human renews; anyone else is told
+/// so there and nothing changes. `later` (postponing an automatic renewal)
+/// belongs to the automatic policy, which this entry does not have.
+fn renew(config: &Config, args: &str, author: Option<Author>, reply: ReturnAddress) -> Item {
+    let Some(author) = author.filter(|a| *a == human(config)) else {
+        return Item::Tell(
+            reply,
+            "Only the paired human can renew this conversation's session. Nothing was changed."
+                .into(),
+        );
+    };
+    match args.trim() {
+        "later" => Item::Tell(reply, unavailable_text("The command /renew later")),
+        "" | "now" => Item::Renew {
+            author,
+            reason: String::new(),
+            reply,
+        },
+        reason => Item::Renew {
+            author,
+            reason: reason.to_owned(),
+            reply,
+        },
+    }
+}
+
+/// The author an app item names itself (`author`), with no default: a
+/// control that changes the session needs its sender.
+fn named_author(p: &Value) -> Option<Author> {
+    match &p["author"] {
+        Value::Number(n) => Some(n.to_string()),
+        Value::String(s) if !s.is_empty() => Some(s.clone()),
+        _ => None,
+    }
+    .map(|id| Author::Human {
+        id: HumanId::new(id),
+    })
+}
+
 /// One control of the conversation. A stop withdraws the conversation's
 /// requests in the ledger first (a failed write refuses the stop, which
 /// stays in the journal and is applied once the ledger recovers).
@@ -362,6 +462,25 @@ pub(crate) fn item(config: &Config, e: &JournalEntry) -> Item {
         (EntryPoint::Telegram, kind) => telegram(config, p, kind == IngressKind::Control),
         (_, IngressKind::Control) => match p["op"].as_str() {
             Some(op @ ("stop" | "resume")) => Item::Control(op.into()),
+            // The human's renewal from the app, as Telegram's /renew: answered
+            // where it was asked, from the sender it names. Only the app's own
+            // entry point asks it (no other one speaks for the human).
+            Some("renew") if e.entry == EntryPoint::Web => {
+                let id = p["client_id"].as_str().filter(|id| !id.is_empty());
+                match web_return(config, p, id) {
+                    Some(reply) => renew(
+                        config,
+                        p["reason"].as_str().or(p["args"].as_str()).unwrap_or(""),
+                        named_author(p),
+                        reply,
+                    ),
+                    None => Item::Refused("a renewal with a return this entry cannot reach".into()),
+                }
+            }
+            Some("renew") => Item::Refused(format!(
+                "a renewal from {:?}: only the human's app or Telegram asks it",
+                e.entry
+            )),
             Some("interrupt") => match p["asked_at"].as_u64() {
                 Some(at) => Item::Interrupt(at),
                 None => Item::Refused("an interruption without its instant".into()),
@@ -482,6 +601,13 @@ fn web(config: &Config, p: &Value) -> Item {
         match text.trim() {
             "/stop" | "/interrupt" => return Item::Control("stop".into()),
             "/resume" => return Item::Control("resume".into()),
+            t if t == "/renew" || t.starts_with("/renew ") => {
+                let id = p["client_id"].as_str().filter(|id| !id.is_empty());
+                return match web_return(config, p, id) {
+                    Some(reply) => renew(config, &t["/renew".len()..], named_author(p), reply),
+                    None => Item::Refused("a renewal with a return this entry cannot reach".into()),
+                };
+            }
             _ => {}
         }
     }
@@ -691,6 +817,17 @@ fn telegram(config: &Config, u: &Value, control: bool) -> Item {
         return match (name.as_str(), args) {
             ("/stop" | "/interrupt", "") => Item::Control("stop".into()),
             ("/resume", "") => Item::Control("resume".into()),
+            ("/renew", args) => {
+                let sender = m["from"]["id"].as_i64().map(|id| Author::Human {
+                    id: HumanId::new(id.to_string()),
+                });
+                renew(
+                    config,
+                    args,
+                    sender,
+                    self::home(config, m["message_id"].as_i64()),
+                )
+            }
             (name, "") => unavailable(&format!("The command {name}")),
             (name, args) => unavailable(&format!("The command {name} {args}")),
         };
