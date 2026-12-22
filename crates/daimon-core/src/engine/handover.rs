@@ -266,6 +266,14 @@ impl Core {
                 .get(&conversation)
                 .and_then(|c| c.session.clone())
                 .filter(|s| core.links.contains_key(s));
+            // It was ended and that is not seen yet: the next one starts once
+            // it is, and reclaims the writer when it opens.
+            let now = core.now;
+            let gone = live.as_ref().and_then(|sid| core.links.get_mut(sid));
+            if let Some(link) = gone.filter(|l| l.unended.is_some() && l.descriptor.is_none()) {
+                link.ending = link.ending.or(Some(now));
+                return Ok(());
+            }
             match live {
                 Some(sid) if reclaim => core.send(
                     &sid,
@@ -319,7 +327,11 @@ impl Core {
         conversation: &ConversationId,
     ) -> Result<WriterYield, CoreError> {
         let rest = self.rest(conversation)?;
-        if !rest.quiet() {
+        // Nor while an earlier worker's end is not seen: it still counts as
+        // alive, and forgetting it here would call that rest.
+        let session = self.conversation(conversation)?.session;
+        let unended = session.is_some_and(|s| self.link(&s).unended.is_some());
+        if !rest.quiet() || unended {
             return Err(CoreError::Busy(conversation.clone()));
         }
         let evidence = self

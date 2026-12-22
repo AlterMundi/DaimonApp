@@ -208,3 +208,99 @@ fn a_worker_that_does_not_end_is_told_before_it_is_said_to_be_stopped() {
     .expect("stopped once the end is observed");
     assert_eq!(stopped_notices(&mut x), 1);
 }
+
+/// A conversation at the point of a handover where its worker is told to end:
+/// it answered, and is quiet under the hold.
+fn quiet_for_a_handover() -> (Ctx, ConversationId, daimon_core::ids::SessionId) {
+    let program = sibling_executable("daimon-reference-adapter")
+        .expect("build daimon-adapter-reference before this test");
+    let spec = AdapterSpec {
+        program,
+        args: Vec::new(),
+    };
+    let caps = descriptor(&spec, "minimal")
+        .expect("descriptor")
+        .capabilities;
+    let mut x = Ctx::new(&spec, "minimal", caps, |_| {}).expect("context");
+    let c1 = ConversationId::new("c1");
+    let id = x.say("c1", "Before the handover").expect("say");
+    x.wait_outcome(&id, "settled").expect("settled");
+    x.publish_all().expect("published");
+    x.core()
+        .hold_for_handover(Timestamp::now(), &c1, "h1")
+        .expect("hold");
+    for _ in 0..500 {
+        if x.core().rest(&c1).expect("rest").quiet() {
+            break;
+        }
+        x.idle(10).expect("idle");
+    }
+    assert!(x.core().rest(&c1).expect("rest").quiet());
+    let session = x
+        .obs()
+        .conversations
+        .into_iter()
+        .find(|c| c.id == c1)
+        .and_then(|c| c.session)
+        .expect("session");
+    (x, c1, session)
+}
+
+/// A worker ended for a handover whose end is not seen in time still counts
+/// as alive; once that end is seen the conversation is at rest by itself,
+/// and no other worker starts under the hold.
+#[test]
+fn a_handover_reaches_rest_once_a_late_end_is_observed() {
+    let (mut x, c1, session) = quiet_for_a_handover();
+    let starts = x.host().starts.get(&session).copied();
+    x.host().inject_wait_failures(u32::MAX);
+    x.core().end_writer(Timestamp::now(), &c1).expect("ended");
+    x.apply();
+    for _ in 0..8 {
+        x.idle(20).expect("idle");
+        let rest = x.core().rest(&c1).expect("rest");
+        assert!(rest.worker && !rest.at_rest(), "its end was not seen");
+    }
+    // Asked again, it does not forget the worker that may still run.
+    assert!(x.core().end_writer(Timestamp::now(), &c1).is_err());
+    x.apply();
+    assert!(!x.core().rest(&c1).expect("rest").at_rest());
+    x.host().inject_wait_failures(0);
+    for _ in 0..200 {
+        if x.core().rest(&c1).expect("rest").at_rest() {
+            break;
+        }
+        x.idle(20).expect("idle");
+    }
+    let rest = x.core().rest(&c1).expect("rest");
+    assert!(rest.at_rest(), "never at rest: {rest:?}");
+    x.idle(300).expect("idle");
+    assert!(x.core().rest(&c1).expect("rest").at_rest());
+    assert_eq!(x.host().starts.get(&session).copied(), starts);
+}
+
+/// The handover is called off while the end of that worker is still not
+/// seen: no second one starts beside it. Once it is seen, one does, and the
+/// conversation goes on.
+#[test]
+fn a_handover_called_off_before_a_late_end_gets_its_worker_back() {
+    let (mut x, c1, session) = quiet_for_a_handover();
+    let starts = x.host().starts.get(&session).copied().unwrap_or(0);
+    x.host().inject_wait_failures(u32::MAX);
+    x.core().end_writer(Timestamp::now(), &c1).expect("ended");
+    x.apply();
+    x.core()
+        .release_handover(Timestamp::now(), &c1)
+        .expect("released");
+    x.apply();
+    let id = x.say("c1", "After it was called off").expect("say");
+    x.idle(300).expect("idle");
+    assert_eq!(
+        x.host().starts.get(&session).copied(),
+        Some(starts),
+        "a second worker beside one that may run"
+    );
+    x.host().inject_wait_failures(0);
+    x.wait_outcome(&id, "settled").expect("served again");
+    assert_eq!(x.host().starts.get(&session).copied(), Some(starts + 1));
+}
