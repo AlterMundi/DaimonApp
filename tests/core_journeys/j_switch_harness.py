@@ -28,6 +28,13 @@ S4. the human goes first (review of #1877): a voice message the entry is
 S5. a Stop journaled after such a switch, while that voice is still being
     written down, wins: no continuation is ever committed for the carried
     goal, which stays paused.
+S6. a restart keeps the human first (review r2 of #1877): the entry stops
+    with an active goal, a voice message is journaled while it is down, and
+    the restarted entry, still writing that voice down, recovers the goal:
+    the goal waits for the journal, so the voice is the first work.
+S7. after such a restart, a Stop journaled while that voice is still being
+    written down wins: no continuation is committed and the goal is paused.
+S8. so does a Stop journaled, after that voice, while the entry was down.
 S2. a start whose configuration has no adapter for the harness the
     conversation is on is refused, naming it, and switches nothing;
     `rollback-check` names it too; with the adapter back, it starts.
@@ -229,6 +236,58 @@ def stop_goes_first():
             on(x, second['session'])
 
 
+def restarted_with_a_voice_pending(x, meanwhile=lambda: None):
+    """An active goal whose hook would ask only much later; the entry stops,
+    a voice message is journaled meanwhile, and the entry starts again and
+    is writing it down. The session and its turns before the restart."""
+    x.say('Go [fixture:goal=Keep going,hook_delay=600000]')
+    wait('the goal', lambda: (x.observe()['goals'] or [{}])[0].get('status') == 'active')
+    wait('the first answer', lambda: x.texts('said "Go"'))
+    session = topic(x)['session']
+    before = {t['id'] for t in on(x, session)}
+    x.entry.kill()
+    x.entry.wait(10)
+    x.send('v1', b'what I said while it was down|4')
+    meanwhile()
+    x.start()
+    return session, before
+
+
+def human_first_after_restart():
+    with voice_rig() as x:
+        session, before = restarted_with_a_voice_pending(x)
+        wait('the transcriber', x.asked)
+        since = lambda: [t for t in on(x, session) if t['id'] not in before]
+        # Long enough for the recovered goal to have been continued.
+        time.sleep(1.5)
+        assert not since(), since()
+        wait('the voice answered', lambda: x.texts('what I said while it was down'), 30)
+        turns = wait('work after the restart', since)
+        assert not turns[0]['continuation'] and turns[0]['originals'], turns
+
+
+def stop_first_after_restart():
+    with voice_rig() as x:
+        session, before = restarted_with_a_voice_pending(x)
+        wait('the transcriber', x.asked)
+        x.say('/stop', control={'command': '/stop', 'args': ''})
+        paused_with_no_continuation(x, session, before)
+
+
+def stop_journaled_while_down():
+    with voice_rig() as x:
+        stop = lambda: x.say('/stop', control={'command': '/stop', 'args': ''})
+        session, before = restarted_with_a_voice_pending(x, stop)
+        paused_with_no_continuation(x, session, before)
+
+
+def paused_with_no_continuation(x, session, before):
+    wait('the stop confirmed', lambda: topic(x)['stop_state'] == 'stopped', 30)
+    time.sleep(1.5)
+    assert x.observe()['goals'][0]['status'] == 'paused', x.observe()['goals']
+    assert not [t for t in on(x, session) if t['continuation'] and t['id'] not in before], on(x, session)
+
+
 def refused_without_its_adapter():
     with rig() as x:
         x.say('Hello [fixture:reply=Hi]')
@@ -259,4 +318,10 @@ if __name__ == '__main__':
           refused_without_its_adapter),
          ('S3 an active goal is switched with its next continuation and goes on there', goal_carried_across),
          ('S4 a voice still being written down at the switch goes before the carried goal', human_goes_first),
-         ('S5 a Stop after the switch, with that voice pending, leaves the carried goal paused', stop_goes_first)])
+         ('S5 a Stop after the switch, with that voice pending, leaves the carried goal paused', stop_goes_first),
+         ('S6 a voice still being written down after a restart goes before the recovered goal',
+          human_first_after_restart),
+         ('S7 a Stop after a restart, with that voice pending, leaves the recovered goal paused',
+          stop_first_after_restart),
+         ('S8 a Stop journaled while the entry was down, after that voice, leaves the goal paused',
+          stop_journaled_while_down)])

@@ -57,7 +57,11 @@ fn place(s: &Sim) -> (u64, Option<SessionId>) {
 
 /// A goal a human set, after one answered human message.
 fn with_goal(config: CoreConfig, caps: Capabilities) -> (Sim, SessionId) {
-    let mut s = Sim::with(config, Store::memory().unwrap(), caps);
+    with_goal_in(config, caps, Store::memory().unwrap())
+}
+
+fn with_goal_in(config: CoreConfig, caps: Capabilities, store: Store) -> (Sim, SessionId) {
+    let mut s = Sim::with(config, store, caps);
     let sid = s.conversation("c1", "alpha");
     s.say("c1", "start");
     s.serve(&sid, "started");
@@ -329,6 +333,101 @@ fn a_stop_held_by_the_entry_leaves_the_carried_goal_paused() {
     assert!(s.take_prepare(&new).is_none(), "continued through the Stop");
     assert_eq!(s.obs().goals[0].status, GoalStatus::Paused);
     assert!(s.obs().turns.iter().all(|t| !t.continuation));
+}
+
+/// A gated core on a file, with its goal carried to a renewed session that
+/// opened, and then restarted before the entry accounted for its journal:
+/// the replacement's worker for the new session has opened.
+fn restarted_before_the_account(path: &std::path::Path) -> (Sim, SessionId) {
+    let (mut s, old) = with_goal_in(gated(), caps(), Store::open(path).unwrap());
+    s.exit(&old);
+    let new = renew(&mut s).unwrap();
+    s.boot(&new);
+    assert!(s.take_prepare(&new).is_none());
+    let now = s.now + 10;
+    drop(s);
+    let mut s = Sim::reopen(path, gated(), caps(), now);
+    s.boot(&new);
+    (s, new)
+}
+
+/// The hold is not stored: a restart rebuilds it for every active goal it
+/// recovers, since the entry replays its journal beside the recovered
+/// workers. Before the account nothing continues (no Prepare, the hook is
+/// Held); after it the goal goes on, once (review r2 of #1877).
+#[test]
+fn a_restart_before_the_account_keeps_the_goal_held() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("core.db");
+    let (mut s, new) = restarted_before_the_account(&path);
+    assert!(s.core.ingress_owed(&c("c1")));
+    assert!(s.take_prepare(&new).is_none(), "continued past the journal");
+    assert_eq!(ask(&mut s, &new), Err(ContinuationRefusal::Held));
+    s.advance(60_000);
+    assert!(s.take_prepare(&new).is_none(), "continued past the journal");
+    let t = s.t();
+    s.core.ingress_accounted(t, &c("c1")).unwrap();
+    s.drain();
+    let (turn, inputs) = s.take_prepare(&new).expect("the goal goes on");
+    assert_eq!(inputs[0].text, continuation_prompt("ship it"));
+    assert!(continuation(&s, &turn));
+    assert!(s.take_prepare(&new).is_none());
+}
+
+/// After the restart the human's message the entry replays is the first
+/// work, and nothing continues beside it or after it before the account.
+#[test]
+fn after_a_restart_the_humans_message_goes_before_the_goal() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("core.db");
+    let (mut s, new) = restarted_before_the_account(&path);
+    let heard = s.say("c1", "what I said before the restart");
+    let (turn, inputs) = s.start(&new);
+    assert_eq!(
+        inputs.iter().map(|i| &i.original).collect::<Vec<_>>(),
+        [&heard]
+    );
+    assert!(!continuation(&s, &turn));
+    s.complete(&new, &turn, "answered");
+    assert!(
+        s.take_prepare(&new).is_none(),
+        "continued before the account"
+    );
+    assert!(s.obs().turns.iter().all(|t| !t.continuation));
+}
+
+/// After the restart a Stop the entry replays wins: the goal stays paused
+/// and no continuation is ever committed, also after the account.
+#[test]
+fn after_a_restart_a_stop_leaves_the_goal_paused() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("core.db");
+    let (mut s, new) = restarted_before_the_account(&path);
+    let t = s.t();
+    s.core.stop(t, &c("c1"), &human()).unwrap();
+    s.drain();
+    let t = s.t();
+    s.core.ingress_accounted(t, &c("c1")).unwrap();
+    s.drain();
+    s.advance(60_000);
+    assert!(s.take_prepare(&new).is_none(), "continued through the Stop");
+    assert_eq!(s.obs().goals[0].status, GoalStatus::Paused);
+    assert!(s.obs().turns.iter().all(|t| !t.continuation));
+}
+
+/// Without the gate (no journal) a restart resumes the goal as before.
+#[test]
+fn without_the_gate_a_restart_resumes_the_goal_at_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("core.db");
+    let (s, sid) = with_goal_in(config(), caps(), Store::open(&path).unwrap());
+    let now = s.now + 10;
+    drop(s);
+    let mut s = Sim::reopen(&path, config(), caps(), now);
+    s.boot(&sid);
+    assert!(!s.core.ingress_owed(&c("c1")));
+    let (turn, _) = s.take_prepare(&sid).expect("resumed");
+    assert!(continuation(&s, &turn));
 }
 
 // ---- 4: the previous worker ends first -----------------------------------

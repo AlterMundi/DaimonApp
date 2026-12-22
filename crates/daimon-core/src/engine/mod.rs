@@ -137,10 +137,12 @@ pub struct CoreConfig {
     pub wait_background_max_ms: u64,
     /// An entry that journals what arrives for the conversation (its human's
     /// messages, also one whose voice is still being written down, and a
-    /// Stop) before the core sees it: the goal a session change carried is
-    /// not continued until the entry says that nothing of the conversation
-    /// waits there ([`Core::ingress_accounted`]), so neither the human nor a
-    /// Stop is overtaken by it. False (no journal): it goes on at once.
+    /// Stop) before the core sees it: the goal a session change carried, and
+    /// every active goal a restart recovers (the entry replays its journal
+    /// beside the recovered workers), is not continued until the entry says
+    /// that nothing of the conversation waits there
+    /// ([`Core::ingress_accounted`]), so neither the human nor a Stop is
+    /// overtaken by it. False (no journal): it goes on at once.
     pub ingress_gate: bool,
 }
 
@@ -431,7 +433,8 @@ pub struct Core {
     pub(crate) resume: BTreeMap<ConversationId, Resume>,
     /// Conversations whose carried goal waits for the entry to account for
     /// what its journal holds ([`CoreConfig::ingress_gate`]; not stored: a
-    /// restart resumes goals as it always does).
+    /// restart rebuilds it for every active goal, since the entry replays
+    /// its journal beside the recovered workers).
     pub(crate) ingress_owed: BTreeSet<ConversationId>,
     /// The checks and wake prompts of waiting goals (not stored: derived
     /// from the goals' durable waits).

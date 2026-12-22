@@ -412,8 +412,9 @@ impl Core {
         })
     }
 
-    /// Whether the goal a session change carried waits for the entry to
-    /// account for what its journal holds ([`CoreConfig::ingress_gate`]).
+    /// Whether the goal a session change carried, or a restart recovered,
+    /// waits for the entry to account for what its journal holds
+    /// ([`CoreConfig::ingress_gate`]).
     pub fn ingress_owed(&self, conversation: &ConversationId) -> bool {
         self.ingress_owed.contains(conversation)
     }
@@ -421,7 +422,7 @@ impl Core {
     /// The entry says that nothing of the conversation waits in its journal
     /// any more (every human message, a voice being written down included,
     /// and every Stop or pause before now is applied): the goal a session
-    /// change carried may go on, under the same check as any continuation
+    /// change carried, or a restart recovered, may go on, under the same check as any continuation
     /// (a human's message first, a Stop, a pause, a wait, the brake). The
     /// entry asks it in the same operation of the host's thread as it looks
     /// at its journal, so nothing it had then is overtaken.

@@ -152,11 +152,12 @@ pub(crate) fn run(handle: &HostHandle, config: &Config, flag: &Arc<Flag>, gate: 
     }
 }
 
-/// Lets the goal a session change carried go on once nothing of the
-/// conversation waits in the journal ([`daimon_core::Core::ingress_accounted`]):
-/// the journal is read on the host's thread, in the same operation, so a
-/// human message (also one whose voice is still being written down) or a
-/// Stop journaled before it is never overtaken by that continuation.
+/// Lets the goal a session change carried, or a restart recovered, go on
+/// once nothing of the conversation waits in the journal
+/// ([`daimon_core::Core::ingress_accounted`]): the journal is read on the
+/// host's thread, in the same operation, so a human message (also one whose
+/// voice is still being written down) or a Stop journaled before it is
+/// never overtaken by that continuation.
 fn accounted(handle: &HostHandle, config: &Config, flag: &Arc<Flag>) {
     let conv = ConversationId::new(&config.conversation.id);
     let key = ConversationKey::new(&config.conversation.id);
