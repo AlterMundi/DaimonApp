@@ -71,7 +71,152 @@ history, goal, consultations, stop and workspace path. The old native
 session is carried archived, read-only: a native session of another engine
 (and, for the Integradora, another harness) is not resumed here (C3). The new
 native session starts from the bridge's continuity seed, built from the
-conversation's history (its latest turns), given once.
+conversation's history (its latest turns), given once. With `handover.seed_file` (a
+seed file the operator prepared, read as `/v1/renew-file` reads one:
+owner-only, UTF-8, at most 4 MiB) that text goes first in that seed, before
+the bridge's latest turns, so the first turn of the moved conversation, also
+one the import carried queued, starts from it. `conversation.seed_file` is
+not used for a moved conversation: the import binds its session.
+
+Only a conversation with nothing pending in the old store moves
+(SabioFable's ruling on #1883: the engine that started the work finishes
+it). Pending is the old store's own: kept unsent, queued, held by a stop, or
+a turn still running; uncertain and interrupted are history. The held start
+refuses a bundle with anything pending and names each row
+(`daimon-continuity-bridge pending BUNDLE.json.gz` lists them). Since the old
+engine may no longer be able to finish them, the closing act closes
+the original instructions among them (kept unsent or queued, never
+exposed) before the base export, with no working old engine:
+`scripts/continuity_close.py close STORE PENDING.json RECORD.json
+FLAG_STORE [--dry-run]`. It writes the old engine's own terminal form for
+them, the owner's retirement (`cancelled` with an `owner_retirement`
+receipt: reason "closed by the move, not processed", kind `closed_by_move`,
+the act's id, the previous phase), which every delivery, recovery and
+late-packet path of the old Gateway leaves alone and its deserializer reads
+(test `the_moves_closing_act_leaves_a_row_this_engine_reads_and_never_runs`
+in `src/store/original_delivery.rs`). Inside its transaction every row must
+still have the exported state, session, chat and thread and document
+(SHA-256), with no exposure evidence, no running turn and no session request
+still requested; else nothing is closed. An original the old engine packed
+into a late packet (whose row lists it) is closed only together with that packet's instruction,
+of the same session, in the same act (the packet was never sent, so neither
+was the original; the old engine's own `retire-unsent` refuses such an
+original alone). Anything else pending (another
+table, a turn still queued, running or observing) is refused by name. Each
+act has an id and a 0600 record with every row's previous phase and
+document; `reopen STORE RECORD.json FLAG_STORE` restores exactly the rows
+that still carry that act's id and the document it wrote; a late packet
+and its originals are one linked set, checked whole before any row is
+written and reopened whole or left whole with the reason. Lock order, in
+both: the flag store's write lock first, held from reading the owner until
+the old store commits, then the old store's; `close` needs the old engine
+owning the conversation and a handover at `at_rest` or `writer_yielded`,
+`reopen` the old engine owning it and no handover in progress. A closed row
+moves as history (interrupted) and never runs.
+
+What the import maps, and what proves it (SabioAstra on #1883). An original
+is answered only with a proof of its answer in the export; without the proof
+it is uncertain (visible, never replayed) or still open, never silently
+closed. An unknown state stops the move. An instruction accepted in the old
+store with no proof of its answer, which the new core then never offered or
+answered, goes back (R3) as it was: its row is left unchanged. The rows marked
+pending below make the held start refuse (above); the translation itself
+still represents them, for R3 and the test engine's moves.
+
+| Origin | Old state | New state | Proof | Without the proof |
+|---|---|---|---|---|
+| Telegram update | `settled` | answered | its turn is in the export and completed | uncertain |
+| Telegram update | `handled` | answered | the source row the old engine writes with the instruction (same transaction) | uncertain |
+| Telegram update | `journaled` | not imported | the journal delivers it | |
+| Telegram update | `stop_held` | pending (queued under the stop; interrupted when no stop holds) | | |
+| Telegram update | `received`, `queued` | pending (queued) | | |
+| Telegram update | `processing`, `answering`, `started`, `steering`, `undetermined` | uncertain | | |
+| Telegram update | a command, a bot's message | not imported | | |
+| App input | `claude_replied`, `matrix_replied`, `answered` | answered | the state is the reply's | |
+| App input | `accepted`, `foreground`, `settled` | answered | its turn (`local_turn`) completed | uncertain |
+| App input | `routed` | answered | its `conversation` source row | uncertain |
+| App input | `journaled` | not imported | the journal delivers it | |
+| App input | `received`, `queued`, `pending`, `retained` | pending (queued) | | |
+| App input | `retained_unsent` | pending (kept unsent) | | |
+| App input | `claude_rejected`, `interruption` | interrupted | | |
+| App input | `uncertain`, `preparation_unconfirmed`, `foreground_captured`, `matrix_received`, `matrix_requested`, `claude_unconfirmed`, `sending`, `steering`, `general_delivery` | uncertain | | |
+| Instruction | `accepted` | answered | its turn (`local_turn`) completed | uncertain |
+| Instruction | `cancelled` with `new_core_journal` | not imported | the journal delivers it once, under `instruction:ID` | |
+| Instruction | `cancelled`, `rejected` | interrupted | | |
+| Instruction | `submitting`, `steering`, `uncertain` | uncertain | | |
+| Instruction | `queued` | pending (queued) | | |
+| Instruction | `retained_unsent` | pending (kept unsent) | | |
+| General delivery | `delivered` | answered | its turn completed | uncertain |
+| General delivery | `received`, `queued`, `pending`, `retained` | pending (queued) | | |
+| General delivery | `retained_unsent` | pending (kept unsent) | | |
+| General delivery | `uncertain`, `sending`, `submitting` | uncertain | | |
+| Engine-flag return | `retained`, `handing`, `queued` | pending (queued) | | |
+| Engine-flag return | `submitting`, `uncertain`, `submitted` | uncertain | | |
+| Engine-flag return | `routed` | answered | the route's authorship row names it | uncertain |
+| Engine-flag return | `refused` | pending (kept unsent) | | |
+| Instruction | `cancelled` with the closing act's `owner_retirement` (kind `closed_by_move`) | interrupted: closed by the move, not processed | | |
+| Turn | `queued`, `running`, `observing` | pending, with that state (the closing act does not close it) | | |
+
+Authorship: one label per original, written once by the bridge's
+inventory (`daimon_continuity_bridge::inventory`) and read by the
+translation, the continuity seed, the census and the closing notice alike.
+The labels: the paired human with a proof; another person with a proof; a
+session or module when the record says so; author unknown. The proofs: a
+Telegram message's `from`; an app input's recorded human; an instruction's
+source row of a person's channel (Telegram, the app), the document's human
+agreeing when it names one. A session request, a session author record or a
+local producer's channel is "session or module"; such a record beside a
+person's channel is a contradiction. A contradiction, or a missing source
+row, is "author unknown": never chosen between, never shown as `human` (also
+not in the seed), with no human's authority. A turn of the seed no original
+is bound to is "author unknown" too. Evidence is reconciled before anything is
+labelled: every record of the same words (the Telegram update, the app input,
+and each instruction whose source is that update or input) must agree, or
+each of them is "author unknown"; a turn takes the label its bound originals
+share, and is "author unknown" when they differ. Seed, notice and translation
+read these reconciled labels. An instruction is answered where a
+person wrote only when its source row is of this conversation's own chat and
+thread and of the same origin (a Telegram message, or the app conversation
+and input); otherwise internally.
+
+The closing notice (`handover.closing_notice: true`): when the move ends the
+human gets one message, in Spanish, generated from the same inventory
+(`daimon_continuity_bridge::closing_message`), imported with the
+conversation as a notice and published by this core in the conversation's
+Telegram thread; its published receipt (`/v1/observe`, delivery
+`d-move-closing-ID`) closes the move. A person's Telegram message the
+closing act closed goes first, with its words, as old and not run; then each
+request of a person (or of an unknown author) that did not end with an
+answer: its date in Córdoba time, who by its label, one line of what it was,
+and "no sé si se hizo" or "se cortó" (consecutive ones of the same day,
+author and state with no words of their own share one line with a count:
+"2 audios"); sessions' and modules' requests as a count, with the list
+offered ("Si querés, te paso la lista") and never named by a path, since
+the person is on another host. The list is kept in
+`handover/ID.closed-from-sessions.txt` (0600) and the moved session's seed
+names it, so the conversation can give it when asked. Every session's or
+module's request is counted; the one that carries the message told first
+(the late packet the old engine packed it into) is marked "lleva el mensaje
+de arriba", only by the recorded link (the packet's row lists the original,
+of the same session, and the original's `late_context` names the packet):
+with no recorded link nothing is marked, whatever the words. Answered ones are counted as "cerrados", never "entregados";
+nothing is redone on its own.
+`cargo run -p daimon-continuity-bridge --example census -- BUNDLE.json.gz`
+prints how many of each row an export holds, read only.
+
+No conversation with a goal moves, in any status (Nicolás, 2026-12-22: "No
+mudemos sesiones con objetivos"): the held start refuses to import a bundle
+whose contract does not list its goals, lists a Gateway goal, a native goal
+the adapter read with a status other than none, or a native goal that could
+not be read; whose `gateway_goals` table holds a row; or whose effective
+native session has no native read that says none. "Could not read" is its own
+state and refuses; it is never written as "no goal". The imported bundle is
+checked again (a kept translation too). The handover stays begun: the
+operator checks the flag first (`daimon-engine-flag STORE handover KEY`) and, if
+the handover is still in progress, aborts it (`daimon-engine-flag STORE abort ID
+REASON`); the goal is cleared on the old
+engine (its text kept in the seed), read back with
+`adapters/claude/goal-read.py`, exported again and the move starts again.
 
 There is no way back (R3) from this entry: the migration is one-way
 (Nicolás, 2026-12-13). After the flip, recovery is a forward fix on the new

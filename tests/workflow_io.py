@@ -130,7 +130,9 @@ def qualify(binary):
         rejected = j.call('route-duplicate-subtask', 'workflow_declare', duplicate, ok=False)
         assert json.loads(rejected['contentItems'][0]['text'])['code'] == 'workflow_scope_already_selected'
         j.call('route-additional-start', 'workflow_advance', {'workflow': added['id'], 'revision': added['revision']})
-        j.wait(lambda: len(j.worker_packets.get('native-topic-8', [])) == 2)
+        # The packet reaches the peer before the peer starts the turn it answers in.
+        j.wait(lambda: len(j.instructions(8)) == 2 and j.instructions(8)[1][1] == 'accepted')
+        assert len(j.worker_packets['native-topic-8']) == 2
         assert len(j.worker_packets['native-topic-7']) == 1, 'Earlier native work was replayed'
         assert j.row('SELECT count(*) FROM conversation_inputs WHERE id=?', (original['id'],)) == [(1,)]
         assert j.row('SELECT count(*) FROM incoming_updates') == journal
