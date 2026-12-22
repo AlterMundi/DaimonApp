@@ -13,14 +13,17 @@ of its own harness: copying another harness's `dmk` entry reads as that body.
       FILE is new, private (0600), or already holds exactly that binding.
 
   topic_dmk.py select --list MCP_SERVERS --harness HARNESS --binding FILE
-                      [--name dmk] [--backup SUFFIX]
+                      [--name dmk] [--being-name NAME] [--backup SUFFIX]
       Points the list's DMK server NAME at FILE for HARNESS only: `harnesses`
       and `custody` (kind dmk_recall, being and body read from FILE). The
       server must already be in the list (its command is the owner's choice).
       A curation server already in the list moves with it, in the same write:
       it gets the same harness and custody, and the pool it writes must be in
-      FILE (named with `--pool` when FILE has several). Otherwise nothing is
-      changed.
+      FILE (named with `--pool` when FILE has several). A writer labelled with
+      `--being-name` names the being it was configured for: a FILE of another
+      being (`being_ref`) is refused unless `--being-name NAME` names the new
+      being's owner name in the same call, which relabels the writer.
+      Otherwise nothing is changed.
 
   topic_dmk.py curate --list MCP_SERVERS --script RELEASE/scripts/dmk_curate_mcp.py
                       [--pool NAME] [--being-name NAME] [--name dmk_curate] [--backup SUFFIX]
@@ -117,6 +120,15 @@ def bind(args):
 
 
 CURATOR = 'dmk_curate_mcp.py'
+BEING_NAME = re.compile(r'[a-z0-9][a-z0-9-]{0,30}')
+
+
+def being_name_arg(server):
+    words = server.get('args') or []
+    for i, w in enumerate(words):
+        if w == '--being-name' and i + 1 < len(words):
+            return i + 1
+    return None
 
 
 def pool_names(binding):
@@ -168,10 +180,24 @@ def select(args):
     custody = {'kind': 'dmk_recall', 'binding': args.binding,
                'being_ref': binding['being_ref'], 'body_ref': binding['body_ref']}
     writers = curators(servers, server)
+    if args.being_name is not None and not BEING_NAME.fullmatch(args.being_name):
+        raise ValueError('--being-name must match ^[a-z0-9][a-z0-9-]{0,30}$')
+    relabel = []
     for writer in writers:  # every check before any change
         written_pool(binding, pool_arg(writer), f'{args.list}: {writer.get("name")}')
+        at = being_name_arg(writer)
+        previous = (writer.get('custody') or {}).get('being_ref')
+        if at is None:
+            continue
+        if args.being_name is not None:
+            relabel.append((writer, at))
+        elif previous != binding['being_ref']:
+            raise ValueError(f'{args.list}: {writer.get("name")} is labelled for being '
+                             f'{writer["args"][at]!r} ({previous}); {args.binding} is another being '
+                             f'({binding["being_ref"]}). Give --being-name for the new being, or remove the writer')
     moved = [server, *writers]
-    if all(s.get('harnesses') == [args.harness] and s.get('custody') == custody for s in moved):
+    if (all(s.get('harnesses') == [args.harness] and s.get('custody') == custody for s in moved)
+            and all(w['args'][at] == args.being_name for w, at in relabel)):
         print(f'{args.list}: {args.name} already reads as {binding["body_ref"]}')
         return
     if args.backup:
@@ -180,6 +206,8 @@ def select(args):
     for s in moved:
         s['harnesses'] = [args.harness]
         s['custody'] = dict(custody)
+    for writer, at in relabel:
+        writer['args'][at] = args.being_name
     write_private(args.list, json.dumps(listing, indent=1) + '\n', replace=True)
     print(f'{args.list}: {args.name} reads as {binding["body_ref"]} for {args.harness}'
           + ''.join(f'; {w.get("name")} writes as it' for w in writers))
@@ -216,7 +244,7 @@ def curate(args):
     if (binding['being_ref'], binding['body_ref']) != (custody.get('being_ref'), custody.get('body_ref')):
         raise ValueError(f'{args.list}: the dmk reader\'s custody does not match {path}; run select again')
     pool = written_pool(binding, args.pool, path)
-    if args.being_name is not None and not re.match(r'^[a-z0-9][a-z0-9-]{0,30}$', args.being_name):
+    if args.being_name is not None and not BEING_NAME.fullmatch(args.being_name):
         raise ValueError('--being-name must match ^[a-z0-9][a-z0-9-]{0,30}$')
     memoryctl = os.path.join(os.path.dirname(mcp), 'memoryctl.py')
     server = {'name': args.name, 'command': '/usr/bin/env',
@@ -252,6 +280,7 @@ def main(argv=None):
     s.add_argument('--harness', required=True, choices=HARNESSES)
     s.add_argument('--binding', required=True)
     s.add_argument('--name', default='dmk')
+    s.add_argument('--being-name', help='relabel a labelled curation writer for the binding\'s being')
     s.add_argument('--backup', help='keep the list as LIST+SUFFIX before changing it')
     c = sub.add_parser('curate', help="add the curation server beside the topic's selected DMK reader")
     c.add_argument('--list', required=True)

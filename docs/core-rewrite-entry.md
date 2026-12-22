@@ -818,7 +818,10 @@ binding's `body_ref` (`claude:itaca:compaii`) or, when the server has
 `--being-name NAME` (`curate --being-name compaii`), its presentation label
 `NAME.<harness>@<host>` (`compaii.claude@itaca`, daimon-matrix
 `docs/embodiment-labels.md`), derived from the custody's `body_ref` at every
-start, so it follows a later `select`. The label is the form CompAII's DMK
+start, so it follows a later `select` of the same being. A `select` of a
+binding of another being (`being_ref`) is refused while a labelled writer is
+in the list, unless the same call gives `--being-name` for the new being; the
+name is never carried to another being's pool. The label is the form CompAII's DMK
 records already use for body-attributed experience, so new-core bodies
 should be curated with it;
 the model may add `subject`, `mode`, `reported_at`, `date_precision`,

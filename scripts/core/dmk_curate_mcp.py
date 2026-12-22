@@ -60,8 +60,8 @@ MAX_TITLE = 200
 MAX_TAGS = 16
 TIMEOUT = 120
 UID = re.compile(r'^[A-Za-z0-9:_-]{1,128}$')
-BEING_NAME = re.compile(r'^[a-z0-9][a-z0-9-]{0,30}$')
-LABEL_PART = re.compile(r'^[a-z0-9][a-z0-9-]{0,62}$')
+BEING_NAME = re.compile(r'[a-z0-9][a-z0-9-]{0,30}')
+LABEL_PART = re.compile(r'[a-z0-9][a-z0-9-]{0,62}')
 TAG = re.compile(r'^[^,\s][^,]{0,63}$')
 
 
@@ -69,10 +69,10 @@ def label_of(body_ref, being_name):
     """The body's presentation label `<being>.<harness>@<host>`
     (daimon-matrix docs/embodiment-labels.md): harness and host from the
     body reference `<kind>:<host>:<name>`, the being's name from the owner."""
-    if not BEING_NAME.match(being_name):
+    if not BEING_NAME.fullmatch(being_name):
         raise ValueError('--being-name must match ^[a-z0-9][a-z0-9-]{0,30}$')
     parts = body_ref.split(':')
-    if len(parts) != 3 or not all(LABEL_PART.match(p) for p in parts[:2]) or not parts[2]:
+    if len(parts) != 3 or not all(LABEL_PART.fullmatch(p) for p in parts[:2]) or not parts[2]:
         raise ValueError('a labelled body needs a body_ref of the form <harness>:<host>:<name>')
     label = f'{being_name}.{parts[0]}@{parts[1]}'
     if len(label.encode()) > 128:

@@ -270,7 +270,7 @@ class Curation(unittest.TestCase):
         self.assertEqual(meta['source_instance'], 'codex:host:being')
 
     def test_invalid_being_name_or_unlabelable_body_starts_no_server(self):
-        for extra, binding in ((('--being-name', 'Comp AII'), None),
+        for extra, binding in ((('--being-name', 'Comp AII'), None), (('--being-name', 'compaii\n'), None),
                                (('--being-name', 'compaii'), self.write_binding('opaque-body', name='opaque.json'))):
             out, replies = self.serve(('dmk_remember', {'shelf': 'library', 'title': 'x', 'text': 'y'}),
                                       binding=binding, extra=extra)

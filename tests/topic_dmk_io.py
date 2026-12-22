@@ -154,6 +154,40 @@ class TopicDmk(unittest.TestCase):
         self.assertEqual(writer['args'][-2:], ['--being-name', 'compaii'])
         self.assertNotIn('--binding', writer['args'], 'custody still gives the binding')
 
+    def test_a_labelled_writer_never_carries_its_being_name_to_another_being(self):
+        """SabioAstra on #1874: select Beta after Alpha kept --being-name alpha in Beta's pool."""
+        codex, claude = self.root / 'codex-dmk.json', self.root / 'claude-dmk.json'
+        run('bind', '--from', self.agy, '--harness', 'codex', '--out', codex)
+        run('bind', '--from', self.agy, '--harness', 'claude', '--out', claude)
+        listing = self.reader_list()
+        run('select', '--list', listing, '--harness', 'codex', '--binding', codex)
+        self.assertEqual(run('curate', '--list', listing, '--script', '/rel/scripts/dmk_curate_mcp.py',
+                             '--being-name', 'alpha').returncode, 0)
+        # The same being on another harness keeps its name.
+        r = run('select', '--list', listing, '--harness', 'claude', '--binding', claude)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        writer = json.loads(listing.read_text())['servers'][1]
+        self.assertEqual((writer['args'][-1], writer['custody']['body_ref']), ('alpha', 'claude:host:being'))
+        # Another being: refused, the list unchanged.
+        beta = self.private('beta.json', {'schema': 'hmk.deep-recall.binding/v1', 'being_ref': 'dm:being:v1:beta',
+                                          'body_ref': 'codex:host:beta', 'pools': POOLS})
+        before = listing.read_text()
+        r = run('select', '--list', listing, '--harness', 'codex', '--binding', beta)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn('another being', r.stderr)
+        self.assertEqual(listing.read_text(), before)
+        for bad in ('Beta', 'beta\n'):
+            r = run('select', '--list', listing, '--harness', 'codex', '--binding', beta, '--being-name', bad)
+            self.assertNotEqual(r.returncode, 0)
+            self.assertEqual(listing.read_text(), before)
+        # An explicit remap in the same call relabels the writer with the move.
+        r = run('select', '--list', listing, '--harness', 'codex', '--binding', beta, '--being-name', 'beta')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        reader, writer = json.loads(listing.read_text())['servers']
+        self.assertEqual(writer['args'][-2:], ['--being-name', 'beta'])
+        self.assertEqual(writer['custody'], reader['custody'])
+        self.assertEqual(writer['custody']['being_ref'], 'dm:being:v1:beta')
+
     def test_select_after_curate_moves_the_writer_with_the_reader_or_changes_nothing(self):
         codex, claude = self.root / 'codex-dmk.json', self.root / 'claude-dmk.json'
         run('bind', '--from', self.agy, '--harness', 'codex', '--out', codex)
