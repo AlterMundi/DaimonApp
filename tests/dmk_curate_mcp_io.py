@@ -26,6 +26,10 @@ import unittest
 SERVER = pathlib.Path(__file__).resolve().parents[1] / 'scripts' / 'core' / 'dmk_curate_mcp.py'
 RUNTIME = os.environ.get('DMK_RUNTIME')
 PYTHON = os.environ.get('DMK_PYTHON', sys.executable)
+# Being refs as daimon-matrix issues them (dm:being:v1:<43 url-safe characters>).
+ALPHA, BETA, GAMMA = ('dm:being:v1:' + c * 43 for c in 'abc')
+# Set to the owner's live registry to check it too (never committed: it is owner state).
+LIVE_REGISTRY = os.environ.get('DM_LABELS_REGISTRY')
 
 STAND_IN = textwrap.dedent('''
     import argparse, json, os, sqlite3, sys, time, uuid
@@ -178,7 +182,7 @@ class Curation(unittest.TestCase):
         self.native = native_conditions(PYTHON, self.memoryctl, env)
         self.env = {k: v for k, v in env.items() if k != 'HMK_DB_PATH'}
         self.binding = self.write_binding('codex:host:being')
-        self.labels = self.write_labels({'being': 'compaii', 'dm:being:v1:beta': 'beta'})
+        self.labels = self.write_labels({ALPHA: 'compaii', BETA: 'beta'})
         name = self._testMethodName
         if not self.native and not name.startswith(('test_without_native', 'test_tools_are', 'test_invalid',
                                                      'test_binding_must', 'test_another_being')):
@@ -187,13 +191,14 @@ class Curation(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    def write_labels(self, beings, mode=0o600, name='labels.json'):
+    def write_labels(self, beings, mode=0o600, name='labels.json', overrides=None, raw=None):
         path = self.root / name
-        path.write_text(json.dumps({'schema': 'dm.labels.registry/v1', 'beings': beings}))
+        path.write_text(raw if raw is not None else json.dumps(
+            {'schema': 'dm.labels.registry/v1', 'beings': beings, 'overrides': overrides or {}}))
         path.chmod(mode)
         return path
 
-    def write_binding(self, body, mode=0o600, name='binding.json', pools=None, being='being'):
+    def write_binding(self, body, mode=0o600, name='binding.json', pools=None, being=ALPHA):
         path = self.root / name
         path.write_text(json.dumps({'schema': 'hmk.deep-recall.binding/v1', 'being_ref': being, 'body_ref': body,
                                     'pools': pools or [{'name': 'main', 'database': str(self.db)}]}))
@@ -275,7 +280,7 @@ class Curation(unittest.TestCase):
     def test_another_being_s_binding_is_labelled_with_that_being_or_starts_no_server(self):
         """SabioAstra #1874 r2: `--being-name=alpha` carried Alpha's label into Beta's pool. No
         command-line name exists now: the label comes from the binding of the pool written."""
-        beta = self.write_binding('codex:host:beta', name='beta.json', being='dm:being:v1:beta',
+        beta = self.write_binding('codex:host:beta', name='beta.json', being=BETA,
                                   pools=[{'name': 'main', 'database': str(self.db)}])
         _, [added] = self.serve(('dmk_remember', {'shelf': 'library', 'title': 'Beta', 'text': 'By Beta.'}),
                                 binding=beta)
@@ -284,13 +289,13 @@ class Curation(unittest.TestCase):
         self.assertEqual(json.loads(text)['source_instance'], 'beta.codex@host')
         self.assertEqual(json.loads(self.rows()[0][2])['source_instance'], 'beta.codex@host')
         before = self.rows()
-        gamma = self.write_binding('codex:host:gamma', name='gamma.json', being='dm:being:v1:gamma')
+        gamma = self.write_binding('codex:host:gamma', name='gamma.json', being=GAMMA)
         cases = [
             (gamma, ('--labels', str(self.labels))),                                   # the registry names no gamma
             (beta, ('--labels', str(self.labels), '--being-name', 'compaii')),          # old option, two tokens
             (beta, ('--labels', str(self.labels), '--being-name=compaii')),             # old option, one token
-            (beta, ('--labels', str(self.write_labels({'dm:being:v1:beta': 'beta'}, mode=0o666, name='shared.json')))),
-            (beta, ('--labels', str(self.write_labels({'being': 'x', 'dm:being:v1:beta': 'x'}, name='dup.json')))),
+            (beta, ('--labels', str(self.write_labels({BETA: 'beta'}, mode=0o666, name='shared.json')))),
+            (beta, ('--labels', str(self.write_labels({ALPHA: 'x', BETA: 'x'}, name='dup.json')))),
             (beta, ()),                                                                # no registry at all
             (self.write_binding('opaque-body', name='opaque.json'), ('--labels', str(self.labels))),
         ]
@@ -300,6 +305,48 @@ class Curation(unittest.TestCase):
             self.assertNotEqual(out.returncode, 0, extra)
             self.assertEqual(replies, [], extra)
         self.assertEqual(self.rows(), before)
+
+    def test_the_registry_is_validated_as_daimon_matrix_validates_it(self):
+        """Rule 7.2: daimon-matrix `labels.validate_registry` rules. The live registry's exact
+        shape (key order, `"overrides": {}`) labels the body; anything validate_registry refuses,
+        or an override this binding cannot be matched to, starts no server."""
+        live_shape = ('{"schema": "dm.labels.registry/v1", "beings": {"%s": "compaii"}, "overrides": {}}' % ALPHA)
+        claude = self.write_binding('claude:itaca:compaii', name='claude.json')
+        _, [added] = self.serve(('dmk_remember', {'shelf': 'library', 'title': 'Live shape', 'text': 'Labelled.'}),
+                                binding=claude, extra=('--labels', str(self.write_labels(None, raw=live_shape,
+                                                                                         name='live.json'))))
+        error, text = self.result(added)
+        self.assertFalse(error, text)
+        self.assertEqual(json.loads(text)['source_instance'], 'compaii.claude@itaca')
+        before = self.rows()
+        refused = {
+            'no overrides key': json.dumps({'schema': 'dm.labels.registry/v1', 'beings': {ALPHA: 'compaii'}}),
+            'an extra key': json.dumps({'schema': 'dm.labels.registry/v1', 'beings': {ALPHA: 'compaii'},
+                                        'overrides': {}, 'note': 'x'}),
+            'an opaque being ref': json.dumps({'schema': 'dm.labels.registry/v1', 'beings': {'being': 'compaii'},
+                                               'overrides': {}}),
+            'an invalid name': json.dumps({'schema': 'dm.labels.registry/v1', 'beings': {ALPHA: 'CompAII'},
+                                           'overrides': {}}),
+            'an invalid override': json.dumps({'schema': 'dm.labels.registry/v1', 'beings': {ALPHA: 'compaii'},
+                                               'overrides': {'embodiment:x': {'model': 'y'}}}),
+            'an override no binding can match': json.dumps(
+                {'schema': 'dm.labels.registry/v1', 'beings': {ALPHA: 'compaii'},
+                 'overrides': {'embodiment:x': {'host': 'elsewhere'}}}),
+        }
+        for why, raw in refused.items():
+            out, replies = self.serve(('dmk_remember', {'shelf': 'library', 'title': why, 'text': 'y'}),
+                                      binding=claude, extra=('--labels', str(self.write_labels(None, raw=raw,
+                                                                                               name='bad.json'))))
+            self.assertNotEqual(out.returncode, 0, why)
+            self.assertIn('labels_', out.stderr, why)
+            self.assertEqual(replies, [], why)
+        self.assertEqual(self.rows(), before)
+
+    @unittest.skipUnless(LIVE_REGISTRY, 'DM_LABELS_REGISTRY names no live registry')
+    def test_the_live_registry_validates(self):
+        sys.path.insert(0, str(SERVER.parent))
+        import dmk_curate_mcp
+        dmk_curate_mcp.validate_registry(dmk_curate_mcp.private_file(LIVE_REGISTRY, 'the labels registry'))
 
     def has_chapters(self):
         con = sqlite3.connect(self.db)
