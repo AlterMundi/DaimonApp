@@ -136,7 +136,7 @@ impl Core {
                 format!(
                     "- {} {}: {} ({why})",
                     when(o.receipts.reception),
-                    who(&o.author),
+                    who(o),
                     trim(&o.text, OPEN_CHARS)
                 )
             })
@@ -246,8 +246,13 @@ impl Core {
                 if out.len() >= DECISIONS {
                     break;
                 }
+                // What a member of the tribe said is never a decision of the
+                // human's.
+                if o.tribe_member() {
+                    continue;
+                }
                 let at = when(o.receipts.reception);
-                let by = who(&o.author);
+                let by = who(o);
                 if let (Some(q), true) = (&asked, std::ptr::eq(*o, x.humans[0])) {
                     out.push(format!(
                         "- {at} {by}, answering your question \"{}\": {}",
@@ -347,7 +352,7 @@ fn render(
                     s,
                     "- {} {} wrote: {}",
                     when(o.receipts.reception),
-                    who(&o.author),
+                    who(o),
                     indent(&trim(&o.text, HUMAN_CHARS))
                 );
             }
@@ -380,8 +385,13 @@ fn when(t: Timestamp) -> String {
     format!("{} {} UTC", &r[..10], &r[11..16])
 }
 
-fn who(a: &Author) -> String {
-    match a {
+/// Who wrote it, as the record tells it: a member of the tribe is never the
+/// paired human, whatever identifier an earlier entry kept.
+fn who(o: &Original) -> String {
+    if o.tribe_member() {
+        return "a member of the tribe (who is not recorded; not your paired human)".into();
+    }
+    match &o.author {
         Author::Human { id } => format!("human:{id}"),
         other => format!("{other:?}"),
     }

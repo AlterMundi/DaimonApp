@@ -1570,7 +1570,9 @@ impl Core {
             let Some(o) = self.state.originals.get(o) else {
                 continue;
             };
-            if o.author.is_human() {
+            // A member of the tribe is a person, but no authority of the
+            // human's: the turn consults on nobody's behalf (#1879 review).
+            if o.author.is_human() && !o.tribe_member() {
                 return Authority::Human(o.id.clone());
             }
             // Only the linked return of a consultation this conversation
@@ -1632,7 +1634,7 @@ impl Core {
         let effective_author = original
             .as_ref()
             .and_then(|o| self.state.originals.get(o))
-            .map(|o| o.author.clone())
+            .map(Original::effective_author)
             .or_else(|| goal.as_ref().map(|(_, author)| author.clone()))
             .unwrap_or(Author::Conversation {
                 id: conv.id.clone(),

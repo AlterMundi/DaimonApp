@@ -16,6 +16,7 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
+use daimon_core::contract::BodyLabel;
 use serde_json::Value;
 
 use crate::Config;
@@ -25,7 +26,7 @@ const SCHEMA: &str = "dm.labels.registry/v1";
 /// The labels by harness, and what kept one from being derived.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct Derived {
-    pub labels: BTreeMap<String, String>,
+    pub labels: BTreeMap<String, BodyLabel>,
     pub said: Vec<String>,
 }
 
@@ -59,7 +60,7 @@ pub(crate) fn derive(config: &Config) -> Derived {
     if let Some(old) = &config.embodiment_label {
         for harness in adapters.keys() {
             let given = old.of(harness);
-            match d.labels.get(harness) {
+            match d.labels.get(harness).map(|l| &l.label) {
                 Some(derived) if *derived == given => {}
                 Some(derived) => d.said.push(format!(
                     "embodiment_label gives {given} for {harness}, the labels registry {derived}: the registry's serves; remove embodiment_label"
@@ -149,7 +150,7 @@ fn label(
     beings: &BTreeMap<String, String>,
     harness: &str,
     servers: Option<&Path>,
-) -> Result<String, String> {
+) -> Result<BodyLabel, String> {
     let file = servers.ok_or("its adapter has no MCP list, so no DMK binding")?;
     let text = std::fs::read_to_string(file)
         .map_err(|e| format!("its MCP list {} cannot be read ({e})", file.display()))?;
@@ -202,7 +203,11 @@ fn label(
     if label.len() > 128 {
         return Err(format!("{label} is over 128 bytes"));
     }
-    Ok(label)
+    Ok(BodyLabel {
+        label,
+        being_ref: being.into(),
+        body_ref: body.into(),
+    })
 }
 
 fn lower_digit(c: char) -> bool {

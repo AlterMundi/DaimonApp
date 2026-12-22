@@ -405,6 +405,9 @@ pub struct Kit {
     pub native_home: Option<String>,
     /// The model of the configuration: one, or a family of them.
     wanted_model: Option<String>,
+    /// The MCP offer an open told the body block from, for the harness to
+    /// start with that same result (taken once).
+    pub(crate) prepared: std::sync::Mutex<Option<crate::servers::Offer>>,
 }
 
 impl Kit {
@@ -857,6 +860,7 @@ fn run<B: Backend>(b: B, args: Args) -> i32 {
         seq: 0,
         version: String::new(),
         from_person: false,
+        prepared: std::sync::Mutex::new(None),
     };
     kit.version = kit.ask_version();
     Kit::emit(&AdapterEvent::Descriptor {
@@ -1404,6 +1408,38 @@ impl<B: Backend> Driver<B> {
         self.config = config;
         // The model first: the body block names the one chosen.
         let model = self.kit.choose_model();
+        // The owner's servers as this start gets them: the label is told only
+        // for a DMK binding they accepted, and the DMK write line only for a
+        // curation route they give; the harness then starts with this same
+        // offer.
+        let offer = self
+            .kit
+            .mcp_servers(self.b.harness(), &req.mcp, &req.conversation);
+        let taken = self.b.takes_mcp_servers(&self.kit.args.profile);
+        let bodies = if taken {
+            offer.bodies.clone()
+        } else {
+            Vec::new()
+        };
+        if let Some(base) = self.config.base_context.as_mut() {
+            crate::context::accept_label(base, self.b.harness(), &bodies);
+        }
+        let curates = taken && offer.curates();
+        if !curates
+            && self
+                .kit
+                .args
+                .servers
+                .as_ref()
+                .is_some_and(|s| s.giving("dmk_curate", "dmk_remember").is_some())
+        {
+            eprintln!(
+                "the DMK curation server is configured but not given to this harness now: this body is told it cannot write memory"
+            );
+        }
+        if let Ok(mut prepared) = self.kit.prepared.lock() {
+            *prepared = Some(offer);
+        }
         self.body = self.config.base_context.as_ref().map(|base| {
             let servers = self.kit.args.servers.as_ref();
             let facts = crate::context::Facts {
@@ -1416,14 +1452,18 @@ impl<B: Backend> Driver<B> {
                 daimon_status: servers.and_then(|s| s.giving("foundation", "daimon_status")),
                 skills: !self.kit.args.plugins.is_empty(),
                 checkpoint: crate::context::checkpoint(Path::new(&req.workspace)),
-                dmk_curate: servers
-                    .is_some_and(|s| s.giving("dmk_curate", "dmk_remember").is_some()),
+                dmk_curate: curates,
                 project: crate::context::project(Path::new(&req.workspace)),
             };
             crate::context::block(base, &facts)
         });
         req.identity = self.standing();
-        let native = match model.and_then(|()| self.b.open(&mut self.kit, &req)) {
+        let opened = model.and_then(|()| self.b.open(&mut self.kit, &req));
+        // What the harness did not take is never given to a later start.
+        if let Ok(mut prepared) = self.kit.prepared.lock() {
+            *prepared = None;
+        }
+        let native = match opened {
             Ok(n) => n,
             Err(reason) => {
                 self.open_failed(reason);

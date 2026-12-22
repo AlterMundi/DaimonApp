@@ -768,11 +768,6 @@
           "const": "presumed",
           "description": "The door carried none: the entry wrote its paired human by default.",
           "type": "string"
-        },
-        {
-          "const": "tribe_member",
-          "description": "The door names no author but says a member of the tribe wrote it (a\nTribu mention): who it was is not recorded, and it is never presumed\nto be the paired human.",
-          "type": "string"
         }
       ]
     },
@@ -817,14 +812,38 @@
         },
         "labels": {
           "additionalProperties": {
-            "type": "string"
+            "$ref": "#/$defs/BodyLabel"
           },
-          "description": "The embodiment label of each harness's body (daimon-matrix\n`embodiment-labels.md`), by the harness's name: `<being>.<harness>@<host>`,\nderived by the entry from the owner's labels registry through the\nbeing of the body's DMK binding, its `body_ref` host and the harness.\nThe adapter tells the one of the harness it runs, so the label follows\na harness switch; a harness without one has none. Presentation and\nauthorship, never identity or authority.",
+          "description": "The embodiment label of each harness's body (daimon-matrix\n`embodiment-labels.md`), by the harness's name: `<being>.<harness>@<host>`,\nderived by the entry from the owner's labels registry through the\nbeing of the body's DMK binding, its `body_ref` host and the harness.\nThe adapter tells the one of the harness it runs, so the label follows\na harness switch, and only once it accepted that same DMK binding\n(being and body) for the session; a harness without one, or whose\nbinding the adapter refuses, has none. Presentation and authorship,\nnever identity or authority.",
           "type": "object"
         }
       },
       "required": [
         "engine"
+      ],
+      "type": "object"
+    },
+    "BodyLabel": {
+      "additionalProperties": false,
+      "description": "A body's embodiment label and the DMK binding it was derived from.",
+      "properties": {
+        "being_ref": {
+          "description": "The binding's being.",
+          "type": "string"
+        },
+        "body_ref": {
+          "description": "The binding's body.",
+          "type": "string"
+        },
+        "label": {
+          "description": "`<being>.<harness>@<host>`.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "label",
+        "being_ref",
+        "body_ref"
       ],
       "type": "object"
     },
@@ -2181,11 +2200,15 @@
               "type": "null"
             }
           ],
-          "description": "What the door said of the author: carried (authenticated by the\ngateway), presumed (written by default) or a member of the tribe\n(who is not recorded). Absent: not recorded, and so never said to be\nauthenticated."
+          "description": "What the door said of the author: carried (authenticated by the\ngateway) or presumed (written by default). Absent: not recorded, and\nso never said to be authenticated."
         },
         "identifier": {
           "description": "That client's identifier of the writer, as the gateway authenticated\nit; empty where the door recorded nobody (a member of the tribe).",
           "type": "string"
+        },
+        "member": {
+          "description": "An unnamed member of the tribe wrote it (a Tribu mention): who is not\nrecorded, and it is never the paired human.",
+          "type": "boolean"
         },
         "name": {
           "description": "The paired human's name; absent where the identifier is not theirs\nor the owner named nobody.",

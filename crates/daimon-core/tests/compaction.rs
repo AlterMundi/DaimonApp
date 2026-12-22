@@ -335,3 +335,85 @@ fn a_continuation_refused_before_work_leaves_the_record_to_the_next_prompt() {
     let (_, _, again) = prepare(&mut s, &sid);
     assert_eq!(again, block, "the next prompt carries it");
 }
+
+/// A Tribu mention kept as the entry keeps it: under the tribe member's own
+/// identifier, or (an earlier entry) under the paired human's on Matrix.
+fn mention(s: &mut Sim, text: &str, legacy: bool) {
+    use daimon_core::engine::Incoming;
+    use daimon_core::ids::{ConversationId, HumanId};
+    use daimon_core::model::{
+        Audience, Author, AuthorEvidence, InputKind, ReturnAddress, SurfaceEnvelope, TRIBE_MEMBER,
+        WakeClass,
+    };
+    s.seq += 1;
+    let t = s.t();
+    let (author, envelope) = if legacy {
+        (
+            human(),
+            Some(SurfaceEnvelope::author(AuthorEvidence::Presumed)),
+        )
+    } else {
+        (
+            Author::Human {
+                id: HumanId::new(TRIBE_MEMBER),
+            },
+            None,
+        )
+    };
+    s.core
+        .receive(
+            t,
+            Incoming {
+                conversation: ConversationId::new("t"),
+                author,
+                surface: Surface::Matrix,
+                kind: InputKind::Text,
+                text: text.into(),
+                attachments: Vec::new(),
+                return_address: ReturnAddress {
+                    surface: Surface::Telegram,
+                    conversation: "t".into(),
+                    message: None,
+                },
+                audience: Audience::Everyone,
+                dedup: Some(format!("tribu:{}", s.seq)),
+                envelope,
+                wake: WakeClass::Evidence,
+            },
+        )
+        .unwrap();
+    s.drain();
+}
+
+/// After a compaction the record tells a Tribu mention as a member of the
+/// tribe's, never the paired human's (`human:ID`), and never as a decision
+/// they stated; also one an earlier entry kept under their identifier.
+#[test]
+fn after_a_compaction_a_tribe_member_is_not_the_human() {
+    for legacy in [false, true] {
+        let mut s = Sim::new();
+        let sid = s.conversation("t", "alpha");
+        exchange(&mut s, &sid, "Hello", "Hi.");
+        mention(&mut s, "From now on, one release for all topics", legacy);
+        let (turn, inputs, _) = prepare(&mut s, &sid);
+        answer(&mut s, &sid, &turn, &inputs, "Noted, member.");
+        compacted(&mut s, &sid, None);
+        s.say("t", "Status?");
+        let (_, _, block) = prepare(&mut s, &sid);
+        let block = block.unwrap_or_else(|| panic!("no block"));
+        assert!(
+            block.contains(
+                "a member of the tribe (who is not recorded; not your paired human) wrote: From now on, one release for all topics"
+            ),
+            "{legacy}: {block}"
+        );
+        assert!(!block.contains("human:100 wrote: From now on"), "{block}");
+        assert!(
+            block
+                .split("Decisions they stated earlier:")
+                .nth(1)
+                .is_none_or(|d| !d.contains("one release")),
+            "{block}"
+        );
+    }
+}

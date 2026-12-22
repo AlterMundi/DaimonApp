@@ -89,8 +89,10 @@ fn the_label_is_derived_from_the_registry_and_the_binding() {
     let c = config(&d.0, &json!({}));
     let derived = derive(&c);
     assert_eq!(derived.said, Vec::<String>::new());
-    assert_eq!(derived.labels["h"], "kit.h@itaca");
-    assert_eq!(derived.labels["g2"], "kit.g2@itaca");
+    assert_eq!(derived.labels["h"].label, "kit.h@itaca");
+    assert_eq!(derived.labels["g2"].label, "kit.g2@itaca");
+    assert_eq!(derived.labels["g2"].body_ref, "g2:itaca:kit");
+    assert_eq!(derived.labels["g2"].being_ref, BEING);
     assert_eq!(crate::body::base_context(&c).labels, derived.labels);
 
     // An owner's earlier parts that agree say nothing; that differ are said
@@ -105,7 +107,7 @@ fn the_label_is_derived_from_the_registry_and_the_binding() {
         &json!({"embodiment_label": {"being": "kat", "host": "itaca"}}),
     );
     let derived = derive(&other);
-    assert_eq!(derived.labels["h"], "kit.h@itaca");
+    assert_eq!(derived.labels["h"].label, "kit.h@itaca");
     assert!(
         derived
             .said

@@ -534,18 +534,20 @@ fn tribe(config: &Config, p: &Value) -> Item {
         return Item::Refused("a Tribu request without its source id".into());
     };
     // The Gateway's Tribu request names no author: a member of the tribe
-    // wrote it, and who is not recorded. Never presumed to be the paired
-    // human; the core does not resolve it against them.
-    Item::Original(Box::new(evidenced(
-        incoming(
-            config,
-            human(config),
-            Surface::Matrix,
-            text,
-            home(config, None),
-            dedup.into(),
-        ),
-        AuthorEvidence::TribeMember,
+    // wrote it, and who is not recorded. It is kept under the tribe
+    // member's own identifier, never the paired human's, with nothing said
+    // of evidence: an earlier release reads it as someone who is not the
+    // paired human, and so does every later reading of the record.
+    let author = Author::Human {
+        id: HumanId::new(daimon_core::model::TRIBE_MEMBER),
+    };
+    Item::Original(Box::new(incoming(
+        config,
+        author,
+        Surface::Matrix,
+        text,
+        home(config, None),
+        dedup.into(),
     )))
 }
 

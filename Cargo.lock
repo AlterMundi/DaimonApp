@@ -295,6 +295,7 @@ dependencies = [
  "daimon-adapter-kit",
  "daimon-core",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]

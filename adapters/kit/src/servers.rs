@@ -61,8 +61,24 @@ pub struct Server {
 pub struct Offer {
     /// The controller first, then the owner's servers that can run now.
     pub servers: Vec<Server>,
+    /// The DMK recall bindings among them, accepted (custody checked against
+    /// the binding file): their being and body.
+    pub bodies: Vec<(String, String)>,
     harness: String,
     report: Vec<Value>,
+    /// What it was made for: the controller and the conversation.
+    made_for: (Vec<String>, ConversationId),
+}
+
+impl Offer {
+    /// It gives the attributed DMK write route: a `dmk_curate` server that
+    /// gives `dmk_remember`, accepted for this harness.
+    pub fn curates(&self) -> bool {
+        self.servers.iter().any(|s| {
+            s.name.contains("dmk_curate")
+                && (s.tools.is_empty() || s.tools.iter().any(|t| t == "dmk_remember"))
+        })
+    }
 }
 
 impl Server {
@@ -361,6 +377,28 @@ impl Kit {
         controller: &[String],
         conversation: &ConversationId,
     ) -> Offer {
+        // The offer an open prepared for this same start, once: the body
+        // block was told from it, so the harness starts with that result.
+        if let Ok(mut prepared) = self.prepared.lock()
+            && let Some(offer) = prepared.take_if(|o| {
+                o.harness == harness && o.made_for.0 == controller && &o.made_for.1 == conversation
+            })
+        {
+            return offer;
+        }
+        offer_for(&self.args, harness, controller, conversation)
+    }
+}
+
+/// The offer of the owner's servers for `harness` and `conversation`, from
+/// the adapter's configuration (`Kit::mcp_servers`).
+pub(crate) fn offer_for(
+    config: &crate::Args,
+    harness: &str,
+    controller: &[String],
+    conversation: &ConversationId,
+) -> Offer {
+    {
         let (helper, args) = controller
             .split_first()
             .map(|(c, a)| (c.clone(), a.to_vec()))
@@ -374,18 +412,20 @@ impl Kit {
                 },
                 tools: Vec::new(),
             }],
+            bodies: Vec::new(),
             harness: harness.into(),
             report: Vec::new(),
+            made_for: (controller.to_vec(), conversation.clone()),
         };
-        let home = self.args.env.iter().rev().find(|(k, _)| k == "HOME");
+        let home = config.env.iter().rev().find(|(k, _)| k == "HOME");
         let home = home.map(|(_, v)| v.as_str());
         // The list as it is now: what it no longer holds is not given, and
         // without a list that can be read nothing of the owner's is.
-        let (list, unread) = match self.args.servers.as_ref().map(|s| Servers::load(&s.path)) {
+        let (list, unread) = match config.servers.as_ref().map(|s| Servers::load(&s.path)) {
             None => (Vec::new(), None),
             Some(Ok(now)) => (now.list, None),
             Some(Err(e)) => {
-                let known = self.args.servers.clone().unwrap_or_default();
+                let known = config.servers.clone().unwrap_or_default();
                 (known.list, Some(e))
             }
         };
@@ -414,6 +454,14 @@ impl Kit {
             };
             offer.report.push(match ready {
                 Ok(Some(server)) => {
+                    if let Some(Custody::DmkRecall {
+                        being_ref,
+                        body_ref,
+                        ..
+                    }) = &s.custody
+                    {
+                        offer.bodies.push((being_ref.clone(), body_ref.clone()));
+                    }
                     offer.servers.push(server);
                     json!({ "name": name, "state": "configured" })
                 }
@@ -423,7 +471,9 @@ impl Kit {
         }
         offer
     }
+}
 
+impl Kit {
     /// The harness now runs with these servers: writes the report.
     pub fn mcp_applied(&self, offer: &Offer) {
         if self.args.servers.is_none() {

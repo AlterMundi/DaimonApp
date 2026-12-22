@@ -176,10 +176,24 @@ pub struct BaseContext {
     /// derived by the entry from the owner's labels registry through the
     /// being of the body's DMK binding, its `body_ref` host and the harness.
     /// The adapter tells the one of the harness it runs, so the label follows
-    /// a harness switch; a harness without one has none. Presentation and
-    /// authorship, never identity or authority.
+    /// a harness switch, and only once it accepted that same DMK binding
+    /// (being and body) for the session; a harness without one, or whose
+    /// binding the adapter refuses, has none. Presentation and authorship,
+    /// never identity or authority.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
-    pub labels: std::collections::BTreeMap<String, String>,
+    pub labels: std::collections::BTreeMap<String, BodyLabel>,
+}
+
+/// A body's embodiment label and the DMK binding it was derived from.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BodyLabel {
+    /// `<being>.<harness>@<host>`.
+    pub label: String,
+    /// The binding's being.
+    pub being_ref: String,
+    /// The binding's body.
+    pub body_ref: String,
 }
 
 /// The parts of an embodiment label as an owner once wrote them in an entry's
@@ -241,6 +255,7 @@ impl PairedHuman {
             client: client.into(),
             identifier: id.into(),
             paired,
+            member: false,
             evidence: None,
             name: self.name.clone().filter(|_| paired),
         })
@@ -258,12 +273,15 @@ pub struct Speaker {
     /// That client's identifier of the writer, as the gateway authenticated
     /// it; empty where the door recorded nobody (a member of the tribe).
     pub identifier: String,
+    /// An unnamed member of the tribe wrote it (a Tribu mention): who is not
+    /// recorded, and it is never the paired human.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub member: bool,
     /// The identifier is one of the paired human's.
     pub paired: bool,
     /// What the door said of the author: carried (authenticated by the
-    /// gateway), presumed (written by default) or a member of the tribe
-    /// (who is not recorded). Absent: not recorded, and so never said to be
-    /// authenticated.
+    /// gateway) or presumed (written by default). Absent: not recorded, and
+    /// so never said to be authenticated.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub evidence: Option<crate::model::AuthorEvidence>,
     /// The paired human's name; absent where the identifier is not theirs

@@ -417,3 +417,67 @@ fn an_ended_turn_gives_no_authority() {
     let cid = opened(&call(&mut s, "c1", &alpha, Some(&turn), op()));
     assert_eq!(consultation(&s, &cid).original, Some(second));
 }
+
+/// A Tribu mention (a member of the tribe, never the paired human) gives the
+/// turn no human authority: a consultation it opens names no human original
+/// and is not attributed to the paired human, also for a mention an earlier
+/// entry kept under their identifier.
+#[test]
+fn a_tribe_member_gives_a_consultation_no_human_authority() {
+    use daimon_core::engine::Incoming;
+    use daimon_core::ids::HumanId;
+    use daimon_core::model::{
+        Audience, AuthorEvidence, InputKind, ReturnAddress, Surface, SurfaceEnvelope, TRIBE_MEMBER,
+        WakeClass,
+    };
+    for legacy in [false, true] {
+        let (mut s, alpha, _) = rig();
+        let (author, envelope) = if legacy {
+            (
+                human(),
+                Some(SurfaceEnvelope::author(AuthorEvidence::Presumed)),
+            )
+        } else {
+            (
+                Author::Human {
+                    id: HumanId::new(TRIBE_MEMBER),
+                },
+                None,
+            )
+        };
+        let t = s.t();
+        s.core
+            .receive(
+                t,
+                Incoming {
+                    conversation: c("c1"),
+                    author,
+                    surface: Surface::Matrix,
+                    kind: InputKind::Text,
+                    text: "@daimon ask Beta".into(),
+                    attachments: Vec::new(),
+                    return_address: ReturnAddress {
+                        surface: Surface::Telegram,
+                        conversation: "c1".into(),
+                        message: None,
+                    },
+                    audience: Audience::Everyone,
+                    dedup: Some("tribu:1".into()),
+                    envelope,
+                    wake: WakeClass::Evidence,
+                },
+            )
+            .unwrap();
+        s.drain();
+        let (turn, _) = s.start(&alpha);
+        let cid = opened(&consult(&mut s, &alpha, &turn, "c2"));
+        let opened = consultation(&s, &cid);
+        assert_eq!(opened.original, None, "{legacy}");
+        assert_ne!(opened.effective_author, human(), "{legacy}");
+        assert_eq!(
+            opened.effective_author,
+            Author::Conversation { id: c("c1") },
+            "{legacy}"
+        );
+    }
+}

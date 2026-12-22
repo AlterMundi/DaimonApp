@@ -255,9 +255,7 @@ fn a_presumed_author_is_never_said_to_be_authenticated() {
 fn a_tribe_member_is_never_presumed_to_be_the_paired_human() {
     let member = spoken(
         "matrix",
-        Some(
-            json!({ "client": "matrix", "identifier": "", "paired": false, "evidence": "tribe_member" }),
-        ),
+        Some(json!({ "client": "matrix", "identifier": "", "paired": false, "member": true })),
     );
     assert_eq!(
         input(&member),
@@ -267,7 +265,7 @@ fn a_tribe_member_is_never_presumed_to_be_the_paired_human() {
     let odd = spoken(
         "matrix",
         Some(
-            json!({ "client": "matrix", "identifier": "100", "paired": true, "evidence": "tribe_member", "name": "Ana" }),
+            json!({ "client": "matrix", "identifier": "100", "paired": true, "member": true, "evidence": "presumed", "name": "Ana" }),
         ),
     );
     let said = input(&odd);

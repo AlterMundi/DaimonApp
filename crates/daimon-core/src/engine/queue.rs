@@ -504,14 +504,15 @@ impl Core {
         };
         let evidence = o.envelope.as_ref().and_then(|e| e.author);
         // A member of the tribe, unnamed: never resolved against the paired
-        // human, whatever identifier the entry wrote, nor left to the
-        // author label, which names the paired human.
-        if evidence == Some(crate::model::AuthorEvidence::TribeMember) {
+        // human, whatever identifier an earlier entry wrote, nor left to the
+        // author label.
+        if o.tribe_member() {
             return Some(Box::new(crate::contract::Speaker {
                 client: o.surface.client().into(),
                 identifier: String::new(),
                 paired: false,
-                evidence,
+                member: true,
+                evidence: None,
                 name: None,
             }));
         }
@@ -523,7 +524,7 @@ impl Core {
     }
 
     pub(crate) fn input_for(o: &Original, attempt: &AttemptId) -> TurnInput {
-        let author = match &o.author {
+        let author = match &o.effective_author() {
             Author::Human { id } => format!("human:{id}"),
             Author::Module { name } => format!("module:{name}"),
             Author::Conversation { id } => format!("conversation:{id}"),

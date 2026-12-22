@@ -81,6 +81,12 @@ pub struct Sdk {
     native: String,
     workspace: PathBuf,
     args: Vec<String>,
+    /// Where `args` put the standing text, and the standing text, for the
+    /// receipt of each start.
+    placement: daimon_adapter_kit::context::Placement,
+    standing: String,
+    /// The last start resumed the session.
+    resuming: bool,
     /// What the MCP servers of each start are made from: the controller's
     /// command line and the conversation.
     mcp: Option<(Vec<String>, ConversationId)>,
@@ -143,7 +149,33 @@ const MAX_PICTURE_BYTES: u64 = 4 * 1024 * 1024;
 const PAST: usize = 256;
 
 impl Sdk {
+    /// Starts Claude, and records where its arguments put the standing text
+    /// once Claude answered the start (its `initialize`), refused included.
     fn start(&mut self, kit: &mut Kit, workspace: &PathBuf) -> Result<(), String> {
+        let started = self.spawn(kit, workspace);
+        let sent = self
+            .args
+            .iter()
+            .position(|a| a == "--system-prompt")
+            .and_then(|i| self.args.get(i + 1))
+            .map(String::as_str);
+        daimon_adapter_kit::context::receipt(
+            &kit.args,
+            &daimon_adapter_kit::context::Receipt {
+                harness: "claude",
+                version: &kit.version,
+                operation: if self.resuming { "resume" } else { "start" },
+                session: &self.native,
+                placement: &self.placement,
+                standing: &self.standing,
+                sent,
+                outcome: started.clone(),
+            },
+        );
+        started
+    }
+
+    fn spawn(&mut self, kit: &mut Kit, workspace: &PathBuf) -> Result<(), String> {
         self.proc = None; // nothing of the process before it is left
         self.cancels = false;
         self.background.clear();
@@ -205,7 +237,8 @@ impl Sdk {
             extra.extend(["--setting-sources".into(), String::new()]);
         }
         let record = transcript::find(&kit.args.env, &self.native)?;
-        if self.started || record.is_some() {
+        self.resuming = self.started || record.is_some();
+        if self.resuming {
             transcript::resume(&mut extra);
         }
         self.transcript = record.or(self.transcript.take());
@@ -337,7 +370,8 @@ impl Sdk {
             .or_else(|| req.fresh.clone())
             .unwrap_or_else(crate::new_id);
         self.native.clone_from(&native);
-        self.args = crate::common_args(kit, req, &native)?;
+        (self.args, self.placement) = crate::common_args(kit, req, &native)?;
+        self.standing.clone_from(&req.identity);
         for (name, value) in crate::BILLED_ELSEWHERE {
             kit.args.env.retain(|(k, _)| k != name);
             kit.args.env.push((name.into(), value.into()));

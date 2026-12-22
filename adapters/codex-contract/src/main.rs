@@ -82,6 +82,9 @@ struct Codex {
     /// The standing text replaced the base instructions (identity first), on
     /// start or on resume: nothing more is added to a resumed thread's turns.
     first: bool,
+    /// Where the last thread parameters put the standing text, for the
+    /// receipt of the operation that carries them.
+    placement: daimon_adapter_kit::context::Placement,
     /// The pictures of this turn's messages, by the text they go with.
     pictures: HashMap<String, Vec<Picture>>,
 }
@@ -144,25 +147,61 @@ fn ambient(read: &Value) -> serde_json::Map<String, Value> {
 }
 
 /// Places the standing text in a thread's parameters: as its base
-/// instructions where identity first applies (true), else at the start of its
-/// developer instructions.
+/// instructions where identity first applies, else at the start of its
+/// developer instructions. What was chosen, for the operation's receipt.
 fn place_identity(
     args: &Args,
     version: &str,
     identity: &str,
     p: &mut Value,
-) -> Result<bool, String> {
+) -> Result<daimon_adapter_kit::context::Placement, String> {
     if identity.is_empty() {
-        return Ok(false);
+        return Ok(daimon_adapter_kit::context::Placement::default());
     }
-    let first = daimon_adapter_kit::context::identity_first(args, version, "codex", identity)?;
-    if let Some(base) = first {
+    let placed = daimon_adapter_kit::context::placement(args, version, "codex", identity)?;
+    if let Some(base) = &placed.first {
         p["baseInstructions"] = json!(base);
-        Ok(true)
     } else {
         p["developerInstructions"] = json!(identity);
-        Ok(false)
     }
+    Ok(placed)
+}
+
+/// The receipt of a `thread/start` or `thread/resume` once the app-server
+/// answered it: the base text these parameters actually sent, and whether
+/// the request was accepted or refused.
+fn record(
+    args: &Args,
+    version: &str,
+    operation: &str,
+    params: &Value,
+    placement: &daimon_adapter_kit::context::Placement,
+    identity: &str,
+    outcome: Result<&Value, &Value>,
+) {
+    let session = params["threadId"]
+        .as_str()
+        .map(str::to_string)
+        .or_else(|| {
+            outcome
+                .ok()
+                .and_then(|r| r["thread"]["id"].as_str())
+                .map(str::to_string)
+        })
+        .unwrap_or_default();
+    daimon_adapter_kit::context::receipt(
+        args,
+        &daimon_adapter_kit::context::Receipt {
+            harness: "codex",
+            version,
+            operation,
+            session: &session,
+            placement,
+            standing: identity,
+            sent: params["baseInstructions"].as_str(),
+            outcome: outcome.map(|_| ()).map_err(ToString::to_string),
+        },
+    );
 }
 
 /// What a turn of a resumed thread adds of the standing text: nothing where
@@ -668,8 +707,9 @@ impl Codex {
         // (Codex takes `baseInstructions` over a resumed thread's recorded
         // ones). Without an appendix it leads the developer instructions,
         // under Codex's own, as before.
-        self.first =
+        self.placement =
             place_identity(&kit.args, &kit.version, &req.identity, &mut p).map_err(|e| json!(e))?;
+        self.first = self.placement.first.is_some();
         if let Some(m) = kit.args.option("model") {
             p["model"] = json!(m);
         }
@@ -710,6 +750,16 @@ impl Codex {
         let mut p = self.proc.take().ok_or(json!("app-server not running"))?;
         let r = kit.rpc(&mut p, "thread/resume", &params, timeout);
         self.proc = Some(p);
+        // Recorded once the app-server answered, refused included.
+        record(
+            &kit.args,
+            &kit.version,
+            "resume",
+            &params,
+            &self.placement,
+            &req.identity,
+            r.as_ref(),
+        );
         r.map(|r| {
             self.resumed = true;
             self.rollout = rollout(&r).or(self.rollout.take());
@@ -774,6 +824,15 @@ impl Backend for Codex {
             let mut p = self.proc.take().ok_or("app-server not running")?;
             let r = kit.rpc(&mut p, "thread/start", &params, START);
             self.proc = Some(p);
+            record(
+                &kit.args,
+                &kit.version,
+                "start",
+                &params,
+                &self.placement,
+                &req.identity,
+                r.as_ref(),
+            );
             let r = r.map_err(|e| format!("thread/start: {e}"))?;
             self.rollout = rollout(&r);
             self.thread = r["thread"]["id"]
@@ -1005,7 +1064,9 @@ mod tests {
         for resumed in [false, true] {
             let mut p = json!({ "cwd": "/w" });
             let first = place_identity(&args, "codex-cli 0.177.4", &identity, &mut p)
-                .unwrap_or_else(|e| panic!("{e}"));
+                .unwrap_or_else(|e| panic!("{e}"))
+                .first
+                .is_some();
             assert!(first);
             let base = p["baseInstructions"]
                 .as_str()
@@ -1026,8 +1087,10 @@ mod tests {
         };
         let mut p = json!({});
         assert!(
-            !place_identity(&other, "codex-cli 0.177.4", &identity, &mut p)
+            place_identity(&other, "codex-cli 0.177.4", &identity, &mut p)
                 .unwrap_or_else(|e| panic!("{e}"))
+                .first
+                .is_none()
         );
         assert_eq!(p["developerInstructions"], json!(identity));
         assert!(p.get("baseInstructions").is_none());
@@ -1039,6 +1102,75 @@ mod tests {
                 .ends_with(&identity)
         );
         assert_eq!(resumed_context(false, false, &identity), None);
+    }
+
+    /// A placement is recorded only once the app-server answered the
+    /// operation that carried it, from the parameters actually sent: a
+    /// resume refused (another process holds the thread) is a failure, and
+    /// the resume that is then accepted is the one placement; choosing the
+    /// placement records nothing.
+    #[test]
+    fn the_placement_is_recorded_after_the_answer() {
+        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let args = Args {
+            state_dir: dir.path().to_path_buf(),
+            options: vec![("model".into(), "gpt-6.3-astra".into())],
+            ..Args::default()
+        };
+        let identity = "I am CompAII.";
+        let mut p = json!({ "cwd": "/w" });
+        let placed = place_identity(&args, "codex-cli 0.177.4", identity, &mut p)
+            .unwrap_or_else(|e| panic!("{e}"));
+        let file = dir.path().join("identity-placement.jsonl");
+        assert!(!file.exists(), "nothing before an answer");
+        p["threadId"] = json!("thread-1");
+        let refused = json!("thread is held by another active writer");
+        record(
+            &args,
+            "codex-cli 0.177.4",
+            "resume",
+            &p,
+            &placed,
+            identity,
+            Err(&refused),
+        );
+        let accepted = json!({ "thread": { "id": "thread-1" } });
+        record(
+            &args,
+            "codex-cli 0.177.4",
+            "resume",
+            &p,
+            &placed,
+            identity,
+            Ok(&accepted),
+        );
+        let text = std::fs::read_to_string(&file).unwrap_or_else(|e| panic!("{e}"));
+        let lines: Vec<Value> = text
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap_or_else(|e| panic!("{e}")))
+            .collect();
+        assert_eq!(lines.len(), 2);
+        let sent = daimon_core::files::digest(
+            p["baseInstructions"]
+                .as_str()
+                .unwrap_or_else(|| panic!("no base"))
+                .as_bytes(),
+        );
+        assert_eq!(lines[0]["outcome"], "failed");
+        assert_eq!(lines[0]["placement"], "identity-first not placed");
+        assert!(
+            lines[0]["error"]
+                .as_str()
+                .is_some_and(|e| e.contains("active writer"))
+        );
+        assert_eq!(lines[1]["outcome"], "accepted");
+        assert_eq!(lines[1]["placement"], "identity-first");
+        for line in &lines {
+            assert_eq!(line["operation"], "resume");
+            assert_eq!(line["session"], "thread-1");
+            assert_eq!(line["base_sha256"], json!(sent));
+            assert_eq!(line["appendix"], "codex-0.177.4-gpt-6.3-astra");
+        }
     }
 
     /// The rollout path `thread/start` and `thread/resume` give is the

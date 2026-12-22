@@ -53,6 +53,11 @@ fn framed(i: &TurnInput, place: Option<&str>) -> String {
 fn speaker_frame(author: &str, speaker: &daimon_core::contract::Speaker) -> String {
     use daimon_core::model::AuthorEvidence;
     let through = client(&speaker.client);
+    if speaker.member {
+        return format!(
+            "A member of the tribe (through {through}; who wrote it is not recorded, and it is not presumed to be your paired human)"
+        );
+    }
     let name = speaker.name.as_deref().unwrap_or(author);
     match (speaker.evidence, speaker.paired) {
         (Some(AuthorEvidence::Carried), true) => {
@@ -70,9 +75,6 @@ fn speaker_frame(author: &str, speaker: &daimon_core::contract::Speaker) -> Stri
                 (None, true) => "your paired human".to_string(),
                 _ => "nobody known: not your paired human's identifier".to_string(),
             }
-        ),
-        (Some(AuthorEvidence::TribeMember), _) => format!(
-            "A member of the tribe (through {through}; who wrote it is not recorded, and it is not presumed to be your paired human)"
         ),
         (None, true) => format!(
             "{author} (through {through}, with your paired human's identifier{}; whether the door carried it was not recorded, so it is not known to be authenticated)",

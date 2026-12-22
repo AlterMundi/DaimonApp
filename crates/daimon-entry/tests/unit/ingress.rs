@@ -454,12 +454,20 @@ fn a_tribe_request_is_a_members_and_answered_in_the_topic() {
     else {
         panic!("not an original")
     };
-    assert_eq!(o.author, human(&config()));
+    // A member of the tribe, unnamed: kept under the member's own
+    // identifier, never the paired human's, with no evidence said (an
+    // earlier release reads it as someone who is not the paired human).
+    assert_eq!(
+        o.author,
+        Author::Human {
+            id: HumanId::new(daimon_core::model::TRIBE_MEMBER)
+        }
+    );
+    assert_ne!(o.author, human(&config()));
     assert_eq!(o.surface, Surface::Matrix);
     assert_eq!(o.return_address.surface, Surface::Telegram);
     assert_eq!(o.dedup.as_deref(), Some("tribu:a"));
-    // A member of the tribe, unnamed: never presumed to be the paired human.
-    assert_eq!(evidence_of(&o), Some(AuthorEvidence::TribeMember));
+    assert_eq!(evidence_of(&o), None);
 }
 
 #[test]
@@ -660,7 +668,8 @@ fn an_author_the_door_did_not_carry_is_presumed() {
         EntryPoint::Matrix,
         json!({"tribe": {"id": "a"}, "dedup": "tribu:a", "text": "@daimon hola"}),
     );
-    assert_eq!(evidence_of(&tribe), Some(AuthorEvidence::TribeMember));
+    assert_eq!(evidence_of(&tribe), None);
+    assert_ne!(tribe.author, human(&config()));
     // Telegram carries `from`: authenticated; without it, presumed.
     let telegram = original(EntryPoint::Telegram, update("plain"));
     assert_eq!(evidence_of(&telegram), CARRIED);

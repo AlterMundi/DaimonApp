@@ -17,6 +17,7 @@ use daimon_core::contract::{
 };
 use daimon_core::engine::Incoming;
 use daimon_core::ids::{HumanId, SessionId};
+use daimon_core::model::TRIBE_MEMBER;
 use daimon_core::model::{
     Audience, Author, AuthorEvidence, InputKind, ReturnAddress, Surface, SurfaceEnvelope, WakeClass,
 };
@@ -105,6 +106,7 @@ fn speaker(
         client: client.into(),
         identifier: identifier.into(),
         paired: name.is_some(),
+        member: false,
         evidence,
         name: name.map(Into::into),
     }
@@ -293,13 +295,63 @@ fn without_the_owners_description_no_one_is_named() {
     assert_eq!(plain.author, "human:100");
 }
 
-/// A Tribu mention names no author: a member of the tribe wrote it. Even
-/// where the identifier the entry wrote is the paired human's on that
-/// client, it is never resolved to them, nor named; without the owner's
-/// description it is still told as a member, never left to the author
-/// label.
-#[test]
-fn a_tribe_member_is_never_presumed_to_be_the_paired_human() {
+/// A Tribu mention as an entry keeps it: under the tribe member's own
+/// identifier, or (an earlier entry) under the paired human's, presumed, on
+/// Matrix under a `tribu:` key.
+fn mention(s: &mut Sim, legacy: bool) {
+    s.seq += 1;
+    let t = s.t();
+    let (author, envelope) = if legacy {
+        (
+            human(),
+            Some(SurfaceEnvelope::author(AuthorEvidence::Presumed)),
+        )
+    } else {
+        (
+            Author::Human {
+                id: HumanId::new(TRIBE_MEMBER),
+            },
+            None,
+        )
+    };
+    s.core
+        .receive(
+            t,
+            Incoming {
+                conversation: c("c1"),
+                author,
+                surface: Surface::Matrix,
+                kind: InputKind::Text,
+                text: "@daimon hola".into(),
+                attachments: Vec::new(),
+                return_address: ReturnAddress {
+                    surface: Surface::Telegram,
+                    conversation: "c1@Telegram".into(),
+                    message: None,
+                },
+                audience: Audience::Everyone,
+                dedup: Some(format!("tribu:{}", s.seq)),
+                envelope,
+                wake: WakeClass::Evidence,
+            },
+        )
+        .unwrap();
+    s.drain();
+}
+
+fn member() -> Speaker {
+    Speaker {
+        client: "matrix".into(),
+        identifier: String::new(),
+        paired: false,
+        member: true,
+        evidence: None,
+        name: None,
+    }
+}
+
+/// The owner's description with the paired human's Matrix identifier too.
+fn with_matrix() -> CoreConfig {
     let mut c = described_config();
     if let Some(human) = c
         .adapter
@@ -312,14 +364,66 @@ fn a_tribe_member_is_never_presumed_to_be_the_paired_human() {
             id: "100".into(),
         });
     }
-    let member = Some(SurfaceEnvelope::author(AuthorEvidence::TribeMember));
-    let expected = speaker("matrix", "", None, Some(AuthorEvidence::TribeMember));
-    let mut s = Sim::with(c, Store::memory().unwrap(), caps());
-    let sid = s.conversation("c1", "h");
-    let tribe = handed(&mut s, &sid, Surface::Matrix, human(), member.clone());
-    assert_eq!(tribe.speaker.as_deref(), Some(&expected));
+    c
+}
+
+/// A Tribu mention names no author: a member of the tribe wrote it. Even
+/// where the paired human's Matrix identifier is described, and for a
+/// mention an earlier entry kept under that identifier, it is never resolved
+/// to them, nor named: in the prompt, in a steer and after a restart, and
+/// without the owner's description too.
+#[test]
+fn a_tribe_member_is_never_presumed_to_be_the_paired_human() {
+    for legacy in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("core.sqlite");
+        let mut s = Sim::with(with_matrix(), Store::open(&path).unwrap(), caps());
+        let sid = s.conversation("c1", "h");
+        mention(&mut s, legacy);
+        let (turn, inputs) = s.start(&sid);
+        assert_eq!(inputs[0].speaker.as_deref(), Some(&member()), "{legacy}");
+        assert_eq!(inputs[0].author, "human:tribe-member", "{legacy}");
+        // A steer re-renders it the same.
+        mention(&mut s, legacy);
+        let Some(Request::Steer { input, .. }) =
+            s.take_request(&sid, |r| matches!(r, Request::Steer { .. }))
+        else {
+            panic!("no steer")
+        };
+        assert_eq!(input.speaker.as_deref(), Some(&member()), "{legacy}");
+        s.complete(&sid, &turn, "ok");
+        // Kept, and read back after a restart (resume).
+        mention(&mut s, legacy);
+        let now = s.now + 10;
+        drop(s);
+        let mut s = Sim::reopen(&path, with_matrix(), caps(), now);
+        s.boot(&sid);
+        let (_, inputs) = s.start(&sid);
+        assert_eq!(inputs[0].speaker.as_deref(), Some(&member()), "{legacy}");
+    }
     let mut s = Sim::new();
     let sid = s.conversation("c1", "h");
-    let tribe = handed(&mut s, &sid, Surface::Matrix, human(), member);
-    assert_eq!(tribe.speaker.as_deref(), Some(&expected));
+    mention(&mut s, false);
+    let (_, inputs) = s.start(&sid);
+    assert_eq!(inputs[0].speaker.as_deref(), Some(&member()));
+}
+
+/// What the record keeps of a door's word stays what earlier releases read
+/// (#1879 review: one of them refused a value it did not know, so a
+/// downgrade could not open the store): only `carried` and `presumed`. A
+/// Tribu mention is told apart by its author, a plain human identifier.
+#[test]
+fn the_author_evidence_stays_what_earlier_releases_read() {
+    for known in ["carried", "presumed"] {
+        assert!(serde_json::from_str::<AuthorEvidence>(&format!("\"{known}\"")).is_ok());
+    }
+    assert!(serde_json::from_str::<AuthorEvidence>("\"tribe_member\"").is_err());
+    let author = serde_json::to_value(Author::Human {
+        id: HumanId::new(TRIBE_MEMBER),
+    })
+    .unwrap();
+    assert_eq!(
+        author,
+        serde_json::json!({"kind": "human", "id": "tribe-member"})
+    );
 }

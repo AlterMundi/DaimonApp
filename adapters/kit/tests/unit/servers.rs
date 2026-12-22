@@ -383,3 +383,55 @@ fn matrix_custody_binds_the_grant_to_this_body() {
             .contains("exactly the messaging methods")
     );
 }
+
+/// The label of a body is told only for the DMK binding the start accepted:
+/// the offer names the being and body of each recall binding it took. A
+/// declaration whose binding file is missing, or names another body, or of
+/// another harness, gives none.
+#[test]
+fn the_offer_names_only_the_bodies_it_accepted() {
+    let dir = tempfile::tempdir().expect("dir");
+    let binding = private(
+        dir.path(),
+        "binding.json",
+        &json!({ "schema": "hmk.deep-recall.binding/v1", "being_ref": "b", "body_ref": "codex:host:x",
+                 "pools": [{ "name": "shared" }] })
+        .to_string(),
+    );
+    let bodies = |binding: &Path, body: &str, harness: &str| {
+        let list = json!({ "servers": [{ "name": "dmk", "command": "/bin/sh", "harnesses": [harness],
+            "custody": { "kind": "dmk_recall", "binding": binding, "being_ref": "b", "body_ref": body } }] });
+        let file = dir.path().join(format!("list-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&file);
+        let file = private(
+            dir.path(),
+            file.file_name().and_then(|n| n.to_str()).expect("name"),
+            &list.to_string(),
+        );
+        let args = crate::Args {
+            servers: Some(Servers::load(&file).expect("list")),
+            ..crate::Args::default()
+        };
+        let offer = offer_for(
+            &args,
+            "codex",
+            &["/helper".into()],
+            &ConversationId::new("100:8"),
+        );
+        std::fs::remove_file(&file).expect("cleanup");
+        offer.bodies
+    };
+    assert_eq!(
+        bodies(&binding, "codex:host:x", "codex"),
+        [("b".to_string(), "codex:host:x".to_string())]
+    );
+    assert!(bodies(&dir.path().join("missing.json"), "codex:host:x", "codex").is_empty());
+    assert!(
+        bodies(&binding, "codex:host:y", "codex").is_empty(),
+        "another body"
+    );
+    assert!(
+        bodies(&binding, "codex:host:x", "claude").is_empty(),
+        "another harness"
+    );
+}

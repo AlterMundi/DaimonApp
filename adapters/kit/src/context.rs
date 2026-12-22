@@ -126,11 +126,15 @@ pub fn project(workspace: &std::path::Path) -> Option<Project> {
 
 /// `owner/name` of a remote URL (`https://user:token@host/owner/name.git`,
 /// `git@host:owner/name.git`, a path): its last two path parts, without
-/// `.git`. Nothing before them is kept, so no credential is read out.
+/// `.git`. The query and fragment are cut first and the userinfo never
+/// kept, so no credential in any of them is read out; parts that are not
+/// plain names (letters, digits, `-`, `_`, `.`) give none, and the local
+/// checkout's name is told instead.
 fn repository(url: &str) -> Option<String> {
-    let path = url.rsplit_once("://").map_or(url, |(_, rest)| rest);
-    let path = path.rsplit_once('@').map_or(path, |(_, rest)| rest);
-    let path = path.replace(':', "/");
+    let url = url.split(['?', '#']).next().unwrap_or_default();
+    let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
+    let rest = rest.rsplit_once('@').map_or(rest, |(_, rest)| rest);
+    let path = rest.replace(':', "/");
     let parts: Vec<&str> = path
         .trim_end_matches('/')
         .split('/')
@@ -140,7 +144,14 @@ fn repository(url: &str) -> Option<String> {
         return None;
     };
     let name = name.strip_suffix(".git").unwrap_or(name);
-    (!name.is_empty()).then(|| format!("{owner}/{name}"))
+    let plain = |p: &str| {
+        !p.is_empty()
+            && p != "."
+            && p != ".."
+            && p.chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    };
+    (plain(owner) && plain(name)).then(|| format!("{owner}/{name}"))
 }
 
 fn fact(text: &str) -> String {
@@ -309,7 +320,30 @@ pub fn block(base: &BaseContext, facts: &Facts<'_>) -> String {
 /// follows a harness switch, never naming the harness of another direction.
 #[must_use]
 pub fn label(base: &BaseContext, harness: &str) -> Option<String> {
-    base.labels.get(harness).cloned()
+    base.labels.get(harness).map(|l| l.label.clone())
+}
+
+/// Keeps the label of `harness` only where the adapter accepted its DMK
+/// binding (the same being and body) for this session (`accepted`, from the
+/// same offer the harness starts with); otherwise there is none, which is
+/// said. The labels of other harnesses are never served here.
+pub fn accept_label(base: &mut BaseContext, harness: &str, accepted: &[(String, String)]) {
+    let kept = base.labels.remove(harness);
+    base.labels.clear();
+    let Some(l) = kept else {
+        return;
+    };
+    if accepted
+        .iter()
+        .any(|(being, body)| *being == l.being_ref && *body == l.body_ref)
+    {
+        base.labels.insert(harness.into(), l);
+    } else {
+        eprintln!(
+            "embodiment label {} not served: the adapter did not accept its DMK binding (being {}, body {}) for this session",
+            l.label, l.being_ref, l.body_ref
+        );
+    }
 }
 
 /// Who the paired human is: one person, whom each client knows by an
@@ -348,9 +382,12 @@ pub fn situation(
     inputs: &[daimon_core::contract::TurnInput],
     note: Option<&str>,
 ) -> String {
-    let body = label(base, harness)
-        .or_else(|| base.display_name.clone())
-        .map_or_else(|| "not labelled".to_string(), |b| fact(&b));
+    // The display name is owner text, never a label: said as what it is.
+    let body = match (label(base, harness), &base.display_name) {
+        (Some(label), _) => fact(&label),
+        (None, Some(name)) => format!("not labelled (display name \"{}\")", fact(name)),
+        (None, None) => "not labelled".to_string(),
+    };
     let places = crate::render::distinct_places(inputs);
     let place = match places.as_slice() {
         [] => String::new(),
@@ -496,6 +533,21 @@ pub fn choose(
     Ok((chosen, chosen.version == installed))
 }
 
+/// Where the standing text goes, and why: the text that replaces the base
+/// prompt (identity first) with its appendix, or none (the append
+/// placement) and why.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Placement {
+    /// The text that replaces the harness's base prompt.
+    pub first: Option<String>,
+    /// The appendix it carries.
+    pub appendix: Option<&'static str>,
+    /// Whether that appendix is of the installed version.
+    pub exact: Option<bool>,
+    /// Why the standing text is not placed first.
+    pub why: Option<String>,
+}
+
 /// Identity first for this harness (`claude` or `codex`): the standing text,
 /// its appendix and, for Claude, its operating guidance, to replace the
 /// harness's base prompt. `None` keeps the append placement: the owner turned
@@ -509,16 +561,29 @@ pub fn identity_first(
     harness: &str,
     standing: &str,
 ) -> Result<Option<String>, String> {
+    placement(args, version, harness, standing).map(|p| p.first)
+}
+
+/// [`identity_first`], with the appendix chosen and why there is none. It
+/// records nothing: the adapter records the placement once the harness
+/// answered the operation that carried it ([`receipt`]).
+pub fn placement(
+    args: &Args,
+    version: &str,
+    harness: &str,
+    standing: &str,
+) -> Result<Placement, String> {
+    let append = |why: &str| Placement {
+        why: Some(why.into()),
+        ..Placement::default()
+    };
     match args.option("identity-first") {
         None | Some("on") => {}
-        Some("off") => {
-            receipt(args, version, harness, standing, None, Some("turned off"));
-            return Ok(None);
-        }
+        Some("off") => return Ok(append("turned off")),
         Some(other) => return Err(format!("identity-first is on or off, not {other}")),
     }
     if standing.trim().is_empty() {
-        return Ok(None);
+        return Ok(append("no standing text"));
     }
     let model = args.option("model");
     match choose(harness, version, model) {
@@ -529,62 +594,90 @@ pub fn identity_first(
                     version, appendix.name
                 );
             }
-            let first = compose_first(harness, standing, appendix);
-            receipt(
-                args,
-                version,
-                harness,
-                standing,
-                Some((appendix, exact, &first)),
-                None,
-            );
-            Ok(Some(first))
+            Ok(Placement {
+                first: Some(compose_first(harness, standing, appendix)),
+                appendix: Some(appendix.name),
+                exact: Some(exact),
+                why: None,
+            })
         }
         Err(why) => {
             eprintln!(
                 "identity first: {why}; the standing identity keeps the {harness} append placement"
             );
-            receipt(args, version, harness, standing, None, Some(&why));
-            Ok(None)
+            Ok(append(&why))
         }
     }
 }
 
-/// Where each open or resume put the standing text, kept in the state
-/// directory (`identity-placement.jsonl`, one line each) and said on
-/// standard error: the placement, the appendix and the digest of the base
-/// text that replaced the harness's own, which nothing else records once a
-/// resumed thread takes it. A receipt that cannot be written is said and
-/// never refuses the open.
-fn receipt(
-    args: &Args,
-    version: &str,
-    harness: &str,
-    standing: &str,
-    first: Option<(&Appendix, bool, &str)>,
-    why: Option<&str>,
-) {
+/// One native operation that carried a placement, as the harness answered
+/// it.
+#[derive(Debug, Clone)]
+pub struct Receipt<'a> {
+    /// `claude` or `codex`.
+    pub harness: &'a str,
+    /// What the harness says its version is.
+    pub version: &'a str,
+    /// `start` or `resume`.
+    pub operation: &'a str,
+    /// The native session (thread) it is of; empty where none was given yet.
+    pub session: &'a str,
+    /// The placement chosen.
+    pub placement: &'a Placement,
+    /// The standing text.
+    pub standing: &'a str,
+    /// The base text actually sent in the operation (Codex
+    /// `baseInstructions`, Claude `--system-prompt`); none: append placement.
+    pub sent: Option<&'a str>,
+    /// The harness's answer: accepted, or why it refused or failed.
+    pub outcome: Result<(), String>,
+}
+
+/// The longest the receipts grow before the older ones are kept aside once.
+const RECEIPTS_MAX: u64 = 1024 * 1024;
+
+/// Records where an operation put the standing text, once the harness
+/// answered it (`identity-placement.jsonl` in the state directory, one line
+/// each, also said on standard error): the operation and session, the
+/// placement and appendix, the digest of the base text actually sent, and
+/// the outcome. `accepted` is the harness's acknowledgement of the request
+/// that carried that text; a refusal or failure is recorded as such, never
+/// as a placement. Bounded: past 1 MiB the file is kept aside once (`.1`).
+/// A receipt that cannot be written is said and never refuses the open.
+pub fn receipt(args: &Args, r: &Receipt<'_>) {
     use daimon_core::files::digest;
+    let placed = r.sent.is_some() && r.outcome.is_ok();
     let line = serde_json::json!({
         "at": std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs()),
         "pid": std::process::id(),
-        "harness": harness,
-        "version": version,
+        "harness": r.harness,
+        "version": r.version,
         "model": args.option("model"),
-        "placement": if first.is_some() { "identity-first" } else { "append" },
-        "appendix": first.map(|(a, _, _)| a.name),
-        "exact": first.map(|(_, exact, _)| exact),
-        "base_sha256": first.map(|(_, _, text)| digest(text.as_bytes())),
-        "standing_sha256": digest(standing.as_bytes()),
-        "why": why,
+        "operation": r.operation,
+        "session": r.session,
+        "placement": match (r.sent.is_some(), placed) {
+            (true, true) => "identity-first",
+            (true, false) => "identity-first not placed",
+            (false, _) => "append",
+        },
+        "appendix": r.placement.appendix,
+        "exact": r.placement.exact,
+        "base_sha256": r.sent.map(|text| digest(text.as_bytes())),
+        "standing_sha256": digest(r.standing.as_bytes()),
+        "why": r.placement.why,
+        "outcome": if r.outcome.is_ok() { "accepted" } else { "failed" },
+        "error": r.outcome.as_ref().err(),
     });
     eprintln!("identity placement: {line}");
     if args.state_dir.as_os_str().is_empty() {
         return;
     }
     let path = args.state_dir.join("identity-placement.jsonl");
+    if std::fs::metadata(&path).is_ok_and(|m| m.len() > RECEIPTS_MAX) {
+        let _ = std::fs::rename(&path, args.state_dir.join("identity-placement.jsonl.1"));
+    }
     let written = std::fs::OpenOptions::new()
         .create(true)
         .append(true)

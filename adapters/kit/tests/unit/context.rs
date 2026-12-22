@@ -229,40 +229,64 @@ fn an_appendix_is_chosen_by_version_and_model() {
     }
 }
 
-/// Each placement leaves a receipt in the state directory: which placement,
-/// which appendix, and the digest of the base text that replaced the
-/// harness's own, so a resumed thread's base can be proved without a turn.
+/// Choosing a placement records nothing; the receipt the adapter writes
+/// once the harness answered says the operation, its session, the digest of
+/// the base text sent and the outcome: a failure is never a placement. Past
+/// its bound the file is kept aside once.
 #[test]
-fn each_placement_leaves_a_receipt() {
+fn a_placement_is_recorded_only_with_its_answer() {
     let dir = tempfile::tempdir().unwrap();
     let standing = compose_standing(IDENTITY, None, None);
     let mut codex = args(&[("model", "gpt-6.3-astra")]);
     codex.state_dir = dir.path().to_path_buf();
-    let first = identity_first(&codex, "codex-cli 0.177.4", "codex", &standing)
+    let placed = placement(&codex, "codex-cli 0.177.4", "codex", &standing).unwrap();
+    let file = dir.path().join("identity-placement.jsonl");
+    assert!(!file.exists(), "choosing records nothing");
+    let first = placed.first.clone().unwrap();
+    let r = |outcome: Result<(), String>| Receipt {
+        harness: "codex",
+        version: "codex-cli 0.177.4",
+        operation: "resume",
+        session: "t1",
+        placement: &placed,
+        standing: &standing,
+        sent: Some(&first),
+        outcome,
+    };
+    receipt(&codex, &r(Err("refused".into())));
+    receipt(&codex, &r(Ok(())));
+    let lines: Vec<serde_json::Value> = std::fs::read_to_string(&file)
         .unwrap()
-        .unwrap();
-    let mut off = args(&[("identity-first", "off")]);
-    off.state_dir = dir.path().to_path_buf();
-    assert_eq!(
-        identity_first(&off, "codex-cli 0.177.4", "codex", &standing),
-        Ok(None)
-    );
-    let text = std::fs::read_to_string(dir.path().join("identity-placement.jsonl")).unwrap();
-    let lines: Vec<serde_json::Value> = text
         .lines()
         .map(|l| serde_json::from_str(l).unwrap())
         .collect();
     assert_eq!(lines.len(), 2);
-    assert_eq!(lines[0]["placement"], "identity-first");
-    assert_eq!(lines[0]["appendix"], "codex-0.177.4-gpt-6.3-astra");
-    assert_eq!(lines[0]["exact"], true);
+    assert_eq!(lines[0]["outcome"], "failed");
+    assert_eq!(lines[0]["error"], "refused");
+    assert_eq!(lines[0]["placement"], "identity-first not placed");
+    assert_eq!(lines[1]["outcome"], "accepted");
+    assert_eq!(lines[1]["placement"], "identity-first");
+    assert_eq!(lines[1]["appendix"], "codex-0.177.4-gpt-6.3-astra");
     assert_eq!(
-        lines[0]["base_sha256"],
+        lines[1]["base_sha256"],
         daimon_core::files::digest(first.as_bytes())
     );
-    assert_eq!(lines[1]["placement"], "append");
-    assert_eq!(lines[1]["base_sha256"], serde_json::Value::Null);
-    assert_eq!(lines[1]["why"], "turned off");
+    assert_eq!(lines[1]["session"], "t1");
+    // Off: the append placement, with why.
+    let off = placement(
+        &args(&[("identity-first", "off")]),
+        "codex-cli 0.177.4",
+        "codex",
+        &standing,
+    )
+    .unwrap();
+    assert_eq!(off.first, None);
+    assert_eq!(off.why.as_deref(), Some("turned off"));
+    // Bounded.
+    std::fs::write(&file, vec![b'x'; 1024 * 1024 + 1]).unwrap();
+    receipt(&codex, &r(Ok(())));
+    assert!(dir.path().join("identity-placement.jsonl.1").exists());
+    assert_eq!(std::fs::read_to_string(&file).unwrap().lines().count(), 1);
 }
 
 /// Identity first replaces the base prompt with the standing text first;
@@ -453,7 +477,7 @@ fn a_turn_is_situated_in_time_place_and_body() {
     let mut b = base(None);
     assert_eq!(
         situation(&b, "codex", "2026-12-21T10:00:00Z", &[], None),
-        "[Now: 2026-12-21T10:00:00Z. This body: CompAII.]"
+        "[Now: 2026-12-21T10:00:00Z. This body: not labelled (display name \"CompAII\").]"
     );
     b.labels = labels();
     let one = input("telegram conversation 1:2, read by everyone there");
@@ -478,16 +502,54 @@ fn a_turn_is_situated_in_time_place_and_body() {
     );
 }
 
-/// The labels the entry derived, by harness.
-fn labels() -> std::collections::BTreeMap<String, String> {
+/// The labels the entry derived, by harness, with their bindings.
+fn labels() -> std::collections::BTreeMap<String, daimon_core::contract::BodyLabel> {
     [
         ("antigravity", "compaii.antigravity@itaca"),
         ("codex", "compaii.codex@itaca"),
         ("claude", "compaii.claude@itaca"),
     ]
     .into_iter()
-    .map(|(h, l)| (h.to_string(), l.to_string()))
+    .map(|(h, l)| {
+        (
+            h.to_string(),
+            daimon_core::contract::BodyLabel {
+                label: l.to_string(),
+                being_ref: "being".into(),
+                body_ref: format!("{h}:itaca:compaii"),
+            },
+        )
+    })
     .collect()
+}
+
+/// The label is served only for the binding the adapter accepted for the
+/// session (the same being and body); refused, there is none. The turn's
+/// head never passes the display name for a label.
+#[test]
+fn the_label_needs_its_accepted_binding() {
+    let accepted = |body: &str| vec![("being".to_string(), body.to_string())];
+    let mut b = base(None);
+    b.labels = labels();
+    accept_label(&mut b, "codex", &accepted("codex:itaca:compaii"));
+    assert_eq!(label(&b, "codex").as_deref(), Some("compaii.codex@itaca"));
+    assert_eq!(b.labels.len(), 1, "only the harness that runs");
+    for refused in [
+        vec![],
+        accepted("codex:itaca:other"),
+        vec![("other".into(), "codex:itaca:compaii".into())],
+    ] {
+        let mut b = base(None);
+        b.labels = labels();
+        accept_label(&mut b, "codex", &refused);
+        assert_eq!(label(&b, "codex"), None, "{refused:?}");
+        let text = block(&b, &facts("codex", "app-server", "1", None));
+        assert!(!text.contains("embodiment label"), "{text}");
+        assert_eq!(
+            situation(&b, "codex", "t", &[], None),
+            "[Now: t. This body: not labelled (display name \"CompAII\").]"
+        );
+    }
 }
 
 /// The label follows the harness this session runs: an entry switched from
@@ -636,7 +698,37 @@ fn the_project_and_revision_come_from_the_workspace_checkout() {
         ("ssh://git@host:22/owner/repo/", Some("owner/repo")),
         ("/opt/git/owner/repo.git", Some("owner/repo")),
         ("repo", None),
+        // A credential in each position: userinfo, query, fragment, an
+        // scp-style user, inside the path.
+        ("https://MARK:MARK@host/org/repo.git", Some("org/repo")),
+        ("https://host/org/repo.git?token=MARK", Some("org/repo")),
+        ("https://host/org/repo.git#MARK", Some("org/repo")),
+        ("https://host/org/repo?x=1#MARK", Some("org/repo")),
+        ("MARK@host:org/repo.git", Some("org/repo")),
+        ("https://host/org/repo.git;MARK", None),
+        ("https://host/org/re%20po", None),
     ] {
         assert_eq!(repository(url).as_deref(), name, "{url}");
     }
+    // The rendered block, with the credential in the query and fragment.
+    git(
+        &repo,
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            "https://u:MARK1@host/org/repo.git?token=MARK2#MARK3",
+        ],
+    );
+    let p = project(&repo).unwrap_or_else(|| panic!("a checkout"));
+    assert_eq!(p.name, "org/repo");
+    let text = block(
+        &base(None),
+        &Facts {
+            project: Some(p),
+            ..facts("codex", "app-server", "1", None)
+        },
+    );
+    assert!(!text.contains("MARK"), "{text}");
+    assert!(!text.contains("token"), "{text}");
 }

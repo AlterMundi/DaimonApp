@@ -356,13 +356,21 @@ Every harness gets one standing text, composed in the kit
    changes it. A being the registry does not name, a harness without a DMK
    binding, or a registry with embodiment overrides (keyed by embodiment ID,
    which a binding does not name) gives no label, which the entry says at
-   start; a name is never invented. `embodiment_label`, an owner's earlier
+   start; a name is never invented. The adapter tells the label only once
+   the start's own offer of the owner's servers accepted that same binding
+   (being and body, checked against the binding file); refused, missing or
+   of another body, there is none, which the adapter says, and the turn's
+   head then says `not labelled (display name "…")`, never passing the
+   display name for a label. The DMK write line is likewise chosen from that
+   offer, for this harness. `embodiment_label`, an owner's earlier
    parts, is accepted but never served: only checked against the derived
    label, a difference said. Then the engine, harness,
    version and model, the conversation and workspace, the project and revision
    (C11: the workspace checkout's `origin` repository as `owner/name`, else its
    directory, the short commit and branch, read by the adapter with `git` at
-   open and resume, credentials never read out; "no project checkout in the
+   open and resume; the remote's query, fragment and userinfo are cut and
+   only plain name parts are told, so no credential in any of them is read
+   out; "no project checkout in the
    workspace" without one), who the paired human is (below), the
    routed/peer-data and holds lines, a `daimon_status` hint only where the
    owner's servers give it, the skills line where there are plugin directories,
@@ -394,14 +402,23 @@ the entry records on every person's original what its door said of the author,
 `SurfaceEnvelope.author` (the one envelope field the core reads): `carried`
 where the door carried the identifier, `presumed` where it carried none and the
 entry wrote its paired human by default (a DaimonApp submission without an
-author, a Telegram update without `from`), and `tribe_member` where the door
-names no author but a member of the tribe wrote it (a Tribu mention). Presumed
-reads `human:ID (presumed to be Ana, your paired human: this DaimonApp web door
-carried no author, and nothing authenticated who wrote it)`. A Tribu mention is
-never presumed to be the paired human, whatever identifier the entry wrote: the
-core does not resolve it against them, and it reads `A member of the tribe
-(through Matrix; who wrote it is not recorded, and it is not presumed to be
-your paired human)`, with or without a paired human described. An original kept
+author, a Telegram update without `from`). Presumed reads `human:ID (presumed
+to be Ana, your paired human: this DaimonApp web door carried no author, and
+nothing authenticated who wrote it)`. A Tribu mention names no author: the
+entry keeps it under the tribe member's own identifier (`human:tribe-member`,
+`model::TRIBE_MEMBER`, never one of the paired human's), with nothing said of
+evidence, so the record holds no value an earlier release cannot read and an
+earlier release reads it as someone who is not the paired human. The core
+tells it apart by that author, and a mention an earlier entry kept under the
+paired human's identifier by its Matrix surface and `tribu:` key. Wherever its
+author is told again it is a member of the tribe, never the paired human: the
+prompt and a steer read `A member of the tribe (through Matrix; who wrote it is
+not recorded, and it is not presumed to be your paired human)` (with or without
+a paired human described, also after a restart), the record after a compaction
+names `a member of the tribe (who is not recorded; not your paired human)` and
+never lists what they said among the human's decisions, and a member gives a
+turn no human authority: a consultation it opens names no human original and
+is attributed to the conversation. An original kept
 before the field (no envelope, or one without it) is not recorded, and reads
 neutrally (`whether the door carried it was not recorded, so it is not known to
 be authenticated`): absence is never taken as carried. A routed original keeps its attribution. Inputs of
@@ -410,7 +427,8 @@ Each submitted turn (not a native goal continuation, nor a steer, which
 carries its speaker but no situation) begins, after the standing identity, with
 `[Now: TIME. Place: PLACE. This body: LABEL.]`: the time it was prepared, where
 its inputs' answers go and who reads them (or "each message names its own"),
-and the label of the harness it runs (the display name without one).
+and the label of the harness it runs (without one, `not labelled`, with the
+display name said as such).
 
 Without the entry's base context (a raw open request) only 1 and 4 are given.
 With it, a turn that ended at a quota boundary after work, was stopped or has
@@ -425,13 +443,19 @@ followed by the reviewed appendix of `adapters/{claude,codex}/identity-first/`
 (compiled into the adapters) for the installed version (and Codex model): the
 exact one, else the newest older, else the newest. Without one (an unknown
 version, a Codex model with no capture) the text keeps the append placement,
-said on the adapter's error output. Each open and resume leaves a receipt, as
-neither harness records a base prompt it takes over a resumed thread: one line
-of `identity-placement.jsonl` in the adapter's state directory, also said on
-its error output (`identity placement: {...}`), with the time, the process, the
-version and model, the placement (`identity-first` or `append`), the appendix
-and whether it is exact, `base_sha256` of the text that replaced the base
-prompt, `standing_sha256` and why where it was not placed first.
+said on the adapter's error output. Neither harness records a base prompt it
+takes over a resumed thread, so each native operation that carries one leaves
+a receipt once the harness answered it (Codex's `thread/start` or
+`thread/resume`, every attempt; Claude's start, after its `initialize`): one
+line of `identity-placement.jsonl` in the adapter's state directory (past
+1 MiB kept aside once as `.1`), also said on its error output
+(`identity placement: {...}`), with the time, the process, the version and
+model, the operation and its session (thread), the placement, the appendix and
+whether it is exact, `base_sha256` of the base text the request actually sent,
+`standing_sha256`, why where it was not placed first, and the outcome:
+`accepted` (the harness acknowledged the request that carried that text;
+`placement: identity-first`) or `failed` with the error (`identity-first not
+placed`). Choosing a placement records nothing.
 `--option identity-first=off` is the rollback. Antigravity takes it at its system-prompt rank (agy-sdk replaces
 "You are Antigravity"; ACP appends). Check the appendices against an installed
 harness with `scripts/harness_identity_appendix.py` (copy it with

@@ -154,19 +154,36 @@ pub fn flag_settings(kit: &Kit) -> Result<Option<serde_json::Value>, String> {
 /// Where the standing text goes: replacing Claude Code's system prompt
 /// (identity first) or appended to it. Nothing without one.
 pub fn system_args(args: &Args, version: &str, standing: &str) -> Result<Vec<String>, String> {
-    if standing.is_empty() {
-        return Ok(Vec::new());
-    }
-    Ok(
-        match daimon_adapter_kit::context::identity_first(args, version, "claude", standing)? {
-            Some(first) => vec!["--system-prompt".into(), first],
-            None => vec!["--append-system-prompt".into(), standing.into()],
-        },
-    )
+    placed_args(args, version, standing).map(|(a, _)| a)
 }
 
-/// The arguments for a new session.
-pub fn common_args(kit: &Kit, req: &OpenReq, native: &str) -> Result<Vec<String>, String> {
+/// [`system_args`] with the placement chosen, for the receipt of the start
+/// that carries it.
+pub fn placed_args(
+    args: &Args,
+    version: &str,
+    standing: &str,
+) -> Result<(Vec<String>, daimon_adapter_kit::context::Placement), String> {
+    if standing.is_empty() {
+        return Ok((
+            Vec::new(),
+            daimon_adapter_kit::context::Placement::default(),
+        ));
+    }
+    let placed = daimon_adapter_kit::context::placement(args, version, "claude", standing)?;
+    let a = match &placed.first {
+        Some(first) => vec!["--system-prompt".into(), first.clone()],
+        None => vec!["--append-system-prompt".into(), standing.into()],
+    };
+    Ok((a, placed))
+}
+
+/// The arguments for a new session, with where they put the standing text.
+pub fn common_args(
+    kit: &Kit,
+    req: &OpenReq,
+    native: &str,
+) -> Result<(Vec<String>, daimon_adapter_kit::context::Placement), String> {
     let mut a = vec![
         "--session-id".to_string(),
         native.to_string(),
@@ -186,7 +203,8 @@ pub fn common_args(kit: &Kit, req: &OpenReq, native: &str) -> Result<Vec<String>
     // reviewed appendix of the version and the operating guidance. Without
     // an appendix it is appended to that prompt, as before. Given at every
     // start of the process, a resumed session's too.
-    a.extend(system_args(&kit.args, &kit.version, &req.identity)?);
+    let (system, placed) = placed_args(&kit.args, &kit.version, &req.identity)?;
+    a.extend(system);
     if let Some(m) = kit.args.option("model") {
         a.push("--model".into());
         a.push(m.into());
@@ -201,7 +219,7 @@ pub fn common_args(kit: &Kit, req: &OpenReq, native: &str) -> Result<Vec<String>
         a.push("--settings".into());
         a.push(settings.to_string());
     }
-    Ok(a)
+    Ok((a, placed))
 }
 
 #[derive(Default)]
