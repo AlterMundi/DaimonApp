@@ -623,7 +623,11 @@ pub(crate) fn core_config(config: &Config) -> CoreConfig {
 }
 
 /// The served conversation, created once with its seed.
-fn prepare(core: &mut Core, config: &Config, seed: Option<String>) -> Result<(), CoreError> {
+pub(crate) fn prepare(
+    core: &mut Core,
+    config: &Config,
+    seed: Option<String>,
+) -> Result<(), CoreError> {
     let workspace = config.dir.join("workspace");
     let _ = std::fs::create_dir_all(&workspace);
     bind_home(

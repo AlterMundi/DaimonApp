@@ -44,7 +44,7 @@ use crate::model::{
 use crate::store::{DocWrite, Store};
 use crate::wake::Wake;
 
-pub use control::{ControllerToken, NewConversation};
+pub use control::{ControllerToken, NewConversation, human_renew_reason};
 pub use handover::{
     BUNDLE_FORMAT, ConversationBundle, DORMANT_HOLD, HANDOVER_HOLD, OutboundReturn, Rest,
     WriterYield,
