@@ -76,15 +76,21 @@ A Topic is restarted after two readings 3 s apart with none of these. What canno
 - a turn not finished, or a delivery neither published nor uncertain (`/v1/observe`);
 - a process under the harness that is not an MCP server or Codex's code-mode host, and what a supervised harness
   detached (the supervisor ends it with itself);
+- a turn Claude opened by itself (background work ended): `/v1/observe` does not list it, so the session's own
+  transcript is read too, and counts until its last message is a final one, an error or an interruption;
 - a Claude subagent: its transcript, written since that Claude started, does not end in a final message, and the
   session's transcript has no later notice of its end;
-- a Codex subagent: a rollout its process holds open whose last task event is `task_started`.
+- a Codex thread, the session's own or a subagent's: a rollout its process holds open whose last task event is
+  `task_started`. (Codex opens no turn by itself in our Topics: its adapter interrupts one the core did not start.)
+
+A transcript left without an end (a crash, a cut) holds nothing for ever: one of an earlier process does not count, nor
+a Claude turn or subagent silent for 6 h. `status` says how long ago a turn's last message was.
 
 `/v1/health` `processes` is not used: it lists the harness itself, which is there while the Topic is at rest.
 
 A turn that begins in the instant between the last reading and the stop is not cut: its worker keeps it to its end
-and the next entry takes its outcome ([ADR 0009](adr/0009-production-adapters.md)). Limit: subagents that run inside
-Antigravity's own process are not seen once their turn has finished.
+and the next entry takes its outcome ([ADR 0009](adr/0009-production-adapters.md)). Limit: what runs inside
+Antigravity's own process without a turn of the core is not seen.
 
 ### A goal that chains turns
 

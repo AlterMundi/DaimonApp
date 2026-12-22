@@ -7,6 +7,7 @@ runs FAKE_ENTRY and the adapter a small C program, so that /proc shows them as i
 usage: core_topics_test.py [-v] [TEST...]     needs systemd, a C compiler, and a user manager or passwordless sudo
 """
 import hashlib
+import importlib.util
 import json
 import os
 import pathlib
@@ -22,6 +23,15 @@ HERE = pathlib.Path(__file__).resolve().parent
 PYTHON = os.path.realpath('/usr/bin/python3')
 VERSION = subprocess.run([PYTHON, '-c', 'import sys; print("%d.%d" % sys.version_info[:2])'], capture_output=True,
                          text=True, check=True).stdout.strip()
+
+def stamp(ago=0):
+    return time.strftime('%Y-%m-%dT%H:%M:%S.000Z', time.gmtime(time.time() - ago + (ago == 0)))
+
+
+# Rows of a Claude transcript: background work ended, a tool call, a final message.
+NOTICE = {'type': 'user', 'message': {'content': '<task-notification><task-id>b1</task-id></task-notification>'}}
+TOOL = {'type': 'assistant', 'message': {'stop_reason': 'stop_sequence', 'content': [{'type': 'tool_use'}]}}
+FINAL = {'type': 'assistant', 'message': {'stop_reason': 'end_turn', 'content': [{'type': 'text', 'text': 'Done.'}]}}
 
 FAKE_ENTRY = r'''
 import http.server, json, os, pathlib, subprocess, sys, time
@@ -536,6 +546,66 @@ class Topics(unittest.TestCase):
         with open(self.root / 'rollout-x.jsonl', 'a') as f:
             f.write('{"type":"event_msg","payload":{"type":"task_complete"}}\n')
         self.all_on('three')
+
+    def said(self, name, *rows):
+        """Adds rows to the transcript of a Topic's own session, written now unless they say when."""
+        file = self.root / f'claude-{name}/projects/w/sid.jsonl'
+        file.parent.mkdir(parents=True, exist_ok=True)
+        with open(file, 'a') as f:
+            f.writelines(json.dumps({'timestamp': stamp(), **r}) + '\n' for r in rows)
+
+    def test_a_turn_the_harness_opened_by_itself_holds_the_restart(self):
+        # /v1/observe lists every turn finished: Claude opened this one at the end of its background work.
+        self.said('alpha', FINAL, NOTICE)
+        self.said('beta', {**NOTICE, 'timestamp': stamp(3600)})  # cut with an earlier process: it holds nothing
+        self.topics('update', 'two')
+        self.all_on('two', ('beta', 'gamma-two'))
+
+        def held():
+            self.assertIn('alpha: runs one, not two; waits for: a turn its harness opened by itself (last message 0 min',
+                          self.topics('status', code=3))
+            self.assertTrue((self.dir('alpha') / 'core/goal-rest.json').exists(), 'its goal would go on after it')
+        held()
+        self.said('alpha', TOOL)  # between two tool calls, with a stop reason that is not the turn's
+        time.sleep(8)  # more than two readings
+        held()
+        self.assertEqual(self.runs('alpha'), 'one', 'the turn was cut')
+        self.said('alpha', FINAL)
+        self.all_on('two')
+        self.settled()
+
+    def test_a_turn_cut_without_a_word_holds_nothing_for_ever(self):
+        spec = importlib.util.spec_from_file_location('core_topics', HERE / 'core_topics.py')
+        tool = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(tool)
+        tool.environ = lambda pid: {'CLAUDE_CONFIG_DIR': str(self.root / 'claude-x')}
+        file = self.root / 'claude-x/projects/w/sid.jsonl'
+
+        def work(row, born, turns=0):
+            tool.began = lambda pid: time.time() - born
+            shutil.rmtree(self.root / 'claude-x', ignore_errors=True)
+            self.said('x', row)
+            return tool.claude_work(0, ['sid'], turns)
+        day = 86400
+        self.assertTrue(work({**NOTICE, 'timestamp': stamp(5 * 3600)}, day), 'a long silence is no end')
+        self.assertFalse(work({**NOTICE, 'timestamp': stamp(7 * 3600)}, day), 'held for ever')
+        self.assertFalse(work({**NOTICE, 'timestamp': stamp(60)}, 30), 'of an earlier process')
+        self.assertFalse(work(NOTICE, day, turns=1), "the core's turn counted twice")
+        interrupted = {'type': 'user', 'message': {'content': [{'type': 'text', 'text': '[Request interrupted by user]'}]}}
+        for end in (FINAL, interrupted, {'type': 'assistant', 'isApiErrorMessage': True,
+                                         'message': {'stop_reason': 'stop_sequence', 'content': []}}):
+            self.assertFalse(work(end, day), end)
+        file.write_text('half a line')
+        self.assertTrue(tool.claude_work(0, ['sid'], 0), 'what cannot be read counts')
+
+        # Codex: the session's own thread, whoever began its turn; one of an earlier process ended with it.
+        rollout = self.root / 'rollout-main.jsonl'
+        rollout.write_text(json.dumps({'timestamp': stamp(60), 'type': 'event_msg', 'payload': {'type': 'task_started'}},
+                                      separators=(',', ':')) + '\n')
+        with open(rollout):
+            self.assertTrue(tool.codex_threads(os.getpid()))
+            tool.began = lambda pid: time.time() - 30
+            self.assertFalse(tool.codex_threads(os.getpid()))
 
     @staticmethod
     def assistant(stop, second):

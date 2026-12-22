@@ -19,6 +19,7 @@ Two more commands are for systemd, not for people:
 """
 import argparse
 import contextlib
+import datetime
 import fcntl
 import hashlib
 import http.client
@@ -53,6 +54,9 @@ IN_RELEASE = re.compile(rf'{re.escape(str(ROOT))}/([^/\s"]+)(/[^\s"]*)?')
 # How long a goal rests without being asked again: a crossing that dies holds nothing.
 REST_SECONDS = 30
 IDLE_READINGS, IDLE_SECONDS, OPEN_SECONDS = 2, 3, 90
+# A Claude turn or subagent with no message for this long counts as cut without a word, and holds nothing more. Its
+# longest waits are shorter: a consultation 2 h, a command is a process and counts by itself.
+CUT_SECONDS = 6 * 3600
 OVER = ('completed', 'failed', 'killed', 'stopped', 'cancelled')
 
 
@@ -572,6 +576,7 @@ def condition(t):
 
 TURN = 'turn(s) in flight'
 CHAINS = 'goal chains turns'
+OWN = 'a turn its harness opened by itself'
 
 
 def rest(t, on):
@@ -608,7 +613,7 @@ def waiting(t):
     try:
         work, natives = processes(pid)
         for native in natives:
-            work += claude_agents(native, sessions) + codex_threads(native)
+            work += claude_work(native, sessions, turns) + codex_threads(native)
     except (OSError, ValueError) as e:  # a process or a file that went meanwhile: the next reading says
         work = [f'its native work could not be read ({e})']
     return found + work
@@ -680,8 +685,8 @@ def codex_servers(pid):
 
 
 def codex_threads(pid):
-    """Codex's subagents are threads of its own process: each keeps its rollout open, whose last task event says
-    whether it works."""
+    """Codex's threads, the session's own and its subagents', are in its own process: each keeps its rollout open,
+    whose last task event says whether it works, whoever began that turn."""
     work = []
     for fd in pathlib.Path(f'/proc/{pid}/fd').glob('*'):
         try:
@@ -689,11 +694,13 @@ def codex_threads(pid):
             if not re.search(r'/rollout-[^/]+\.jsonl$', path):
                 continue
             with open(path, 'rb') as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as text:
-                began, over = (max(text.rfind(b'"payload":{"type":"%s"' % e) for e in events)
+                start, over = (max(text.rfind(b'"payload":{"type":"%s"' % e) for e in events)
                                for events in ((b'task_started',), (b'task_complete', b'turn_aborted')))
+                at = re.search(rb'"timestamp":"([^"]+)"', text[text.rfind(b'\n', 0, max(start, 0)) + 1:max(start, 0)])
         except (OSError, ValueError):
             continue
-        if began > over:
+        # One of an earlier process ended with it.
+        if start > over and not (at and seconds(at[1].decode()) < began(pid)):
             work.append(f'Codex thread {path[-42:-6]} works')
     return work
 
@@ -705,17 +712,28 @@ def began(pid):
     return boot + ticks / os.sysconf('SC_CLK_TCK')
 
 
-def claude_agents(pid, sessions):
-    """Claude's subagents are not processes. Each has a transcript, whose last message says whether it ended; one
-    that was cut has its end in the session's own transcript, as a task notification."""
+def seconds(stamp):
+    return datetime.datetime.fromisoformat(stamp).timestamp()
+
+
+def claude_work(pid, sessions, turns):
+    """Claude's own turns and subagents are not processes, and a turn Claude opens by itself (background work ended)
+    is no turn of the core. Each has a transcript, whose last message says whether it ended; a subagent that was cut
+    has its end in the session's own transcript, as a task notification."""
     env = environ(pid)
     config = env.get('CLAUDE_CONFIG_DIR') or pathlib.Path(env.get('HOME', HOME)) / '.claude'
     born, work = began(pid), []
     for session in sessions:
+        for file in pathlib.Path(config).glob(f'projects/*/{session}.jsonl'):
+            last = last_message(file)
+            silent = time.time() - (seconds(last['timestamp']) if 'timestamp' in last else file.stat().st_mtime)
+            # A turn of the core's is in the same transcript, and counted already.
+            if not turns and not final(last) and silent < min(CUT_SECONDS, time.time() - born):
+                work.append(f'{OWN} (last message {silent / 60:.0f} min ago)')
         for folder in pathlib.Path(config).glob(f'projects/*/{session}/subagents'):
             for file in folder.rglob('agent-*.jsonl'):
                 with contextlib.suppress(FileNotFoundError):
-                    if file.stat().st_mtime < born:
+                    if file.stat().st_mtime < max(born, time.time() - CUT_SECONDS):
                         continue
                     last = last_message(file)
                     if not final(last) and not told_over(folder.parent.with_suffix('.jsonl'), file.stem[6:], last):
@@ -744,6 +762,9 @@ def last_message(file):
 def final(row):
     message = row.get('message') or {}
     if row.get('type') == 'assistant':
+        # Claude also writes a tool call as a message of its own, with a stop reason that would be final.
+        if any(isinstance(c, dict) and c.get('type') == 'tool_use' for c in message.get('content') or []):
+            return False
         return message.get('stop_reason') not in (None, 'tool_use', 'pause_turn')
     return '[Request interrupted by user' in json.dumps(message.get('content'))
 
@@ -784,7 +805,7 @@ def cross(name):
                     print(f'{name} waits: ' + '; '.join(waits), flush=True)
                 said, idle = waits, 0 if waits else idle + 1
                 # With only other work left the goal goes on: that work may be long, and the goal its reason.
-                rest(t, not waits or any(w.endswith(TURN) for w in waits))
+                rest(t, not waits or any(w.endswith(TURN) or w.startswith(OWN) for w in waits))
                 if idle < IDLE_READINGS:
                     time.sleep(IDLE_SECONDS)
                     continue
