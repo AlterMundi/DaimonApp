@@ -1533,6 +1533,8 @@ Results in the receipt `rewrite-entry-20261213.md`.
    Antigravity (`agy_cli`) takes it and its answer returns. Still refused, at
    once: a topic served by the Antigravity SDK worker (`agy_cli` off), which
    takes no session request from anyone. A topic of the old engine that works
-   on such a request cannot hand it on to a third one from there.
+   on such a request cannot hand it on to a third one from there. On a portable
+   route its controller refuses every call in that turn, reads included, as
+   for any request with no human original behind it.
 3. P2: drafts (reactions and "typing": #1776); media are answered with a note
    and not read (later: read, #1554).

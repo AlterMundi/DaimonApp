@@ -3236,6 +3236,12 @@ async fn a_request_of_the_new_engine_is_refused_or_run_never_both() {
     let database = x.fixture._root.path().join("general.sqlite");
     for restarted in [false, true] {
         if restarted {
+            // The process that held the store is gone.
+            x.app.shared.shutdown.cancel();
+            rusqlite::Connection::open(&database)
+                .unwrap()
+                .execute("DELETE FROM app_instance_lock", [])
+                .unwrap();
             x.app = App::bootstrap(x.fixture.config.clone()).await.unwrap();
         }
         let app = &x.app;
@@ -3276,7 +3282,8 @@ async fn an_answer_to_the_new_engine_is_never_lost_behind_a_notice() {
     let none = std::time::Duration::ZERO;
     let mut x = Asked::new().await;
 
-    // What the target reads of the author through its own tools.
+    // What the target reads of the author: its first message has the one
+    // record, and its tools say no other.
     x.fixture.script(json!({"when": "What of c-own?", "calls": [
         ["inputs", {}], ["coordination_inputs", {}]
     ]}));
@@ -3290,13 +3297,24 @@ async fn an_answer_to_the_new_engine_is_never_lost_behind_a_notice() {
         let [reply] = reply_named(&replies, operation)[..] else {
             panic!("no {operation}: {replies:?}")
         };
-        assert_eq!(reply["success"], true, "{reply}");
-        let body: Value = serde_json::from_str(reply["text"].as_str().unwrap()).unwrap();
-        let author = &body["inputs"][0]["author"];
-        assert_eq!(author["asked_by"]["conversation"], format!("{HUMAN}:77"));
-        assert_eq!(author["on_behalf_of"], Value::Null);
-        assert!(!body.to_string().contains("authorized_human"), "{body}");
+        // A portable topic coordinates nothing under such a request: its
+        // controller refuses the turn, and says nothing of an author.
+        assert_eq!(reply["success"], false, "{reply}");
+        assert!(!reply.to_string().contains("authorized_human"), "{reply}");
     }
+    let (_, helper) = x.admitted("c-own");
+    let store = &x.app.shared.store;
+    let author = store.interaction_author(&helper, HUMAN).unwrap().unwrap();
+    let starts = x.fixture.starts();
+    let start = starts
+        .iter()
+        .find(|s| s["text"].as_str().unwrap_or("").contains("What of c-own?"))
+        .unwrap();
+    let text = start["text"].as_str().unwrap();
+    assert!(text.contains(&author.to_string()), "one record: {text}");
+    assert_eq!(author["asked_by"]["conversation"], format!("{HUMAN}:77"));
+    assert_eq!(author["on_behalf_of"], Value::Null);
+    assert!(!start.to_string().contains("authorized_human"), "{start}");
 
     // The ledger refuses the answer past every grace: it is kept, and said so.
     x.fault(Some(FINALS));
