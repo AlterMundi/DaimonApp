@@ -6,6 +6,7 @@
 use std::io::{self, ErrorKind};
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
+use std::process::Child;
 use std::time::{Duration, Instant, SystemTime};
 
 use rustix::io::Errno;
@@ -83,8 +84,20 @@ fn all() -> io::Result<Vec<Stat>> {
 }
 
 impl ProcessId {
-    /// The process with this number now, if one runs.
-    pub fn of(pid: u32) -> io::Result<Option<Self>> {
+    /// This very process.
+    pub fn own() -> io::Result<Option<Self>> {
+        Self::now(std::process::id())
+    }
+
+    /// A child, right where it was started and before anything waits for it:
+    /// until then its number cannot be another's. None when it already ended.
+    /// There is no way from a number alone to an identity, as whoever has the
+    /// number later may be somebody else.
+    pub fn of_child(child: &Child) -> io::Result<Option<Self>> {
+        Self::now(child.id())
+    }
+
+    fn now(pid: u32) -> io::Result<Option<Self>> {
         let boot = boot()?;
         let runs = stat(pid)?.filter(|s| s.runs);
         Ok(runs.map(|s| Self {
@@ -193,6 +206,11 @@ impl ProcessId {
         }
     }
 
+    /// Kills this very process alone, if it still is there.
+    pub fn kill(&self) -> io::Result<()> {
+        self.signal(Signal::KILL)
+    }
+
     /// Kills, in one pass, everything below this process, and returns the
     /// numbers of what was there, also of what ended and waits to be reaped.
     /// An error says that there may be more.
@@ -270,7 +288,7 @@ enum Pass {
 
 #[cfg(test)]
 mod tests {
-    use std::process::{Child, Command};
+    use std::process::Command;
 
     use super::*;
 
@@ -283,28 +301,45 @@ mod tests {
         seen.ok().flatten().unwrap_or_else(|| panic!("not there"))
     }
 
+    /// What was started is known by its start: once it was reaped, whoever has
+    /// its number next is not it, and nothing reaches them.
+    #[test]
+    fn a_child_known_when_it_started_is_never_who_has_its_number_later() {
+        let (mut first, mut next) = (sleeper(), sleeper());
+        let mut known = there(ProcessId::of_child(&first));
+        assert!(first.kill().is_ok() && first.wait().is_ok());
+        assert!(!known.runs());
+        // The number is given again, to a process that started another time.
+        known.pid = next.id();
+        known.start -= 1;
+        assert!(!known.runs() && known.kill().is_ok());
+        assert!(known.terminate(Duration::from_millis(50)));
+        assert!(next.try_wait().is_ok_and(|s| s.is_none()));
+        assert!(next.kill().is_ok() && next.wait().is_ok());
+    }
+
     /// #1700: a number in the list may be another process by the time it is
     /// signalled.
     #[test]
     fn a_number_that_is_no_longer_the_listed_descendant_is_left_alone() {
         let (mut root, mut other, mut own) = (sleeper(), sleeper(), sleeper());
         let listed = |child: &Child| there(stat(child.id()));
-        let id = |pid| there(ProcessId::of(pid));
+        let id = |child: &Child| there(ProcessId::of_child(child));
         // Not below `root`, though the list says so.
         let parent = root.id();
         let moved = Stat {
             parent,
             ..listed(&other)
         };
-        assert!(id(root.id()).kill_listed(&[moved]).is_err());
+        assert!(id(&root).kill_listed(&[moved]).is_err());
         // Below this process, but started at another time than listed.
         let mut reused = listed(&other);
         reused.start -= 1;
-        let me = id(std::process::id());
+        let me = there(ProcessId::own());
         let killed = me.kill_listed(&[reused, listed(&own)]);
         assert!(killed.is_ok_and(|k| k == [own.id()]));
         assert!(own.wait().is_ok_and(|s| !s.success()));
-        assert!(id(root.id()).runs() && id(other.id()).runs());
+        assert!(id(&root).runs() && id(&other).runs());
         for child in [&mut root, &mut other] {
             assert!(child.kill().is_ok() && child.wait().is_ok());
         }

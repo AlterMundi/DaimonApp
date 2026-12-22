@@ -55,6 +55,8 @@ pub enum Inbound {
 
 struct Worker {
     child: Child,
+    /// Who it is, from its start on; none when it ended at once.
+    process: Option<ProcessId>,
     stdin: Option<ChildStdin>,
     generation: u64,
 }
@@ -120,10 +122,9 @@ struct Killed {
 
 /// Ends a worker with all below it and reaps it. True only when that was seen;
 /// otherwise its process is left to find the rest by.
-fn ended(child: &mut Child, within: Duration) -> bool {
-    // It is not reaped, so its number is its own.
-    ProcessId::of(child.id()).is_ok_and(|p| p.is_none_or(|p| p.terminate(within)))
-        && matches!(child.try_wait(), Ok(Some(_)))
+fn ended(worker: &mut Worker, within: Duration) -> bool {
+    let process = worker.process.as_ref();
+    process.is_none_or(|p| p.terminate(within)) && matches!(worker.child.try_wait(), Ok(Some(_)))
 }
 
 /// A cloneable handle to the host thread.
@@ -351,6 +352,16 @@ impl Host {
                 return;
             }
         };
+        let process = match ProcessId::of_child(&child) {
+            Ok(process) => process,
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                self.note(format!("!! spawn {session}: who it is cannot be read: {e}"));
+                self.resync.push(session.clone());
+                return;
+            }
+        };
         let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
             let _ = child.kill();
             return;
@@ -389,6 +400,7 @@ impl Host {
             session.clone(),
             Worker {
                 child,
+                process,
                 stdin: Some(stdin),
                 generation,
             },
@@ -406,7 +418,7 @@ impl Host {
         let Some(mut w) = self.workers.remove(session) else {
             return false;
         };
-        let ended = ended(&mut w.child, END);
+        let ended = ended(&mut w, END);
         if self.fail_waits > 0 {
             self.fail_waits -= 1;
         } else if ended {
@@ -452,7 +464,7 @@ impl Host {
                 self.fail_waits -= 1;
                 false
             } else {
-                ended(&mut killed.worker.child, Duration::ZERO)
+                ended(&mut killed.worker, Duration::ZERO)
             };
             if !reaped {
                 self.unreaped.push(killed);
@@ -610,7 +622,7 @@ impl Host {
                 std::thread::sleep(left.min(Duration::from_millis(20)));
                 false
             } else {
-                ended(&mut worker.child, left.min(END))
+                ended(&mut worker, left.min(END))
             };
             if ended {
                 return true;
@@ -789,7 +801,7 @@ impl Host {
         }
         for mut killed in std::mem::take(&mut self.unreaped) {
             // One that cannot be killed would keep this process for ever.
-            let _ = ended(&mut killed.worker.child, END);
+            let _ = ended(&mut killed.worker, END);
         }
     }
 }

@@ -1875,6 +1875,45 @@ def k22_earlier():
         left_turn('claude-agent-sdk', 'Work [fixture:slow=5000,soak=earlier,deaf]', lambda *given, s=shows: body(*given, s))
 
 
+def reused(state):
+    """The next harness that starts will have the number of another process by
+    the time it is written down. That process, and the arguments for it."""
+    file = pathlib.Path(state).with_name('reused-pid')
+    other = subprocess.Popen(['sleep', '300'])
+    file.write_text(str(other.pid))
+    return other, file, ['--test-faults', '--option', f'reused-pid={file}']
+
+
+def k22_reused():
+    """A harness is known from its start: who has its number by the time it is
+    written down never enters the record, and is not ended for it."""
+    for route in ('codex', 'claude-sdk', 'claude-agent-sdk', 'acp-antigravity', 'acp-muse'):
+        root = pathlib.Path(tempfile.mkdtemp(prefix='kit-k22-'))
+        state, ws = str(root / 'state'), root / 'ws'
+        ws.mkdir()
+        other, file, extra = reused(state)
+        w = Worker(route, state, 'h', extra)
+        try:
+            w.send(open_req(str(ws)))
+            native = w.wait('opened', 30)['native_session']
+            runs(w, 't1', 'One')
+            assert not file.exists(), f'{route}: no harness started'
+            _, record = said_of(state)
+            assert record['worker']['pid'] == w.p.pid, record
+            assert other.pid not in [p['pid'] for p in record['natives']], f'{route}: somebody else is recorded'
+            w.p.kill()
+            w.p.wait()
+            w = Worker(route, state, 'h')
+            w.send(open_req(str(ws), native))
+            assert w.wait('opened', 30), f'{route}: did not open again'
+            assert other.poll() is None, f'{route}: ended somebody else'
+        finally:
+            w.close()
+            other.kill()
+            other.wait()
+            shutil.rmtree(root, ignore_errors=True)
+
+
 def k23():
     def body(w, state, ws, native):
         submit(w, 't1', 'Try [fixture:approval]')
@@ -4440,6 +4479,7 @@ def main():
                      ('K22 nothing a dead worker or core left works beside the next worker', k22),
                      ('K22 a copy of a state directory waits for the processes of the original', k22_copy),
                      ('K22 the record of an earlier release: a proven harness is ended, another is waited for', k22_earlier),
+                     ('K22 a harness whose number is somebody else\'s by the time it is recorded', k22_reused),
                      ('K23 a Codex approval request is declined', k23),
                      ('K98 only a Codex session\'s own thread speaks, never its subagent\'s', k98),
                      ('K24 a turn whose core died is refused no tool and asked for no words', k24),

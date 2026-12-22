@@ -37,7 +37,7 @@ impl Drop for Dir {
 fn started(dir: &Path) -> (Child, Lease) {
     let child = Command::new("sleep").arg("60").spawn().unwrap();
     let lease = Lease {
-        natives: ProcessId::of(child.id()).unwrap().into_iter().collect(),
+        natives: ProcessId::of_child(&child).unwrap().into_iter().collect(),
         session: Some(SessionId("gone".into())),
         place: Some(Place::of(dir).unwrap()),
         ..Lease::default()
@@ -188,7 +188,7 @@ fn a_process_that_writes_here_proves_the_record_of_an_earlier_release() {
     let log = File::create(original.join(files[2])).unwrap();
     let mut child = Command::new("sleep").arg("60").stderr(log).spawn().unwrap();
     let lease = Lease {
-        natives: ProcessId::of(child.id()).unwrap().into_iter().collect(),
+        natives: ProcessId::of_child(&child).unwrap().into_iter().collect(),
         place: Some(Place::of(&root.0).unwrap()),
         ..Lease::default()
     };
@@ -241,7 +241,7 @@ fn a_leftover_is_ended_by_its_name_only() {
         .stdout(lock)
         .spawn()
         .unwrap();
-    lease.worker = ProcessId::of(worker.id()).unwrap();
+    lease.worker = ProcessId::of_child(&worker).unwrap();
     lease.place = Some(Place::of(&dir.0).unwrap());
     lease.write(&dir.record()).unwrap();
     let (pid, start) = (lease.natives[1].pid, lease.natives[1].start);

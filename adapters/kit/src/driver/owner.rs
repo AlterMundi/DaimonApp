@@ -185,7 +185,7 @@ impl<B: Backend> Driver<B> {
                 _file: file,
                 path,
                 record: Lease {
-                    worker: ProcessId::of(std::process::id())?,
+                    worker: ProcessId::own()?,
                     session: Some(req.session.clone()),
                     conversation: Some(req.conversation.clone()),
                     place: Some(place),
@@ -211,15 +211,13 @@ impl<B: Backend> Driver<B> {
     /// Writes down the harness processes started since the last time; done
     /// with the journal, so before anything is sent to them.
     pub(super) fn record_natives(&mut self) -> std::io::Result<()> {
+        self.kit.started.retain(ProcessId::runs);
         let new = !self.kit.started.is_empty();
         let Some(lock) = self.lock.as_mut().filter(|l| new || l.stale) else {
             return Ok(());
         };
-        let started = self.kit.started.iter().map(|pid| ProcessId::of(*pid));
-        let started = started.collect::<std::io::Result<Vec<_>>>()?;
-        self.kit.started.clear();
         lock.record.natives.retain(ProcessId::runs);
-        lock.record.natives.extend(started.into_iter().flatten());
+        lock.record.natives.append(&mut self.kit.started);
         lock.write()
     }
 

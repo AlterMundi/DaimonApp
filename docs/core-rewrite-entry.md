@@ -1438,7 +1438,10 @@ which processes it started (number, start time and boot), for which session and
 conversation, before it gives them work (`daimon_core::lease`). At its start and
 every 10 min (`lease_check_ms`) the entry looks at the records whose lock
 nobody holds, and ends the processes there, which no worker can follow. A
-process that is not the one written down is not touched. `GET /v1/health` lists
+process that is not the one written down is not touched. A process is known
+whole (number, start time and boot) from the moment it is started, while nobody
+else can have its number, and one that ended before it was written down never
+is: whoever has its number later is not taken for it. `GET /v1/health` lists
 in `processes` what is alive: conversation, session, number, start and worker.
 
 One rule holds for what a record names, for the entry and for the next worker
