@@ -126,6 +126,9 @@ class H(http.server.BaseHTTPRequestHandler):
 http.server.ThreadingHTTPServer(('127.0.0.1', port), H).serve_forever()
 '''
 
+# Commands of this run only, by how long they sleep.
+SLEEPS = [str(os.getpid() * 10 + n) for n in range(5)]
+
 HARNESS = 'import sys, time\ntime.sleep(3600)\n'
 
 
@@ -246,7 +249,8 @@ class Topics(unittest.TestCase):
                         'mcp_servers': str(d / 'mcp-servers.json')}}, indent=2))
         os.chmod(d / 'entry.json', 0o600)
         (self.units / f'daimon-{name}.service').write_text(
-            f'[Service]\nEnvironment=CLAUDE_CONFIG_DIR={self.root}/claude-{name} CODEX_HOME={self.root}/codex\n'
+            f'[Service]\nEnvironment=CLAUDE_CONFIG_DIR={self.root}/claude-{name} CODEX_HOME={self.root}/codex '
+            f'XDG_RUNTIME_DIR={self.host.run}\n'
             f'ExecStart={base}/bin/daimon-entry %h/.local/state/daimon-{name}/entry.json\n'
             'Restart=on-failure\nKillMode=process\n')
         (self.units / f'daimon-{name}-relay.service').write_text(
@@ -498,11 +502,11 @@ class Topics(unittest.TestCase):
         def waits():
             return self.topics('status', release='three', code=3).split('alpha: ')[1].split('\n')[0]
         said = waits()
-        for part in ('sleep 1001', 'sleep 1002', 'subagent a1 works', 'Codex thread'):
+        for part in (f'sleep {SLEEPS[1]}', f'sleep {SLEEPS[2]}', 'subagent a1 works', 'Codex thread'):
             self.assertIn(part, said)
-        for part in ('sleep 1003', 'subagent a2', 'subagent a3', 'subagent a4', 'own-server'):
+        for part in (f'sleep {SLEEPS[3]}', f'sleep {SLEEPS[4]}', 'subagent a2', 'subagent a3', 'subagent a4'):
             self.assertNotIn(part, said, 'counted what is no work')
-        subprocess.run(['pkill', '-f', '^/usr/bin/sleep 100[12]$'], check=True)
+        subprocess.run(['pkill', '-f', f'^/usr/bin/sleep ({SLEEPS[1]}|{SLEEPS[2]})$'], check=True)
         self.assertNotIn('sleep', waits())
         self.agent('a1', self.assistant('end_turn', 9))
         self.assertNotIn('subagent', waits())
@@ -526,7 +530,7 @@ class Topics(unittest.TestCase):
         codex = self.root / 'codex'
         codex.mkdir()
         (codex / 'config.toml').write_text(
-            '[mcp_servers.own]\ncommand = "/usr/bin/sleep"\nargs = ["1004"]  # own-server\n')
+            f'[mcp_servers.own]\ncommand = "/usr/bin/sleep"\nargs = ["{SLEEPS[4]}"]\n')
         (self.root / 'rollout-x.jsonl').write_text('{"type":"event_msg","payload":{"type":"task_started"}}\n')
         adapter = self.releases / 'two/bin/daimon-fake-adapter'
         program = self.root / 'codex-bin/codex'
@@ -535,10 +539,10 @@ class Topics(unittest.TestCase):
         (self.root / 'harness.py').write_text(
             'import subprocess, time\n'
             f'rollout = open({str(self.root / "rollout-x.jsonl")!r})\n'
-            f'subprocess.Popen([{str(adapter)!r}, "--mcp-exec", "/usr/bin/sleep", "1003"])\n'
-            'subprocess.Popen(["/usr/bin/sleep", "1004"])\n'
-            'subprocess.Popen(["/usr/bin/sleep", "1001"])\n'
-            'subprocess.run(["/bin/sh", "-c", "/usr/bin/setsid /usr/bin/sleep 1002 & :"])\n'
+            f'subprocess.Popen([{str(adapter)!r}, "--mcp-exec", "/usr/bin/sleep", "{SLEEPS[3]}"])\n'
+            f'subprocess.Popen(["/usr/bin/sleep", "{SLEEPS[4]}"])\n'
+            f'subprocess.Popen(["/usr/bin/sleep", "{SLEEPS[1]}"])\n'
+            f'subprocess.run(["/bin/sh", "-c", "/usr/bin/setsid /usr/bin/sleep {SLEEPS[2]} & :"])\n'
             'time.sleep(3600)\n')
         entry = self.dir('alpha') / 'entry.json'
         config = json.loads(entry.read_text())
@@ -548,7 +552,7 @@ class Topics(unittest.TestCase):
         entry.write_text(json.dumps(config))
         self.topics('update', 'two')  # a Topic's own edit is checked and applied by the same command
         self.settled()
-        self.addCleanup(subprocess.run, ['pkill', '-f', '^/usr/bin/sleep 100[1234]$'])
+        self.addCleanup(subprocess.run, ['pkill', '-f', f'^/usr/bin/sleep ({"|".join(SLEEPS)})$'])
         self.agent('a1', self.assistant('tool_use', 1))
         self.agent('a2', self.assistant('end_turn', 1))
         self.agent('a3', self.assistant('tool_use', 1))  # stopped: the session's transcript says so
@@ -587,6 +591,14 @@ class Topics(unittest.TestCase):
         self.topics('resume')
         self.all_on('two')
         self.settled()
+
+    def test_a_manager_that_does_not_have_the_topics_changes_nothing(self):
+        with tempfile.TemporaryDirectory() as empty:
+            self.host.env['XDG_RUNTIME_DIR'] = empty
+            said = self.topics('update', 'two', code=1)
+            self.host.env['XDG_RUNTIME_DIR'] = str(self.host.run)
+        self.assertIn('alpha: this user manager does not have daimon-alpha.service', said)
+        self.assertEqual((self.files(), os.readlink(self.releases / 'current')), (self.before, 'one'))
 
     def test_a_topic_its_owner_stopped_stays_stopped(self):
         self.systemd('stop', 'daimon-beta')

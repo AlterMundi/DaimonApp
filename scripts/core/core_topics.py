@@ -21,6 +21,7 @@ import argparse
 import contextlib
 import fcntl
 import hashlib
+import http.client
 import json
 import mmap
 import os
@@ -328,6 +329,7 @@ def problems_on(now, files, needed=()):
     for t in found:
         with tempfile.TemporaryDirectory(dir=STATE, prefix='check-') as scratch:
             try:
+                known(t)
                 bad = topic_problems(t, now, files, pathlib.Path(scratch))
             except (OSError, ValueError, KeyError, TypeError, Refused, subprocess.SubprocessError) as e:
                 bad = [str(e) or type(e).__name__]
@@ -474,8 +476,8 @@ def launch(but=None):
             continue
         subprocess.run(['systemd-run', '--user', '--quiet', f'--unit=daimon-core-cross:{t.name}:{time.time_ns()}',
                         f'--description=Topic {t.name} crosses to {t.target()} when it has no work',
-                        f'--setenv=XDG_RUNTIME_DIR={env["XDG_RUNTIME_DIR"]}', '--property=Restart=on-abnormal', '/usr/bin/python3', '-I', str(HERE / SCRIPT), 'cross',
-                        t.name], check=True, env=env)
+                        f'--setenv=XDG_RUNTIME_DIR={env["XDG_RUNTIME_DIR"]}', '--property=Restart=on-abnormal',
+                        '/usr/bin/python3', '-I', str(HERE / SCRIPT), 'cross', t.name], check=True, env=env)
         print(f'  {t.name}: crosses to {t.target()} as soon as its own work ends', flush=True)
 
 
@@ -534,18 +536,25 @@ def stale(t):
     return None
 
 
+def known(t):
+    """A manager that does not have the unit would call it inactive: stopped, with nothing to do."""
+    if show(t.unit.name, 'LoadState') != 'loaded':
+        raise Refused(f'this user manager does not have {t.unit.name}: systemctl --user status {t.unit.name}')
+
+
 def due(t):
     """Whether a crossing has something to do: a Topic stopped by its owner starts on `current` when started."""
-    if show(t.unit.name, 'LoadState') != 'loaded':
-        # A manager that does not know the unit would call it inactive: stopped, with nothing to do.
-        raise Refused(f'the user manager does not have {t.unit.name} loaded: systemctl --user status {t.unit.name}')
+    known(t)
     return t.marker.exists() or (show(t.unit.name, 'ActiveState') != 'inactive' and stale(t) is not None)
 
 
 def ask(t, path):
     config = json.loads(t.config.read_text())
-    with urllib.request.urlopen(f'http://{config["status"]}{path}', timeout=5) as answer:
-        return json.load(answer)
+    try:
+        with urllib.request.urlopen(f'http://{config["status"]}{path}', timeout=5) as answer:
+            return json.load(answer)
+    except http.client.HTTPException as e:
+        raise OSError(f'{path}: {e!r}') from e
 
 
 def condition(t):
@@ -576,9 +585,12 @@ def waiting(t):
         return [SILENT]
     found = [f'{turns} turn(s) in flight'] if turns else []
     found += [f'{unsent} delivery(ies) not published'] if unsent else []
-    work, natives = processes(pid)
-    for native in natives:
-        work += claude_agents(native, sessions) + codex_threads(native)
+    try:
+        work, natives = processes(pid)
+        for native in natives:
+            work += claude_agents(native, sessions) + codex_threads(native)
+    except (OSError, ValueError) as e:  # a process or a file that went meanwhile: the next reading says
+        work = [f'its native work could not be read ({e})']
     return found + work
 
 
@@ -838,7 +850,7 @@ def tell(t, text):
         request = urllib.request.Request(config['telegram'] + '/sendMessage', body,
                                          {'Content-Type': 'application/json'})
         urllib.request.urlopen(request, timeout=30).close()
-    except (OSError, ValueError, KeyError) as e:
+    except (OSError, ValueError, KeyError, http.client.HTTPException) as e:
         log(f'{t.name}: could not say it in the Topic: {e}')
 
 
