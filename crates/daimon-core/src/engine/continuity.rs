@@ -143,7 +143,7 @@ impl Core {
             .collect();
 
         let shown = exchanges.len().saturating_sub(EXCHANGES);
-        let decisions = Self::decisions(&exchanges, shown);
+        let decisions = self.decisions(&exchanges, shown);
 
         let mut keep = exchanges.len().min(EXCHANGES);
         loop {
@@ -235,7 +235,7 @@ impl Core {
     /// Decisions the human stated before the exchanges the block shows: an
     /// answer to a question we asked them, or a sentence that decides. The
     /// latest ones, oldest first.
-    fn decisions(exchanges: &[Exchange<'_>], before: usize) -> Vec<String> {
+    fn decisions(&self, exchanges: &[Exchange<'_>], before: usize) -> Vec<String> {
         let mut out = Vec::new();
         for (i, x) in exchanges[..before].iter().enumerate().rev() {
             let asked = i
@@ -246,9 +246,9 @@ impl Core {
                 if out.len() >= DECISIONS {
                     break;
                 }
-                // What a member of the tribe said is never a decision of the
-                // human's.
-                if o.tribe_member() {
+                // Only the paired human's words are their decisions
+                // (`human_authority`): never a member of the tribe's.
+                if !self.human_authority(o) {
                     continue;
                 }
                 let at = when(o.receipts.reception);

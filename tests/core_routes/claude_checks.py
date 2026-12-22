@@ -22,7 +22,8 @@ from routes import ROUTES, adapter_args, program
 
 
 class Worker:
-    def __init__(self, target, route, options=(), workspace='ws', native=None, root=None, env=(), extra=(), recovering=()):
+    def __init__(self, target, route, options=(), workspace='ws', native=None, root=None, env=(), extra=(), recovering=(),
+                 config=None):
         self.root = root or pathlib.Path(tempfile.mkdtemp(prefix='claude-checks-'))
         self.state, self.route = self.root / 'state', route
         ws = self.ws = self.root / workspace
@@ -40,7 +41,8 @@ class Worker:
         self.seen, self.q = [], queue.Queue()
         threading.Thread(target=self.read, daemon=True).start()
         self.send({'op': 'open', 'session': 's~1', 'conversation': 'c', 'workspace': str(ws), 'identity': 'k@body',
-                   'native_session': native, 'seed': None, 'config': {'routes': [], 'placeholders': []}, 'recovering': list(recovering)})
+                   'native_session': native, 'seed': None, 'config': config or {'routes': [], 'placeholders': []},
+                   'recovering': list(recovering)})
 
     def read(self):
         for line in self.p.stdout:

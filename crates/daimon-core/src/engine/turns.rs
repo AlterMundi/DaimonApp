@@ -1485,7 +1485,14 @@ impl Core {
         // is a message of the same author in the same place as the question
         // whose own audience may see everything the question's answer shows;
         // a private or unrelated message never enters the return.
-        let question = c.original.as_ref().and_then(|h| self.original(h).ok());
+        // Only between originals of the paired human (`human_authority`): a
+        // member of the tribe's question has no corrections, and a mention is
+        // never taken for one, even kept under the same identifier.
+        let question = c
+            .original
+            .as_ref()
+            .and_then(|h| self.original(h).ok())
+            .filter(|q| self.human_authority(q));
         let since: Vec<String> = question
             .as_ref()
             .map(|q| {
@@ -1497,6 +1504,7 @@ impl Core {
                         o.conversation == c.from
                             && o.id != q.id
                             && o.author == q.author
+                            && self.human_authority(o)
                             && o.return_address.surface == q.return_address.surface
                             && o.return_address.conversation == q.return_address.conversation
                             && (o.audience == Audience::Everyone || o.audience == q.audience)

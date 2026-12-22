@@ -85,6 +85,9 @@ struct Codex {
     /// Where the last thread parameters put the standing text, for the
     /// receipt of the operation that carries them.
     placement: daimon_adapter_kit::context::Placement,
+    /// The standing text the latest `thread/start` or `thread/resume` sent:
+    /// composed from the servers that thread runs with.
+    standing: String,
     /// The pictures of this turn's messages, by the text they go with.
     pictures: HashMap<String, Vec<Picture>>,
 }
@@ -707,8 +710,19 @@ impl Codex {
         // (Codex takes `baseInstructions` over a resumed thread's recorded
         // ones). Without an appendix it leads the developer instructions,
         // under Codex's own, as before.
+        // Composed from the offer as it stands now, what was left out above
+        // taken out: the label is told only while its DMK binding is given,
+        // the DMK write line only while the curation route is, at a revival
+        // too (a fresh offer, the same session).
+        let standing = kit
+            .standing_for(&offer)
+            .unwrap_or_else(|| req.identity.clone());
         self.placement =
-            place_identity(&kit.args, &kit.version, &req.identity, &mut p).map_err(|e| json!(e))?;
+            place_identity(&kit.args, &kit.version, &standing, &mut p).map_err(|e| json!(e))?;
+        if let Some(o) = self.open_req.as_mut() {
+            o.identity.clone_from(&standing);
+        }
+        self.standing = standing;
         self.first = self.placement.first.is_some();
         if let Some(m) = kit.args.option("model") {
             p["model"] = json!(m);
@@ -757,7 +771,7 @@ impl Codex {
             "resume",
             &params,
             &self.placement,
-            &req.identity,
+            &self.standing,
             r.as_ref(),
         );
         r.map(|r| {
@@ -830,7 +844,7 @@ impl Backend for Codex {
                 "start",
                 &params,
                 &self.placement,
-                &req.identity,
+                &self.standing,
                 r.as_ref(),
             );
             let r = r.map_err(|e| format!("thread/start: {e}"))?;

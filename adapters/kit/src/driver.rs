@@ -408,9 +408,19 @@ pub struct Kit {
     /// The MCP offer an open told the body block from, for the harness to
     /// start with that same result (taken once).
     pub(crate) prepared: std::sync::Mutex<Option<crate::servers::Offer>>,
+    /// The session's standing text but the offer ([`Kit::standing_for`]).
+    composer: Option<crate::context::Composer>,
 }
 
 impl Kit {
+    /// The standing text of a start that runs with `offer`, the final one
+    /// (what the harness left out taken out): its embodiment label and its
+    /// DMK write line follow that offer. None before a session opened.
+    #[must_use]
+    pub fn standing_for(&mut self, offer: &crate::servers::Offer) -> Option<String> {
+        self.composer.as_mut().map(|c| c.standing(offer))
+    }
+
     /// The option `model` is what the registry says now; an error where it has
     /// no such family: nothing is sent to a model nobody chose.
     fn choose_model(&mut self) -> Result<(), String> {
@@ -861,6 +871,7 @@ fn run<B: Backend>(b: B, args: Args) -> i32 {
         version: String::new(),
         from_person: false,
         prepared: std::sync::Mutex::new(None),
+        composer: None,
     };
     kit.version = kit.ask_version();
     Kit::emit(&AdapterEvent::Descriptor {
@@ -1416,47 +1427,43 @@ impl<B: Backend> Driver<B> {
             .kit
             .mcp_servers(self.b.harness(), &req.mcp, &req.conversation);
         let taken = self.b.takes_mcp_servers(&self.kit.args.profile);
-        let bodies = if taken {
-            offer.bodies.clone()
-        } else {
-            Vec::new()
+        let servers = self.kit.args.servers.as_ref();
+        let mut composer = crate::context::Composer {
+            identity: self
+                .config
+                .standing_identity
+                .clone()
+                .unwrap_or_else(|| self.identity.clone()),
+            base: self.config.base_context.clone(),
+            harness: self.b.harness().into(),
+            profile: self.kit.args.profile.clone(),
+            version: self.kit.version.clone(),
+            model: self.kit.args.option("model").map(String::from),
+            conversation: req.conversation.as_str().into(),
+            workspace: req.workspace.clone(),
+            daimon_status: servers.and_then(|s| s.giving("foundation", "daimon_status")),
+            skills: !self.kit.args.plugins.is_empty(),
+            checkpoint: crate::context::checkpoint(Path::new(&req.workspace)),
+            project: crate::context::project(Path::new(&req.workspace)),
+            taken,
+            rule: self.b.standing_rule(&self.kit.args.profile),
+            ..crate::context::Composer::default()
         };
-        if let Some(base) = self.config.base_context.as_mut() {
-            crate::context::accept_label(base, self.b.harness(), &bodies);
-        }
-        let curates = taken && offer.curates();
-        if !curates
-            && self
-                .kit
-                .args
-                .servers
-                .as_ref()
-                .is_some_and(|s| s.giving("dmk_curate", "dmk_remember").is_some())
+        if !(taken && offer.curates())
+            && servers.is_some_and(|s| s.giving("dmk_curate", "dmk_remember").is_some())
         {
             eprintln!(
                 "the DMK curation server is configured but not given to this harness now: this body is told it cannot write memory"
             );
         }
+        // Told from this offer; a harness that takes a server out of it, or
+        // starts again with another one, composes its standing text again
+        // from what it runs with (`Kit::standing_for`).
+        self.body = composer.body(&offer);
+        self.kit.composer = Some(composer);
         if let Ok(mut prepared) = self.kit.prepared.lock() {
             *prepared = Some(offer);
         }
-        self.body = self.config.base_context.as_ref().map(|base| {
-            let servers = self.kit.args.servers.as_ref();
-            let facts = crate::context::Facts {
-                harness: self.b.harness(),
-                profile: &self.kit.args.profile,
-                version: &self.kit.version,
-                model: self.kit.args.option("model"),
-                conversation: req.conversation.as_str(),
-                workspace: &req.workspace,
-                daimon_status: servers.and_then(|s| s.giving("foundation", "daimon_status")),
-                skills: !self.kit.args.plugins.is_empty(),
-                checkpoint: crate::context::checkpoint(Path::new(&req.workspace)),
-                dmk_curate: curates,
-                project: crate::context::project(Path::new(&req.workspace)),
-            };
-            crate::context::block(base, &facts)
-        });
         req.identity = self.standing();
         let opened = model.and_then(|()| self.b.open(&mut self.kit, &req));
         // What the harness did not take is never given to a later start.
@@ -1672,7 +1679,13 @@ impl<B: Backend> Driver<B> {
             .iter()
             .any(|i| i.text.starts_with(daimon_core::contract::DURING_TURN));
         let previous = self.journal.turns.last().and_then(|t| t.outcome.as_ref());
-        let situation = self.config.base_context.as_ref().map(|base| {
+        // The label as the harness's latest start serves it.
+        let served = self
+            .kit
+            .composer
+            .as_ref()
+            .and_then(crate::context::Composer::served);
+        let situation = served.as_ref().map(|base| {
             let note = previous
                 .and_then(crate::context::after)
                 .filter(|note| !(during && *note == crate::context::INTERRUPTED));

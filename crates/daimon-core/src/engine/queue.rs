@@ -495,6 +495,30 @@ impl Core {
             .collect()
     }
 
+    /// The one decision of whether an original carries the paired human's
+    /// authority: a person's original that is not an unnamed member of the
+    /// tribe (a Tribu mention, also one an earlier release kept under the
+    /// paired human's identifier) and, where the owner described the paired
+    /// human, whose identifier on its client is theirs. Every consumer of
+    /// that authority asks this: the turn's authority to consult, a
+    /// consultation's link back to its human original (also one opened by an
+    /// earlier release), the corrections a return carries, and the decisions
+    /// the record after a compaction keeps.
+    pub(crate) fn human_authority(&self, o: &Original) -> bool {
+        let Author::Human { id } = &o.author else {
+            return false;
+        };
+        if o.tribe_member() {
+            return false;
+        }
+        self.config
+            .adapter
+            .base_context
+            .as_ref()
+            .and_then(|b| b.human.as_ref())
+            .is_none_or(|h| h.resolve(o.surface.client(), id.as_str()).paired)
+    }
+
     /// Who wrote a person's original, where the owner described the paired
     /// human: the client, its identifier, and the name only where that
     /// identifier is the paired human's.

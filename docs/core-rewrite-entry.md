@@ -362,7 +362,14 @@ Every harness gets one standing text, composed in the kit
    of another body, there is none, which the adapter says, and the turn's
    head then says `not labelled (display name "…")`, never passing the
    display name for a label. The DMK write line is likewise chosen from that
-   offer, for this harness. `embodiment_label`, an owner's earlier
+   offer, for this harness. That offer is the final one: the standing text is
+   composed from what the harness start actually runs with, once the harness
+   took out what it cannot run (Codex leaves out a server its own
+   configuration also defines, and the binding goes with its server), and
+   again at every later start of the same session (a Codex revival or
+   workspace change, a Claude restart or seat move), so a label or write line
+   is never told once its server is no longer given; each turn's head follows
+   the latest start too. `embodiment_label`, an owner's earlier
    parts, is accepted but never served: only checked against the derived
    label, a difference said. Then the engine, harness,
    version and model, the conversation and workspace, the project and revision
@@ -418,7 +425,16 @@ a paired human described, also after a restart), the record after a compaction
 names `a member of the tribe (who is not recorded; not your paired human)` and
 never lists what they said among the human's decisions, and a member gives a
 turn no human authority: a consultation it opens names no human original and
-is attributed to the conversation. An original kept
+is attributed to the conversation. One decision in the core
+(`human_authority`) says whether an original carries the paired human's
+authority: a person's original, not a member of the tribe's (also a mention
+an earlier release kept under the paired human's identifier) and, where the
+paired human is described, under one of their identifiers. Every path asks
+it: the turn's authority to consult, a consultation's link back to its human
+original (one an earlier release opened for a mention gives the next hop
+none), the corrections a return carries (only the paired human's own later
+words, never a mention or another person's), and the decisions the record
+after a compaction keeps. An original kept
 before the field (no envelope, or one without it) is not recorded, and reads
 neutrally (`whether the door carried it was not recorded, so it is not known to
 be authenticated`): absence is never taken as carried. A routed original keeps its attribution. Inputs of

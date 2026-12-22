@@ -328,21 +328,116 @@ pub fn label(base: &BaseContext, harness: &str) -> Option<String> {
 /// same offer the harness starts with); otherwise there is none, which is
 /// said. The labels of other harnesses are never served here.
 pub fn accept_label(base: &mut BaseContext, harness: &str, accepted: &[(String, String)]) {
+    if let Some(l) = keep_label(base, harness, accepted) {
+        eprintln!(
+            "embodiment label {} not served: the adapter did not accept its DMK binding (being {}, body {}) for this session",
+            l.label, l.being_ref, l.body_ref
+        );
+    }
+}
+
+/// [`accept_label`] without saying it: the label refused, if one was.
+fn keep_label(
+    base: &mut BaseContext,
+    harness: &str,
+    accepted: &[(String, String)],
+) -> Option<daimon_core::contract::BodyLabel> {
     let kept = base.labels.remove(harness);
     base.labels.clear();
-    let Some(l) = kept else {
-        return;
-    };
+    let l = kept?;
     if accepted
         .iter()
         .any(|(being, body)| *being == l.being_ref && *body == l.body_ref)
     {
         base.labels.insert(harness.into(), l);
+        None
     } else {
-        eprintln!(
-            "embodiment label {} not served: the adapter did not accept its DMK binding (being {}, body {}) for this session",
-            l.label, l.being_ref, l.body_ref
-        );
+        Some(l)
+    }
+}
+
+/// What a session's standing text is made of, but the MCP offer: the
+/// standing text of a start is composed from the offer that harness start
+/// actually runs with, once the harness took out what it cannot run
+/// (Codex leaves out a server its own configuration also defines), at
+/// every start, a revival's and a restart's too. The embodiment label is
+/// told only while the DMK binding behind it is still given, and the DMK
+/// write line only while the curation route is.
+#[derive(Debug, Clone, Default)]
+pub struct Composer {
+    /// The identity, orientation, doctrine and duties, before the block.
+    pub identity: String,
+    /// The owner's base context, its labels as the entry gave them.
+    pub base: Option<BaseContext>,
+    /// The harness's name.
+    pub harness: String,
+    /// Its profile.
+    pub profile: String,
+    /// Its version.
+    pub version: String,
+    /// The model chosen.
+    pub model: Option<String>,
+    /// The conversation's id.
+    pub conversation: String,
+    /// The workspace.
+    pub workspace: String,
+    /// The owner's server that gives `daimon_status`.
+    pub daimon_status: Option<String>,
+    /// The owner gave the harness skills.
+    pub skills: bool,
+    /// The workspace's checkpoint, read at open.
+    pub checkpoint: Option<String>,
+    /// The workspace's project, read at open.
+    pub project: Option<Project>,
+    /// The harness runs the owner's MCP servers at all.
+    pub taken: bool,
+    /// A profile's own rule.
+    pub rule: Option<&'static str>,
+    /// The DMK bindings of the offer the latest start runs with.
+    pub(crate) bodies: Vec<(String, String)>,
+}
+
+impl Composer {
+    /// The body block for a start with `offer`; none without a base context.
+    #[must_use]
+    pub fn body(&mut self, offer: &crate::servers::Offer) -> Option<String> {
+        self.bodies = if self.taken {
+            offer.bodies()
+        } else {
+            Vec::new()
+        };
+        let mut base = self.base.clone()?;
+        accept_label(&mut base, &self.harness, &self.bodies);
+        let facts = Facts {
+            harness: &self.harness,
+            profile: &self.profile,
+            version: &self.version,
+            model: self.model.as_deref(),
+            conversation: &self.conversation,
+            workspace: &self.workspace,
+            daimon_status: self.daimon_status.clone(),
+            skills: self.skills,
+            checkpoint: self.checkpoint.clone(),
+            dmk_curate: self.taken && offer.curates(),
+            project: self.project.clone(),
+        };
+        Some(block(&base, &facts))
+    }
+
+    /// The standing text for a start with `offer`.
+    #[must_use]
+    pub fn standing(&mut self, offer: &crate::servers::Offer) -> String {
+        let body = self.body(offer);
+        crate::driver::compose_standing(&self.identity, body.as_deref(), self.rule)
+    }
+
+    /// The base context as the latest start serves it: the label only for
+    /// a DMK binding that start runs with (each turn's situation says it).
+    #[must_use]
+    pub fn served(&self) -> Option<BaseContext> {
+        let mut base = self.base.clone()?;
+        keep_label(&mut base, &self.harness, &self.bodies);
+        Some(base)
     }
 }
 

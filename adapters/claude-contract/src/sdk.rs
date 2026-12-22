@@ -213,10 +213,30 @@ impl Sdk {
                 ],
             );
         }
-        extra.extend(self.args.iter().cloned());
         // Checked again at each start: a grant or a secret may have changed.
         let (controller, conversation) = self.mcp.as_ref().ok_or("the session is not open")?;
         let offer = crate::mcp_config(kit, controller, conversation, &self.native)?;
+        // The standing text follows the servers this start runs with: the
+        // label only while its DMK binding is given, the DMK write line only
+        // while the curation route is.
+        if let Some(standing) = kit.standing_for(&offer)
+            && standing != self.standing
+        {
+            let (system, placed) = crate::placed_args(&kit.args, &kit.version, &standing)?;
+            let at = self
+                .args
+                .iter()
+                .position(|a| a == "--system-prompt" || a == "--append-system-prompt");
+            match at {
+                Some(at) => {
+                    self.args.splice(at..at + 2, system);
+                }
+                None => self.args.extend(system),
+            }
+            self.placement = placed;
+            self.standing = standing;
+        }
+        extra.extend(self.args.iter().cloned());
         let approved = crate::approved(offer.selected());
         if !approved.is_empty() {
             extra.extend(["--allowedTools".into(), approved.join(",")]);

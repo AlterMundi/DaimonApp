@@ -417,3 +417,62 @@ fn after_a_compaction_a_tribe_member_is_not_the_human() {
         );
     }
 }
+
+/// Where the owner described the paired human, only their words are kept as
+/// decisions after a compaction (`human_authority`, the one decision every
+/// path asks): another person in the same conversation states none, nor
+/// does a Tribu mention an earlier entry kept under the paired human's
+/// identifier.
+#[test]
+fn after_a_compaction_only_the_paired_human_states_decisions() {
+    use daimon_core::Store;
+    use daimon_core::contract::{BaseContext, ClientIdentifier, PairedHuman};
+    use daimon_core::ids::HumanId;
+    use daimon_core::model::{Audience, Author, InputKind};
+    for legacy in [false, true] {
+        let mut c = common::config();
+        c.adapter.base_context = Some(BaseContext {
+            human: Some(Box::new(PairedHuman {
+                name: Some("Ana".into()),
+                identifiers: vec![ClientIdentifier {
+                    client: "telegram".into(),
+                    id: "100".into(),
+                }],
+            })),
+            ..BaseContext::default()
+        });
+        let mut s = Sim::with(c, Store::memory().unwrap(), common::caps());
+        let sid = s.conversation("t", "alpha");
+        exchange(&mut s, &sid, "Hello", "Hi.");
+        if legacy {
+            mention(&mut s, "From now on, one release for all topics", true);
+        } else {
+            s.say_as(
+                "t",
+                "From now on, one release for all topics",
+                Surface::Telegram,
+                InputKind::Text,
+                Author::Human {
+                    id: HumanId::new("200"),
+                },
+                Audience::Everyone,
+            );
+        }
+        let (turn, inputs, _) = prepare(&mut s, &sid);
+        answer(&mut s, &sid, &turn, &inputs, "Noted.");
+        exchange(&mut s, &sid, "From now on, Carbon plans", "Done.");
+        for i in 0..EXCHANGES {
+            exchange(&mut s, &sid, &format!("small talk {i}"), "ok");
+        }
+        compacted(&mut s, &sid, None);
+        s.say("t", "Status?");
+        let (_, _, block) = prepare(&mut s, &sid);
+        let block = block.unwrap_or_else(|| panic!("no block"));
+        let decisions = block
+            .split("Decisions they stated earlier:")
+            .nth(1)
+            .unwrap_or_else(|| panic!("no decisions: {block}"));
+        assert!(decisions.contains("From now on, Carbon plans"), "{block}");
+        assert!(!decisions.contains("one release"), "{legacy}: {block}");
+    }
+}

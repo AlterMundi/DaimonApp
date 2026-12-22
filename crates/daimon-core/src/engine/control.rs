@@ -1570,9 +1570,10 @@ impl Core {
             let Some(o) = self.state.originals.get(o) else {
                 continue;
             };
-            // A member of the tribe is a person, but no authority of the
-            // human's: the turn consults on nobody's behalf (#1879 review).
-            if o.author.is_human() && !o.tribe_member() {
+            // Only the paired human's original gives the turn their
+            // authority (`human_authority`): a member of the tribe or another
+            // person consults on nobody's behalf (#1879 review).
+            if self.human_authority(o) {
                 return Authority::Human(o.id.clone());
             }
             // Only the linked return of a consultation this conversation
@@ -1596,7 +1597,17 @@ impl Core {
                 continue;
             }
             if let Some(h) = &c.original {
-                if o.refers_to.as_ref() == Some(h) {
+                // The link inherits the human original's authority only where
+                // that original has it now: one an earlier release opened for
+                // a Tribu mention gives none, and its return consults as the
+                // conversation (#1879 review r2).
+                if o.refers_to.as_ref() == Some(h)
+                    && self
+                        .state
+                        .originals
+                        .get(h)
+                        .is_some_and(|h| self.human_authority(h))
+                {
                     return Authority::Human(h.clone());
                 }
                 continue;

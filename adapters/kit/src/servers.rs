@@ -62,8 +62,8 @@ pub struct Offer {
     /// The controller first, then the owner's servers that can run now.
     pub servers: Vec<Server>,
     /// The DMK recall bindings among them, accepted (custody checked against
-    /// the binding file): their being and body.
-    pub bodies: Vec<(String, String)>,
+    /// the binding file): the server's name, its being and body.
+    bound: Vec<(String, String, String)>,
     harness: String,
     report: Vec<Value>,
     /// What it was made for: the controller and the conversation.
@@ -71,6 +71,16 @@ pub struct Offer {
 }
 
 impl Offer {
+    /// The being and body of each accepted DMK recall binding it still
+    /// gives: one left out ([`Offer::leave_out`]) vouches for no label.
+    #[must_use]
+    pub fn bodies(&self) -> Vec<(String, String)> {
+        self.bound
+            .iter()
+            .map(|(_, being, body)| (being.clone(), body.clone()))
+            .collect()
+    }
+
     /// It gives the attributed DMK write route: a `dmk_curate` server that
     /// gives `dmk_remember`, accepted for this harness.
     pub fn curates(&self) -> bool {
@@ -104,6 +114,7 @@ impl Offer {
     /// Takes out a server this harness cannot run as selected.
     pub fn leave_out(&mut self, name: &str, reason: &str) {
         self.servers.retain(|s| s.name != name);
+        self.bound.retain(|(server, _, _)| server != name);
         for entry in self.report.iter_mut().filter(|e| e["name"] == name) {
             *entry = json!({ "name": name, "state": "left_out", "reason": reason });
         }
@@ -412,7 +423,7 @@ pub(crate) fn offer_for(
                 },
                 tools: Vec::new(),
             }],
-            bodies: Vec::new(),
+            bound: Vec::new(),
             harness: harness.into(),
             report: Vec::new(),
             made_for: (controller.to_vec(), conversation.clone()),
@@ -460,7 +471,11 @@ pub(crate) fn offer_for(
                         ..
                     }) = &s.custody
                     {
-                        offer.bodies.push((being_ref.clone(), body_ref.clone()));
+                        offer.bound.push((
+                            server.name.clone(),
+                            being_ref.clone(),
+                            body_ref.clone(),
+                        ));
                     }
                     offer.servers.push(server);
                     json!({ "name": name, "state": "configured" })
