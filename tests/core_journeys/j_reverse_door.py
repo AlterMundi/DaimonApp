@@ -704,7 +704,8 @@ def commits(x):
     trigger(x.store, 'unclosed', "BEFORE UPDATE ON requests WHEN NEW.state = 'closed'")
     m = f'reverse-unclosed-{time.time_ns()}'
     c = ask(x, m, to='Nobody')
-    wait('#Rewrite read the refusal', lambda: returned(x, m, REFUSED + 'Nobody'), 40)
+    # Read, with no receipt yet: that is what is lost.
+    wait('#Rewrite read the refusal', lambda: returned(x, m, REFUSED + 'Nobody', False), 40)
     time.sleep(3)
     x.kill()
     x.start()
