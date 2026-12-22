@@ -640,14 +640,14 @@ impl FlagStore {
     /// Whether a request of the conversation may be handed on now (#1728):
     /// nothing of it waits in its owner's journal and no handover is in
     /// progress (the order a direct admission keeps), and its obligation is
-    /// still open.
+    /// still open and not revoked ([`FlagStore::revoked`]).
     /// One read transaction: one snapshot of the ledger (review r6).
     pub fn on_behalf(&self, key: &ConversationKey, obligation: &str) -> Result<bool, FlagError> {
         let tx = self.conn.unchecked_transaction()?;
         let open = self
             .obligation(obligation)?
             .is_some_and(|o| o.state == "open");
-        Ok(open && quiet_in(&tx, key, owner_in(&tx, key)?.engine)?)
+        Ok(open && !self.revoked(obligation)? && quiet_in(&tx, key, owner_in(&tx, key)?.engine)?)
     }
 
     /// A human stop received by `receiving`, in one transaction: a handover

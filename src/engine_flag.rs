@@ -20,7 +20,8 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::time::Instant;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use daimon_engine_flag::{
@@ -126,6 +127,16 @@ pub(crate) struct EngineFlag {
     /// The instructions this process sent through a door. A restart sends
     /// the open ones once more, and the door finds the same originals.
     handed: Mutex<BTreeMap<String, (Handed, Instant)>>,
+    /// Since when this process sees each request of the new engine wait as
+    /// it does ([`EngineFlag::waits_since`]).
+    waits: Mutex<BTreeMap<String, (String, Instant)>>,
+    /// Since when this process fails to take each request of the new engine.
+    untaken: Mutex<BTreeMap<String, Instant>>,
+    /// When the waits were looked at last.
+    looked: Mutex<Option<Instant>>,
+    /// Whether an answer to the new engine may be missing in the ledger that
+    /// this process has not looked for: at its start, and after a write failed.
+    answers_missing: AtomicBool,
 }
 
 /// The flag's name for a topic.
@@ -171,6 +182,10 @@ impl EngineFlag {
             doors: BTreeMap::new(),
             path: None,
             handed: Mutex::default(),
+            waits: Mutex::default(),
+            untaken: Mutex::default(),
+            looked: Mutex::default(),
+            answers_missing: AtomicBool::new(true),
         }
     }
 
@@ -192,6 +207,10 @@ impl EngineFlag {
             doors: config.doors.clone(),
             path: Some(config.store.clone()),
             handed: Mutex::default(),
+            waits: Mutex::default(),
+            untaken: Mutex::default(),
+            looked: Mutex::default(),
+            answers_missing: AtomicBool::new(true),
         })
     }
 
@@ -549,13 +568,114 @@ impl EngineFlag {
             .unwrap_or_default())
     }
 
-    /// The open obligations a conversation asked (none without a flag).
-    pub(crate) fn open_obligations_of(&self, requester: SessionKey) -> Result<Vec<Obligation>> {
-        let mut open = self.with(|s| s.obligations_in("open"))?.unwrap_or_default();
-        open.retain(|o| o.requester == key(requester));
-        Ok(open)
+    /// How long this process has failed to take the request (from its first
+    /// failure, now if this is it).
+    pub(crate) fn untaken_for(&self, r: &daimon_engine_flag::Request) -> Duration {
+        self.untaken.lock().map_or(Duration::ZERO, |mut untaken| {
+            untaken
+                .entry(format!("{}/{}", r.requester, r.consultation))
+                .or_insert_with(Instant::now)
+                .elapsed()
+        })
     }
 
+    /// The consultations this engine took whose answer may not be in the
+    /// ledger: every open one, and also those that returned when an answer
+    /// may be missing ([`EngineFlag::answers_missing`]), which this clears.
+    pub(crate) fn consultations(&self) -> Result<Vec<daimon_engine_flag::TakenConsultation>> {
+        let all = self.answers_missing.swap(false, Ordering::SeqCst);
+        let found = self.with(|s| s.consultations(all));
+        if found.is_err() && all {
+            self.answers_missing();
+        }
+        Ok(found?.unwrap_or_default())
+    }
+
+    /// An answer could not be written: the next look covers every one.
+    pub(crate) fn answers_missing(&self) {
+        self.answers_missing.store(true, Ordering::SeqCst);
+    }
+
+    /// An answer of this engine to a request of the new one: written once,
+    /// also after a notice that there was none, which it corrects.
+    pub(crate) fn emit_answer(
+        &self,
+        obligation: &Obligation,
+        event_id: &str,
+        kind: EventKind,
+        body: &Value,
+    ) -> Result<()> {
+        if !self.obligation_engaged(obligation)? {
+            return Ok(());
+        }
+        self.with(|s| s.emit_answer(obligation, event_id, kind, body, Engine::Old, now()))?;
+        Ok(())
+    }
+
+    /// This engine's own word on a request that waits or got no answer: only
+    /// while the ledger has no answer for it, and once.
+    pub(crate) fn emit_notice(
+        &self,
+        obligation: &str,
+        event_id: &str,
+        kind: EventKind,
+        text: &str,
+    ) -> Result<()> {
+        self.with(|s| s.emit_notice(obligation, event_id, kind, text, Engine::Old, now()))?;
+        Ok(())
+    }
+
+    /// Whether `every` passed since the last time this said so.
+    pub(crate) fn look_due(&self, every: Duration) -> bool {
+        self.store.is_some()
+            && self.looked.lock().is_ok_and(|mut looked| {
+                let due = looked.is_none_or(|at| at.elapsed() >= every);
+                if due {
+                    *looked = Some(Instant::now());
+                }
+                due
+            })
+    }
+
+    /// How long this process has seen each of these waits as it is now
+    /// (`state`); every other wait is forgotten.
+    pub(crate) fn waits_since(&self, now: Vec<(String, String)>) -> BTreeMap<String, Duration> {
+        let Ok(mut waits) = self.waits.lock() else {
+            return BTreeMap::new();
+        };
+        let before = std::mem::take(&mut *waits);
+        for (id, state) in now {
+            let since = before
+                .get(&id)
+                .filter(|(was, _)| *was == state)
+                .map_or_else(Instant::now, |(_, since)| *since);
+            waits.insert(id, (state, since));
+        }
+        waits
+            .iter()
+            .map(|(id, (_, since))| (id.clone(), since.elapsed()))
+            .collect()
+    }
+
+    /// The requests of a conversation still waiting for an answer (none
+    /// without a flag): one answered without confirmation is over for it.
+    pub(crate) fn open_obligations_of(&self, requester: SessionKey) -> Result<Vec<Obligation>> {
+        let open = self.with(|s| s.unanswered())?.unwrap_or_default();
+        Ok(open
+            .into_iter()
+            .filter(|o| o.requester == key(requester))
+            .collect())
+    }
+
+    /// The name a conversation of the new engine gave itself.
+    pub(crate) fn conversation_name(&self, k: SessionKey) -> Result<Option<String>> {
+        let named = self.with(|s| s.conversation_named(key(k).as_str()))?;
+        Ok(named.flatten().map(|(_, name)| name))
+    }
+
+    /// Refuses a pending request. The ledger decides between this and its
+    /// obligation: nothing is written for one already taken, and one refused
+    /// is never run.
     pub(crate) fn refuse(&self, r: &daimon_engine_flag::Request, reason: &str) -> Result<()> {
         self.with(|s| s.settle_request(r, true, reason))?;
         Ok(())

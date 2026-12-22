@@ -318,7 +318,7 @@ def refused(x):
     wait('#Rewrite read the refusal', lambda: x.harness_read('The Gateway refused the request to Gamma'), 40)
     time.sleep(3)
     counts = {'returned': len(returned(x, m, REFUSED + 'Gamma')), 'request': requests(x, c['id']), 'old_requests': old_requests(x, c['id']),
-              'no_session': x.harness_read('No session in that topic')}
+              'no_session': x.harness_read('That topic has no session here yet')}
     assert counts == {'returned': 1, 'request': ['closed'], 'old_requests': [], 'no_session': 1}, counts
     report('G a configured topic with no session: refused, never pending', counts)
 
