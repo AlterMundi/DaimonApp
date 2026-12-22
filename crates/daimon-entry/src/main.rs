@@ -50,6 +50,7 @@ mod identity;
 mod ingress;
 mod labels;
 mod ledger;
+mod leftover;
 mod media;
 mod operator;
 mod publication;
@@ -353,6 +354,8 @@ pub(crate) struct Tunables {
     human_goal_limit: Option<u32>,
 }
 
+type Running = Arc<Mutex<Option<(String, SystemTime)>>>;
+
 struct EntryLauncher {
     /// Every adapter by the harness it serves (`Config::harness_adapters`):
     /// a session runs the adapter of its own harness, so a harness switch
@@ -360,8 +363,8 @@ struct EntryLauncher {
     adapters: BTreeMap<String, AdapterFile>,
     state_dir: PathBuf,
     attachments: PathBuf,
-    /// The harness whose adapter was started last.
-    running: Arc<Mutex<Option<String>>>,
+    /// The harness whose adapter was started last, and when.
+    running: Running,
 }
 
 impl Launcher for EntryLauncher {
@@ -371,7 +374,7 @@ impl Launcher for EntryLauncher {
 
     fn started(&self, harness: &HarnessName) {
         if let Ok(mut running) = self.running.lock() {
-            *running = Some(harness.as_str().to_string());
+            *running = Some((harness.as_str().to_string(), SystemTime::now()));
         }
     }
 }
@@ -394,6 +397,15 @@ fn state_dir(cmd: &Command) -> Option<PathBuf> {
 }
 
 impl EntryLauncher {
+    fn of(config: &Config) -> Result<Self, String> {
+        Ok(Self {
+            adapters: config.harness_adapters()?,
+            state_dir: adapter_state(config),
+            attachments: config.attachments(),
+            running: Arc::default(),
+        })
+    }
+
     fn adapter_command(&self, harness: &HarnessName) -> Option<Command> {
         let adapter = self.adapters.get(harness.as_str())?;
         let mut cmd = Command::new(&adapter.program);
@@ -447,18 +459,6 @@ impl EntryLauncher {
         self.adapters.keys().cloned().collect()
     }
 
-    /// The reports an earlier entry's adapter left in the default directory.
-    fn default_reports(&self) -> Vec<PathBuf> {
-        let mut reports = Vec::new();
-        if self.adapters.values().any(|a| a.mcp_servers.is_some()) {
-            reports.push(self.state_dir.join("mcp-servers.json"));
-        }
-        if self.adapters.values().any(|a| !a.plugins.is_empty()) {
-            reports.push(self.state_dir.join("plugins.json"));
-        }
-        reports
-    }
-
     /// Where each adapter reports what its harness runs with.
     fn reports(&self) -> Reports {
         let of = |(harness, adapter): (&String, &AdapterFile)| {
@@ -473,7 +473,6 @@ impl EntryLauncher {
         Reports {
             adapters: self.adapters.iter().filter_map(of).collect(),
             state: self.state_dir.clone(),
-            since: SystemTime::now(),
             running: self.running.clone(),
         }
     }
@@ -495,37 +494,36 @@ struct Reports {
     adapters: BTreeMap<String, Reporter>,
     /// The default state directory.
     state: PathBuf,
-    /// What was written before is an earlier entry's.
-    since: SystemTime,
-    running: Arc<Mutex<Option<String>>>,
+    running: Running,
 }
 
 impl Reports {
-    /// The adapter started last, and its harness.
-    fn running(&self) -> Option<(String, &Reporter)> {
-        let harness = self.running.lock().ok()?.clone()?;
+    /// The adapter started last, its harness and when it was started.
+    fn running(&self) -> Option<(String, SystemTime, &Reporter)> {
+        let (harness, since) = self.running.lock().ok()?.clone()?;
         let adapter = self.adapters.get(&harness)?;
-        Some((harness, adapter))
+        Some((harness, since, adapter))
     }
 
     /// Its processes that run now; before any, those of the default directory.
     fn processes(&self) -> Vec<serde_json::Value> {
         let running = self.running();
-        daimon_core::lease::alive(running.map_or(&self.state, |(_, a)| &a.state))
+        daimon_core::lease::alive(running.map_or(&self.state, |(.., a)| &a.state))
     }
 
-    /// A report that this entry's adapter wrote, for `harness`.
-    fn read(&self, path: &Path, harness: &str) -> Option<serde_json::Value> {
+    /// A report the adapter of `harness` wrote after it was started: an
+    /// earlier one, also of the same harness, is not of what runs now.
+    fn read(path: &Path, harness: &str, since: SystemTime) -> Option<serde_json::Value> {
         let written = std::fs::metadata(path).and_then(|m| m.modified()).ok()?;
         let report: serde_json::Value = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
-        (written >= self.since && report["harness"] == harness).then_some(report)
+        (written >= since && report["harness"] == harness).then_some(report)
     }
 
     /// Adds to the health what the adapter started last reported.
     fn add(&self, health: &mut serde_json::Value) {
         let running = self.running();
         let expected = |has: fn(&Reporter) -> bool| match &running {
-            Some((_, a)) => has(a),
+            Some((.., a)) => has(a),
             None => self.adapters.values().any(has),
         };
         for (field, file, expected) in [
@@ -536,7 +534,7 @@ impl Reports {
         ] {
             let report = running
                 .as_ref()
-                .and_then(|(harness, a)| self.read(&a.state.join(file), harness));
+                .and_then(|(harness, since, a)| Self::read(&a.state.join(file), harness, *since));
             if let Some(report) = report {
                 health[field] = report;
             } else if expected {
@@ -682,6 +680,9 @@ fn main() {
     if args.first().map(String::as_str) == Some("switch-harness") {
         std::process::exit(switch::cli(&args[1..]));
     }
+    if args.first().map(String::as_str) == Some("end-leftover") {
+        std::process::exit(leftover::cli(&args[1..]));
+    }
     if args.first().map(String::as_str) == Some("rollback-check") {
         std::process::exit(rollback::cli(&args[1..]));
     }
@@ -690,7 +691,7 @@ fn main() {
     }
     let path = args.first().cloned().unwrap_or_else(|| {
         eprintln!(
-            "usage: daimon-entry <config.json> | renew <config.json> --reason TEXT | switch-harness <config.json> --harness NAME --reason TEXT | rollback-check <config.json> | publication-hold <config.json> ..."
+            "usage: daimon-entry <config.json> | renew <config.json> --reason TEXT | switch-harness <config.json> --harness NAME --reason TEXT | end-leftover <config.json> --session ID --pid N --start N | rollback-check <config.json> | publication-hold <config.json> ..."
         );
         std::process::exit(2);
     });
@@ -849,12 +850,7 @@ fn writer_lock(
 
 fn run(config: Config) -> Result<(), String> {
     std::fs::create_dir_all(&config.dir).map_err(|e| e.to_string())?;
-    let launcher = EntryLauncher {
-        adapters: config.harness_adapters()?,
-        state_dir: adapter_state(&config),
-        attachments: config.attachments(),
-        running: Arc::default(),
-    };
+    let launcher = EntryLauncher::of(&config)?;
     launcher.check()?;
     if let Some(file) = &config.relay_secret {
         media::secret(file)?;
@@ -947,9 +943,6 @@ fn run(config: Config) -> Result<(), String> {
     prepare(&mut core, &config, seed_text(&config)?).map_err(|e| e.to_string())?;
     let harnesses = launcher.harnesses();
     bound_harness_served(&core, &config, &harnesses)?;
-    for stale in launcher.default_reports() {
-        let _ = std::fs::remove_file(stale);
-    }
     let reports = launcher.reports();
     let mut host = Host::new(core, Box::new(launcher), Box::new(SystemClock));
     let handle = host.handle();
@@ -1267,7 +1260,18 @@ mod tests {
         let plugins = json!({"harness": "other", "plugins": []});
         write(&shared, "plugins.json", plugins, SystemTime::now());
         launcher.started(&HarnessName::new("h"));
+        assert_eq!(
+            health(),
+            json!({"mcp_servers": unknown, "plugins": unknown})
+        );
+        write(&shared, "mcp-servers.json", mine.clone(), SystemTime::now());
         assert_eq!(health(), json!({"mcp_servers": mine, "plugins": unknown}));
+        // The same harness started again, and wrote nothing yet.
+        launcher.started(&HarnessName::new("h"));
+        assert_eq!(
+            health(),
+            json!({"mcp_servers": unknown, "plugins": unknown})
+        );
     }
 
     /// A start whose configuration has no adapter for the harness the

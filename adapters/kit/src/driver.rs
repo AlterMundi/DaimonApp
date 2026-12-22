@@ -18,6 +18,7 @@ use daimon_core::model::{
     ConsultScope, EarlyStop, GoalStatus, InterruptCause, RefusalReason, ResultPart, Spend,
     TurnFile, TurnResult, Visibility,
 };
+use daimon_core::process::ProcessId;
 use serde_json::{Value, json};
 
 use crate::args::{self, Args, Mode};
@@ -392,8 +393,9 @@ pub struct Kit {
     tx: Sender<Msg>,
     rx: Receiver<Msg>,
     backlog: VecDeque<Msg>,
-    /// Native processes started and not yet written down (`owner`).
-    started: Vec<u32>,
+    /// Native processes started and not yet written down (`owner`), as they
+    /// were when they started; one that ended is not kept.
+    started: Vec<ProcessId>,
     generation: u64,
     seq: u64,
     /// Harness version.
@@ -476,8 +478,26 @@ impl Kit {
             self.generation,
             tree,
         )
-        .inspect(|p| self.started.push(p.id()))
+        .inspect(|p| {
+            let known = p.process().cloned().map(|p| self.renumbered(p));
+            self.started.retain(ProcessId::runs);
+            self.started.extend(known);
+        })
         .map_err(|e| format!("cannot start {program} in {}: {e}", cwd.display()))
+    }
+
+    /// The number of a harness that ended may be somebody else's by the time
+    /// it is written down. With the test fault `reused-pid=FILE` it is: the
+    /// file has the number of another process, for one start.
+    fn renumbered(&self, mut process: ProcessId) -> ProcessId {
+        if self.args.test_faults
+            && let Some(file) = self.args.option("reused-pid")
+            && let Ok(pid) = std::fs::read_to_string(file)
+            && std::fs::remove_file(file).is_ok()
+        {
+            process.pid = pid.trim().parse().unwrap_or(process.pid);
+        }
+        process
     }
 
     /// Emits a contract event.
@@ -1668,6 +1688,9 @@ impl<B: Backend> Driver<B> {
         self.dispatch_left();
         let revived = self.b.revive(&mut self.kit);
         self.dispatch_left();
+        if revived.is_err() {
+            self.kit.withdraw_reports();
+        }
         revived?;
         self.b.attach(&mut self.kit, inputs)?;
         let seed = self.seed.clone().filter(|_| !self.journal.taken());
@@ -2223,6 +2246,7 @@ impl<B: Backend> Driver<B> {
                 self.b.kill(&mut self.kit);
                 if let Err(e) = self.b.revive(&mut self.kit) {
                     eprintln!("the continuation has no harness: {e}");
+                    self.kit.withdraw_reports();
                     let end = self.no_account();
                     return self.native(Native::Ended(end));
                 }

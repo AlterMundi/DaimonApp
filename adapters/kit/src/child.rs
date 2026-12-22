@@ -19,6 +19,8 @@ use crate::driver::Msg;
 /// tagged with its generation; its end as [`Msg::NativeExit`].
 pub struct Proc {
     child: Child,
+    /// Who it is, from its start on; none when it ended at once.
+    process: Option<ProcessId>,
     stdin: Option<ChildStdin>,
     /// Generation: frames of an older process are ignored.
     pub generation: u64,
@@ -39,9 +41,13 @@ static LEFT: Mutex<Vec<Option<Pid>>> = Mutex::new(Vec::new());
 /// One pass over what is below `root`. What starts or changes parent
 /// meanwhile is there in the next pass: it stays below the subreaper. An
 /// error says that there may be more.
-fn kill_below(root: Pid) -> std::io::Result<Vec<u32>> {
-    let root = u32::try_from(root.as_raw_nonzero().get()).map_err(std::io::Error::other)?;
-    ProcessId::of(root)?.map_or_else(|| Ok(Vec::new()), |p| p.kill_below())
+fn kill_below(root: Option<&ProcessId>) -> std::io::Result<Vec<u32>> {
+    root.map_or_else(|| Ok(Vec::new()), ProcessId::kill_below)
+}
+
+/// The same, below this process.
+fn kill_below_this() -> std::io::Result<Vec<u32>> {
+    kill_below(ProcessId::own()?.as_ref())
 }
 
 /// True while this child runs. It is not reaped: its number stays its own.
@@ -104,7 +110,7 @@ pub fn supervise(command: &[String]) -> i32 {
     let started = Instant::now();
     let mut pause = Duration::from_millis(2);
     loop {
-        let _ = kill_below(rustix::process::getpid());
+        let _ = kill_below_this();
         loop {
             match rustix::process::wait(WaitOptions::NOHANG) {
                 Ok(Some(_)) => {}
@@ -125,13 +131,13 @@ pub fn supervise(command: &[String]) -> i32 {
 
 /// Ends the tree of a supervisor: it exits by itself once nothing is below
 /// it. False when something would not end in time.
-fn end_tree(supervisor: Pid) -> bool {
+fn end_tree(supervisor: Pid, known: Option<&ProcessId>) -> bool {
     let deadline = Instant::now() + END;
     while runs(supervisor) {
         if Instant::now() > deadline {
             return false;
         }
-        let _ = kill_below(supervisor);
+        let _ = kill_below(known);
         std::thread::sleep(Duration::from_millis(5));
     }
     true
@@ -143,7 +149,7 @@ fn end_tree(supervisor: Pid) -> bool {
 fn end_adopted(within: Duration) -> bool {
     let deadline = Instant::now() + within;
     loop {
-        let found = kill_below(rustix::process::getpid());
+        let found = kill_below_this();
         if found.as_ref().is_ok_and(Vec::is_empty) {
             return true;
         }
@@ -207,6 +213,14 @@ impl Proc {
             .stdout(Stdio::piped())
             .stderr(stderr)
             .spawn()?;
+        let process = match ProcessId::of_child(&child) {
+            Ok(process) => process,
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(e);
+            }
+        };
         let stdin = child.stdin.take();
         let stdout = child
             .stdout
@@ -228,6 +242,7 @@ impl Proc {
         });
         Ok(Self {
             child,
+            process,
             stdin,
             generation,
             tree,
@@ -248,9 +263,9 @@ impl Proc {
             .is_ok()
     }
 
-    /// Its process number.
-    pub fn id(&self) -> u32 {
-        self.child.id()
+    /// Who it is, as seen when it started; none when it ended at once.
+    pub fn process(&self) -> Option<&ProcessId> {
+        self.process.as_ref()
     }
 
     /// Its number, while it is not reaped.
@@ -277,7 +292,7 @@ impl Proc {
             && let Some(pid) = self.pid()
         {
             self.reaped = true;
-            if !end_tree(pid) {
+            if !end_tree(pid, self.process.as_ref()) {
                 eprintln!("the harness left a process that does not end");
                 let mut left = LEFT.lock().unwrap_or_else(PoisonError::into_inner);
                 left.push(Some(pid));
