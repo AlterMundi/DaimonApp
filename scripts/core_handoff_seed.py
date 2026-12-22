@@ -156,6 +156,9 @@ def build(args):
         for line in args.lacks:
             w(f'- {line}')
         w('')
+    if args.in_flight:
+        w(pathlib.Path(args.in_flight).read_text(encoding='utf-8').rstrip() + '\n')
+    human_section(w, args, config, originals)
     w('## Why you are reading this\n')
     w(f'This conversation moved from harness **{conv.get("harness")}** to **{args.to}**: a new native')
     w(f'session, with the same workspace, MCP servers and standing identity. Reason: {args.reason}')
@@ -218,6 +221,7 @@ def build(args):
     w('Word for word, oldest first: what each turn was given and what this conversation said. Only')
     w('the newest turns that fit are here; the transcript named under Pointers has every one.\n')
     by_id = {o['id']: o for o in originals}
+    quoted_human = human_quoted(args, config, originals)
     blocks = []
     used = 0
     for t in reversed(turns):
@@ -226,7 +230,9 @@ def build(args):
         lines.append(f"### Turn {t['id']} ({when(t.get('started_at'))}, {result})\n")
         for oid in t.get('originals') or []:
             o = by_id.get(oid)
-            if o:
+            if o and oid in quoted_human:
+                lines.append(f"**{author(o['author'])}** ({oid}): *{quoted_human[oid]}*\n")
+            elif o:
                 lines.append(f"**{author(o['author'])}** ({oid}):\n")
                 lines.append(quote((o.get('text') or '').strip()))
                 lines.append('')
@@ -251,16 +257,17 @@ def build(args):
               or o['id'] in sent_again]
     if coming:
         w('## Coming to you as your next turns\n')
-        w('The core offers these to this session as turns of their own (what waited for the previous')
-        w("harness's quota, what was queued, and what the operator sent again). Answer each there, once;")
-        w('they are only named here so you know they come.\n')
+        w('The core offers these to this session (what waited for the previous harness\'s quota, what')
+        w('was queued, and what the operator sent again): the human\'s together in one turn, first;')
+        w('each request of another conversation in a turn of its own. Answer each there, once; they')
+        w('are only named here so you know they come.\n')
         for o in coming:
             first = (o.get('text') or '').strip().splitlines()[:1]
             phase = 'sent again' if o['id'] in sent_again else o['phase'].get('phase')
             w(f"- {o['id']} ({phase}), {author(o['author'])}: {clip(first[0] if first else '', 300)}")
         w('')
     unknown = [o for o in originals if o.get('phase', {}).get('phase') in ('uncertain', 'reconciliation')
-               and o['id'] not in sent_again]
+               and o['id'] not in sent_again and not is_human(o, config)]
     if unknown:
         w('## Of unknown outcome on the previous harness (not sent again)\n')
         w('The previous harness was given these and no outcome was recorded: it may have acted on them.')
@@ -312,6 +319,73 @@ def build(args):
     return '\n'.join(out) + '\n'
 
 
+def is_human(o, config):
+    a = o.get('author') or {}
+    return a.get('kind') == 'human' and str(a.get('id')) == str(config.get('human'))
+
+
+def stamp(ms, offset_hours):
+    if not ms:
+        return 'time unknown'
+    t = datetime.datetime.fromtimestamp(ms / 1000, datetime.timezone.utc)
+    local = t + datetime.timedelta(hours=offset_hours)
+    return f"{t.strftime('%Y-%m-%d %H:%M:%S')} UTC ({local.strftime('%H:%M')} UTC{offset_hours:+d})"
+
+
+def human_split(args, config, originals):
+    sent_again = set(args.send_again)
+    mine = sorted((o for o in originals if is_human(o, config)),
+                  key=lambda o: ((o.get('receipts') or {}).get('reception') or 0, o['id']))
+    phase = lambda o: (o.get('phase') or {}).get('phase')
+    coming = [o for o in mine if phase(o) in ('queued', 'retained_unsent') or o['id'] in sent_again]
+    unknown = [o for o in mine if o not in coming
+               and phase(o) in ('uncertain', 'reconciliation', 'unanswered', 'accepted')]
+    return coming, unknown
+
+
+def human_quoted(args, config, originals):
+    """The human's messages the turns below do not quote again, with where they are: each
+    appears once in the seed."""
+    coming, unknown = human_split(args, config, originals)
+    title = args.human_title or 'the human\'s messages not answered yet'
+    out = {o['id']: 'it comes to you in your first turn, word for word (not quoted here)' for o in coming}
+    out.update({o['id']: f'quoted under "{title}" (not again here)' for o in unknown})
+    return out
+
+
+def human_section(w, args, config, originals):
+    """The human's messages this conversation has not answered: those the core brings in the
+    first turn (named with their times, never repeated here), and those the previous harness was
+    given with no recorded outcome (quoted here, the only place they appear)."""
+    name = args.human_name or f"human {config.get('human')}"
+    phase = lambda o: (o.get('phase') or {}).get('phase')
+    coming, unknown = human_split(args, config, originals)
+    if not coming and not unknown:
+        return
+    w(f'## {args.human_title or "Messages of " + name + " not answered yet"}\n')
+    tz = args.human_utc_offset
+    if coming:
+        w(f'**They reach you together, as your first turn, in this order, word for word** (the core')
+        w(f'brings every queued message of {name} into one turn, oldest first). They are listed here only')
+        w('with their times, which the turn does not show; they are not repeated, and nothing replays them')
+        w('later. Answer them together, once, in that first turn.\n')
+        for o in coming:
+            first = (o.get('text') or '').strip().splitlines()[:1]
+            w(f"- {stamp((o.get('receipts') or {}).get('reception'), tz)}, {o['id']} ({phase(o)}): "
+              f"{clip(first[0] if first else '', 200)}")
+        w('')
+    if unknown:
+        w(f'**Given to the previous harness, with no recorded answer** (it may have seen them and acted;')
+        w('they are not sent to you again, and this is the only place they appear). Oldest first, word')
+        w('for word. Check in the transcript whether each was answered before you take it up.\n')
+        for o in unknown:
+            w(f"**{stamp((o.get('receipts') or {}).get('reception'), tz)}**, {o['id']} ({phase(o)}):\n")
+            w(quote((o.get('text') or '').strip()))
+            w('')
+    if args.triage:
+        w(pathlib.Path(args.triage).read_text(encoding='utf-8').rstrip() + '\n')
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__.split('\n\n')[0])
     p.add_argument('entry')
@@ -336,6 +410,11 @@ def main(argv=None):
     p.add_argument('--send-again', action='append', default=[],
                    help='an original the switch sends again (named as coming)')
     p.add_argument('--pointer', action='append', default=[], help='another path worth naming')
+    p.add_argument('--in-flight', help='a Markdown section of the work in flight, placed right after the body')
+    p.add_argument('--human-name', help="how the human is named (default: the entry's human id)")
+    p.add_argument('--human-title', help="the title of the human's unanswered messages section")
+    p.add_argument('--human-utc-offset', type=int, default=0, help="the human's local time offset, in hours")
+    p.add_argument('--triage', help='a Markdown section with the triage instruction, after the messages')
     p.add_argument('--out', required=True)
     args = p.parse_args(argv)
     text = build(args)

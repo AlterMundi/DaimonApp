@@ -190,5 +190,45 @@ class Tests(unittest.TestCase):
         self.assertNotIn('first input', after.split('##')[0])
 
 
+    def test_work_in_flight_and_the_humans_messages_come_first_each_once(self):
+        entry = json.loads(self.x.entry.read_text())
+        entry['human'] = '100'
+        self.x.entry.write_text(json.dumps(entry))
+        db = sqlite3.connect(self.x.root / 'core' / 'core.sqlite')
+        seen = {'id': 'o-e0000000008', 'conversation': HOME, 'author': {'kind': 'human', 'id': '100'},
+                'text': 'Seen once, never answered', 'phase': {'phase': 'reconciliation'},
+                'receipts': {'reception': 1_797_000_100_000}}
+        db.execute('INSERT INTO docs VALUES (?, ?, ?)', ('original', seen['id'], json.dumps(seen)))
+        turn = {'id': 't-e0000000010', 'conversation': HOME, 'originals': ['o-e0000000008', 'o-e0000000009'],
+                'started_at': 1_797_000_200_000, 'state': {'state': 'finished', 'result': {'result': 'uncertain'}}}
+        db.execute('INSERT INTO docs VALUES (?, ?, ?)', ('turn', turn['id'], json.dumps(turn)))
+        db.commit()
+        db.close()
+        flight = self.x.root / 'flight.md'
+        flight.write_text('## WORK IN FLIGHT\n\n1. Finish the report\n')
+        triage = self.x.root / 'triage.md'
+        triage.write_text('### Before you act: you triage\n\nCheck the current state first.\n')
+        out = self.x.root / 'seed.md'
+        core_handoff_seed.main([str(self.x.entry), '--to', 'beta', '--reason', 'quota', '--operator', 'op',
+                                '--present', 'Harness beta', '--in-flight', str(flight), '--triage', str(triage),
+                                '--human-name', 'N', '--human-title', 'Mensajes de N sin entregar',
+                                '--human-utc-offset', '-3', '--out', str(out)])
+        text = out.read_text()
+        order = ['## Your body now', '## WORK IN FLIGHT', '## Mensajes de N sin entregar',
+                 '### Before you act: you triage', '## Why you are reading this']
+        self.assertEqual([text.index(t) for t in order], sorted(text.index(t) for t in order))
+        messages = text.split('## Mensajes de N sin entregar')[1].split('\n## ')[0]
+        self.assertIn('together, as your first turn', messages)
+        self.assertIn('o-e0000000009 (retained_unsent): Where are we?', messages)
+        self.assertIn('UTC-3', messages)
+        self.assertIn('> Seen once, never answered', messages)
+        self.assertNotIn('Start it', messages, 'an answered message is not pending')
+        # Each human message is quoted once in the whole seed.
+        self.assertEqual(text.count('Seen once, never answered'), 1)
+        self.assertNotIn('> Where are we?', text)
+        self.assertNotIn('o-e0000000008 (reconciliation), human', text.split('## Of unknown outcome')[-1]
+                         if '## Of unknown outcome' in text else '')
+
+
 if __name__ == '__main__':
     unittest.main()
