@@ -1,0 +1,33 @@
+use serde_json::json;
+
+use super::*;
+
+/// Every setting an earlier release refuses is a blocker, the body's base
+/// context among them, so a downgrade is never reported "ok" while the
+/// earlier entry would refuse the configuration.
+#[test]
+fn the_base_context_settings_block_a_downgrade() {
+    let raw = json!({
+        "dir": "/x", "human": "1", "max_file_bytes": 1,
+        "body_orientation": "/o", "doctrine": "/d", "dmk_writer": "/w",
+        "display_name": "n", "embodiment_label": {"being": "b", "host": "h"},
+        "human_identity": "/h", "adapters": {}
+    });
+    let blockers = refused_settings(&raw);
+    for key in [
+        "max_file_bytes",
+        "adapters",
+        "body_orientation",
+        "doctrine",
+        "dmk_writer",
+        "display_name",
+        "embodiment_label",
+        "human_identity",
+    ] {
+        assert!(
+            blockers.contains(&format!("remove `{key}` from the configuration")),
+            "{key}: {blockers:?}"
+        );
+    }
+    assert!(refused_settings(&json!({"dir": "/x", "human": "1"})).is_empty());
+}

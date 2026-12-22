@@ -107,7 +107,10 @@ fn every_harness_profile_gets_the_same_base_context() {
         assert!(at("\"BrainStorm\" (160773344:492442)") > 0);
         assert!(at("Workspace: /var/lib/daimon-brainstorm/workspace.") > 0);
         assert!(at("topic_history has no counterpart here yet") > 0);
-        assert!(at("DMK wrapper at \"/opt/dmk/bin/dmk\"") > 0);
+        // The wrapper is never named; without the write route, none.
+        assert!(at(&format!("- {DMK_NO_WRITE}")) > 0);
+        assert!(!text.contains("/opt/dmk"));
+        assert!(at("- Project: no project checkout in the workspace.") > 0);
         assert!(at("tools actually available to you") > 0);
         match model {
             Some(m) => assert!(at(&format!("Model: {m}.")) > 0),
@@ -226,6 +229,42 @@ fn an_appendix_is_chosen_by_version_and_model() {
     }
 }
 
+/// Each placement leaves a receipt in the state directory: which placement,
+/// which appendix, and the digest of the base text that replaced the
+/// harness's own, so a resumed thread's base can be proved without a turn.
+#[test]
+fn each_placement_leaves_a_receipt() {
+    let dir = tempfile::tempdir().unwrap();
+    let standing = compose_standing(IDENTITY, None, None);
+    let mut codex = args(&[("model", "gpt-6.3-astra")]);
+    codex.state_dir = dir.path().to_path_buf();
+    let first = identity_first(&codex, "codex-cli 0.177.4", "codex", &standing)
+        .unwrap()
+        .unwrap();
+    let mut off = args(&[("identity-first", "off")]);
+    off.state_dir = dir.path().to_path_buf();
+    assert_eq!(
+        identity_first(&off, "codex-cli 0.177.4", "codex", &standing),
+        Ok(None)
+    );
+    let text = std::fs::read_to_string(dir.path().join("identity-placement.jsonl")).unwrap();
+    let lines: Vec<serde_json::Value> = text
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 2);
+    assert_eq!(lines[0]["placement"], "identity-first");
+    assert_eq!(lines[0]["appendix"], "codex-0.177.4-gpt-6.3-astra");
+    assert_eq!(lines[0]["exact"], true);
+    assert_eq!(
+        lines[0]["base_sha256"],
+        daimon_core::files::digest(first.as_bytes())
+    );
+    assert_eq!(lines[1]["placement"], "append");
+    assert_eq!(lines[1]["base_sha256"], serde_json::Value::Null);
+    assert_eq!(lines[1]["why"], "turned off");
+}
+
 /// Identity first replaces the base prompt with the standing text first;
 /// where it cannot, or the owner turned it off, the append placement stays
 /// and the standing text is never left out.
@@ -333,7 +372,8 @@ fn the_old_engines_lines_are_in_the_block() {
     assert!(claude.contains(
         "- This body's embodiment label is compaii.claude@itaca (<being>.<harness>@<host>, the harness this session runs)"
     ));
-    assert!(claude.contains(r#"Give each write --metadata-json with "source_instance": "compaii.claude@itaca", this body's label."#));
+    assert!(!claude.contains("source_instance"));
+    assert!(!claude.contains("/opt/dmk"));
     assert!(!plain.contains("embodiment label"));
     assert!(!plain.contains("source_instance"));
     assert!(claude.contains("Use daimon_status (server matrix_foundation)"));
@@ -464,7 +504,7 @@ fn the_label_follows_the_effective_harness() {
             text.contains(&format!("- This body's embodiment label is {label} (")),
             "{text}"
         );
-        assert!(text.contains(&format!("\"source_instance\": \"{label}\"")));
+        assert!(!text.contains("source_instance"));
         let other = if label.contains("codex") {
             "antigravity@"
         } else {
@@ -472,5 +512,124 @@ fn the_label_follows_the_effective_harness() {
         };
         assert!(!text.contains(other), "{text}");
         assert!(situation(&b, harness, "t", &[], None).contains(&format!("This body: {label}.")));
+    }
+}
+
+/// The DMK line follows the write route the owner configured: with the
+/// attributed route the curation tools, without it that this body cannot
+/// write; never the wrapper, never a source the model sets.
+#[test]
+fn the_dmk_line_follows_the_write_route() {
+    let b = base(Some("/opt/dmk/bin/dmk"));
+    let without = block(&b, &facts("codex", "app-server", "1", None));
+    assert!(without.contains(&format!("- {DMK_NO_WRITE}")));
+    assert!(!without.contains("dmk_remember"));
+    let with = block(
+        &b,
+        &Facts {
+            dmk_curate: true,
+            ..facts("codex", "app-server", "1", None)
+        },
+    );
+    assert!(with.contains(&format!("- {DMK_CURATE}")));
+    assert!(!with.contains("cannot write memory"));
+    for text in [&without, &with] {
+        assert!(!text.contains("/opt/dmk") && !text.contains("wrapper"));
+        assert!(!text.contains("source_instance"));
+    }
+}
+
+fn git(dir: &std::path::Path, args: &[&str]) {
+    let ok = std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args([
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "-c",
+            "init.defaultBranch=main",
+        ])
+        .args(args)
+        .output()
+        .unwrap_or_else(|e| panic!("git: {e}"))
+        .status
+        .success();
+    assert!(ok, "git {args:?}");
+}
+
+/// Which project and revision the conversation works on (C11), read from
+/// the workspace checkout: its origin's owner/name (never a credential),
+/// short commit and branch; a local repository by its directory; detached
+/// said; and no checkout said.
+#[test]
+fn the_project_and_revision_come_from_the_workspace_checkout() {
+    let none = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(project(none.path()), None);
+    let text = block(&base(None), &facts("codex", "app-server", "1", None));
+    assert!(text.contains("- Project: no project checkout in the workspace."));
+
+    let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+    let repo = dir.path().join("DaimonApp");
+    std::fs::create_dir(&repo).unwrap_or_else(|e| panic!("{e}"));
+    git(&repo, &["init", "-q"]);
+    git(&repo, &["commit", "-q", "--allow-empty", "-m", "one"]);
+    let local = project(&repo.join(".")).unwrap_or_else(|| panic!("a checkout"));
+    assert_eq!(local.name, "DaimonApp");
+    assert!(!local.remote);
+    assert_eq!(local.branch.as_deref(), Some("main"));
+    assert!(local.commit.len() >= 7, "{local:?}");
+
+    git(
+        &repo,
+        &[
+            "remote",
+            "add",
+            "origin",
+            "https://user:secret@github.com/AlterMundi/DaimonApp.git",
+        ],
+    );
+    let sub = repo.join("crates");
+    std::fs::create_dir(&sub).unwrap_or_else(|e| panic!("{e}"));
+    let p = project(&sub).unwrap_or_else(|| panic!("a checkout"));
+    assert_eq!(p.name, "AlterMundi/DaimonApp");
+    assert!(p.remote);
+    let text = block(
+        &base(None),
+        &Facts {
+            project: Some(p.clone()),
+            ..facts("codex", "app-server", "1", None)
+        },
+    );
+    let line = format!(
+        "- Project: AlterMundi/DaimonApp (its origin remote), revision {} on branch main, as the workspace checkout was when this session opened",
+        p.commit
+    );
+    assert!(text.contains(&line), "{text}");
+    assert!(!text.contains("secret") && !text.contains("user:"));
+
+    git(&repo, &["checkout", "-q", "--detach"]);
+    let detached = project(&repo).unwrap_or_else(|| panic!("a checkout"));
+    assert_eq!(detached.branch, None);
+    let text = block(
+        &base(None),
+        &Facts {
+            project: Some(detached),
+            ..facts("codex", "app-server", "1", None)
+        },
+    );
+    assert!(text.contains("(detached, no branch)"));
+
+    for (url, name) in [
+        (
+            "git@github.com:AlterMundi/DaimonApp.git",
+            Some("AlterMundi/DaimonApp"),
+        ),
+        ("ssh://git@host:22/owner/repo/", Some("owner/repo")),
+        ("/opt/git/owner/repo.git", Some("owner/repo")),
+        ("repo", None),
+    ] {
+        assert_eq!(repository(url).as_deref(), name, "{url}");
     }
 }

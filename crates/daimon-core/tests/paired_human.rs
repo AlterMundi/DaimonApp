@@ -2,8 +2,9 @@
 //! an identifier of its own. Where the owner described them, the core
 //! resolves each person's original by its client and identifier and tells
 //! the harness who wrote it, with what the door said of the author: carried
-//! (authenticated), presumed (written by default), or not recorded (an
-//! original kept before the door said). Authentication is never inferred
+//! (authenticated), presumed (written by default), a member of the tribe
+//! (who is not recorded, never presumed to be the paired human), or not
+//! recorded (an original kept before the door said). Authentication is never inferred
 //! from the absence of a word, and a routed original keeps its attribution.
 
 mod common;
@@ -154,9 +155,9 @@ fn an_author_the_door_did_not_carry_is_presumed() {
     let mut s = described();
     let sid = s.conversation("c1", "h");
     let presumed = Some(SurfaceEnvelope::author(AuthorEvidence::Presumed));
-    let tribe = handed(&mut s, &sid, Surface::Matrix, human(), presumed.clone());
+    let matrix = handed(&mut s, &sid, Surface::Matrix, human(), presumed.clone());
     let expected = speaker("matrix", "100", None, Some(AuthorEvidence::Presumed));
-    assert_eq!(tribe.speaker.as_deref(), Some(&expected));
+    assert_eq!(matrix.speaker.as_deref(), Some(&expected));
     let telegram = handed(&mut s, &sid, Surface::Telegram, human(), presumed);
     let speaker = telegram.speaker.unwrap();
     assert_eq!(speaker.evidence, Some(AuthorEvidence::Presumed));
@@ -290,4 +291,35 @@ fn without_the_owners_description_no_one_is_named() {
     let plain = handed(&mut s, &sid, Surface::Telegram, human(), Some(carried()));
     assert_eq!(plain.speaker, None);
     assert_eq!(plain.author, "human:100");
+}
+
+/// A Tribu mention names no author: a member of the tribe wrote it. Even
+/// where the identifier the entry wrote is the paired human's on that
+/// client, it is never resolved to them, nor named; without the owner's
+/// description it is still told as a member, never left to the author
+/// label.
+#[test]
+fn a_tribe_member_is_never_presumed_to_be_the_paired_human() {
+    let mut c = described_config();
+    if let Some(human) = c
+        .adapter
+        .base_context
+        .as_mut()
+        .and_then(|b| b.human.as_mut())
+    {
+        human.identifiers.push(ClientIdentifier {
+            client: "matrix".into(),
+            id: "100".into(),
+        });
+    }
+    let member = Some(SurfaceEnvelope::author(AuthorEvidence::TribeMember));
+    let expected = speaker("matrix", "", None, Some(AuthorEvidence::TribeMember));
+    let mut s = Sim::with(c, Store::memory().unwrap(), caps());
+    let sid = s.conversation("c1", "h");
+    let tribe = handed(&mut s, &sid, Surface::Matrix, human(), member.clone());
+    assert_eq!(tribe.speaker.as_deref(), Some(&expected));
+    let mut s = Sim::new();
+    let sid = s.conversation("c1", "h");
+    let tribe = handed(&mut s, &sid, Surface::Matrix, human(), member);
+    assert_eq!(tribe.speaker.as_deref(), Some(&expected));
 }

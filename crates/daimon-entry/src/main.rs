@@ -147,8 +147,9 @@ pub(crate) struct Config {
     /// 16 KiB. None: no orientation.
     #[serde(default)]
     pub body_orientation: Option<PathBuf>,
-    /// The owner's DMK writer (a wrapper of `memoryctl.py`), named to the
-    /// harness for shared DMK writes. None: none is named.
+    /// The owner's DMK writer (a wrapper of `memoryctl.py`). Validated when
+    /// given, never named to the harness: its DMK line follows whether a
+    /// `dmk_curate` server is configured (the arbiter's ruling).
     #[serde(default)]
     pub dmk_writer: Option<PathBuf>,
     /// The being's operating doctrine, an owner-held file given to every

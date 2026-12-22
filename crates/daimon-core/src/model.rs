@@ -205,8 +205,10 @@ pub struct SurfaceEnvelope {
     pub raw: serde_json::Value,
     /// Whether the door carried the author's identifier (`carried`) or the
     /// entry wrote its paired human by default (`presumed`: a DaimonApp
-    /// submission without an author, a Tribu mention, a Telegram update
-    /// without `from`). Absent: not recorded (an original kept before this
+    /// submission without an author, a Telegram update without `from`), or
+    /// a member of the tribe wrote it and who is not recorded
+    /// (`tribe_member`: a Tribu mention, never presumed to be the paired
+    /// human). Absent: not recorded (an original kept before this
     /// field, or a door that does not say), never taken as carried. The one
     /// field the core reads.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -222,6 +224,10 @@ pub enum AuthorEvidence {
     Carried,
     /// The door carried none: the entry wrote its paired human by default.
     Presumed,
+    /// The door names no author but says a member of the tribe wrote it (a
+    /// Tribu mention): who it was is not recorded, and it is never presumed
+    /// to be the paired human.
+    TribeMember,
 }
 
 impl SurfaceEnvelope {

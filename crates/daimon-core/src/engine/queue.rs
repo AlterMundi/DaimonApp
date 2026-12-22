@@ -502,10 +502,23 @@ impl Core {
         let Author::Human { id } = &o.author else {
             return None;
         };
+        let evidence = o.envelope.as_ref().and_then(|e| e.author);
+        // A member of the tribe, unnamed: never resolved against the paired
+        // human, whatever identifier the entry wrote, nor left to the
+        // author label, which names the paired human.
+        if evidence == Some(crate::model::AuthorEvidence::TribeMember) {
+            return Some(Box::new(crate::contract::Speaker {
+                client: o.surface.client().into(),
+                identifier: String::new(),
+                paired: false,
+                evidence,
+                name: None,
+            }));
+        }
         let human = self.config.adapter.base_context.as_ref()?.human.as_ref()?;
         let mut speaker = human.resolve(o.surface.client(), id.as_str());
         // Carried only where the door said so: absence is never evidence.
-        speaker.evidence = o.envelope.as_ref().and_then(|e| e.author);
+        speaker.evidence = evidence;
         Some(speaker)
     }
 

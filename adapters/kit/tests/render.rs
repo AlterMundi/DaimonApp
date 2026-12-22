@@ -221,16 +221,16 @@ fn a_presumed_author_is_never_said_to_be_authenticated() {
         input(&web),
         "human:100 (presumed to be Ana, your paired human: this DaimonApp web door carried no author, and nothing authenticated who wrote it): Hola"
     );
-    let tribe = spoken(
+    let matrix = spoken(
         "matrix",
         Some(
             json!({ "client": "matrix", "identifier": "100", "paired": true, "evidence": "presumed" }),
         ),
     );
-    assert!(input(&tribe).starts_with(
+    assert!(input(&matrix).starts_with(
         "human:100 (presumed to be your paired human: this Matrix door carried no author"
     ));
-    assert!(!input(&tribe).contains("authenticated by"));
+    assert!(!input(&matrix).contains("authenticated by"));
     let unknown = spoken(
         "matrix",
         Some(
@@ -246,6 +246,35 @@ fn a_presumed_author_is_never_said_to_be_authenticated() {
         ),
     );
     assert!(input(&carried).contains("authenticated by the gateway"));
+}
+
+/// A Tribu mention names no author: a member of the tribe wrote it, who is
+/// not recorded, and it is never presumed to be the paired human, nor named
+/// by the author label (the paired human's identifier).
+#[test]
+fn a_tribe_member_is_never_presumed_to_be_the_paired_human() {
+    let member = spoken(
+        "matrix",
+        Some(
+            json!({ "client": "matrix", "identifier": "", "paired": false, "evidence": "tribe_member" }),
+        ),
+    );
+    assert_eq!(
+        input(&member),
+        "A member of the tribe (through Matrix; who wrote it is not recorded, and it is not presumed to be your paired human): Hola"
+    );
+    // Whatever else a speaker says, a member is never the paired human.
+    let odd = spoken(
+        "matrix",
+        Some(
+            json!({ "client": "matrix", "identifier": "100", "paired": true, "evidence": "tribe_member", "name": "Ana" }),
+        ),
+    );
+    let said = input(&odd);
+    assert!(said.starts_with("A member of the tribe"));
+    for never in ["(presumed", "Ana", "human:100", "authenticated"] {
+        assert!(!said.contains(never), "{said}");
+    }
 }
 
 /// Inputs merged into one turn from different places each keep their own;

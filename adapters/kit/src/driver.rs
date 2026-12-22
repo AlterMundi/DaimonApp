@@ -1416,6 +1416,9 @@ impl<B: Backend> Driver<B> {
                 daimon_status: servers.and_then(|s| s.giving("foundation", "daimon_status")),
                 skills: !self.kit.args.plugins.is_empty(),
                 checkpoint: crate::context::checkpoint(Path::new(&req.workspace)),
+                dmk_curate: servers
+                    .is_some_and(|s| s.giving("dmk_curate", "dmk_remember").is_some()),
+                project: crate::context::project(Path::new(&req.workspace)),
             };
             crate::context::block(base, &facts)
         });

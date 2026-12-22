@@ -1012,7 +1012,9 @@ mod tests {
                 .unwrap_or_else(|| panic!("none"));
             assert!(base.starts_with("I am CompAII.\n\n# This body\n"));
             assert!(base.contains("Model: gpt-6.3-astra."));
-            assert!(base.contains("DMK wrapper at \"/opt/dmk/bin/dmk\""));
+            // The DMK line follows the write route; the wrapper is never named.
+            assert!(base.contains("This body cannot write memory yet"));
+            assert!(!base.contains("/opt/dmk"));
             assert!(!base.contains("You are Codex"));
             assert!(p.get("developerInstructions").is_none());
             assert_eq!(resumed_context(resumed, first, &identity), None);

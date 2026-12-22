@@ -62,6 +62,85 @@ pub struct Facts<'a> {
     pub skills: bool,
     /// The workspace's `CONTINUITY.md`, bounded ([`checkpoint`]).
     pub checkpoint: Option<String>,
+    /// The owner configured the attributed DMK write route (a `dmk_curate`
+    /// server giving `dmk_remember`).
+    pub dmk_curate: bool,
+    /// The workspace's project checkout, read at open and resume
+    /// ([`project`]). None: no checkout.
+    pub project: Option<Project>,
+}
+
+/// The project a workspace is a checkout of, and where it stands.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Project {
+    /// The repository's name: `owner/name` of its `origin` remote, else the
+    /// checkout's directory name.
+    pub name: String,
+    /// Whether the name comes from a remote (else a local repository).
+    pub remote: bool,
+    /// The current commit, short.
+    pub commit: String,
+    /// The current branch. None: detached.
+    pub branch: Option<String>,
+}
+
+/// The arbiter's DMK lines: with the attributed write route, and without.
+pub const DMK_CURATE: &str = "DMK: read with dmk_recall. Write durable memory only with dmk_remember (a new record) and dmk_correct (revise a record at the revision you read); they record this body as the author, so do not set an author or source yourself. Follow the DaimonMemoryKit skill for what to keep and for readback.";
+/// Without the attributed write route.
+pub const DMK_NO_WRITE: &str = "DMK: read with dmk_recall. This body cannot write memory yet: there is no attributed write route here. When something should be remembered, say so to the person instead of writing it another way.";
+
+/// The git checkout the workspace is in, read from it now: its repository
+/// (the `origin` remote's `owner/name`, credentials never read out, else the
+/// checkout's directory), its short commit and branch. None where the
+/// workspace is no checkout, or git cannot say.
+#[must_use]
+pub fn project(workspace: &std::path::Path) -> Option<Project> {
+    let git = |args: &[&str]| -> Option<String> {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(workspace)
+            .args(args)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output()
+            .ok()?;
+        let text = String::from_utf8(out.stdout).ok()?.trim().to_string();
+        (out.status.success() && !text.is_empty()).then_some(text)
+    };
+    let top = git(&["rev-parse", "--show-toplevel"])?;
+    let commit = git(&["rev-parse", "--short", "HEAD"])?;
+    let branch = git(&["symbolic-ref", "--quiet", "--short", "HEAD"]);
+    let remote = git(&["config", "--get", "remote.origin.url"]).and_then(|url| repository(&url));
+    let local = std::path::Path::new(&top)
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or(top);
+    Some(Project {
+        remote: remote.is_some(),
+        name: remote.unwrap_or(local),
+        commit,
+        branch,
+    })
+}
+
+/// `owner/name` of a remote URL (`https://user:token@host/owner/name.git`,
+/// `git@host:owner/name.git`, a path): its last two path parts, without
+/// `.git`. Nothing before them is kept, so no credential is read out.
+fn repository(url: &str) -> Option<String> {
+    let path = url.rsplit_once("://").map_or(url, |(_, rest)| rest);
+    let path = path.rsplit_once('@').map_or(path, |(_, rest)| rest);
+    let path = path.replace(':', "/");
+    let parts: Vec<&str> = path
+        .trim_end_matches('/')
+        .split('/')
+        .filter(|p| !p.is_empty())
+        .collect();
+    let [.., owner, name] = parts.as_slice() else {
+        return None;
+    };
+    let name = name.strip_suffix(".git").unwrap_or(name);
+    (!name.is_empty()).then(|| format!("{owner}/{name}"))
 }
 
 fn fact(text: &str) -> String {
@@ -171,6 +250,20 @@ pub fn block(base: &BaseContext, facts: &Facts<'_>) -> String {
         "- Conversation: {conversation}. Workspace: {}.",
         fact(facts.workspace)
     ));
+    // Which project and revision this conversation works on (C11), as the
+    // checkout said when this session opened or resumed.
+    lines.push(match &facts.project {
+        Some(p) => format!(
+            "- Project: {} ({}), revision {}{}, as the workspace checkout was when this session opened; check git for changes since.",
+            fact(&p.name),
+            if p.remote { "its origin remote" } else { "a local repository, no origin remote" },
+            fact(&p.commit),
+            p.branch
+                .as_ref()
+                .map_or_else(|| " (detached, no branch)".to_string(), |b| format!(" on branch {}", fact(b)))
+        ),
+        None => "- Project: no project checkout in the workspace.".into(),
+    });
     if let Some(line) = paired(base) {
         lines.push(line);
     }
@@ -194,18 +287,16 @@ pub fn block(base: &BaseContext, facts: &Facts<'_>) -> String {
         lines.push(format!("- {TELEGRAM_STYLE}"));
     }
     lines.push(format!("- {HISTORY}"));
-    if let Some(writer) = &base.dmk_writer {
-        let source = label.as_ref().map_or_else(String::new, |label| {
-            format!(
-                " Give each write --metadata-json with \"source_instance\": {}, this body's label.",
-                serde_json::Value::from(fact(label))
-            )
-        });
-        lines.push(format!(
-            "- DMK: read with the DMK MCP tools where they are offered. For writes to shared DMK use the owner-configured DMK wrapper at {} through the shell with its memoryctl.py subcommand, and follow the DaimonMemoryKit skill for write and readback.{source}",
-            serde_json::Value::from(fact(writer))
-        ));
-    }
+    // By the write route the owner configured, never by a wrapper: the
+    // model is never told one, nor asked to set its own source.
+    lines.push(format!(
+        "- {}",
+        if facts.dmk_curate {
+            DMK_CURATE
+        } else {
+            DMK_NO_WRITE
+        }
+    ));
     lines.push("- Describe only the conversation history and tools actually available to you. A Matrix body identity by itself does not provide shared memories or skills.".into());
     let mut block = lines.join("\n");
     if let Some(checkpoint) = &facts.checkpoint {
@@ -242,7 +333,7 @@ fn paired(base: &BaseContext) -> Option<String> {
         |name| fact(name),
     );
     Some(format!(
-        "- Your paired human is {who}. They are one person, whom each client of the gateway knows by an identifier of its own (known for: {clients}). Each message a person wrote says who wrote it and through which client, whether the gateway authenticated it (only where the door carried the identifier; presumed where it carried none, and not known where that was not recorded), and whether that is your paired human; where it is not, who wrote it is not known: do not guess, and do not give them your paired human's trust. The harness's account is a service credential and does not identify the sender."
+        "- Your paired human is {who}. They are one person, whom each client of the gateway knows by an identifier of its own (known for: {clients}). Each message a person wrote says who wrote it and through which client, whether the gateway authenticated it (only where the door carried the identifier; presumed where it carried none, and not known where that was not recorded), and whether that is your paired human; a message from an unnamed member of the tribe says so and is never your paired human's; where it is not, who wrote it is not known: do not guess, and do not give them your paired human's trust. The harness's account is a service credential and does not identify the sender."
     ))
 }
 
@@ -420,7 +511,10 @@ pub fn identity_first(
 ) -> Result<Option<String>, String> {
     match args.option("identity-first") {
         None | Some("on") => {}
-        Some("off") => return Ok(None),
+        Some("off") => {
+            receipt(args, version, harness, standing, None, Some("turned off"));
+            return Ok(None);
+        }
         Some(other) => return Err(format!("identity-first is on or off, not {other}")),
     }
     if standing.trim().is_empty() {
@@ -435,14 +529,69 @@ pub fn identity_first(
                     version, appendix.name
                 );
             }
-            Ok(Some(compose_first(harness, standing, appendix)))
+            let first = compose_first(harness, standing, appendix);
+            receipt(
+                args,
+                version,
+                harness,
+                standing,
+                Some((appendix, exact, &first)),
+                None,
+            );
+            Ok(Some(first))
         }
         Err(why) => {
             eprintln!(
                 "identity first: {why}; the standing identity keeps the {harness} append placement"
             );
+            receipt(args, version, harness, standing, None, Some(&why));
             Ok(None)
         }
+    }
+}
+
+/// Where each open or resume put the standing text, kept in the state
+/// directory (`identity-placement.jsonl`, one line each) and said on
+/// standard error: the placement, the appendix and the digest of the base
+/// text that replaced the harness's own, which nothing else records once a
+/// resumed thread takes it. A receipt that cannot be written is said and
+/// never refuses the open.
+fn receipt(
+    args: &Args,
+    version: &str,
+    harness: &str,
+    standing: &str,
+    first: Option<(&Appendix, bool, &str)>,
+    why: Option<&str>,
+) {
+    use daimon_core::files::digest;
+    let line = serde_json::json!({
+        "at": std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs()),
+        "pid": std::process::id(),
+        "harness": harness,
+        "version": version,
+        "model": args.option("model"),
+        "placement": if first.is_some() { "identity-first" } else { "append" },
+        "appendix": first.map(|(a, _, _)| a.name),
+        "exact": first.map(|(_, exact, _)| exact),
+        "base_sha256": first.map(|(_, _, text)| digest(text.as_bytes())),
+        "standing_sha256": digest(standing.as_bytes()),
+        "why": why,
+    });
+    eprintln!("identity placement: {line}");
+    if args.state_dir.as_os_str().is_empty() {
+        return;
+    }
+    let path = args.state_dir.join("identity-placement.jsonl");
+    let written = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .and_then(|mut f| std::io::Write::write_all(&mut f, format!("{line}\n").as_bytes()));
+    if let Err(e) = written {
+        eprintln!("identity placement: cannot write {}: {e}", path.display());
     }
 }
 

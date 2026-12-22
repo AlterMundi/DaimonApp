@@ -768,6 +768,11 @@
           "const": "presumed",
           "description": "The door carried none: the entry wrote its paired human by default.",
           "type": "string"
+        },
+        {
+          "const": "tribe_member",
+          "description": "The door names no author but says a member of the tribe wrote it (a\nTribu mention): who it was is not recorded, and it is never presumed\nto be the paired human.",
+          "type": "string"
         }
       ]
     },
@@ -789,7 +794,7 @@
           ]
         },
         "dmk_writer": {
-          "description": "The owner's DMK writer (a wrapper of `memoryctl.py`), where one is\nconfigured: shared DMK writes go through it.",
+          "description": "The owner's DMK writer (a wrapper of `memoryctl.py`), where one is\nconfigured. Kept for compatibility: the harness is never told a\nwrapper; its DMK line follows the attributed write route\n(`dmk_curate`) the adapter is given.",
           "type": [
             "string",
             "null"
@@ -2206,10 +2211,10 @@
               "type": "null"
             }
           ],
-          "description": "What the door said of the author: carried (authenticated by the\ngateway) or presumed (written by default). Absent: not recorded, and\nso never said to be authenticated."
+          "description": "What the door said of the author: carried (authenticated by the\ngateway), presumed (written by default) or a member of the tribe\n(who is not recorded). Absent: not recorded, and so never said to be\nauthenticated."
         },
         "identifier": {
-          "description": "That client's identifier of the writer, as the gateway authenticated it.",
+          "description": "That client's identifier of the writer, as the gateway authenticated\nit; empty where the door recorded nobody (a member of the tribe).",
           "type": "string"
         },
         "name": {

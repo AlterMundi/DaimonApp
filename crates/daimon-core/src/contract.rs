@@ -157,7 +157,9 @@ pub struct BaseContext {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub conversation_name: Option<String>,
     /// The owner's DMK writer (a wrapper of `memoryctl.py`), where one is
-    /// configured: shared DMK writes go through it.
+    /// configured. Kept for compatibility: the harness is never told a
+    /// wrapper; its DMK line follows the attributed write route
+    /// (`dmk_curate`) the adapter is given.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dmk_writer: Option<String>,
     /// Who the human paired with this daimon is: one person, whom each
@@ -250,13 +252,15 @@ impl PairedHuman {
 pub struct Speaker {
     /// The client (surface) it came through.
     pub client: String,
-    /// That client's identifier of the writer, as the gateway authenticated it.
+    /// That client's identifier of the writer, as the gateway authenticated
+    /// it; empty where the door recorded nobody (a member of the tribe).
     pub identifier: String,
     /// The identifier is one of the paired human's.
     pub paired: bool,
     /// What the door said of the author: carried (authenticated by the
-    /// gateway) or presumed (written by default). Absent: not recorded, and
-    /// so never said to be authenticated.
+    /// gateway), presumed (written by default) or a member of the tribe
+    /// (who is not recorded). Absent: not recorded, and so never said to be
+    /// authenticated.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub evidence: Option<crate::model::AuthorEvidence>,
     /// The paired human's name; absent where the identifier is not theirs
